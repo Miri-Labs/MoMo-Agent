@@ -1620,7 +1620,12 @@ def main() -> int:
 
     watch_runtime_swift = read("Apps/WatchApp/Application/WatchRuntime.swift")
     recover_idx = watch_runtime_swift.find("private func recoverCapture(")
-    recover_block = watch_runtime_swift[recover_idx:recover_idx + 1400] if recover_idx != -1 else ""
+    recover_end = watch_runtime_swift.find("\n    private func ", recover_idx + 1) if recover_idx != -1 else -1
+    recover_block = (
+        watch_runtime_swift[recover_idx:recover_end]
+        if recover_idx != -1 and recover_end != -1
+        else (watch_runtime_swift[recover_idx:recover_idx + 2400] if recover_idx != -1 else "")
+    )
     check(
         "preferImmediate: true" in watch_runtime_swift
         and recover_idx != -1
@@ -1691,16 +1696,74 @@ def main() -> int:
         "PhoneRootView.swift: must pass isTabSelected to Today and Transcripts tabs",
     )
 
-    # 29. Watch battery endurance (preserving HKWorkoutSession keep-alive), Today vertical scroll smoothness,
-    #     and Mac Home DERP silent brownout auto-recovery invariants
+    # 29. Watch battery endurance & Fitness-ring-safe CoreLocation continuity (no HKWorkoutSession),
+    #     Today vertical scroll smoothness, and Mac Home DERP silent brownout auto-recovery invariants
+    def strip_swift_comments(source: str) -> str:
+        return re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+
     watch_continuity_swift = read("Apps/WatchApp/Platform/WatchContinuitySession.swift")
+    watch_continuity_code = strip_swift_comments(watch_continuity_swift)
+    watch_app_code = "\n".join(
+        strip_swift_comments(path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "Apps/WatchApp").rglob("*.swift"))
+    )
+    watch_info_plist = read("Apps/WatchApp/Resources/Info.plist")
+    iphone_info_plist = read("Apps/iPhoneApp/Resources/Info.plist")
+    watch_entitlements = read("Apps/WatchApp/Resources/MoMoAgentWatch.entitlements")
+    project_yml = read("project.yml")
+    iphone_target_start = project_yml.find("  MoMoAgent:\n")
+    watch_target_start = project_yml.find("  MoMoAgentWatch:\n")
+    watch_target_end = project_yml.find("  MoMoAgentWatchWidget:\n", watch_target_start) if watch_target_start != -1 else -1
+    iphone_target_yml = (
+        project_yml[iphone_target_start:watch_target_start]
+        if iphone_target_start != -1 and watch_target_start != -1
+        else ""
+    )
+    watch_target_yml = (
+        project_yml[watch_target_start:watch_target_end]
+        if watch_target_start != -1 and watch_target_end != -1
+        else ""
+    )
+    watch_bg_modes_match = re.search(
+        r"UIBackgroundModes:\s*(?:\[(?P<inline>[^\]]+)\]|(?P<block>(?:\n\s*-\s*[^\n]+)+))",
+        watch_target_yml,
+    )
+    watch_bg_modes_text = (
+        (watch_bg_modes_match.group("inline") or watch_bg_modes_match.group("block") or "")
+        if watch_bg_modes_match
+        else ""
+    )
     check(
-        "configuration.activityType = .mindAndBody" in watch_continuity_swift
-        and "configuration.locationType = .indoor" in watch_continuity_swift
-        and "HKWorkoutSession(" in watch_continuity_swift
-        and "associatedWorkoutBuilder(" not in watch_continuity_swift
-        and "HKLiveWorkoutDataSource(" not in watch_continuity_swift,
-        "WatchContinuitySession.swift: must preserve indoor .mindAndBody HKWorkoutSession keep-alive without HKLiveWorkoutBuilder/HR collection wakeups",
+        "import HealthKit" not in watch_app_code
+        and "HKWorkoutSession" not in watch_app_code
+        and "associatedWorkoutBuilder(" not in watch_app_code
+        and "HKLiveWorkoutDataSource(" not in watch_app_code
+        and "import CoreLocation" in watch_continuity_code
+        and "CLBackgroundActivitySession(" in watch_continuity_code
+        and "session.diagnostics" in watch_continuity_code
+        and "kCLLocationAccuracyThreeKilometers" in watch_continuity_code
+        and "allowsBackgroundLocationUpdates = true" in watch_continuity_code
+        and "manager.requestWhenInUseAuthorization()" in watch_continuity_code
+        and "backend.requestWhenInUseAuthorization()" in watch_continuity_code
+        and "workout-processing" not in watch_info_plist
+        and "NSHealthShareUsageDescription" not in watch_info_plist
+        and "NSHealthUpdateUsageDescription" not in watch_info_plist
+        and "NSHealthUpdateUsageDescription" not in iphone_info_plist
+        and "<string>audio</string>" in watch_info_plist
+        and "<string>location</string>" in watch_info_plist
+        and "NSLocationWhenInUseUsageDescription" in watch_info_plist
+        and "com.apple.developer.healthkit" not in watch_entitlements
+        and watch_target_yml != ""
+        and "workout-processing" not in watch_target_yml
+        and "HealthKit.framework" not in watch_target_yml
+        and "com.apple.developer.healthkit" not in watch_target_yml
+        and "NSHealthShareUsageDescription" not in watch_target_yml
+        and "NSHealthUpdateUsageDescription" not in watch_target_yml
+        and iphone_target_yml != ""
+        and "NSHealthUpdateUsageDescription" not in iphone_target_yml
+        and "audio" in watch_bg_modes_text
+        and "location" in watch_bg_modes_text,
+        "WatchContinuitySession / Watch & iPhone config: must use low-power CoreLocation continuity (3km CLBackgroundActivitySession + diagnostics) and never start HKWorkoutSession or declare workout-processing/HealthKit write permissions on Watch/iPhone (Issue #343)",
     )
     check(
         "history_audit_cursor" not in reconcile_swift
