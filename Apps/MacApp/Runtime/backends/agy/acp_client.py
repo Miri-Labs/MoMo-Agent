@@ -121,6 +121,44 @@ def _split_model_and_effort(model_id: str) -> tuple[str, str | None]:
     return model_id, None
 
 
+def _extract_session_model_id(result: dict[str, Any]) -> str:
+    """Return the active model ID reported by `session/new` or `session/resume`, if present."""
+    models = result.get("models")
+    if isinstance(models, dict):
+        cur = str(models.get("currentModelId") or models.get("current_model_id") or "").strip()
+        if cur:
+            return cur
+    config_options = result.get("configOptions")
+    if isinstance(config_options, list):
+        for opt in config_options:
+            if isinstance(opt, dict) and str(opt.get("id") or "").strip() == "model":
+                val = str(opt.get("currentValue") or opt.get("value") or "").strip()
+                if val:
+                    return val
+    return ""
+
+
+def _is_transient_set_model_error(exc: AcpRpcError) -> bool:
+    """Return True when `session/set_model` likely failed due to cold-start model-catalog cache miss/EOF."""
+    if exc.code in (-32602, -32603):
+        return True
+    msg = str(exc.rpc_message or "").lower()
+    return any(
+        token in msg
+        for token in (
+            "unknown model",
+            "model config",
+            "loadcodeassist",
+            "load code assist",
+            "eof",
+            "timeout",
+            "deadline",
+            "temporar",
+            "unavailable",
+        )
+    )
+
+
 class AgyAcpClient:
     """Resilient ACP v1 stdio JSON-RPC 2.0 client managing one `agy acp` subprocess."""
 
@@ -479,7 +517,8 @@ class AgyAcpClient:
         sid = str(result.get("sessionId") or "").strip()
         if not sid:
             raise AcpError("ACP session/new returned empty sessionId")
-        if model.strip():
+        current_model = _extract_session_model_id(result)
+        if model.strip() and current_model != model.strip():
             rem = deadline - time.monotonic()
             if rem <= 0.0:
                 raise AcpTimeoutError(f"ACP session/new budget exhausted before set_model ({timeout:.1f}s)")
@@ -515,24 +554,61 @@ class AgyAcpClient:
                 return self._rpc("session/load", params, timeout=timeout)
             raise
 
-    def set_model(self, session_id: str, model_id: str, *, timeout: float = 15.0) -> None:
-        """Switch session model via `session/set_model`, falling back to `set_config_option`."""
+    def set_model(
+        self,
+        session_id: str,
+        model_id: str,
+        *,
+        timeout: float = 15.0,
+        retries: int = 2,
+        retry_delay: float = 0.6,
+        stop: threading.Event | None = None,
+    ) -> None:
+        """Switch session model via `session/set_model`.
+
+        - Retries transient cold-start catalog errors (e.g. `-32602` when `availableModels`
+          failed `loadCodeAssist: EOF`) using the exact full `model_id` without mangling it.
+        - Falls back to `session/set_config_option` strictly when the server returns `-32601`
+          (legacy ACP server without `session/set_model`).
+        """
         deadline = time.monotonic() + float(timeout)
-        try:
-            self._rpc("session/set_model", {"sessionId": session_id, "modelId": model_id}, timeout=timeout)
-            return
-        except AcpRpcError:
-            base, effort = _split_model_and_effort(model_id)
+        max_attempts = max(1, int(retries) + 1)
+        for attempt in range(max_attempts):
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                raise AcpTimeoutError(f"ACP set_model fallback timed out ({timeout:.1f}s)")
-            self.set_config_option(session_id, "model", base, timeout=rem)
-            if effort:
-                rem2 = deadline - time.monotonic()
-                if rem2 <= 0.0:
-                    raise AcpTimeoutError(f"ACP set_model thought_level timed out ({timeout:.1f}s)")
-                with contextlib.suppress(AcpRpcError):
-                    self.set_config_option(session_id, "thought_level", effort, timeout=rem2)
+                raise AcpTimeoutError(f"ACP set_model timed out ({timeout:.1f}s)")
+            try:
+                self._rpc(
+                    "session/set_model",
+                    {"sessionId": session_id, "modelId": model_id},
+                    timeout=rem,
+                    stop=stop,
+                )
+                return
+            except AcpRpcError as exc:
+                if exc.code == -32601:
+                    base, effort = _split_model_and_effort(model_id)
+                    rem_fb = deadline - time.monotonic()
+                    if rem_fb <= 0.0:
+                        raise AcpTimeoutError(f"ACP set_model fallback timed out ({timeout:.1f}s)")
+                    self.set_config_option(session_id, "model", base, timeout=rem_fb)
+                    if effort:
+                        rem2 = deadline - time.monotonic()
+                        if rem2 <= 0.0:
+                            raise AcpTimeoutError(f"ACP set_model thought_level timed out ({timeout:.1f}s)")
+                        with contextlib.suppress(AcpRpcError):
+                            self.set_config_option(session_id, "thought_level", effort, timeout=rem2)
+                    return
+                if attempt + 1 < max_attempts and _is_transient_set_model_error(exc):
+                    sleep_for = min(float(retry_delay) * (attempt + 1), max(0.0, deadline - time.monotonic() - 0.25))
+                    if sleep_for > 0.0:
+                        if stop is not None:
+                            if stop.wait(timeout=sleep_for):
+                                raise AcpTimeoutError("ACP set_model cancelled")
+                        else:
+                            time.sleep(sleep_for)
+                        continue
+                raise
 
     def set_config_option(self, session_id: str, config_id: str, value: str, *, timeout: float = 15.0) -> dict[str, Any]:
         return self._rpc(
@@ -662,6 +738,7 @@ __all__ = [
     "PermissionDecision",
     "PermissionPolicy",
     "_decision_to_rpc_result",
+    "_extract_session_model_id",
     "_pick_option_id",
     "ensure_isolated_agy_cli_dir",
 ]

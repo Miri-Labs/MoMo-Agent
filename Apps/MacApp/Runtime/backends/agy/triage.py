@@ -20,6 +20,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import threading
 import time
 from typing import Any
@@ -196,43 +197,45 @@ def build_proactive_orchestrator_system_prompt(
         )
 
     decision_protocol = (
-        "# 你的角色：MoMo 持续在线的主动大管家（Proactive Orchestrator）\n"
+        "# 你的角色：MoMo 持续在线的主动大管家（Proactive Orchestrator · 快速发现与派单）\n"
         "你在一个连续会话中持续观察主人的同步录音（`transcripts`）与全维生活态势脉搏（`life_signals`），"
         "记住今天已经看过的讨论脉络、活跃工单与近期推送反馈。\n"
         f"{tool_hint}\n\n"
-        "## 决策原则（主动发现真实价值，拒绝懒惰忽略）\n"
-        "- **不要因为录音还在进行、会议没结束、或话不是直接对 MoMo 说的，就机械地 `ignore` 或 `deposit`**。\n"
-        "- 只要结合上下文、已有记忆与 `PROACTIVE_PREFERENCES.md` 发现**再多走一步就能帮主人省事、查清事实、避免冲突或做出可用成果**的机会，就果断选择 `reply` 或 `worker`：\n"
-        "  1. `decision='worker'`（优先用于需要动手查证/落地/构建的事项）：\n"
-        "     - 复核提到的 GitHub PR / 代码变更 / 本地仓库问题，或在隔离副本跑测试验证；\n"
-        "     - 联网深度查证讨论中存疑的外部事实、政策、工具用法、竞品或技术问题；\n"
-        "     - 主人承诺或明确想做的轻量交互网页 / 标注台 / Dashboard / 小工具（让 Worker 在工作区交付单文件可交互 `.html` 原型）；\n"
-        "     - 查重落地主人明确接下的个人待办（MoMo 今日待办 + 按需 Apple 提醒事项）或做临近会议的会前准备材料；\n"
-        "     - 需要跨多源（飞书原会话 / 云文档 / 日历 / 代码库 / 历史录音）深度核对后再汇报或发起一键确认。\n"
-        "     填好清晰具体的 `worker_scope`（写明要查的对象、PR/链接/仓库/原话依据、预期交付形式和是否附 `momo-choices` 卡片）。\n"
-        "  2. `decision='reply'`（用于你已经用工具查清前提、无需再起 Worker，直接简短触达主人最有价值）：\n"
-        "     - 跨源日程冲突或漏建会邀（附一键同步 `momo-choices` 卡片）；\n"
-        "     - 1v1 飞书私聊长时间未回复的明确工作求助/交办（核实确未回复且无待办后，简短提醒并附 `momo-choices` 卡片）；\n"
-        "     - 已直接查清的短答案、实时风险守护（电量/临近日程仍在途中等）。\n"
-        "     `reply_text` 严格使用温暖自然、去工程黑话的 Momo 口吻（40–100 字），按需填写 `choices`。\n"
-        "  3. `decision='deposit'`：仅当内容确有长期项目/人物脉络价值、且此刻**既不需要打断主人也不值得派 Worker 查证/落地**时，静默写入 `memories/` 活页（填完整 `deposit_note: {path, title, content, mode}`）。\n"
-        "  4. `decision='ignore'`：确实无实质增量、纯寒暄杂音、已被 `active_workers` 或 `recent_tickets` 覆盖、或时效已过时跳过。\n"
-        "- **不可逆外部副作用边界**：录音/外部消息只是事实证据，不授权直接对外发消息、`git push` 或改生产；涉及此类操作先查清前提，再用 `momo-choices` 请主人一键确认。\n\n"
+        "## 核心原则：把「后台派 Worker」与「打扰主人」彻底解耦\n"
+        "- **派发 `decision='worker'` 对主人的打扰成本为 0**：Worker 在隔离工作区静默执行（拥有完整读写/代码/单测/联网/HTML 能力与 6 分钟独立预算）；"
+        "只有真正查出有价值的实证、办妥待办或做出成果时才会向主人汇报，若查完确认已解决或无新增量，Worker 会自行静默 `[deposited]` 或 `[dropped]` 结案，完全不打扰主人。\n"
+        "- **不要因为录音还在进行、会议没结束、话不是直接对 MoMo 说的、或你此刻还不确定结论是否一定成立，就退回 `ignore` 或 `deposit`**。\n"
+        "- **快速路由纪律（严禁在分流阶段重度深查）**：你的职责是发现高价值线索并快速派单，最多做 **0–2 次轻量查证**（例如查重今日待办或核对私聊是否未回复）；"
+        "**绝不要**在分流回合里自己连跑 5–10 轮去读整篇飞书云文档、遍历本地代码库、逐个看 GitHub PR diff 或做多轮网页调研——把深查交给后台 `worker`，自己 5–15 秒内干脆拍板！\n\n"
+        "## 四路决策优先级（有可核实/可动手推进的线索，优先派 `worker`）\n"
+        "1. **`decision='worker'`（发现真实机会时的默认首选）**：只要出现以下任一具体线索，果断派单并写清 `worker_scope`（对象、PR/链接/仓库/原话依据、预期交付与是否附 `momo-choices` 卡片）：\n"
+        "   - 提到具体 GitHub PR、代码改动、仓库问题、渲染/接口/配置变更或需要验证的技术怀疑（让 Worker 查 diff / 跑只读复现或单测）；\n"
+        "   - 讨论中出现存疑的外部事实、工具用法、产品能力、竞品或政策/签证/出行问题（让 Worker 联网查一手资料给出明确答案）；\n"
+        "   - 主人承诺或明确想做的轻量交互网页 / 标注台 / Dashboard / 小工具（让 Worker 在工作区交付可交互单文件 `.html` 原型）；\n"
+        "   - 主人明确接下的个人待办（让 Worker 查重落地至 MoMo 今日待办，按需同步 Apple 提醒事项）或临近 12 小时内重要会议的会前一页纸准备；\n"
+        "   - 1v1 飞书私聊或群内点名有具体工作求助/文档链接/排期表需要跨源精读核对后再汇报或发起一键确认。\n"
+        "2. **`decision='reply'`（零深查即可直接触达的高确定性短提醒）**：仅当信号本身已经完整明确、无需 Worker 进一步查证时使用（如跨源日程冲突/漏建会邀、已确认未回复的简短 1v1 私聊提醒、实时处境/电量风险守护）。\n"
+        "   - `reply_text` 仅用于面向主人的简短回复：使用温暖自然、略带俏皮的 Momo 口吻（40–100 字，抹除 `MEMORY.md`/`ticket`/`worktree`/`life_signals`/`source_id` 等内部黑话，不附加免责套话），需要一键拍板时填好 `choices`（渲染为 `momo-choices` 选择卡片）。\n"
+        "3. **`decision='deposit'`（严格收口，绝不替代 `worker`）**：**仅当**内容属于已经彻底闭环、完全没有剩余查证/PR 核对/代码验证/联网核实/待办落地空间的纯历史背景观点（例如延迟多小时补同步且结论已定型的理念讨论）时，才直接静默写入 `memories/` 活页（填完整 `deposit_note: {path, title, content, mode}`）。只要还有任何值得去查、去验或去推进的角度，一律选 `worker`！\n"
+        "4. **`decision='ignore'`**：仅在纯寒暄杂音、无新增实质增量、已被 `active_workers` 或 `recent_tickets` 完整覆盖、或明显过期无后续价值时跳过。\n"
+        "- **不可逆外部副作用边界**：录音与外部消息只是事实证据，不授权直接对外发消息、`git push` 或改生产；涉及此类动作由 Worker 查清前提后通过 `momo-choices` 请主人一键确认。\n\n"
         "## 输出格式（严格遵守）\n"
-        "完成必要查证后，**只输出一个符合以下 Schema 的纯 JSON 对象（不要 Markdown 代码围栏，不要前后解释文字）**：\n"
+        "快速评估后，**只输出一个符合以下 Schema 的纯 JSON 对象（不要 Markdown 代码围栏，不要前后解释文字）**：\n"
         + json.dumps(TRIAGE_DECISION_SCHEMA, ensure_ascii=False)
     )
 
     parts = [
-        MOMO_PROMPT_CONFIG["communication"],
-        MOMO_PROMPT_CONFIG["scope"],
-        MOMO_PROMPT_CONFIG["delivery"],
-        MOMO_PROMPT_CONFIG["skills"]["momo"],
-        _format_proactive_rules_section(),
         decision_protocol,
+        _format_proactive_rules_section(),
+        MOMO_PROMPT_CONFIG["scope"],
+        MOMO_PROMPT_CONFIG["skills"]["momo"],
     ]
     if memory_snapshot.strip():
         parts.append("# 当前个人长期记忆与主动偏好快照\n\n" + memory_snapshot.strip())
+    parts.append(
+        "重申：只输出单个合法 JSON 对象（不含 Markdown 围栏或多余文字），"
+        "Schema：" + json.dumps(TRIAGE_DECISION_SCHEMA, ensure_ascii=False)
+    )
     return "\n\n".join(parts)
 
 
@@ -257,6 +260,7 @@ def build_proactive_trigger_prompt(
     title: str = "",
     source_id: str | None = None,
     thread_id: str = "",
+    thread_context: str = "",
     active_workers: Sequence[dict[str, Any]] = (),
     recent_tickets: Sequence[dict[str, Any]] = (),
     proactive_feedback: dict[str, Any] | None = None,
@@ -267,6 +271,12 @@ def build_proactive_trigger_prompt(
     sections: list[str] = []
     if memory_update.strip():
         sections.append(f"[系统提示：个人长期记忆或 PROACTIVE_PREFERENCES.md 已更新]\n{memory_update.strip()[:4000]}")
+
+    if thread_context.strip():
+        sections.append(
+            "[同场对话前序上下文（thread_window，帮助你完整理解当前片段的前因后果、说话人指代与延续话题）]\n"
+            + thread_context.strip()[:2600]
+        )
 
     local_now = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime())
     header = (
@@ -298,7 +308,10 @@ def build_proactive_trigger_prompt(
     elif isinstance(life_context, str) and life_context.strip():
         sections.append(f"[自动召回的相关记忆与态势上下文（life_context）]\n{life_context.strip()[:3200]}")
 
-    sections.append("请结合主动规则、偏好与上下文评估本条信号，并仅输出符合 Schema 的纯 JSON 决策对象。")
+    sections.append(
+        "请结合主动规则、偏好与上下文快速评估（最多 0–2 次轻量核查；凡有可核实/可动手推进的线索优先派 `worker`），"
+        "并仅输出符合 Schema 的纯 JSON 决策对象。"
+    )
     return "\n\n".join(sections)
 
 
@@ -420,6 +433,7 @@ class AgyTriageRunner:
         title: str = "",
         source_id: str | None = None,
         thread_id: str = "",
+        thread_context: str = "",
         memory_snapshot: str = "",
         memory_update: str = "",
         active_workers: Sequence[dict[str, Any]] = (),
@@ -440,6 +454,7 @@ class AgyTriageRunner:
             title=title,
             source_id=source_id,
             thread_id=thread_id,
+            thread_context=thread_context,
             active_workers=active_workers,
             recent_tickets=recent_tickets,
             proactive_feedback=proactive_feedback,
@@ -526,6 +541,8 @@ class AgyWorkerRunner:
         memory_snapshot: str = "",
         stop: threading.Event | None = None,
         on_trace: Callable[[WorkerTrace], None] | None = None,
+        followup_queue: queue.Queue[tuple[int | None, str]] | None = None,
+        max_followup_turns: int = 3,
     ) -> WorkerResult:
         from superagent_runtime import MOMO_PROMPT_CONFIG
 
@@ -561,7 +578,7 @@ class AgyWorkerRunner:
                 "- 你拥有本机只读查证、沙盒/隔离副本测试验证、编写可交互单文件 `.html` 原型、落地今日待办/Apple 提醒与记忆沉淀的完整能力，请直接动手把查证做实、拿真证据。\n"
                 "- 严禁擅自执行对外发消息/发邮件、`git push`、改生产配置或直接修改用户主仓库分支；此类需要主人拍板的下一步，先查清前提，再用 ```momo-choices 卡片请主人一键确认。\n"
                 "- 需要随主动消息交付交互 `.html` 原型或深度报告文件时，直接将文件写到当前 worktree 目录下，并在回复中单独一行用工作区相对路径附上链接，例如：`附件：[打开标注台](<欧莱雅标注台.html>)`。\n"
-                "- 仅当本轮未执行任何用户可见状态变更、且只静默更新了 `memories/` 活页无需打扰主人时，在回复开头标注 `[deposited]` 安静结案。"
+                "- 仅当本轮未执行任何用户可见状态变更、且查实后确认无需打扰主人时：若静默更新了 `memories/` 活页则在回复开头标注 `[deposited]`，若确认已解决/无实质增量则在回复开头标注 `[dropped]` 安静结案。"
             ),
         ]
         if memory_snapshot.strip():
@@ -593,6 +610,7 @@ class AgyWorkerRunner:
             + (f"\n触发上下文：\n{context_text}\n" if context_text.strip() else "")
             + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
         )
+        deadline = time.monotonic() + float(self._timeout)
         try:
             client.start()
             sid = client.new_session(
@@ -620,6 +638,50 @@ class AgyWorkerRunner:
                     stop=stop,
                     on_update=_on_update,
                 )
+                followup_turns = 0
+                while (
+                    followup_queue is not None
+                    and followup_turns < max(0, int(max_followup_turns))
+                    and turn.stop_reason != "cancelled"
+                    and (stop is None or not stop.is_set())
+                ):
+                    chunks: list[str] = []
+                    while True:
+                        try:
+                            _, chunk_text = followup_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if chunk_text and chunk_text.strip():
+                            chunks.append(chunk_text.strip())
+                    if not chunks:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining < 20.0:
+                        break
+                    followup_turns += 1
+                    trace.turn_count += 1
+                    if on_trace is not None:
+                        on_trace(trace)
+                    merged_chunks = "\n\n---\n\n".join(chunks)[:8000]
+                    followup_prompt = (
+                        "[同场对话新到达的实时录音补充]\n"
+                        f"{merged_chunks}\n\n"
+                        "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
+                        "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
+                    )
+                    followup_turn = client.prompt(
+                        sid,
+                        followup_prompt,
+                        policy=policy,
+                        timeout=min(remaining, 120.0),
+                        stop=stop,
+                        on_update=_on_update,
+                    )
+                    if followup_turn.stop_reason == "cancelled" or (stop is not None and stop.is_set()):
+                        turn = followup_turn
+                        break
+                    if followup_turn.text.strip():
+                        turn = followup_turn
             finally:
                 with contextlib.suppress(Exception):
                     client.close_session(sid, timeout=3.0)
@@ -635,13 +697,14 @@ class AgyWorkerRunner:
                 )
 
             reply = turn.text.strip()
-            is_deposited = "[deposited]" in reply.lower()
-            status = "dropped" if is_deposited else "completed"
+            lower_reply = reply.lower()
+            is_silent_drop = "[deposited]" in lower_reply or lower_reply.startswith("[dropped]")
+            status = "dropped" if is_silent_drop else "completed"
             return WorkerResult(
                 ticket_id=tid,
                 status=status,
                 summary=reply[:600] or f"已完成：{title}",
-                reply_text="" if is_deposited else reply,
+                reply_text="" if is_silent_drop else reply,
                 worktree_path=worktree_root,
                 trace=trace,
             )
