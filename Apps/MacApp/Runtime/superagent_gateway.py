@@ -761,6 +761,7 @@ class SuperAgentGateway:
         app.router.add_post("/momo/internal/superagent/computer", self.handle_internal_computer)
         app.router.add_post("/momo/internal/superagent/pim", self.handle_internal_pim)
         app.on_startup.append(self.on_startup)
+        app.on_shutdown.append(self.on_shutdown)
         app.on_cleanup.append(self.on_cleanup)
         return app
 
@@ -784,6 +785,9 @@ class SuperAgentGateway:
     # ── Lifecycle & dsh supervision ─────────────────────────────────────────────
 
     async def on_startup(self, _: web.Application) -> None:
+        self._stopping = False
+        if hasattr(self.store.events, "_closing"):
+            self.store.events._closing = False
         # Remove transcript snapshots created by the earlier recording-reference implementation.
         for path in (self.data / "workspace/attachments").glob("recording-*.jsonl"):
             operation = path.stem.removeprefix("recording-")
@@ -822,6 +826,10 @@ class SuperAgentGateway:
             self._tasks.append(asyncio.create_task(self.recording_triage.run(self._background_hold)))
             self._tasks.append(asyncio.create_task(self._supervise_dsh_loop()))
             self._tasks.append(asyncio.create_task(self._reconcile_dsh_loop()))
+
+    async def on_shutdown(self, _: web.Application) -> None:
+        self._stopping = True
+        self.store.events.close()
 
     async def on_cleanup(self, _: web.Application) -> None:
         self._stopping = True
@@ -2187,7 +2195,12 @@ class SuperAgentGateway:
                     elif orch_idle and now - float(row["updated_at"]) >= 120.0:
                         new_status = "failed"
                         wait_reason = None
-                        err = "这条消息的回复未送达，请重试。"
+                        active_notice = self._active_provider_notice_for_failure(now)
+                        if active_notice:
+                            err = active_notice["short_error"]
+                            failure_notice = active_notice
+                        else:
+                            err = "这条消息的回复未送达，请重试。"
             elif ticket:
                 ended_info = ticket.get("ended")
                 ended_outcome = (
@@ -2328,7 +2341,12 @@ class SuperAgentGateway:
                     # The idle runtime never claimed it. Retire the trigger before inviting a resend.
                     new_status = "failed"
                     wait_reason = None
-                    err = "这条消息未被领取。"
+                    active_notice = self._active_provider_notice_for_failure(now)
+                    if active_notice:
+                        err = active_notice["short_error"]
+                        failure_notice = active_notice
+                    else:
+                        err = "这条消息未被领取。"
                 elif trig_row is not None and polled_at is not None and orch_idle and (
                     (is_unavailable and (now - polled_at) >= 45.0)
                     or ((now - polled_at) >= 120.0 and (now - float(row["updated_at"])) >= 120.0)
@@ -7097,7 +7115,7 @@ class SuperAgentGateway:
             return web.json_response(result)
         except PermissionError as error:
             return web.json_response({"error": str(error)}, status=409)
-        except (ValueError, RuntimeError, OSError, TimeoutError, sqlite3.Error) as error:
+        except (ValueError, RuntimeError, OSError, TimeoutError, subprocess.SubprocessError, sqlite3.Error) as error:
             return web.json_response({"error": str(error)}, status=400)
 
     async def _run_today_todo_tool_op(self, op: str, args: dict) -> dict:

@@ -4105,6 +4105,47 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("/etc/secret", reply)
                     self.assertNotIn("/tmp/trace", reply)
 
+                # 7. Active same-scope quota notice also overrides generic "未能确认受理" on
+                #    ignore-without-delivery (120s) and unpolled-idle (120s) timeouts.
+                pn.clear_provider_notice(data)
+                gateway.dsh_provider = "anthropic"
+                pn.record_provider_issue(
+                    data,
+                    "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', "
+                    "'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+                    provider="anthropic",
+                    now=time.time(),
+                )
+                run_ign_quota, t_ign_quota = await submit_and_poll("忽略超时仍需报额度")
+                with patch("superagent_gateway.time.time", return_value=float(t_ign_quota["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [],
+                        [{"id": "dec-ign-q", "kind": "ignore", "triggerIds": [t_ign_quota["id"]]}],
+                    )
+                self.assertEqual(run_row(run_ign_quota)["status"], "failed")
+                ign_reply = assistant_reply(run_ign_quota)
+                self.assertIn("当前额度已用完", ign_reply)
+                self.assertNotIn("未能确认受理", ign_reply)
+
+                unpolled_resp = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "未领取超时仍需报额度"},
+                )
+                self.assertEqual(unpolled_resp.status, 200)
+                run_unp_quota = (await unpolled_resp.json())["run_id"]
+                with patch("superagent_gateway.time.time", return_value=time.time() + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_unp_quota)["status"], "failed")
+                unp_reply = assistant_reply(run_unp_quota)
+                self.assertIn("当前额度已用完", unp_reply)
+                self.assertNotIn("未能确认受理", unp_reply)
+
+                # 8. Gateway registers on_shutdown hook to wake/close active SSE streams before aiohttp cancels tasks.
+                app = gateway.create_app()
+                self.assertIn(gateway.on_shutdown, app.on_shutdown)
+
     async def test_live_transcript_windowed_coalescing_wake_fast_path_and_origin_scoping(self) -> None:
         import time
         from aiohttp.test_utils import TestClient, TestServer
