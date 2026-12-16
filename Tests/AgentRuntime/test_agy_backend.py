@@ -310,6 +310,40 @@ def handle_prompt(rid, params):
                 },
                 ensure_ascii=False,
             )
+        elif "THREAD_WINDOW_ECHO" in raw_text:
+            has_window = "[同场对话前序上下文（thread_window" in raw_text
+            has_chunk1 = "CHUNK1_L1_L3_XML" in raw_text
+            has_chunk2 = "CHUNK2_MARKDOWN_BOTH_REPOS" in raw_text
+            has_stale_footer = "STALE_FOOTER_SHOULD_STRIP" in raw_text
+            reply = json.dumps(
+                {
+                    "decision": "reply",
+                    "title": "线程窗口回显",
+                    "reason": "验证同场对话上下文窗口",
+                    "reply_text": f"WINDOW={has_window}|C1={has_chunk1}|C2={has_chunk2}|NO_FOOTER={not has_stale_footer}",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_STREAM_WORKER" in raw_text:
+            reply = json.dumps(
+                {
+                    "decision": "worker",
+                    "title": "流式续航核查",
+                    "reason": "测试同场录音续传给活跃 Worker",
+                    "worker_scope": "WORKER_STREAM_DEMO",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_DROPPED_WORKER" in raw_text:
+            reply = json.dumps(
+                {
+                    "decision": "worker",
+                    "title": "查证后静默结案",
+                    "reason": "测试 Worker [dropped] 静默退场",
+                    "worker_scope": "WORKER_DROPPED_DEMO",
+                },
+                ensure_ascii=False,
+            )
         elif "TRIAGE_SLOW_WORKER" in raw_text:
             reply = json.dumps(
                 {
@@ -338,6 +372,13 @@ def handle_prompt(rid, params):
             }, ensure_ascii=False)
         else:
             reply = json.dumps({"decision": "ignore", "title": "闲聊跳过", "reason": "无实质行动增量"}, ensure_ascii=False)
+    elif "WORKER_STREAM_DEMO" in text:
+        time.sleep(0.35)
+        reply = "初步核查完成，正在整理结论。"
+    elif "同场对话新到达的实时录音补充" in text:
+        reply = f"已吸收实时录音补充（TURN={sess['turn']}）：{'FOLLOWUP_MARKER_99' in text}。"
+    elif "WORKER_DROPPED_DEMO" in text:
+        reply = "[dropped] 已核实线上已修复，无需打扰主人。"
     elif "WORKER_SLOW_HTML_DELIVERABLE" in text:
         time.sleep(0.35)
         cwd = pathlib.Path(sess.get("cwd") or ".")
@@ -579,7 +620,9 @@ for raw in sys.stdin:
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/resume":
         sid = params["sessionId"]
-        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "old-model", "cwd": params.get("cwd", ""), "mcp_servers": list(params.get("mcpServers") or [])})
+        cwd_s = str(params.get("cwd", ""))
+        restored_sys = "主动评估与自主派发规则" if cwd_s.rstrip("/").endswith("/triage") else ""
+        sessions.setdefault(sid, {"turn": 0, "sys": restored_sys, "model": "old-model", "cwd": cwd_s, "mcp_servers": list(params.get("mcpServers") or [])})
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
     elif method == "session/cancel":
         cancelled.add(params.get("sessionId"))
@@ -3220,6 +3263,204 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_meta_val("agy_proactive_session_id"), sid1)
                 self.assertTrue(_meta_val("agy_cached_tickets_json"))
                 self.assertTrue(_meta_val("agy_cached_decisions_json"))
+            finally:
+                await client.close()
+
+    async def test_proactivity_retry_thread_window_worker_streaming_and_prompt_decoupling(self) -> None:
+        from backends.agy.acp_client import AcpRpcError
+        from backends.agy.triage import build_proactive_orchestrator_system_prompt
+
+        # 1. Triage system prompt separates 0-cost background Worker dispatch from Worker-side default silence.
+        triage_prompt = build_proactive_orchestrator_system_prompt(self.data / "agy/bin/momo-cli", has_mcp=True)
+        self.assertIn("打扰成本为 0", triage_prompt)
+        self.assertIn("0–2 次轻量查证", triage_prompt)
+        self.assertNotIn("后台巡检、例行评估或核查期间默认保持静默", triage_prompt)
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=True,
+        )
+        gw._max_proactive_retries = 1
+        gw._proactive_retry_backoffs = (0.05,)
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+
+        with patch("life_pulse.compute_proactive_engagement_feedback", return_value={}), patch(
+            "life_context.build_life_context_pack", return_value={}
+        ):
+            server = TestServer(gw.create_app())
+            client = TestClient(server)
+            await client.start_server()
+            gw.connection["port"] = server.port
+            try:
+                def _insert_trigger(
+                    tid: str,
+                    *,
+                    kind: str = "transcripts",
+                    thread_id: str = "transcript:src-th:s0",
+                    source_id: str = "src-th",
+                    text: str,
+                    polled_at: float | None = None,
+                ) -> int:
+                    with gw.bridge.db:
+                        cur = gw.bridge.db.execute(
+                            """INSERT INTO triggers(id, kind, thread_id, message_id, source_id, title,
+                               actor_id, actor_name, addressed, human, observed, text, at_iso, run_id, polled_at)
+                               VALUES(?, ?, ?, ?, ?, ?, 'recorder', 'MoMo', 0, 0, 1, ?, '2026-12-16T04:00:00Z', NULL, ?)""",
+                            (tid, kind, thread_id, tid, source_id, tid, text, polled_at),
+                        )
+                        return int(cur.lastrowid)
+
+                def _assistant_msgs() -> list[str]:
+                    rows = gw.store.db.execute("SELECT content FROM messages WHERE role='assistant' ORDER BY seq ASC").fetchall()
+                    return [str(r["content"] or "") for r in rows]
+
+                async def _wait_until(pred, timeout: float = 8.0) -> None:
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if pred():
+                            return
+                        await asyncio.sleep(0.05)
+                    self.fail(f"Timed out after {timeout}s waiting for condition")
+
+                # 2. Thread window context injects prior chunks from same thread_id and strips stale ticket footers.
+                _insert_trigger(
+                    "momo:transcript:tw:1",
+                    thread_id="transcript:tw:s0",
+                    source_id="tw",
+                    text="CHUNK1_L1_L3_XML\n[近期相关工单：STALE_FOOTER_SHOULD_STRIP]",
+                    polled_at=time.time() - 60.0,
+                )
+                _insert_trigger(
+                    "momo:transcript:tw:2",
+                    thread_id="transcript:tw:s0",
+                    source_id="tw",
+                    text="CHUNK2_MARKDOWN_BOTH_REPOS",
+                    polled_at=time.time() - 30.0,
+                )
+                _insert_trigger(
+                    "momo:transcript:tw:3",
+                    thread_id="transcript:tw:s0",
+                    source_id="tw",
+                    text="THREAD_WINDOW_ECHO 我来看一下",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any("WINDOW=True|C1=True|C2=True|NO_FOOTER=True" in m for m in _assistant_msgs()))
+                saved_sid = gw._proactive_session_id
+                self.assertTrue(saved_sid)
+                turns_row = gw.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_turns'").fetchone()
+                self.assertEqual(int(turns_row["value"]), 1)
+
+                # 3. Transient -32602 failure before prompt preserves session_id, requeues trigger, and succeeds on retry!
+                orig_ensure = gw._ensure_warm_proactive_client
+                fail_once = {"done": False}
+
+                class _FailSetModelClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        return {"sessionId": sid}
+                    def set_model(self, sid, model_id, **kwargs):
+                        raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                    def close(self):
+                        pass
+
+                def _flaky_ensure(triage_dir):
+                    if not fail_once["done"]:
+                        fail_once["done"] = True
+                        return _FailSetModelClient(), True
+                    return orig_ensure(triage_dir)
+
+                with patch.object(gw, "_ensure_warm_proactive_client", side_effect=_flaky_ensure):
+                    _insert_trigger(
+                        "momo:pulse:retry-ok",
+                        kind="life_signals",
+                        thread_id="pulse:retry",
+                        source_id="",
+                        text="TRIAGE_REPLY 重试后必须成功",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(lambda: any("明天下午三点评审" in m for m in _assistant_msgs()))
+                self.assertEqual(gw._proactive_session_id, saved_sid, "Pre-prompt -32602 must NOT drop persisted session_id")
+
+                # 4. Exhausted retries record a visible `decision='failed'` entry instead of silently disappearing.
+                class _AlwaysFailClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        return {"sessionId": sid}
+                    def set_model(self, sid, model_id, **kwargs):
+                        raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                    def close(self):
+                        pass
+
+                with patch.object(gw, "_ensure_warm_proactive_client", return_value=(_AlwaysFailClient(), True)):
+                    _insert_trigger(
+                        "momo:pulse:retry-exhausted",
+                        kind="life_signals",
+                        thread_id="pulse:fail",
+                        source_id="",
+                        text="TRIAGE_REPLY 持续失败",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(
+                        lambda: any(
+                            d.get("triggerId") == "momo:pulse:retry-exhausted" and d.get("decision") == "failed"
+                            for d in gw._cached_decisions
+                        )
+                    )
+
+                # 5. Streaming transcript chunk on same thread_id attaches directly to active Worker and runs turn 2!
+                _insert_trigger(
+                    "momo:transcript:stream:1",
+                    thread_id="transcript:stream-1:s0",
+                    source_id="stream-1",
+                    text="TRIAGE_STREAM_WORKER 开始调查",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any(w.get("thread_id") == "transcript:stream-1:s0" for w in gw._active_workers.values()))
+
+                _insert_trigger(
+                    "momo:transcript:stream:2",
+                    thread_id="transcript:stream-1:s0",
+                    source_id="stream-1",
+                    text="FOLLOWUP_MARKER_99 刚补充了关键条件",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any("已吸收实时录音补充（TURN=2）：True" in m for m in _assistant_msgs()))
+                self.assertTrue(
+                    any(
+                        d.get("triggerId") == "momo:transcript:stream:2" and d.get("decision") == "attach"
+                        for d in gw._cached_decisions
+                    ),
+                    msg=f"Expected attach decision for streaming follow-up: {gw._cached_decisions[:6]}",
+                )
+
+                # 6. Worker returning `[dropped]` closes silently without spamming chat!
+                msg_count_before = len(_assistant_msgs())
+                _insert_trigger(
+                    "momo:transcript:drop:1",
+                    thread_id="transcript:drop-1:s0",
+                    source_id="drop-1",
+                    text="TRIAGE_DROPPED_WORKER 验证静默退场",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(
+                    lambda: any(
+                        t.get("title") == "查证后静默结案" and (t.get("ended") or {}).get("outcome") == "dropped"
+                        for t in gw._cached_tickets
+                    )
+                )
+                self.assertEqual(len(_assistant_msgs()), msg_count_before)
             finally:
                 await client.close()
 

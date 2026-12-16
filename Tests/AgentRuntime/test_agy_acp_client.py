@@ -34,6 +34,9 @@ cancelled = set()
 perm_counter = 0
 write_lock = threading.Lock()
 pending_perms = {}
+set_model_calls = []
+set_config_calls = []
+transient_model_failures = {}
 
 def emit(obj):
     with write_lock:
@@ -130,7 +133,7 @@ def handle_prompt(rid, params):
         })
         reply = f"PERM_RESULT={'ALLOW' if allowed else 'DENY'}"
     else:
-        reply = f"MODEL={sess.get('model','')}|SYS={sess.get('sys','')}|ECHO={text}"
+        reply = f"MODEL={sess.get('model','')}|SYS={sess.get('sys','')}|SET_MODEL={len(set_model_calls)}|SET_CFG={len(set_config_calls)}|ECHO={text}"
 
     emit({
         "jsonrpc": "2.0",
@@ -187,16 +190,33 @@ for raw in sys.stdin:
         sid = f"sess-{len(sessions) + 1}"
         sys_append = (((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}).get("append", "")
         sessions[sid] = {"cwd": params.get("cwd", ""), "sys": sys_append, "model": "default-model"}
-        emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+        res = {"sessionId": sid}
+        if "PREMATCH_MODEL" in sys_append:
+            sessions[sid]["model"] = "gemini-4-neon-high"
+            res["models"] = {"currentModelId": "gemini-4-neon-high"}
+        emit({"jsonrpc": "2.0", "id": rid, "result": res})
     elif method == "session/set_model":
         sid = params["sessionId"]
-        if params.get("modelId") == "force-fallback-high":
+        mid = params.get("modelId")
+        set_model_calls.append(mid)
+        if mid == "force-fallback-high":
             emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+        elif mid == "flaky-32602-once-high":
+            cnt = transient_model_failures.get(mid, 0) + 1
+            transient_model_failures[mid] = cnt
+            if cnt == 1:
+                emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown model ID: {mid}"}})
+            else:
+                sessions[sid]["model"] = mid
+                emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+        elif mid == "always-32602-high":
+            emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"Unknown model ID: {mid}"}})
         else:
-            sessions[sid]["model"] = params["modelId"]
+            sessions[sid]["model"] = mid
             emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/set_config_option":
         sid = params["sessionId"]
+        set_config_calls.append((params.get("configId"), params.get("value")))
         if params.get("configId") == "model":
             sessions[sid]["model"] = params["value"]
         elif params.get("configId") == "thought_level":
@@ -494,6 +514,36 @@ class AgyAcpClientTests(unittest.TestCase):
             # 4. Unexpected server crash immediately unblocks pending RPC with AcpProcessExitedError.
             with self.assertRaises(AcpProcessExitedError):
                 client.prompt(sid2, "CRASH_NOW", policy=DenyAllPolicy(), timeout=5.0)
+        finally:
+            client.close()
+
+    def test_set_model_retries_transient_32602_without_mangling_model_id_and_skips_prematched(self) -> None:
+        client = self._make_client()
+        try:
+            client.start()
+            # 1. Pre-matched currentModelId in session/new skips redundant session/set_model RPC.
+            sid_pre = client.new_session(
+                cwd=self.worktree,
+                system_prompt_append="PREMATCH_MODEL",
+                model="gemini-4-neon-high",
+            )
+            turn_pre = client.prompt(sid_pre, "check", policy=DenyAllPolicy())
+            self.assertIn("MODEL=gemini-4-neon-high", turn_pre.text)
+            self.assertIn("SET_MODEL=0|SET_CFG=0", turn_pre.text)
+
+            # 2. Transient -32602 retries with exact full model ID (never mangling to bare prefix via set_config_option).
+            client.set_model(sid_pre, "flaky-32602-once-high", retries=2, retry_delay=0.02)
+            turn_retry = client.prompt(sid_pre, "after-retry", policy=DenyAllPolicy())
+            self.assertIn("MODEL=flaky-32602-once-high", turn_retry.text)
+            self.assertIn("SET_MODEL=2|SET_CFG=0", turn_retry.text)
+
+            # 3. Persistent -32602 surfaces exact full model ID error without calling set_config_option.
+            with self.assertRaises(AcpRpcError) as ctx:
+                client.set_model(sid_pre, "always-32602-high", retries=1, retry_delay=0.02)
+            self.assertEqual(ctx.exception.code, -32602)
+            self.assertIn("always-32602-high", str(ctx.exception))
+            turn_after_fail = client.prompt(sid_pre, "after-fail", policy=DenyAllPolicy())
+            self.assertIn("SET_CFG=0", turn_after_fail.text)
         finally:
             client.close()
 
