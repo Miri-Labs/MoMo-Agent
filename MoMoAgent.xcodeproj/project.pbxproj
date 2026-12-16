@@ -34,6 +34,7 @@
 		1474DD59E810250724FAE18C /* ChatVoiceInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 288830A2DA4A983682C468F3 /* ChatVoiceInput.swift */; };
 		14D86D30B1418DC5AEEB8DA7 /* EarphoneAudioRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = 156912EF0B6F93BAB1EA5E02 /* EarphoneAudioRoute.swift */; };
 		14F3DEC39B482FBF3B9BCED0 /* EarphoneCaptureRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAAC2A59F2F9781C5722AB52 /* EarphoneCaptureRuntime.swift */; };
+		15FA426B75F1D6AED02B0FB2 /* DiagnosticsUploadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A6915C7CB4BEA7DADB21178 /* DiagnosticsUploadView.swift */; };
 		1664E78A6EE739778482C38D /* AudioPlaybackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8D906A30A80D92F5C737ABF /* AudioPlaybackController.swift */; };
 		167F0ADBDB800D7F45028741 /* TimelineDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E936551795FF2C6637C957E7 /* TimelineDetailView.swift */; };
 		181BFC91122F1F96BB137220 /* TailnetLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B789574C95F3264A4D2D8F8 /* TailnetLogin.swift */; };
@@ -301,6 +302,7 @@
 		F01EE6B4420364CA5D5B7B77 /* SpeakerFeedbackMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1A0B9FF96FF9091D14BDE4 /* SpeakerFeedbackMenu.swift */; };
 		F052493A49228367E2320940 /* TailscaleKit.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = E2DD611307066A8F65D2427E /* TailscaleKit.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		F136A1C386B4F8997A8F6988 /* MoMoContracts in Frameworks */ = {isa = PBXBuildFile; productRef = 5270FB8B8E1E48F5F0352E6A /* MoMoContracts */; };
+		F1A66186D73F2F62BA140E4B /* DiagnosticsUploadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A6915C7CB4BEA7DADB21178 /* DiagnosticsUploadView.swift */; };
 		F340F502117CF6665CBC3C61 /* ChatHistoryDrawer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA1A9B05D3B4A616946D9D0C /* ChatHistoryDrawer.swift */; };
 		F48982030358E2E9EB242F0D /* WatchRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50D24F658A0279DEC111FEED /* WatchRuntime.swift */; };
 		F4ADCFBC0B7F3AA45B773F4C /* PhoneRemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 752CB1F8A3916ECB4DAD1034 /* PhoneRemoteView.swift */; };
@@ -592,6 +594,7 @@
 		89743E8CDDC2723BD4C81608 /* DesktopScreenStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopScreenStream.swift; sourceTree = "<group>"; };
 		89D15C7BAF1781307C0150E1 /* MacSpeechHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSpeechHost.swift; sourceTree = "<group>"; };
 		8A0E91F96F62B5B6BF61BF55 /* MoMoAgentRemoteUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MoMoAgentRemoteUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		8A6915C7CB4BEA7DADB21178 /* DiagnosticsUploadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsUploadView.swift; sourceTree = "<group>"; };
 		8AC4FF337952EBAC49A2F9E3 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		8B75A6023A3A752C553656C2 /* Beta.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Beta.xcconfig; sourceTree = "<group>"; };
 		8BBE467020E544BEC78A699A /* ArchiveExportController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveExportController.swift; sourceTree = "<group>"; };
@@ -928,6 +931,7 @@
 				E813D1B4605B824B5EE06EC9 /* ClientPageSurface.swift */,
 				5EF63B479F5C20FCDF1411C0 /* ClientTypography.swift */,
 				6749DF51A905689DB16C0F7B /* ComposerSurface.swift */,
+				8A6915C7CB4BEA7DADB21178 /* DiagnosticsUploadView.swift */,
 				6518E8581723EEA1C342129C /* InterestReadingViews.swift */,
 				EE7FFAC058F21C32ED98BE66 /* LifeIllustrationJourney.swift */,
 				D338BBBB6CB4B72817BAAF1B /* LifeIllustrationJourneyMapView.swift */,
@@ -1458,7 +1462,7 @@
 			path = SharedUI;
 			sourceTree = "<group>";
 		};
-		"TEMP_975BA311-9B34-4B60-A489-4A357A19D873" /* Rendering */ = {
+		"TEMP_E6E90712-D4DB-4211-A08F-379D3E97481B" /* Rendering */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -1955,6 +1959,7 @@
 				D88B25D3ABF236E705625153 /* ComposerSurface.swift in Sources */,
 				25662632574A03E89E5F7EFF /* ControlInbox.swift in Sources */,
 				7AD4C9E5F834FF3CE1ED0063 /* DesktopMediaRoute.swift in Sources */,
+				15FA426B75F1D6AED02B0FB2 /* DiagnosticsUploadView.swift in Sources */,
 				14D86D30B1418DC5AEEB8DA7 /* EarphoneAudioRoute.swift in Sources */,
 				691F8E148E0E153D5D967F03 /* EarphoneCaptureLog.swift in Sources */,
 				14F3DEC39B482FBF3B9BCED0 /* EarphoneCaptureRuntime.swift in Sources */,
@@ -2092,6 +2097,7 @@
 				E7CFFDAD37D8ABE38D00054F /* DesktopViews.swift in Sources */,
 				F5C168CA711F65DC8B0ACD7D /* DesktopVoiceprints.swift in Sources */,
 				B080EF745B2F9E48DD390CDD /* DesktopWindowChrome.swift in Sources */,
+				F1A66186D73F2F62BA140E4B /* DiagnosticsUploadView.swift in Sources */,
 				3E110BB3EC71DCF3215DE2FC /* EmbeddedAccessHealth.swift in Sources */,
 				ADCDD850626B8A54D4453030 /* EmbeddedTailnet.swift in Sources */,
 				576F6F68B0E09351942E4EB1 /* EmbeddedTailnetTransport.swift in Sources */,

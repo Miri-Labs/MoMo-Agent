@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Darwin
 import MoMoAgentClient
@@ -394,5 +395,169 @@ extension DesktopModel {
             throw DesktopError.message(String(localized: "模型连接没有完成，请重试。"))
         }
         return account
+    }
+
+    private func macDiagnosticsPayload(note: String) -> DiagnosticsUploadPayload {
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let diag: [String: String] = [
+            "macos_version": ProcessInfo.processInfo.operatingSystemVersionString,
+            "agent_online": String(status?.agentOnline == true),
+            "tunnel_mode": status?.tunnel.mode ?? "unknown",
+            "tunnel_state": status?.tunnel.state ?? "unknown",
+            "tailnet_state": tailnet.state,
+            "paired_devices": String(status?.devices.filter { $0.state == "approved" }.count ?? 0),
+        ]
+        return DiagnosticsUploadPayload(
+            note: note,
+            platform: "macOS",
+            clientVersion: appVersion,
+            clientBuild: appBuild,
+            clientDiagnostics: diag
+        )
+    }
+
+    /// Uploads a redacted diagnostics `.zip` bundle via the live local gateway, falling back
+    /// to invoking `momo_agent.py diagnostics --upload` directly when the daemon is offline.
+    func uploadDiagnostics(note: String) async throws -> DiagnosticsUploadResult {
+        let payload = macDiagnosticsPayload(note: note)
+        if let store = taskStore, status?.agentOnline == true || isAgentOnline {
+            do {
+                return try await store.uploadDiagnostics(payload)
+            } catch {
+                if error is CancellationError { throw error }
+                if case AgentClientError.http(let code, _, let message, _) = error,
+                   (400..<500).contains(code) || code == 502 || code == 503,
+                   let message, !message.isEmpty {
+                    throw DesktopError.message(message)
+                }
+            }
+        }
+        let data = try await runDiagnosticsSubprocess(upload: true, note: note)
+        guard let result = try? JSONDecoder().decode(DiagnosticsUploadResult.self, from: data) else {
+            throw DesktopError.message(String(localized: "诊断上传响应格式异常，请稍后重试。"))
+        }
+        return result
+    }
+
+    /// Exports a redacted diagnostics `.zip` locally and reveals it in Finder.
+    func exportDiagnostics(note: String) async throws -> DiagnosticsExportResult {
+        let payload = macDiagnosticsPayload(note: note)
+        let result: DiagnosticsExportResult
+        if let store = taskStore, status?.agentOnline == true || isAgentOnline {
+            do {
+                result = try await store.exportDiagnostics(payload)
+            } catch {
+                if error is CancellationError { throw error }
+                let data = try await runDiagnosticsSubprocess(upload: false, note: note)
+                guard let decoded = try? JSONDecoder().decode(DiagnosticsExportResult.self, from: data) else {
+                    throw DesktopError.message(String(localized: "导出诊断日志失败，请稍后重试。"))
+                }
+                result = decoded
+            }
+        } else {
+            let data = try await runDiagnosticsSubprocess(upload: false, note: note)
+            guard let decoded = try? JSONDecoder().decode(DiagnosticsExportResult.self, from: data) else {
+                throw DesktopError.message(String(localized: "导出诊断日志失败，请稍后重试。"))
+            }
+            result = decoded
+        }
+        let url = URL(fileURLWithPath: result.path)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+        return result
+    }
+
+    private func runDiagnosticsSubprocess(upload: Bool, note: String) async throws -> Data {
+        try Task.checkCancellation()
+        guard FileManager.default.isExecutableFile(atPath: runtimePython.path) else {
+            throw DesktopError.message(String(localized: "运行环境尚未就绪，请先准备运行环境。"))
+        }
+        let process = Process()
+        process.executableURL = runtimePython
+        let isolation = hasBundledRuntime ? ["-I", "-B"] : []
+        var arguments = isolation + [
+            "-X", "pycache_prefix=" + dataDirectory.appendingPathComponent("runtime/bytecode").path,
+            repository.appendingPathComponent("Apps/MacApp/Runtime/momo_agent.py").path,
+            "diagnostics", "--data-dir", dataDirectory.path, "--platform", "macOS",
+        ]
+        if upload {
+            arguments.append("--upload")
+        }
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNote.isEmpty {
+            arguments += ["--note", String(trimmedNote.prefix(280))]
+        }
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter {
+            ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+             "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+             "MOMO_DIAGNOSTICS_UPLOAD_URL"].contains($0.key)
+        }
+        if let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !appVersion.isEmpty {
+            process.environment?["MOMO_APP_VERSION"] = appVersion
+        }
+        if let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, !appBuild.isEmpty {
+            process.environment?["MOMO_APP_BUILD"] = appBuild
+        }
+        process.currentDirectoryURL = repository
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        defer {
+            try? stdout.fileHandleForReading.close()
+            try? stderr.fileHandleForReading.close()
+        }
+        let duration: TimeInterval = upload ? 45 : 25
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(duration))
+        let watchdog = Task.detached {
+            do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+            stopModelProcess(process)
+        }
+        defer { watchdog.cancel() }
+        let (outData, errData, code) = await withTaskCancellationHandler {
+            await Task.detached {
+                async let outRead: Data = Task.detached {
+                    var buf = Data()
+                    while true {
+                        let chunk = stdout.fileHandleForReading.availableData
+                        if chunk.isEmpty { break }
+                        buf.append(chunk)
+                        if buf.count > 262_144 { stopModelProcess(process); break }
+                    }
+                    return buf
+                }.value
+                async let errRead: Data = Task.detached {
+                    var buf = Data()
+                    while true {
+                        let chunk = stderr.fileHandleForReading.availableData
+                        if chunk.isEmpty { break }
+                        buf.append(chunk)
+                        if buf.count > 65_536 { break }
+                    }
+                    return buf
+                }.value
+                let out = await outRead
+                let err = await errRead
+                process.waitUntilExit()
+                return (out, err, process.terminationStatus)
+            }.value
+        } onCancel: { stopModelProcess(process) }
+        try Task.checkCancellation()
+        guard clock.now < deadline else {
+            throw DesktopError.message(upload ? String(localized: "上传诊断日志超时，请检查网络或先导出本地 ZIP。") : String(localized: "导出诊断日志超时，请重试。"))
+        }
+        guard code == 0 else {
+            let errText = String(data: errData, encoding: .utf8)?
+                .replacingOccurrences(of: "MoMo runtime: ", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw DesktopError.message(errText.isEmpty ? String(localized: "操作未完成，请稍后重试。") : errText)
+        }
+        return outData
     }
 }

@@ -138,7 +138,11 @@ class AccessService:
         stream_read = 300 if method == 'POST' else 45
         long_speech_op = context and path.startswith(('/v1/audio/', '/v1/speech/', '/v1/voiceprints/', '/v1/transcription/'))
         long_connector_op = context and path.startswith('/v1/connectors')
-        total_timeout = 300 if (context and path == '/v1/connectors/sync') else (120 if (long_speech_op or long_connector_op) else 60)
+        long_diagnostics_op = (not context) and path.startswith('/momo/v1/diagnostics/')
+        total_timeout = (
+            300 if (context and path == '/v1/connectors/sync')
+            else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60)
+        )
         timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=total_timeout, sock_connect=10)
         return await self.session.request(method, url, data=body, headers=h, allow_redirects=False, timeout=timeout)
 
@@ -446,6 +450,7 @@ def public_application(service):
               '/momo/v1/briefing/editions',
               '/momo/v1/briefing/edition',
               '/momo/v1/model/quota',
+              '/momo/v1/diagnostics/upload',
               '/context/v1/sources', '/context/v1/source', '/context/v1/memories',
               '/context/v1/summaries', '/context/v1/summaries/lookup',
               '/context/v1/health', '/context/v1/phone-sources', '/context/v1/device-telemetry', '/context/v1/keyboard-diag',
@@ -491,7 +496,19 @@ def public_application(service):
 
 
 async def serve(data, *, native_relay=False):
+    runtime_dir = Path(__file__).resolve().parent.parent / 'Runtime'
+    if str(runtime_dir) not in sys.path:
+        sys.path.insert(0, str(runtime_dir))
+    try:
+        from runtime_logging import configure_runtime_logging
+        access_log = configure_runtime_logging(
+            'momo.access_server',
+            log_path=Path(data) / 'runtime/desktop-access_server.log',
+        )
+    except Exception:
+        access_log = logging.getLogger('momo.access_server')
     service = AccessService(data, native_relay=native_relay)
+    access_log.info('access_server starting port=%d native_relay=%s', service.port, native_relay)
     # A lock prevents a second desktop window/process from taking over the same runtime.
     import fcntl
     lock = open(service.data / 'access/service.lock', 'w')
