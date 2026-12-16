@@ -8,6 +8,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -650,13 +652,33 @@ def _find_unguarded_macos_lazy_text_selection_violations(source: str, rel_path: 
     return violations
 
 
-def _find_unprotected_workflow_xcodebuild_pipes(yaml_text: str, rel_path: str) -> list[str]:
-    """Flag GitHub Actions `run:` blocks that pipe `xcodebuild` without enabling `pipefail`."""
-    violations: list[str] = []
+def _iter_workflow_run_blocks(yaml_text: str) -> list[tuple[int, str, list[str]]]:
+    """Extract `(start_lineno, shell, block_lines)` for every GitHub Actions `run:` block without external YAML deps."""
+    blocks: list[tuple[int, str, list[str]]] = []
     lines = yaml_text.splitlines()
+    step_shell_by_indent: dict[int, str] = {}
     idx = 0
     while idx < len(lines):
         line = lines[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        # Reset tracked step shell when leaving a mapping/step indentation level or starting a new list item.
+        if stripped.startswith("- "):
+            step_shell_by_indent = {k: v for k, v in step_shell_by_indent.items() if k < indent}
+            prop_indent = indent + 2
+        else:
+            step_shell_by_indent = {k: v for k, v in step_shell_by_indent.items() if k <= indent}
+            prop_indent = indent
+
+        m_shell = re.match(r"^\s*(?:-\s+)?shell:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", line)
+        if m_shell:
+            step_shell_by_indent[prop_indent] = m_shell.group(1).strip()
+            idx += 1
+            continue
+
         m_run = re.match(r"^(\s*)(?:-\s+)?run:\s*(\|[+-]?|>[+-]?)?\s*(.*)$", line)
         if not m_run:
             idx += 1
@@ -689,6 +711,34 @@ def _find_unprotected_workflow_xcodebuild_pipes(yaml_text: str, rel_path: str) -
                 block_lines.append(inline_cmd)
             idx += 1
 
+        shell = step_shell_by_indent.get(prop_indent, "")
+        # Also peek ahead within the same step mapping in case `shell:` appears after `run:`.
+        if not shell:
+            peek = idx
+            while peek < len(lines):
+                pl = lines[peek]
+                ps = pl.strip()
+                if not ps or ps.startswith("#"):
+                    peek += 1
+                    continue
+                pindent = len(pl) - len(pl.lstrip(" "))
+                if pindent < prop_indent or (pindent <= base_indent and ps.startswith("- ")):
+                    break
+                if pindent == prop_indent:
+                    m_after_shell = re.match(r"^\s*shell:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", pl)
+                    if m_after_shell:
+                        shell = m_after_shell.group(1).strip()
+                        break
+                peek += 1
+
+        blocks.append((start_lineno, shell, block_lines))
+    return blocks
+
+
+def _find_unprotected_workflow_xcodebuild_pipes(yaml_text: str, rel_path: str) -> list[str]:
+    """Flag GitHub Actions `run:` blocks that pipe `xcodebuild` without enabling `pipefail`."""
+    violations: list[str] = []
+    for start_lineno, _shell, block_lines in _iter_workflow_run_blocks(yaml_text):
         # Rejoin backslash-continued logical commands inside this run block.
         logical_cmds: list[str] = []
         buf = ""
@@ -720,6 +770,203 @@ def _find_unprotected_workflow_xcodebuild_pipes(yaml_text: str, rel_path: str) -
                         f"(masks compile failures as exit 0; enable `set -euo pipefail` or capture log file)"
                     )
                     break
+
+    return violations
+
+
+_CLIENT_PAYLOAD_OBJ_RE = re.compile(
+    r"""(?:\\?"client_payload\\?"|'client_payload'|\bclient_payload)\s*:\s*\{"""
+)
+_GHA_EXPR_RE = re.compile(r"\$\{\{[\s\S]*?\}\}")
+
+
+def _count_object_literal_top_level_entries(text: str, open_brace_idx: int) -> tuple[int, int] | None:
+    """Count top-level comma-separated entries inside `{ ... }` starting at `open_brace_idx`.
+
+    Handles nested `{}`/`[]`, single/double-quoted strings (including backslash-escaped quotes),
+    and `#` comments so jq/JSON `client_payload` objects count accurately across single/multi-line layouts.
+    """
+    if open_brace_idx < 0 or open_brace_idx >= len(text) or text[open_brace_idx] != "{":
+        return None
+    depth = 0
+    bracket_depth = 0
+    entries = 0
+    has_token = False
+    i = open_brace_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        # Inside shell double-quoted strings, jq/JSON often writes `\"key\"`; normalize by skipping escaped quotes cleanly.
+        if ch == "\\" and i + 1 < n and text[i + 1] == '"':
+            if depth == 1 and bracket_depth == 0:
+                has_token = True
+            i += 2
+            while i < n:
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    break
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            if depth == 1 and bracket_depth == 0:
+                has_token = True
+            i += 1
+            while i < n:
+                if text[i] == "\\" and quote == '"' and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "#":
+            nl = text.find("\n", i + 1)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "{":
+            if depth == 1 and bracket_depth == 0:
+                has_token = True
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                if has_token:
+                    entries += 1
+                return entries, i
+        elif ch == "[":
+            if depth == 1 and bracket_depth == 0:
+                has_token = True
+            bracket_depth += 1
+        elif ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+        elif ch == "," and depth == 1 and bracket_depth == 0:
+            if has_token:
+                entries += 1
+                has_token = False
+        elif not ch.isspace() and depth == 1 and bracket_depth == 0:
+            has_token = True
+        i += 1
+    return None
+
+
+def _find_workflow_dispatch_payload_violations(
+    yaml_text: str,
+    rel_path: str,
+    *,
+    max_keys: int = 10,
+) -> list[str]:
+    """Flag GitHub `repository_dispatch` `client_payload` objects exceeding GitHub REST API's 10-property ceiling."""
+    violations: list[str] = []
+    for match in _CLIENT_PAYLOAD_OBJ_RE.finditer(yaml_text):
+        open_brace = match.end() - 1
+        counted = _count_object_literal_top_level_entries(yaml_text, open_brace)
+        if counted is None:
+            continue
+        key_count, _close_idx = counted
+        if key_count > max_keys:
+            lineno = yaml_text.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{rel_path}:{lineno}: repository_dispatch `client_payload` has {key_count} top-level properties "
+                f"(GitHub REST API rejects >{max_keys} with HTTP 422; nest related fields into sub-objects)"
+            )
+    return violations
+
+
+def _is_posix_bash_shell(shell: str) -> bool:
+    norm = (shell or "").strip().lower()
+    if not norm:
+        return True
+    first_token = norm.split()[0]
+    return first_token in {"bash", "sh"}
+
+
+def _import_yaml_safe_loader():
+    """Return a `safe_load(text)` callable using PyYAML or ruamel.yaml, or None if neither is installed."""
+    try:
+        import yaml  # type: ignore[import-not-found]
+
+        return yaml.safe_load
+    except Exception:
+        pass
+    try:
+        from ruamel.yaml import YAML  # type: ignore[import-not-found]
+
+        parser = YAML(typ="safe")
+        return parser.load
+    except Exception:
+        return None
+
+
+def _find_workflow_yaml_and_shell_violations(
+    yaml_text: str,
+    rel_path: str,
+    *,
+    require_yaml: bool = False,
+    use_yaml_parser: bool = True,
+) -> list[str]:
+    """Validate GitHub Actions workflow YAML parseability (via PyYAML/ruamel.yaml) and `bash -n` syntax on shell `run:` steps."""
+    violations: list[str] = []
+    run_steps: list[tuple[str, str, str]] = []
+
+    yaml_load = _import_yaml_safe_loader() if use_yaml_parser else None
+
+    if yaml_load is not None:
+        try:
+            parsed = yaml_load(yaml_text)
+        except Exception as exc:
+            return [f"{rel_path}: invalid YAML syntax: {exc}"]
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("jobs"), dict):
+            return [f"{rel_path}: workflow YAML must decode to a mapping containing `jobs`"]
+        default_shell = ""
+        defaults = parsed.get("defaults")
+        if isinstance(defaults, dict) and isinstance(defaults.get("run"), dict):
+            default_shell = str(defaults["run"].get("shell") or "")
+        for job_id, job in parsed["jobs"].items():
+            if not isinstance(job, dict):
+                continue
+            job_shell = default_shell
+            job_defaults = job.get("defaults")
+            if isinstance(job_defaults, dict) and isinstance(job_defaults.get("run"), dict):
+                job_shell = str(job_defaults["run"].get("shell") or job_shell)
+            steps = job.get("steps")
+            if not isinstance(steps, list):
+                continue
+            for step_idx, step in enumerate(steps, start=1):
+                if not isinstance(step, dict) or "run" not in step or not isinstance(step["run"], str):
+                    continue
+                step_shell = str(step.get("shell") or job_shell)
+                step_name = str(step.get("name") or f"step #{step_idx}")
+                run_steps.append((f"job `{job_id}` / {step_name}", step_shell, step["run"]))
+    else:
+        if require_yaml:
+            return [f"{rel_path}: PyYAML or ruamel.yaml is required for workflow YAML validation"]
+        for start_lineno, step_shell, block_lines in _iter_workflow_run_blocks(yaml_text):
+            run_steps.append((f"line {start_lineno}", step_shell, "\n".join(block_lines)))
+
+    bash_bin = shutil.which("bash")
+    if bash_bin is None:
+        return violations
+
+    for label, step_shell, script in run_steps:
+        if not _is_posix_bash_shell(step_shell):
+            continue
+        sanitized = _GHA_EXPR_RE.sub("__GHA_EXPR__", script)
+        proc = subprocess.run(
+            [bash_bin, "-n"],
+            input=sanitized,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "syntax error").strip().splitlines()[0]
+            violations.append(f"{rel_path} ({label}): shell syntax error (`bash -n`): {err}")
 
     return violations
 
@@ -3449,20 +3696,23 @@ def main() -> int:
     for violation in swift_init_violations:
         FAILURES.append(violation)
 
-    # 45. GitHub Actions workflow shell-safety sweep:
-    #     Any `xcodebuild` command piped through `tail`/`grep`/`tee` must enable `pipefail`.
-    workflow_pipe_violations: list[str] = []
+    # 45. GitHub Actions workflow hygiene sweep (catches release/cron workflow bugs before merge):
+    #     - Any `xcodebuild` command piped through `tail`/`grep`/`tee` must enable `pipefail`.
+    #     - Every `repository_dispatch` `client_payload` must stay within GitHub's 10-property ceiling.
+    #     - Workflow YAML (when PyYAML is installed) and bash `run:` blocks must pass syntax checks.
+    workflow_violations: list[str] = []
     workflows_dir = ROOT / ".github" / "workflows"
     if workflows_dir.is_dir():
-        for wf_file in sorted(workflows_dir.glob("*.yml")):
+        wf_files = sorted(
+            p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+        )
+        for wf_file in wf_files:
             rel_path = wf_file.relative_to(ROOT).as_posix()
-            workflow_pipe_violations.extend(
-                _find_unprotected_workflow_xcodebuild_pipes(
-                    wf_file.read_text(encoding="utf-8"),
-                    rel_path,
-                )
-            )
-    for violation in workflow_pipe_violations:
+            wf_text = wf_file.read_text(encoding="utf-8")
+            workflow_violations.extend(_find_unprotected_workflow_xcodebuild_pipes(wf_text, rel_path))
+            workflow_violations.extend(_find_workflow_dispatch_payload_violations(wf_text, rel_path))
+            workflow_violations.extend(_find_workflow_yaml_and_shell_violations(wf_text, rel_path))
+    for violation in workflow_violations:
         FAILURES.append(violation)
 
     # 40. TailscaleKit iOS WaitPool/watchdog SIGABRT fix, bounded cgo OS thread concurrency,
