@@ -111,7 +111,7 @@ def verify_and_save(data: Path, provider: str, model: str) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "login", "verify", "custom-verified"))
+    parser.add_argument("command", choices=("status", "login", "verify", "custom-verified", "quota"))
     parser.add_argument("--provider", choices=(*_provider_map(), "api"), required=True)
     parser.add_argument("--model", default="")
     parser.add_argument("--flow", choices=("device", "browser"), default="device")
@@ -119,8 +119,11 @@ def main() -> int:
     parser.add_argument("--base-url")
     parser.add_argument("--probe-started", type=float)
     args = parser.parse_args()
-    if (args.provider == "api") != (args.command == "custom-verified") or (args.command == "custom-verified" and not (args.base_url and args.probe_started)):
-        parser.error("custom-verified requires a verified API endpoint")
+    if args.command == "custom-verified":
+        if args.provider != "api" or not (args.base_url and args.probe_started):
+            parser.error("custom-verified requires a verified API endpoint")
+    elif args.provider == "api" and args.command != "quota":
+        parser.error("api provider is only valid for custom-verified or quota")
     data = args.data_dir.expanduser().resolve()
     read_connection(data)
     preserved = {k: os.environ[k] for k in ("MOMO_AGY_BIN", "PYTHONDONTWRITEBYTECODE") if k in os.environ}
@@ -148,6 +151,15 @@ def main() -> int:
             if args.command == "custom-verified":
                 cleared = clear_verified_provider(data, "custom", base_url=args.base_url, probe_started=args.probe_started)
                 result = {"provider": "api", "connected": True, "models": [], "loginAvailable": False, "clearedNoticeID": cleared}
+            elif args.command == "quota":
+                from provider_quota import fetch_active_model_quota
+
+                snap = fetch_active_model_quota(
+                    data,
+                    provider_override="custom" if args.provider == "api" else args.provider,
+                    model_override=args.model or None,
+                )
+                result = snap.to_dict()
             elif args.command == "verify":
                 result = verify_and_save(data, args.provider, args.model)
             else:

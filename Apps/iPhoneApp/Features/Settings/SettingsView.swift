@@ -32,6 +32,11 @@ struct SettingsView: View {
                     PhoneMacConnectionView(agent: remoteAgent, showsDoneButton: false)
                 }
                 if remoteAgent.connection != nil {
+                    if let store = remoteAgent.store {
+                        settingsLink("模型额度", symbol: "chart.bar.xaxis", id: "settings.modelQuota") {
+                            RemoteModelQuotaView(store: store)
+                        }
+                    }
                     settingsLink("连接器", symbol: "link", value: "邮件与飞书", id: "settings.connectors") {
                         PhoneConnectorsView(remoteAgent: remoteAgent)
                     }

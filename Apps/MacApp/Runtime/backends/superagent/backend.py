@@ -158,7 +158,10 @@ class CodexAuthProvider:
                     raise ModelSetupError("Codex 没有完成连接验证，请重试。")
 
     def quota(self) -> QuotaSnapshot | None:
-        return None
+        from provider_quota import fetch_codex_quota
+
+        snap = fetch_codex_quota()
+        return snap if snap.status == "ok" else None
 
 
 class ClaudeAuthProvider:
@@ -264,7 +267,10 @@ class ClaudeAuthProvider:
             raise ModelSetupError("Claude 没有完成连接验证，请重试。")
 
     def quota(self) -> QuotaSnapshot | None:
-        return None
+        from provider_quota import fetch_claude_quota
+
+        snap = fetch_claude_quota()
+        return snap if snap.status == "ok" else None
 
 
 class SuperAgentBackend:

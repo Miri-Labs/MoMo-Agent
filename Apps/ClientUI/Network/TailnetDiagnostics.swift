@@ -235,6 +235,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/momo/v1/briefing/reading": return "interest-reading"
         case "/momo/v1/briefing/editions": return "today-editions"
         case "/momo/v1/briefing/edition": return "today-edition"
+        case "/momo/v1/model/quota": return "model-quota"
         case "/v1/capabilities": return "capabilities"
         case "/pair/identity": return "identity"
         case "/context/v1/audio/chunks": return "audio-upload"

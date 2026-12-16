@@ -2083,6 +2083,11 @@ public final class RemoteTaskStore {
         return try JSONDecoder().decode(Preference.self, from: data).mode
     }
 
+    /// Queries the Mac gateway for the active model provider's quota/balance snapshot.
+    public func fetchModelQuota(refresh: Bool = false) async throws -> ModelQuotaSnapshot {
+        try await client.modelQuota(refresh: refresh)
+    }
+
     public func fetchWorkOverview(limit: Int = 15) async throws -> ConversationWorkOverview {
         guard canContactServer else { throw CancellationError() }
         return try await client.workOverview(limit: limit)

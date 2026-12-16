@@ -128,6 +128,10 @@ final class DesktopModel {
             modelName = modelDrafts[modelProvider] ?? ""
             modelAccount = nil
             modelAccountCheckedAt = nil
+            cancelModelQuotaRefresh()
+            modelQuota = nil
+            modelQuotaError = nil
+            modelQuotaCheckedAt = nil
             lifeIllustrations.invalidateSupport()
             failure = nil
         }
@@ -137,6 +141,12 @@ final class DesktopModel {
     @ObservationIgnored var modelAccountCheckedAt: Date?
     @ObservationIgnored var modelAccountRefreshTask: Task<Void, Never>?
     @ObservationIgnored var modelAccountRefreshID: UUID?
+    var modelQuota: ModelQuotaSnapshot?
+    var loadingModelQuota = false
+    var modelQuotaError: String?
+    @ObservationIgnored var modelQuotaCheckedAt: Date?
+    @ObservationIgnored var modelQuotaRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var modelQuotaRefreshID: UUID?
     var modelConnectionCancelled = false
     var modelLogin: DesktopModelLogin?
     @ObservationIgnored var modelLoginTask: Task<Void, Never>?
@@ -702,7 +712,23 @@ final class DesktopModel {
             try launchAgent()
             UserDefaults.standard.set(true, forKey: resumeKey)
             await refresh()
+            modelQuotaCheckedAt = nil
+            Task { [weak self] in await self?.refreshModelQuota(force: true) }
         } catch { if !modelConnectionCancelled { failure = error.localizedDescription } }
+    }
+
+    func matchesSavedModelProvider(_ provider: DesktopModelProvider) async -> Bool {
+        let file = profileDirectory.appendingPathComponent("config.yaml")
+        let config = await readProfileConfiguration(from: file)
+        let savedRaw = ((config["model"] as? [String: Any])?["provider"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch provider {
+        case .codex: return savedRaw == "openai-codex" || savedRaw == "codex"
+        case .claude: return savedRaw == "anthropic" || savedRaw == "claude"
+        case .agy: return savedRaw == "agy" || savedRaw == "antigravity"
+        case .api: return savedRaw == "custom" || savedRaw == "api" || savedRaw.isEmpty
+        }
     }
 
     private func verifyModel(url: URL) async throws {

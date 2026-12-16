@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import MoMoAgentClient
 
 enum DesktopModelLoginFlow: String { case device, browser }
 
@@ -72,34 +73,12 @@ enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct DesktopModelQuotaBucket: Decodable, Sendable, Equatable, Identifiable {
-    let id: String
-    let name: String
-    let window: String
-    let remainingPercent: Int
-    let resetTime: String
-    let group: String
-
-    enum CodingKeys: String, CodingKey {
-        case id, name, window, group
-        case remainingPercent = "remaining_percent"
-        case resetTime = "reset_time"
-    }
-}
-
-struct DesktopModelQuota: Decodable, Sendable, Equatable {
-    let provider: String
-    let summary: String
-    let exhausted: Bool
-    let buckets: [DesktopModelQuotaBucket]
-}
-
 struct DesktopModelAccount: Decodable, Sendable {
     let provider: DesktopModelProvider
     let connected: Bool
     let models: [String]
     let loginAvailable: Bool
-    let quota: DesktopModelQuota?
+    let quota: ModelQuotaSnapshot?
     var clearedNoticeID: String? = nil
 }
 
@@ -187,6 +166,11 @@ extension DesktopModel {
 
     func applyModelAccount(_ account: DesktopModelAccount, updateSelection: Bool = true) {
         modelAccount = account
+        if let quota = account.quota {
+            modelQuota = quota
+            modelQuotaError = nil
+            modelQuotaCheckedAt = .now
+        }
         if account.provider != .codex || !account.connected {
             lifeIllustrations.invalidateSupport()
         } else {
@@ -196,6 +180,136 @@ extension DesktopModel {
         if modelName.isEmpty || updateSelection && !account.models.contains(modelName) {
             modelName = account.models.first ?? ""
         }
+    }
+
+    func cancelModelQuotaRefresh() {
+        modelQuotaRefreshID = nil
+        modelQuotaRefreshTask?.cancel()
+        modelQuotaRefreshTask = nil
+        loadingModelQuota = false
+    }
+
+    /// Loads the active or selected model provider's quota/balance snapshot.
+    /// Uses the local Mac gateway when online and matching the active config, falling back
+    /// to `model_setup.py quota` when the agent is stopped or inspecting another provider.
+    func refreshModelQuota(force: Bool = false) async {
+        guard isPrepared, busy == nil, modelLogin == nil else { return }
+        if !force, let existing = modelQuotaRefreshTask {
+            await existing.value
+            return
+        }
+        if !force, let checked = modelQuotaCheckedAt, Date.now.timeIntervalSince(checked) < 60, modelQuota != nil {
+            return
+        }
+        if force {
+            cancelModelQuotaRefresh()
+        }
+        let provider = modelProvider
+        let refreshID = UUID()
+        modelQuotaRefreshID = refreshID
+        loadingModelQuota = true
+        modelQuotaError = nil
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if modelQuotaRefreshID == refreshID {
+                    loadingModelQuota = false
+                    modelQuotaRefreshTask = nil
+                    modelQuotaRefreshID = nil
+                }
+            }
+            do {
+                let snapshot: ModelQuotaSnapshot
+                if let store = taskStore, status?.agentOnline == true || isAgentOnline,
+                   await matchesSavedModelProvider(provider) {
+                    do {
+                        snapshot = try await store.fetchModelQuota(refresh: force)
+                    } catch {
+                        if error is CancellationError { throw error }
+                        snapshot = try await modelQuotaCommand(provider: provider)
+                    }
+                } else {
+                    snapshot = try await modelQuotaCommand(provider: provider)
+                }
+                guard provider == modelProvider, modelQuotaRefreshID == refreshID else { return }
+                modelQuota = snapshot
+                modelQuotaError = nil
+                modelQuotaCheckedAt = .now
+            } catch is CancellationError {
+            } catch {
+                if provider == modelProvider, modelQuotaRefreshID == refreshID {
+                    modelQuotaError = error.localizedDescription
+                }
+            }
+        }
+        modelQuotaRefreshTask = task
+        await task.value
+    }
+
+    private func modelQuotaCommand(provider: DesktopModelProvider) async throws -> ModelQuotaSnapshot {
+        try Task.checkCancellation()
+        let process = Process()
+        process.executableURL = runtimePython
+        let isolation = hasBundledRuntime ? ["-I", "-B"] : []
+        var arguments = isolation + [
+            "-X", "pycache_prefix=" + dataDirectory.appendingPathComponent("runtime/bytecode").path,
+            repository.appendingPathComponent("Apps/MacApp/Runtime/model_setup.py").path,
+            "quota", "--provider", provider.rawValue, "--data-dir", dataDirectory.path
+        ]
+        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty {
+            arguments += ["--model", trimmedModel]
+        }
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter {
+            ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+             "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"].contains($0.key)
+        }
+        process.environment?["PATH"] = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        process.currentDirectoryURL = repository
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer { try? output.fileHandleForReading.close() }
+        let clock = ContinuousClock()
+        let duration: TimeInterval = 20
+        let deadline = clock.now.advanced(by: .seconds(duration))
+        let watchdog = Task.detached {
+            do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+            stopModelProcess(process)
+        }
+        defer { watchdog.cancel() }
+        let (data, code) = await withTaskCancellationHandler {
+            await Task.detached {
+                var buffer = Data()
+                while true {
+                    let chunk = output.fileHandleForReading.availableData
+                    if chunk.isEmpty { break }
+                    buffer.append(chunk)
+                    if buffer.count > 262_144 { stopModelProcess(process); break }
+                }
+                process.waitUntilExit()
+                return (buffer, process.terminationStatus)
+            }.value
+        } onCancel: { stopModelProcess(process) }
+        try Task.checkCancellation()
+        guard clock.now < deadline else {
+            throw DesktopError.message(String(localized: "获取额度超时，请稍后重试。"))
+        }
+        let lines = data.split(separator: 10)
+        let payload = lines.last.map { Data($0) } ?? data
+        guard code == 0 else {
+            struct Failure: Decodable { let error: String }
+            let detail = try? JSONDecoder().decode(Failure.self, from: payload)
+            throw DesktopError.message(detail?.error ?? String(localized: "暂时无法获取额度信息，请稍后重试。"))
+        }
+        guard let snapshot = try? JSONDecoder().decode(ModelQuotaSnapshot.self, from: payload) else {
+            throw DesktopError.message(String(localized: "额度响应格式异常，请稍后重试。"))
+        }
+        return snapshot
     }
 
     func modelCommand(_ command: String, provider: DesktopModelProvider, timeout: TimeInterval? = nil, verifiedEndpoint: (url: URL, started: Date)? = nil) async throws -> DesktopModelAccount {
