@@ -34,7 +34,10 @@ log = logging.getLogger("momo.agy_triage")
 
 DEFAULT_PROACTIVE_MODEL = "gemini-4-neon-high"
 DEFAULT_TRIAGE_TIMEOUT = 150.0
-DEFAULT_WORKER_TIMEOUT = 720.0
+# Proactive workers follow SuperAgent / Codex semantics: no arbitrary wall-clock turn cap
+# while ACP activity is still flowing; abort only if the server goes completely silent.
+DEFAULT_WORKER_TIMEOUT: float | None = None
+DEFAULT_WORKER_IDLE_TIMEOUT = 600.0
 WORKER_COLD_START_RETRIES = 2
 WORKER_COLD_START_BACKOFFS: tuple[float, ...] = (3.0, 8.0)
 
@@ -535,7 +538,8 @@ class AgyWorkerRunner:
         mcp_servers: Sequence[dict[str, Any]] = (),
         worktrees_root: Path | None = None,
         model: str = "",
-        timeout: float = DEFAULT_WORKER_TIMEOUT,
+        timeout: float | None = DEFAULT_WORKER_TIMEOUT,
+        idle_timeout: float | None = DEFAULT_WORKER_IDLE_TIMEOUT,
         cold_start_retries: int = WORKER_COLD_START_RETRIES,
         cold_start_backoffs: Sequence[float] = WORKER_COLD_START_BACKOFFS,
     ) -> None:
@@ -547,7 +551,8 @@ class AgyWorkerRunner:
         self._mcp_servers = tuple(mcp_servers)
         self._worktrees_root = Path(worktrees_root) if worktrees_root is not None else (self.data_dir / "agy/worktrees")
         self._explicit_model = model
-        self._timeout = float(timeout)
+        self._timeout: float | None = float(timeout) if timeout is not None else None
+        self._idle_timeout: float | None = float(idle_timeout) if idle_timeout is not None else None
         self._cold_start_retries = max(0, int(cold_start_retries))
         self._cold_start_backoffs = tuple(float(b) for b in cold_start_backoffs) or WORKER_COLD_START_BACKOFFS
 
@@ -698,7 +703,7 @@ class AgyWorkerRunner:
                     time.sleep(backoff)
 
         assert client is not None
-        deadline = time.monotonic() + float(self._timeout)
+        deadline = (time.monotonic() + float(self._timeout)) if self._timeout is not None else None
         try:
             policy = AllowAllPolicy()
             trace.turn_count = 1
@@ -716,6 +721,7 @@ class AgyWorkerRunner:
                     prompt,
                     policy=policy,
                     timeout=self._timeout,
+                    idle_timeout=self._idle_timeout,
                     stop=stop,
                     on_update=_on_update,
                 )
@@ -736,9 +742,11 @@ class AgyWorkerRunner:
                             chunks.append(chunk_text.strip())
                     if not chunks:
                         break
-                    remaining = deadline - time.monotonic()
-                    if remaining < 20.0:
-                        break
+                    remaining: float | None = None
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining < 20.0:
+                            break
                     followup_turns += 1
                     trace.turn_count += 1
                     if on_trace is not None:
@@ -754,7 +762,8 @@ class AgyWorkerRunner:
                         sid,
                         followup_prompt,
                         policy=policy,
-                        timeout=min(remaining, 240.0),
+                        timeout=remaining,
+                        idle_timeout=self._idle_timeout,
                         stop=stop,
                         on_update=_on_update,
                     )
@@ -796,6 +805,7 @@ class AgyWorkerRunner:
 __all__ = [
     "DEFAULT_PROACTIVE_MODEL",
     "DEFAULT_TRIAGE_TIMEOUT",
+    "DEFAULT_WORKER_IDLE_TIMEOUT",
     "DEFAULT_WORKER_TIMEOUT",
     "WORKER_COLD_START_BACKOFFS",
     "WORKER_COLD_START_RETRIES",
