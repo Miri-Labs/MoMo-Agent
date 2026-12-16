@@ -900,6 +900,7 @@ class ContextService:
             store = ContextStore(self.directory)
             try:
                 recording_summary.recover_provider_failures(store, self.data)
+                recording_summary.prune_orphaned_auto_jobs(store)
                 job = recording_summary.next_job(store, provider_blocked=self.background_provider_paused(time.time()))
                 if job:
                     before = (job["state"], job["result"], job["error"])
@@ -1031,12 +1032,6 @@ class ContextService:
                         raise Conflict('Gateway lacks durable memory admission')
                     first = time.time(); deadline = first + guarantee['retention_seconds'] - 60
                     with store.write():
-                        if json.loads(job["input"]).get("manual_requested_at") is None:
-                            admitted = store.db.execute("""SELECT count(*) FROM memory_reviews
-                                WHERE first_attempt>? AND json_extract(input,'$.manual_requested_at') IS NULL""",
-                                (first - 86400,)).fetchone()[0]
-                            if admitted >= memory_review.AUTO_DREAM_RUNS_PER_DAY:
-                                return
                         job = store.db.execute("""UPDATE memory_reviews SET first_attempt=?,replay_before=?
                             WHERE id=? AND state='pending' AND first_attempt IS NULL RETURNING *""",
                             (first, deadline, job['id'])).fetchone()

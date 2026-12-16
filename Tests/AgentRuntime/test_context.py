@@ -151,11 +151,16 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(1000, windows[0]['recorded_at'])
         self.assertEqual(1120, windows[0]['end_at'])
         self.assertEqual(90_000, windows[1]['recorded_at'])
-        job = recording_summary.next_job(self.store)
-        self.assertIsNotNone(job)
-        recording_summary.accept_result(self.store, job, '总结：确认晚上发布安排与告警阈值。')
+        # Auto-background summaries process newest settled windows first, then earlier windows.
+        newest_job = recording_summary.next_job(self.store)
+        self.assertIsNotNone(newest_job)
+        recording_summary.accept_result(self.store, newest_job, '总结：梳理客户反馈与移动端同步体验优化。')
+        older_job = recording_summary.next_job(self.store)
+        self.assertIsNotNone(older_job)
+        recording_summary.accept_result(self.store, older_job, '总结：确认晚上发布安排与告警阈值。')
         refreshed = self.store.list_sources()['items'][0]['windows']
         self.assertEqual('总结：确认晚上发布安排与告警阈值。', refreshed[0]['summary'])
+        self.assertEqual('总结：梳理客户反馈与移动端同步体验优化。', refreshed[1]['summary'])
         page = self.store.read_source(receipt['source_id'], receipt['source_revision'], refreshed[0]['offset'], refreshed[0]['end'] - refreshed[0]['offset'])
         self.assertEqual([spans[0]['text'], spans[1]['text']], [s['text'] for s in page['spans']])
 
