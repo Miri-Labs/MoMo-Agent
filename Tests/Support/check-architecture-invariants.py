@@ -440,6 +440,290 @@ def _find_playback_dsp_safety_violations(
     return violations
 
 
+def _find_swift_private_stored_memberwise_init_violations(source: str, rel_path: str) -> list[str]:
+    """Flag Swift structs whose plain `private var/let` stored properties make the synthesized
+    memberwise `init` inaccessible to callers outside the struct under Swift 6.2 (Xcode 26.6).
+
+    Xcode 27.0+ (Swift 6.3) relaxes memberwise init synthesis when private stored properties have
+    default values, masking errors that break CI Release archives on Xcode 26.6.
+    """
+    stripped = _strip_swift_comments_and_strings(source)
+    violations: list[str] = []
+    struct_re = re.compile(
+        r"\b(?:(?:public|internal|fileprivate|private|open|nonisolated|indirect)\s+)*struct\s+([A-Za-z_]\w*)\b"
+    )
+    prop_wrapper_re = re.compile(r"@\w+(?:\([^)]*\))?\s*$")
+
+    for match in struct_re.finditer(stripped):
+        name = match.group(1)
+        brace_open = stripped.find("{", match.end())
+        if brace_open == -1:
+            continue
+        # Ensure we didn't jump past a semicolon/newline into an unrelated block.
+        header = stripped[match.end():brace_open]
+        if ";" in header:
+            continue
+        depth = 0
+        brace_close = -1
+        for idx in range(brace_open, len(stripped)):
+            ch = stripped[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    brace_close = idx
+                    break
+        if brace_close == -1:
+            continue
+
+        body = stripped[brace_open + 1:brace_close]
+        # Walk direct members at brace depth 0 inside the struct body.
+        has_explicit_init = False
+        private_stored_props: list[str] = []
+        member_depth = 0
+        paren_depth = 0
+        stmt_chars: list[str] = []
+        # Collect direct-level statements delimited by newlines or semicolons at depth 0.
+        direct_lines: list[str] = []
+        for ch in body:
+            if ch == "(":
+                paren_depth += 1
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+            elif ch == "{":
+                if member_depth == 0:
+                    stmt_chars.append("{")
+                member_depth += 1
+            elif ch == "}":
+                member_depth = max(0, member_depth - 1)
+                if member_depth == 0:
+                    stmt_chars.append("}")
+                    direct_lines.append("".join(stmt_chars))
+                    stmt_chars = []
+            elif ch in ("\n", ";") and member_depth == 0 and paren_depth == 0:
+                if stmt_chars:
+                    direct_lines.append("".join(stmt_chars))
+                    stmt_chars = []
+            else:
+                if member_depth == 0:
+                    stmt_chars.append(ch)
+        if stmt_chars:
+            direct_lines.append("".join(stmt_chars))
+
+        prev_attr_only = False
+        for raw_stmt in direct_lines:
+            stmt = raw_stmt.strip()
+            if not stmt:
+                continue
+            if re.match(r"^(?:@\w+(?:\([^)]*\))?\s*)+$", stmt):
+                prev_attr_only = True
+                continue
+            if re.match(
+                r"^(?:(?:@\w+(?:\([^)]*\))?|public|internal|fileprivate|private|open|nonisolated|convenience|required|override)\s+)*init\s*[?!]?\s*(?:<[^>]+>)?\s*\(",
+                stmt,
+            ):
+                has_explicit_init = True
+                prev_attr_only = False
+                continue
+            # Check for plain (non-static, non-property-wrapped) `private var/let` stored property.
+            m_priv = re.match(
+                r"^(?P<prefix>(?:@\w+(?:\([^)]*\))?\s+)*)"
+                r"(?:(?:nonisolated|lazy|weak|unowned)\s+)*"
+                r"private\s+(?:(?:lazy|weak|unowned)\s+)*"
+                r"(var|let)\s+([A-Za-z_]\w*)\b(?P<rest>.*)$",
+                stmt,
+            )
+            if m_priv:
+                prefix = m_priv.group("prefix").strip()
+                decl_kind = m_priv.group(2)  # "var" or "let"
+                prop_name = m_priv.group(3)
+                rest = m_priv.group("rest").strip()
+                is_wrapped = prev_attr_only or bool(prefix and prop_wrapper_re.search(prefix))
+                # Computed property: has `{` without an `=` initializer before `{`.
+                eq_pos = rest.find("=")
+                brace_pos = rest.find("{")
+                is_computed = brace_pos != -1 and (eq_pos == -1 or brace_pos < eq_pos)
+                # Initialized `private let x = ...` is omitted from Swift's synthesized memberwise init.
+                is_initialized_let = decl_kind == "let" and eq_pos != -1 and not is_computed
+                if not is_wrapped and not is_computed and not is_initialized_let:
+                    private_stored_props.append(prop_name)
+            prev_attr_only = False
+
+        if has_explicit_init or not private_stored_props:
+            continue
+
+        # Check if constructed via non-empty `StructName(arg...)` outside the struct's own body.
+        # Empty `StructName()` invokes Swift's default `init()` (when all properties have defaults),
+        # whereas passing any argument invokes the synthesized memberwise `init`, which is `private` in Swift 6.2.
+        outside = stripped[:match.start()] + "\n" + stripped[brace_close + 1:]
+        if re.search(rf"(?<!\.)\b{re.escape(name)}\s*\(\s*[^)\s]", outside):
+            props = ", ".join(private_stored_props)
+            violations.append(
+                f"{rel_path}: struct `{name}` has plain private stored propert(ies) ({props}) "
+                f"without an explicit `init(...)` but is constructed outside its body — Swift 6.2 "
+                f"(Xcode 26.6) synthesizes a `private` memberwise init and fails Release archive"
+            )
+
+    return violations
+
+
+def _find_unguarded_macos_lazy_text_selection_violations(source: str, rel_path: str) -> list[str]:
+    """Flag `.textSelection(.enabled)` reachable on macOS inside any SwiftUI Lazy*Stack/Lazy*Grid.
+
+    On macOS 26, AppKit SelectionOverlay inside a SwiftUI Lazy container can trigger an infinite
+    `invalidateIntrinsicContentSize -> GraphHost.flushTransactions()` RunLoop livelock and
+    unbounded `@autoreleasepool` growth. Guard every such modifier with `#if !os(macOS)` /
+    `#if os(iOS)` (or `#if os(macOS) ... #else ... #endif`).
+    """
+    stripped = _strip_swift_comments_and_strings(source)
+    violations: list[str] = []
+    # Stack entries: (is_macos_branch_active, invert_on_else)
+    if_stack: list[tuple[bool, bool]] = []
+    brace_depth = 0
+    lazy_depths: list[int] = []
+    pending_lazy = False
+    lazy_re = re.compile(r"\bLazy(?:V|H)(?:Stack|Grid)\b")
+
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        s = line.strip()
+        if s.startswith("#if "):
+            cond = s[4:].strip()
+            if re.search(r"!\s*os\s*\(\s*macOS\s*\)", cond) or re.search(
+                r"\bos\s*\(\s*(?:iOS|watchOS|tvOS|visionOS)\s*\)", cond
+            ):
+                if_stack.append((False, True))
+            elif re.search(r"\bos\s*\(\s*macOS\s*\)", cond):
+                if_stack.append((True, True))
+            else:
+                if_stack.append((True, False))
+            continue
+        if s.startswith("#elseif "):
+            cond = s[8:].strip()
+            if if_stack:
+                if_stack.pop()
+            if re.search(r"!\s*os\s*\(\s*macOS\s*\)", cond) or re.search(
+                r"\bos\s*\(\s*(?:iOS|watchOS|tvOS|visionOS)\s*\)", cond
+            ):
+                if_stack.append((False, True))
+            elif re.search(r"\bos\s*\(\s*macOS\s*\)", cond):
+                if_stack.append((True, True))
+            else:
+                if_stack.append((True, False))
+            continue
+        if s.startswith("#else"):
+            if if_stack:
+                active, invert = if_stack.pop()
+                if_stack.append((not active if invert else active, False))
+            continue
+        if s.startswith("#endif"):
+            if if_stack:
+                if_stack.pop()
+            continue
+
+        macos_active = all(active for active, _ in if_stack)
+        if macos_active and lazy_re.search(line):
+            pending_lazy = True
+
+        # Update brace depth character-by-character so same-line `{ ... }` stays exact.
+        for ch in line:
+            if ch == "{":
+                brace_depth += 1
+                if pending_lazy:
+                    lazy_depths.append(brace_depth)
+                    pending_lazy = False
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+                while lazy_depths and brace_depth < lazy_depths[-1]:
+                    lazy_depths.pop()
+
+        if macos_active and lazy_depths and ".textSelection(.enabled)" in line:
+            violations.append(
+                f"{rel_path}:{lineno}: unguarded `.textSelection(.enabled)` inside macOS Lazy container "
+                f"(guard inside `#if !os(macOS)` to prevent macOS 26 SelectionOverlay livelock and memory leak)"
+            )
+
+    return violations
+
+
+def _find_unprotected_workflow_xcodebuild_pipes(yaml_text: str, rel_path: str) -> list[str]:
+    """Flag GitHub Actions `run:` blocks that pipe `xcodebuild` without enabling `pipefail`."""
+    violations: list[str] = []
+    lines = yaml_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        m_run = re.match(r"^(\s*)(?:-\s+)?run:\s*(\|[+-]?|>[+-]?)?\s*(.*)$", line)
+        if not m_run:
+            idx += 1
+            continue
+        base_indent = len(m_run.group(1))
+        block_indicator = m_run.group(2)
+        inline_cmd = m_run.group(3).strip()
+        start_lineno = idx + 1
+        block_lines: list[str] = []
+        if block_indicator:
+            idx += 1
+            content_indent: int | None = None
+            while idx < len(lines):
+                cur = lines[idx]
+                if not cur.strip():
+                    block_lines.append("")
+                    idx += 1
+                    continue
+                cur_indent = len(cur) - len(cur.lstrip(" "))
+                if content_indent is None:
+                    if cur_indent <= base_indent:
+                        break
+                    content_indent = cur_indent
+                if cur_indent < content_indent:
+                    break
+                block_lines.append(cur[content_indent:])
+                idx += 1
+        else:
+            if inline_cmd:
+                block_lines.append(inline_cmd)
+            idx += 1
+
+        # Rejoin backslash-continued logical commands inside this run block.
+        logical_cmds: list[str] = []
+        buf = ""
+        for bl in block_lines:
+            stripped_bl = bl.strip()
+            if not stripped_bl or stripped_bl.startswith("#"):
+                if buf:
+                    logical_cmds.append(buf)
+                    buf = ""
+                continue
+            if stripped_bl.endswith("\\"):
+                buf += " " + stripped_bl[:-1].strip()
+            else:
+                buf = (buf + " " + stripped_bl).strip() if buf else stripped_bl
+                logical_cmds.append(buf)
+                buf = ""
+        if buf:
+            logical_cmds.append(buf)
+
+        pipefail_enabled = False
+        for cmd in logical_cmds:
+            if re.search(r"\bset\s+[^\n]*-o\s+pipefail\b", cmd) or re.search(r"\bset\s+-[A-Za-z]*o\s+pipefail\b", cmd):
+                pipefail_enabled = True
+            # Match a real pipe `|` (not logical OR `||`) after `xcodebuild`.
+            if re.search(r"\bxcodebuild\b", cmd) and re.search(r"(?<!\|)\|(?!\|)", cmd):
+                if not pipefail_enabled:
+                    violations.append(
+                        f"{rel_path}:{start_lineno}: `run:` block pipes `xcodebuild` without `set -o pipefail` "
+                        f"(masks compile failures as exit 0; enable `set -euo pipefail` or capture log file)"
+                    )
+                    break
+
+    return violations
+
+
 _SCHEMA_HELPER_NAME_RE = re.compile(r"^(?:ensure|init)_[a-z0-9_]*_schema$")
 _FENCE_TOKEN_IN_REGEX_RE = re.compile(r"(?:```|`\{3|~\{3|\[`~\]|\[~`\])")
 _MULTILINE_BODY_IN_REGEX_RE = re.compile(r"(?:\\s\\S|\[\\s\\S\]|\.\*\?|\.\+\?|\[\^`\]|\\1)")
@@ -878,6 +1162,359 @@ def _find_core_memory_mcp_schema_violations(source: str) -> list[str]:
         violations.append(
             f"mcp_bridge.py: momo_update_core_memory operations.items.properties.action.enum must be {expected!r}, got {ops_enum!r}"
         )
+    return violations
+
+
+def _strip_c_comments(source: str) -> str:
+    """Replace // and /* ... */ comments with spaces while keeping strings and line numbers intact."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if source.startswith('"""', i):
+            out.append('"""')
+            i += 3
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                if source.startswith('"""', i):
+                    out.append('"""')
+                    i += 3
+                    break
+                out.append(source[i])
+                i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _eval_int_ast(node: ast.AST) -> int | None:
+    """Evaluate simple integer constant / arithmetic AST nodes (e.g. `8 * 1024 * 1024`)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        val = _eval_int_ast(node.operand)
+        return -val if val is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Add, ast.Sub)):
+        left = _eval_int_ast(node.left)
+        right = _eval_int_ast(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Add):
+            return left + right
+        return left - right
+    return None
+
+
+def _extract_str_literal_collection(node: ast.AST) -> set[str] | None:
+    if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+        items: set[str] = set()
+        for elt in node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            items.add(elt.value.lower())
+        return items
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"set", "frozenset", "tuple", "list"}
+        and len(node.args) == 1
+    ):
+        return _extract_str_literal_collection(node.args[0])
+    return None
+
+
+def _find_relay_host_parity_violations(relay_access_py: str, native_relay_swift: str) -> list[str]:
+    """Verify Python RelayTunnel and Swift NativeRelayHost enforce identical header allowlists and limits."""
+    violations: list[str] = []
+    try:
+        py_tree = ast.parse(relay_access_py, filename="relay_access.py")
+    except SyntaxError as exc:
+        return [f"relay_access.py: SyntaxError ({exc})"]
+
+    relay_cls = next(
+        (n for n in py_tree.body if isinstance(n, ast.ClassDef) and n.name == "RelayTunnel"),
+        None,
+    )
+    if relay_cls is None:
+        return ["relay_access.py: missing class RelayTunnel"]
+
+    py_limits: dict[str, int] = {}
+    py_forward: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for child in relay_cls.body:
+        if isinstance(child, ast.Assign):
+            val = _eval_int_ast(child.value)
+            if val is not None:
+                for tgt in child.targets:
+                    if isinstance(tgt, ast.Name):
+                        py_limits[tgt.id] = val
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "forward":
+            py_forward = child
+
+    if py_forward is None:
+        return ["relay_access.py: missing RelayTunnel.forward"]
+
+    py_req_headers: set[str] | None = None
+    py_res_headers: set[str] | None = None
+    for node in ast.walk(py_forward):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "allowed" for t in node.targets
+        ):
+            extracted = _extract_str_literal_collection(node.value)
+            if extracted is not None:
+                py_req_headers = extracted
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "outgoing" for t in node.targets
+        ):
+            if isinstance(node.value, ast.DictComp):
+                for gen in node.value.generators:
+                    for cond in gen.ifs:
+                        if isinstance(cond, ast.Compare) and any(isinstance(op, ast.In) for op in cond.ops):
+                            for comp in cond.comparators:
+                                extracted = _extract_str_literal_collection(comp)
+                                if extracted is not None:
+                                    py_res_headers = extracted
+
+    if py_req_headers is None:
+        violations.append("relay_access.py: could not extract RelayTunnel.forward request header allowlist `allowed`")
+    if py_res_headers is None:
+        violations.append("relay_access.py: could not extract RelayTunnel.forward response header allowlist `outgoing`")
+
+    swift_clean = _strip_c_comments(native_relay_swift)
+
+    def _extract_swift_str_set(ident: str) -> set[str] | None:
+        m = re.search(rf"\bstatic\s+let\s+{re.escape(ident)}\b[^=]*=\s*\[([\s\S]*?)\]", swift_clean)
+        if not m:
+            return None
+        return {s.lower() for s in re.findall(r'"([^"]+)"', m.group(1))}
+
+    def _extract_swift_int(ident: str) -> int | None:
+        m = re.search(rf"\bstatic\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", swift_clean)
+        if not m:
+            return None
+        expr_text = m.group(1).strip().replace("_", "")
+        try:
+            expr_ast = ast.parse(expr_text, mode="eval").body
+        except SyntaxError:
+            return None
+        return _eval_int_ast(expr_ast)
+
+    sw_req_headers = _extract_swift_str_set("allowedRequestHeaders")
+    sw_res_headers = _extract_swift_str_set("allowedResponseHeaders")
+    if sw_req_headers is None:
+        violations.append("NativeRelayHost.swift: missing `static let allowedRequestHeaders`")
+    if sw_res_headers is None:
+        violations.append("NativeRelayHost.swift: missing `static let allowedResponseHeaders`")
+
+    if py_req_headers is not None and sw_req_headers is not None and py_req_headers != sw_req_headers:
+        only_py = sorted(py_req_headers - sw_req_headers)
+        only_sw = sorted(sw_req_headers - py_req_headers)
+        violations.append(
+            f"Relay request header allowlist drift between relay_access.py and NativeRelayHost.swift "
+            f"(only_in_python={only_py}, only_in_swift={only_sw})"
+        )
+    if py_res_headers is not None and sw_res_headers is not None and py_res_headers != sw_res_headers:
+        only_py = sorted(py_res_headers - sw_res_headers)
+        only_sw = sorted(sw_res_headers - py_res_headers)
+        violations.append(
+            f"Relay response header allowlist drift between relay_access.py and NativeRelayHost.swift "
+            f"(only_in_python={only_py}, only_in_swift={only_sw})"
+        )
+
+    for py_name, sw_name in (
+        ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
+        ("MAX_REQUEST_CHUNK_BYTES", "maxRequestChunkBytes"),
+        ("MAX_PENDING_UPLOADS_PER_ROOM", "maxPendingUploadsPerRoom"),
+    ):
+        py_val = py_limits.get(py_name)
+        sw_val = _extract_swift_int(sw_name)
+        if py_val is None or sw_val is None:
+            violations.append(
+                f"Relay limit extraction failed for {py_name}={py_val!r} vs {sw_name}={sw_val!r}"
+            )
+        elif py_val != sw_val:
+            violations.append(
+                f"Relay limit drift: relay_access.py {py_name}={py_val} != NativeRelayHost.swift {sw_name}={sw_val}"
+            )
+
+    return violations
+
+
+def _find_life_pulse_engagement_exhaustiveness_violations(life_pulse_py: str) -> list[str]:
+    """Verify every settled `engagement` tag emitted in `life_pulse.py` is aggregated in feedback summary."""
+    try:
+        tree = ast.parse(life_pulse_py, filename="life_pulse.py")
+    except SyntaxError as exc:
+        return [f"life_pulse.py: SyntaxError ({exc})"]
+
+    funcs = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    producer = funcs.get("compute_proactive_engagement_records")
+    aggregator = funcs.get("compute_proactive_engagement_feedback")
+    if producer is None:
+        return ["life_pulse.py: missing compute_proactive_engagement_records"]
+    if aggregator is None:
+        return ["life_pulse.py: missing compute_proactive_engagement_feedback"]
+
+    def _collect_assigned_strs(expr: ast.AST) -> set[str]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return {expr.value}
+        if isinstance(expr, ast.IfExp):
+            return _collect_assigned_strs(expr.body) | _collect_assigned_strs(expr.orelse)
+        return set()
+
+    emitted: set[str] = set()
+    for node in ast.walk(producer):
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "engagement" for t in node.targets):
+                emitted |= _collect_assigned_strs(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "engagement":
+            if node.value is not None:
+                emitted |= _collect_assigned_strs(node.value)
+
+    settled_tags = sorted(tag for tag in emitted if tag and tag != "pending")
+    if not settled_tags:
+        return ["life_pulse.py: no settled `engagement` tags found in compute_proactive_engagement_records"]
+
+    doc_ids = _collect_docstring_ids(aggregator)
+    handled_strs = {
+        sub.value
+        for sub in ast.walk(aggregator)
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in doc_ids
+    }
+    violations: list[str] = []
+    for tag in settled_tags:
+        if tag not in handled_strs:
+            violations.append(
+                f"life_pulse.py: settled engagement tag '{tag}' emitted by compute_proactive_engagement_records "
+                "is not aggregated in compute_proactive_engagement_feedback"
+            )
+    return violations
+
+
+_TIMESTAMP_CURSOR_IDENT_RE = re.compile(
+    r"\b(?:after_ts|since_ts|before_ts|cursor_ts|watermark_ts|afterTs|sinceTs|beforeTs|cursorTs|watermarkTs)\b"
+)
+_TIMESTAMP_CURSOR_QUERY_KEY_RE = re.compile(
+    r'"(?:after_ts|since_ts|before_ts|cursor_ts|watermark_ts)"'
+)
+_LOSSY_FLOAT_FORMAT_RE = re.compile(r'"%[^"\n]*\.[0-6][fF]"')
+_STRING_FORMAT_CALL_RE = re.compile(r"\bString\s*(?:\(\s*format\s*:|\.format\s*\()")
+
+
+def _find_lossy_float_timestamp_cursor_violations(source: str, rel_path: str) -> list[str]:
+    """Catch lossy <=6-decimal float formatting on Unix-epoch timestamp pagination cursors (Swift & Kotlin)."""
+    cleaned = _strip_c_comments(source)
+    violations: list[str] = []
+    n = len(cleaned)
+    for match in _STRING_FORMAT_CALL_RE.finditer(cleaned):
+        paren_idx = cleaned.find("(", match.start())
+        if paren_idx == -1:
+            continue
+        depth = 0
+        i = paren_idx
+        end_idx = -1
+        while i < n:
+            ch = cleaned[i]
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if cleaned[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if cleaned[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+            i += 1
+        if end_idx == -1:
+            continue
+        call_args = cleaned[paren_idx : end_idx + 1]
+        if not _LOSSY_FLOAT_FORMAT_RE.search(call_args):
+            continue
+        enclosing_prefix = ""
+        back_depth = 0
+        j = match.start() - 1
+        stop_at = max(0, match.start() - 240)
+        in_str = False
+        while j >= stop_at:
+            ch = cleaned[j]
+            if ch == '"' and (j == 0 or cleaned[j - 1] != "\\"):
+                in_str = not in_str
+                j -= 1
+                continue
+            if not in_str:
+                if ch == ")":
+                    back_depth += 1
+                elif ch == "(":
+                    if back_depth == 0:
+                        enclosing_prefix = cleaned[j + 1 : match.start()]
+                        break
+                    back_depth -= 1
+                elif back_depth == 0 and ch in ";{}":
+                    break
+            j -= 1
+        if _TIMESTAMP_CURSOR_IDENT_RE.search(call_args) or _TIMESTAMP_CURSOR_QUERY_KEY_RE.search(enclosing_prefix):
+            line_no = cleaned.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{rel_path}:{line_no}: lossy fixed-decimal float format (<= 6 decimals) on timestamp delta cursor; "
+                "preserve full IEEE-754 precision (e.g. %.9f / unrounded decimal) or use integer microseconds/seq"
+            )
     return violations
 
 
@@ -2778,27 +3415,55 @@ def main() -> int:
         "WatchAudioSession: playback DSP must never alter Watch .default capture mode",
     )
 
-    # 39. macOS 26 SwiftUI SelectionOverlay + LazyVStack livelock & @autoreleasepool memory-leak guard:
-    #     ChatRendererView.plainTranscript uses LazyVStack; every .textSelection(.enabled) inside it
-    #     MUST be guarded with `#if !os(macOS)` so AppKit SelectionOverlay never triggers infinite
-    #     NSTextFieldCell.invalidateIntrinsicContentSize -> GraphHost.flushTransactions() loops.
-    plain_transcript_body = chat_renderer.split("private var plainTranscript: some View {", 1)[1].split(
-        "private func placeNativeChat(", 1
-    )[0]
-    unguarded_text_sel = 0
-    in_not_macos = False
-    for line in plain_transcript_body.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#if !os(macOS)") or stripped.startswith("#if os(iOS)"):
-            in_not_macos = True
-        elif stripped.startswith("#endif") or stripped.startswith("#else"):
-            in_not_macos = False
-        elif ".textSelection(.enabled)" in stripped and not stripped.startswith("//") and not in_not_macos:
-            unguarded_text_sel += 1
-    check(
-        unguarded_text_sel == 0,
-        f"ChatRendererView.swift: plainTranscript must guard all .textSelection(.enabled) inside #if !os(macOS) to prevent macOS 26 LazyVStack SelectionOverlay RunLoop livelock and unbounded @autoreleasepool leak (found {unguarded_text_sel} unguarded)",
-    )
+    # 39. macOS 26 SwiftUI SelectionOverlay + Lazy*Stack/Lazy*Grid livelock & @autoreleasepool memory-leak guard:
+    #     Every `.textSelection(.enabled)` reachable on macOS inside any SwiftUI Lazy container across
+    #     Apps/ClientUI/ and Apps/MacApp/ MUST be guarded with `#if !os(macOS)` / `#if os(iOS)`.
+    lazy_text_sel_violations: list[str] = []
+    for swift_root in (ROOT / "Apps" / "ClientUI", ROOT / "Apps" / "MacApp"):
+        for swift_file in sorted(swift_root.rglob("*.swift")):
+            rel_path = swift_file.relative_to(ROOT).as_posix()
+            lazy_text_sel_violations.extend(
+                _find_unguarded_macos_lazy_text_selection_violations(
+                    swift_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in lazy_text_sel_violations:
+        FAILURES.append(violation)
+
+    # 44. Swift 6.2 / Xcode 26.6 memberwise-init compatibility sweep across Apps/ and Packages/:
+    #     Plain `private var/let` stored properties without an explicit `init(...)` synthesize a `private`
+    #     memberwise init on Xcode 26.6 (Swift 6.2) even when local Xcode 27.0+ accepts default values.
+    swift_init_violations: list[str] = []
+    for swift_root in (ROOT / "Apps", ROOT / "Packages"):
+        for swift_file in sorted(swift_root.rglob("*.swift")):
+            if ".build" in swift_file.parts:
+                continue
+            rel_path = swift_file.relative_to(ROOT).as_posix()
+            swift_init_violations.extend(
+                _find_swift_private_stored_memberwise_init_violations(
+                    swift_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in swift_init_violations:
+        FAILURES.append(violation)
+
+    # 45. GitHub Actions workflow shell-safety sweep:
+    #     Any `xcodebuild` command piped through `tail`/`grep`/`tee` must enable `pipefail`.
+    workflow_pipe_violations: list[str] = []
+    workflows_dir = ROOT / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        for wf_file in sorted(workflows_dir.glob("*.yml")):
+            rel_path = wf_file.relative_to(ROOT).as_posix()
+            workflow_pipe_violations.extend(
+                _find_unprotected_workflow_xcodebuild_pipes(
+                    wf_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in workflow_pipe_violations:
+        FAILURES.append(violation)
 
     # 40. TailscaleKit iOS WaitPool/watchdog SIGABRT fix, bounded cgo OS thread concurrency,
     #     Go crash-output persistence, and iOS background suspension hygiene:
@@ -2827,7 +3492,40 @@ def main() -> int:
         f"TailscaleKit / EmbeddedTailnet: must keep tailscale.com >= v1.106.6 (got v{'.'.join(map(str, ts_ver))}), bounded cgo callback/proxy/DNS concurrency, debug.SetCrashOutput capture, and suspended NWPathMonitor gating",
     )
 
-    # 41. iPhone notification-tap fast catch-up: Pass-1 breakDERP/stale-Relay wake hygiene,
+    # 46. Python RelayTunnel <-> Swift NativeRelayHost wire-protocol parity (headers & body/chunk/upload limits)
+    relay_access_py = read("Apps/MacApp/Access/relay_access.py")
+    native_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    for violation in _find_relay_host_parity_violations(relay_access_py, native_relay_swift):
+        FAILURES.append(f"Relay host parity: {violation}")
+
+    # 47. Life Pulse proactive engagement producer <-> aggregator exhaustiveness guard
+    life_pulse_py = read("Apps/MacApp/Context/life_pulse.py")
+    for violation in _find_life_pulse_engagement_exhaustiveness_violations(life_pulse_py):
+        FAILURES.append(f"Life Pulse engagement exhaustiveness: {violation}")
+
+    # 48. Repo-wide Swift & Kotlin lossy float timestamp-cursor formatting sweep (<=6 decimals breaks delta sync)
+    cursor_format_violations: list[str] = []
+    for client_root, ext in (
+        (ROOT / "Apps", "*.swift"),
+        (ROOT / "Packages", "*.swift"),
+        (ROOT / "Apps" / "AndroidApp" / "app" / "src" / "main", "*.kt"),
+    ):
+        if not client_root.is_dir():
+            continue
+        for src_file in sorted(client_root.rglob(ext)):
+            if ".build" in src_file.parts:
+                continue
+            rel_path = src_file.relative_to(ROOT).as_posix()
+            cursor_format_violations.extend(
+                _find_lossy_float_timestamp_cursor_violations(
+                    src_file.read_text(encoding="utf-8"),
+                    rel_path,
+                )
+            )
+    for violation in cursor_format_violations:
+        FAILURES.append(f"Timestamp cursor precision: {violation}")
+
+    # 49. iPhone notification-tap fast catch-up: Pass-1 breakDERP/stale-Relay wake hygiene,
     #     superseding hung pre-wake snapshots on verified recovery, Relay probe-failure reset,
     #     forced SSE resync after transport resets, and silent-socket foreground watchdog:
     check(
