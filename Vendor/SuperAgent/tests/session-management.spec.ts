@@ -70,7 +70,11 @@ it('classifies WebSocket 1006, stream idle timeout, connection error, and overlo
   expect(transient(new Error('401 Unauthorized: WebSocket closed 1006'))).toBe(false)
   expect(transient({ status: 401, message: 'Unauthorized' })).toBe(false)
   expect(transient({ status: 429, message: 'You exceeded your current quota (insufficient_quota)' })).toBe(false)
+  expect(transient({ status: 429, message: '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)' })).toBe(false)
+  expect(transient({ status: 429, message: 'You have reached your Token Plan usage limit' })).toBe(false)
+  expect(transient({ status: 429, message: '账户余额不足，请充值' })).toBe(false)
   expect(transient({ status: 429, message: 'Too many requests, rate limit' })).toBe(true)
+  expect(transient({ status: 529, message: '当前服务集群负载较高，请稍后重试，感谢您的耐心等待。 (2064)' })).toBe(true)
 
   // Real DSH LlmError stores HTTP status and code inside error.failure.
   expect(transient(new LlmError('Busy', 'RATE_LIMIT', { status: 429 }))).toBe(true)

@@ -3542,6 +3542,23 @@ def main() -> int:
         "Notification-tap chat delivery: must arm Pass-1 breakDERP/stale-Relay wake, supersede hung pre-wake snapshots on recovery with self-confirmation guard, reset Relay on probe failures, and arm silent-socket watchdog",
     )
 
+    # 50. General multi-provider quota/plan-limit classification & honest app-owned chat failure receipts
+    pn_py = read("Apps/MacApp/Runtime/provider_notice.py")
+    sa_dsh_ts = read("Vendor/SuperAgent/src/executor/dsh.ts")
+    check(
+        "def looks_like_provider_issue_line(" in pn_py
+        and "用量|额度|配额|套餐|积分|消费|账单" in pn_py
+        and "looks_like_provider_issue_line(" in gateway_py
+        and "def _format_unaccepted_chat_failure_reply(" in gateway_py
+        and "def _format_ticket_failure_reply(" in gateway_py
+        and "def _active_provider_notice_for_failure(" in gateway_py
+        and "failure_reply = self._format_unaccepted_chat_failure_reply(" in gateway_py
+        and "failure_reply = self._format_ticket_failure_reply(" in gateway_py
+        and "用量|额度|配额|套餐|积分|消费|账单" in sa_dsh_ts
+        and "用量|额度|配额|套餐|积分|消费|账单" in sa_bundle,
+        "provider_notice.py / superagent_gateway.py / Vendor/SuperAgent: must classify multi-provider plan/quota limits generically across Python + DSH and route app-owned failure receipts instead of masking provider/timeout errors as unaccepted requests",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
