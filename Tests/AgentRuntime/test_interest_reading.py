@@ -580,6 +580,14 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertIn("今日简报正文", cur_body["briefing_markdown"])
         self.assertEqual(len(cur_body["reading"]["items"]), 1)
 
+    def test_manual_add_normalizes_optional_replay_key(self) -> None:
+        store = ir.InterestReadingStore(self.data_dir)
+        def add(key: str, now: float) -> str:
+            return store.add_manual_todo("2026-12-02", "life", "Collect parcel", idempotency_key=key, now=now)["id"]
+
+        self.assertEqual(add(" replay ", 1), add("replay", 2))
+        self.assertNotEqual(add("  ", 3), add("  ", 4))
+
     async def test_manual_add_replay_preserves_completion(self) -> None:
         headers = {"Authorization": "Bearer test-secret-key", "Idempotency-Key": "offline-add-17"}
         payload = {"day": "2026-12-02", "category": "life", "title": "Collect parcel"}

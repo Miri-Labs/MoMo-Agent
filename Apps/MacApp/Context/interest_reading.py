@@ -1250,6 +1250,7 @@ class InterestReadingStore:
         clean_day = str(day or logical_today_day(self.data_dir, now=ts)).strip()
         clean_detail = _clean_single_line(detail)[:180]
         clean_due = _clean_single_line(due)[:40]
+        idempotency_key = idempotency_key.strip()
         identity = f"{clean_day}|{cat}|{clean_title}|{ts}"
         if idempotency_key:
             identity = json.dumps([clean_day, cat, clean_title, clean_detail, clean_due, idempotency_key])
@@ -1260,6 +1261,7 @@ class InterestReadingStore:
                 conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute("SELECT * FROM today_todos WHERE id=?", (tid,)).fetchone()
                 if existing is not None:
+                    conn.rollback()
                     return self._serialize_todo_row(existing)
             max_order = conn.execute(
                 "SELECT COALESCE(MAX(sort_order), -1) FROM today_todos WHERE day=? AND category=?",

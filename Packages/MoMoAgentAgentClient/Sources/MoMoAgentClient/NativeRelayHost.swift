@@ -95,7 +95,7 @@ public actor NativeRelayHost {
 
     static let allowedRequestHeaders: Set<String> = [
         "authorization", "content-type", "accept", "last-event-id", "idempotency-key",
-        "range", "x-momo-chunk-meta", "x-momo-filename", "x-momo-device-kind",
+        "range", "x-momo-chunk-meta", "x-momo-filename", "x-momo-device-kind", "x-momo-connection-attempt",
     ]
     static let allowedResponseHeaders: Set<String> = [
         "content-type", "retry-after", "cache-control",
