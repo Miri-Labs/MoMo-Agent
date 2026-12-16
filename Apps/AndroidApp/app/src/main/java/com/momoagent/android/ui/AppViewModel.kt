@@ -255,7 +255,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         createdContext.loadMemories()
                         createdContext.loadLearnedPreferences()
                     }
-                    "chat_feedback" -> createdContext.loadLearnedPreferences()
                     "transcripts" -> createdContext.loadSources()
                 }
             },

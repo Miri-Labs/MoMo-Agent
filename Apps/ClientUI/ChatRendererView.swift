@@ -1194,6 +1194,16 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         ]
     }
 
+    private static func canFeedback(messageID: String, isUser: Bool, in snapshot: ChatRenderSnapshot?) -> Bool {
+        guard !isUser, !messageID.isEmpty, snapshot?.chatFeedbackSupported != false else { return false }
+        guard !messageID.hasPrefix("outgoing-"),
+              !messageID.hasPrefix("local-"),
+              !messageID.hasSuffix(":streaming") else { return false }
+        return snapshot?.messages.contains(where: {
+            $0.id == messageID && $0.role == "assistant" && $0.state == "complete"
+        }) == true
+    }
+
     static func copyTextToPasteboard(_ text: String) {
         #if os(macOS)
         NSPasteboard.general.clearContents()
@@ -1484,12 +1494,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
         pendingMacFeedbackMessageID = nil
         let activeSnapshot = pending?.snapshot ?? sent?.snapshot
-        let canFeedback = !hitIsUser && !hitMessageID.isEmpty
-            && (activeSnapshot?.chatFeedbackSupported != false)
-            && !hitMessageID.hasPrefix("outgoing-")
-            && !hitMessageID.hasPrefix("local-")
-            && !hitMessageID.hasSuffix(":streaming")
-            && (activeSnapshot?.messages.contains(where: { $0.id == hitMessageID && $0.role == "assistant" && $0.state == "complete" }) == true)
+        let canFeedback = Self.canFeedback(messageID: hitMessageID, isUser: hitIsUser, in: activeSnapshot)
         let makeFeedbackMenuItem: () -> NSMenuItem? = { [weak self] in
             guard let self, canFeedback else { return nil }
             let currentReaction = ChatMessageReaction.normalize(activeSnapshot?.messageFeedback[hitMessageID])
@@ -1596,12 +1601,7 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         let messageID = hit.messageID
         let activeSnapshot = pending?.snapshot ?? sent?.snapshot
         let canRegenerate = (activeSnapshot?.canRegenerate == true) && (activeSnapshot?.busy == false) && !hit.isUser && !messageID.isEmpty
-        let canFeedback = !hit.isUser && !messageID.isEmpty
-            && (activeSnapshot?.chatFeedbackSupported != false)
-            && !messageID.hasPrefix("outgoing-")
-            && !messageID.hasPrefix("local-")
-            && !messageID.hasSuffix(":streaming")
-            && (activeSnapshot?.messages.contains(where: { $0.id == messageID && $0.role == "assistant" && $0.state == "complete" }) == true)
+        let canFeedback = Self.canFeedback(messageID: messageID, isUser: hit.isUser, in: activeSnapshot)
         let currentReaction = ChatMessageReaction.normalize(activeSnapshot?.messageFeedback[messageID])
 
         // Pre-warm exact DOM glyph boxes while the user inspects the context menu so tapping "选择文本" activates in <1ms.

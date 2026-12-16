@@ -898,10 +898,11 @@ class ContextService:
                             self.data, now_ts=now, stop=self.stopped
                         )
                         if fb_res.get("status") == "done" and (
-                            fb_res.get("proposals_added") or fb_res.get("rules_updated")
+                            fb_res.get("proposals_added")
+                            or fb_res.get("rules_updated")
+                            or fb_res.get("observing_added")
                         ):
                             self.notify_domain_changed("memories")
-                            self.notify_domain_changed("chat_feedback")
                         elif (
                             not self.stopped.is_set()
                             and fb_res.get("status") == "skipped"
@@ -911,7 +912,6 @@ class ContextService:
                             maint = chat_feedback.run_idle_maintenance(self.data, now_ts=now)
                             if maint.get("revoked") or maint.get("edited") or maint.get("archived"):
                                 self.notify_domain_changed("memories")
-                                self.notify_domain_changed("chat_feedback")
             except Exception as error:
                 logging.error("MoMo memory dispatch transaction failed: %s", type(error).__name__)
             finally:

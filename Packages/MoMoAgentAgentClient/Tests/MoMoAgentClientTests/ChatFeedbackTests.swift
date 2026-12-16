@@ -259,10 +259,10 @@ final class ChatFeedbackTests: XCTestCase {
         XCTAssertEqual(store.choiceStates["assistant-2:card-0"]?.reason, "跨端同步原因")
         XCTAssertEqual(store.feedbackServerTs, 1734169500.25)
 
-        // Second incremental sync passes after_ts query param.
+        // Second incremental sync passes full-precision %.9f after_ts query param.
         await store.refreshConversationFeedbackIncremental()
         let feedbackGet = await wire.lastRequest(matching: "/momo/v1/conversation/feedback", method: "GET")
-        XCTAssertTrue(feedbackGet?.url?.query?.contains("after_ts=1734169500.250000") == true)
+        XCTAssertTrue(feedbackGet?.url?.query?.contains("after_ts=1734169500.250000000") == true)
     }
 
     func testLearnedPreferencesEndpointsEnforceStrictBodyAndIdempotencyKey() async throws {
@@ -577,6 +577,161 @@ final class ChatFeedbackTests: XCTestCase {
         XCTAssertTrue(clearOk)
         XCTAssertNil(store.messageFeedback["assistant-rx-1"])
     }
+
+    func testB2AfterTsPreservesNextUpPrecisionAndInitialPaginationHasZeroDropsOrEmptyPages() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        let t1 = 1765825383.1234567
+        let t2 = t1.nextUp
+        XCTAssertGreaterThan(t2, t1)
+
+        // Queue two chronological pages for initial after_ts == nil catch-up (> limit).
+        await wire.enqueueIncrementalFeedbackPage(
+            messageFeedback: ["asst-p1": "thumbs_up"],
+            clearedMessageIDs: [],
+            choiceStates: [:],
+            serverTs: t1,
+            hasMore: true
+        )
+        await wire.enqueueIncrementalFeedbackPage(
+            messageFeedback: ["asst-p2": "heart"],
+            clearedMessageIDs: [],
+            choiceStates: [:],
+            serverTs: t2,
+            hasMore: false
+        )
+
+        await store.refreshConversationFeedbackIncremental()
+        XCTAssertEqual(store.messageFeedback["asst-p1"], "thumbs_up")
+        XCTAssertEqual(store.messageFeedback["asst-p2"], "heart")
+        XCTAssertEqual(store.feedbackServerTs, t2)
+
+        let getReqs = await wire.allRequests(matching: "/momo/v1/conversation/feedback", method: "GET")
+        XCTAssertEqual(getReqs.count, 2, "Must complete in exactly 2 pages with zero trailing empty RTT")
+        XCTAssertNil(getReqs[0].url?.query, "Initial fetch must omit after_ts")
+        let q1 = getReqs[1].url?.query ?? ""
+        XCTAssertTrue(q1.hasPrefix("after_ts="))
+        let val1 = String(q1.dropFirst("after_ts=".count))
+        XCTAssertNotNil(val1.range(of: #"^\d+(?:\.\d+)?$"#, options: .regularExpression))
+        XCTAssertEqual(Double(val1), t1, "Serialized after_ts must round-trip IEEE-754 t1 without precision loss")
+
+        // Next sync at t2 = nextUp(t1) must serialize a strictly distinct full-precision value.
+        await wire.enqueueIncrementalFeedbackPage(
+            messageFeedback: [:],
+            clearedMessageIDs: [],
+            choiceStates: [:],
+            serverTs: t2,
+            hasMore: false
+        )
+        await store.refreshConversationFeedbackIncremental()
+        let q2 = await wire.lastRequest(matching: "/momo/v1/conversation/feedback", method: "GET")?.url?.query ?? ""
+        let val2 = String(q2.dropFirst("after_ts=".count))
+        XCTAssertEqual(Double(val2), t2)
+        XCTAssertNotEqual(val1, val2, "t1 and nextUp(t1) must never collide under cursor formatting")
+    }
+
+    func testB3DomainNotFound404DoesNotDowngradeChoiceToQuickReplyWhileLegacy404Does() async throws {
+        // 1. Structured domain 404 (Message not found) before capability discovery must roll back, NOT quick-reply.
+        let wireDomain = FeedbackTestWire()
+        let (storeDomain, _, _, _) = try await makeStore(wireDomain)
+        await wireDomain.setNextChoice404Mode(.structuredDomainNotFound)
+        let req = ChatChoiceDecisionRequest(
+            messageID: "missing-msg-1",
+            cardKey: "card-0",
+            cardKind: "decision",
+            disposition: "proceed",
+            selectedLabels: ["推进"],
+            replyText: "帮我推进日程同步",
+            sendReply: true
+        )
+        let domainRes = await storeDomain.respondToChoice(req)
+        XCTAssertNil(domainRes)
+        XCTAssertNil(storeDomain.choiceStates["missing-msg-1:card-0"])
+        let domainMsgPosts = await wireDomain.countRequests(matching: "/momo/v1/conversation/messages", method: "POST")
+        XCTAssertEqual(domainMsgPosts, 0, "Structured domain 404 must NEVER downgrade to quickReply")
+
+        // 2. Unstructured legacy route-missing 404 before capability discovery still downgrades cleanly.
+        let wireLegacy = FeedbackTestWire()
+        let (storeLegacy, _, _, _) = try await makeStore(wireLegacy)
+        await wireLegacy.setSupportsChatFeedback(false)
+        await wireLegacy.setNextChoice404Mode(.unstructuredLegacyRoute)
+        let legacyRes = await storeLegacy.respondToChoice(req)
+        XCTAssertEqual(legacyRes?.ok, true)
+        XCTAssertEqual(storeLegacy.choiceStates["missing-msg-1:card-0"]?.status, "submitted")
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if await wireLegacy.countRequests(matching: "/momo/v1/conversation/messages", method: "POST") >= 1 { break }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        let legacyMsgPosts = await wireLegacy.countRequests(matching: "/momo/v1/conversation/messages", method: "POST")
+        XCTAssertEqual(legacyMsgPosts, 1, "Unstructured legacy 404 before capability check must still downgrade to quickReply")
+
+        // 3. After capability discovery confirms chat_feedback=true, even an unstructured 404 must NOT downgrade.
+        let wireConfirmed = FeedbackTestWire()
+        let (storeConfirmed, _, _, _) = try await makeStore(wireConfirmed)
+        await wireConfirmed.setSupportsChatFeedback(true)
+        await storeConfirmed.catchUpInbox()
+        XCTAssertTrue(storeConfirmed.supportsChatFeedback)
+        await wireConfirmed.setNextChoice404Mode(.unstructuredLegacyRoute)
+        let confirmedRes = await storeConfirmed.respondToChoice(req)
+        XCTAssertNil(confirmedRes)
+        XCTAssertNil(storeConfirmed.choiceStates["missing-msg-1:card-0"])
+        let confirmedMsgPosts = await wireConfirmed.countRequests(matching: "/momo/v1/conversation/messages", method: "POST")
+        XCTAssertEqual(confirmedMsgPosts, 0, "Once chat_feedback capability is confirmed, 404 must not downgrade to quickReply")
+    }
+
+    func testB6LearnedPreferencesThrottlingAndInvalidationDecoupledFromChatFeedback() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        await wire.seedSnapshot(
+            messages: [["id": "assistant-1", "seq": 1, "role": "assistant", "content": "你好", "created_at": 1734169000.0]],
+            hasMore: false
+        )
+
+        // First fetch hits wire; repeated fetch within minimumInterval returns cached value (0 extra RTTs).
+        _ = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        _ = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        var prefCount = await wire.countRequests(matching: "/momo/v1/memories/learned-preferences", method: "GET")
+        XCTAssertEqual(prefCount, 1)
+
+        // SSE resource.changed("chat_feedback") must NOT invalidate learnedPreferences cache.
+        await wire.enqueueDomainEvent(resource: "chat_feedback")
+        store.foreground()
+        for _ in 0..<60 {
+            if await wire.countRequests(matching: "/momo/v1/conversation/feedback", method: "GET") >= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        store.background()
+        _ = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        prefCount = await wire.countRequests(matching: "/momo/v1/memories/learned-preferences", method: "GET")
+        XCTAssertEqual(prefCount, 1, "chat_feedback SSE must never bust learned-preferences cache")
+
+        // SSE resource.changed("memories") DOES invalidate cache so next fetch refreshes immediately.
+        var invalidated: [ConversationDomainResource] = []
+        store.onResourceInvalidated = { invalidated.append($0) }
+        await wire.enqueueDomainEvent(resource: "memories")
+        store.foreground()
+        for _ in 0..<60 {
+            if invalidated.contains(.memories) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        store.background()
+        _ = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        prefCount = await wire.countRequests(matching: "/momo/v1/memories/learned-preferences", method: "GET")
+        XCTAssertEqual(prefCount, 2, "memories SSE must invalidate learned-preferences cache")
+
+        // Explicit edit mutation also invalidates cache.
+        _ = try await store.editLearnedPreference(ruleID: "rule_1", ruleText: "简洁回复")
+        _ = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        prefCount = await wire.countRequests(matching: "/momo/v1/memories/learned-preferences", method: "GET")
+        XCTAssertEqual(prefCount, 3)
+    }
+}
+
+private enum Choice404Mode {
+    case none
+    case structuredDomainNotFound
+    case unstructuredLegacyRoute
 }
 
 private actor FeedbackTestWire: AgentTransport {
@@ -595,15 +750,33 @@ private actor FeedbackTestWire: AgentTransport {
     private var incrementalCleared: [String] = []
     private var incrementalChoices: [String: [String: Any]] = [:]
     private var incrementalServerTs: Double = 1734169400.0
+    private var incrementalPageQueue: [[String: Any]] = []
     private var pendingDomainResources: [String] = []
     private var failNextFeedback = false
     private var failNextChoice = false
+    private var nextChoice404Mode: Choice404Mode = .none
 
     func configure(_ value: AgentConnection) { connection = value }
     func setFailNextFeedback(_ flag: Bool) { failNextFeedback = flag }
     func setFailNextChoice(_ flag: Bool) { failNextChoice = flag }
+    func setNextChoice404Mode(_ mode: Choice404Mode) { nextChoice404Mode = mode }
     func setSupportsChatFeedback(_ flag: Bool) { supportsChatFeedback = flag }
     func enqueueDomainEvent(resource: String) { pendingDomainResources.append(resource) }
+    func enqueueIncrementalFeedbackPage(
+        messageFeedback: [String: String],
+        clearedMessageIDs: [String],
+        choiceStates: [String: [String: Any]],
+        serverTs: Double,
+        hasMore: Bool
+    ) {
+        incrementalPageQueue.append([
+            "message_feedback": messageFeedback,
+            "cleared_message_ids": clearedMessageIDs,
+            "choice_states": choiceStates,
+            "server_ts": serverTs,
+            "has_more": hasMore
+        ])
+    }
 
     func seedSnapshot(
         messages: [[String: Any]],
@@ -643,6 +816,10 @@ private actor FeedbackTestWire: AgentTransport {
 
     func lastRequest(matching path: String, method: String) -> URLRequest? {
         recordedRequests.last { $0.url?.path == path && ($0.httpMethod ?? "GET") == method }
+    }
+
+    func allRequests(matching path: String, method: String) -> [URLRequest] {
+        recordedRequests.filter { $0.url?.path == path && ($0.httpMethod ?? "GET") == method }
     }
 
     func countRequests(matching path: String, method: String) -> Int {
@@ -752,11 +929,16 @@ private actor FeedbackTestWire: AgentTransport {
         }
 
         if method == "GET", path == "/momo/v1/conversation/feedback" {
+            if !incrementalPageQueue.isEmpty {
+                let page = incrementalPageQueue.removeFirst()
+                return makeJSONStream(status: 200, body: page)
+            }
             return makeJSONStream(status: 200, body: [
                 "message_feedback": incrementalFeedback,
                 "cleared_message_ids": incrementalCleared,
                 "choice_states": incrementalChoices,
-                "server_ts": incrementalServerTs
+                "server_ts": incrementalServerTs,
+                "has_more": false
             ])
         }
 
@@ -778,6 +960,18 @@ private actor FeedbackTestWire: AgentTransport {
         }
 
         if method == "POST", path == "/momo/v1/conversation/choices/respond" {
+            if nextChoice404Mode == .structuredDomainNotFound {
+                nextChoice404Mode = .none
+                return makeJSONStream(status: 404, body: ["error": ["code": "not_found", "message": "Message not found"]])
+            }
+            if nextChoice404Mode == .unstructuredLegacyRoute {
+                nextChoice404Mode = .none
+                let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                    continuation.yield(Data("404: Not Found".utf8))
+                    continuation.finish()
+                }
+                return AgentByteStream(status: 404, contentType: "text/plain", chunks: chunks)
+            }
             if failNextChoice {
                 failNextChoice = false
                 return makeJSONStream(status: 500, body: ["error": ["code": "boom", "message": "failed"]])

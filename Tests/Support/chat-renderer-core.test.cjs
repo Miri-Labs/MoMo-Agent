@@ -697,4 +697,44 @@ test('collectBubbleRegions reports tapback chipRect and setBubbleHidden hides bo
   assert.equal(visibleChip.getAttribute('data-context-hidden'), null,
     'setBubbleHidden(false) must restore both .prose and sibling .momo-tapback-chip');
 });
+
+test('NB2: multi-message assistant turns preserve per-part messageID, messageState, and reaction attribution', () => {
+  const result = core.turns([
+    {
+      id: 'm1',
+      turnID: 'run-42',
+      role: 'assistant',
+      state: 'complete',
+      reaction: 'thumbs_up',
+      blocks: [{ id: 'm1:t', type: 'text', text: '正在帮你查明天的日程…' }]
+    },
+    {
+      id: 'm2',
+      turnID: 'run-42',
+      role: 'assistant',
+      state: 'complete',
+      reaction: null,
+      blocks: [{ id: 'm2:t', type: 'text', text: '明天 17:00 有产品评审。' }]
+    }
+  ]);
+  assert.equal(result.length, 1, 'Same turnID merges into one assistant turn');
+  assert.equal(result[0].parts.length, 2, 'Both interim m1 and final m2 remain distinct prose parts');
+  assert.equal(result[0].parts[0].messageID, 'm1');
+  assert.equal(result[0].parts[0].messageState, 'complete');
+  assert.equal(result[0].parts[0].reaction, 'thumbs_up', 'm1 reaction must survive after m2 lands');
+  assert.equal(result[0].parts[1].messageID, 'm2');
+  assert.equal(result[0].parts[1].messageState, 'complete');
+  assert.equal(result[0].parts[1].reaction, null);
+
+  // Also verify chat.js binds piece.node.dataset.messageId to part.messageID (not turn.messageID)
+  // and toggles .has-pill-composer for older Android WebViews (NB5).
+  const chatJS = fs.readFileSync(path.join(web, 'chat.js'), 'utf8');
+  const chatCSS = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+  assert.ok(chatJS.includes('const partMessageID = String(part.messageID || turn.messageID || \'\');'));
+  assert.ok(chatJS.includes('piece.node.dataset.messageId = partMessageID;'));
+  assert.ok(chatJS.includes('view.feedbackPieces = feedbackPieces;'));
+  assert.ok(chatJS.includes('syncPillComposerClasses(card)'));
+  assert.ok(chatCSS.includes('.assistant-bubble-wrap.has-pill-composer {'));
+  assert.ok(chatCSS.includes('.assistant .prose.has-pill-composer { width: 100%; }'));
+});
 console.log(`${passed} renderer core tests passed`);

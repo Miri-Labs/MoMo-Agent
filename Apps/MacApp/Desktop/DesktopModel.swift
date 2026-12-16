@@ -181,7 +181,8 @@ final class DesktopModel {
                         self.learnedPreferencesRefreshToken &+= 1
                         await self.loadContext(silent: true)
                     case .chatFeedback:
-                        self.learnedPreferencesRefreshToken &+= 1
+                        // Reaction/choice sync is handled incrementally inside RemoteTaskStore.
+                        break
                     case .today:
                         self.interestReading.markStale()
                         if self.selection == "today" {

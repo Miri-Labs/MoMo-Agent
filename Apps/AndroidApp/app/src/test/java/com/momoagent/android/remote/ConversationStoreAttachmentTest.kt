@@ -325,4 +325,205 @@ class ConversationStoreAttachmentTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun domain404NeverPermanentlyDisablesChatFeedbackWhileLegacy404BeforeDiscoveryDowngrades() = runBlocking {
+        // 1. After snapshot proves feedback_server_ts != null, domain 404 on feedback & choice must roll back
+        //    WITHOUT latching chatFeedbackSupported = false or triggering sendQuickReply.
+        val quickReplies = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody(
+                    """
+                    {
+                      "conversation_id": "c1",
+                      "cursor": 1,
+                      "feedback_server_ts": 1734169100.0,
+                      "messages": {
+                        "data": [{"id": "m1", "seq": 1, "role": "assistant", "content": "hi", "created_at": 1796966100.0}],
+                        "next_cursor": 1,
+                        "has_more": false
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                "/momo/v1/conversation/feedback" -> {
+                    val body = request.body.readUtf8()
+                    if (body.contains("\"missing-id\"")) {
+                        MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Message not found"}}""")
+                    } else {
+                        MockResponse().setBody("""{"ok":true,"changed":true,"message_id":"m1","reaction":"thumbs_up","updated_at":1734169200.0}""")
+                    }
+                }
+                "/momo/v1/conversation/choices/respond" ->
+                    MockResponse().setResponseCode(404).setBody("""{"error":{"code":"not_found","message":"Message not found"}}""")
+                "/momo/v1/conversation/messages" -> {
+                    quickReplies.incrementAndGet()
+                    MockResponse().setBody("""{"run_id":"run_legacy","status":"queued"}""")
+                }
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.start()
+            val loaded = withTimeout(5_000) { store.state.first { !it.loading && it.chatFeedbackSupported } }
+            assertTrue(loaded.chatFeedbackSupported)
+
+            val epoch1 = loaded.feedbackSyncEpoch
+            store.setMessageFeedback("missing-id", "thumbs_up")
+            val afterFb404 = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epoch1 } }
+            assertTrue("Domain 404 must NEVER lock chatFeedbackSupported=false", afterFb404.chatFeedbackSupported)
+            assertEquals(null, afterFb404.messageFeedback["missing-id"])
+
+            val epoch2 = afterFb404.feedbackSyncEpoch
+            store.respondToChoice(
+                com.momoagent.android.data.ChoiceRespondBody(
+                    operationID = "op-ch-404",
+                    messageID = "missing-id",
+                    cardKey = "card-0",
+                    cardKind = "decision",
+                    disposition = "proceed",
+                    replyText = "推进",
+                    sendReply = true,
+                ),
+            )
+            val afterChoice404 = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epoch2 } }
+            assertTrue("Domain 404 on choice must keep chatFeedbackSupported=true", afterChoice404.chatFeedbackSupported)
+            assertEquals("Domain 404 must not downgrade to sendQuickReply", 0, quickReplies.get())
+
+            // Subsequent valid reaction still succeeds (not permanently disabled!).
+            val epoch3 = afterChoice404.feedbackSyncEpoch
+            store.setMessageFeedback("m1", "thumbs_up")
+            val afterValid = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epoch3 } }
+            assertEquals("thumbs_up", afterValid.messageFeedback["m1"])
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+
+        // 2. Before capability discovery, unstructured legacy 404 DOES downgrade proceed+sendReply to quick reply.
+        val legacyQuickReplies = java.util.concurrent.atomic.AtomicInteger(0)
+        val legacyServer = MockWebServer()
+        legacyServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/choices/respond" -> MockResponse().setResponseCode(404).setBody("404: Not Found")
+                "/momo/v1/conversation/messages" -> {
+                    legacyQuickReplies.incrementAndGet()
+                    MockResponse().setBody("""{"run_id":"run_legacy_2","status":"queued"}""")
+                }
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        legacyServer.start()
+        val dispatcher2 = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope2 = CoroutineScope(SupervisorJob() + dispatcher2)
+        try {
+            val base = legacyServer.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope2, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            val epoch0 = store.state.value.feedbackSyncEpoch
+            store.respondToChoice(
+                com.momoagent.android.data.ChoiceRespondBody(
+                    operationID = "op-legacy-404",
+                    messageID = "m1",
+                    cardKey = "card-0",
+                    cardKind = "decision",
+                    disposition = "proceed",
+                    replyText = "旧服务端推进",
+                    sendReply = true,
+                ),
+            )
+            val settled = withTimeout(5_000) { store.state.first { it.feedbackSyncEpoch > epoch0 } }
+            assertTrue(!settled.chatFeedbackSupported)
+            withTimeout(5_000) {
+                while (legacyQuickReplies.get() < 1) {
+                    kotlinx.coroutines.delay(20)
+                }
+            }
+            assertEquals(1, legacyQuickReplies.get())
+        } finally {
+            scope2.cancel()
+            dispatcher2.close()
+            legacyServer.shutdown()
+        }
+    }
+
+    @Test
+    fun initialFeedbackPaginationOverLimitPreservesAllRowsWithoutEmptyTrailingRtt() = runBlocking {
+        val feedbackCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val sseEventSent = java.util.concurrent.atomic.AtomicBoolean(false)
+        val t1 = 1765825383.1234567
+        val t2 = Math.nextUp(t1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/momo/v1/conversation/snapshot") -> MockResponse().setBody(
+                        """{"conversation_id":"c1","cursor":1,"messages":{"data":[],"next_cursor":1,"has_more":false}}""",
+                    )
+                    path.startsWith("/momo/v1/capabilities") -> MockResponse().setBody(
+                        """{"features":{"chat_feedback":true}}""",
+                    )
+                    path.startsWith("/momo/v1/conversation/subscribe") -> {
+                        val body = if (sseEventSent.compareAndSet(false, true)) {
+                            "data: {\"conversation_id\":\"c1\",\"kind\":\"ready\",\"head_cursor\":1}\n\n" +
+                                "event: resource.changed\ndata: {\"conversation_id\":\"c1\",\"kind\":\"resource.changed\",\"resource\":\"chat_feedback\"}\n\n"
+                        } else {
+                            "data: {\"conversation_id\":\"c1\",\"kind\":\"ready\",\"head_cursor\":1}\n\n"
+                        }
+                        MockResponse()
+                            .setHeader("Content-Type", "text/event-stream")
+                            .setBody(body)
+                    }
+                    path.startsWith("/momo/v1/conversation/feedback") -> {
+                        val n = feedbackCalls.incrementAndGet()
+                        if (n == 1) {
+                            MockResponse().setBody(
+                                """{"message_feedback":{"m1":"thumbs_up"},"cleared_message_ids":[],"choice_states":{},"server_ts":$t1,"has_more":true}""",
+                            )
+                        } else {
+                            assertTrue(path.contains("after_ts="))
+                            val sentTs = path.substringAfter("after_ts=").toDouble()
+                            assertEquals(t1, sentTs, 0.0)
+                            MockResponse().setBody(
+                                """{"message_feedback":{"m2":"spark"},"cleared_message_ids":[],"choice_states":{},"server_ts":$t2,"has_more":false}""",
+                            )
+                        }
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.start()
+            val synced = withTimeout(5_000) {
+                store.state.first { it.messageFeedback["m1"] == "thumbs_up" && it.messageFeedback["m2"] == "spark" }
+            }
+            assertEquals("thumbs_up", synced.messageFeedback["m1"])
+            assertEquals("spark", synced.messageFeedback["m2"])
+            assertEquals("Must paginate in exactly 2 RTTs with zero empty trailing page", 2, feedbackCalls.get())
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
 }

@@ -159,14 +159,34 @@ def sanitize_notebook_slug(raw: str) -> str:
     return "/".join(sanitized)
 
 
+_HELD_FILE_LOCKS = threading.local()
+
+
 @contextmanager
 def _file_lock(path: Path):
+    """Process-wide exclusive flock with same-thread reentrancy for outer `.notebooks.lock` scopes."""
+    key = str(path.resolve())
+    held: dict[str, int] | None = getattr(_HELD_FILE_LOCKS, "counts", None)
+    if held is None:
+        held = {}
+        _HELD_FILE_LOCKS.counts = held
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held.pop(key, None)
     finally:
         os.close(fd)
 
@@ -1104,6 +1124,12 @@ class MoMoMemory:
             "content": text,
             "characters": len(text),
         }
+
+    @contextmanager
+    def notebook_lock(self):
+        """Acquire `.notebooks.lock` (reentrant on the same thread) before dual-store SQLite+Markdown writes."""
+        with _file_lock(self.memories_dir / ".notebooks.lock"):
+            yield
 
     @_notebook_mutation
     def read_modify_write_notebook(

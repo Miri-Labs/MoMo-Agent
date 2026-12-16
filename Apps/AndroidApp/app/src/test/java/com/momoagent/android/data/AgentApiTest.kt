@@ -198,7 +198,38 @@ class AgentApiTest {
         assertEquals(listOf("assistant-1"), sync.clearedMessageIDs)
         assertEquals("thumbs_up", sync.messageFeedback["assistant-2"])
         val syncReq = server.takeRequest(2, TimeUnit.SECONDS)!!
-        assertEquals("/momo/v1/conversation/feedback?after_ts=1734169200.000000", syncReq.path)
+        assertEquals("/momo/v1/conversation/feedback?after_ts=1734169200.000000000", syncReq.path)
+
+        // B2: IEEE-754 float64 precision around 1.76e9 — t1 and nextUp(t1) produce distinct lossless query params.
+        val t1 = 1765825383.1234567
+        val t2 = Math.nextUp(t1)
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"message_feedback":{},"cleared_message_ids":[],"choice_states":{},"server_ts":$t2,"has_more":false}"""),
+        )
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"message_feedback":{},"cleared_message_ids":[],"choice_states":{},"server_ts":$t2,"has_more":false}"""),
+        )
+        api.fetchConversationFeedback(connection(), "credential", afterTs = t1)
+        api.fetchConversationFeedback(connection(), "credential", afterTs = t2)
+        val req1 = server.takeRequest(2, TimeUnit.SECONDS)!!
+        val req2 = server.takeRequest(2, TimeUnit.SECONDS)!!
+        val q1 = req1.path!!.substringAfter("after_ts=")
+        val q2 = req2.path!!.substringAfter("after_ts=")
+        assertTrue(Regex("^\\d+(?:\\.\\d+)?$").matches(q1))
+        assertTrue(Regex("^\\d+(?:\\.\\d+)?$").matches(q2))
+        assertEquals(t1, q1.toDouble(), 0.0)
+        assertEquals(t2, q2.toDouble(), 0.0)
+        assertTrue(q1 != q2)
+
+        // B3: AgentHttpException distinguishes structured domain not_found 404 from unstructured legacy 404.
+        val domain404 = AgentHttpException(404, """{"error":{"code":"not_found","message":"Message not found"}}""")
+        assertTrue(domain404.isDomainNotFound)
+        val legacy404 = AgentHttpException(404, "404: Not Found")
+        assertTrue(!legacy404.isDomainNotFound)
 
         server.enqueue(
             MockResponse()

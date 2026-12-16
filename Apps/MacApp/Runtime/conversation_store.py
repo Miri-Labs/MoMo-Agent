@@ -19,6 +19,7 @@ from momo_choices_parser import (
     CONFIRM_PREFIX_LITERAL as _CONFIRM_PREFIX_LITERAL,
     HOST_GRANT_TOKEN_RE as _HOST_GRANT_TOKEN_RE,
     RAW_GRANT_TAG_RE as _RAW_GRANT_TAG_RE,
+    SUPPORTED_MESSAGE_REACTIONS,
     extract_momo_choices_blocks as _parse_momo_choices_blocks,
     is_action_confirm_card_key as _is_action_confirm_card_key,
     is_action_confirm_text as _is_action_confirm_text,
@@ -94,7 +95,6 @@ _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FEEDBACK_CONTEXT_MAX_CHARS = 400
 _FEEDBACK_SINCE_DEFAULT_LIMIT = 500
 _FEEDBACK_SINCE_MAX_LIMIT = 1000
-SUPPORTED_MESSAGE_REACTIONS = frozenset({"thumbs_up", "heart", "thumbs_down", "spark", "smile"})
 _CONVERSATION_SCHEMA_LOCK = threading.Lock()
 _CONVERSATION_SCHEMA_READY_KEYS: set[tuple[str, int, int]] = set()
 _CHAT_FEEDBACK_SCHEMA_LOCK = threading.Lock()
@@ -953,42 +953,18 @@ class ProductStore:
         return max_ts if max_ts > 0.0 else 0.0
 
     def feedback_since(self, after_ts: float | None = None, *, limit: int = _FEEDBACK_SINCE_DEFAULT_LIMIT) -> dict:
-        """Single-connection bounded full or incremental feedback/choice snapshot for cross-device sync."""
+        """Single-connection bounded full or incremental feedback/choice snapshot for cross-device sync.
+
+        Both initial (`after_ts=None` / `<= 0`) and incremental (`after_ts > 0`) calls paginate
+        chronologically (`ORDER BY updated_at ASC`) with multi-table `safe_ts` clamping so clients
+        never drop older entries or waste a trailing empty RTT when total rows exceed `limit`.
+        """
         bounded_limit = max(1, min(_FEEDBACK_SINCE_MAX_LIMIT, int(limit or _FEEDBACK_SINCE_DEFAULT_LIMIT)))
         message_feedback: dict[str, str] = {}
         choice_states: dict[str, dict] = {}
         cleared_message_ids: list[str] = []
-        if after_ts is None or float(after_ts) <= 0.0:
-            max_ts = 0.0
-            rx_rows = self.db.execute(
-                "SELECT message_id, reaction, updated_at FROM chat_message_reactions ORDER BY updated_at DESC LIMIT ?",
-                (bounded_limit + 1,),
-            ).fetchall()
-            rx_has_more = len(rx_rows) > bounded_limit
-            for row in rx_rows[:bounded_limit]:
-                if row['reaction']:
-                    message_feedback[row['message_id']] = row['reaction']
-                if row['updated_at'] and float(row['updated_at']) > max_ts:
-                    max_ts = float(row['updated_at'])
-            ch_rows = self.db.execute(
-                "SELECT * FROM chat_choice_states ORDER BY updated_at DESC LIMIT ?",
-                (bounded_limit + 1,),
-            ).fetchall()
-            ch_has_more = len(ch_rows) > bounded_limit
-            for row in ch_rows[:bounded_limit]:
-                key = f"{row['message_id']}:{row['card_key']}"
-                choice_states[key] = self._format_choice_state(row)
-                if row['updated_at'] and float(row['updated_at']) > max_ts:
-                    max_ts = float(row['updated_at'])
-            return {
-                'message_feedback': message_feedback,
-                'cleared_message_ids': cleared_message_ids,
-                'choice_states': choice_states,
-                'server_ts': max_ts,
-                'has_more': bool(rx_has_more or ch_has_more),
-            }
-
-        since = float(after_ts)
+        is_initial = after_ts is None or float(after_ts) <= 0.0
+        since = 0.0 if is_initial else float(after_ts)
 
         def _fetch_bounded_asc(
             query_gt: str,
@@ -1021,14 +997,17 @@ class ProductStore:
             "SELECT 1 FROM chat_message_reactions WHERE updated_at > ? LIMIT 1",
             "updated_at",
         )
-        clr_rows, clr_trunc, clr_safe = _fetch_bounded_asc(
-            "SELECT message_id, created_at FROM chat_feedback_events "
-            "WHERE event_type='reaction_cleared' AND created_at > ? ORDER BY created_at ASC, message_id ASC LIMIT ?",
-            "SELECT message_id, created_at FROM chat_feedback_events "
-            "WHERE event_type='reaction_cleared' AND created_at = ? ORDER BY message_id ASC",
-            "SELECT 1 FROM chat_feedback_events WHERE event_type='reaction_cleared' AND created_at > ? LIMIT 1",
-            "created_at",
-        )
+        if is_initial:
+            clr_rows, clr_trunc, clr_safe = [], False, None
+        else:
+            clr_rows, clr_trunc, clr_safe = _fetch_bounded_asc(
+                "SELECT message_id, created_at FROM chat_feedback_events "
+                "WHERE event_type='reaction_cleared' AND created_at > ? ORDER BY created_at ASC, message_id ASC LIMIT ?",
+                "SELECT message_id, created_at FROM chat_feedback_events "
+                "WHERE event_type='reaction_cleared' AND created_at = ? ORDER BY message_id ASC",
+                "SELECT 1 FROM chat_feedback_events WHERE event_type='reaction_cleared' AND created_at > ? LIMIT 1",
+                "created_at",
+            )
         ch_rows, ch_trunc, ch_safe = _fetch_bounded_asc(
             "SELECT * FROM chat_choice_states WHERE updated_at > ? ORDER BY updated_at ASC, message_id ASC, card_key ASC LIMIT ?",
             "SELECT * FROM chat_choice_states WHERE updated_at = ? ORDER BY message_id ASC, card_key ASC",

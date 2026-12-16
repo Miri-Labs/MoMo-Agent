@@ -963,7 +963,9 @@ final class PhoneRemoteAgent {
             learnedPreferencesRefreshToken &+= 1
             Task { [weak self] in await self?.context?.refreshMemories(minimumInterval: 0) }
         case .chatFeedback:
-            learnedPreferencesRefreshToken &+= 1
+            // Per-message reaction/choice sync is handled inside RemoteTaskStore via incremental
+            // /conversation/feedback without amplifying /memories/learned-preferences over DERP (§5).
+            break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
         case .today:

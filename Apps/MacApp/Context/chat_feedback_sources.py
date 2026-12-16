@@ -28,7 +28,12 @@ if _RUNTIME_DIR not in sys.path:
 from momo_choices_parser import (
     CONFIRM_PREFIX_LITERAL as _CONFIRM_PREFIX_LITERAL,
     HOST_GRANT_TOKEN_RE as _HOST_GRANT_TOKEN_RE,
+    LEARNING_REACTIONS,
+    NEGATIVE_LEARNING_REACTIONS,
+    POSITIVE_LEARNING_REACTIONS,
     RAW_GRANT_TAG_RE as _RAW_GRANT_TAG_RE,
+    SOCIAL_ONLY_REACTIONS,
+    SUPPORTED_MESSAGE_REACTIONS,
     contains_action_confirm_marker as _contains_action_confirm_marker,
     is_action_confirm_card_key as _is_action_confirm_card_key,
     redact_grant_tokens as _redact_grant_tokens,
@@ -47,8 +52,11 @@ CONSOLIDATE_FAILURE_BACKOFFS = (900.0, 3600.0, 21600.0)  # 15m -> 1h -> 6h
 CONSOLIDATE_DAILY_MAX_RUNS = 6
 CONSOLIDATE_POISON_THRESHOLD = 3
 
-THUMBS_UP_PROMOTE_MIN_DAYS = 2
-THUMBS_UP_PROMOTE_MIN_HITS = 2
+REACTION_PROMOTE_MIN_DAYS = 2
+REACTION_PROMOTE_MIN_HITS = 2
+# Backwards-compatible aliases (external callers/tests).
+THUMBS_UP_PROMOTE_MIN_DAYS = REACTION_PROMOTE_MIN_DAYS
+THUMBS_UP_PROMOTE_MIN_HITS = REACTION_PROMOTE_MIN_HITS
 CHOICE_PROCEED_PROMOTE_MIN_DAYS = 2
 CHOICE_PROCEED_PROMOTE_MIN_HITS = 2
 DECLINE_PATTERN_MIN_DAYS = 2
@@ -61,15 +69,6 @@ PROACTIVE_PREFERENCES_HOT_MAX_CHARS = 1800
 ALLOWED_TARGET_FILES = frozenset({"PROACTIVE_PREFERENCES.md", "LEARNINGS.md", "USER.md"})
 ALLOWED_CATEGORIES = frozenset({"decision", "thumb", "observing"})
 
-# Reaction taxonomy:
-# - Positive learning reactions feed positive style/insight preference buckets.
-# - Negative learning reactions feed separate negative boundary buckets (strict polarity isolation).
-# - Social-only reactions (`smile`) persist and sync across devices without entering rule distillation.
-POSITIVE_LEARNING_REACTIONS = frozenset({"thumbs_up", "heart", "spark"})
-NEGATIVE_LEARNING_REACTIONS = frozenset({"thumbs_down"})
-SOCIAL_ONLY_REACTIONS = frozenset({"smile"})
-LEARNING_REACTIONS = POSITIVE_LEARNING_REACTIONS | NEGATIVE_LEARNING_REACTIONS
-SUPPORTED_MESSAGE_REACTIONS = LEARNING_REACTIONS | SOCIAL_ONLY_REACTIONS
 _REACTION_DEFAULT_SUMMARIES = {
     "thumbs_up": "赞成助手回复",
     "heart": "喜欢助手回复",
@@ -82,6 +81,7 @@ SIGNAL_PRIORITY = {
     "user_explicit": 100,
     "choice_decline_reason": 80,
     "choice_repeated": 60,
+    "reaction_repeated": 40,
     "thumbs_up_repeated": 40,
     "implicit_engagement": 20,
 }
@@ -91,6 +91,7 @@ RULE_PRIORITY = {
     "user_edited": 100,
     "explicit_reason": 80,
     "repeated_decision": 60,
+    "repeated_reaction": 40,
     "repeated_thumb": 40,
     "implicit": 20,
 }
@@ -316,10 +317,6 @@ class ChatFeedbackSource:
             with closing(conn):
                 if not _table_exists(conn, "chat_feedback_events"):
                     return []
-                active_reactions = {
-                    row["message_id"]: row["reaction"]
-                    for row in conn.execute("SELECT message_id, reaction FROM chat_message_reactions").fetchall()
-                } if _table_exists(conn, "chat_message_reactions") else {}
                 # Align ORDER BY with chat_feedback_events_created(created_at, seq) to avoid TEMP B-TREE,
                 # then sort by seq in Python for exact net-settlement ordering.
                 rows = conn.execute(
@@ -330,6 +327,25 @@ class ChatFeedbackSource:
                        ORDER BY created_at ASC, seq ASC""",
                     (float(since_ts), float(now_ts) + 60.0),
                 ).fetchall()
+                # Scope chat_message_reactions lookup strictly to reaction message IDs inside the
+                # 30-day window (PK indexed lookup, zero unbounded scan of historical reactions — NB4).
+                reaction_mids = list(
+                    dict.fromkeys(
+                        str(r["message_id"])
+                        for r in rows
+                        if r["event_type"] in ("reaction_set", "reaction_cleared") and r["message_id"]
+                    )
+                )
+                active_reactions: dict[str, str] = {}
+                if reaction_mids and _table_exists(conn, "chat_message_reactions"):
+                    for start in range(0, len(reaction_mids), 450):
+                        batch = reaction_mids[start : start + 450]
+                        placeholders = ",".join("?" for _ in batch)
+                        for r in conn.execute(
+                            f"SELECT message_id, reaction FROM chat_message_reactions WHERE message_id IN ({placeholders})",
+                            batch,
+                        ).fetchall():
+                            active_reactions[str(r["message_id"])] = str(r["reaction"])
         except Exception as exc:
             log.warning("ChatFeedbackSource failed reading events: %s", type(exc).__name__)
             return []
@@ -459,7 +475,7 @@ class ChatFeedbackSource:
                     event_seq=int(row["seq"]),
                     message_id=mid,
                     origin_kind=origin,
-                    priority_tier=SIGNAL_PRIORITY["thumbs_up_repeated"],
+                    priority_tier=SIGNAL_PRIORITY["reaction_repeated"],
                     undistilled=row["distilled_at"] is None,
                 )
             )
@@ -911,7 +927,7 @@ def _bucket_source_priority(bucket: AggregatedBucket) -> int:
     if bucket.category == "decision":
         return RULE_PRIORITY["repeated_decision"]
     if bucket.category == "thumb":
-        return RULE_PRIORITY["repeated_thumb"]
+        return RULE_PRIORITY["repeated_reaction"]
     return RULE_PRIORITY["implicit"]
 
 
@@ -1036,7 +1052,7 @@ class FeedbackAggregator:
 
             if category == "thumb":
                 # Guardrail 2: single reasonless thumbs-up stays in observing pool; NEVER direct promotion.
-                if (distinct_days >= THUMBS_UP_PROMOTE_MIN_DAYS and hit_count >= THUMBS_UP_PROMOTE_MIN_HITS) or bool(explicit_reasons):
+                if (distinct_days >= REACTION_PROMOTE_MIN_DAYS and hit_count >= REACTION_PROMOTE_MIN_HITS) or bool(explicit_reasons):
                     bucket.promotion_eligible = True
                     promotion_candidates.append(bucket)
                 else:

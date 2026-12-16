@@ -2387,12 +2387,75 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
             "action_confirm",
         )
 
-        # 6. Direct cross-runtime parity against real vendor/marked.js + chat-core.js when node is available.
+        # 6. Direct cross-runtime parity against real vendor/marked.js + chat-core.js when node is available
+        #    (including NB1 list-indented fences, paragraph breaks, HTML-entity info strings, and backslash escapes).
         import shutil
         import subprocess
 
+        nb1_list_4space = (
+            "- 要推进吗：\n\n"
+            "    ```momo-choices\n"
+            '    {"kind":"decision","title":"列表缩进卡片","reply":"推进列表项"}\n'
+            "    ```"
+        )
+        nb1_list_5space = (
+            "- 要推进吗：\n\n"
+            "     ```momo-choices\n"
+            '     {"kind":"decision","title":"5格列表缩进卡片","reply":"推进"}\n'
+            "     ```"
+        )
+        nb1_list_6space = (
+            "- 要推进吗：\n\n"
+            "      ```momo-choices\n"
+            '      {"kind":"decision","title":"6格应为缩进代码块","reply":"推进"}\n'
+            "      ```"
+        )
+        nb1_ord_list_4space = (
+            "1. 第一项\n\n"
+            "    ```momo-choices\n"
+            '    {"kind":"decision","title":"有序列表卡片","reply":"推进"}\n'
+            "    ```"
+        )
+        nb1_after_para_4space = (
+            "- 第一项\n\n"
+            "顶格段落结束列表\n\n"
+            "    ```momo-choices\n"
+            '    {"kind":"decision","title":"退出列表后的4格缩进","reply":"推进"}\n'
+            "    ```"
+        )
+        nb1_html_entity_info = (
+            "```momo&#45;choices\n"
+            '{"kind":"decision","title":"HTML实体不应误判","reply":"推进"}\n'
+            "```"
+        )
+        nb1_backslash_escape_info = (
+            "```momo\\-choices\n"
+            '{"kind":"decision","title":"反斜杠转义应识别","reply":"推进"}\n'
+            "```"
+        )
+        self.assertEqual(len(extract_momo_choices_blocks(nb1_list_4space)), 1)
+        self.assertEqual(len(extract_momo_choices_blocks(nb1_list_5space)), 1)
+        self.assertEqual(len(extract_momo_choices_blocks(nb1_list_6space)), 0)
+        self.assertEqual(len(extract_momo_choices_blocks(nb1_ord_list_4space)), 1)
+        self.assertEqual(len(extract_momo_choices_blocks(nb1_after_para_4space)), 0)
+        self.assertEqual(len(extract_momo_choices_blocks(nb1_html_entity_info)), 0)
+        self.assertEqual(len(extract_momo_choices_blocks(nb1_backslash_escape_info)), 1)
+
         if shutil.which("node"):
-            cases = [outer_four_ticks, indented_example, non_card_before, blockquoted, host_card_md]
+            cases = [
+                outer_four_ticks,
+                indented_example,
+                non_card_before,
+                blockquoted,
+                host_card_md,
+                nb1_list_4space,
+                nb1_list_5space,
+                nb1_list_6space,
+                nb1_ord_list_4space,
+                nb1_after_para_4space,
+                nb1_html_entity_info,
+                nb1_backslash_escape_info,
+            ]
             js_probe = (
                 "const fs=require('fs'), vm=require('vm'), path=require('path');"
                 "const web=path.join(process.cwd(),'Apps/iPhoneApp/Features/Assistant/Rendering/Web');"
@@ -3070,7 +3133,7 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
 
                     # Incremental sync sees the switched reaction (never stale prior reaction).
                     r_inc = await client.get(
-                        f"/momo/v1/conversation/feedback?after_ts={prev_ts:.6f}",
+                        f"/momo/v1/conversation/feedback?after_ts={prev_ts:.9f}",
                         headers=headers,
                     )
                     self.assertEqual(r_inc.status, 200)
@@ -3095,7 +3158,7 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_clr.status, 200)
                 self.assertIsNone((await r_clr.json())["reaction"])
                 r_inc_clr = await client.get(
-                    f"/momo/v1/conversation/feedback?after_ts={prev_ts:.6f}",
+                    f"/momo/v1/conversation/feedback?after_ts={prev_ts:.9f}",
                     headers=headers,
                 )
                 inc_clr = await r_inc_clr.json()
@@ -3232,6 +3295,445 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
                     mid = _seed_pair(store, f"你好 {i}", f"开心 {i}", now - 7200 + i)
                     store.record_message_feedback(f"op-smile-only-{i}", mid, "smile", now=now - 7100 + i)
                 self.assertFalse(chat_feedback.FeedbackConsolidator().should_run(data, now_ts=now))
+            finally:
+                store.db.close()
+
+
+class Round5ReviewClosureTests(unittest.IsolatedAsyncioTestCase):
+    """Regression suite closing PR #340 Round-2 review findings B2, B4, B5, B6, NB3, and NB4."""
+
+    async def test_b2_after_ts_nextafter_precision_and_initial_none_pagination_zero_drop(self) -> None:
+        import math
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            headers = {"Authorization": f"Bearer {gw.api_key}", "X-MoMo-Device": "ios-b2"}
+            try:
+                # 1. IEEE-754 float64 precision around 1.76e9: nextafter(t1, +inf) must NEVER be skipped
+                #    and boundary row must NEVER be re-fetched under %.9f serialization.
+                t1 = 1765825383.1234567
+                t2 = math.nextafter(t1, math.inf)
+                t_down = 1765825385.1234562
+                self.assertGreater(t2, t1)
+
+                m1 = gw.store.append_assistant("b2:m1", "消息1", t1 - 10)
+                m2 = gw.store.append_assistant("b2:m2", "消息2", t1 - 9)
+                m3 = gw.store.append_assistant("b2:m3", "消息3", t1 - 8)
+                gw.store.record_message_feedback("op-b2-1", m1, "thumbs_up", now=t1)
+                gw.store.record_message_feedback("op-b2-2", m2, "heart", now=t2)
+                gw.store.record_message_feedback("op-b2-3", m3, "spark", now=t_down)
+
+                # Using %.9f matches Swift/Kotlin wire format and preserves exact float64 round-trip.
+                r1 = await client.get(f"/momo/v1/conversation/feedback?after_ts={t1:.9f}", headers=headers)
+                self.assertEqual(r1.status, 200)
+                b1 = await r1.json()
+                self.assertNotIn(m1, b1["message_feedback"], "Boundary row at t1 must not re-fetch")
+                self.assertEqual(b1["message_feedback"].get(m2), "heart", "nextafter(t1, +inf) row must never be skipped")
+                self.assertEqual(b1["message_feedback"].get(m3), "spark")
+
+                r2 = await client.get(f"/momo/v1/conversation/feedback?after_ts={t_down:.9f}", headers=headers)
+                self.assertEqual(r2.status, 200)
+                b2 = await r2.json()
+                self.assertEqual(b2["message_feedback"], {}, "Downward-rounded %.6f boundary bug must not repeat row")
+                self.assertFalse(b2["has_more"])
+
+                # 2. Initial after_ts=None pagination with > limit rows across both reactions and choice_states
+                #    delivers EVERY row chronologically with zero dropped rows and zero wasted trailing empty RTTs.
+                m4 = gw.store.append_assistant("b2:m4", "消息4", t1 - 7)
+                m5 = gw.store.append_assistant("b2:m5", "消息5", t1 - 6)
+                gw.store.record_message_feedback("op-b2-4", m4, "thumbs_down", now=t_down + 1.0)
+                gw.store.record_message_feedback("op-b2-5", m5, "smile", now=t_down + 2.0)
+                gw.store.record_choice_decision(
+                    "op-b2-ch1", m1, "card-0", disposition="decline", reason="先不用", now=t1 + 0.5
+                )
+                gw.store.record_choice_decision(
+                    "op-b2-ch2", m4, "card-0", disposition="proceed", reply_text="继续", send_reply=False, now=t_down + 1.5
+                )
+
+                collected_rx: dict[str, str] = {}
+                collected_ch: dict[str, dict] = {}
+                cursor: float | None = None
+                pages = 0
+                while True:
+                    url = "/momo/v1/conversation/feedback?limit=2" if cursor is None else f"/momo/v1/conversation/feedback?after_ts={cursor:.9f}&limit=2"
+                    resp = await client.get(url, headers=headers)
+                    self.assertEqual(resp.status, 200)
+                    page = await resp.json()
+                    pages += 1
+                    self.assertLessEqual(pages, 10, "Pagination must terminate cleanly")
+                    self.assertTrue(
+                        page["message_feedback"] or page["choice_states"],
+                        f"Page {pages} must never be a wasted empty trailing RTT",
+                    )
+                    for k, v in page["message_feedback"].items():
+                        self.assertNotIn(k, collected_rx, f"Duplicate reaction {k} across pages")
+                        collected_rx[k] = v
+                    for k, v in page["choice_states"].items():
+                        self.assertNotIn(k, collected_ch, f"Duplicate choice {k} across pages")
+                        collected_ch[k] = v
+                    if not page["has_more"]:
+                        break
+                    self.assertGreater(float(page["server_ts"]), float(cursor or -1.0))
+                    cursor = float(page["server_ts"])
+
+                self.assertEqual(
+                    collected_rx,
+                    {m1: "thumbs_up", m2: "heart", m3: "spark", m4: "thumbs_down", m5: "smile"},
+                )
+                self.assertEqual(set(collected_ch.keys()), {f"{m1}:card-0", f"{m4}:card-0"})
+            finally:
+                await client.close()
+                gw.store.db.close()
+                gw.bridge.db.close()
+
+    def test_b4_life_pulse_counts_and_renders_thumbs_down_proactive_feedback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734500000.0
+                mid = store.append_assistant("proactive:bad-push", "半夜提醒你整理报销单", now - 3600, run_id="run_proactive_bad1")
+                store.record_message_feedback("op-b4-down", mid, "thumbs_down", now=now - 3500)
+
+                fb = compute_proactive_engagement_feedback(data, now_ts=now, lookback_days=7)
+                self.assertIsNotNone(fb)
+                assert fb is not None
+                self.assertEqual(fb["delivered_count"], 1)
+                self.assertEqual(fb["thumbs_down_count"], 1)
+                self.assertEqual(len(fb["thumbs_down_examples"]), 1)
+                self.assertTrue(fb["thumbs_down_examples"][0]["thumbs_down"])
+
+                rendered = "\n".join(format_proactive_feedback_lines(fb))
+                self.assertIn("被点踩 👎 1 条", rendered)
+                self.assertIn("[负向反馈 👎]", rendered)
+                self.assertIn("半夜提醒你整理报销单", rendered)
+            finally:
+                store.db.close()
+
+    async def test_b5_rule_removal_paths_rollback_and_prevent_split_brain_on_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            headers = {"Authorization": f"Bearer {gw.api_key}", "X-MoMo-Device": "mac-b5"}
+            try:
+                now = 1734600000.0
+                sig = chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", "深夜不推送周报")
+                with gw.store.db:
+                    gw.store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES('r_b5', ?, '深夜不推送周报', 'PROACTIVE_PREFERENCES.md', 'decision', 'active',
+                                    '来自不推进说明', '太晚了', 2, 2, ?, 0, 40, 'weekly', 'negative', ?, ?)""",
+                        (sig, now - 60 * 86400, now - 60 * 86400, now - 60 * 86400),
+                    )
+                ok_seed, _ = chat_feedback._upsert_rule_in_markdown(
+                    data,
+                    target_file="PROACTIVE_PREFERENCES.md",
+                    rule_id="r_b5",
+                    rule_text="深夜不推送周报",
+                    source_tag="来自不推进说明",
+                )
+                self.assertTrue(ok_seed)
+                prefs_file = MoMoMemory(data).memories_dir / "PROACTIVE_PREFERENCES.md"
+                self.assertIn("<!-- momo-fb:r_b5 -->", prefs_file.read_text(encoding="utf-8"))
+
+                # 1. revoke_learned_preference(restore=False) on disk failure -> HTTP 500, DB stays active, 0 tombstones.
+                with patch.object(
+                    MoMoMemory,
+                    "read_modify_write_notebook",
+                    return_value={"success": False, "error": "disk full"},
+                ):
+                    r_fail = await client.post(
+                        "/momo/v1/memories/learned-preferences/revoke",
+                        headers={**headers, "Idempotency-Key": "op-b5-fail"},
+                        json={"rule_id": "r_b5", "restore": False},
+                    )
+                    self.assertEqual(r_fail.status, 500)
+                status_after = gw.store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_b5'").fetchone()[0]
+                tombstones = gw.store.db.execute("SELECT COUNT(*) FROM feedback_revoked_rules WHERE signature=?", (sig,)).fetchone()[0]
+                self.assertEqual(status_after, "active")
+                self.assertEqual(tombstones, 0)
+                self.assertIn("<!-- momo-fb:r_b5 -->", prefs_file.read_text(encoding="utf-8"))
+
+                # 2. archive_stale_rules on OSError -> skips archiving, DB stays active, zero split-brain.
+                with patch.object(MoMoMemory, "read_modify_write_notebook", side_effect=OSError("readonly fs")):
+                    archived_n = chat_feedback.archive_stale_rules(data, now_ts=now)
+                self.assertEqual(archived_n, 0)
+                self.assertEqual(
+                    gw.store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_b5'").fetchone()[0],
+                    "active",
+                )
+
+                # 3. weaken_rule on disk failure -> skipped_guardrail incremented, DB stays active, zero split-brain.
+                bucket = chat_feedback.AggregatedBucket(
+                    key="chat:decision:positive:weekly",
+                    source="chat",
+                    category="decision",
+                    topic="weekly",
+                    disposition="proceed",
+                    direction="positive",
+                    priority_tier=60,
+                    hit_count=2,
+                    distinct_days=2,
+                    decayed_score=2.0,
+                    promotion_eligible=True,
+                    observing_only=False,
+                    instance_decline=False,
+                    has_explicit_reason=False,
+                    latest_ts=now,
+                    evidence_map={"chat:1": "2026-12-15", "chat:2": "2026-12-16"},
+                )
+                report = chat_feedback.AggregationReport(
+                    now_ts=now,
+                    since_ts=now - 86400.0,
+                    through_seq=2,
+                    total_signals=2,
+                    undistilled_effective_count=2,
+                    promotion_candidates=[bucket],
+                    observing_items=[],
+                    instance_declines=[],
+                    repeated_decline_topics=[],
+                    auxiliary_signals=[],
+                )
+                with patch.object(
+                    MoMoMemory,
+                    "read_modify_write_notebook",
+                    return_value={"success": False, "error": "lock timeout"},
+                ):
+                    stats = chat_feedback.FeedbackConsolidator()._apply_operations(
+                        data,
+                        operations=[{"op": "weaken_rule", "bucket_key": bucket.key, "rule_id": "r_b5"}],
+                        report=report,
+                        revoked_sigs=set(),
+                        now_ts=now,
+                    )
+                self.assertEqual(stats["rules_updated"], 0)
+                self.assertGreaterEqual(stats["skipped_guardrail"], 1)
+                self.assertEqual(
+                    gw.store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_b5'").fetchone()[0],
+                    "active",
+                )
+
+                # 4. Idempotent removal when marker is already absent in Markdown -> ok=True, removed=False, revoke succeeds.
+                prefs_file.write_text("# 主动守护规则\n\n<!-- momo-fb:start -->\n<!-- momo-fb:end -->\n", encoding="utf-8")
+                rm_ok, rm_removed, rm_err = chat_feedback._remove_rule_from_markdown(
+                    data, target_file="PROACTIVE_PREFERENCES.md", rule_id="r_b5", rule_text="深夜不推送周报"
+                )
+                self.assertTrue(rm_ok)
+                self.assertFalse(rm_removed)
+                self.assertEqual(rm_err, "")
+                revoked_res = chat_feedback.revoke_learned_preference(data, "r_b5", restore=False, now_ts=now)
+                self.assertTrue(revoked_res["ok"])
+                self.assertEqual(revoked_res["item"]["status"], "revoked")
+            finally:
+                await client.close()
+                gw.store.db.close()
+                gw.bridge.db.close()
+
+    def test_nb3_notebook_lock_acquired_before_sqlite_begin_immediate(self) -> None:
+        import fcntl
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19896)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734700000.0
+                sig = chat_feedback.rule_signature("LEARNINGS.md", "先给结论")
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               created_at, updated_at
+                           ) VALUES('r_nb3', ?, '先给结论', 'LEARNINGS.md', 'thumb', 'active',
+                                    '来自赞成', '', 2, 2, ?, 0, 40, ?, ?)""",
+                        (sig, now, now, now),
+                    )
+                chat_feedback._upsert_rule_in_markdown(
+                    data, target_file="LEARNINGS.md", rule_id="r_nb3", rule_text="先给结论", source_tag="来自赞成"
+                )
+
+                lock_path = MoMoMemory(data).memories_dir / ".notebooks.lock"
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                held_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(held_fd, fcntl.LOCK_EX)
+                worker_done = threading.Event()
+                worker_err: list[BaseException] = []
+
+                def _run_edit() -> None:
+                    try:
+                        chat_feedback.edit_learned_preference(data, "r_nb3", "先给结论再展开", now_ts=now + 1)
+                    except BaseException as exc:  # pragma: no cover
+                        worker_err.append(exc)
+                    finally:
+                        worker_done.set()
+
+                t = threading.Thread(target=_run_edit, daemon=True)
+                t.start()
+                time.sleep(0.08)
+                self.assertFalse(worker_done.is_set(), "Worker must wait on .notebooks.lock")
+                try:
+                    # Foreground conversation.sqlite write MUST succeed immediately with timeout=0.05
+                    # because edit_learned_preference has NOT entered BEGIN IMMEDIATE yet!
+                    fg = sqlite3.connect(data / "runtime" / "conversation.sqlite", timeout=0.05)
+                    try:
+                        fg.isolation_level = None
+                        fg.execute("BEGIN IMMEDIATE")
+                        fg.execute("ROLLBACK")
+                    finally:
+                        fg.close()
+                finally:
+                    os.close(held_fd)
+                self.assertTrue(worker_done.wait(timeout=3.0))
+                self.assertEqual(worker_err, [])
+                self.assertEqual(
+                    store.db.execute("SELECT rule_text FROM feedback_learned_rules WHERE id='r_nb3'").fetchone()[0],
+                    "先给结论再展开",
+                )
+            finally:
+                store.db.close()
+
+    async def test_b6_resource_invalidation_decouples_chat_feedback_from_memories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            headers = {"Authorization": f"Bearer {gw.api_key}", "X-MoMo-Device": "ios-b6"}
+            published: list[tuple[str, dict]] = []
+            orig_pub = gw.store.events.publish_ephemeral
+
+            def _capture(kind: str, payload: dict) -> None:
+                published.append((kind, dict(payload)))
+                orig_pub(kind, payload)
+
+            gw.store.events.publish_ephemeral = _capture  # type: ignore[method-assign]
+            try:
+                _, asst_id = _seed_messages(gw.store)
+                published.clear()
+                r_fb = await client.post(
+                    "/momo/v1/conversation/feedback",
+                    headers={**headers, "Idempotency-Key": "op-b6-fb"},
+                    json={"message_id": asst_id, "reaction": "thumbs_up"},
+                )
+                self.assertEqual(r_fb.status, 200)
+                self.assertEqual([p["resource"] for k, p in published if k == "resource.changed"], ["chat_feedback"])
+
+                published.clear()
+                r_ch = await client.post(
+                    "/momo/v1/conversation/choices/respond",
+                    headers={**headers, "Idempotency-Key": "op-b6-ch"},
+                    json={
+                        "message_id": asst_id,
+                        "card_key": "card-0",
+                        "disposition": "decline",
+                        "reason": "暂不需要",
+                    },
+                )
+                self.assertEqual(r_ch.status, 200)
+                self.assertEqual([p["resource"] for k, p in published if k == "resource.changed"], ["chat_feedback"])
+
+                now = time.time()
+                sig = chat_feedback.rule_signature("LEARNINGS.md", "偏好结论前置")
+                with gw.store.db:
+                    gw.store.db.execute(
+                        """INSERT INTO feedback_preference_proposals(
+                               id, rule_text, target_file, category, source_tag, evidence_quote, signature, status, created_at
+                           ) VALUES('prop_b6', '偏好结论前置', 'LEARNINGS.md', 'thumb', '来自赞成', '好', ?, 'pending', ?)""",
+                        (sig, now),
+                    )
+                published.clear()
+                r_dec = await client.post(
+                    "/momo/v1/memories/learned-preferences/decide",
+                    headers={**headers, "Idempotency-Key": "op-b6-dec"},
+                    json={"proposal_id": "prop_b6", "action": "approve"},
+                )
+                self.assertEqual(r_dec.status, 200)
+                self.assertEqual([p["resource"] for k, p in published if k == "resource.changed"], ["memories"])
+
+                rid = (await r_dec.json())["item"]["id"]
+                published.clear()
+                r_edit = await client.post(
+                    "/momo/v1/memories/learned-preferences/edit",
+                    headers={**headers, "Idempotency-Key": "op-b6-edit"},
+                    json={"rule_id": rid, "rule_text": "偏好先给结论"},
+                )
+                self.assertEqual(r_edit.status, 200)
+                self.assertEqual([p["resource"] for k, p in published if k == "resource.changed"], ["memories"])
+
+                published.clear()
+                r_rev = await client.post(
+                    "/momo/v1/memories/learned-preferences/revoke",
+                    headers={**headers, "Idempotency-Key": "op-b6-rev"},
+                    json={"rule_id": rid, "restore": False},
+                )
+                self.assertEqual(r_rev.status, 200)
+                self.assertEqual([p["resource"] for k, p in published if k == "resource.changed"], ["memories"])
+            finally:
+                await client.close()
+                gw.store.db.close()
+                gw.bridge.db.close()
+
+    def test_nb4_chat_feedback_source_collect_uses_indexed_pk_lookup_never_scans_reactions_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "runtime").mkdir(parents=True, exist_ok=True)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734800000.0
+                m1 = store.append_assistant("nb4:m1", "旧回复", now - 90 * 86400)
+                m2 = store.append_assistant("nb4:m2", "新回复", now - 3600)
+                store.record_message_feedback("op-nb4-old", m1, "thumbs_up", now=now - 90 * 86400)
+                store.record_message_feedback("op-nb4-new", m2, "heart", now=now - 1800)
+
+                # Verify EXPLAIN QUERY PLAN for scoped IN lookup uses PK index (never SCAN chat_message_reactions).
+                plan_rows = store.db.execute(
+                    "EXPLAIN QUERY PLAN SELECT message_id, reaction FROM chat_message_reactions WHERE message_id IN (?)",
+                    (m2,),
+                ).fetchall()
+                plan_text = " | ".join(str(r[3]) for r in plan_rows).upper()
+                self.assertNotIn("SCAN CHAT_MESSAGE_REACTIONS", plan_text)
+                self.assertIn("INDEX", plan_text)
+
+                # Verify real collect() executes scoped IN query when reaction exists, and ZERO reactions queries
+                # when no reaction events fall inside the lookback window.
+                traced_sql: list[str] = []
+                real_open = chat_feedback.chat_feedback_sources._open_conversation_db if hasattr(chat_feedback, "chat_feedback_sources") else None
+                import chat_feedback_sources
+
+                orig_open = chat_feedback_sources._open_conversation_db
+
+                def _traced_open(*args, **kwargs):
+                    conn = orig_open(*args, **kwargs)
+                    if conn is not None:
+                        conn.set_trace_callback(traced_sql.append)
+                    return conn
+
+                with patch.object(chat_feedback_sources, "_open_conversation_db", side_effect=_traced_open):
+                    sigs = chat_feedback.ChatFeedbackSource().collect(data, since_ts=now - 30 * 86400, now_ts=now)
+                    self.assertEqual([s.message_id for s in sigs], [m2])
+                    rx_queries = [q for q in traced_sql if "chat_message_reactions" in q and "sqlite_master" not in q]
+                    self.assertEqual(len(rx_queries), 1, rx_queries)
+                    self.assertIn("WHERE message_id IN", rx_queries[0])
+
+                    traced_sql.clear()
+                    sigs_empty = chat_feedback.ChatFeedbackSource().collect(data, since_ts=now - 60, now_ts=now)
+                    self.assertEqual(sigs_empty, [])
+                    rx_queries_empty = [q for q in traced_sql if "chat_message_reactions" in q and "sqlite_master" not in q]
+                    self.assertEqual(rx_queries_empty, [], "Zero chat_message_reactions queries when window has no reactions")
             finally:
                 store.db.close()
 

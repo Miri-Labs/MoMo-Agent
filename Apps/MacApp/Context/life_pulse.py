@@ -389,6 +389,7 @@ def compute_proactive_engagement_records(
             "has_attachment": bool(att_names),
             "has_choice_card": has_choice_card or bool(explicit_choices),
             "thumbs_up": thumbs_up,
+            "thumbs_down": reaction == "thumbs_down",
             "preview": prose[:90] + ("…" if len(prose) > 90 else ""),
         }
         if reaction:
@@ -417,7 +418,7 @@ def compute_proactive_engagement_feedback(
     lookback_days: int = 7,
     max_examples: int = 4,
 ) -> dict | None:
-    """Build a compact, purely factual 7-day 4D engagement mirror (proceeded/declined/thumbs_up/seen_no_reply)."""
+    """Build a compact, purely factual 7-day engagement mirror (proceeded/declined/thumbs_up/thumbs_down/seen_no_reply)."""
     records = compute_proactive_engagement_records(data_dir, now_ts=now_ts, lookback_days=lookback_days)
     if not records:
         return None
@@ -426,7 +427,8 @@ def compute_proactive_engagement_feedback(
         return None
     proceeded = [r for r in settled if r["engagement"] == "proceeded"]
     declined = [r for r in settled if r["engagement"] == "declined"]
-    thumbed = [r for r in settled if r.get("thumbs_up")]
+    thumbed = [r for r in settled if r.get("thumbs_up") or r["engagement"] == "thumbs_up"]
+    thumbed_down = [r for r in settled if r.get("thumbs_down") or r["engagement"] == "thumbs_down"]
     replied = [r for r in settled if r["engagement"] in ("replied", "proceeded")]
     seen_ignored = [r for r in settled if r["engagement"] == "seen_no_reply"]
     unopened = [r for r in settled if r["engagement"] == "unopened"]
@@ -439,7 +441,10 @@ def compute_proactive_engagement_feedback(
             "has_attachment": rec["has_attachment"],
             "has_choice_card": rec["has_choice_card"],
             "thumbs_up": bool(rec.get("thumbs_up")),
+            "thumbs_down": bool(rec.get("thumbs_down") or rec.get("engagement") == "thumbs_down"),
         }
+        if rec.get("reaction"):
+            out["reaction"] = rec["reaction"]
         if rec.get("attachments"):
             out["attachments"] = rec["attachments"]
         if rec.get("user_reply_excerpt"):
@@ -459,6 +464,7 @@ def compute_proactive_engagement_feedback(
         "proceeded_count": len(proceeded),
         "declined_count": len(declined),
         "thumbs_up_count": len(thumbed),
+        "thumbs_down_count": len(thumbed_down),
         "seen_no_reply_count": len(seen_ignored),
         "unopened_count": len(unopened),
         "attachment_ignored_count": sum(1 for r in ignored_all if r["has_attachment"]),
@@ -466,6 +472,7 @@ def compute_proactive_engagement_feedback(
         "proceeded_examples": [_compact(r) for r in proceeded[-min(3, max_examples):]],
         "declined_examples": [_compact(r) for r in declined[-max_examples:]],
         "thumbs_up_examples": [_compact(r) for r in thumbed[-min(3, max_examples):]],
+        "thumbs_down_examples": [_compact(r) for r in thumbed_down[-max_examples:]],
         "ignored_examples": [_compact(r) for r in ignored_all[-max_examples:]],
     }
 
@@ -476,17 +483,19 @@ def format_proactive_feedback_lines(
     max_replied: int = 3,
     max_ignored: int = 3,
 ) -> list[str]:
-    """Render a compact, objective 4D engagement mirror for pulse and transcript triggers."""
+    """Render a compact, objective engagement mirror for pulse and transcript triggers."""
     if not isinstance(feedback, dict) or not feedback.get("delivered_count"):
         return []
     proceeded_n = int(feedback.get("proceeded_count") or 0)
     declined_n = int(feedback.get("declined_count") or 0)
     thumbed_n = int(feedback.get("thumbs_up_count") or 0)
-    explicit_dim = (
-        f"（已推进 {proceeded_n} 条，已明确不推进 {declined_n} 条，获赞 👍 {thumbed_n} 条）"
-        if (proceeded_n or declined_n or thumbed_n)
-        else ""
-    )
+    thumbed_down_n = int(feedback.get("thumbs_down_count") or 0)
+    explicit_parts: list[str] = []
+    if proceeded_n or declined_n or thumbed_n:
+        explicit_parts.extend([f"已推进 {proceeded_n} 条", f"已明确不推进 {declined_n} 条", f"获赞 👍 {thumbed_n} 条"])
+    if thumbed_down_n:
+        explicit_parts.append(f"被点踩 👎 {thumbed_down_n} 条")
+    explicit_dim = f"（{'，'.join(explicit_parts)}）" if explicit_parts else ""
     lines = [
         f"[近期主动推送真实互动反馈（过去 {int(feedback.get('window_days') or 7)} 天 · 客观观测）]",
         (
@@ -501,6 +510,8 @@ def format_proactive_feedback_lines(
     for ex in (feedback.get("declined_examples") or [])[-max(0, max_ignored):]:
         reason_part = f"（理由：{ex['choice_reason']}）" if ex.get("choice_reason") else "（当次不推进）"
         lines.append(f"- [已明确不推进] {ex['preview']}{reason_part}")
+    for ex in (feedback.get("thumbs_down_examples") or [])[-max(0, max_ignored):]:
+        lines.append(f"- [负向反馈 👎] {ex['preview']}（用户觉得这条不太合适/不准确）")
     for ex in (feedback.get("thumbs_up_examples") or [])[-max(0, max_replied):]:
         lines.append(f"- [获赞 👍] {ex['preview']}")
     for ex in (feedback.get("replied_examples") or [])[-max(0, max_replied):]:

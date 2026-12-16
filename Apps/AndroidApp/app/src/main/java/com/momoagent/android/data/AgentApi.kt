@@ -18,6 +18,9 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartReader
 import okhttp3.OkHttpClient
@@ -128,7 +131,7 @@ class AgentApi {
         afterTs: Double? = null,
     ): ConversationFeedbackSnapshot {
         val suffix = if (afterTs != null && afterTs.isFinite() && afterTs >= 0.0) {
-            "?after_ts=${String.format(Locale.US, "%.6f", afterTs)}"
+            "?after_ts=${String.format(Locale.US, "%.9f", afterTs)}"
         } else {
             ""
         }
@@ -502,4 +505,23 @@ class AgentApi {
     private fun join(base: String, path: String): String = base.trimEnd('/') + "/" + path.trimStart('/')
 }
 
-class AgentHttpException(val status: Int, message: String) : IOException("HTTP $status: $message")
+class AgentHttpException(
+    val status: Int,
+    val rawBody: String,
+    val errorCode: String? = extractErrorCode(rawBody),
+) : IOException("HTTP $status: $rawBody") {
+    val isDomainNotFound: Boolean
+        get() = status == 404 && errorCode == "not_found"
+
+    companion object {
+        internal fun extractErrorCode(body: String): String? {
+            val trimmed = body.trim()
+            if (!trimmed.startsWith("{")) return null
+            return runCatching {
+                val root = Json.parseToJsonElement(trimmed).jsonObject
+                val errObj = root["error"]?.jsonObject ?: return null
+                errObj["code"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        }
+    }
+}

@@ -134,6 +134,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var feedbackMutationCounter: UInt64 = 0
     @ObservationIgnored private var pendingFeedbackMutations: [String: UInt64] = [:]
     @ObservationIgnored private var pendingChoiceMutations: [String: UInt64] = [:]
+    @ObservationIgnored private var cachedLearnedPreferences: (value: LearnedPreferencesResponse, fetchedAt: Date)?
     public private(set) var backgroundWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
     public private(set) var workOverview: ConversationWorkOverview?
     public private(set) var providerNotice: ProviderServiceNotice?
@@ -2221,6 +2222,9 @@ public final class RemoteTaskStore {
                     choiceStates[stateKey] = optimistic
                     feedbackSyncEpoch &+= 1
                     scheduleCheckpointSave()
+                    if conversation == nil {
+                        await discoverConversation()
+                    }
                     await deliverPending(userInitiated: true)
                     return ChoiceRespondResponse(
                         ok: true,
@@ -2267,9 +2271,12 @@ public final class RemoteTaskStore {
             scheduleCheckpointSave()
             return response
         } catch {
-            // If capability discovery has not yet settled and an older server returns 404,
-            // downgrade proceed+sendReply seamlessly to quickReply instead of leaving cards unclickable.
-            if case AgentClientError.http(status: 404, _, _, _) = error,
+            // Only fall back to quickReply on an unstructured legacy route-missing 404 before
+            // server chat_feedback support is confirmed. A structured `not_found` (e.g. missing
+            // message ID) on a capable server is a domain error, not a missing route.
+            if case AgentClientError.http(status: 404, let code, _, _) = error,
+               !supportsChatFeedback,
+               code != "not_found",
                decision.disposition == "proceed", decision.sendReply {
                 let reply = decision.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !reply.isEmpty, (try? enqueueIndependentMessage(reply)) != nil {
@@ -2279,6 +2286,9 @@ public final class RemoteTaskStore {
                         feedbackSyncEpoch &+= 1
                     }
                     scheduleCheckpointSave()
+                    if conversation == nil {
+                        await discoverConversation()
+                    }
                     await deliverPending(userInitiated: true)
                     return ChoiceRespondResponse(
                         ok: true,
@@ -2419,10 +2429,21 @@ public final class RemoteTaskStore {
         }
     }
 
-    public func fetchLearnedPreferences() async throws -> LearnedPreferencesResponse {
-        try await request(source: "learnedPreferences") {
+    public func invalidateLearnedPreferencesCache() {
+        cachedLearnedPreferences = nil
+    }
+
+    public func fetchLearnedPreferences(minimumInterval: TimeInterval = 0) async throws -> LearnedPreferencesResponse {
+        if minimumInterval > 0,
+           let cached = cachedLearnedPreferences,
+           now().timeIntervalSince(cached.fetchedAt) < minimumInterval {
+            return cached.value
+        }
+        let fetched = try await request(source: "learnedPreferences") {
             try await client.fetchLearnedPreferences()
         }
+        cachedLearnedPreferences = (fetched, now())
+        return fetched
     }
 
     public func decideLearnedPreferenceProposal(
@@ -2430,9 +2451,11 @@ public final class RemoteTaskStore {
         action: String,
         operationID: UUID = UUID()
     ) async throws -> LearnedPreferenceDecideResponse {
-        try await request(source: "learnedPreferencesDecide") {
+        let response = try await request(source: "learnedPreferencesDecide") {
             try await client.decideLearnedPreferenceProposal(proposalID: proposalID, action: action, operationID: operationID)
         }
+        cachedLearnedPreferences = nil
+        return response
     }
 
     public func editLearnedPreference(
@@ -2440,9 +2463,11 @@ public final class RemoteTaskStore {
         ruleText: String,
         operationID: UUID = UUID()
     ) async throws -> LearnedPreferenceEditResponse {
-        try await request(source: "learnedPreferencesEdit") {
+        let response = try await request(source: "learnedPreferencesEdit") {
             try await client.editLearnedPreference(ruleID: ruleID, ruleText: ruleText, operationID: operationID)
         }
+        cachedLearnedPreferences = nil
+        return response
     }
 
     public func revokeLearnedPreference(
@@ -2450,9 +2475,11 @@ public final class RemoteTaskStore {
         restore: Bool = false,
         operationID: UUID = UUID()
     ) async throws -> LearnedPreferenceRevokeResponse {
-        try await request(source: "learnedPreferencesRevoke") {
+        let response = try await request(source: "learnedPreferencesRevoke") {
             try await client.revokeLearnedPreference(ruleID: ruleID, restore: restore, operationID: operationID)
         }
+        cachedLearnedPreferences = nil
+        return response
     }
     private func cancel(id: String, generation: Int, targetRunID: String? = nil) async {
         if pendingCancellations[id] == nil { pendingCancellations[id] = Cancellation(operationID: UUID(), generation: generation, targetRunID: targetRunID) }
@@ -3212,6 +3239,8 @@ public final class RemoteTaskStore {
             if let raw = value.resource, let resource = ConversationDomainResource(rawValue: raw) {
                 if resource == .chatFeedback {
                     scheduleIncrementalFeedbackRefresh()
+                } else if resource == .memories {
+                    cachedLearnedPreferences = nil
                 }
                 onResourceInvalidated?(resource)
             }

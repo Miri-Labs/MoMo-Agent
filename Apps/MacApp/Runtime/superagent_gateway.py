@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 from urllib.parse import quote, unquote
 import urllib.error
 import urllib.request
@@ -6738,98 +6740,86 @@ class SuperAgentGateway:
         data = await asyncio.to_thread(chat_feedback.list_learned_preferences, self.data)
         return web.json_response(data, dumps=self.store.wire_json)
 
-    async def handle_decide_learned_preference(self, request: web.Request) -> web.Response:
+    async def _run_learned_preference_mutation(
+        self,
+        request: web.Request,
+        *,
+        allowed_fields: set[str],
+        invalid_fields_message: str,
+        fn: Callable[[dict[str, Any]], Any],
+    ) -> web.Response:
         if (refused := self._check_bearer(request)) is not None:
             return refused
         import chat_feedback
 
         try:
             body = await request.json()
-            if not isinstance(body, dict) or set(body) - {"proposal_id", "action"}:
-                raise ValueError("Invalid proposal decision fields")
-            res = await asyncio.to_thread(
-                chat_feedback.decide_preference_proposal,
+            if not isinstance(body, dict) or set(body) - allowed_fields:
+                raise ValueError(invalid_fields_message)
+            res = await asyncio.to_thread(fn, body)
+            if res.get("changed"):
+                # Learned-preference mutations invalidate `memories` only (never `chat_feedback`,
+                # which is scoped strictly to per-message reactions and choice-card states).
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
+            return web.json_response(res, dumps=self.store.wire_json)
+        except chat_feedback.PreferencePersistenceError as exc:
+            return web.json_response(
+                {"error": {"code": "persistence_failed", "message": str(exc)}},
+                status=500,
+                dumps=self.store.wire_json,
+            )
+        except LookupError as exc:
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
+        except (ValueError, KeyError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+    async def handle_decide_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"proposal_id", "action"},
+            invalid_fields_message="Invalid proposal decision fields",
+            fn=lambda body: chat_feedback.decide_preference_proposal(
                 self.data,
                 body.get("proposal_id"),
                 body.get("action"),
-            )
-            if res.get("changed"):
-                self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
-                self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
-            return web.json_response(res, dumps=self.store.wire_json)
-        except chat_feedback.PreferencePersistenceError as exc:
-            return web.json_response(
-                {"error": {"code": "persistence_failed", "message": str(exc)}},
-                status=500,
-                dumps=self.store.wire_json,
-            )
-        except LookupError as exc:
-            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
-        except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+            ),
+        )
 
     async def handle_edit_learned_preference(self, request: web.Request) -> web.Response:
-        if (refused := self._check_bearer(request)) is not None:
-            return refused
         import chat_feedback
 
-        try:
-            body = await request.json()
-            if not isinstance(body, dict) or set(body) - {"rule_id", "rule_text"}:
-                raise ValueError("Invalid preference edit fields")
-            res = await asyncio.to_thread(
-                chat_feedback.edit_learned_preference,
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "rule_text"},
+            invalid_fields_message="Invalid preference edit fields",
+            fn=lambda body: chat_feedback.edit_learned_preference(
                 self.data,
                 body.get("rule_id"),
                 body.get("rule_text"),
-            )
-            if res.get("changed"):
-                self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
-                self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
-            return web.json_response(res, dumps=self.store.wire_json)
-        except chat_feedback.PreferencePersistenceError as exc:
-            return web.json_response(
-                {"error": {"code": "persistence_failed", "message": str(exc)}},
-                status=500,
-                dumps=self.store.wire_json,
-            )
-        except LookupError as exc:
-            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
-        except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+            ),
+        )
 
     async def handle_revoke_learned_preference(self, request: web.Request) -> web.Response:
-        if (refused := self._check_bearer(request)) is not None:
-            return refused
         import chat_feedback
 
-        try:
-            body = await request.json()
-            if not isinstance(body, dict) or set(body) - {"rule_id", "restore"}:
-                raise ValueError("Invalid preference revoke fields")
+        def _invoke(body: dict[str, Any]) -> dict[str, Any]:
             restore = body.get("restore", False)
             if type(restore) is not bool:
                 raise ValueError("restore must be boolean")
-            res = await asyncio.to_thread(
-                chat_feedback.revoke_learned_preference,
+            return chat_feedback.revoke_learned_preference(
                 self.data,
                 body.get("rule_id"),
                 restore=restore,
             )
-            if res.get("changed"):
-                self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
-                self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
-            return web.json_response(res, dumps=self.store.wire_json)
-        except chat_feedback.PreferencePersistenceError as exc:
-            return web.json_response(
-                {"error": {"code": "persistence_failed", "message": str(exc)}},
-                status=500,
-                dumps=self.store.wire_json,
-            )
-        except LookupError as exc:
-            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
-        except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "restore"},
+            invalid_fields_message="Invalid preference revoke fields",
+            fn=_invoke,
+        )
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
         return (

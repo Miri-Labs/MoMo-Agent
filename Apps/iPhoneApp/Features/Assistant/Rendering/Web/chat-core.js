@@ -285,7 +285,17 @@
           const previous = turn.parts.at(-1);
           if (previous?.type === 'text' && previous.messageID === message.id) {
             previous.text += block.text; previous.streaming = streaming;
-          } else turn.parts.push({ ...block, messageID:message.id, streaming });
+            previous.messageState = message.state;
+            previous.reaction = message.reaction || null;
+          } else {
+            turn.parts.push({
+              ...block,
+              messageID: message.id,
+              messageState: message.state,
+              reaction: message.reaction || null,
+              streaming
+            });
+          }
           messageText += block.text;
         } else if (block.type === 'attachment' && (message.role === 'user' || message.role === 'assistant')) {
           if (!block.attachmentID || !turn.attachments.some(item => item.attachmentID === block.attachmentID)) {

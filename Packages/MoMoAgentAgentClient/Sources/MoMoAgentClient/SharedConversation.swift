@@ -942,7 +942,7 @@ extension AgentClient {
     public func fetchConversationFeedback(afterTs: Double? = nil) async throws -> ConversationFeedbackSnapshot {
         var query: [URLQueryItem] = []
         if let afterTs, afterTs.isFinite, afterTs >= 0 {
-            query.append(.init(name: "after_ts", value: String(format: "%.6f", afterTs)))
+            query.append(.init(name: "after_ts", value: String(format: "%.9f", locale: Locale(identifier: "en_US_POSIX"), afterTs)))
         }
         let data = try await request(path: ["momo", "v1", "conversation", "feedback"], query: query)
         return try JSONDecoder().decode(ConversationFeedbackSnapshot.self, from: data)

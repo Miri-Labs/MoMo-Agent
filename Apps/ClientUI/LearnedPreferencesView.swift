@@ -90,7 +90,7 @@ struct LearnedPreferencesView: View {
                     HStack {
                         Spacer()
                         Button {
-                            Task { await loadPreferences(silent: false) }
+                            Task { await loadPreferences(silent: false, minimumInterval: 0) }
                         } label: {
                             Text("重新加载", bundle: AppLanguage.resourceBundle)
                                 .font(.system(size: 13, weight: .medium))
@@ -136,11 +136,11 @@ struct LearnedPreferencesView: View {
         }
         .background(MoMoPalette.canvas)
         .task(id: "\(store.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(refreshTrigger)") {
-            await loadPreferences(silent: hasLoadedOnce)
+            await loadPreferences(silent: hasLoadedOnce, minimumInterval: 10)
         }
         #if os(iOS)
         .refreshable {
-            await loadPreferences(silent: true)
+            await loadPreferences(silent: true, minimumInterval: 0)
         }
         #endif
     }
@@ -462,13 +462,13 @@ struct LearnedPreferencesView: View {
         return String(localized: "操作未完成", bundle: AppLanguage.resourceBundle)
     }
 
-    private func loadPreferences(silent: Bool) async {
+    private func loadPreferences(silent: Bool, minimumInterval: TimeInterval = 0) async {
         guard let store else { return }
         actionError = nil
         if !silent { isLoading = true }
         defer { isLoading = false }
         do {
-            let fetched = try await store.fetchLearnedPreferences()
+            let fetched = try await store.fetchLearnedPreferences(minimumInterval: minimumInterval)
             // Preserve any locally-revoked rows still visible for in-session Undo.
             let fetchedIDs = Set(fetched.items.map(\.id))
             let keptRevoked = response.items.filter { locallyRevokedIDs.contains($0.id) && !fetchedIDs.contains($0.id) }

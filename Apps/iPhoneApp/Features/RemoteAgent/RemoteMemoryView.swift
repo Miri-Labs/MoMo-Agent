@@ -298,7 +298,7 @@ struct RemoteMemoryView: View {
         }
         .task(id: "\(taskStore.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(learnedPreferencesRefreshToken)") {
             guard allowsAutoRefresh(), let store = taskStore else { return }
-            if let fetched = try? await store.fetchLearnedPreferences() {
+            if let fetched = try? await store.fetchLearnedPreferences(minimumInterval: 30) {
                 learnedPreferencesActiveCount = fetched.counts.active
             }
         }

@@ -192,13 +192,23 @@
       [...state.selected].sort((a, b) => a - b)
     ]);
   }
+  function syncPillComposerClasses(card) {
+    const prose = card?.closest?.('.prose');
+    if (prose) prose.classList.toggle('has-pill-composer', Boolean(prose.querySelector('.pill-composer')));
+    const wrap = card?.closest?.('.assistant-bubble-wrap');
+    if (wrap) wrap.classList.toggle('has-pill-composer', Boolean(wrap.querySelector('.pill-composer')));
+  }
   function renderChoiceCard(card, spec, stateKey, state, force = false) {
     const sig = choiceRenderSignature(spec, stateKey, state);
-    if (!force && card.dataset.renderSig === sig) return;
+    if (!force && card.dataset.renderSig === sig) {
+      syncPillComposerClasses(card);
+      return;
+    }
     if (!force && state.editingReason) {
       const existingInput = card.querySelector('input[data-decline-reason]');
       if (existingInput && existingInput.dataset.declineReason === stateKey) {
         card.dataset.renderSig = sig;
+        syncPillComposerClasses(card);
         return;
       }
     }
@@ -210,119 +220,123 @@
     card.dataset.status = state.status;
     card.setAttribute('data-markdown-copy', 'exclude');
     card.replaceChildren();
-    if (spec.title) card.append(element('div', 'momo-choice-title', spec.title));
-    if (state.status === 'submitted') {
-      const done = element('div', 'momo-choice-done');
-      done.append(element('span', 'momo-choice-done-badge', spec.doneSubmitBadge));
-      const rawSummary = String(state.doneText || (spec.mode === 'binary' ? '' : (spec.title || spec.submitLabel)) || '').trim();
-      const titleText = String(spec.title || '').trim();
-      const omitDuplicate = spec.mode === 'binary' && (!rawSummary || rawSummary === titleText);
-      if (rawSummary && !omitDuplicate) {
-        done.append(element('span', 'momo-choice-done-text', rawSummary.replace(/\n+/g, ' · ')));
+    try {
+      if (spec.title) card.append(element('div', 'momo-choice-title', spec.title));
+      if (state.status === 'submitted') {
+        const done = element('div', 'momo-choice-done');
+        done.append(element('span', 'momo-choice-done-badge', spec.doneSubmitBadge));
+        const rawSummary = String(state.doneText || (spec.mode === 'binary' ? '' : (spec.title || spec.submitLabel)) || '').trim();
+        const titleText = String(spec.title || '').trim();
+        const omitDuplicate = spec.mode === 'binary' && (!rawSummary || rawSummary === titleText);
+        if (rawSummary && !omitDuplicate) {
+          done.append(element('span', 'momo-choice-done-text', rawSummary.replace(/\n+/g, ' · ')));
+        }
+        card.append(done);
+        return;
       }
-      card.append(done);
-      return;
-    }
-    if (state.status === 'declined') {
-      const row = element('div', 'decline-inline-row');
-      row.append(element('span', 'momo-choice-done-badge declined', spec.doneDismissBadge));
-      if (state.editingReason) {
-        const composer = element('div', 'pill-composer');
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.dataset.declineReason = stateKey;
-        input.value = state.reasonDraft;
-        input.placeholder = t('补充原因…');
-        input.setAttribute('aria-label', t('补充原因…'));
-        const saveBtn = element('button', 'pill-send');
-        saveBtn.type = 'button';
-        saveBtn.dataset.action = 'choiceSaveReason';
-        saveBtn.dataset.stateKey = stateKey;
-        saveBtn.setAttribute('aria-label', t('保存原因'));
-        saveBtn.disabled = !state.reasonDraft.trim();
-        // Bundled static icon, never model HTML.
-        saveBtn.innerHTML = SVG_CHECK;
-        composer.append(input, saveBtn);
-        row.append(composer);
-      } else if (state.reasonSaved.trim()) {
-        const saved = element('div', state.justSaved ? 'saved-reason-inline just-saved' : 'saved-reason-inline');
-        saved.dataset.openReasonRow = stateKey;
-        const textSpan = element('span', 'saved-reason-text', state.reasonSaved.trim());
-        textSpan.title = state.reasonSaved.trim();
-        const slot = element('span', 'saved-check-slot');
-        const checkIcon = element('span', 'saved-check-icon');
-        checkIcon.setAttribute('aria-label', t('已记录'));
-        checkIcon.innerHTML = SVG_CHECK_CIRCLE;
-        const editBtn = element('button', 'saved-edit-btn');
-        editBtn.type = 'button';
-        editBtn.dataset.action = 'choiceOpenReason';
-        editBtn.dataset.stateKey = stateKey;
-        editBtn.setAttribute('aria-label', t('修改原因'));
-        editBtn.innerHTML = SVG_PENCIL;
-        slot.append(checkIcon, editBtn);
-        saved.append(textSpan, slot);
-        row.append(saved);
-      } else {
-        const reasonBtn = element('button', 'icon-subtle reason-trigger');
-        reasonBtn.type = 'button';
-        reasonBtn.dataset.action = 'choiceOpenReason';
-        reasonBtn.dataset.stateKey = stateKey;
-        reasonBtn.setAttribute('aria-label', t('补充原因…'));
-        const iconWrap = element('span');
-        iconWrap.innerHTML = SVG_PENCIL;
-        reasonBtn.append(iconWrap.firstChild, element('span', '', t('原因')));
-        row.append(reasonBtn);
+      if (state.status === 'declined') {
+        const row = element('div', 'decline-inline-row');
+        row.append(element('span', 'momo-choice-done-badge declined', spec.doneDismissBadge));
+        if (state.editingReason) {
+          const composer = element('div', 'pill-composer');
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.dataset.declineReason = stateKey;
+          input.value = state.reasonDraft;
+          input.placeholder = t('补充原因…');
+          input.setAttribute('aria-label', t('补充原因…'));
+          const saveBtn = element('button', 'pill-send');
+          saveBtn.type = 'button';
+          saveBtn.dataset.action = 'choiceSaveReason';
+          saveBtn.dataset.stateKey = stateKey;
+          saveBtn.setAttribute('aria-label', t('保存原因'));
+          saveBtn.disabled = !state.reasonDraft.trim();
+          // Bundled static icon, never model HTML.
+          saveBtn.innerHTML = SVG_CHECK;
+          composer.append(input, saveBtn);
+          row.append(composer);
+        } else if (state.reasonSaved.trim()) {
+          const saved = element('div', state.justSaved ? 'saved-reason-inline just-saved' : 'saved-reason-inline');
+          saved.dataset.openReasonRow = stateKey;
+          const textSpan = element('span', 'saved-reason-text', state.reasonSaved.trim());
+          textSpan.title = state.reasonSaved.trim();
+          const slot = element('span', 'saved-check-slot');
+          const checkIcon = element('span', 'saved-check-icon');
+          checkIcon.setAttribute('aria-label', t('已记录'));
+          checkIcon.innerHTML = SVG_CHECK_CIRCLE;
+          const editBtn = element('button', 'saved-edit-btn');
+          editBtn.type = 'button';
+          editBtn.dataset.action = 'choiceOpenReason';
+          editBtn.dataset.stateKey = stateKey;
+          editBtn.setAttribute('aria-label', t('修改原因'));
+          editBtn.innerHTML = SVG_PENCIL;
+          slot.append(checkIcon, editBtn);
+          saved.append(textSpan, slot);
+          row.append(saved);
+        } else {
+          const reasonBtn = element('button', 'icon-subtle reason-trigger');
+          reasonBtn.type = 'button';
+          reasonBtn.dataset.action = 'choiceOpenReason';
+          reasonBtn.dataset.stateKey = stateKey;
+          reasonBtn.setAttribute('aria-label', t('补充原因…'));
+          const iconWrap = element('span');
+          iconWrap.innerHTML = SVG_PENCIL;
+          reasonBtn.append(iconWrap.firstChild, element('span', '', t('原因')));
+          row.append(reasonBtn);
+        }
+        card.append(row);
+        return;
       }
-      card.append(row);
-      return;
-    }
-    if (spec.mode === 'binary') {
-      if (spec.detail) card.append(element('div', 'momo-choice-summary', spec.detail));
+      if (spec.mode === 'binary') {
+        if (spec.detail) card.append(element('div', 'momo-choice-summary', spec.detail));
+        const actions = element('div', 'momo-choice-actions');
+        const submitBtn = element('button', 'momo-choice-submit', spec.submitLabel);
+        submitBtn.type = 'button';
+        submitBtn.dataset.action = 'choiceSubmit';
+        submitBtn.dataset.stateKey = stateKey;
+        const dismissBtn = element('button', 'momo-choice-dismiss outlined', spec.dismissLabel);
+        dismissBtn.type = 'button';
+        dismissBtn.dataset.action = 'choiceDismiss';
+        dismissBtn.dataset.stateKey = stateKey;
+        actions.append(submitBtn, dismissBtn);
+        card.append(actions);
+        return;
+      }
+      const list = element('div', 'momo-choice-list');
+      spec.options.forEach((opt, idx) => {
+        const picked = state.selected.has(idx);
+        const row = element('button', 'momo-choice-opt');
+        row.type = 'button';
+        row.dataset.action = 'choiceToggle';
+        row.dataset.stateKey = stateKey;
+        row.dataset.index = String(idx);
+        row.setAttribute('aria-pressed', picked ? 'true' : 'false');
+        if (picked) row.classList.add('selected');
+        const box = element('span', spec.multi ? 'momo-choice-box' : 'momo-choice-radio', picked && spec.multi ? '✓' : '');
+        const copy = element('span', 'momo-choice-copy');
+        copy.append(element('span', 'momo-choice-label', opt.label));
+        if (opt.detail) copy.append(element('span', 'momo-choice-detail', opt.detail));
+        row.append(box, copy);
+        list.append(row);
+      });
+      card.append(list);
       const actions = element('div', 'momo-choice-actions');
-      const submitBtn = element('button', 'momo-choice-submit', spec.submitLabel);
+      const count = state.selected.size;
+      const submitText = spec.multi && count > 0 ? `${spec.submitLabel} (${count})` : spec.submitLabel;
+      const submitBtn = element('button', 'momo-choice-submit', submitText);
       submitBtn.type = 'button';
       submitBtn.dataset.action = 'choiceSubmit';
       submitBtn.dataset.stateKey = stateKey;
-      const dismissBtn = element('button', 'momo-choice-dismiss outlined', spec.dismissLabel);
+      submitBtn.disabled = count === 0;
+      const dismissBtn = element('button', 'momo-choice-dismiss', spec.dismissLabel);
       dismissBtn.type = 'button';
       dismissBtn.dataset.action = 'choiceDismiss';
       dismissBtn.dataset.stateKey = stateKey;
       actions.append(submitBtn, dismissBtn);
       card.append(actions);
-      return;
+    } finally {
+      syncPillComposerClasses(card);
     }
-    const list = element('div', 'momo-choice-list');
-    spec.options.forEach((opt, idx) => {
-      const picked = state.selected.has(idx);
-      const row = element('button', 'momo-choice-opt');
-      row.type = 'button';
-      row.dataset.action = 'choiceToggle';
-      row.dataset.stateKey = stateKey;
-      row.dataset.index = String(idx);
-      row.setAttribute('aria-pressed', picked ? 'true' : 'false');
-      if (picked) row.classList.add('selected');
-      const box = element('span', spec.multi ? 'momo-choice-box' : 'momo-choice-radio', picked && spec.multi ? '✓' : '');
-      const copy = element('span', 'momo-choice-copy');
-      copy.append(element('span', 'momo-choice-label', opt.label));
-      if (opt.detail) copy.append(element('span', 'momo-choice-detail', opt.detail));
-      row.append(box, copy);
-      list.append(row);
-    });
-    card.append(list);
-    const actions = element('div', 'momo-choice-actions');
-    const count = state.selected.size;
-    const submitText = spec.multi && count > 0 ? `${spec.submitLabel} (${count})` : spec.submitLabel;
-    const submitBtn = element('button', 'momo-choice-submit', submitText);
-    submitBtn.type = 'button';
-    submitBtn.dataset.action = 'choiceSubmit';
-    submitBtn.dataset.stateKey = stateKey;
-    submitBtn.disabled = count === 0;
-    const dismissBtn = element('button', 'momo-choice-dismiss', spec.dismissLabel);
-    dismissBtn.type = 'button';
-    dismissBtn.dataset.action = 'choiceDismiss';
-    dismissBtn.dataset.stateKey = stateKey;
-    actions.append(submitBtn, dismissBtn);
-    card.append(actions);
   }
   function buildChoiceCardPlaceholder(spec) {
     choiceSpecs.set(spec.id, spec);
@@ -393,12 +407,13 @@
     });
     if (payload && ctx.messageID) post('choiceDecision', payload);
   }
-  function isFeedbackEligibleMessage(turn) {
-    const mid = String(turn?.messageID || '');
+  function isFeedbackEligiblePart(turn, part) {
+    const mid = String(part?.messageID || turn?.messageID || '');
+    const state = String(part?.messageState || turn?.state || '');
     return latest?.chatFeedbackSupported !== false
       && turn?.role === 'assistant'
-      && turn?.state === 'complete'
-      && Boolean(turn?.text && turn.text.trim())
+      && state === 'complete'
+      && Boolean(part?.text && part.text.trim())
       && Boolean(mid)
       && !mid.startsWith('outgoing-')
       && !mid.startsWith('local-')
@@ -527,12 +542,12 @@
   }
   function syncTapbackChip(piece, turnNode, messageID, canReact, reaction, pop = false) {
     const valid = canReact ? normalizeReaction(reaction) : null;
-    turnNode?.classList.toggle('has-reaction', Boolean(valid));
     if (!valid) {
       if (piece.chip) {
         piece.chip.remove();
         piece.chip = null;
       }
+      turnNode?.classList.toggle('has-reaction', Boolean(turnNode?.querySelector('.momo-tapback-chip')));
       return;
     }
     if (!piece.chip) {
@@ -558,6 +573,7 @@
     } else {
       piece.chip.classList.remove('anim-pop');
     }
+    turnNode?.classList.toggle('has-reaction', true);
   }
   function syncSideTrigger(piece, messageID, canReact, copyText) {
     if (!canReact) {
@@ -584,8 +600,8 @@
   }
   function findFeedbackTargetForMessage(messageID) {
     for (const view of views.values()) {
-      if (!view.feedbackPiece || view.feedbackMessageID !== messageID) continue;
-      return { view, piece: view.feedbackPiece };
+      const piece = view.feedbackPieces?.get(messageID);
+      if (piece) return { view, piece };
     }
     return null;
   }
@@ -1058,10 +1074,12 @@
         piece.node.dataset.part = part.id; piece.type = part.type; view.pieces.set(part.id,piece);
       }
       if (part.type === 'text') {
+        const partMessageID = String(part.messageID || turn.messageID || '');
         piece.target = part.text; piece.streaming = part.streaming;
         piece.shown = piece.target;
+        piece.messageID = partMessageID;
         piece.node.dataset.bubbleId = `${turn.id}:${part.id}`;
-        piece.node.dataset.messageId = turn.messageID || '';
+        piece.node.dataset.messageId = partMessageID;
         piece.node.dataset.copyText = part.text;
         patchMarkdown(piece,piece.shown,piece.streaming,!hydrated);
       } else {
@@ -1078,34 +1096,42 @@
       view.pieces.delete(id);
     }
     syncChoiceCardsForTurn(view, turn);
-    const canReact = isFeedbackEligibleMessage(turn);
-    const activeReaction = canReact ? resolvedReactionForMessage(turn) : null;
-    let feedbackPiece = null;
-    if (canReact) {
-      for (let i = turn.parts.length - 1; i >= 0; i--) {
-        if (turn.parts[i].type === 'text') {
-          feedbackPiece = view.pieces.get(turn.parts[i].id) || null;
-          break;
-        }
-      }
+    // Bind reactions per distinct assistant message ID so multi-message turns (e.g. interim m1 + final m2)
+    // keep each message's Tapback chip, side trigger, and bubble attribution independent (NB2).
+    const feedbackEntryByMessage = new Map();
+    for (const part of turn.parts) {
+      if (part.type !== 'text' || !isFeedbackEligiblePart(turn, part)) continue;
+      const partMid = String(part.messageID || turn.messageID || '');
+      const piece = view.pieces.get(part.id);
+      if (piece && partMid) feedbackEntryByMessage.set(partMid, { piece, part, messageID: partMid });
     }
-    view.feedbackPiece = feedbackPiece;
-    view.feedbackMessageID = feedbackPiece ? turn.messageID : null;
+    const activePieceToEntry = new Map();
+    const feedbackPieces = new Map();
+    for (const entry of feedbackEntryByMessage.values()) {
+      activePieceToEntry.set(entry.piece, entry);
+      feedbackPieces.set(entry.messageID, entry.piece);
+    }
+    view.feedbackPieces = feedbackPieces;
+    let turnHasReaction = false;
     for (const piece of view.pieces.values()) {
       if (piece.type !== 'text') continue;
-      if (piece === feedbackPiece) {
-        syncTapbackChip(piece, view.node, turn.messageID, true, activeReaction, false);
-        syncSideTrigger(piece, turn.messageID, true, turn.text);
+      const entry = activePieceToEntry.get(piece);
+      if (entry) {
+        const activeReaction = resolvedReactionForMessageID(entry.messageID, entry.part.reaction || null);
+        if (activeReaction) turnHasReaction = true;
+        syncTapbackChip(piece, view.node, entry.messageID, true, activeReaction, false);
+        syncSideTrigger(piece, entry.messageID, true, entry.part.text);
+        if (openReactionPopover?.messageID === entry.messageID) {
+          syncOpenPopoverSelection(entry.messageID, activeReaction);
+        }
       } else {
         if (piece.chip) { piece.chip.remove(); piece.chip = null; }
         if (piece.trigger) { piece.trigger.remove(); piece.trigger = null; }
       }
     }
-    if (!feedbackPiece) {
-      view.node.classList.remove('has-reaction');
-      if (openReactionPopover?.turnNode === view.node) closeReactionPopover();
-    } else if (openReactionPopover?.messageID === turn.messageID) {
-      syncOpenPopoverSelection(turn.messageID, activeReaction);
+    view.node.classList.toggle('has-reaction', turnHasReaction);
+    if (openReactionPopover?.turnNode === view.node && !feedbackPieces.has(openReactionPopover.messageID)) {
+      closeReactionPopover();
     }
     if (turn.attachments.length) {
       const attachmentSignature = JSON.stringify(turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size]));

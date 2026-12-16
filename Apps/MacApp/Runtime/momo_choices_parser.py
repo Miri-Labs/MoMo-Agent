@@ -15,10 +15,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
-import html
 import json
 import re
 from typing import Any
+
+# ── Single-Source Message Reaction Taxonomy (shared by conversation_store & chat_feedback) ──
+
+POSITIVE_LEARNING_REACTIONS: frozenset[str] = frozenset({"thumbs_up", "heart", "spark"})
+NEGATIVE_LEARNING_REACTIONS: frozenset[str] = frozenset({"thumbs_down"})
+SOCIAL_ONLY_REACTIONS: frozenset[str] = frozenset({"smile"})
+LEARNING_REACTIONS: frozenset[str] = POSITIVE_LEARNING_REACTIONS | NEGATIVE_LEARNING_REACTIONS
+SUPPORTED_MESSAGE_REACTIONS: frozenset[str] = LEARNING_REACTIONS | SOCIAL_ONLY_REACTIONS
 
 # ── Host Grant-Token & Action-Confirm Security Helpers ────────────────────────
 
@@ -100,6 +107,7 @@ def sanitize_prompt_grant_text(text: str | None) -> str:
 
 _MD_CONTAINER_MARKERS_RE = re.compile(r"^(?:[ ]{0,3}(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*")
 _MD_ANY_CONTAINER_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*[ \t]*")
+_MD_LIST_MARKER_RE = re.compile(r"^([-*+]|\d{1,9}[.)])([ \t]+|$)")
 _OPENING_FENCE_RE = re.compile(r"^(`{3,}|~{3,})[ \t]*(.*)$")
 _CM_BACKSLASH_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 
@@ -145,14 +153,43 @@ def leading_indent_columns(text: str) -> tuple[int, str]:
 
 
 def normalize_fence_lang(info: str) -> tuple[str, str]:
-    """Return `(raw_lang_token, decoded_lang_token)` decoding CommonMark escapes and HTML entities."""
+    """Return `(raw_lang_token, decoded_lang_token)` aligned with `vendor/marked.js` info-string handling.
+
+    Applies CommonMark backslash unescaping (`momo\\-choices` -> `momo-choices`) without HTML-entity
+    decoding so `momo&#45;choices` is never misclassified as `language-momo-choices`.
+    """
     raw_token = (info or "").strip().split(None, 1)[0] if (info or "").strip() else ""
     if not raw_token:
         return "", ""
-    decoded = _CM_BACKSLASH_ESC_RE.sub(r"\1", raw_token)
-    decoded = html.unescape(decoded)
-    decoded = _CM_BACKSLASH_ESC_RE.sub(r"\1", decoded).strip().lower()
+    decoded = _CM_BACKSLASH_ESC_RE.sub(r"\1", raw_token).strip().lower()
     return raw_token.lower(), decoded
+
+
+def _strip_all_blockquotes(line: str) -> tuple[int, str, str]:
+    """Strip all valid CommonMark leading `>` markers; return `(depth, prefix, rest)`."""
+    depth = 0
+    pos = 0
+    n = len(line)
+    while pos < n:
+        cols, after_ws = leading_indent_columns(line[pos:])
+        if cols > 3 or not after_ws.startswith(">"):
+            break
+        gt_idx = line.find(">", pos)
+        pos = gt_idx + 1
+        if pos < n and line[pos] in (" ", "\t"):
+            pos += 1
+        depth += 1
+    return depth, line[:pos], line[pos:]
+
+
+def _visual_column_advance(text: str, start_col: int) -> int:
+    col = start_col
+    for ch in text:
+        if ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            col += 1
+    return col
 
 
 def strip_blockquote_depth(line: str, depth: int) -> tuple[bool, str]:
@@ -172,28 +209,43 @@ def match_fence_opener(
     line: str,
     *,
     allow_any_indent_for_choice: bool = False,
+    base_indent_cols: int = 0,
 ) -> tuple[str, str, int, str, str, str, bool] | None:
     """Parse a Markdown fenced code block opener line following CommonMark rules.
 
     Returns `(prefix, fence_char, fence_len, info, raw_lang, decoded_lang, valid_non_choice_indent)`.
     - In strict mode (`allow_any_indent_for_choice=False`, aligned with `marked.js`), any fence requires
-      `indent_cols <= 3` after valid container markers (`>`, list markers). Lines indented by 4+ spaces
-      or a leading tab are indented code blocks and never open a fence.
-    - In defense-in-depth sanitizer mode (`allow_any_indent_for_choice=True`, used by `policies.py`),
-      `momo-choices` openers also match at arbitrary indentation so nested list continuations can never
-      hide forged confirmation payloads from sanitization.
+      `indent_cols <= base_indent_cols + 3` after valid container markers (`>`, list markers). Top-level
+      lines indented by 4+ spaces or a leading tab are indented code blocks and never open a fence, while
+      fences inside active list items inherit the list item's `base_indent_cols`.
+    - In defense-in-depth sanitizer mode (`allow_any_indent_for_choice=True`), `momo-choices` openers
+      also match at arbitrary indentation.
     """
     m_strict = _MD_CONTAINER_MARKERS_RE.match(line)
     strict_prefix = m_strict.group(0) if m_strict else ""
+    effective_base = 0 if strict_prefix else max(0, int(base_indent_cols))
     indent_cols, strict_rest = leading_indent_columns(line[len(strict_prefix) :])
     m_strict_open = _OPENING_FENCE_RE.match(strict_rest)
-    if m_strict_open and indent_cols <= 3:
+    if m_strict_open and indent_cols <= effective_base + 3:
         fence_str = m_strict_open.group(1)
         fence_char = fence_str[0]
         info = m_strict_open.group(2)
         if not (fence_char == "`" and "`" in info):
             raw_lang, decoded_lang = normalize_fence_lang(info)
             return strict_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, True
+
+    if base_indent_cols > 0:
+        bq_depth, bq_prefix, after_bq = _strip_all_blockquotes(line)
+        if bq_depth > 0:
+            bq_indent, bq_rest = leading_indent_columns(after_bq)
+            m_bq_open = _OPENING_FENCE_RE.match(bq_rest)
+            if m_bq_open and bq_indent <= int(base_indent_cols) + 3:
+                fence_str = m_bq_open.group(1)
+                fence_char = fence_str[0]
+                info = m_bq_open.group(2)
+                if not (fence_char == "`" and "`" in info):
+                    raw_lang, decoded_lang = normalize_fence_lang(info)
+                    return bq_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, True
 
     if allow_any_indent_for_choice:
         m_any = _MD_ANY_CONTAINER_PREFIX_RE.match(line)
@@ -217,17 +269,62 @@ def scan_fenced_blocks(
     *,
     defense_in_depth: bool = False,
 ) -> list[FencedBlock]:
-    """Scan CommonMark fenced code blocks line-by-line, tracking outer fences, indents, and blockquotes."""
+    """Scan CommonMark fenced code blocks line-by-line, tracking outer fences, list indents, and blockquotes."""
     raw = str(markdown or "")
     if not raw:
         return []
     lines = raw.splitlines()
     blocks: list[FencedBlock] = []
+    # Active list-item content columns per blockquote depth: list of (bq_depth, content_col).
+    list_stack: list[tuple[int, int]] = []
     idx = 0
     total = len(lines)
     while idx < total:
         line = lines[idx]
-        opened = match_fence_opener(line, allow_any_indent_for_choice=defense_in_depth)
+        line_bq, _bq_prefix, after_bq = _strip_all_blockquotes(line)
+        if not after_bq.strip():
+            # Blank lines (including bare `>`) do not pop active list items at matching/shallower depth.
+            while list_stack and list_stack[-1][0] > line_bq:
+                list_stack.pop()
+            idx += 1
+            continue
+
+        while list_stack and list_stack[-1][0] > line_bq:
+            list_stack.pop()
+        line_indent, line_rest = leading_indent_columns(after_bq)
+        while list_stack and list_stack[-1][0] == line_bq and list_stack[-1][1] > line_indent:
+            list_stack.pop()
+        current_base_col = list_stack[-1][1] if (list_stack and list_stack[-1][0] == line_bq) else 0
+
+        # Check if this line starts one or more nested list items (e.g. `- item`, `1. item`, `- ```momo-choices`).
+        scan_col = line_indent
+        scan_rest = line_rest
+        item_base_col = current_base_col
+        while scan_col <= item_base_col + 3:
+            m_list = _MD_LIST_MARKER_RE.match(scan_rest)
+            if not m_list:
+                break
+            marker = m_list.group(1)
+            sep = m_list.group(2)
+            after_marker = scan_rest[m_list.end() :]
+            marker_end_col = scan_col + len(marker)
+            if not sep or not after_marker.strip():
+                content_col = marker_end_col + 1
+            else:
+                sep_end_col = _visual_column_advance(sep, marker_end_col)
+                # CommonMark: >4 spaces after list marker means indented code inside list, content col = marker + 1.
+                content_col = (marker_end_col + 1) if (sep_end_col - marker_end_col) >= 5 else sep_end_col
+            list_stack.append((line_bq, content_col))
+            item_base_col = content_col
+            sub_indent, sub_rest = leading_indent_columns(after_marker)
+            scan_col = content_col + sub_indent
+            scan_rest = sub_rest
+
+        opened = match_fence_opener(
+            line,
+            allow_any_indent_for_choice=defense_in_depth,
+            base_indent_cols=current_base_col,
+        )
         if opened is None:
             idx += 1
             continue
@@ -243,6 +340,7 @@ def scan_fenced_blocks(
             continue
 
         bq_depth = prefix.count(">")
+        fence_base_col = list_stack[-1][1] if (list_stack and list_stack[-1][0] == bq_depth) else 0
         closing_re = re.compile(rf"^{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
         start_line = idx
         orig_lines: list[str] = [line]
@@ -257,7 +355,10 @@ def scan_fenced_blocks(
             else:
                 inner = cur
             close_indent, close_rest = leading_indent_columns(inner)
-            if (defense_in_depth or close_indent <= 3) and closing_re.match(close_rest):
+            if fence_base_col > 0 and close_rest and close_indent < fence_base_col and not defense_in_depth:
+                # Non-blank line dedented past active list-item content column terminates the list item & fence.
+                break
+            if (defense_in_depth or close_indent <= fence_base_col + 3) and closing_re.match(close_rest):
                 orig_lines.append(cur)
                 idx += 1
                 break

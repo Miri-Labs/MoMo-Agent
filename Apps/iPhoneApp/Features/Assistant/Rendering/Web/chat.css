@@ -299,6 +299,9 @@ button[hidden], [hidden] { display: none !important; }
   min-width: 0;
   overflow: visible;
 }
+.assistant-bubble-wrap.has-pill-composer {
+  width: min(620px, calc(100% - 36px));
+}
 .assistant-bubble-wrap:has(.pill-composer) {
   width: min(620px, calc(100% - 36px));
 }
@@ -938,6 +941,7 @@ input[type=checkbox] { accent-color: var(--ink); }
 :root[data-large-type=true] .turn.user > .parts,
 :root[data-large-type=true] .assistant > .parts > .process-group,
 :root[data-large-type=true] .assistant-bubble-wrap { max-width: 90%; }
+:root[data-large-type=true] .assistant-bubble-wrap.has-pill-composer { width: 90%; }
 :root[data-large-type=true] .assistant-bubble-wrap:has(.pill-composer) { width: 90%; }
 
 .delta-fade, .delta-enter { animation: delta-fade .18s ease-out; }
@@ -1217,7 +1221,8 @@ input[type=checkbox] { accent-color: var(--ink); }
 }
 .pill-send:not(:disabled):active { transform: scale(.9); }
 .pill-send svg { width: 12.5px; height: 12.5px; display: block; }
-/* Ensure standalone choice cards expand to full available bubble width when entering decline-reason input on both desktop and mobile */
+/* Ensure standalone choice cards expand to full available bubble width when entering decline-reason input on both desktop and mobile (standalone class rule preserves Chrome < 105 Android WebView fallback) */
+.assistant .prose.has-pill-composer { width: 100%; }
 .assistant .prose:has(.pill-composer) { width: 100%; }
 @media (pointer: coarse) {
   .pill-composer {

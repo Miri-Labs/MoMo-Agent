@@ -325,7 +325,8 @@ class ConversationStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if ((error as? AgentHttpException)?.status == 404) {
+                val legacyMissingRoute = isLegacyMissingFeedbackRoute(error)
+                if (legacyMissingRoute) {
                     chatFeedbackCapabilityChecked = true
                 }
                 if (pendingFeedbackMutations[trimmedID] == token) {
@@ -338,7 +339,7 @@ class ConversationStore(
                         }
                         current.copy(
                             messageFeedback = reverted,
-                            chatFeedbackSupported = if ((error as? AgentHttpException)?.status == 404) false else current.chatFeedbackSupported,
+                            chatFeedbackSupported = if (legacyMissingRoute) false else current.chatFeedbackSupported,
                             feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
                         )
                     }
@@ -418,24 +419,26 @@ class ConversationStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if ((error as? AgentHttpException)?.status == 404 &&
-                    choice.disposition == "proceed" &&
-                    choice.sendReply &&
-                    choice.replyText.isNotBlank()
-                ) {
+                val legacyMissingRoute = isLegacyMissingFeedbackRoute(error)
+                if (legacyMissingRoute) {
                     chatFeedbackCapabilityChecked = true
-                    if (pendingChoiceMutations[stateKey] == token) {
-                        pendingChoiceMutations.remove(stateKey)
-                        _state.update { current ->
-                            current.copy(
-                                choiceStates = current.choiceStates + (stateKey to optimistic),
-                                chatFeedbackSupported = false,
-                                feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
-                            )
+                    if (choice.disposition == "proceed" &&
+                        choice.sendReply &&
+                        choice.replyText.isNotBlank()
+                    ) {
+                        if (pendingChoiceMutations[stateKey] == token) {
+                            pendingChoiceMutations.remove(stateKey)
+                            _state.update { current ->
+                                current.copy(
+                                    choiceStates = current.choiceStates + (stateKey to optimistic),
+                                    chatFeedbackSupported = false,
+                                    feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                                )
+                            }
                         }
+                        sendQuickReply(choice.replyText)
+                        return@launch
                     }
-                    sendQuickReply(choice.replyText)
-                    return@launch
                 }
                 if (pendingChoiceMutations[stateKey] == token) {
                     pendingChoiceMutations.remove(stateKey)
@@ -447,12 +450,19 @@ class ConversationStore(
                         }
                         current.copy(
                             choiceStates = reverted,
+                            chatFeedbackSupported = if (legacyMissingRoute) false else current.chatFeedbackSupported,
                             feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
                         )
                     }
                 }
             }
         }
+    }
+
+    private fun isLegacyMissingFeedbackRoute(error: Exception): Boolean {
+        if (chatFeedbackCapabilityChecked) return false
+        val httpError = error as? AgentHttpException ?: return false
+        return httpError.status == 404 && !httpError.isDomainNotFound
     }
 
     fun loadOlderPage(limit: Int = 50) {
