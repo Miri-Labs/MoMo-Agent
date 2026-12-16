@@ -157,6 +157,11 @@
       "file": "src/core/{replies,reasons}.ts, src/client/locales.ts, src/app/tools/main.ts, tests/tools.spec.ts, lib/",
       "reason": "Fix two false-failure chat edge cases: (1) mark unlinked MoMo chat follow-ups attached via orchestrator_route(attach) as acceptedSteer once the worker has read the input and explicitly acknowledges it, preventing false '没有收到单独答复' timeouts when the combined final result settles the turn; (2) refuse orchestrator_route(kind='ignore') on unanswered direct MoMo chat triggers unless they already have a queued/sent reply or specify covered_by_trigger_id naming a verified recent (<=120s) replied/accepted/attached direct MoMo chat sibling, recording structured reason { code: 'coveredBy', values: { trigger } }.",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped including tools.spec.ts + locales.spec.ts + docs.spec.ts, and tsdown build) and Tests/AgentRuntime/test_superagent_runtime.py (73 tests OK)."
+    },
+    {
+      "file": "src/executor/dsh.ts, tests/session-management.spec.ts, lib/index.js",
+      "reason": "Generalize NON_TRANSIENT quota/plan-limit/balance exhaustion matching across English and Chinese providers so HTTP 429 plan-quota errors fail fast instead of burning transient retries.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped, and tsdown build), Tests/Support/check-architecture-invariants.py PASS, and Tests/Support/run-agent-runtime-tests.py (437 tests OK, 7 skipped)."
     }
   ]
 }

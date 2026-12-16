@@ -57,6 +57,7 @@ from provider_notice import (
     check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
+    looks_like_provider_issue_line,
     provider_display_label,
     read_provider_notice,
     record_provider_issue,
@@ -1654,11 +1655,7 @@ class SuperAgentGateway:
             if not stripped:
                 continue
             # Only inspect lines that look like LLM/HTTP/provider errors, never generic prompt echoes.
-            if not re.search(
-                r"\b(401|402|403|429|529|insufficient_quota|usage_limit|quota|credit balance|overloaded_error|authentication_error|invalid_api_key|budget_exceeded|rate_limit|resource_exhausted)\b",
-                stripped,
-                re.IGNORECASE,
-            ):
+            if not looks_like_provider_issue_line(stripped):
                 continue
             if self._record_provider_issue(stripped):
                 break
@@ -1711,6 +1708,11 @@ class SuperAgentGateway:
 
     _ORCH_HTTP_STATUS_RE = re.compile(
         r"(?:^\s*\[?|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bError\s+code:\s*|\bAPI\s+error\s*\()([45]\d\d)\b",
+        re.IGNORECASE,
+    )
+
+    _TIMEOUT_ERROR_RE = re.compile(
+        r"\[code=TIMEOUT\b|\b(?:api[_-]?timeout[_-]?error|timed?\s*out|timeout|etimedout|gateway\s+timeout)\b|请求超时",
         re.IGNORECASE,
     )
 
@@ -1771,6 +1773,12 @@ class SuperAgentGateway:
 
     @classmethod
     def _is_non_retryable_orchestrator_error(cls, orch_error: dict, notice: dict | None = None) -> bool:
+        if notice is None and orch_error.get("raw_for_notice"):
+            notice = classify_provider_issue(
+                orch_error["raw_for_notice"],
+                provider=orch_error.get("provider", ""),
+                status_code=orch_error.get("status"),
+            )
         if notice and notice.get("kind") in ("auth", "quota"):
             return True
         code = str(orch_error.get("code") or "").strip().upper()
@@ -1852,12 +1860,85 @@ class SuperAgentGateway:
             or re.search(r"model[_\s-]*not[_\s-]*found|does\s+not\s+exist|not\s+found", detail, re.IGNORECASE)
         ):
             return f"{label} 模型不可用或不存在，请前往「设置 → 模型」检查模型名称或切换服务{suffix}。"
+        if status in (408, 504) or code == "TIMEOUT" or self._TIMEOUT_ERROR_RE.search(detail):
+            return f"{label} 请求超时，请稍后重试或检查网络连接。"
         if (
             (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
             or code in self._NON_RETRYABLE_ORCHESTRATOR_CODES
         ):
             return f"{label} 请求被拒绝，请前往「设置 → 模型」检查模型或接口配置{suffix}。"
         return f"{label} 调用失败，请稍后重试或在「设置 → 模型」检查配置{suffix}。"
+
+    def _active_provider_notice_for_failure(self, now: float) -> dict | None:
+        notice = read_provider_notice(self.data, now=now)
+        if not notice:
+            return None
+        active_scope = provider_scope(self.data, self._active_provider_hint())
+        notice_scope = str(notice.get("scope") or notice.get("provider") or "unknown")
+        same_scope = (
+            active_scope == "unknown"
+            or notice_scope in (active_scope, "unknown")
+            or (active_scope.startswith("custom:") and notice_scope == "custom")
+            or (notice_scope.startswith("custom:") and active_scope == "custom")
+        )
+        if not same_scope:
+            return None
+        updated_at = float(notice.get("updated_at", 0.0))
+        if notice.get("kind") in ("quota", "auth"):
+            return notice if updated_at <= now + 5.0 else None
+        return notice if (now - updated_at) <= 180.0 else None
+
+    def _format_unaccepted_chat_failure_reply(
+        self,
+        row: sqlite3.Row,
+        *,
+        notice: dict | None = None,
+        orch_error: dict | None = None,
+        timed_out: bool = False,
+    ) -> str:
+        """Build app-owned chat failure copy for runs that failed before ticket creation (never echoes raw SDK text)."""
+        if row["intent"] == "steer":
+            return "这条补充消息未被原任务接收。"
+        if notice and notice.get("short_error"):
+            return str(notice["short_error"])
+        if orch_error:
+            provider = orch_error.get("provider") or self._active_provider_hint()
+            label = provider_display_label(provider)
+            status = orch_error.get("status")
+            code = str(orch_error.get("code") or "").strip().upper()
+            raw_msg = str(orch_error.get("message") or "")
+            if code == "CONTEXT_WINDOW_EXCEEDED" or re.search(r"context[_\s-]*(?:length|window)", raw_msg, re.IGNORECASE):
+                return "当前上下文超出模型长度限制，请新开对话或精简内容后重试。"
+            if (
+                status == 404
+                or code in ("UNKNOWN_MODEL", "MODEL_UNSUPPORTED", "NO_ADAPTER")
+                or re.search(r"model[_\s-]*not[_\s-]*found|does\s+not\s+exist|not\s+found", raw_msg, re.IGNORECASE)
+            ):
+                return f"{label} 模型不可用或不存在，请前往「设置 → 模型」检查模型名称或切换服务。"
+            if status in (408, 504) or code == "TIMEOUT" or self._TIMEOUT_ERROR_RE.search(raw_msg):
+                return f"{label} 请求超时，请稍后重试或检查网络连接。"
+            if (
+                (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
+                or code in self._NON_RETRYABLE_ORCHESTRATOR_CODES
+            ):
+                return f"{label} 请求被拒绝，请前往「设置 → 模型」检查模型或接口配置。"
+            return f"{label} 暂时无法响应，请稍后重试或在「设置 → 模型」检查配置。"
+        if timed_out:
+            return "等待回复超时，请重新发送。"
+        return "这条请求未能确认受理，请重新发送。"
+
+    @classmethod
+    def _format_ticket_failure_reply(cls, notice: dict | None, reason: str) -> str:
+        """Build app-owned chat failure copy for an accepted task ticket that ended in failure."""
+        base = "这次交办的任务没能完成。"
+        if notice:
+            if notice.get("kind") == "rate_limit":
+                return base + "当时服务繁忙。"
+            if notice.get("kind") in ("quota", "auth") and notice.get("short_error"):
+                return base + str(notice["short_error"])
+        if reason and cls._TIMEOUT_ERROR_RE.search(reason):
+            return base + "模型请求超时，请稍后重试。"
+        return base
 
     def _requeue_chat_run_retry(self, row: sqlite3.Row, trig_row: sqlite3.Row, now: float) -> None:
         gen = int(row["execution_generation"] or 1)
@@ -2064,6 +2145,9 @@ class SuperAgentGateway:
             err = row["error"]
             legacy_failure = row["legacy_failure_ticket_id"]
             failure_reply = None
+            failure_notice: dict | None = None
+            failure_orch_error: dict | None = None
+            timed_out_failure = False
             followup_timeout = False
             if not ticket_id and dec and dec.get("kind") == "fanout":
                 # A subsequent snapshot can lose the route. Keep waiting for a handback or an exact receipt.
@@ -2095,6 +2179,8 @@ class SuperAgentGateway:
                         new_status = "failed"
                         wait_reason = None
                         err = self._format_orchestrator_turn_error(orch_error, notice)
+                        failure_notice = notice
+                        failure_orch_error = orch_error
                     elif orch_idle and now - float(row["updated_at"]) >= 120.0:
                         new_status = "failed"
                         wait_reason = None
@@ -2158,9 +2244,7 @@ class SuperAgentGateway:
                         err = notice["short_error"] if notice else "无法完成。"
                         if (ticket_strength(ticket) != "inferred" and not row["cancel_requested"]
                                 and (delivery != "sent" or not self._has_settled_non_ack_reply_for_work(row, ticket_id, origin))):
-                            failure_reply = "这次交办的任务没能完成。"
-                            if notice and notice["kind"] == "rate_limit":
-                                failure_reply += "当时服务繁忙。"
+                            failure_reply = self._format_ticket_failure_reply(notice, reason)
                 elif ended_outcome in ("dropped",) or t_state in ("dropped",):
                     ended_reason = str(ended_info.get("reason") or "") if isinstance(ended_info, dict) else ""
                     if ended_reason == "staleAttentionExpired":
@@ -2234,6 +2318,8 @@ class SuperAgentGateway:
                     new_status = "failed"
                     wait_reason = None
                     err = self._format_orchestrator_turn_error(matched_orch_error, notice)
+                    failure_notice = notice
+                    failure_orch_error = matched_orch_error
                 elif (trig_row is not None and polled_at is None and orch_idle and not dec
                       and now - float(row["updated_at"]) >= 120.0):
                     # The idle runtime never claimed it. Retire the trigger before inviting a resend.
@@ -2244,19 +2330,31 @@ class SuperAgentGateway:
                     (is_unavailable and (now - polled_at) >= 45.0)
                     or ((now - polled_at) >= 120.0 and (now - float(row["updated_at"])) >= 120.0)
                 ):
+                    active_notice = self._active_provider_notice_for_failure(now)
+                    non_retryable_notice = bool(
+                        active_notice
+                        and active_notice.get("kind") in ("quota", "auth")
+                        and float(active_notice.get("updated_at", 0.0)) >= polled_at - 5.0
+                    )
                     gen = int(row["execution_generation"] or 1)
-                    if gen < 2 and row["intent"] != "steer":
+                    if gen < 2 and row["intent"] != "steer" and not non_retryable_notice:
                         self._requeue_chat_run_retry(row, trig_row, now)
                         continue
                     new_status = "failed"
                     wait_reason = None
-                    recent_notice = self.current_provider_notice()
-                    if recent_notice and (now - float(recent_notice.get("updated_at", 0))) <= 180.0:
-                        err = recent_notice["short_error"]
+                    if active_notice:
+                        err = active_notice["short_error"]
+                        failure_notice = active_notice
                     else:
                         err = "等待回复超时，请重新发送。"
+                        timed_out_failure = True
             if new_status == "failed" and not ticket_id and not row["cancel_requested"]:
-                failure_reply = "这条补充消息未被原任务接收。" if row["intent"] == "steer" else "这条请求未能确认受理，请重新发送。"
+                failure_reply = self._format_unaccepted_chat_failure_reply(
+                    row,
+                    notice=failure_notice,
+                    orch_error=failure_orch_error,
+                    timed_out=timed_out_failure,
+                )
             if (new_status, ticket_id, wait_reason, err, legacy_failure) != (
                     row["status"], row["ticket_id"], row["wait_reason"], row["error"], row["legacy_failure_ticket_id"]):
                 with self.bridge.db:
