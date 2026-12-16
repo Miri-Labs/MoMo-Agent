@@ -246,12 +246,12 @@ class RecordingSummaryTests(unittest.TestCase):
         merged_id = summary.summary_id(lib, digest('\n\n'.join(s['text'] for s in merged_spans)))
         self.assertEqual('pending', summary.read(self.store, merged_id)['state'])
 
-        # Manual request and an unsynced library's auto request must never be pruned.
+        # Manual request (with a distinct window_id) and an unsynced library's auto request must never be pruned.
         manual = summary.enqueue(
             self.store,
-            dict(library_id=lib, window_id=f'{int(base_ts + 240)}-0', revision=digest('manual-only'), text='手动请求总结这条未同步片段内容。'),
+            dict(library_id=lib, window_id=f'{int(base_ts + 1000)}-0', revision=digest('manual-only'), text='手动请求总结这条未同步片段内容。'),
             auto_background=False,
-            window_end_at=base_ts + 260.0,
+            window_end_at=base_ts + 1020.0,
         )
         unsynced_lib = str(uuid.uuid4())
         unsynced = summary.enqueue(
