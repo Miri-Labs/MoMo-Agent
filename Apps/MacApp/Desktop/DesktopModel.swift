@@ -168,6 +168,7 @@ final class DesktopModel {
                     if self.selection == "today" {
                         await self.interestReading.refresh(minimumInterval: 0)
                     }
+                    await self.refreshModelQuota(force: false)
                 }
             }
             taskStore?.onAssistantMessage = { [weak self] in

@@ -207,4 +207,44 @@ final class ModelQuotaTests: XCTestCase {
         XCTAssertEqual(transport.capturedRequests[0].value(forHTTPHeaderField: "Authorization"), "Bearer test-secret")
         XCTAssertEqual(transport.capturedRequests[1].url?.query, "refresh=1")
     }
+
+    func testPrimaryBucketEscalatesOnWarningAndDisplayedPercentToggles() {
+        let sessionCalm = ModelQuotaBucket(id: "5h", name: "5h 限额", window: "5h", remainingPercent: 73, usedPercent: 27)
+        let weeklyCalm = ModelQuotaBucket(id: "7d", name: "周限额", window: "7d", remainingPercent: 36, usedPercent: 64)
+        let calmSnap = ModelQuotaSnapshot(provider: "custom", providerLabel: "MiniMax", buckets: [sessionCalm, weeklyCalm])
+
+        XCTAssertEqual(calmSnap.primaryBucket?.id, "5h")
+        XCTAssertEqual(calmSnap.maxUsedPercent, 64)
+        XCTAssertEqual(sessionCalm.displayedPercent(showingRemaining: false), 27)
+        XCTAssertEqual(sessionCalm.displayedPercent(showingRemaining: true), 73)
+
+        let sessionOk = ModelQuotaBucket(id: "5h", name: "5h 限额", window: "5h", remainingPercent: 58, usedPercent: 42)
+        let weeklyWarning = ModelQuotaBucket(id: "7d", name: "周限额", window: "7d", remainingPercent: 17, usedPercent: 83)
+        let warningSnap = ModelQuotaSnapshot(provider: "openai-codex", buckets: [sessionOk, weeklyWarning])
+
+        XCTAssertEqual(warningSnap.primaryBucket?.id, "7d")
+        XCTAssertEqual(warningSnap.maxUsedPercent, 83)
+
+        let exhaustedSnap = ModelQuotaSnapshot(provider: "custom", balanceText: "可用余额 ¥0.00", exhausted: true, buckets: [])
+        XCTAssertNil(exhaustedSnap.primaryBucket)
+        XCTAssertEqual(exhaustedSnap.maxUsedPercent, 100)
+        XCTAssertEqual(exhaustedSnap.compactBalanceLabel, "¥0.00")
+    }
+
+    func testCompactBalanceLabelExtraction() {
+        let rmb = ModelQuotaSnapshot(provider: "custom", providerLabel: "DeepSeek", balanceText: "可用余额 ¥48.20")
+        XCTAssertEqual(rmb.compactBalanceLabel, "¥48.20")
+
+        let usd = ModelQuotaSnapshot(provider: "anthropic", balanceText: "额外用量 $12.50 / $20.00")
+        XCTAssertEqual(usd.compactBalanceLabel, "$12.50")
+
+        let large = ModelQuotaSnapshot(provider: "custom", balanceText: "可用余额 ¥12345.67")
+        XCTAssertEqual(large.compactBalanceLabel, "¥12345")
+
+        let cny = ModelQuotaSnapshot(provider: "custom", balanceText: "余额 88.5 CNY")
+        XCTAssertEqual(cny.compactBalanceLabel, "88.5CNY")
+
+        let nonCurrency = ModelQuotaSnapshot(provider: "custom", balanceText: "套餐有效")
+        XCTAssertNil(nonCurrency.compactBalanceLabel)
+    }
 }

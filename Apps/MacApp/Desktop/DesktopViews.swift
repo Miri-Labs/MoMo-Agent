@@ -64,12 +64,26 @@ struct DesktopRoot: View {
                     busy: model.taskStore?.hasActiveTask == true,
                     memoryCount: model.vaultSnapshot.flatVisibleItems.count,
                     updater: model.updater,
+                    isPrepared: model.isPrepared,
+                    modelQuota: model.modelQuota,
+                    loadingModelQuota: model.loadingModelQuota,
+                    modelQuotaError: model.modelQuotaError,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
                         } else {
                             model.selection = target
                         }
+                    },
+                    onOpenQuotaPopover: {
+                        Task { await model.refreshModelQuota(force: false) }
+                    },
+                    onRefreshQuota: {
+                        Task { await model.refreshModelQuota(force: true) }
+                    },
+                    onOpenModelSettings: {
+                        model.managingModel = true
+                        openWindow(id: MoMoAgentMacApp.settingsID)
                     },
                     onOpenSettings: {
                         openWindow(id: MoMoAgentMacApp.settingsID)
@@ -293,6 +307,19 @@ struct DesktopRoot: View {
             }
         } message: { notice in
             Text(verbatim: notice.message)
+        }
+        .task(id: model.isPrepared && model.busy == nil) {
+            guard model.isPrepared && model.busy == nil else { return }
+            while !Task.isCancelled {
+                await model.refreshModelQuota(force: false)
+                do { try await Task.sleep(for: .seconds(300)) } catch { break }
+            }
+        }
+        .onChange(of: model.status?.agentOnline) { oldValue, newValue in
+            if newValue == true, oldValue != true, model.isPrepared, model.busy == nil,
+               model.modelQuota == nil || model.modelQuotaError != nil {
+                Task { await model.refreshModelQuota(force: false) }
+            }
         }
     }
 }
@@ -542,12 +569,27 @@ private struct DesktopSidebarRail: View {
     let busy: Bool
     let memoryCount: Int
     let updater: DesktopUpdater
+    let isPrepared: Bool
+    let modelQuota: ModelQuotaSnapshot?
+    let loadingModelQuota: Bool
+    let modelQuotaError: String?
     let onSelect: (String) -> Void
+    let onOpenQuotaPopover: () -> Void
+    let onRefreshQuota: () -> Void
+    let onOpenModelSettings: () -> Void
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
     @State private var flagsMonitor: Any?
     @Namespace private var activeTileNamespace
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private var shouldShowQuotaButton: Bool {
+        guard isPrepared else { return false }
+        if let snapshot = modelQuota {
+            return snapshot.supported
+        }
+        return loadingModelQuota || modelQuotaError != nil
+    }
 
     private var brandHelpText: String {
         if busy { return "MoMo 正在处理任务…" }
@@ -656,6 +698,18 @@ private struct DesktopSidebarRail: View {
                 ) {
                     updater.expandFloatingCard()
                 }
+                .padding(.bottom, 4)
+            }
+
+            if shouldShowQuotaButton {
+                DesktopSidebarQuotaButton(
+                    snapshot: modelQuota,
+                    loading: loadingModelQuota,
+                    errorMessage: modelQuotaError,
+                    onOpenPopover: onOpenQuotaPopover,
+                    onRefresh: onRefreshQuota,
+                    onOpenModelSettings: onOpenModelSettings
+                )
                 .padding(.bottom, 4)
             }
 
@@ -1081,6 +1135,262 @@ private struct DesktopSidebarRailItem: View {
             btn.accessibilityIdentifier(accessibilityID)
         } else {
             btn
+        }
+    }
+}
+
+/// Compact bottom-rail quota ring surfacing the active model provider's quota/balance with a detail popover.
+private struct DesktopSidebarQuotaButton: View {
+    let snapshot: ModelQuotaSnapshot?
+    let loading: Bool
+    let errorMessage: String?
+    let onOpenPopover: () -> Void
+    let onRefresh: () -> Void
+    let onOpenModelSettings: () -> Void
+    @State private var hovered = false
+    @State private var showingPopover = false
+    @State private var pulsing = false
+    @AppStorage(ModelQuotaDisplayMode.storageKey) private var displayModeRaw = ModelQuotaDisplayMode.used.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(
+        snapshot: ModelQuotaSnapshot?,
+        loading: Bool,
+        errorMessage: String?,
+        onOpenPopover: @escaping () -> Void,
+        onRefresh: @escaping () -> Void,
+        onOpenModelSettings: @escaping () -> Void
+    ) {
+        self.snapshot = snapshot
+        self.loading = loading
+        self.errorMessage = errorMessage
+        self.onOpenPopover = onOpenPopover
+        self.onRefresh = onRefresh
+        self.onOpenModelSettings = onOpenModelSettings
+    }
+
+    private var displayMode: ModelQuotaDisplayMode {
+        ModelQuotaDisplayMode(rawValue: displayModeRaw) ?? .used
+    }
+
+    private var isInitialLoading: Bool {
+        loading && snapshot == nil
+    }
+
+    private var shouldPulse: Bool {
+        isInitialLoading && !reducedMotion && scenePhase == .active
+    }
+
+    private var primaryBucket: ModelQuotaBucket? {
+        snapshot?.primaryBucket
+    }
+
+    private var maxUsedPercent: Int {
+        snapshot?.maxUsedPercent ?? 0
+    }
+
+    private var isExhausted: Bool {
+        snapshot?.exhausted == true
+    }
+
+    private var isAlertState: Bool {
+        guard snapshot != nil else { return false }
+        return isExhausted || maxUsedPercent >= 80
+    }
+
+    private var ringColor: Color {
+        ModelQuotaStyle.ringColor(
+            maxUsedPercent: maxUsedPercent,
+            exhausted: isExhausted,
+            colorScheme: colorScheme
+        )
+    }
+
+    private var ringFraction: Double {
+        guard let bucket = primaryBucket else { return 0 }
+        let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+        guard value > 0 else { return 0 }
+        return max(0.05, min(1.0, Double(value) / 100.0))
+    }
+
+    private var captionText: String {
+        if isInitialLoading { return "额度" }
+        if errorMessage != nil && snapshot == nil { return "额度" }
+        if let bucket = primaryBucket {
+            let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+            return "\(value)%"
+        }
+        if let snapshot, !snapshot.balanceText.isEmpty {
+            return snapshot.compactBalanceLabel ?? (snapshot.exhausted ? "耗尽" : "余额")
+        }
+        return "额度"
+    }
+
+    private var hasNumericCaption: Bool {
+        primaryBucket != nil || snapshot?.compactBalanceLabel != nil
+    }
+
+    private var captionColor: Color {
+        if isAlertState { return ringColor }
+        if showingPopover || hovered { return MoMoPalette.ink.opacity(0.86) }
+        return MoMoPalette.muted.opacity(0.88)
+    }
+
+    private var activeTileFill: Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 38.0 / 255, green: 38.0 / 255, blue: 43.0 / 255, opacity: 1.0)
+            : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
+    }
+
+    private var activeTileRim: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.13)
+            : Color.black.opacity(0.07)
+    }
+
+    private var helpText: String {
+        if isInitialLoading {
+            return String(localized: "正在获取模型额度…")
+        }
+        if let snapshot {
+            let provider = snapshot.displayProviderLabel.isEmpty ? String(localized: "模型额度") : snapshot.displayProviderLabel
+            if !snapshot.buckets.isEmpty {
+                let prefix = displayMode.showingRemaining ? "剩余" : "已用"
+                let parts = snapshot.buckets.prefix(3).map { bucket in
+                    let label = bucket.name.isEmpty ? bucket.window : bucket.name
+                    let pct = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+                    return "\(label) \(prefix) \(pct)%"
+                }
+                return "\(provider) · \(parts.joined(separator: " · "))"
+            }
+            if !snapshot.balanceText.isEmpty {
+                return "\(provider) · \(snapshot.balanceText)"
+            }
+            if !snapshot.summary.isEmpty {
+                return "\(provider) · \(snapshot.summary)"
+            }
+            return "\(provider) 额度详情"
+        }
+        if let errorMessage, !errorMessage.isEmpty {
+            return errorMessage
+        }
+        return String(localized: "模型额度与用量")
+    }
+
+    private func syncPulse() {
+        if shouldPulse {
+            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        } else {
+            withAnimation(nil) {
+                pulsing = false
+            }
+        }
+    }
+
+    var body: some View {
+        let tileShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let trackColor = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.14 : 0.10)
+
+        Button {
+            showingPopover.toggle()
+        } label: {
+            VStack(spacing: 3.5) {
+                ZStack {
+                    if showingPopover {
+                        tileShape
+                            .fill(activeTileFill)
+                            .shadow(
+                                color: colorScheme == .dark ? Color.black.opacity(0.36) : Color.black.opacity(0.065),
+                                radius: colorScheme == .dark ? 6 : 4,
+                                x: 0,
+                                y: colorScheme == .dark ? 2 : 1.5
+                            )
+                            .overlay {
+                                tileShape.strokeBorder(activeTileRim, lineWidth: 0.5)
+                            }
+                    } else if hovered {
+                        tileShape.fill(MoMoPalette.hoverFill)
+                    }
+
+                    ZStack {
+                        Circle()
+                            .stroke(trackColor, lineWidth: 2.3)
+
+                        if isInitialLoading {
+                            Circle()
+                                .stroke(MoMoPalette.ink.opacity(pulsing ? 0.30 : 0.10), lineWidth: 2.3)
+                        } else if errorMessage != nil && snapshot == nil {
+                            Image(systemName: "exclamationmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.muted)
+                        } else if primaryBucket != nil {
+                            if ringFraction > 0 {
+                                Circle()
+                                    .trim(from: 0, to: ringFraction)
+                                    .stroke(
+                                        ringColor,
+                                        style: StrokeStyle(lineWidth: 2.3, lineCap: .round)
+                                    )
+                                    .rotationEffect(.degrees(-90))
+                                    .animation(reducedMotion ? nil : .easeOut(duration: 0.25), value: ringFraction)
+                            }
+                        } else if let snapshot, !snapshot.balanceText.isEmpty {
+                            Circle()
+                                .stroke(ringColor, lineWidth: 2.3)
+                            Circle()
+                                .fill(ringColor)
+                                .frame(width: 4, height: 4)
+                        }
+                    }
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                }
+                .frame(width: 42, height: 34)
+
+                Text(verbatim: captionText)
+                    .font(.system(
+                        size: 10.5,
+                        weight: (isAlertState || showingPopover) ? .semibold : (hasNumericCaption ? .medium : .regular)
+                    ))
+                    .tracking(-0.08)
+                    .monospacedDigit()
+                    .foregroundStyle(captionColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(height: 13)
+            }
+            .frame(width: 58)
+            .padding(.vertical, 2)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
+        .onHover { hovered = $0 }
+        .onAppear { syncPulse() }
+        .onDisappear { pulsing = false }
+        .onChange(of: shouldPulse) { _, _ in syncPulse() }
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .accessibilityIdentifier("desktop.sidebar.quota")
+        .popover(isPresented: $showingPopover, arrowEdge: .trailing) {
+            ModelQuotaPopoverContent(
+                snapshot: snapshot,
+                loading: loading,
+                errorMessage: errorMessage,
+                onRefresh: onRefresh,
+                onOpenModelSettings: {
+                    showingPopover = false
+                    onOpenModelSettings()
+                }
+            )
+        }
+        .onChange(of: showingPopover) { _, isOpen in
+            if isOpen {
+                onOpenPopover()
+            }
         }
     }
 }
