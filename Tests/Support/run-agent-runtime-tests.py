@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 CORE_TEST_FILES: tuple[str, ...] = (
     "Tests/AgentRuntime/test_architecture_invariants.py",
+    "Tests/AgentRuntime/test_attach_testflight_build.py",
     "Tests/AgentRuntime/test_momo_doctor.py",
     "Tests/AgentRuntime/test_context.py",
     "Tests/AgentRuntime/test_memory_review.py",

@@ -17,7 +17,6 @@ import time
 from typing import Any
 
 from backends.protocols import OneshotRequest, OneshotResponse
-from backends.registry import read_configured_model
 from .acp_client import AcpError, AcpTimeoutError, AgyAcpClient, DenyAllPolicy, McpOnlyPolicy
 from .mcp_bridge import EphemeralMcpHttpServer
 
@@ -163,6 +162,7 @@ class AgyAcpPool:
         env: dict[str, str] | None = None,
         add_dirs: Sequence[Path] = (),
         mcp_servers: Sequence[dict[str, Any]] = (),
+        dangerously_skip_permissions: bool = False,
     ) -> None:
         self._client_factory = client_factory
         self._max_clients = max(1, int(max_clients))
@@ -170,6 +170,7 @@ class AgyAcpPool:
         self._env = dict(env) if env is not None else None
         self._add_dirs = tuple(Path(d) for d in add_dirs)
         self._mcp_servers = tuple(mcp_servers)
+        self._dangerously_skip_permissions = bool(dangerously_skip_permissions)
         self._sem = threading.BoundedSemaphore(self._max_clients)
         self._idle: queue.LifoQueue[_PooledSlot] = queue.LifoQueue()
         self._lock = threading.Lock()
@@ -183,7 +184,12 @@ class AgyAcpPool:
             if self._client_factory is not None:
                 client = self._client_factory(work_dir)
             else:
-                client = AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs)
+                client = AgyAcpClient(
+                    cwd=work_dir,
+                    env=self._env,
+                    add_dirs=self._add_dirs,
+                    dangerously_skip_permissions=self._dangerously_skip_permissions,
+                )
             client.start()
         except Exception:
             with contextlib.suppress(Exception):
@@ -359,13 +365,15 @@ class AgyOneshotRunner:
         self._explicit_model = model
 
     def _resolve_model(self, request_model: str, reasoning_effort: str | None = None) -> str:
+        # Default generic fast oneshots (Today todos, recording screening, etc.) to the fast/light
+        # Gemini model so 30s-60s extraction budgets never time out on heavy high-thinking models.
+        # Callers that want the flagship model pass `model=` explicitly.
         if request_model.strip():
             base = request_model.strip()
         elif self._explicit_model.strip():
             base = self._explicit_model.strip()
         else:
-            _, cfg_model = read_configured_model(self.data_dir)
-            base = cfg_model or DEFAULT_ONESHOT_MODEL
+            base = DEFAULT_ONESHOT_MODEL
         return apply_reasoning_effort_suffix(base, reasoning_effort)
 
     def complete(self, request: OneshotRequest) -> OneshotResponse:
