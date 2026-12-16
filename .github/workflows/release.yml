@@ -101,13 +101,15 @@ jobs:
       zip_mib: ${{ steps.publish.outputs.zip_mib }}
       dmg_sha: ${{ steps.publish.outputs.dmg_sha }}
       zip_sha: ${{ steps.publish.outputs.zip_sha }}
+      notes_en_b64: ${{ steps.publish.outputs.notes_en_b64 }}
       dmg_mirror_url: ${{ steps.mirror.outputs.dmg_mirror_url }}
       zip_mirror_url: ${{ steps.mirror.outputs.zip_mirror_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 20
+          fetch-depth: 50
+          fetch-tags: true
 
       - name: Verify required Apple signing & notarization secrets
         env:
@@ -313,22 +315,59 @@ jobs:
           DMG_SHA=$(shasum -a 256 "$DMG" | awk '{print $1}')
           ZIP_SHA=$(shasum -a 256 "$ZIP" | awk '{print $1}')
 
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          ## MoMo Agent ${TAG} (macOS Apple Silicon — Developer ID Signed & Apple Notarized)
+          NOTES_EN=$(python3 - <<'PY'
+          import re, subprocess
+          prev = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD~1"],
+              capture_output=True, text=True
+          ).stdout.strip()
+          rev_range = f"{prev}..HEAD" if prev else "-n 10"
+          cmd = ["git", "log", "--no-merges", "--pretty=format:%s"]
+          cmd.extend(rev_range.split() if rev_range.startswith("-") else [rev_range])
+          subjects = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()
+          skip = re.compile(r"^(?:Merge |chore\(release\):|chore\(retro\):|Revert )", re.I)
+          prefix = re.compile(r"^(?:feat|fix|perf|refactor|docs|style|test|build|ci|chore)(?:\([^)]+\))?!?:\s*", re.I)
+          bullets, seen = [], set()
+          for s in subjects:
+              s = s.strip()
+              if not s or skip.match(s):
+                  continue
+              clean = prefix.sub("", s).strip()
+              if not clean:
+                  continue
+              clean = clean[0].upper() + clean[1:]
+              if clean not in seen:
+                  seen.add(clean)
+                  bullets.append(f"- {clean}")
+              if len(bullets) >= 8:
+                  break
+          print("\n".join(bullets))
+          PY
+          )
 
-          Self-contained Apple Silicon macOS release signed with **Developer ID Application** and **Apple Notarized**, bundling standalone Python, Node.js, and SuperAgent runtime.
-
-          👉 Website Download Page: [momoagent.im/download](https://momoagent.im/download/) ([English](https://momoagent.im/en/download/))
-          👉 iPhone & Apple Watch Beta: [TestFlight](https://testflight.apple.com/join/CyXeY2MP)
-
-          ## Checksums
-
-          - \`MoMo-Agent-Mac-Apple-Silicon-${VERSION}.dmg\` (${DMG_MIB})
-            - SHA-256: \`${DMG_SHA}\`
-          - \`MoMo-Agent-Mac-Apple-Silicon-${VERSION}.zip\` (${ZIP_MIB})
-            - SHA-256: \`${ZIP_SHA}\`
-          - Commit: \`${GITHUB_SHA}\`
-          EOF
+          {
+            echo "## MoMo Agent ${TAG} (macOS Apple Silicon — Developer ID Signed & Apple Notarized)"
+            echo ""
+            echo "Self-contained Apple Silicon macOS release signed with **Developer ID Application** and **Apple Notarized**, bundling standalone Python, Node.js, and SuperAgent runtime."
+            echo ""
+            echo "👉 Website Download Page: [momoagent.im/download](https://momoagent.im/download/) ([English](https://momoagent.im/en/download/))"
+            echo "👉 Changelog: [momoagent.im/changelog](https://momoagent.im/changelog/) ([English](https://momoagent.im/en/changelog/))"
+            echo "👉 iPhone & Apple Watch Beta: [TestFlight](https://testflight.apple.com/join/CyXeY2MP)"
+            if [ -n "$NOTES_EN" ]; then
+              echo ""
+              echo "## What's New"
+              echo ""
+              printf '%s\n' "$NOTES_EN"
+            fi
+            echo ""
+            echo "## Checksums"
+            echo ""
+            echo "- \`MoMo-Agent-Mac-Apple-Silicon-${VERSION}.dmg\` (${DMG_MIB})"
+            echo "  - SHA-256: \`${DMG_SHA}\`"
+            echo "- \`MoMo-Agent-Mac-Apple-Silicon-${VERSION}.zip\` (${ZIP_MIB})"
+            echo "  - SHA-256: \`${ZIP_SHA}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } > "$RUNNER_TEMP/release-notes.md"
 
           if [ "$FORCE" = "true" ] && gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag
@@ -342,10 +381,12 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest
 
+          NOTES_EN_B64=$(printf '%s' "$NOTES_EN" | base64 | tr -d '\n')
           echo "dmg_mib=${DMG_MIB}" >> "$GITHUB_OUTPUT"
           echo "zip_mib=${ZIP_MIB}" >> "$GITHUB_OUTPUT"
           echo "dmg_sha=${DMG_SHA}" >> "$GITHUB_OUTPUT"
           echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
+          echo "notes_en_b64=${NOTES_EN_B64}" >> "$GITHUB_OUTPUT"
 
       - name: Sync Mac Release to ModelScope China mirror (optional)
         id: mirror
@@ -692,6 +733,7 @@ jobs:
           ZIP_MIB: ${{ needs.release-mac.outputs.zip_mib }}
           DMG_SHA: ${{ needs.release-mac.outputs.dmg_sha }}
           ZIP_SHA: ${{ needs.release-mac.outputs.zip_sha }}
+          NOTES_EN_B64: ${{ needs.release-mac.outputs.notes_en_b64 }}
           DMG_MIRROR_URL: ${{ needs.release-mac.outputs.dmg_mirror_url }}
           ZIP_MIRROR_URL: ${{ needs.release-mac.outputs.zip_mirror_url }}
         run: |
@@ -700,6 +742,7 @@ jobs:
             exit 0
           fi
           DATE_UTC=$(date -u +%Y-%m-%d)
+          NOTES_EN=$(printf '%s' "${NOTES_EN_B64:-}" | base64 -d 2>/dev/null || true)
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${WEB_SYNC_TOKEN}" \
@@ -715,4 +758,5 @@ jobs:
               --arg zipSha "$ZIP_SHA" \
               --arg dmgMirrorUrl "$DMG_MIRROR_URL" \
               --arg zipMirrorUrl "$ZIP_MIRROR_URL" \
-              '{event_type: "momo-release-published", client_payload: {version: $version, tag: $tag, releaseDate: $releaseDate, dmgMib: $dmgMib, zipMib: $zipMib, dmgSha: $dmgSha, zipSha: $zipSha, dmgMirrorUrl: $dmgMirrorUrl, zipMirrorUrl: $zipMirrorUrl}}')"
+              --arg notesEn "$NOTES_EN" \
+              '{event_type: "momo-release-published", client_payload: {version: $version, tag: $tag, releaseDate: $releaseDate, dmgMib: $dmgMib, zipMib: $zipMib, dmgSha: $dmgSha, zipSha: $zipSha, dmgMirrorUrl: $dmgMirrorUrl, zipMirrorUrl: $zipMirrorUrl, notesEn: $notesEn}}')"
