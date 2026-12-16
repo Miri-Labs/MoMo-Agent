@@ -34,7 +34,7 @@ log = logging.getLogger("momo.agy_triage")
 
 DEFAULT_PROACTIVE_MODEL = "gemini-4-neon-high"
 DEFAULT_TRIAGE_TIMEOUT = 150.0
-DEFAULT_WORKER_TIMEOUT = 360.0
+DEFAULT_WORKER_TIMEOUT = 720.0
 
 TRIAGE_DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -673,7 +673,7 @@ class AgyWorkerRunner:
                         sid,
                         followup_prompt,
                         policy=policy,
-                        timeout=min(remaining, 120.0),
+                        timeout=min(remaining, 240.0),
                         stop=stop,
                         on_update=_on_update,
                     )

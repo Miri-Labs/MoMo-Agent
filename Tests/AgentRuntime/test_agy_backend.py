@@ -3268,7 +3268,21 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_proactivity_retry_thread_window_worker_streaming_and_prompt_decoupling(self) -> None:
         from backends.agy.acp_client import AcpRpcError
-        from backends.agy.triage import build_proactive_orchestrator_system_prompt
+        from backends.agy.gateway import (
+            MAX_PROACTIVE_RETRIES,
+            PROACTIVE_RETRY_BACKOFFS,
+            _is_retryable_proactive_error,
+        )
+        from backends.agy.triage import DEFAULT_WORKER_TIMEOUT, build_proactive_orchestrator_system_prompt
+
+        # 0. Verify widened worker budget (720s) and ~93s retry backoff window + cold-start -32000 classification.
+        self.assertEqual(DEFAULT_WORKER_TIMEOUT, 720.0)
+        self.assertEqual(MAX_PROACTIVE_RETRIES, 3)
+        self.assertEqual(PROACTIVE_RETRY_BACKOFFS, (8.0, 25.0, 60.0))
+        self.assertTrue(_is_retryable_proactive_error(AcpRpcError(-32000, "Authentication required")))
+        self.assertTrue(_is_retryable_proactive_error(AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")))
+        self.assertFalse(_is_retryable_proactive_error(AcpRpcError(-32000, "quota_exceeded: usage limit reached")))
+        self.assertFalse(_is_retryable_proactive_error(AcpRpcError(-32000, "You are not logged into Antigravity")))
 
         # 1. Triage system prompt separates 0-cost background Worker dispatch from Worker-side default silence.
         triage_prompt = build_proactive_orchestrator_system_prompt(self.data / "agy/bin/momo-cli", has_mcp=True)
@@ -3284,8 +3298,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             client_factory=self._client_factory,
             manage_acp=True,
         )
-        gw._max_proactive_retries = 1
-        gw._proactive_retry_backoffs = (0.05,)
+        gw._max_proactive_retries = 2
+        gw._proactive_retry_backoffs = (0.03, 0.05)
         self.addCleanup(gw._close_acp_resources)
         self.addCleanup(gw.bridge.db.close)
         self.addCleanup(gw.store.db.close)
@@ -3357,9 +3371,10 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 turns_row = gw.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_turns'").fetchone()
                 self.assertEqual(int(turns_row["value"]), 1)
 
-                # 3. Transient -32602 failure before prompt preserves session_id, requeues trigger, and succeeds on retry!
+                # 3. Transient -32602 then cold-start -32000 ("Authentication required" from oauth2 EOF)
+                # both preserve session_id, reset the poisoned client, requeue, and succeed on retry!
                 orig_ensure = gw._ensure_warm_proactive_client
-                fail_once = {"done": False}
+                fail_state = {"calls": 0}
 
                 class _FailSetModelClient:
                     alive = True
@@ -3370,10 +3385,21 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     def close(self):
                         pass
 
+                class _FailColdAuthClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def new_session(self, **kwargs):
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def close(self):
+                        pass
+
                 def _flaky_ensure(triage_dir):
-                    if not fail_once["done"]:
-                        fail_once["done"] = True
+                    fail_state["calls"] += 1
+                    if fail_state["calls"] == 1:
                         return _FailSetModelClient(), True
+                    if fail_state["calls"] == 2:
+                        return _FailColdAuthClient(), True
                     return orig_ensure(triage_dir)
 
                 with patch.object(gw, "_ensure_warm_proactive_client", side_effect=_flaky_ensure):
@@ -3387,7 +3413,8 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     )
                     gw._trigger_wakeup.set()
                     await _wait_until(lambda: any("明天下午三点评审" in m for m in _assistant_msgs()))
-                self.assertEqual(gw._proactive_session_id, saved_sid, "Pre-prompt -32602 must NOT drop persisted session_id")
+                self.assertEqual(fail_state["calls"], 3)
+                self.assertEqual(gw._proactive_session_id, saved_sid, "Pre-prompt transient errors must NOT drop persisted session_id")
 
                 # 4. Exhausted retries record a visible `decision='failed'` entry instead of silently disappearing.
                 class _AlwaysFailClient:
