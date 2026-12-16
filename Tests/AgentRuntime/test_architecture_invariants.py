@@ -611,6 +611,126 @@ def compute_proactive_engagement_feedback(data_dir):
             [],
         )
 
+    def test_workflow_dispatch_payload_ceiling_guard_is_falsifiable(self) -> None:
+        ten_keys_jq = """
+        jobs:
+          sync:
+            steps:
+              - run: |
+                  jq -n '{event_type: "release", client_payload: {k1: $a, k2: $b, k3: $c, k4: $d, k5: $e, k6: $f, k7: $g, k8: $h, k9: $i, k10: {nested1: "a,b", nested2: [1, 2]}}}'
+        """
+        self.assertEqual(
+            INV._find_workflow_dispatch_payload_violations(ten_keys_jq, ".github/workflows/release.yml"),
+            [],
+        )
+
+        # Mutation 1: 11 top-level keys in jq literal (GitHub REST API rejects >10 with HTTP 422)
+        eleven_keys_jq = ten_keys_jq.replace("k10: {nested1:", "k10: $j, k11: {nested1:")
+        v_jq = INV._find_workflow_dispatch_payload_violations(eleven_keys_jq, ".github/workflows/release.yml")
+        self.assertEqual(len(v_jq), 1, v_jq)
+        self.assertIn("11 top-level properties", v_jq[0])
+
+        # Mutation 2: multi-line JSON-quoted client_payload with 11 keys
+        eleven_keys_json = """
+        jobs:
+          sync:
+            steps:
+              - run: |
+                  cat <<'EOF'
+                  {
+                    "event_type": "release",
+                    "client_payload": {
+                      "a": 1, "b": 2, "c": 3, "d": 4, "e": 5,
+                      "f": 6, "g": 7, "h": 8, "i": 9, "j": 10,
+                      "k": 11
+                    }
+                  }
+                  EOF
+        """
+        v_json = INV._find_workflow_dispatch_payload_violations(eleven_keys_json, ".github/workflows/release.yml")
+        self.assertEqual(len(v_json), 1, v_json)
+        self.assertIn("11 top-level properties", v_json[0])
+
+    def test_workflow_yaml_and_shell_syntax_guard_is_falsifiable(self) -> None:
+        # Real workflows on disk must pass full YAML + `bash -n` validation with PyYAML required.
+        workflows_dir = ROOT / ".github" / "workflows"
+        wf_files = sorted(p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"})
+        self.assertTrue(wf_files, "Expected at least one GitHub Actions workflow file")
+        for wf_file in wf_files:
+            rel_path = wf_file.relative_to(ROOT).as_posix()
+            self.assertEqual(
+                INV._find_workflow_yaml_and_shell_violations(
+                    wf_file.read_text(encoding="utf-8"),
+                    rel_path,
+                    require_yaml=True,
+                ),
+                [],
+            )
+
+        # Valid workflow with GitHub Actions expressions, inline Python heredoc, and non-bash step passes.
+        valid_wf = """
+name: Demo
+on: workflow_dispatch
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bash with expr and python heredoc
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python3 - <<'PY'
+          print("ok")
+          PY
+          fi
+      - name: Python shell step (ignored by bash -n)
+        shell: python
+        run: |
+          def helper(x):
+              return x + 1
+"""
+        self.assertEqual(
+            INV._find_workflow_yaml_and_shell_violations(valid_wf, ".github/workflows/demo.yml", require_yaml=True),
+            [],
+        )
+
+        # Mutation 1: invalid YAML fails
+        broken_yaml = "name: Bad\njobs:\n  build:\n    steps: [\n"
+        v_yaml = INV._find_workflow_yaml_and_shell_violations(broken_yaml, ".github/workflows/bad.yml", require_yaml=True)
+        self.assertEqual(len(v_yaml), 1, v_yaml)
+        self.assertIn("invalid YAML", v_yaml[0])
+
+        # Mutation 2: broken bash syntax inside a `run:` block fails
+        broken_bash = """
+name: BadBash
+on: workflow_dispatch
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Unclosed if
+        run: |
+          if [ "$FOO" = "bar" ]; then
+            echo "missing fi"
+"""
+        v_bash = INV._find_workflow_yaml_and_shell_violations(broken_bash, ".github/workflows/bad.yml", require_yaml=True)
+        self.assertEqual(len(v_bash), 1, v_bash)
+        self.assertIn("bash -n", v_bash[0])
+
+        # Mutation 3: pure-stdlib fallback (no YAML parser, e.g., bare system python pre-push hook)
+        # must still skip `shell: python` steps and catch broken bash syntax.
+        self.assertEqual(
+            INV._find_workflow_yaml_and_shell_violations(valid_wf, ".github/workflows/demo.yml", use_yaml_parser=False),
+            [],
+        )
+        v_bash_fallback = INV._find_workflow_yaml_and_shell_violations(
+            broken_bash,
+            ".github/workflows/bad.yml",
+            use_yaml_parser=False,
+        )
+        self.assertEqual(len(v_bash_fallback), 1, v_bash_fallback)
+        self.assertIn("bash -n", v_bash_fallback[0])
+
 
 if __name__ == "__main__":
     unittest.main()
