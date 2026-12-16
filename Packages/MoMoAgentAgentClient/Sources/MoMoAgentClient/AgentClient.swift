@@ -94,6 +94,17 @@ public struct AgentClient: Sendable {
         try JSONDecoder().decode(AgentCapabilities.self, from: await request(path: ["v1", "capabilities"]))
     }
 
+    public func modelQuota(refresh: Bool = false) async throws -> ModelQuotaSnapshot {
+        let query = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        let data = try await request(
+            path: ["momo", "v1", "model", "quota"],
+            method: "GET",
+            query: query,
+            timeout: 15
+        )
+        return try JSONDecoder().decode(ModelQuotaSnapshot.self, from: data)
+    }
+
     public func desktopFrames() -> AsyncThrowingStream<DesktopPicture, Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let worker = Task {

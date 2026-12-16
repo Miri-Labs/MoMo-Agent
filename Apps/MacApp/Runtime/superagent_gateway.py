@@ -62,6 +62,7 @@ from provider_notice import (
     read_provider_notice,
     record_provider_issue,
 )
+from provider_quota import QuotaCache
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
 from recording_triage import (
@@ -719,6 +720,7 @@ class SuperAgentGateway:
         self._pending_transcript_sources: dict[str, dict[str, object]] = {}
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
+        self._quota_cache = QuotaCache()
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
 
@@ -732,6 +734,7 @@ class SuperAgentGateway:
         app.router.add_post("/v1/runs/{run_id}/stop", self.handle_stop_run)
         app.router.add_get("/momo/v1/proactive", self.handle_get_proactive)
         app.router.add_post("/momo/v1/proactive", self.handle_post_proactive)
+        app.router.add_get("/momo/v1/model/quota", self.handle_get_model_quota)
         app.router.add_post("/momo/v1/proactive/ingest", self.handle_proactive_ingest)
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
         app.router.add_get("/momo/v1/briefing/editions", self.handle_list_briefing_editions)
@@ -4250,6 +4253,7 @@ class SuperAgentGateway:
                     "runs": {"method": "POST", "path": "/v1/runs"},
                     "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
                     "proactive": {"method": "GET", "path": "/momo/v1/proactive"},
+                    "model_quota": {"method": "GET", "path": "/momo/v1/model/quota"},
                 },
             }
         )
@@ -4258,6 +4262,14 @@ class SuperAgentGateway:
         if refused := self._check_bearer(request):
             return refused
         return web.json_response({"object": "list", "data": [{"id": self.model_name or "default", "object": "model"}]})
+
+    async def handle_get_model_quota(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        raw_refresh = str(request.query.get("refresh") or "").strip().lower()
+        force = raw_refresh in {"1", "true", "yes"}
+        snap = await asyncio.to_thread(self._quota_cache.get, self.data, force=force)
+        return web.json_response(snap.to_dict())
 
     # ── /v1/runs (Recording summary & direct background runs) ───────────────────
 

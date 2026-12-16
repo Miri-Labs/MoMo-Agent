@@ -2209,7 +2209,7 @@ struct DesktopSettings: View {
             case .general: terms = [String(localized: "通用"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "更新方式"), String(localized: "版本"), "Updates", String(localized: "主动守护"), String(localized: "巡检频率"), String(localized: "勿扰时段"), String(localized: "守护规则"), "Life Pulse", String(localized: "提示词"), String(localized: "时间线"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画")]
             case .controls: terms = [String(localized: "电脑控制"), String(localized: "屏幕与控制权限"), String(localized: "连接与权限")]
             case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
-            case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy"]
+            case .model: terms = [String(localized: "模型"), String(localized: "额度"), String(localized: "用量"), String(localized: "配额"), "Quota", "Usage", String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy", "MiniMax", "DeepSeek", "Kimi", "GLM", String(localized: "智谱")]
             case .speech: terms = [String(localized: "声纹与转录"), String(localized: "声纹"), String(localized: "转录"), String(localized: "说话人"), "MOSS", "ReDimNet2", "Core ML", String(localized: "热词")]
             case .pairing: terms = [String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问")]
             case .connectors: terms = [String(localized: "连接器"), String(localized: "飞书"), "Feishu", "Lark", String(localized: "邮件"), "Email", "Composio", "Outlook", "Gmail", "OAuth"]
@@ -2242,6 +2242,17 @@ struct DesktopSettings: View {
             if let store = model.taskStore {
                 ChatModeSettings(store: store)
             }
+            if model.isPrepared {
+                Section("额度与用量") {
+                    ModelQuotaCardView(
+                        snapshot: model.modelQuota,
+                        loading: model.loadingModelQuota,
+                        errorMessage: model.modelQuotaError,
+                        onRefresh: { Task { await model.refreshModelQuota(force: true) } }
+                    )
+                    .padding(.vertical, 2)
+                }
+            }
             Section("接入方式") {
                 ModelConnectionFields(model: model)
             }
@@ -2261,6 +2272,9 @@ struct DesktopSettings: View {
             if let failure = model.failure { Text(failure).font(.callout).foregroundStyle(MoMoPalette.failure).textSelection(.enabled) }
         }
         .formStyle(.grouped)
+        .task(id: model.modelProvider) {
+            await model.refreshModelQuota()
+        }
     }
 
     private var preferences: some View {

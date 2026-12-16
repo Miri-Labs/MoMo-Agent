@@ -221,11 +221,11 @@ struct ModelConnectionFields: View {
             VStack(spacing: 16) {
                 subscriptionIdentity
                 modelSelection
-                if model.modelProvider == .agy, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
+                if let quota = (model.modelAccount?.quota ?? model.modelQuota), !quota.summary.isEmpty {
                     Text(quota.summary)
                         .font(.system(size: 12))
                         .foregroundStyle(quota.exhausted ? MoMoPalette.failure : .secondary)
-                        .accessibilityIdentifier("model.agy.quota")
+                        .accessibilityIdentifier(model.modelProvider == .agy ? "model.agy.quota" : "model.subscription.quota")
                 }
             }
             .padding(20)
@@ -238,7 +238,7 @@ struct ModelConnectionFields: View {
                     Spacer(minLength: 0)
                     modelSelection.frame(maxWidth: 264)
                 }.desktopSettingsRow()
-                if model.modelProvider == .agy, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
+                if model.modelQuota == nil, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
                     HStack(spacing: 24) {
                         Text("额度").font(.system(size: 14, weight: .medium))
                         Spacer(minLength: 0)
@@ -248,7 +248,7 @@ struct ModelConnectionFields: View {
                             .multilineTextAlignment(.trailing)
                     }
                     .desktopSettingsRow()
-                    .accessibilityIdentifier("model.agy.quota")
+                    .accessibilityIdentifier(model.modelProvider == .agy ? "model.agy.quota" : "model.subscription.quota")
                 }
             }
         }
