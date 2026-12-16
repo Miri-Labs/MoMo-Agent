@@ -380,16 +380,20 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     private func reloadAll() async {
         error = nil
-        model.speechHost.refreshStatus()
+        async let statusRefresh: SpeechBundleStatus? = model.speechHost.refreshStatusAsync()
         do {
             async let p = model.voiceprintProfiles()
             async let st = model.transcriptionStatus()
-            let (fetchedProfiles, fetchedStatus) = try await (p, st)
+            let (fetchedProfiles, fetchedStatus, _) = try await (p, st, statusRefresh)
             profiles = fetchedProfiles
             txStatus = fetchedStatus
             settings = fetchedStatus.settings
             hotwordsText = settings.customHotwords.joined(separator: ", ")
+        } catch is CancellationError {
+            _ = await statusRefresh
+            return
         } catch {
+            _ = await statusRefresh
             self.error = error.localizedDescription
         }
     }
