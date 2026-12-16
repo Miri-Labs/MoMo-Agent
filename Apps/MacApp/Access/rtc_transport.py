@@ -71,6 +71,10 @@ def permitted_route(method, path):
         ):
             return path, False, False
         return None
+    if not context and parts.path == '/momo/v1/diagnostics/upload' and not parts.query:
+        if method == 'POST':
+            return parts.path, False, False
+        return None
     if not context and parts.path in ('/momo/v1/briefing/editions', '/momo/v1/briefing/edition'):
         query = parse_qs(parts.query, keep_blank_values=True)
         if method == 'GET' and parts.path == '/momo/v1/briefing/editions':

@@ -82,6 +82,7 @@ final class DesktopModel {
     var selection = "chat"
     var managingConnection = false
     var managingModel = false
+    var managingDiagnostics = false
     var isPairingDevice = false
     var isPrepared: Bool { connection != nil }
     var hasBundledRuntime: Bool { FileManager.default.fileExists(atPath: repository.appendingPathComponent("runtime-manifest.json").path) }
@@ -838,7 +839,14 @@ final class DesktopModel {
                              repository.appendingPathComponent(script).path] + arguments + ["--data-dir", dataDirectory.path]
         process.environment = ProcessInfo.processInfo.environment.filter {
             ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-             "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"].contains($0.key)
+             "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+             "MOMO_LOG_LEVEL", "MOMO_DIAGNOSTICS_UPLOAD_URL"].contains($0.key)
+        }
+        if let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !appVersion.isEmpty {
+            process.environment?["MOMO_APP_VERSION"] = appVersion
+        }
+        if let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, !appBuild.isEmpty {
+            process.environment?["MOMO_APP_BUILD"] = appBuild
         }
         process.environment?["PATH"] = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path
             + ":" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/pnpm").path
@@ -847,10 +855,8 @@ final class DesktopModel {
         process.currentDirectoryURL = repository
         let log = dataDirectory.appendingPathComponent("runtime/desktop-" + URL(fileURLWithPath: script).deletingPathExtension().lastPathComponent + ".log")
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: log.path),
-           let size = attrs[.size] as? UInt64, size > 2_097_152 {
-            FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        } else if !FileManager.default.fileExists(atPath: log.path) {
+        Self.rotateDesktopLogIfOversized(at: log, maxBytes: 5_242_880, backupCount: 3)
+        if !FileManager.default.fileExists(atPath: log.path) {
             FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
         let handle = try FileHandle(forWritingTo: log)
@@ -861,6 +867,34 @@ final class DesktopModel {
             try? privateWrite(recorded, to: pidFile(for: script))
         }
         return process
+    }
+
+    private static func rotateDesktopLogIfOversized(at log: URL, maxBytes: UInt64, backupCount: Int) {
+        let fm = FileManager.default
+        guard backupCount >= 1,
+              let attrs = try? fm.attributesOfItem(atPath: log.path),
+              let size = attrs[.size] as? UInt64,
+              size >= maxBytes else {
+            return
+        }
+        let dir = log.deletingLastPathComponent()
+        let base = log.lastPathComponent
+        let oldest = dir.appendingPathComponent("\(base).\(backupCount)")
+        try? fm.removeItem(at: oldest)
+        for index in stride(from: backupCount - 1, through: 1, by: -1) {
+            let src = dir.appendingPathComponent("\(base).\(index)")
+            let dst = dir.appendingPathComponent("\(base).\(index + 1)")
+            if fm.fileExists(atPath: src.path) {
+                try? fm.removeItem(at: dst)
+                try? fm.moveItem(at: src, to: dst)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dst.path)
+            }
+        }
+        let firstBackup = dir.appendingPathComponent("\(base).1")
+        try? fm.removeItem(at: firstBackup)
+        try? fm.moveItem(at: log, to: firstBackup)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: firstBackup.path)
+        fm.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
     }
 
     private func command(_ executable: String, _ arguments: [String]) async throws {

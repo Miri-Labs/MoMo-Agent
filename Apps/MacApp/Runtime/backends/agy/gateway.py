@@ -23,6 +23,7 @@ from aiohttp import web
 
 from backends.registry import read_configured_model
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
+from runtime_logging import build_startup_banner, configure_runtime_logging
 from superagent_gateway import SuperAgentGateway
 from superagent_runtime import DEFAULT_PROACTIVE_RULES, MOMO_PROMPT_CONFIG, REPOSITORY
 from .acp_client import (
@@ -1300,7 +1301,10 @@ class AgyGateway(SuperAgentGateway):
 
                 try:
                     turn_started_ns = time.time_ns()
+                    turn_mono = time.monotonic()
+                    log.info("agy.chat_start run_id=%s ticket_id=%s model=%s intent=%s", run_id, ticket_id, desired_model, intent)
                     active_sid, reply_text, stop_reason = await asyncio.to_thread(_run_chat_turn)
+                    elapsed_ms = int((time.monotonic() - turn_mono) * 1000)
                     if active_sid:
                         self._main_chat_session_id = active_sid
                         self._main_chat_mode = chat_mode
@@ -1310,11 +1314,20 @@ class AgyGateway(SuperAgentGateway):
                         self._main_mem_fingerprint = mem_fp
 
                     if stop_reason == "cancelled" or stop_ev.is_set():
+                        log.info("agy.chat_cancelled run_id=%s ticket_id=%s elapsed_ms=%d", run_id, ticket_id, elapsed_ms)
                         self._mark_chat_run_cancelled(run_id, ticket_id=ticket_id)
                         return
 
                     if not reply_text:
                         reply_text = "我刚刚没收到完整回复，你可以再说一遍试试。"
+                    log.info(
+                        "agy.chat_done run_id=%s ticket_id=%s elapsed_ms=%d stop_reason=%s reply_chars=%d",
+                        run_id,
+                        ticket_id,
+                        elapsed_ms,
+                        stop_reason or "end_turn",
+                        len(reply_text),
+                    )
                     self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=reply_text[:400])
                     self._deliver_outbound(
                         {
@@ -1338,7 +1351,15 @@ class AgyGateway(SuperAgentGateway):
                             await asyncio.to_thread(self._reset_warm_chat_client)
                         return
 
-                    log.warning("AGY chat turn failed (%s): %s", run_id, exc)
+                    elapsed_ms = int((time.monotonic() - turn_mono) * 1000) if "turn_mono" in locals() else -1
+                    log.warning(
+                        "agy.chat_failed run_id=%s ticket_id=%s elapsed_ms=%d error_type=%s detail=%s",
+                        run_id,
+                        ticket_id,
+                        elapsed_ms,
+                        type(exc).__name__,
+                        exc,
+                    )
                     if isinstance(exc, (AcpError, TimeoutError)):
                         await asyncio.to_thread(self._reset_warm_chat_client)
                     notice = self._record_provider_issue(exc, provider="agy")
@@ -1677,9 +1698,11 @@ class AgyGateway(SuperAgentGateway):
                     )
                     return active_sid, reused, dec
 
+                t_triage = time.monotonic()
                 try:
                     active_sid, reused_session, decision = await asyncio.to_thread(_run_orchestrator_turn)
                 except Exception as exc:
+                    triage_ms = int((time.monotonic() - t_triage) * 1000)
                     if triage_stop.is_set() or self._stopping:
                         return
                     if isinstance(exc, (AcpError, TimeoutError)):
@@ -1690,7 +1713,15 @@ class AgyGateway(SuperAgentGateway):
                             return
                     attempts_used = self._proactive_retry_counts.pop(trig_id, 0)
                     self._proactive_retry_not_before.pop(trig_id, None)
-                    log.warning("AGY proactive triage failed (%s): %s", trig_id, exc)
+                    log.warning(
+                        "agy.triage_failed trig_id=%s kind=%s elapsed_ms=%d attempts=%d error_type=%s detail=%s",
+                        trig_id,
+                        kind,
+                        triage_ms,
+                        attempts_used,
+                        type(exc).__name__,
+                        exc,
+                    )
                     self._record_provider_issue(exc, provider="agy")
                     self._record_decision(
                         {
@@ -1719,13 +1750,14 @@ class AgyGateway(SuperAgentGateway):
             self._active_stops.pop(trig_id, None)
             self._trigger_wakeup.set()
 
+        triage_ms = int((time.monotonic() - t_triage) * 1000)
         log.info(
-            "AGY proactive decision (%s, kind=%s): decision=%s title=%r reason=%r",
+            "agy.triage_done trig_id=%s kind=%s decision=%s elapsed_ms=%d reused=%s",
             trig_id,
             kind,
             decision.decision,
-            decision.title,
-            decision.reason[:140],
+            triage_ms,
+            reused_session,
         )
 
         now_iso = _iso_now()
@@ -1996,6 +2028,8 @@ class AgyGateway(SuperAgentGateway):
                 def _on_trace(tr: WorkerTrace) -> None:
                     self._record_worker_trace(ticket_id, tr)
 
+                t_worker = time.monotonic()
+                log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
                 res = await asyncio.to_thread(
                     worker.run_task,
                     ticket_id=ticket_id,
@@ -2008,9 +2042,18 @@ class AgyGateway(SuperAgentGateway):
                     on_trace=_on_trace,
                     followup_queue=followup_queue,
                 )
+                worker_ms = int((time.monotonic() - t_worker) * 1000)
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
                 outcome = "completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status)
+                log.info(
+                    "agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d reply_chars=%d",
+                    ticket_id,
+                    outcome,
+                    worker_ms,
+                    res.trace.turn_count if res.trace is not None else 0,
+                    len(res.reply_text or ""),
+                )
                 self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=res.summary)
                 self._persist_proactive_state_on_loop()
                 if res.status == "completed" and res.reply_text:
@@ -2071,6 +2114,7 @@ def run_agy_gateway(
     """Start ContextService + AgyGateway on MoMo's configured loopback ports (zero DSH, zero Gemini API Key)."""
     from context_server import ContextService
 
+    configure_runtime_logging("momo.agy_gateway", log_path=data / "runtime/desktop-momo_agent.log")
     auth = AgyAuthProvider()
     if not auth.binary():
         raise ValueError("Antigravity CLI (agy) is not installed; install agy or switch model provider")
@@ -2084,17 +2128,21 @@ def run_agy_gateway(
         manage_acp=True,
     )
     app = gateway.create_app()
-    print(
-        json.dumps(
-            {
-                "application": "MoMoAgent",
-                "engine": "agy",
-                "backend": "agy",
-                "data_directory": str(data),
-                "model": gateway.model_name,
-            }
-        ),
-        flush=True,
+    banner = build_startup_banner(
+        data,
+        engine="agy",
+        provider="agy",
+        model=gateway.model_name,
+        repo_root=REPOSITORY,
+        extra={"backend": "agy", "runtime_source": str(REPOSITORY / "Apps/MacApp/Runtime/backends/agy")},
+    )
+    print(json.dumps(banner, ensure_ascii=False), flush=True)
+    log.info(
+        "gateway.started engine=agy app=%s(%s) model=%s port=%s",
+        banner["app_version"],
+        banner["app_build"],
+        banner["model"] or "-",
+        connection["port"],
     )
 
     async def start_context(_: web.Application) -> None:

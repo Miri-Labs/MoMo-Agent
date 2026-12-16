@@ -7,12 +7,17 @@ from __future__ import annotations
 from collections.abc import Callable
 import concurrent.futures
 import json
+import logging
 from pathlib import Path
 import threading
+import time
 from typing import Any
 import urllib.parse
 
 from backends.protocols import OneshotRequest, OneshotResponse
+from runtime_logging import safe_endpoint_host
+
+log = logging.getLogger("momo.direct_http")
 
 
 def _usage(response) -> dict[str, int] | None:
@@ -49,6 +54,54 @@ def run_direct_http_oneshot(
     model_id = request.model or llm["model_id"]
     timeout = float(request.timeout_seconds or 60.0)
     instructions = request.instructions or request.system_prompt or "Follow the user prompt accurately."
+    endpoint_host = safe_endpoint_host(llm.get("base_url")) or "-"
+    t0 = time.monotonic()
+
+    try:
+        return _execute_direct_http_oneshot(
+            data=data,
+            llm=llm,
+            provider=provider,
+            scope=scope,
+            model_id=model_id,
+            timeout=timeout,
+            instructions=instructions,
+            request=request,
+            background_provider_request=background_provider_request,
+            check_stream_failure=check_stream_failure,
+        )
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        http_status = getattr(exc, "status_code", None)
+        if http_status is None:
+            resp_obj = getattr(exc, "response", None)
+            http_status = getattr(resp_obj, "status_code", None)
+        log.warning(
+            "llm.oneshot_failed provider=%s model=%s host=%s status=%s elapsed_ms=%d error_type=%s detail=%s",
+            provider,
+            model_id,
+            endpoint_host,
+            http_status if http_status is not None else "-",
+            elapsed_ms,
+            type(exc).__name__,
+            str(exc)[:240],
+        )
+        raise
+
+
+def _execute_direct_http_oneshot(
+    *,
+    data: Path,
+    llm: dict[str, Any],
+    provider: str,
+    scope: str,
+    model_id: str,
+    timeout: float,
+    instructions: str,
+    request: OneshotRequest,
+    background_provider_request: Any,
+    check_stream_failure: Any,
+) -> OneshotResponse:
 
     if provider == "openai-codex":
         from openai import OpenAI
