@@ -1,5 +1,8 @@
 package com.momoagent.android.data
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -52,6 +55,40 @@ class ConnectionRouteRacerTest {
             }
         }
         assertEquals(relay.id, result.winner?.id)
+    }
+
+    @Test(timeout = 5_000L)
+    fun cancelledProbeAbortsRaceAndReleasesSiblingInsteadOfReportingSilence() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        try {
+            ConnectionRouteRacer.race(listOf(tailnet, relay)) { route ->
+                if (route == tailnet) {
+                    started.await()
+                    throw CancellationException("probe cancelled")
+                }
+                try {
+                    started.complete(Unit)
+                    awaitCancellation()
+                } finally {
+                    released.complete(Unit)
+                }
+            }
+            error("Cancelled probe returned a race result")
+        } catch (cancelled: CancellationException) {
+            assertEquals("probe cancelled", cancelled.message)
+            assertTrue(released.isCompleted)
+        }
+    }
+
+    @Test
+    fun ordinaryProbeFailureStillAllowsFallback() = runBlocking {
+        val result = ConnectionRouteRacer.race(listOf(tailnet, relay)) { route ->
+            if (route == tailnet) throw java.io.IOException("offline")
+            true
+        }
+        assertEquals(relay, result.winner)
+        assertEquals(setOf(tailnet.id), result.silentIDs)
     }
 
     @Test

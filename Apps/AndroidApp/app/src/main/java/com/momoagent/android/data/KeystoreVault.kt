@@ -28,6 +28,17 @@ interface VaultStorage {
     fun keysWithPrefix(prefix: String): List<String>
 }
 
+internal fun clearPairingPreferences(deleteLegacy: () -> Boolean, clearCurrent: () -> Boolean): Boolean {
+    val legacyCleared: Boolean
+    val currentCleared: Boolean
+    try {
+        legacyCleared = deleteLegacy()
+    } finally {
+        currentCleared = clearCurrent()
+    }
+    return legacyCleared && currentCleared
+}
+
 internal fun <T> retryInvalidatedKey(reset: () -> Unit, operation: () -> T): T = try {
     operation()
 } catch (error: Exception) {
@@ -114,7 +125,10 @@ class KeystoreVault(context: Context) : VaultStorage {
     }
 
     override fun clear(): Boolean = synchronized(lock) {
-        app.deleteSharedPreferences(LEGACY_PREFS) && prefs.edit().clear().commit()
+        clearPairingPreferences(
+            deleteLegacy = { app.deleteSharedPreferences(LEGACY_PREFS) },
+            clearCurrent = { prefs.edit().clear().commit() },
+        )
     }
 
     override fun remove(key: String, commitSync: Boolean): Boolean = synchronized(lock) {

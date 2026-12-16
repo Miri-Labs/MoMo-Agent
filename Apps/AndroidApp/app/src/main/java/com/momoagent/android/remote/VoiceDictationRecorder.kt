@@ -1,94 +1,94 @@
 package com.momoagent.android.remote
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
+import com.momoagent.android.capture.CaptureController
+import com.momoagent.android.capture.stopEncodedAudio
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
-/**
- * Records 16 kHz mono AAC-LC M4A audio clips (32 kbps, max 120s) matching the
- * Mac `POST /context/v1/speech/dictate` wire format (`PhoneRemoteAgent.swift:1367-1395`).
- */
-class VoiceDictationRecorder(private val context: Context) {
-    private var recorder: MediaRecorder? = null
-    private var outputFile: File? = null
-    private var startedAtMs: Long = 0L
+/** One structured IO lifetime for transient focus, microphone ownership and the temporary M4A. */
+internal class VoiceDictationRecorder(private val context: Context) {
+    suspend fun record(finish: CompletableDeferred<Unit>, onStarted: suspend () -> Unit): ByteArray? =
+        withContext(Dispatchers.IO) {
+            CaptureController.microphone.dictate {
+                val manager = checkNotNull(context.getSystemService(AudioManager::class.java))
+                val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
+                    )
+                    .setOnAudioFocusChangeListener { change ->
+                        if (change < 0) finish.completeExceptionally(IOException("Recording lost audio focus"))
+                    }.build()
+                try {
+                    check(manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                    recordClip(finish, onStarted)
+                } finally {
+                    manager.abandonAudioFocusRequest(focus)
+                }
+            }
+        }
 
-    val isRecording: Boolean
-        get() = recorder != null
-
-    fun start(onMaxDurationReached: (() -> Unit)? = null) {
-        cancel()
+    private suspend fun recordClip(finish: CompletableDeferred<Unit>, onStarted: suspend () -> Unit): ByteArray? {
         val dir = File(context.cacheDir, "dictation").apply { mkdirs() }
         val file = File(dir, "dictate-${UUID.randomUUID()}.m4a")
-        val mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
             @Suppress("DEPRECATION")
             MediaRecorder()
         }
         try {
-            mediaRecorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioChannels(1)
-                setAudioSamplingRate(16_000)
-                setAudioEncodingBitRate(32_000)
-                setMaxDuration(120_000)
-                setOnInfoListener { _, what, _ ->
-                    if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
-                        onMaxDurationReached?.invoke()
+            var started = false
+            var stopped = false
+            val elapsed: Long
+            try {
+                recorder.apply {
+                    setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioChannels(1)
+                    setAudioSamplingRate(16_000)
+                    setAudioEncodingBitRate(32_000)
+                    setMaxDuration(120_000)
+                    setOnInfoListener { _, what, _ ->
+                        if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) finish.complete(Unit)
                     }
+                    setOnErrorListener { _, _, _ -> finish.completeExceptionally(IOException("Recorder failed")) }
+                    setOutputFile(file.absolutePath)
+                    prepare()
                 }
-                setOutputFile(file.absolutePath)
-                prepare()
-                start()
+                currentCoroutineContext().ensureActive()
+                if (finish.isCompleted) finish.await()
+                recorder.start()
+                started = true
+                val start = SystemClock.elapsedRealtime()
+                onStarted()
+                finish.await()
+                elapsed = SystemClock.elapsedRealtime() - start
+            } finally {
+                try {
+                    if (started) stopped = stopEncodedAudio { recorder.stop() }
+                } finally {
+                    recorder.release()
+                }
             }
-            recorder = mediaRecorder
-            outputFile = file
-            startedAtMs = System.currentTimeMillis()
-        } catch (error: Exception) {
-            runCatching { mediaRecorder.release() }
-            file.delete()
-            throw IOException("Failed to start voice recording: ${error.message}", error)
-        }
-    }
-
-    /** Stops recording and returns the encoded M4A bytes, or null if shorter than 250ms. */
-    fun stopAndReadBytes(): ByteArray? {
-        val active = recorder ?: return null
-        val file = outputFile
-        val elapsed = System.currentTimeMillis() - startedAtMs
-        recorder = null
-        outputFile = null
-        return try {
-            runCatching { active.stop() }
-            runCatching { active.release() }
-            if (elapsed < 250L || file == null || !file.exists() || file.length() <= 0L) {
-                file?.delete()
-                null
-            } else {
-                val bytes = file.readBytes()
-                file.delete()
-                bytes
-            }
+            currentCoroutineContext().ensureActive()
+            return if (stopped && elapsed >= 250L && file.length() > 0L) file.readBytes() else null
         } finally {
-            file?.delete()
+            file.delete()
         }
-    }
-
-    fun cancel() {
-        val active = recorder
-        val file = outputFile
-        recorder = null
-        outputFile = null
-        if (active != null) {
-            runCatching { active.stop() }
-            runCatching { active.release() }
-        }
-        file?.delete()
     }
 }

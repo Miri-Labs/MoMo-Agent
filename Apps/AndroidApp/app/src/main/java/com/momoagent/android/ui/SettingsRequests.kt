@@ -3,14 +3,10 @@ package com.momoagent.android.ui
 import com.momoagent.android.R
 import com.momoagent.android.data.AgentHttpException
 import com.momoagent.android.data.MacSpeechSettings
-import com.momoagent.android.remote.VoiceDictationRecorder
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Screen-scoped requests; only presentation callbacks run on the main thread. */
@@ -68,22 +64,9 @@ internal class SettingsRequests(private val app: AppViewModel, private val scope
         return summary.updatedSpans
     }
 
-    private val recorder by lazy { VoiceDictationRecorder(app.getApplication()) }
-    private val recorderLock = Mutex()
-
-    suspend fun startSample(onLimit: () -> Unit) = withContext(Dispatchers.IO) {
-        recorderLock.withLock { recorder.start { scope.launch { onLimit() } } }
-    }
-
-    fun cancelSample() {
-        scope.launch(NonCancellable + Dispatchers.IO) { recorderLock.withLock { recorder.cancel() } }
-    }
-
-    suspend fun enroll(id: String) = withContext(Dispatchers.IO) {
+    suspend fun enroll(id: String, bytes: ByteArray) = withContext(Dispatchers.IO) {
         val saved = pair
-        val bytes = recorderLock.withLock { recorder.stopAndReadBytes() }
-        if (bytes == null || bytes.isEmpty()) null
-        else api.enrollVoiceprintSample(saved.connection, saved.credential, id, bytes).profile
+        api.enrollVoiceprintSample(saved.connection, saved.credential, id, bytes).profile
     }
 }
 

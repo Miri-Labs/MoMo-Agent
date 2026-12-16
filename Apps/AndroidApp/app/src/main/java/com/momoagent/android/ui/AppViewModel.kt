@@ -292,6 +292,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 ) { candidate ->
                     probeRoute(candidate, current, catalog)
                 }
+                if (storedPairing != current) return@launch
                 result.silentIDs.forEach { catalog.markSilent(it) }
                 result.answeredIDs.forEach { catalog.markResponsive(it) }
                 val winner = result.winner
@@ -400,9 +401,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         audioUploadCoordinator?.stop()
         conversationStore?.stop()
         audioPlayback?.stop()
+        api.closeTransports()
         CaptureController.stopAndAwait(app)
         sessionRoot.join()
-        api.closeTransports()
         clearBrowserData(app)
         withContext(Dispatchers.IO) {
             wipePairingFiles(app.filesDir, app.cacheDir)
@@ -424,6 +425,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         storedPairing = null
         setup = SetupStep.Connect
         store.saveSetupStep("connect")
+        if (sessionRoot.isActive) api.resumeTransports()
     }
 
     fun manualConnect(configuration: String, credential: String) {
@@ -592,6 +594,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         ) { candidate ->
             probeRoute(candidate, current, catalog)
         }
+        if (storedPairing != current) return
         result.silentIDs.forEach { catalog.markBetterRouteFailed(it) }
         val winner = result.winner ?: return
         catalog.promote(winner)
@@ -614,6 +617,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         ) { candidate ->
             probeRoute(candidate, current, catalog)
         }
+        if (storedPairing != current) return null
         result.silentIDs.forEach { catalog.markSilent(it) }
         result.answeredIDs.forEach { catalog.markResponsive(it) }
         val winner = result.winner ?: return null
@@ -626,15 +630,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         current: StoredPairing,
         catalog: ConnectionRouteCatalog,
     ): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val id = api.pairIdentity(candidate)
-            if (id.application != "MoMoAgent" || !id.instanceID.equals(current.connection.instanceID, ignoreCase = true)) {
-                return@runCatching false
-            }
-            val probeConn = candidate.toConnection(current.connection, catalog.alternates())
-            val caps = api.capabilities(probeConn, current.credential, timeoutMs = 5_000L)
-            caps.features.runSubmission == true
-        }.getOrDefault(false)
+        val id = api.pairIdentity(candidate)
+        if (id.application != "MoMoAgent" || !id.instanceID.equals(current.connection.instanceID, ignoreCase = true)) {
+            return@withContext false
+        }
+        val probeConn = candidate.toConnection(current.connection, catalog.alternates())
+        api.capabilities(probeConn, current.credential, timeoutMs = 5_000L).features.runSubmission == true
     }
 
     private fun applyPromotedConnection(updated: AgentConnection): Boolean {
@@ -670,21 +671,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             routeCatalog = ConnectionRouteCatalog(primary, connection.alternateRoutes.orEmpty())
             return
         }
-        if (existing.primary.id != primary.id) {
-            existing.promote(primary)
-        }
-        val reported = connection.alternateRoutes.orEmpty().map {
-            com.momoagent.android.data.ReportedDirectEndpoint(
-                baseURL = it.baseURL,
-                dataURL = it.dataURL,
-                network = it.network,
-                relayCode = it.relayCode,
-                tlsSHA256 = it.tlsSHA256,
-            )
-        }
-        if (reported.isNotEmpty()) {
-            existing.learn(reported, backupRelayEnabled = null)
-        }
+        existing.syncSnapshot(primary, connection.alternateRoutes.orEmpty())
     }
 
     private fun onNetworkChanged() {

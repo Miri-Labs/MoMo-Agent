@@ -318,14 +318,13 @@ fun SpeakerProfilesScreen(
     var newIsOwner by rememberSaveable { mutableStateOf(false) }
     var busyMessage by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var recordingForProfileID by remember { mutableStateOf<String?>(null) }
-    var starting by remember { mutableStateOf(false) }
+    val sampleSession = rememberVoiceClipSession()
 
-    DisposableEffect(requests) {
-        onDispose {
-            requests.cancelSample()
-            playback?.stop()
-        }
+    DisposableEffect(selected?.id) {
+        onDispose { sampleSession.cancel() }
+    }
+    DisposableEffect(playback) {
+        onDispose { playback?.stop() }
     }
 
     fun reload() {
@@ -339,20 +338,19 @@ fun SpeakerProfilesScreen(
         }
     }
 
-    fun finishSampleRecording(profileID: String) {
-        recordingForProfileID = null
+    fun enrollSample(profileID: String, bytes: ByteArray?) {
+        if (selected?.id != profileID) return
+        if (bytes == null || bytes.isEmpty()) {
+            error = context.getString(R.string.chat_voice_too_short)
+            return
+        }
         busyMessage = context.getString(R.string.speakers_enrolling)
         error = null
         requests.launch({ error = context.getString(it); busyMessage = null }) {
-            val enrolled = enroll(profileID)
-            if (enrolled == null) {
-                error = context.getString(R.string.chat_voice_too_short)
-                busyMessage = null
-            } else {
-                if (selected?.id == profileID) selected = enrolled
-                busyMessage = context.getString(R.string.speakers_enrolled_ok)
-                reload()
-            }
+            val enrolled = enroll(profileID, bytes)
+            if (selected?.id == profileID) selected = enrolled
+            busyMessage = context.getString(R.string.speakers_enrolled_ok)
+            reload()
         }
     }
 
@@ -367,8 +365,7 @@ fun SpeakerProfilesScreen(
             title = selected?.name ?: stringResource(R.string.settings_speakers),
             onBack = {
                 if (selected != null) {
-                    requests.cancelSample()
-                    recordingForProfileID = null
+                    sampleSession.cancel()
                     selected = null
                 } else {
                     onBack()
@@ -405,25 +402,20 @@ fun SpeakerProfilesScreen(
                             style = MoMoType.metadata,
                             color = palette.muted,
                         )
-                        val isRec = recordingForProfileID == active.id
+                        val isRec = sampleSession.recording
                         Button(
-                            enabled = !starting,
+                            enabled = !sampleSession.busy || isRec,
                             onClick = {
                                 if (isRec) {
-                                    finishSampleRecording(active.id)
+                                    sampleSession.finish()
                                 } else {
                                     val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                                         PackageManager.PERMISSION_GRANTED
                                     if (!granted) {
                                         micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                     } else {
-                                        starting = true
-                                        requests.launch({ error = context.getString(R.string.chat_voice_failed); starting = false }) {
-                                            startSample {
-                                                if (recordingForProfileID == active.id) finishSampleRecording(active.id)
-                                            }
-                                            starting = false
-                                            if (selected?.id == active.id) recordingForProfileID = active.id else cancelSample()
+                                        sampleSession.start(onFailure = { error = context.getString(R.string.chat_voice_failed) }) {
+                                            enrollSample(active.id, it)
                                         }
                                     }
                                 }
@@ -491,8 +483,7 @@ fun SpeakerProfilesScreen(
                             TextButton(onClick = {
                                 requests.launch({ error = context.getString(it) }) {
                                     deleteProfile(active.id)
-                                    cancelSample()
-                                    recordingForProfileID = null
+                                    sampleSession.cancel()
                                     selected = null
                                     reload()
                                 }

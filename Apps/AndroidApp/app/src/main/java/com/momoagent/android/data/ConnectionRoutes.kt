@@ -2,12 +2,10 @@ package com.momoagent.android.data
 
 import java.net.URI
 import kotlin.math.min
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -61,12 +59,13 @@ data class ConnectionRoute(
             val canonicalID = "${kind.name.lowercase()}:$scheme://$host$portPart"
             val resolvedData = dataURL?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
                 ?: "$trimmedBase/context"
-            if (kind == ConnectionRouteKind.Tailnet) {
-                val data = runCatching { URI(resolvedData) }.getOrNull() ?: return null
-                val dataScheme = data.scheme?.lowercase() ?: return null
-                val dataHost = data.host ?: return null
-                if (!keepsItsHost(dataScheme, dataHost, data.port, kind, network, relayCode, tlsSHA256)) return null
-            }
+            val data = runCatching { URI(resolvedData) }.getOrNull() ?: return null
+            // Both endpoints receive credentials. Compare raw paths so encoded separators cannot bypass validation.
+            if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null || uri.rawPath != "" ||
+                data.rawUserInfo != null || data.rawQuery != null || data.rawFragment != null ||
+                data.scheme?.lowercase() != scheme || data.host?.lowercase() != host || data.port != uri.port ||
+                (data.rawPath != "" && data.rawPath != "/context")
+            ) return null
             return ConnectionRoute(
                 id = canonicalID,
                 baseURL = trimmedBase,
@@ -131,10 +130,24 @@ class ConnectionRouteCatalog(
     private var primaryID: String = primary.id
 
     init {
-        synchronized(lock) {
-            entries[primary.id] = primary
-            alternates.forEach { route -> entries.putIfAbsent(route.id, route) }
+        syncSnapshot(primary, alternates)
+    }
+
+    // Persisted alternates are a full snapshot, unlike incremental capability advertisements.
+    internal fun syncSnapshot(primary: ConnectionRoute, alternates: List<ConnectionRoute>) = synchronized(lock) {
+        val next = linkedMapOf(primary.id to primary)
+        for (route in alternates) {
+            val valid = ConnectionRoute.from(route.baseURL, route.dataURL, route.network, route.relayCode, route.tlsSHA256)
+                ?: continue
+            next.putIfAbsent(valid.id, valid)
         }
+        entries.clear()
+        entries.putAll(next)
+        primaryID = primary.id
+        silentUntil.keys.retainAll(next.keys)
+        silentFailures.keys.retainAll(next.keys)
+        betterRouteCooldownUntil.keys.retainAll(next.keys)
+        Unit
     }
 
     val primary: ConnectionRoute
@@ -183,7 +196,14 @@ class ConnectionRouteCatalog(
             }
             if (shouldPrune) iterator.remove()
         }
-        learned.forEach { route -> entries[route.id] = route }
+        learned.forEach { route ->
+            val previous = entries[route.id]
+            entries[route.id] = route.copy(
+                network = route.network ?: previous?.network,
+                relayCode = route.relayCode ?: previous?.relayCode,
+                tlsSHA256 = route.tlsSHA256 ?: previous?.tlsSHA256,
+            )
+        }
         entries.values.toList() != before
     }
 
@@ -265,8 +285,8 @@ object ConnectionRouteRacer {
         candidates: List<ConnectionRoute>,
         headStartMs: Long = 500L,
         probe: suspend (ConnectionRoute) -> Boolean,
-    ): RaceResult {
-        if (candidates.isEmpty()) return RaceResult(null, emptySet(), emptySet())
+    ): RaceResult = coroutineScope {
+        if (candidates.isEmpty()) return@coroutineScope RaceResult(null, emptySet(), emptySet())
         val ordered = candidates.sortedWith(compareBy<ConnectionRoute> { it.kind.priority }.thenBy { it.id })
         val lock = Any()
         val answered = LinkedHashSet<String>()
@@ -282,10 +302,9 @@ object ConnectionRouteRacer {
             return null
         }
 
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             if (!headStartExpired) {
-                scope.launch {
+                launch {
                     delay(headStartMs)
                     val pick = synchronized(lock) {
                         headStartExpired = true
@@ -295,8 +314,16 @@ object ConnectionRouteRacer {
                 }
             }
             ordered.forEach { route ->
-                scope.launch {
-                    val ok = runCatching { probe(route) }.getOrDefault(false)
+                launch(Dispatchers.IO) {
+                    val ok = try {
+                        probe(route)
+                    } catch (cancelled: CancellationException) {
+                        // A cancelled child alone does not wake the race's waiter.
+                        done.cancel(cancelled)
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
                     val (pick, allSettled) = synchronized(lock) {
                         if (ok) answered += route.id else silent += route.id
                         val resolved = evaluate()
@@ -312,11 +339,11 @@ object ConnectionRouteRacer {
                 }
             }
             val winner = done.await()
-            return synchronized(lock) {
+            synchronized(lock) {
                 RaceResult(winner, answered.toSet(), silent.toSet())
             }
         } finally {
-            scope.cancel()
+            coroutineContext.cancelChildren()
         }
     }
 }

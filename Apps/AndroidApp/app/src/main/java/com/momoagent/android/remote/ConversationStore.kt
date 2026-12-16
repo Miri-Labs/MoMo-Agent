@@ -8,6 +8,8 @@ import com.momoagent.android.data.AgentControl
 import com.momoagent.android.data.AgentHttpException
 import com.momoagent.android.data.AgentRun
 import com.momoagent.android.data.AgentRunEvent
+import com.momoagent.android.data.ConnectionMetadata
+import com.momoagent.android.data.ConnectionRouteCatalog
 import com.momoagent.android.data.ConversationEvent
 import com.momoagent.android.data.ConversationMessage
 import com.momoagent.android.data.ConversationWork
@@ -39,6 +41,13 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+
+internal fun AgentConnection.learnedRoutes(meta: ConnectionMetadata): AgentConnection? {
+    if (meta.directEndpoints.isNullOrEmpty() && meta.backupRelayEnabled != false) return null
+    val catalog = ConnectionRouteCatalog(primaryRoute() ?: return null, alternateRoutes.orEmpty())
+    if (!catalog.learn(meta.directEndpoints.orEmpty(), meta.backupRelayEnabled)) return null
+    return copy(alternateRoutes = catalog.alternates())
+}
 
 enum class ConnectionState { Connecting, Ready, Retrying, AuthenticationRequired, Unavailable }
 
@@ -637,18 +646,7 @@ class ConversationStore(
                 )
             }
 
-            if (meta != null && !meta.directEndpoints.isNullOrEmpty()) {
-                val primary = connection.primaryRoute()
-                if (primary != null) {
-                    val catalog = com.momoagent.android.data.ConnectionRouteCatalog(
-                        primary = primary,
-                        alternates = connection.alternateRoutes.orEmpty(),
-                    )
-                    if (catalog.learn(meta.directEndpoints, meta.backupRelayEnabled)) {
-                        updateConnection(connection.copy(alternateRoutes = catalog.alternates()))
-                    }
-                }
-            }
+            if (meta != null) connection.learnedRoutes(meta)?.let(::updateConnection)
             if (epochChanged) {
                 loadSnapshot()
                 listOf("today", "memories", "transcripts", "illustrations").forEach {

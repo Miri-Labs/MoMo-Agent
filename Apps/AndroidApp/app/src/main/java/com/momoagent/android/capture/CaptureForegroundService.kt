@@ -40,7 +40,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -57,6 +56,7 @@ data class CaptureLiveState(
 )
 
 object CaptureController {
+    internal val microphone = MicrophoneHandoff()
     private val _state = MutableStateFlow(CaptureLiveState())
     val state: StateFlow<CaptureLiveState> = _state
 
@@ -88,7 +88,7 @@ object CaptureController {
     }
 
     internal fun failed(context: Context, error: Exception) {
-        val message = if (error is SecurityException) R.string.chat_voice_permission_denied else R.string.capture_status_idle
+        val message = if (error is SecurityException) R.string.chat_voice_permission_denied else R.string.task_hint_failed
         update { it.copy(isRecording = false, pausedForCall = false, error = context.getString(message)) }
     }
 
@@ -163,7 +163,6 @@ class CaptureForegroundService : Service() {
             } else if (session != token) {
                 session = token
                 paused.value = false
-                requestAudioFocus(token)
                 captureJob = serviceScope.launch {
                     try {
                         val store = PairingStore(this@CaptureForegroundService)
@@ -172,15 +171,18 @@ class CaptureForegroundService : Service() {
                         recoverOrphanedSegments()
                         var seq = 0
                         while (isActive) {
-                            paused.first { !it }
-                            ensureActive()
-                            recordSegment(token, seq++)
+                            CaptureController.microphone.segment(paused) {
+                                if (focusRequest == null) requestAudioFocus(token)
+                                ensureActive()
+                                recordSegment(token, seq++)
+                            }
                         }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
                         if (isActive) CaptureController.failed(this@CaptureForegroundService, error)
                     } finally {
+                        abandonAudioFocus()
                         withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
                             if (session == token) {
                                 stopCapture()
@@ -212,6 +214,10 @@ class CaptureForegroundService : Service() {
         session = null
         captureJob?.cancel()
         captureJob = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun abandonAudioFocus() {
         focusRequest?.let { request ->
             focusRequest = null
             try {
@@ -220,7 +226,6 @@ class CaptureForegroundService : Service() {
                 CaptureController.failed(this, error)
             }
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     private fun requestAudioFocus(token: String) {
@@ -284,13 +289,12 @@ class CaptureForegroundService : Service() {
                     if (it.sessionID == token) it else CaptureLiveState(true, paused.value, token, startedAt)
                 }
             }
-            withTimeoutOrNull(CHUNK_DURATION_MS) { paused.first { it } }
+            withTimeoutOrNull(CHUNK_DURATION_MS) { CaptureController.microphone.awaitInterruption(paused) }
         } finally {
             var stopped = false
             try {
                 if (startedAt != 0L) {
-                    recorder.stop()
-                    stopped = true
+                    stopped = stopEncodedAudio { recorder.stop() }
                 }
             } finally {
                 try {
@@ -301,9 +305,9 @@ class CaptureForegroundService : Service() {
                     if (!stopped) file.delete()
                 }
             }
-            val duration = (SystemClock.elapsedRealtime() - elapsedStart) / 1_000.0
-            if (duration < 1.0 || file.length() == 0L) {
-                file.delete()
+            val duration = if (stopped) (SystemClock.elapsedRealtime() - elapsedStart) / 1_000.0 else 0.0
+            if (!stopped || duration < 1.0 || file.length() == 0L) {
+                if (stopped) file.delete()
             } else {
                 finalizeChunkOnDisk(file, token, seq, startedAt, duration)
                 if (currentCoroutineContext().isActive) {

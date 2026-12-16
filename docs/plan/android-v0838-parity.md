@@ -25,12 +25,12 @@
    - `ui/MemoryScreen.kt` & `ui/LifeIllustrationStrip.kt`：记忆详情升级为全屏渲染 Markdown（`MarkdownDocumentWebView`）支持 `[[wiki-link]]` 应用内跳转、原文/渲染切换、复制与分享；每日贴纸大图解码迁至 `Dispatchers.Default`、补齐删除确认弹窗，足迹轨迹升级为墨卡托纬度校正（`cos(midLat)`）平滑路径与停留点标记。
 5. **远程桌面 `desktop/v2` WebRTC 与非遮挡键盘**：
    - `remote/DesktopStore.kt` & `ui/DesktopScreen.kt`：支持动态路由供给（`connectionProvider`）、原子序列号、拖拽期防乱序串行化与权限/占用态不永久降级 WebRTC；修复 `pointerInput` 缩放自取消 Bug；用自定义 `WebRtcTextureViewRenderer`（`TextureView` + `EglRenderer`）替换 `SurfaceViewRenderer` 消除 Compose `Dialog` 裁切/层级问题；新增「触控板」模式（相对光标 + 加速 + 虚拟光标指示 + 双指滚动/右键）与 1×–6× 缩放单指平移；键盘改为底部非遮挡实时输入栏（`imePadding`），打字同时实时可见 Mac 画面。
-6. **四语完整本地化**：`values`（en）、`values-zh-rCN`（简中）、`values-ja`（日）、`values-ko`（韩）全部 **454 个词条** 100% 齐平，Lint 零错误、零缺失翻译。
+6. **四语完整本地化**：`values`（en）、`values-zh-rCN`（简中）、`values-ja`（日）、`values-ko`（韩）全部 **455 个词条** 100% 齐平，Lint 零错误、零缺失翻译。
 
 ## 验收证据
 
 - **跨语言密码学互操作**：`PythonRelayCryptoInteropTest` 直接拉起仓内 `Apps/MacApp/Access/relay_crypto.py` 与 Kotlin `RelayCipher` 完成路由 Token 校验、P-256 ECDH/HKDF-SHA256 握手与双向 AES-256-GCM 密文帧收发验证。
-- **JVM 单元测试**：`./gradlew :app:testDebugUnitTest` **91/91 通过，0 跳过，0 失败**（新增 Tailscale/明文拦截、路由 TLS 指纹保留、Mac v0.8.38 全部新增控制/语音/声纹/连接器/遥测端点协议校验、离线新增待办 Server ID 映射回放及跨天区间 Markdown 导出测试）。
+- **JVM 单元测试**：`./gradlew :app:testDebugUnitTest` **148/148 通过，0 跳过，0 失败**（新增 Tailscale/明文拦截、路由 TLS 指纹保留、Mac v0.8.38 全部新增控制/语音/声纹/连接器/遥测端点协议校验、离线新增待办 Server ID 映射回放及跨天区间 Markdown 导出测试）。
 - **架构不变量与 Lint**：`python3 Tests/Support/check-architecture-invariants.py` 通过；`./gradlew :app:lintDebug` 与 `:app:lintVitalRelease` 均 **0 错误**。
 - **双包构建**：产出 `0.8.38`（`versionCode 10`）的 Debug APK（`app-debug.apk`）与 R8 全量混淆裁剪 Release APK（`app-release-unsigned.apk`）。
 

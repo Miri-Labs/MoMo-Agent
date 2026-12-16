@@ -87,6 +87,7 @@ data class DesktopState(
     val permitted: Boolean get() = status?.approved == true && status.screen && status.input
     val controlling: Boolean get() = status?.owner == "you" && status.active
     val otherDevice: Boolean get() = status?.owner == "other"
+    val canClaim: Boolean get() = hasLivePicture && permitted && !otherDevice && !controlling && !claiming && failure == null
 }
 
 @Serializable
@@ -219,6 +220,7 @@ class DesktopStore(
         pollJob?.cancel()
         streamJob?.cancel()
         closeRtc()
+        _state.update { it.copy(picture = null, streaming = false, telemetry = null, loading = true, failure = null) }
         tryWebRtcFirst = appContext != null
         invalidateInputs()
         pollJob = scope.launch { pollLoop() }
@@ -257,8 +259,7 @@ class DesktopStore(
     }
 
     fun claim() {
-        if (_state.value.claiming || _state.value.controlling) return
-        if (!_state.value.hasLivePicture) return
+        if (!_state.value.canClaim) return
         _state.update { it.copy(claiming = true, failure = null) }
         scope.launch {
             try {
@@ -352,9 +353,12 @@ class DesktopStore(
         }
     }
 
-    private suspend fun streamLoop() {
+    private suspend fun streamLoop() = kotlinx.coroutines.coroutineScope {
+        val receipts = DesktopFrameAcks(this) { route, receipt ->
+            api.desktopFrameAck(route, credential, receipt.streamID, receipt.sequence)
+        }
         var backoff = 700L
-        while (scope.isActive) {
+        while (isActive) {
             val ctx = appContext
             if (tryWebRtcFirst && ctx != null) {
                 val outcome = runCatching { runWebRtcSession(ctx) }
@@ -382,9 +386,11 @@ class DesktopStore(
             }
 
             try {
-                api.desktopFrames(connection, credential).collect { frame ->
+                val streamRoute = connection
+                api.desktopFrames(streamRoute, credential).collect { frame ->
                     val bitmap = BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size)
                     if (bitmap != null) {
+                        currentCoroutineContext().ensureActive()
                         lastFrameAt = System.currentTimeMillis()
                         _state.update {
                             it.copy(
@@ -398,9 +404,7 @@ class DesktopStore(
                                 failure = null,
                             )
                         }
-                        runCatching {
-                            api.desktopFrameAck(connection, credential, frame.streamID, frame.sequence)
-                        }
+                        receipts.offer(streamRoute, frame.streamID, frame.sequence)
                     }
                 }
                 backoff = 700L
@@ -455,7 +459,6 @@ class DesktopStore(
             )
             val answer = api.desktopVideoOffer(connection, credential, signal)
             val answerSdp = answer.validatedAnswerSdp(signal)
-            _state.update { if (activeRtc === peer) it.copy(videoTrack = peer.videoTrack) else it }
             peer.applyRemoteAnswer(answerSdp)
             peer.waitForControlReady(timeoutMs = 8_000L)
 

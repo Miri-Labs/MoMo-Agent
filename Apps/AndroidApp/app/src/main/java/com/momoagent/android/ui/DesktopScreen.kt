@@ -209,8 +209,7 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
                 status != null && !state.permitted -> permissionText(status)
                 else -> null
             }
-            val hasMedia = state.videoTrack != null || state.picture != null
-            if (!hasMedia || status?.approved == false || status?.screen == false || failure == DesktopFailure.Revoked) {
+            if (!state.hasLivePicture || status?.approved == false || status?.screen == false || failure == DesktopFailure.Revoked) {
                 DesktopPlaceholder(
                     issue,
                     onRetry = session::retry,
@@ -541,7 +540,7 @@ private fun DesktopControls(
         }
         Button(
             onClick = onControl,
-            enabled = !state.claiming && (state.controlling || (!state.otherDevice && state.permitted && issue == null)),
+            enabled = (state.controlling && !state.claiming) || state.canClaim,
         ) {
             Text(
                 stringResource(

@@ -75,6 +75,9 @@ class RelayTransport(
         .cookieJar(CookieJar.NO_COOKIES)
         .build()
 
+    private val roomLock = Any()
+    @Volatile private var generation = 0L
+    private var paused = false
     private val sessions = ConcurrentHashMap<SessionKey, RelaySession>()
     private val overflowSessions = ConcurrentHashMap.newKeySet<RelaySession>()
     private val idleReaper = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -85,20 +88,15 @@ class RelayTransport(
         idleReaper.scheduleAtFixedRate(
             {
                 val now = System.currentTimeMillis()
-                sessions.entries.forEach { (key, session) ->
-                    if (session.isIdleExpired(now, IDLE_ROOM_TIMEOUT_MS)) {
-                        if (sessions.remove(key, session)) {
-                            session.close()
-                        }
+                val expired = synchronized(roomLock) {
+                    val primary = sessions.entries.mapNotNull { (key, session) ->
+                        session.takeIf { it.isIdleExpired(now, IDLE_ROOM_TIMEOUT_MS) && sessions.remove(key, it) }
+                    }
+                    primary + overflowSessions.filter {
+                        (it.isIdleExpired(now, OVERFLOW_IDLE_TIMEOUT_MS) || !it.isAlive()) && overflowSessions.remove(it)
                     }
                 }
-                overflowSessions.forEach { session ->
-                    if (session.isIdleExpired(now, OVERFLOW_IDLE_TIMEOUT_MS) || !session.isAlive()) {
-                        if (overflowSessions.remove(session)) {
-                            session.close()
-                        }
-                    }
-                }
+                expired.forEach { it.close() }
             },
             30L,
             30L,
@@ -142,13 +140,20 @@ class RelayTransport(
             method.equals("HEAD", ignoreCase = true) ||
             headers.keys.any { it.equals("Idempotency-Key", ignoreCase = true) },
     ): RelayStream {
+        val requestGeneration = generation
+        if (body != null && body.size > MAX_REQUEST_BODY_BYTES) {
+            throw IOException("Request body exceeds 8 MiB relay limit")
+        }
+        val key = SessionKey(normalizeOrigin(endpoint), relayCode)
         var canRetry = idempotent
         while (true) {
             currentCoroutineContext().ensureActive()
-            val session = getOrCreateSession(endpoint, relayCode)
+            val id = UUID.randomUUID().toString()
+            val call = InFlightCall()
+            val attemptHeaders = headers + ("X-MoMo-Connection-Attempt" to UUID.randomUUID().toString())
+            val session = reserveSession(key, requestGeneration, id, call)
             try {
-                val attemptHeaders = headers + ("X-MoMo-Connection-Attempt" to UUID.randomUUID().toString())
-                return session.openStream(method, path, attemptHeaders, body, headerTimeoutMs)
+                return session.openStream(id, call, method, path, attemptHeaders, body, headerTimeoutMs)
             } catch (error: RelayPreHeaderException) {
                 // Socket failures retire themselves. A request-local timeout must not close sibling streams.
                 val cause = error.cause ?: error
@@ -159,43 +164,40 @@ class RelayTransport(
         }
     }
 
-    fun closeAll() {
-        sessions.values.forEach { it.close() }
-        sessions.clear()
-        overflowSessions.forEach { it.close() }
-        overflowSessions.clear()
+    fun closeAll(pause: Boolean = false) {
+        val retiring = synchronized(roomLock) {
+            generation++
+            paused = pause
+            val rooms = sessions.values.toMutableList().apply { addAll(overflowSessions) }
+            sessions.clear()
+            overflowSessions.clear()
+            rooms
+        }
+        retiring.forEach { it.close() }
     }
 
-    private fun getOrCreateSession(endpoint: String, relayCode: String): RelaySession {
-        val key = SessionKey(normalizeOrigin(endpoint), relayCode)
-        while (true) {
+    internal fun resume() = synchronized(roomLock) { paused = false }
+
+    // Serialize selection and reservation, never the handshake or response wait.
+    private fun reserveSession(key: SessionKey, epoch: Long, id: String, call: InFlightCall): RelaySession =
+        synchronized(roomLock) {
+            if (paused || generation != epoch) throw IOException("Relay transport closed")
             val existing = sessions[key]
-            if (existing != null && existing.isAlive()) {
-                if (existing.canAcceptCall()) return existing
-                // Overflow beyond 24 concurrent calls: open a tracked short-lived room that self-closes when idle.
-                lateinit var overflow: RelaySession
-                overflow = RelaySession(wsClient, json, key.origin, relayCode, closeWhenEmpty = true) {
-                    overflowSessions.remove(overflow)
-                }
-                overflowSessions.add(overflow)
-                overflow.connect()
-                return overflow
+            if (existing != null && existing.reserve(id, call)) return@synchronized existing
+            val overflow = existing?.isAlive() == true
+            val created = RelaySession(wsClient, json, key.origin, key.relayCode, closeWhenEmpty = overflow) { dead ->
+                if (overflow) overflowSessions.remove(dead) else sessions.remove(key, dead)
             }
-            val created = RelaySession(wsClient, json, key.origin, relayCode) { dead ->
-                sessions.remove(key, dead)
-            }
-            val raced = if (existing == null) {
-                sessions.putIfAbsent(key, created)
-            } else {
-                if (sessions.replace(key, existing, created)) null else sessions[key]
-            }
-            if (raced == null) {
+            check(created.reserve(id, call))
+            if (overflow) overflowSessions.add(created) else sessions[key] = created
+            try {
                 created.connect()
-                return created
+            } catch (error: Exception) {
+                created.close()
+                throw error
             }
-            if (raced.isAlive() && raced.canAcceptCall()) return raced
+            created
         }
-    }
 
     private data class SessionKey(val origin: String, val relayCode: String)
 
@@ -258,7 +260,15 @@ class RelayTransport(
 
         fun isAlive(): Boolean = !closed.get()
 
-        fun canAcceptCall(): Boolean = calls.size < MAX_CONCURRENT_CALLS
+        fun reserve(id: String, call: InFlightCall): Boolean {
+            if (!isAlive() || calls.size >= MAX_CONCURRENT_CALLS) return false
+            lastActivityAtMs = System.currentTimeMillis()
+            calls[id] = call
+            // A socket failure may have drained calls concurrently with insertion.
+            if (isAlive()) return true
+            calls.remove(id)
+            return false
+        }
 
         fun isIdleExpired(nowMs: Long, maxIdleMs: Long): Boolean =
             isAlive() && calls.isEmpty() && nowMs - lastActivityAtMs >= maxIdleMs
@@ -327,20 +337,17 @@ class RelayTransport(
         }
 
         suspend fun openStream(
+            id: String,
+            call: InFlightCall,
             method: String,
             path: String,
             headers: Map<String, String>,
             body: ByteArray?,
             headerTimeoutMs: Long,
         ): RelayStream {
-            if (body != null && body.size > MAX_REQUEST_BODY_BYTES) {
-                throw IOException("Request body exceeds 8 MiB relay limit")
-            }
-            if (calls.size >= MAX_CONCURRENT_CALLS) {
-                throw RelayPreHeaderException(IOException("Relay room concurrency limit reached"))
-            }
             val handshakeBudget = headerTimeoutMs.coerceIn(1L, HANDSHAKE_TIMEOUT_MS)
-            try {
+            var ready = false
+            val head = try {
                 if (withTimeoutOrNull(handshakeBudget) { handshakeReady.await() } == null) {
                     val timeout = SocketTimeoutException("Relay handshake timed out")
                     if (handshakeBudget == HANDSHAKE_TIMEOUT_MS && handshakeReady.completeExceptionally(timeout)) {
@@ -348,20 +355,7 @@ class RelayTransport(
                     }
                     throw timeout
                 }
-            } catch (error: CancellationException) {
-                if (closeWhenEmpty) close()
-                throw error
-            } catch (error: Exception) {
-                if (closeWhenEmpty) close()
-                throw RelayPreHeaderException(error)
-            }
-
-            val id = UUID.randomUUID().toString().lowercase()
-            val call = InFlightCall()
-            lastActivityAtMs = System.currentTimeMillis()
-            calls[id] = call
-
-            val head = try {
+                ready = true
                 sendRequestFrames(id, method, path, headers, body)
                 val boundedTimeout = headerTimeoutMs.coerceIn(1L, 120_000L)
                 withTimeoutOrNull(boundedTimeout) { call.head.await() }
@@ -369,7 +363,7 @@ class RelayTransport(
             } catch (error: Exception) {
                 calls.remove(id)
                 call.fail(error)
-                sendCancel(id)
+                if (ready) sendCancel(id)
                 if (closeWhenEmpty && calls.isEmpty()) close()
                 if (error is CancellationException) throw error
                 if (!call.receivedServerError) {
@@ -513,9 +507,8 @@ class RelayTransport(
             if (!closed.compareAndSet(false, true)) return
             val error = cause as? Exception ?: IOException(cause.message ?: "Relay failed", cause)
             handshakeReady.completeExceptionally(error)
-            val pending = calls.values.toList()
+            calls.values.forEach { it.fail(error) }
             calls.clear()
-            pending.forEach { it.fail(error) }
             runCatching { socket?.close(1000, null) }
             socket = null
             onDead(this)

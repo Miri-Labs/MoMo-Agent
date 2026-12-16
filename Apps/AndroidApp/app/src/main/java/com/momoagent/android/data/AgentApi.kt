@@ -53,7 +53,14 @@ class AgentApi(
         .build(),
     relay: RelayTransport? = null,
 ) {
+    @Volatile private var transportsClosed = false
+    private val synchronousCalls = ConcurrentHashMap.newKeySet<Call>()
     private val http: OkHttpClient = http.newBuilder()
+        .dispatcher(okhttp3.Dispatcher())
+        .addInterceptor { chain ->
+            if (transportsClosed) throw IOException("Pairing session closed")
+            chain.proceed(chain.request())
+        }
         .followRedirects(false)
         .followSslRedirects(false)
         .addNetworkInterceptor(StrictCleartextGuardInterceptor)
@@ -134,16 +141,22 @@ class AgentApi(
         )
 
     fun revoke(connection: AgentConnection, credential: String) {
-        val result = executeJson<RevokeResponse>(
-            method = "POST",
-            fullUrl = join(connection.baseURL, "pair/revoke"),
-            headers = mapOf(
-                "Authorization" to "Bearer $credential",
-                "Content-Type" to "application/json",
-            ),
-            body = "{}".toByteArray(Charsets.UTF_8),
-            connection = connection,
-        )
+        val result = try {
+            executeJson<RevokeResponse>(
+                method = "POST",
+                fullUrl = join(connection.baseURL, "pair/revoke"),
+                headers = mapOf(
+                    "Authorization" to "Bearer $credential",
+                    "Content-Type" to "application/json",
+                ),
+                body = "{}".toByteArray(Charsets.UTF_8),
+                connection = connection,
+            )
+        } catch (error: AgentHttpException) {
+            // A rejected bearer already has no access. Unsupported endpoints still require force unpair.
+            if (error.status == 401) return
+            throw error
+        }
         if (!result.revoked) throw java.io.IOException("Device revocation was not confirmed")
     }
 
@@ -1553,7 +1566,9 @@ class AgentApi(
         val request = buildOkHttpRequest("GET", fullUrl, headers, null)
         val call = streamClientFor(connection.tlsSHA256).newCall(request)
         val worker = launch(Dispatchers.IO) {
+            synchronousCalls.add(call)
             try {
+                if (transportsClosed) throw IOException("Pairing session closed")
                 call.execute().use { response ->
                     if (!response.isSuccessful) {
                         throw AgentHttpException(
@@ -1578,6 +1593,8 @@ class AgentApi(
                 close()
             } catch (error: Exception) {
                 close(error)
+            } finally {
+                synchronousCalls.remove(call)
             }
         }
         awaitClose {
@@ -1587,7 +1604,18 @@ class AgentApi(
     }.buffer(Channel.CONFLATED)
 
     fun closeTransports() {
-        relay.closeAll()
+        transportsClosed = true
+        relay.closeAll(pause = true)
+        // Pinned, streaming and timeout variants inherit the same private dispatcher.
+        http.dispatcher.cancelAll()
+        // OkHttp removes synchronous calls from its dispatcher before the body is drained.
+        synchronousCalls.forEach { it.cancel() }
+        clients.clear()
+    }
+
+    internal fun resumeTransports() {
+        relay.resume()
+        transportsClosed = false
     }
 
     // ── Transport Internals ──────────────────────────────────────────────────
@@ -1696,7 +1724,14 @@ class AgentApi(
             relayBytes(method, fullUrl, headers, body, endpoint, relayCode, timeoutMs)
         }
         val request = buildOkHttpRequest(method, fullUrl, headers, body)
-        return clientFor(tlsSHA256, timeoutMs).newCall(request).execute().readBytesOrThrow()
+        val call = clientFor(tlsSHA256, timeoutMs).newCall(request)
+        synchronousCalls.add(call)
+        try {
+            if (transportsClosed) throw IOException("Pairing session closed")
+            return call.execute().readBytesOrThrow()
+        } finally {
+            synchronousCalls.remove(call)
+        }
     }
 
     private suspend inline fun <reified T> executeProbe(

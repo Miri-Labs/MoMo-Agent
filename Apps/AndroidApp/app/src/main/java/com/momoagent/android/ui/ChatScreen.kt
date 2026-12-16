@@ -74,7 +74,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -124,7 +123,6 @@ import com.momoagent.android.remote.ConversationState
 import com.momoagent.android.remote.ConversationStore
 import com.momoagent.android.remote.MemoryLinkResult
 import com.momoagent.android.remote.RecordingLinkResult
-import com.momoagent.android.remote.VoiceDictationRecorder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.DateFormat
@@ -194,9 +192,9 @@ fun ChatScreen(
     var showingTasks by rememberSaveable { mutableStateOf(false) }
     var showingAdd by rememberSaveable { mutableStateOf(false) }
     var showingDesktop by rememberSaveable { mutableStateOf(false) }
-    var recordingVoice by remember { mutableStateOf(false) }
+    val voiceRecorder = rememberVoiceClipSession()
+    val recordingVoice = voiceRecorder.recording
     var voiceError by remember { mutableStateOf<String?>(null) }
-    val voiceRecorder = remember(context) { VoiceDictationRecorder(context) }
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var attachmentFailure by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<AgentAttachment?>(null) }
@@ -210,45 +208,23 @@ fun ChatScreen(
         linkRecording == null && linkMemory == null && linkFailure == null &&
         state.providerNotice == null && !state.recordingReferenceFailure
 
-    DisposableEffect(voiceRecorder) {
-        onDispose { voiceRecorder.cancel() }
-    }
-
-    LaunchedEffect(isTabActive, recordingVoice) {
-        if (!isTabActive && recordingVoice) {
-            voiceRecorder.cancel()
-            recordingVoice = false
-        }
-    }
-
-    fun finishVoiceCapture() {
-        val bytes = voiceRecorder.stopAndReadBytes()
-        recordingVoice = false
-        if (bytes == null || bytes.isEmpty()) {
-            voiceError = context.getString(R.string.chat_voice_too_short)
-            return
-        }
-        scope.launch {
-            store.dictateAudio(bytes).onFailure {
-                voiceError = context.getString(R.string.chat_voice_failed)
-            }
-        }
+    LaunchedEffect(isTabActive) {
+        if (!isTabActive) voiceRecorder.cancel()
     }
 
     fun startVoiceCapture() {
+        if (!isTabActive) return
         voiceError = null
-        try {
-            voiceRecorder.start(onMaxDurationReached = {
+        voiceRecorder.start(onFailure = { voiceError = context.getString(R.string.chat_voice_failed) }) { bytes ->
+            if (bytes == null || bytes.isEmpty()) {
+                voiceError = context.getString(R.string.chat_voice_too_short)
+            } else {
                 scope.launch {
-                    if (recordingVoice) finishVoiceCapture()
+                    withContext(Dispatchers.IO) { store.dictateAudio(bytes) }.onFailure {
+                        voiceError = context.getString(R.string.chat_voice_failed)
+                    }
                 }
-            })
-            recordingVoice = true
-        } catch (error: kotlinx.coroutines.CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            recordingVoice = false
-            voiceError = context.getString(R.string.chat_voice_failed)
+            }
         }
     }
 
@@ -262,7 +238,7 @@ fun ChatScreen(
     fun onMicTap() {
         if (state.dictating) return
         if (recordingVoice) {
-            finishVoiceCapture()
+            voiceRecorder.finish()
             return
         }
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -659,11 +635,10 @@ fun ChatScreen(
                             )
                             TextButton(onClick = {
                                 voiceRecorder.cancel()
-                                recordingVoice = false
                             }) {
                                 Text(stringResource(R.string.settings_cancel), style = MoMoType.caption, color = palette.muted)
                             }
-                            TextButton(onClick = { finishVoiceCapture() }) {
+                            TextButton(onClick = { voiceRecorder.finish() }) {
                                 Text(stringResource(R.string.chat_voice_done), style = MoMoType.caption, color = palette.ink)
                             }
                         }
@@ -1542,18 +1517,41 @@ private fun PendingControlCards(
     val retryableWorks = state.works
         .filter { it.reportRetryAvailable == true && it.state != "unknown" && it.reportState != "unknown" }
 
-    if (controlRuns.isEmpty() && unknownRuns.isEmpty() && retryableWorks.isEmpty()) return
+    val handoffs = computerHandoffs(state.runs.values, state.works)
+    if (handoffs.isEmpty() && controlRuns.isEmpty() && unknownRuns.isEmpty() && retryableWorks.isEmpty()) return
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(max = 360.dp)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        handoffs.forEach { handoff ->
+            GlassSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Filled.Computer, null, modifier = Modifier.size(16.dp), tint = palette.ink)
+                        Text(stringResource(R.string.chat_control_computer_title), style = MoMoType.section, color = palette.ink)
+                    }
+                    handoff.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                        Text(detail, style = MoMoType.metadata, color = palette.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(onClick = onOpenDesktop) {
+                        Text(stringResource(R.string.chat_control_open_desktop))
+                    }
+                }
+            }
+        }
         controlRuns.forEach { run ->
             run.pendingControls.orEmpty().forEach { control ->
                 val inFlight = "${run.runID}:${control.promptID}" in state.controlsInFlight
-                val isComputer = run.waitReason in setOf("computer", "computer_human") || control.kind == "computer"
+                val isComputer = control.kind == "computer"
                 var clarifyText by remember(run.runID, control.promptID) { mutableStateOf("") }
                 GlassSurface(
                     modifier = Modifier.fillMaxWidth(),

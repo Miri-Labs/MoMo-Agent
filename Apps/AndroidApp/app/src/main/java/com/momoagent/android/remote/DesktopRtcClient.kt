@@ -266,8 +266,9 @@ class DesktopRtcClient(
             ordered = false
             maxRetransmits = 0
         }
-        fastChannel = pc.createDataChannel(FAST_CHANNEL_LABEL, fastInit)?.also { ch ->
-            ch.registerObserver(ChannelObserver(ch, isFast = true))
+        pc.createDataChannel(FAST_CHANNEL_LABEL, fastInit)?.let { ch ->
+            if (installFastChannel(ch)) ch.registerObserver(ChannelObserver(ch, isFast = true))
+            else ch.dispose()
         }
     }
 
@@ -393,6 +394,13 @@ class DesktopRtcClient(
         } finally {
             pending.remove(id)
         }
+    }
+
+    @Synchronized
+    private fun installFastChannel(channel: DataChannel): Boolean {
+        if (closed.get() || fastChannel != null) return false
+        fastChannel = channel
+        return true
     }
 
     @Synchronized
@@ -564,13 +572,17 @@ class DesktopRtcClient(
                     return@execute
                 }
                 val fast = channel.label() == FAST_CHANNEL_LABEL
-                when {
-                    fast && fastChannel == null -> fastChannel = channel
-                    channel.label() == CONTROL_CHANNEL_LABEL && controlChannel == null -> controlChannel = channel
-                    else -> {
-                        channel.dispose()
-                        return@execute
+                val accepted = when {
+                    fast -> installFastChannel(channel)
+                    channel.label() == CONTROL_CHANNEL_LABEL && controlChannel == null -> {
+                        controlChannel = channel
+                        true
                     }
+                    else -> false
+                }
+                if (!accepted) {
+                    channel.dispose()
+                    return@execute
                 }
                 val observer = ChannelObserver(channel, isFast = fast)
                 channel.registerObserver(observer)
