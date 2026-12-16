@@ -166,6 +166,31 @@ def handle_prompt(rid, params):
     if "SLOW_DREAM_WAIT" in text:
         time.sleep(0.8)
         reply = json.dumps({"proposals": [], "memory_review": {"outcome": "no_change", "reason": "slow dream done"}}, ensure_ascii=False)
+    elif "STREAM_CHAT_ACTIVE:" in text and "主动评估与自主派发规则" not in sys_prompt:
+        parts = text.split("STREAM_CHAT_ACTIVE:", 1)[1].strip().split()[0].split(":")
+        count = int(parts[0])
+        interval_s = int(parts[1]) / 1000.0
+        for idx in range(count):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": f"chat-step-{idx}",
+                        "name": "search_web",
+                        "title": f"Step {idx}",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            time.sleep(interval_s)
+        reply = f"ACTIVE_STREAM_COMPLETED={count}"
     elif "HANG_CHAT_TURN" in text and "主动评估与自主派发规则" not in sys_prompt:
         for _ in range(200):
             if sid in cancelled:
@@ -3319,6 +3344,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             _transcript_thread_base,
         )
         from backends.agy.triage import (
+            DEFAULT_WORKER_IDLE_TIMEOUT,
             DEFAULT_WORKER_TIMEOUT,
             TRIAGE_DECISION_SCHEMA,
             AgyWorkerRunner,
@@ -3326,9 +3352,25 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             build_proactive_orchestrator_system_prompt,
         )
 
-        # 0. Verify widened worker budget (720s), concurrency (3), ~93s retry backoff window,
-        #    Codex-parity 4-way schema (no Triage direct deposit), and rotation thread normalization.
-        self.assertEqual(DEFAULT_WORKER_TIMEOUT, 720.0)
+        # 0. Verify worker removes hard wall-clock turn cap (using idle stall watchdog instead),
+        #    concurrency (3), ~93s retry backoff window, Codex-parity 4-way schema, and rotation normalization.
+        self.assertIsNone(DEFAULT_WORKER_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_WORKER_IDLE_TIMEOUT, 600.0)
+
+        # 0b. Active streaming worker exceeding idle_timeout still completes cleanly when timeout=None!
+        stream_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=self._client_factory,
+            timeout=None,
+            idle_timeout=0.25,
+        )
+        stream_res = stream_worker.run_task(
+            ticket_id="agy-worker-stream-ok",
+            title="长链路调研",
+            scope="STREAM_CHAT_ACTIVE:6:80",
+        )
+        self.assertEqual(stream_res.status, "completed")
+        self.assertIn("ACTIVE_STREAM_COMPLETED=6", stream_res.reply_text)
         self.assertEqual(MAX_CONCURRENT_PROACTIVE_WORKERS, 3)
         self.assertEqual(MAX_PROACTIVE_RETRIES, 3)
         self.assertEqual(PROACTIVE_RETRY_BACKOFFS, (8.0, 25.0, 60.0))
@@ -3645,6 +3687,104 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
                 self.assertEqual(len(_assistant_msgs()), msg_count_before)
+            finally:
+                await client.close()
+
+    async def test_chat_turn_uses_idle_timeout_without_wall_clock_cap_and_surfaces_timeout_copy(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from backends.agy.dream import DEFAULT_DREAM_IDLE_TIMEOUT, DEFAULT_DREAM_TOTAL_TIMEOUT
+        from backends.agy.gateway import DEFAULT_CHAT_IDLE_TIMEOUT, DEFAULT_CHAT_TOTAL_TIMEOUT
+        from provider_notice import clear_provider_notice, record_provider_issue
+
+        # 0. Foreground chat & Dream defaults: no hard wall-clock turn cap; generous silent-stall watchdogs.
+        self.assertIsNone(DEFAULT_CHAT_TOTAL_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_CHAT_IDLE_TIMEOUT, 600.0)
+        self.assertIsNone(DEFAULT_DREAM_TOTAL_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_DREAM_IDLE_TIMEOUT, 360.0)
+
+        with patch("superagent_gateway.dsh_api_request", side_effect=AssertionError("AGY must never call DSH HTTP")):
+            gw = AgyGateway(
+                self.data,
+                self.connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                client_factory=self._client_factory,
+                manage_acp=True,
+            )
+            self.addCleanup(gw._close_acp_resources)
+            self.addCleanup(gw.bridge.db.close)
+            self.addCleanup(gw.store.db.close)
+            gw._chat_total_timeout = None
+            gw._chat_idle_timeout = 0.25
+            server = TestServer(gw.create_app())
+            client = TestClient(server)
+            await client.start_server()
+            gw.connection["port"] = server.port
+            try:
+                api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
+                headers = {"Authorization": f"Bearer {api_key}"}
+
+                async def _wait_run(run_id: str, expected_statuses: tuple[str, ...], timeout: float = 8.0):
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                        if row is not None and row["status"] in expected_statuses:
+                            return row
+                        await asyncio.sleep(0.05)
+                    self.fail(f"Run {run_id} did not reach {expected_statuses} within {timeout}s")
+
+                # 1. Active streaming turn lasting ~0.48s (> 0.25s idle_timeout) completes without being killed!
+                r_active = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "STREAM_CHAT_ACTIVE:6:80"},
+                )
+                self.assertEqual(r_active.status, 200)
+                active_run_id = (await r_active.json())["run_id"]
+                active_row = await _wait_run(active_run_id, ("completed", "failed"))
+                self.assertEqual(active_row["status"], "completed")
+                msgs = [
+                    str(r["content"] or "")
+                    for r in gw.store.db.execute("SELECT content FROM messages WHERE role='assistant' ORDER BY seq ASC").fetchall()
+                ]
+                self.assertTrue(any("ACTIVE_STREAM_COMPLETED=6" in m for m in msgs), msg=f"Missing reply: {msgs}")
+
+                # 2. Completely silent hang trips idle_timeout, surfaces explicit timeout copy (not generic failure),
+                #    and resets the warm client so the subsequent turn recovers cleanly.
+                r_hang = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "HANG_CHAT_TURN"},
+                )
+                hang_run_id = (await r_hang.json())["run_id"]
+                hang_row = await _wait_run(hang_run_id, ("failed", "completed"))
+                self.assertEqual(hang_row["status"], "failed")
+                self.assertEqual(hang_row["error"], "Antigravity 长时间无响应，已中止本次请求，请重试。")
+
+                r_recover = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "WHOAMI_SESSION after-idle-timeout"},
+                )
+                rec_run_id = (await r_recover.json())["run_id"]
+                rec_row = await _wait_run(rec_run_id, ("completed", "failed"))
+                self.assertEqual(rec_row["status"], "completed")
+
+                # 3. If an active AGY quota notice exists when timeout fires, surface the quota notice instead of masking it.
+                quota_notice = record_provider_issue(self.data, "quota_exceeded: usage limit reached", provider="agy")
+                self.assertIsNotNone(quota_notice)
+                try:
+                    r_quota = await client.post(
+                        "/momo/v1/conversation/messages",
+                        headers=headers,
+                        json={"operation_id": str(uuid.uuid4()), "content": "HANG_CHAT_TURN"},
+                    )
+                    quota_run_id = (await r_quota.json())["run_id"]
+                    quota_row = await _wait_run(quota_run_id, ("failed", "completed"))
+                    self.assertEqual(quota_row["status"], "failed")
+                    self.assertEqual(quota_row["error"], quota_notice["short_error"])
+                finally:
+                    clear_provider_notice(self.data, provider="agy")
             finally:
                 await client.close()
 

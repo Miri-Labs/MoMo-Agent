@@ -59,6 +59,11 @@ from .triage import (
 log = logging.getLogger("momo.agy_gateway")
 
 DEFAULT_AGY_CHAT_MODEL = "gemini-4-neon-high"
+# Foreground interactive chat follows SuperAgent / Codex / Claude Code semantics:
+# no arbitrary wall-clock cap while ACP activity is still flowing; abort only if the
+# ACP server goes completely silent for `DEFAULT_CHAT_IDLE_TIMEOUT` seconds.
+DEFAULT_CHAT_TOTAL_TIMEOUT: float | None = None
+DEFAULT_CHAT_IDLE_TIMEOUT = 600.0
 MAX_PROACTIVE_SESSION_TURNS = 24
 MAX_CONCURRENT_PROACTIVE_WORKERS = 3
 MAX_PROACTIVE_RETRIES = 3
@@ -198,6 +203,8 @@ class AgyGateway(SuperAgentGateway):
         self._main_mem_fingerprint: str = ""
         self._work_sessions: dict[str, str] = {}
         self._main_session_lock = asyncio.Lock()
+        self._chat_total_timeout: float | None = DEFAULT_CHAT_TOTAL_TIMEOUT
+        self._chat_idle_timeout: float | None = DEFAULT_CHAT_IDLE_TIMEOUT
 
         # Persistent warm stateful Proactive Orchestrator ACP process + continuous session.
         self._proactive_client: AgyAcpClient | None = None
@@ -1293,7 +1300,8 @@ class AgyGateway(SuperAgentGateway):
                         active_sid,
                         prompt_text,
                         policy=AllowAllPolicy(),
-                        timeout=240.0,
+                        timeout=self._chat_total_timeout,
+                        idle_timeout=self._chat_idle_timeout,
                         stop=stop_ev,
                         on_update=lambda su: trace.record_acp_update(su, cli_path=cli_str),
                     )
@@ -1369,7 +1377,16 @@ class AgyGateway(SuperAgentGateway):
                             notice = record_quota_notice_if_exhausted(self.data, quota)
                         except Exception as qexc:
                             log.warning("AGY quota lookup failed after chat error (%s): %s", run_id, qexc)
-                    err_msg = notice["short_error"] if notice else "Antigravity 执行失败，请稍后重试。"
+                    if notice is None:
+                        notice = self._active_provider_notice_for_failure(time.time())
+                    if notice:
+                        err_msg = notice["short_error"]
+                    elif isinstance(exc, AcpTimeoutError) and exc.reason == "idle_timeout":
+                        err_msg = "Antigravity 长时间无响应，已中止本次请求，请重试。"
+                    elif isinstance(exc, (AcpTimeoutError, TimeoutError)):
+                        err_msg = "Antigravity 响应超时，已中止本次请求，请重试。"
+                    else:
+                        err_msg = "Antigravity 执行失败，请稍后重试。"
                     self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=err_msg)
                     with self.bridge.db:
                         self.bridge.db.execute(

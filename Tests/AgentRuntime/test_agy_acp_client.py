@@ -86,6 +86,71 @@ def handle_prompt(rid, params):
         emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "quota_exceeded: usage limit reached"}})
         return
 
+    if "STREAM_SLOW:" in text:
+        parts = text.split("STREAM_SLOW:", 1)[1].strip().split()[0].split(":")
+        count = int(parts[0])
+        interval_s = int(parts[1]) / 1000.0
+        for idx in range(count):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": f"slow-{idx}",
+                        "name": "search_web",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            time.sleep(interval_s)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"STREAM_DONE={count}"},
+                },
+            },
+        })
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "STREAM_THEN_STALL:" in text:
+        parts = text.split("STREAM_THEN_STALL:", 1)[1].strip().split()[0].split(":")
+        count = int(parts[0])
+        interval_s = int(parts[1]) / 1000.0
+        for idx in range(count):
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": f"stall-{idx}",
+                        "name": "search_web",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            time.sleep(interval_s)
+        for _ in range(200):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            time.sleep(0.05)
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
     if "HANG_FOREVER" in text:
         for _ in range(200):
             if sid in cancelled:
@@ -544,6 +609,63 @@ class AgyAcpClientTests(unittest.TestCase):
             self.assertIn("always-32602-high", str(ctx.exception))
             turn_after_fail = client.prompt(sid_pre, "after-fail", policy=DenyAllPolicy())
             self.assertIn("SET_CFG=0", turn_after_fail.text)
+        finally:
+            client.close()
+
+    def test_idle_timeout_renews_on_activity_and_aborts_on_silence(self) -> None:
+        client = self._make_client()
+        try:
+            client.start()
+            sid = client.new_session(cwd=self.worktree)
+
+            # 1. With timeout=None and idle_timeout=0.22, continuous updates totaling ~0.40s succeed!
+            turn = client.prompt(
+                sid,
+                "STREAM_SLOW:5:80",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=0.22,
+            )
+            self.assertEqual(turn.stop_reason, "end_turn")
+            self.assertEqual(turn.text, "STREAM_DONE=5")
+
+            # 2. If server goes silent after initial updates, idle_timeout aborts with reason="idle_timeout".
+            with self.assertRaises(AcpTimeoutError) as idle_ctx:
+                client.prompt(
+                    sid,
+                    "STREAM_THEN_STALL:2:50",
+                    policy=DenyAllPolicy(),
+                    timeout=None,
+                    idle_timeout=0.20,
+                )
+            self.assertEqual(idle_ctx.exception.reason, "idle_timeout")
+            self.assertIn("stalled with no activity", str(idle_ctx.exception))
+
+            # 3. Explicit hard timeout still caps total wall-clock time even while updates keep arriving.
+            sid_cap = client.new_session(cwd=self.worktree)
+            with self.assertRaises(AcpTimeoutError) as cap_ctx:
+                client.prompt(
+                    sid_cap,
+                    "STREAM_SLOW:10:60",
+                    policy=DenyAllPolicy(),
+                    timeout=0.25,
+                    idle_timeout=0.50,
+                )
+            self.assertEqual(cap_ctx.exception.reason, "total_timeout")
+
+            # 4. Stop event cancels promptly when timeout=None.
+            sid_stop = client.new_session(cwd=self.worktree)
+            stop = threading.Event()
+            threading.Timer(0.12, stop.set).start()
+            cancelled_turn = client.prompt(
+                sid_stop,
+                "HANG_FOREVER",
+                policy=DenyAllPolicy(),
+                timeout=None,
+                idle_timeout=30.0,
+                stop=stop,
+            )
+            self.assertEqual(cancelled_turn.stop_reason, "cancelled")
         finally:
             client.close()
 

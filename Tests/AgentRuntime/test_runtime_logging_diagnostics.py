@@ -347,8 +347,8 @@ class DiagnosticsBundleTests(unittest.TestCase):
         self.assertIsNone(rtc_transport.permitted_route("POST", "/momo/v1/diagnostics/export"))
 
     def test_gateway_diagnostics_endpoints_and_failure_branch_logging(self) -> None:
-        async def run() -> None:
-            with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def run() -> None:
                 data = _seed_fake_data_dir(Path(tmp))
                 connection = momo_agent.read_connection(data)
                 token = (data / "api-key").read_text(encoding="utf-8").strip()
@@ -411,7 +411,7 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     gw.store.db.close()
                     gw.push.db.close()
 
-        asyncio.run(run())
+            asyncio.run(run())
 
 
 if __name__ == "__main__":
