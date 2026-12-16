@@ -87,17 +87,11 @@ public final class MOSSTranscriber: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let lock = NSLock()
 
-    public var acceleratorMask: Int32 {
-        lock.lock()
-        defer { lock.unlock() }
-        return handle.map { MoMoMOSSAcceleratorMask($0) } ?? 0
-    }
-
-    public var shortKvLen: Int32 {
-        lock.lock()
-        defer { lock.unlock() }
-        return handle.map { MoMoMOSSShortKvLen($0) } ?? 0
-    }
+    /// Immutable CoreML accelerator bitmask captured once at handle creation so status/health
+    /// probes never contend with `lock` during long-running transcriptions.
+    public let acceleratorMask: Int32
+    /// Immutable short KV-slot capacity captured once at handle creation.
+    public let shortKvLen: Int32
 
     public init(bundleDirectory: URL, computeMode: ComputeMode = .auto) throws {
         self.bundleDir = bundleDirectory
@@ -156,6 +150,8 @@ public final class MOSSTranscriber: @unchecked Sendable {
             MoMoMOSSDestroy(h)
             throw error
         }
+        self.acceleratorMask = MoMoMOSSAcceleratorMask(h)
+        self.shortKvLen = MoMoMOSSShortKvLen(h)
         self.handle = h
     }
 
