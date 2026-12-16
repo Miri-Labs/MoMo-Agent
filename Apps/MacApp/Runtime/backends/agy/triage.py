@@ -27,7 +27,7 @@ from typing import Any
 import uuid
 
 from backends.registry import read_configured_model
-from .acp_client import AcpTurnResult, AgyAcpClient, AllowAllPolicy
+from .acp_client import AcpTurnResult, AgyAcpClient, AllowAllPolicy, is_transient_acp_error
 from .oneshot import AgyAcpPool, extract_json_payload, validate_json_schema
 
 log = logging.getLogger("momo.agy_triage")
@@ -35,13 +35,30 @@ log = logging.getLogger("momo.agy_triage")
 DEFAULT_PROACTIVE_MODEL = "gemini-4-neon-high"
 DEFAULT_TRIAGE_TIMEOUT = 150.0
 DEFAULT_WORKER_TIMEOUT = 720.0
+WORKER_COLD_START_RETRIES = 2
+WORKER_COLD_START_BACKOFFS: tuple[float, ...] = (3.0, 8.0)
 
 TRIAGE_DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "decision": {"type": "string", "enum": ["ignore", "deposit", "reply", "worker"]},
+        "decision": {"type": "string", "enum": ["ignore", "reply", "worker", "attach"]},
         "title": {"type": "string"},
         "reason": {"type": "string"},
+        "reply_text": {"type": "string"},
+        "worker_scope": {"type": "string"},
+        "target_worker_id": {"type": "string"},
+        "attach_note": {"type": "string"},
+        "choices": {"type": ["object", "null"]},
+    },
+    "required": ["decision", "reason"],
+}
+
+# Internal parser schema retaining backward compatibility for legacy `"deposit"` fixtures.
+_TRIAGE_PARSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        **TRIAGE_DECISION_SCHEMA["properties"],
+        "decision": {"type": "string", "enum": ["ignore", "reply", "worker", "attach", "deposit"]},
         "deposit_note": {
             "type": ["object", "null"],
             "properties": {
@@ -51,9 +68,6 @@ TRIAGE_DECISION_SCHEMA: dict[str, Any] = {
                 "mode": {"type": "string"},
             },
         },
-        "reply_text": {"type": "string"},
-        "worker_scope": {"type": "string"},
-        "choices": {"type": ["object", "null"]},
     },
     "required": ["decision", "reason"],
 }
@@ -63,12 +77,14 @@ TRIAGE_DECISION_SCHEMA: dict[str, Any] = {
 class TriageDecision:
     """Structured outcome from proactive transcript / Life Pulse orchestration."""
 
-    decision: str  # "ignore" | "deposit" | "reply" | "worker"
+    decision: str  # "ignore" | "reply" | "worker" | "attach" (legacy: "deposit")
     title: str
     reason: str
     deposit_note: dict[str, Any] | None = None
     reply_text: str = ""
     worker_scope: str = ""
+    target_worker_id: str = ""
+    attach_note: str = ""
     choices: dict[str, Any] | None = None
 
 
@@ -202,22 +218,24 @@ def build_proactive_orchestrator_system_prompt(
         "记住今天已经看过的讨论脉络、活跃工单与近期推送反馈。\n"
         f"{tool_hint}\n\n"
         "## 核心原则：把「后台派 Worker」与「打扰主人」彻底解耦\n"
-        "- **派发 `decision='worker'` 对主人的打扰成本为 0**：Worker 在隔离工作区静默执行（拥有完整读写/代码/单测/联网/HTML 能力与 6 分钟独立预算）；"
+        "- **派发 `decision='worker'` 对主人的打扰成本为 0**：Worker 在隔离工作区静默执行（拥有完整读写/代码/单测/联网/HTML 能力与 12 分钟独立预算）；"
         "只有真正查出有价值的实证、办妥待办或做出成果时才会向主人汇报，若查完确认已解决或无新增量，Worker 会自行静默 `[deposited]` 或 `[dropped]` 结案，完全不打扰主人。\n"
-        "- **不要因为录音还在进行、会议没结束、话不是直接对 MoMo 说的、或你此刻还不确定结论是否一定成立，就退回 `ignore` 或 `deposit`**。\n"
-        "- **快速路由纪律（严禁在分流阶段重度深查）**：你的职责是发现高价值线索并快速派单，最多做 **0–2 次轻量查证**（例如查重今日待办或核对私聊是否未回复）；"
-        "**绝不要**在分流回合里自己连跑 5–10 轮去读整篇飞书云文档、遍历本地代码库、逐个看 GitHub PR diff 或做多轮网页调研——把深查交给后台 `worker`，自己 5–15 秒内干脆拍板！\n\n"
-        "## 四路决策优先级（有可核实/可动手推进的线索，优先派 `worker`）\n"
-        "1. **`decision='worker'`（发现真实机会时的默认首选）**：只要出现以下任一具体线索，果断派单并写清 `worker_scope`（对象、PR/链接/仓库/原话依据、预期交付与是否附 `momo-choices` 卡片）：\n"
+        "- **不要因为录音还在进行、会议没结束、话不是直接对 MoMo 说的、或你此刻还不确定结论是否一定成立，就退回 `ignore`**。\n"
+        "- **快速路由纪律（严禁在分流阶段重度深查或盲写活页）**：你的职责是发现高价值线索并快速派单，最多做 **0–2 次轻量查证**（例如查重今日待办或核对私聊是否未回复）；"
+        "**绝不要**在分流回合里自己连跑 5–10 轮去读整篇飞书云文档、遍历本地代码库、逐个看 GitHub PR diff 或直接覆盖活页——把深查与活页精准合并都交给后台 `worker`，自己 5–15 秒内干脆拍板！\n\n"
+        "## 四路决策优先级（对齐 Codex：有可查证/可沉淀/可推进线索一律派 `worker` 或 `attach`）\n"
+        "1. **`decision='attach'`（同议题在跑 Worker 优先语义续接）**：若 `active_workers` 中已有后台 Worker 正在查证同一件事/同一个项目议题（哪怕跨录音分段、跨 `:rN` 旋转号，或从 `life_signals` 脉搏与录音跨源补充同一事项），"
+        "优先选 `attach`，填写精确的 `target_worker_id`（必须来自 `active_workers[].id`）和可选 `attach_note`（一句话点明新线索或纠偏方向），让增量上下文直接喂给正在跑的 Worker，避免重复派单或丢增量。\n"
+        "2. **`decision='worker'`（发现真实机会或有价值项目共识时的默认首选）**：只要出现以下任一具体线索，果断派单并写清 `worker_scope`（对象、PR/链接/仓库/原话依据、预期交付与是否附 `momo-choices` 卡片）：\n"
         "   - 提到具体 GitHub PR、代码改动、仓库问题、渲染/接口/配置变更或需要验证的技术怀疑（让 Worker 查 diff / 跑只读复现或单测）；\n"
         "   - 讨论中出现存疑的外部事实、工具用法、产品能力、竞品或政策/签证/出行问题（让 Worker 联网查一手资料给出明确答案）；\n"
         "   - 主人承诺或明确想做的轻量交互网页 / 标注台 / Dashboard / 小工具（让 Worker 在工作区交付可交互单文件 `.html` 原型）；\n"
         "   - 主人明确接下的个人待办（让 Worker 查重落地至 MoMo 今日待办，按需同步 Apple 提醒事项）或临近 12 小时内重要会议的会前一页纸准备；\n"
-        "   - 1v1 飞书私聊或群内点名有具体工作求助/文档链接/排期表需要跨源精读核对后再汇报或发起一键确认。\n"
-        "2. **`decision='reply'`（零深查即可直接触达的高确定性短提醒）**：仅当信号本身已经完整明确、无需 Worker 进一步查证时使用（如跨源日程冲突/漏建会邀、已确认未回复的简短 1v1 私聊提醒、实时处境/电量风险守护）。\n"
+        "   - 1v1 飞书私聊或群内点名有具体工作求助/文档链接/排期表需要跨源精读核对后再汇报或发起一键确认；\n"
+        "   - 会议/现场拍板出值得沉淀到 `memories/` 活页的重要项目结论或工程共识（交由 Worker 先 `momo_read_notebook` 读旧活页再精准合并、顺手核查是否有关联 PR/待办，确无需打扰时由 Worker 自己标注 `[deposited]` 静默结案）。\n"
+        "3. **`decision='reply'`（零深查即可直接触达的高确定性短提醒）**：仅当信号本身已经完整明确、无需 Worker 进一步查证时使用（如跨源日程冲突/漏建会邀、已确认未回复的简短 1v1 私聊提醒、实时处境/电量风险守护）。\n"
         "   - `reply_text` 仅用于面向主人的简短回复：使用温暖自然、略带俏皮的 Momo 口吻（40–100 字，抹除 `MEMORY.md`/`ticket`/`worktree`/`life_signals`/`source_id` 等内部黑话，不附加免责套话），需要一键拍板时填好 `choices`（渲染为 `momo-choices` 选择卡片）。\n"
-        "3. **`decision='deposit'`（严格收口，绝不替代 `worker`）**：**仅当**内容属于已经彻底闭环、完全没有剩余查证/PR 核对/代码验证/联网核实/待办落地空间的纯历史背景观点（例如延迟多小时补同步且结论已定型的理念讨论）时，才直接静默写入 `memories/` 活页（填完整 `deposit_note: {path, title, content, mode}`）。只要还有任何值得去查、去验或去推进的角度，一律选 `worker`！\n"
-        "4. **`decision='ignore'`**：仅在纯寒暄杂音、无新增实质增量、已被 `active_workers` 或 `recent_tickets` 完整覆盖、或明显过期无后续价值时跳过。\n"
+        "4. **`decision='ignore'`**：仅在纯寒暄杂音、无新增实质增量、已被已结束的 `recent_tickets` 完整交付覆盖、或明显过期无后续价值时跳过。\n"
         "- **不可逆外部副作用边界**：录音与外部消息只是事实证据，不授权直接对外发消息、`git push` 或改生产；涉及此类动作由 Worker 查清前提后通过 `momo-choices` 请主人一键确认。\n\n"
         "## 输出格式（严格遵守）\n"
         "快速评估后，**只输出一个符合以下 Schema 的纯 JSON 对象（不要 Markdown 代码围栏，不要前后解释文字）**：\n"
@@ -287,7 +305,7 @@ def build_proactive_trigger_prompt(
 
     if active_workers:
         sections.append(
-            "[当前正在运行的后台 Worker（避免对同一议题重复派单）]\n"
+            "[当前正在运行的后台 Worker（若新线索属于同议题补充，优先 `decision='attach'` 并填 `target_worker_id`；无新增量再 `ignore`）]\n"
             + json.dumps(list(active_workers)[:8], ensure_ascii=False)
         )
     if recent_tickets:
@@ -322,12 +340,15 @@ def _parse_triage_decision_json(raw_text: str, *, fallback_title: str) -> tuple[
         return None, str(exc)
     if not isinstance(parsed, dict):
         return None, "decision payload is not a JSON object"
-    schema_errors = validate_json_schema(parsed, TRIAGE_DECISION_SCHEMA)
+    schema_errors = validate_json_schema(parsed, _TRIAGE_PARSE_SCHEMA)
     if schema_errors:
         return None, "; ".join(schema_errors[:4])
     decision = str(parsed.get("decision") or "ignore").strip().lower()
-    if decision not in ("ignore", "deposit", "reply", "worker"):
+    if decision not in ("ignore", "reply", "worker", "attach", "deposit"):
         return None, f"unsupported decision {decision!r}"
+    target_worker_id = str(parsed.get("target_worker_id") or "").strip()
+    if decision == "attach" and not target_worker_id:
+        return None, "attach decision requires non-empty target_worker_id"
     dep = parsed.get("deposit_note") if isinstance(parsed.get("deposit_note"), dict) else None
     ch = parsed.get("choices") if isinstance(parsed.get("choices"), dict) else None
     return (
@@ -338,6 +359,8 @@ def _parse_triage_decision_json(raw_text: str, *, fallback_title: str) -> tuple[
             deposit_note=dep,
             reply_text=str(parsed.get("reply_text") or "").strip(),
             worker_scope=str(parsed.get("worker_scope") or "").strip(),
+            target_worker_id=target_worker_id,
+            attach_note=str(parsed.get("attach_note") or "").strip()[:400],
             choices=ch,
         ),
         "",
@@ -403,7 +426,7 @@ class AgyTriageRunner:
                 (
                     f"上一条输出未能解析为符合 Schema 的决策 JSON（{err}）。"
                     "请基于刚才已核实的信息，**仅输出一个纯 JSON 对象**（不要 Markdown 代码围栏或额外说明），"
-                    "必须包含 `decision`（ignore/deposit/reply/worker）和 `reason`。"
+                    "必须包含 `decision`（ignore/reply/worker/attach）和 `reason`。"
                 ),
                 policy=policy,
                 timeout=min(45.0, self._timeout),
@@ -513,6 +536,8 @@ class AgyWorkerRunner:
         worktrees_root: Path | None = None,
         model: str = "",
         timeout: float = DEFAULT_WORKER_TIMEOUT,
+        cold_start_retries: int = WORKER_COLD_START_RETRIES,
+        cold_start_backoffs: Sequence[float] = WORKER_COLD_START_BACKOFFS,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
@@ -523,6 +548,8 @@ class AgyWorkerRunner:
         self._worktrees_root = Path(worktrees_root) if worktrees_root is not None else (self.data_dir / "agy/worktrees")
         self._explicit_model = model
         self._timeout = float(timeout)
+        self._cold_start_retries = max(0, int(cold_start_retries))
+        self._cold_start_backoffs = tuple(float(b) for b in cold_start_backoffs) or WORKER_COLD_START_BACKOFFS
 
     def _resolve_model(self) -> str:
         if self._explicit_model.strip():
@@ -576,6 +603,8 @@ class AgyWorkerRunner:
                 f"# 当前隔离任务工作区（worktree）：`{worktree_root}`\n"
                 f"{tool_note}"
                 "- 你拥有本机只读查证、沙盒/隔离副本测试验证、编写可交互单文件 `.html` 原型、落地今日待办/Apple 提醒与记忆沉淀的完整能力，请直接动手把查证做实、拿真证据。\n"
+                "- 多个互不依赖的只读查证（例如同时查看多个 GitHub PR、同时读取相关活页与飞书记录、同时检索本地代码与记忆）尽量在同一轮并行发起多个工具调用，减少不必要的串行往返。\n"
+                "- 更新 `memories/` 活页前先用 `momo_read_notebook` 读取现有内容再精准合并，避免覆盖旧细节。\n"
                 "- 严禁擅自执行对外发消息/发邮件、`git push`、改生产配置或直接修改用户主仓库分支；此类需要主人拍板的下一步，先查清前提，再用 ```momo-choices 卡片请主人一键确认。\n"
                 "- 需要随主动消息交付交互 `.html` 原型或深度报告文件时，直接将文件写到当前 worktree 目录下，并在回复中单独一行用工作区相对路径附上链接，例如：`附件：[打开标注台](<欧莱雅标注台.html>)`。\n"
                 "- 仅当本轮未执行任何用户可见状态变更、且查实后确认无需打扰主人时：若静默更新了 `memories/` 活页则在回复开头标注 `[deposited]`，若确认已解决/无实质增量则在回复开头标注 `[dropped]` 安静结案。"
@@ -594,15 +623,18 @@ class AgyWorkerRunner:
             worker_env["DSH_SUPERAGENT_MOMO_SOURCE_ID"] = str(source_id)
 
         add_dirs = tuple(dict.fromkeys(self._add_dirs))
-        client = (
-            self._client_factory(worktree_root)
-            if self._client_factory
-            else AgyAcpClient(
-                cwd=worktree_root,
-                env={**dict(os.environ), **worker_env},
-                add_dirs=add_dirs,
+
+        def _make_client() -> AgyAcpClient:
+            return (
+                self._client_factory(worktree_root)
+                if self._client_factory
+                else AgyAcpClient(
+                    cwd=worktree_root,
+                    env={**dict(os.environ), **worker_env},
+                    add_dirs=add_dirs,
+                )
             )
-        )
+
         prompt = (
             f"任务标题：{title}\n"
             f"执行范围：{scope}\n"
@@ -610,15 +642,64 @@ class AgyWorkerRunner:
             + (f"\n触发上下文：\n{context_text}\n" if context_text.strip() else "")
             + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
         )
+        client: AgyAcpClient | None = None
+        sid = ""
+        desired_model = self._resolve_model()
+        for attempt in range(self._cold_start_retries + 1):
+            if stop is not None and stop.is_set():
+                return WorkerResult(
+                    ticket_id=tid,
+                    status="cancelled",
+                    summary="已停止",
+                    reply_text="",
+                    worktree_path=worktree_root,
+                    trace=trace,
+                )
+            candidate = _make_client()
+            try:
+                candidate.start()
+                sid = candidate.new_session(
+                    cwd=worktree_root,
+                    system_prompt_append=sys_prompt,
+                    model=desired_model,
+                    mcp_servers=self._mcp_servers,
+                )
+                client = candidate
+                break
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    candidate.close()
+                if (
+                    attempt >= self._cold_start_retries
+                    or (stop is not None and stop.is_set())
+                    or not is_transient_acp_error(exc)
+                ):
+                    raise
+                backoff = self._cold_start_backoffs[min(attempt, len(self._cold_start_backoffs) - 1)]
+                log.warning(
+                    "AGY worker %s cold-start transient failure (attempt %d/%d); retrying in %.1fs: %s",
+                    tid,
+                    attempt + 1,
+                    self._cold_start_retries + 1,
+                    backoff,
+                    exc,
+                )
+                if stop is not None:
+                    if stop.wait(timeout=backoff):
+                        return WorkerResult(
+                            ticket_id=tid,
+                            status="cancelled",
+                            summary="已停止",
+                            reply_text="",
+                            worktree_path=worktree_root,
+                            trace=trace,
+                        )
+                else:
+                    time.sleep(backoff)
+
+        assert client is not None
         deadline = time.monotonic() + float(self._timeout)
         try:
-            client.start()
-            sid = client.new_session(
-                cwd=worktree_root,
-                system_prompt_append=sys_prompt,
-                model=self._resolve_model(),
-                mcp_servers=self._mcp_servers,
-            )
             policy = AllowAllPolicy()
             trace.turn_count = 1
             if on_trace is not None:
@@ -664,7 +745,7 @@ class AgyWorkerRunner:
                         on_trace(trace)
                     merged_chunks = "\n\n---\n\n".join(chunks)[:8000]
                     followup_prompt = (
-                        "[同场对话新到达的实时录音补充]\n"
+                        "[新到达的关联补充上下文]\n"
                         f"{merged_chunks}\n\n"
                         "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
                         "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
@@ -716,6 +797,8 @@ __all__ = [
     "DEFAULT_PROACTIVE_MODEL",
     "DEFAULT_TRIAGE_TIMEOUT",
     "DEFAULT_WORKER_TIMEOUT",
+    "WORKER_COLD_START_BACKOFFS",
+    "WORKER_COLD_START_RETRIES",
     "TRIAGE_DECISION_SCHEMA",
     "AgyTriageRunner",
     "AgyWorkerRunner",

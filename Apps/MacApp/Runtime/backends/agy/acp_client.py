@@ -159,6 +159,39 @@ def _is_transient_set_model_error(exc: AcpRpcError) -> bool:
     )
 
 
+def is_transient_acp_error(exc: Exception) -> bool:
+    """Return True when an ACP failure is likely transient (network/proxy EOF or cold-start blip).
+
+    Note: `agy acp` emits `-32000: Authentication required` when cold-start keyring token
+    validation hits a transient `oauth2.googleapis.com/token: EOF` network error, so generic
+    `-32000` remains retryable (resetting the poisoned ACP process between attempts) while
+    explicit permanent markers (`not logged in`, `quota`, `exhausted`, etc.) fail immediately.
+    """
+    msg = str(exc or "").lower()
+    permanent_markers = (
+        "quota",
+        "exhausted",
+        "not logged in",
+        "unauthenticated",
+        "unauthorized",
+        "invalid_api_key",
+        "permission denied",
+        "binary not found",
+    )
+    if any(tok in msg for tok in permanent_markers):
+        return False
+    if isinstance(exc, (TimeoutError, AcpTimeoutError, AcpProcessExitedError, OSError)):
+        return True
+    if isinstance(exc, AcpRpcError):
+        if exc.code in (-32602, -32603, -32000):
+            return True
+        return any(
+            tok in msg
+            for tok in ("eof", "timeout", "deadline", "temporar", "unavailable", "unknown model", "model config")
+        )
+    return False
+
+
 class AgyAcpClient:
     """Resilient ACP v1 stdio JSON-RPC 2.0 client managing one `agy acp` subprocess."""
 
@@ -741,4 +774,5 @@ __all__ = [
     "_extract_session_model_id",
     "_pick_option_id",
     "ensure_isolated_agy_cli_dir",
+    "is_transient_acp_error",
 ]
