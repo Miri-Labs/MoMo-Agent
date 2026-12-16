@@ -360,6 +360,7 @@ class AgyGateway(SuperAgentGateway):
         """Read core memory sections and Top-40 vault index with separate core vs index fingerprints."""
         from chat_feedback import (
             LEARNINGS_HOT_MAX_CHARS,
+            PROACTIVE_PREFERENCES_HOT_MAX_CHARS,
             extract_hot_learnings,
         )
         from momo_memory import MoMoMemory
@@ -370,12 +371,13 @@ class AgyGateway(SuperAgentGateway):
         index_fp = ""
         try:
             mem = MoMoMemory(self.data)
-            # Preserve origin/main's 5,000-char hot-injection budget for user-authored PROACTIVE_PREFERENCES.md
-            # while keeping LEARNINGS.md within its dedicated active-section hot budget.
+            # Preserve origin/main's 5,000-char hot-injection budget for PROACTIVE_PREFERENCES.md
+            # (shared with chat_feedback_store via PROACTIVE_PREFERENCES_HOT_MAX_CHARS) while keeping
+            # LEARNINGS.md within its dedicated active-section hot budget.
             core_specs = (
                 ("USER.md", 4000, False),
                 ("MEMORY.md", 4000, False),
-                ("PROACTIVE_PREFERENCES.md", 5000, False),
+                ("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False),
                 ("LEARNINGS.md", LEARNINGS_HOT_MAX_CHARS, True),
             )
             for fname, max_chars, use_hot_learnings in core_specs:

@@ -135,6 +135,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var pendingFeedbackMutations: [String: UInt64] = [:]
     @ObservationIgnored private var pendingChoiceMutations: [String: UInt64] = [:]
     @ObservationIgnored private var cachedLearnedPreferences: (value: LearnedPreferencesResponse, fetchedAt: Date)?
+    @ObservationIgnored private var learnedPreferencesGeneration: UInt64 = 0
     public private(set) var backgroundWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
     public private(set) var workOverview: ConversationWorkOverview?
     public private(set) var providerNotice: ProviderServiceNotice?
@@ -2430,6 +2431,7 @@ public final class RemoteTaskStore {
     }
 
     public func invalidateLearnedPreferencesCache() {
+        learnedPreferencesGeneration &+= 1
         cachedLearnedPreferences = nil
     }
 
@@ -2439,10 +2441,13 @@ public final class RemoteTaskStore {
            now().timeIntervalSince(cached.fetchedAt) < minimumInterval {
             return cached.value
         }
+        let generation = learnedPreferencesGeneration
         let fetched = try await request(source: "learnedPreferences") {
             try await client.fetchLearnedPreferences()
         }
-        cachedLearnedPreferences = (fetched, now())
+        if learnedPreferencesGeneration == generation {
+            cachedLearnedPreferences = (fetched, now())
+        }
         return fetched
     }
 
@@ -2454,7 +2459,7 @@ public final class RemoteTaskStore {
         let response = try await request(source: "learnedPreferencesDecide") {
             try await client.decideLearnedPreferenceProposal(proposalID: proposalID, action: action, operationID: operationID)
         }
-        cachedLearnedPreferences = nil
+        invalidateLearnedPreferencesCache()
         return response
     }
 
@@ -2466,7 +2471,7 @@ public final class RemoteTaskStore {
         let response = try await request(source: "learnedPreferencesEdit") {
             try await client.editLearnedPreference(ruleID: ruleID, ruleText: ruleText, operationID: operationID)
         }
-        cachedLearnedPreferences = nil
+        invalidateLearnedPreferencesCache()
         return response
     }
 
@@ -2478,7 +2483,7 @@ public final class RemoteTaskStore {
         let response = try await request(source: "learnedPreferencesRevoke") {
             try await client.revokeLearnedPreference(ruleID: ruleID, restore: restore, operationID: operationID)
         }
-        cachedLearnedPreferences = nil
+        invalidateLearnedPreferencesCache()
         return response
     }
     private func cancel(id: String, generation: Int, targetRunID: String? = nil) async {
@@ -3240,7 +3245,7 @@ public final class RemoteTaskStore {
                 if resource == .chatFeedback {
                     scheduleIncrementalFeedbackRefresh()
                 } else if resource == .memories {
-                    cachedLearnedPreferences = nil
+                    invalidateLearnedPreferencesCache()
                 }
                 onResourceInvalidated?(resource)
             }

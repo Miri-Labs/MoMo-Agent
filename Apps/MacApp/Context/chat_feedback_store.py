@@ -624,11 +624,17 @@ def _remove_rule_from_markdown(
         return new_body or f"# {Path(target_file).stem}"
 
     try:
-        res = mem.read_modify_write_notebook(target_file, _transform)
+        with mem.notebook_lock():
+            kind, clean_slug, rel_posix, full_path = mem.resolve_notebook_target(path=target_file)
+            if mem._is_deleted_notebook(kind, clean_slug, rel_posix) or not full_path.is_file():
+                return True, False, ""
+            res = mem.read_modify_write_notebook(target_file, _transform)
     except OSError as exc:
         return False, False, str(exc)
     ok = bool(res.get("success"))
     err = str(res.get("error") or res.get("message") or "") if not ok else ""
+    if not ok and "was deleted by user" in err:
+        return True, False, ""
     return ok, (removed_flag if ok else False), err
 
 
@@ -795,49 +801,55 @@ def archive_stale_rules(
     archive_after_days: float = COLD_ARCHIVE_DAYS,
 ) -> int:
     """Move unedited active rules without fresh evidence for >45 days to archived/cold storage."""
+    base = Path(data_dir)
     ts = float(time.time() if now_ts is None else now_ts)
     cutoff = ts - float(archive_after_days) * 86400.0
-    conn = _open_conversation_db(Path(data_dir), readonly=False)
-    if conn is None:
-        return 0
-    archived = 0
-    with closing(conn):
-        stale = conn.execute(
-            """SELECT * FROM feedback_learned_rules
-               WHERE status='active' AND user_edited=0 AND last_evidenced_at < ?""",
-            (cutoff,),
-        ).fetchall()
-        for row in stale:
-            tfile = row["target_file"]
-            if tfile == "LEARNINGS.md":
-                ok, _ = _upsert_rule_in_markdown(
-                    Path(data_dir),
-                    target_file=tfile,
-                    rule_id=row["id"],
-                    rule_text=row["rule_text"],
-                    source_tag=row["source_tag"],
-                    archived=True,
-                )
-                if not ok:
-                    log.warning("Skipping stale archive for rule %s: Markdown write failed", row["id"])
-                    continue
-            else:
-                rm_ok, _removed, rm_err = _remove_rule_from_markdown(
-                    Path(data_dir),
-                    target_file=tfile,
-                    rule_id=row["id"],
-                    rule_text=row["rule_text"],
-                )
-                if not rm_ok:
-                    log.warning("Skipping stale archive for rule %s: Markdown removal failed (%s)", row["id"], rm_err)
-                    continue
-            with conn:
-                conn.execute(
-                    "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=?",
-                    (ts, row["id"]),
-                )
-            archived += 1
-    return archived
+    from momo_memory import MoMoMemory
+
+    # Global lock order A->B: acquire `.notebooks.lock` before opening SQLite write transactions.
+    with MoMoMemory(base).notebook_lock():
+        conn = _open_conversation_db(base, readonly=False)
+        if conn is None:
+            return 0
+        archived = 0
+        with closing(conn):
+            stale = conn.execute(
+                """SELECT * FROM feedback_learned_rules
+                   WHERE status='active' AND user_edited=0 AND last_evidenced_at < ?""",
+                (cutoff,),
+            ).fetchall()
+            for row in stale:
+                tfile = row["target_file"]
+                if tfile == "LEARNINGS.md":
+                    ok, _ = _upsert_rule_in_markdown(
+                        base,
+                        target_file=tfile,
+                        rule_id=row["id"],
+                        rule_text=row["rule_text"],
+                        source_tag=row["source_tag"],
+                        archived=True,
+                    )
+                    if not ok:
+                        log.warning("Skipping stale archive for rule %s: Markdown write failed", row["id"])
+                        continue
+                else:
+                    rm_ok, _removed, rm_err = _remove_rule_from_markdown(
+                        base,
+                        target_file=tfile,
+                        rule_id=row["id"],
+                        rule_text=row["rule_text"],
+                    )
+                    if not rm_ok:
+                        log.warning("Skipping stale archive for rule %s: Markdown removal failed (%s)", row["id"], rm_err)
+                        continue
+                with conn:
+                    cur = conn.execute(
+                        "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=? AND status='active'",
+                        (ts, row["id"]),
+                    )
+                if cur.rowcount == 1:
+                    archived += 1
+        return archived
 
 
 def run_idle_maintenance(data_dir: str | Path, *, now_ts: float | None = None) -> dict[str, int]:

@@ -726,6 +726,54 @@ final class ChatFeedbackTests: XCTestCase {
         prefCount = await wire.countRequests(matching: "/momo/v1/memories/learned-preferences", method: "GET")
         XCTAssertEqual(prefCount, 3)
     }
+
+    func testP3LearnedPreferencesGenerationPreventsStaleFetchFromPoisoningOrOverwritingCache() async throws {
+        let wire = FeedbackTestWire()
+        let (store, _, _, _) = try await makeStore(wire)
+        await wire.seedSnapshot(
+            messages: [["id": "assistant-1", "seq": 1, "role": "assistant", "content": "你好", "created_at": 1734169000.0]],
+            hasMore: false
+        )
+
+        // Case 1: In-flight GET starts before edit mutation; when it completes late, it must NOT poison cache.
+        await wire.setLearnedPreferencesRuleText("旧规则")
+        await wire.holdNextLearnedPreferencesGetRequest()
+        let slowFetch1 = Task { try await store.fetchLearnedPreferences(minimumInterval: 30) }
+        await wire.waitForHeldLearnedPreferencesGet()
+
+        await wire.setLearnedPreferencesRuleText("新规则")
+        _ = try await store.editLearnedPreference(ruleID: "rule_1", ruleText: "新规则")
+
+        await wire.releaseHeldLearnedPreferencesGet()
+        let staleResponse1 = try await slowFetch1.value
+        XCTAssertEqual(staleResponse1.items.first?.ruleText, "旧规则")
+
+        let freshAfterMutation = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        XCTAssertEqual(freshAfterMutation.items.first?.ruleText, "新规则")
+        var prefCount = await wire.countRequests(matching: "/momo/v1/memories/learned-preferences", method: "GET")
+        XCTAssertEqual(prefCount, 2, "Stale in-flight fetch must not populate cache after concurrent mutation")
+
+        // Case 2: In-flight GET completes after invalidation AND a newer GET already populated cache;
+        // stale response must NOT overwrite the newer cached entry.
+        await wire.setLearnedPreferencesRuleText("更旧规则")
+        await wire.holdNextLearnedPreferencesGetRequest()
+        let slowFetch2 = Task { try await store.fetchLearnedPreferences(minimumInterval: 0) }
+        await wire.waitForHeldLearnedPreferencesGet()
+
+        await wire.setLearnedPreferencesRuleText("最新规则")
+        store.invalidateLearnedPreferencesCache()
+        let newestResponse = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        XCTAssertEqual(newestResponse.items.first?.ruleText, "最新规则")
+
+        await wire.releaseHeldLearnedPreferencesGet()
+        let staleResponse2 = try await slowFetch2.value
+        XCTAssertEqual(staleResponse2.items.first?.ruleText, "更旧规则")
+
+        let cachedAfterStale = try await store.fetchLearnedPreferences(minimumInterval: 30)
+        XCTAssertEqual(cachedAfterStale.items.first?.ruleText, "最新规则")
+        prefCount = await wire.countRequests(matching: "/momo/v1/memories/learned-preferences", method: "GET")
+        XCTAssertEqual(prefCount, 4, "Delayed stale GET must not overwrite newer cached learned preferences")
+    }
 }
 
 private enum Choice404Mode {
@@ -755,6 +803,11 @@ private actor FeedbackTestWire: AgentTransport {
     private var failNextFeedback = false
     private var failNextChoice = false
     private var nextChoice404Mode: Choice404Mode = .none
+    private var learnedPreferencesRuleText = "22:00 后不推工作复盘"
+    private var holdNextLearnedPreferencesGet = false
+    private var heldLearnedPreferencesGetWaiting = false
+    private var heldLearnedPreferencesGetArrived: CheckedContinuation<Void, Never>? = nil
+    private var heldLearnedPreferencesGetRelease: CheckedContinuation<Void, Never>? = nil
 
     func configure(_ value: AgentConnection) { connection = value }
     func setFailNextFeedback(_ flag: Bool) { failNextFeedback = flag }
@@ -762,6 +815,27 @@ private actor FeedbackTestWire: AgentTransport {
     func setNextChoice404Mode(_ mode: Choice404Mode) { nextChoice404Mode = mode }
     func setSupportsChatFeedback(_ flag: Bool) { supportsChatFeedback = flag }
     func enqueueDomainEvent(resource: String) { pendingDomainResources.append(resource) }
+    func setLearnedPreferencesRuleText(_ text: String) { learnedPreferencesRuleText = text }
+    func holdNextLearnedPreferencesGetRequest() {
+        holdNextLearnedPreferencesGet = true
+        heldLearnedPreferencesGetWaiting = false
+    }
+    func waitForHeldLearnedPreferencesGet() async {
+        if heldLearnedPreferencesGetWaiting { return }
+        await withCheckedContinuation { cont in
+            if heldLearnedPreferencesGetWaiting {
+                cont.resume()
+            } else {
+                heldLearnedPreferencesGetArrived = cont
+            }
+        }
+    }
+    func releaseHeldLearnedPreferencesGet() {
+        heldLearnedPreferencesGetWaiting = false
+        let cont = heldLearnedPreferencesGetRelease
+        heldLearnedPreferencesGetRelease = nil
+        cont?.resume()
+    }
     func enqueueIncrementalFeedbackPage(
         messageFeedback: [String: String],
         clearedMessageIDs: [String],
@@ -1014,6 +1088,17 @@ private actor FeedbackTestWire: AgentTransport {
         }
 
         if method == "GET", path == "/momo/v1/memories/learned-preferences" {
+            let capturedRuleText = learnedPreferencesRuleText
+            if holdNextLearnedPreferencesGet {
+                holdNextLearnedPreferencesGet = false
+                heldLearnedPreferencesGetWaiting = true
+                let arrived = heldLearnedPreferencesGetArrived
+                heldLearnedPreferencesGetArrived = nil
+                arrived?.resume()
+                await withCheckedContinuation { cont in
+                    heldLearnedPreferencesGetRelease = cont
+                }
+            }
             return makeJSONStream(status: 200, body: [
                 "pending_proposals": [[
                     "id": "prop_1",
@@ -1027,7 +1112,7 @@ private actor FeedbackTestWire: AgentTransport {
                 ]],
                 "items": [[
                     "id": "rule_1",
-                    "rule_text": "22:00 后不推工作复盘",
+                    "rule_text": capturedRuleText,
                     "target_file": "PROACTIVE_PREFERENCES.md",
                     "category": "decision",
                     "status": "active",

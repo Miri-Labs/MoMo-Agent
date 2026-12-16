@@ -1048,6 +1048,129 @@ def _find_list_learned_preferences_read_only_violations(
     return violations
 
 
+def _find_proactive_preferences_budget_violations(
+    sources_py: str,
+    store_py: str,
+    agy_gw_py: str,
+) -> list[str]:
+    """AST-verify PROACTIVE_PREFERENCES.md read & write hot budgets share PROACTIVE_PREFERENCES_HOT_MAX_CHARS == 5000."""
+    expected_budget = 5000
+    violations: list[str] = []
+
+    try:
+        src_tree = ast.parse(sources_py, filename="chat_feedback_sources.py")
+    except SyntaxError as exc:
+        return [f"chat_feedback_sources.py syntax error: {exc}"]
+    budget_val: int | None = None
+    for node in src_tree.body:
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for t in node.targets):
+                budget_val = _eval_int_ast(node.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS"
+            and node.value is not None
+        ):
+            budget_val = _eval_int_ast(node.value)
+    if budget_val != expected_budget:
+        violations.append(
+            f"chat_feedback_sources.py: PROACTIVE_PREFERENCES_HOT_MAX_CHARS must be {expected_budget}, got {budget_val!r}"
+        )
+
+    try:
+        store_tree = ast.parse(store_py, filename="chat_feedback_store.py")
+    except SyntaxError as exc:
+        violations.append(f"chat_feedback_store.py syntax error: {exc}")
+        store_tree = None
+    if store_tree is not None:
+        imported_const = any(
+            isinstance(n, ast.ImportFrom)
+            and n.module == "chat_feedback_sources"
+            and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+            for n in ast.walk(store_tree)
+        )
+        if not imported_const:
+            violations.append(
+                "chat_feedback_store.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback_sources"
+            )
+        upsert_fn = _find_func_ast(store_tree, "_upsert_rule_in_markdown_detailed")
+        if upsert_fn is None:
+            violations.append("chat_feedback_store.py: missing _upsert_rule_in_markdown_detailed")
+        else:
+            uses_shared_const = False
+            for sub in ast.walk(upsert_fn):
+                if not isinstance(sub, ast.Call):
+                    continue
+                _, cname = _ast_call_name(sub)
+                if cname != "_enforce_hot_section_budget":
+                    continue
+                max_kw = next((kw.value for kw in sub.keywords if kw.arg == "max_chars"), None)
+                if isinstance(max_kw, ast.Name) and max_kw.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS":
+                    uses_shared_const = True
+                elif max_kw is not None and _eval_int_ast(max_kw) is not None:
+                    violations.append(
+                        f"chat_feedback_store.py: _enforce_hot_section_budget must not hardcode integer max_chars={_eval_int_ast(max_kw)}"
+                    )
+            if not uses_shared_const:
+                violations.append(
+                    "chat_feedback_store.py: _upsert_rule_in_markdown_detailed must pass max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS to _enforce_hot_section_budget"
+                )
+
+    try:
+        agy_tree = ast.parse(agy_gw_py, filename="backends/agy/gateway.py")
+    except SyntaxError as exc:
+        violations.append(f"backends/agy/gateway.py syntax error: {exc}")
+        agy_tree = None
+    if agy_tree is not None:
+        snap_fn = None
+        for node in ast.walk(agy_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_read_memory_snapshot_parts":
+                snap_fn = node
+                break
+        if snap_fn is None:
+            violations.append("backends/agy/gateway.py: missing _read_memory_snapshot_parts")
+        else:
+            agy_imported = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module in ("chat_feedback", "chat_feedback_sources")
+                and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+                for n in ast.walk(agy_tree)
+            )
+            if not agy_imported:
+                violations.append(
+                    "backends/agy/gateway.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback"
+                )
+            matched_pref_spec = False
+            for sub in ast.walk(snap_fn):
+                if isinstance(sub, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "core_specs" for t in sub.targets
+                ):
+                    if isinstance(sub.value, (ast.Tuple, ast.List)):
+                        for elt in sub.value.elts:
+                            if (
+                                isinstance(elt, ast.Tuple)
+                                and len(elt.elts) >= 2
+                                and isinstance(elt.elts[0], ast.Constant)
+                                and elt.elts[0].value == "PROACTIVE_PREFERENCES.md"
+                            ):
+                                matched_pref_spec = True
+                                budget_expr = elt.elts[1]
+                                if not (
+                                    isinstance(budget_expr, ast.Name)
+                                    and budget_expr.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS"
+                                ):
+                                    violations.append(
+                                        "backends/agy/gateway.py: core_specs PROACTIVE_PREFERENCES.md budget must reference PROACTIVE_PREFERENCES_HOT_MAX_CHARS (5000), not a separate literal"
+                                    )
+            if not matched_pref_spec:
+                violations.append(
+                    "backends/agy/gateway.py: core_specs missing PROACTIVE_PREFERENCES.md entry in _read_memory_snapshot_parts"
+                )
+
+    return violations
+
+
 def _extract_js_ignored_events(source: str) -> tuple[set[str], bool]:
     """Parse `IGNORED_EVENTS = new Set([...])` members and android platform marker from `android-bridge.js`."""
     cleaned = _strip_js_comments(source)
@@ -3830,6 +3953,7 @@ def main() -> int:
 
     # 50. Chat feedback & preference learning invariants (falsifiable AST & structured checks, §6)
     chat_feedback_py = read("Apps/MacApp/Context/chat_feedback.py")
+    chat_feedback_sources_py = read("Apps/MacApp/Context/chat_feedback_sources.py")
     chat_feedback_store_py = read("Apps/MacApp/Context/chat_feedback_store.py")
     daily_review_py = read("Apps/MacApp/Context/daily_review.py")
     life_context_py = read("Apps/MacApp/Context/life_context.py")
@@ -3862,6 +3986,12 @@ def main() -> int:
         chat_feedback_py,
     ):
         FAILURES.append(f"Learned preferences read-only / single-writer invariant: {violation}")
+    for violation in _find_proactive_preferences_budget_violations(
+        chat_feedback_sources_py,
+        chat_feedback_store_py,
+        agy_gw_py,
+    ):
+        FAILURES.append(f"PROACTIVE_PREFERENCES.md budget parity: {violation}")
 
     ignored_bridge_events, has_android_platform = _extract_js_ignored_events(android_bridge_js)
     check(

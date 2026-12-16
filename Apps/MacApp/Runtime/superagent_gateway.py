@@ -6717,8 +6717,7 @@ class SuperAgentGateway:
                         }
                     )
             else:
-                # Fresh submit or same-operation_id idempotent replay: _admit_user_message is idempotent
-                # by rec_op and preserves host OneTimeGrantStore enforcement.
+                # Fresh submit or same-operation_id idempotent replay: _admit_user_message is idempotent by rec_op.
                 run_receipt = self._admit_user_message(
                     {
                         "operation_id": rec_op,

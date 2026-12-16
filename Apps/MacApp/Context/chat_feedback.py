@@ -829,59 +829,58 @@ class FeedbackConsolidator:
             stats["skipped_guardrail"] += 1
             return
         rid = str(item.get("rule_id") or "").strip()
-        row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-        if row is None or row["status"] == "revoked":
-            stats["skipped_guardrail"] += 1
-            return
-        existing_dir = _resolve_rule_direction(row)
-        if (
-            bucket.direction in ("positive", "negative")
-            and existing_dir in ("positive", "negative")
-            and bucket.direction != existing_dir
-        ):
-            stats["skipped_guardrail"] += 1
-            return
-        existing_map = _parse_evidence_map(row["evidence_seqs_json"])
-        merged_map, new_hits, new_days, added_count = _merge_evidence(
-            existing_map,
-            bucket.evidence_map,
-            existing_hits=_safe_int(row["hit_count"], 1, min_val=1),
-            existing_days=_safe_int(row["distinct_days"], 1, min_val=1),
-        )
-        existing_prio = _safe_int(row["source_priority"], RULE_PRIORITY["implicit"])
-        new_prio = max(existing_prio, op_priority)
-        new_topic = str(row["bucket_topic"] or bucket.topic)
-        row_keys = set(row.keys())
-        new_direction = str((row["bucket_direction"] if "bucket_direction" in row_keys else "") or bucket.direction)
-        new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or row["evidence_quote"]).strip())[:300]
-        new_tag = (
-            row["source_tag"]
-            if int(row["user_edited"]) == 1
-            else str(item.get("source_tag") or row["source_tag"]).strip()[:48]
-        )
-        new_evidenced_at = max(float(row["last_evidenced_at"] or 0.0), bucket.latest_ts)
-        if added_count > 0 or not existing_map:
-            demoted_ids: list[str] = []
-            if row["status"] == "active":
-                # Confirm Markdown persistence BEFORE committing SQLite changes to prevent split-brain.
-                ok, demoted_ids = _upsert_rule_in_markdown(
-                    data_dir,
-                    target_file=row["target_file"],
-                    rule_id=rid,
-                    rule_text=row["rule_text"],
-                    source_tag=new_tag,
-                )
-                if not ok:
-                    stats["skipped_guardrail"] += 1
-                    return
-            with conn:
-                conn.execute(
-                    """UPDATE feedback_learned_rules
-                       SET hit_count=?, distinct_days=?, last_evidenced_at=?,
-                           evidence_quote=?, source_tag=?, source_priority=?,
-                           evidence_seqs_json=?, bucket_topic=?, bucket_direction=?, updated_at=?
-                       WHERE id=?""",
-                    (
+        from momo_memory import MoMoMemory
+
+        # Global lock order A->B: acquire `.notebooks.lock` before reading/updating rule state.
+        with MoMoMemory(Path(data_dir)).notebook_lock():
+            row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            if row is None or row["status"] == "revoked":
+                stats["skipped_guardrail"] += 1
+                return
+            existing_dir = _resolve_rule_direction(row)
+            if (
+                bucket.direction in ("positive", "negative")
+                and existing_dir in ("positive", "negative")
+                and bucket.direction != existing_dir
+            ):
+                stats["skipped_guardrail"] += 1
+                return
+            existing_map = _parse_evidence_map(row["evidence_seqs_json"])
+            merged_map, new_hits, new_days, added_count = _merge_evidence(
+                existing_map,
+                bucket.evidence_map,
+                existing_hits=_safe_int(row["hit_count"], 1, min_val=1),
+                existing_days=_safe_int(row["distinct_days"], 1, min_val=1),
+            )
+            existing_prio = _safe_int(row["source_priority"], RULE_PRIORITY["implicit"])
+            new_prio = max(existing_prio, op_priority)
+            new_topic = str(row["bucket_topic"] or bucket.topic)
+            row_keys = set(row.keys())
+            new_direction = str((row["bucket_direction"] if "bucket_direction" in row_keys else "") or bucket.direction)
+            new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or row["evidence_quote"]).strip())[:300]
+            new_tag = (
+                row["source_tag"]
+                if int(row["user_edited"]) == 1
+                else str(item.get("source_tag") or row["source_tag"]).strip()[:48]
+            )
+            new_evidenced_at = max(float(row["last_evidenced_at"] or 0.0), bucket.latest_ts)
+            expected_status = str(row["status"])
+            if added_count > 0 or not existing_map:
+                demoted_ids: list[str] = []
+                if expected_status == "active":
+                    # Confirm Markdown persistence BEFORE committing SQLite changes to prevent split-brain.
+                    ok, demoted_ids = _upsert_rule_in_markdown(
+                        data_dir,
+                        target_file=row["target_file"],
+                        rule_id=rid,
+                        rule_text=row["rule_text"],
+                        source_tag=new_tag,
+                    )
+                    if not ok:
+                        stats["skipped_guardrail"] += 1
+                        return
+                with conn:
+                    params = (
                         new_hits,
                         new_days,
                         new_evidenced_at,
@@ -893,32 +892,49 @@ class FeedbackConsolidator:
                         new_direction,
                         now_ts,
                         rid,
-                    ),
-                )
-                if demoted_ids:
-                    _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
-            if row["status"] == "active":
-                stats["rules_updated"] += 1
-        if (
-            row["status"] == "observing"
-            and new_days >= REACTION_PROMOTE_MIN_DAYS
-            and new_hits >= REACTION_PROMOTE_MIN_HITS
-        ):
-            if self._insert_pending_proposal(
-                conn,
-                sig=row["signature"],
-                rule_text=row["rule_text"],
-                target_file=row["target_file"],
-                category="thumb" if row["category"] == "observing" else row["category"],
-                source_tag=new_tag,
-                evidence_quote=new_quote,
-                evidence_map=merged_map,
-                source_priority=new_prio,
-                bucket_topic=new_topic,
-                bucket_direction=new_direction,
-                now_ts=now_ts,
+                    )
+                    if expected_status == "active":
+                        cur = conn.execute(
+                            """UPDATE feedback_learned_rules
+                               SET hit_count=?, distinct_days=?, last_evidenced_at=?,
+                                   evidence_quote=?, source_tag=?, source_priority=?,
+                                   evidence_seqs_json=?, bucket_topic=?, bucket_direction=?, updated_at=?
+                               WHERE id=? AND status='active'""",
+                            params,
+                        )
+                    else:
+                        cur = conn.execute(
+                            """UPDATE feedback_learned_rules
+                               SET hit_count=?, distinct_days=?, last_evidenced_at=?,
+                                   evidence_quote=?, source_tag=?, source_priority=?,
+                                   evidence_seqs_json=?, bucket_topic=?, bucket_direction=?, updated_at=?
+                               WHERE id=? AND status=?""",
+                            (*params, expected_status),
+                        )
+                    if demoted_ids and cur.rowcount == 1:
+                        _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
+                if expected_status == "active" and cur.rowcount == 1:
+                    stats["rules_updated"] += 1
+            if (
+                expected_status == "observing"
+                and new_days >= REACTION_PROMOTE_MIN_DAYS
+                and new_hits >= REACTION_PROMOTE_MIN_HITS
             ):
-                stats["proposals_added"] += 1
+                if self._insert_pending_proposal(
+                    conn,
+                    sig=row["signature"],
+                    rule_text=row["rule_text"],
+                    target_file=row["target_file"],
+                    category="thumb" if row["category"] == "observing" else row["category"],
+                    source_tag=new_tag,
+                    evidence_quote=new_quote,
+                    evidence_map=merged_map,
+                    source_priority=new_prio,
+                    bucket_topic=new_topic,
+                    bucket_direction=new_direction,
+                    now_ts=now_ts,
+                ):
+                    stats["proposals_added"] += 1
 
     def _apply_weaken_rule(
         self,
@@ -938,33 +954,38 @@ class FeedbackConsolidator:
             stats["skipped_guardrail"] += 1
             return
         rid = str(item.get("rule_id") or "").strip()
-        row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-        existing_prio = _safe_int(row["source_priority"], RULE_PRIORITY["implicit"]) if row is not None else 0
-        if (
-            row is None
-            or row["status"] != "active"
-            or int(row["user_edited"]) == 1
-            or op_priority < existing_prio
-        ):
-            stats["skipped_guardrail"] += 1
-            return
-        # Confirm Markdown removal BEFORE committing SQLite status='archived' to prevent DB/Markdown split-brain (B5).
-        rm_ok, _removed, rm_err = _remove_rule_from_markdown(
-            data_dir,
-            target_file=row["target_file"],
-            rule_id=rid,
-            rule_text=row["rule_text"],
-        )
-        if not rm_ok:
-            log.warning("Skipping weaken_rule for %s: Markdown removal failed (%s)", rid, rm_err)
-            stats["skipped_guardrail"] += 1
-            return
-        with conn:
-            conn.execute(
-                "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=?",
-                (now_ts, rid),
+        from momo_memory import MoMoMemory
+
+        # Global lock order A->B: acquire `.notebooks.lock` before reading/updating rule state.
+        with MoMoMemory(Path(data_dir)).notebook_lock():
+            row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            existing_prio = _safe_int(row["source_priority"], RULE_PRIORITY["implicit"]) if row is not None else 0
+            if (
+                row is None
+                or row["status"] != "active"
+                or int(row["user_edited"]) == 1
+                or op_priority < existing_prio
+            ):
+                stats["skipped_guardrail"] += 1
+                return
+            # Confirm Markdown removal BEFORE committing SQLite status='archived' to prevent DB/Markdown split-brain (B5).
+            rm_ok, _removed, rm_err = _remove_rule_from_markdown(
+                data_dir,
+                target_file=row["target_file"],
+                rule_id=rid,
+                rule_text=row["rule_text"],
             )
-        stats["rules_updated"] += 1
+            if not rm_ok:
+                log.warning("Skipping weaken_rule for %s: Markdown removal failed (%s)", rid, rm_err)
+                stats["skipped_guardrail"] += 1
+                return
+            with conn:
+                cur = conn.execute(
+                    "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=? AND status='active'",
+                    (now_ts, rid),
+                )
+            if cur.rowcount == 1:
+                stats["rules_updated"] += 1
 
     def _apply_supersede_rule(
         self,
@@ -984,99 +1005,107 @@ class FeedbackConsolidator:
             return
         old_rid = str(item.get("old_rule_id") or item.get("rule_id") or "").strip()
         new_text = _redact_grant_tokens(str(item.get("rule_text") or "").strip())[:360]
-        old_row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (old_rid,)).fetchone()
-        existing_prio = _safe_int(old_row["source_priority"], RULE_PRIORITY["implicit"]) if old_row is not None else 0
-        if (
-            old_row is None
-            or not new_text
-            or int(old_row["user_edited"]) == 1
-            or op_priority < existing_prio
-        ):
-            stats["skipped_guardrail"] += 1
-            return
-        target_file = str(item.get("target_file") or old_row["target_file"]).strip()
-        if target_file not in ALLOWED_TARGET_FILES:
-            stats["skipped_guardrail"] += 1
-            return
-        new_sig = rule_signature(target_file, new_text)
-        if _matches_revoked_rule(target_file, new_text, revoked_sigs, revoked_fps):
-            stats["skipped_guardrail"] += 1
-            return
-        conflict = conn.execute(
-            "SELECT id FROM feedback_learned_rules WHERE signature=? AND id != ?",
-            (new_sig, old_rid),
-        ).fetchone()
-        if conflict is not None:
-            stats["skipped_guardrail"] += 1
-            return
-        existing_map = _parse_evidence_map(old_row["evidence_seqs_json"])
-        merged_map, new_hits, new_days, _ = _merge_evidence(
-            existing_map,
-            bucket.evidence_map,
-            existing_hits=_safe_int(old_row["hit_count"], 1, min_val=1),
-            existing_days=_safe_int(old_row["distinct_days"], 1, min_val=1),
-        )
-        new_prio = max(existing_prio, op_priority)
-        new_tag = str(item.get("source_tag") or old_row["source_tag"]).strip()[:48]
-        new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or old_row["evidence_quote"]).strip())[:300]
-        demoted_ids: list[str] = []
-        if old_row["status"] == "active":
-            # Confirm Markdown persistence to target_file BEFORE removing old copy or committing SQLite.
-            ok, demoted_ids = _upsert_rule_in_markdown(
-                data_dir,
-                target_file=target_file,
-                rule_id=old_rid,
-                rule_text=new_text,
-                source_tag=new_tag,
-            )
-            if not ok:
+        from momo_memory import MoMoMemory
+
+        # Global lock order A->B: acquire `.notebooks.lock` before reading/updating rule state.
+        with MoMoMemory(Path(data_dir)).notebook_lock():
+            old_row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (old_rid,)).fetchone()
+            existing_prio = _safe_int(old_row["source_priority"], RULE_PRIORITY["implicit"]) if old_row is not None else 0
+            if (
+                old_row is None
+                or old_row["status"] == "revoked"
+                or not new_text
+                or int(old_row["user_edited"]) == 1
+                or op_priority < existing_prio
+            ):
                 stats["skipped_guardrail"] += 1
                 return
-            if old_row["target_file"] != target_file:
-                rm_ok, _removed, rm_err = _remove_rule_from_markdown(
+            target_file = str(item.get("target_file") or old_row["target_file"]).strip()
+            if target_file not in ALLOWED_TARGET_FILES:
+                stats["skipped_guardrail"] += 1
+                return
+            new_sig = rule_signature(target_file, new_text)
+            if _matches_revoked_rule(target_file, new_text, revoked_sigs, revoked_fps):
+                stats["skipped_guardrail"] += 1
+                return
+            conflict = conn.execute(
+                "SELECT id FROM feedback_learned_rules WHERE signature=? AND id != ?",
+                (new_sig, old_rid),
+            ).fetchone()
+            if conflict is not None:
+                stats["skipped_guardrail"] += 1
+                return
+            existing_map = _parse_evidence_map(old_row["evidence_seqs_json"])
+            merged_map, new_hits, new_days, _ = _merge_evidence(
+                existing_map,
+                bucket.evidence_map,
+                existing_hits=_safe_int(old_row["hit_count"], 1, min_val=1),
+                existing_days=_safe_int(old_row["distinct_days"], 1, min_val=1),
+            )
+            new_prio = max(existing_prio, op_priority)
+            new_tag = str(item.get("source_tag") or old_row["source_tag"]).strip()[:48]
+            new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or old_row["evidence_quote"]).strip())[:300]
+            expected_status = str(old_row["status"])
+            demoted_ids: list[str] = []
+            if expected_status == "active":
+                # Confirm Markdown persistence to target_file BEFORE removing old copy or committing SQLite.
+                ok, demoted_ids = _upsert_rule_in_markdown(
                     data_dir,
-                    target_file=old_row["target_file"],
+                    target_file=target_file,
                     rule_id=old_rid,
-                    rule_text=old_row["rule_text"],
+                    rule_text=new_text,
+                    source_tag=new_tag,
                 )
-                if not rm_ok:
-                    log.warning(
-                        "Supersede rule %s failed removing old copy from %s (%s); reverting new copy",
-                        old_rid,
-                        old_row["target_file"],
-                        rm_err,
-                    )
-                    _remove_rule_from_markdown(data_dir, target_file=target_file, rule_id=old_rid, rule_text=new_text)
+                if not ok:
                     stats["skipped_guardrail"] += 1
                     return
-        with conn:
-            conn.execute(
-                """UPDATE feedback_learned_rules
-                   SET signature=?, rule_text=?, target_file=?, source_tag=?,
-                       evidence_quote=?, hit_count=?, distinct_days=?,
-                       source_priority=?, evidence_seqs_json=?, bucket_topic=?,
-                       bucket_direction=?, last_evidenced_at=?, updated_at=?
-                   WHERE id=?""",
-                (
-                    new_sig,
-                    new_text,
-                    target_file,
-                    new_tag,
-                    new_quote,
-                    new_hits,
-                    new_days,
-                    new_prio,
-                    _serialize_evidence_map(merged_map),
-                    bucket.topic,
-                    bucket.direction,
-                    max(float(old_row["last_evidenced_at"] or 0.0), bucket.latest_ts),
-                    now_ts,
-                    old_rid,
-                ),
-            )
-            if demoted_ids:
-                _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
-        stats["rules_updated"] += 1
+                if old_row["target_file"] != target_file:
+                    rm_ok, _removed, rm_err = _remove_rule_from_markdown(
+                        data_dir,
+                        target_file=old_row["target_file"],
+                        rule_id=old_rid,
+                        rule_text=old_row["rule_text"],
+                    )
+                    if not rm_ok:
+                        log.warning(
+                            "Supersede rule %s failed removing old copy from %s (%s); reverting new copy",
+                            old_rid,
+                            old_row["target_file"],
+                            rm_err,
+                        )
+                        _remove_rule_from_markdown(data_dir, target_file=target_file, rule_id=old_rid, rule_text=new_text)
+                        stats["skipped_guardrail"] += 1
+                        return
+            with conn:
+                cur = conn.execute(
+                    """UPDATE feedback_learned_rules
+                       SET signature=?, rule_text=?, target_file=?, source_tag=?,
+                           evidence_quote=?, hit_count=?, distinct_days=?,
+                           source_priority=?, evidence_seqs_json=?, bucket_topic=?,
+                           bucket_direction=?, last_evidenced_at=?, updated_at=?
+                       WHERE id=? AND status=?""",
+                    (
+                        new_sig,
+                        new_text,
+                        target_file,
+                        new_tag,
+                        new_quote,
+                        new_hits,
+                        new_days,
+                        new_prio,
+                        _serialize_evidence_map(merged_map),
+                        bucket.topic,
+                        bucket.direction,
+                        max(float(old_row["last_evidenced_at"] or 0.0), bucket.latest_ts),
+                        now_ts,
+                        old_rid,
+                        expected_status,
+                    ),
+                )
+                if demoted_ids and cur.rowcount == 1:
+                    _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
+            if cur.rowcount == 1:
+                stats["rules_updated"] += 1
 
     @staticmethod
     def _insert_pending_proposal(
@@ -1238,16 +1267,73 @@ class FeedbackConsolidator:
         now_ts: float,
     ) -> str:
         incoming_map = dict(evidence_map or {})
-        existing = conn.execute(
-            "SELECT * FROM feedback_learned_rules WHERE signature=?",
-            (sig,),
-        ).fetchone()
-        if existing is not None:
-            rid = str(existing["id"])
-            existing_prio = _safe_int(existing["source_priority"], RULE_PRIORITY["implicit"])
-            if int(existing["user_edited"]) == 1 or int(source_priority) < existing_prio:
-                return ""
-            # Write Markdown BEFORE committing SQLite status='active' to prevent split-brain & false tombstones.
+        from momo_memory import MoMoMemory
+
+        # Global lock order A->B: acquire `.notebooks.lock` before reading/updating rule state.
+        with MoMoMemory(Path(data_dir)).notebook_lock():
+            existing = conn.execute(
+                "SELECT * FROM feedback_learned_rules WHERE signature=?",
+                (sig,),
+            ).fetchone()
+            if existing is not None:
+                rid = str(existing["id"])
+                existing_prio = _safe_int(existing["source_priority"], RULE_PRIORITY["implicit"])
+                if (
+                    existing["status"] == "revoked"
+                    or int(existing["user_edited"]) == 1
+                    or int(source_priority) < existing_prio
+                ):
+                    return ""
+                # Write Markdown BEFORE committing SQLite status='active' to prevent split-brain & false tombstones.
+                ok, demoted_ids = _upsert_rule_in_markdown(
+                    data_dir,
+                    target_file=target_file,
+                    rule_id=rid,
+                    rule_text=rule_text,
+                    source_tag=source_tag,
+                )
+                if not ok:
+                    return ""
+                existing_map = _parse_evidence_map(existing["evidence_seqs_json"])
+                merged_map, new_hits, new_days, _ = _merge_evidence(
+                    existing_map,
+                    incoming_map,
+                    existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
+                    existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
+                )
+                existing_keys = set(existing.keys())
+                existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing_keys else "") or "")
+                with conn:
+                    cur = conn.execute(
+                        """UPDATE feedback_learned_rules
+                           SET rule_text=?, target_file=?, category=?, status='active',
+                               source_tag=?, evidence_quote=?,
+                               hit_count=?, distinct_days=?, source_priority=?,
+                               evidence_seqs_json=?, bucket_topic=?, bucket_direction=?,
+                               last_evidenced_at=?, updated_at=?
+                           WHERE id=? AND status != 'revoked'""",
+                        (
+                            rule_text,
+                            target_file,
+                            category,
+                            source_tag,
+                            evidence_quote,
+                            new_hits,
+                            new_days,
+                            max(existing_prio, int(source_priority)),
+                            _serialize_evidence_map(merged_map),
+                            str(bucket_topic or existing["bucket_topic"] or ""),
+                            str(bucket_direction or existing_dir),
+                            now_ts,
+                            now_ts,
+                            rid,
+                        ),
+                    )
+                    if demoted_ids and cur.rowcount == 1:
+                        _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
+                return rid if cur.rowcount == 1 else ""
+
+            rid = f"rule_{uuid.uuid4().hex[:12]}"
             ok, demoted_ids = _upsert_rule_in_markdown(
                 data_dir,
                 target_file=target_file,
@@ -1257,89 +1343,40 @@ class FeedbackConsolidator:
             )
             if not ok:
                 return ""
-            existing_map = _parse_evidence_map(existing["evidence_seqs_json"])
-            merged_map, new_hits, new_days, _ = _merge_evidence(
-                existing_map,
-                incoming_map,
-                existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
-                existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
-            )
-            existing_keys = set(existing.keys())
-            existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing_keys else "") or "")
+            init_hits = max(1, len(incoming_map))
+            init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1
             with conn:
                 conn.execute(
-                    """UPDATE feedback_learned_rules
-                       SET rule_text=?, target_file=?, category=?, status='active',
-                           source_tag=?, evidence_quote=?,
-                           hit_count=?, distinct_days=?, source_priority=?,
-                           evidence_seqs_json=?, bucket_topic=?, bucket_direction=?,
-                           last_evidenced_at=?, updated_at=?
-                       WHERE id=?""",
+                    """INSERT INTO feedback_learned_rules(
+                           id, signature, rule_text, target_file, category, status,
+                           source_tag, evidence_quote, hit_count, distinct_days,
+                           last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
+                           bucket_topic, bucket_direction, created_at, updated_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
+                        rid,
+                        sig,
                         rule_text,
                         target_file,
                         category,
+                        "active",
                         source_tag,
                         evidence_quote,
-                        new_hits,
-                        new_days,
-                        max(existing_prio, int(source_priority)),
-                        _serialize_evidence_map(merged_map),
-                        str(bucket_topic or existing["bucket_topic"] or ""),
-                        str(bucket_direction or existing_dir),
+                        init_hits,
+                        init_days,
+                        now_ts,
+                        0,
+                        int(source_priority),
+                        _serialize_evidence_map(incoming_map),
+                        str(bucket_topic or ""),
+                        str(bucket_direction or ""),
                         now_ts,
                         now_ts,
-                        rid,
                     ),
                 )
                 if demoted_ids:
                     _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
             return rid
-
-        rid = f"rule_{uuid.uuid4().hex[:12]}"
-        ok, demoted_ids = _upsert_rule_in_markdown(
-            data_dir,
-            target_file=target_file,
-            rule_id=rid,
-            rule_text=rule_text,
-            source_tag=source_tag,
-        )
-        if not ok:
-            return ""
-        init_hits = max(1, len(incoming_map))
-        init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1
-        with conn:
-            conn.execute(
-                """INSERT INTO feedback_learned_rules(
-                       id, signature, rule_text, target_file, category, status,
-                       source_tag, evidence_quote, hit_count, distinct_days,
-                       last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
-                       bucket_topic, bucket_direction, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    rid,
-                    sig,
-                    rule_text,
-                    target_file,
-                    category,
-                    "active",
-                    source_tag,
-                    evidence_quote,
-                    init_hits,
-                    init_days,
-                    now_ts,
-                    0,
-                    int(source_priority),
-                    _serialize_evidence_map(incoming_map),
-                    str(bucket_topic or ""),
-                    str(bucket_direction or ""),
-                    now_ts,
-                    now_ts,
-                ),
-            )
-            if demoted_ids:
-                _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
-        return rid
 
 
 def run_idle_consolidation(

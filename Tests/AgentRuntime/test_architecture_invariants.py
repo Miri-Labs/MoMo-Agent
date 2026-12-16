@@ -679,6 +679,65 @@ def compute_proactive_engagement_feedback(data_dir):
             [],
         )
 
+    def test_proactive_preferences_budget_parity_guard_is_falsifiable(self) -> None:
+        base_sources = """
+LEARNINGS_HOT_MAX_CHARS = 1200
+PROACTIVE_PREFERENCES_HOT_MAX_CHARS = 5000
+"""
+        base_store = """
+from chat_feedback_sources import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+def _upsert_rule_in_markdown_detailed(data_dir):
+    if target == "LEARNINGS.md":
+        _enforce_hot_section_budget(body, max_chars=LEARNINGS_HOT_MAX_CHARS, allow_archive=True)
+    else:
+        _enforce_hot_section_budget(body, max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS, allow_archive=False)
+"""
+        base_agy = """
+class AgyGateway:
+    def _read_memory_snapshot_parts(self):
+        from chat_feedback import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+        core_specs = (
+            ("USER.md", 4000, False),
+            ("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False),
+            ("LEARNINGS.md", LEARNINGS_HOT_MAX_CHARS, True),
+        )
+        return core_specs
+"""
+        self.assertEqual(
+            INV._find_proactive_preferences_budget_violations(base_sources, base_store, base_agy),
+            [],
+        )
+
+        # Mutation 1: constant drifts back to 1800
+        v_const = INV._find_proactive_preferences_budget_violations(
+            base_sources.replace("5000", "1800"),
+            base_store,
+            base_agy,
+        )
+        self.assertEqual(len(v_const), 1, v_const)
+        self.assertIn("5000", v_const[0])
+
+        # Mutation 2: store hardcodes max_chars=1800 instead of shared constant
+        v_store = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store.replace("max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS", "max_chars=1800"),
+            base_agy,
+        )
+        self.assertGreaterEqual(len(v_store), 1, v_store)
+
+        # Mutation 3: gateway hardcodes literal 5000 instead of shared constant
+        v_agy = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy.replace(
+                '("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False)',
+                '("PROACTIVE_PREFERENCES.md", 5000, False)',
+            ),
+        )
+        self.assertEqual(len(v_agy), 1, v_agy)
+        self.assertIn("PROACTIVE_PREFERENCES_HOT_MAX_CHARS", v_agy[0])
+
 
 if __name__ == "__main__":
     unittest.main()

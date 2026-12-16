@@ -1834,12 +1834,12 @@ class ReviewHardeningRegressionTests(unittest.IsolatedAsyncioTestCase):
                     "archived",
                 )
 
-            # 3. PROACTIVE_PREFERENCES.md over 1800 chars (allow_archive=False): evicted old rule syncs to archived, 0 tombstones!
+            # 3. PROACTIVE_PREFERENCES.md over 5000 chars (allow_archive=False): evicted old rule syncs to archived, 0 tombstones!
             pref_prose = "\n".join(
-                f"- 主动守护自定义长段落第{i}条，用于占满主动偏好文件的热区预算限制。" for i in range(70)
+                f"- 主动守护自定义长段落第{i}条，用于占满主动偏好文件的热区预算限制。" for i in range(160)
             )
             old_pref_id = "rule_old_pref_01"
-            old_pref_text = "旧的主动偏好规则在超 1800 字预算时应同步归档而非写墓碑"
+            old_pref_text = "旧的主动偏好规则在超 5000 字预算时应同步归档而非写墓碑"
             (mem.memories_dir / "PROACTIVE_PREFERENCES.md").write_text(
                 f"# 主动守护规则\n\n## 重点关注\n{pref_prose}\n\n"
                 f"## 近期学到的互动偏好\n{chat_feedback.MANAGED_BLOCK_START}\n"
@@ -3734,6 +3734,180 @@ class Round5ReviewClosureTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(sigs_empty, [])
                     rx_queries_empty = [q for q in traced_sql if "chat_message_reactions" in q and "sqlite_master" not in q]
                     self.assertEqual(rx_queries_empty, [], "Zero chat_message_reactions queries when window has no reactions")
+            finally:
+                store.db.close()
+
+    def test_p1_1_proactive_preferences_3000_chars_approves_three_rules_all_active_and_injected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19897)
+            mem = MoMoMemory(data)
+            # Hand-written ~3,000-char PROACTIVE_PREFERENCES.md well under unified 5,000-char read/write budget.
+            handwritten_body = "# 主动守护规则\n\n" + ("用户手写的主动提醒偏好说明段落。" * 190)
+            self.assertGreaterEqual(len(handwritten_body), 3000)
+            self.assertLess(len(handwritten_body), 3600)
+            mem.write_notebook("note", handwritten_body, path="PROACTIVE_PREFERENCES.md", mode="replace")
+
+            now = 1734900000.0
+            rules = [
+                ("prop_p1_1", "重要会议前十五分钟主动推送简短背景卡"),
+                ("prop_p1_2", "晚间十点后仅保留紧急日程变更提醒"),
+                ("prop_p1_3", "周报与复盘卡片默认附带可一键跳过的选项"),
+            ]
+            with closing(chat_feedback._open_conversation_db(data, readonly=False)) as cdb, cdb:
+                for idx, (pid, rtext) in enumerate(rules):
+                    cdb.execute(
+                        """INSERT INTO feedback_preference_proposals
+                           (id, rule_text, target_file, category, source_tag, evidence_quote, signature, status, created_at)
+                           VALUES(?, ?, 'PROACTIVE_PREFERENCES.md', 'decision', '来自确认', '不错', ?, 'pending', ?)""",
+                        (pid, rtext, chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", rtext), now + idx),
+                    )
+
+            approved_ids: list[str] = []
+            for idx, (pid, _rtext) in enumerate(rules):
+                res = chat_feedback.decide_preference_proposal(data, pid, "approve", now_ts=now + 10 + idx)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["item"]["status"], "active")
+                approved_ids.append(res["item"]["id"])
+
+            with closing(chat_feedback._open_conversation_db(data, readonly=True)) as cdb:
+                for rid in approved_ids:
+                    status = cdb.execute("SELECT status FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()[0]
+                    self.assertEqual(status, "active", f"Rule {rid} must remain active under 5000-char budget")
+                self.assertEqual(cdb.execute("SELECT COUNT(*) FROM feedback_revoked_rules").fetchone()[0], 0)
+
+            gw = AgyGateway.__new__(AgyGateway)
+            gw.data = data
+            parts = gw._read_memory_snapshot_parts()
+            pref_section = parts["core_sections"]["PROACTIVE_PREFERENCES.md"]
+            for _pid, rtext in rules:
+                self.assertIn(rtext, pref_section)
+
+    async def test_p2_1_revoke_succeeds_after_user_deleted_notebook_tombstone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            headers = {"Authorization": f"Bearer {gw.api_key}", "X-MoMo-Device": "ios-p2-1"}
+            try:
+                now = 1734910000.0
+                rule_text = "方案对比优先输出三列表格"
+                sig = chat_feedback.rule_signature("LEARNINGS.md", rule_text)
+                with gw.store.db:
+                    gw.store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               created_at, updated_at
+                           ) VALUES('r_p2_1', ?, ?, 'LEARNINGS.md', 'thumb', 'active',
+                                    '来自赞成', '很直观', 2, 2, ?, 0, 40, ?, ?)""",
+                        (sig, rule_text, now, now, now),
+                    )
+                ok_seed, _ = chat_feedback._upsert_rule_in_markdown(
+                    data,
+                    target_file="LEARNINGS.md",
+                    rule_id="r_p2_1",
+                    rule_text=rule_text,
+                    source_tag="来自赞成",
+                )
+                self.assertTrue(ok_seed)
+
+                mem = MoMoMemory(data)
+                rm_res = mem.remove_notebook(path="LEARNINGS.md", user_initiated=True)
+                self.assertTrue(rm_res["success"])
+                self.assertFalse((mem.memories_dir / "LEARNINGS.md").exists())
+
+                # Direct revoke AND HTTP endpoint must both succeed (idempotent removal, never HTTP 500).
+                resp = await client.post(
+                    "/momo/v1/memories/learned-preferences/revoke",
+                    headers={**headers, "Idempotency-Key": "op-p2-1-revoke"},
+                    json={"rule_id": "r_p2_1", "restore": False},
+                )
+                self.assertEqual(resp.status, 200)
+                body = await resp.json()
+                self.assertTrue(body["ok"])
+                self.assertTrue(body["changed"])
+                self.assertEqual(body["item"]["status"], "revoked")
+
+                # DB status is revoked with tombstone recorded, and user-deleted LEARNINGS.md stays deleted.
+                self.assertEqual(
+                    gw.store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_p2_1'").fetchone()[0],
+                    "revoked",
+                )
+                self.assertEqual(
+                    gw.store.db.execute("SELECT COUNT(*) FROM feedback_revoked_rules WHERE signature=?", (sig,)).fetchone()[0],
+                    1,
+                )
+                self.assertFalse((mem.memories_dir / "LEARNINGS.md").exists())
+            finally:
+                await client.close()
+                gw.store.db.close()
+                gw.bridge.db.close()
+
+    def test_p3_1_consolidator_and_archive_stale_guard_against_concurrent_revoke(self) -> None:
+        import fcntl
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19898)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734920000.0
+                sig = chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", "低优先级资讯改每日汇总")
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES('r_p3_1', ?, '低优先级资讯改每日汇总', 'PROACTIVE_PREFERENCES.md', 'decision', 'active',
+                                    '来自近期反馈', '', 2, 2, ?, 0, 40, 'digest', 'negative', ?, ?)""",
+                        (sig, now - 60 * 86400, now - 60 * 86400, now - 60 * 86400),
+                    )
+                ok_seed, _ = chat_feedback._upsert_rule_in_markdown(
+                    data,
+                    target_file="PROACTIVE_PREFERENCES.md",
+                    rule_id="r_p3_1",
+                    rule_text="低优先级资讯改每日汇总",
+                    source_tag="来自近期反馈",
+                )
+                self.assertTrue(ok_seed)
+
+                # Hold .notebooks.lock while archive_stale_rules starts -> it must wait on lock A before touching DB/Markdown.
+                lock_path = MoMoMemory(data).memories_dir / ".notebooks.lock"
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                held_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(held_fd, fcntl.LOCK_EX)
+                done_evt = threading.Event()
+                result_box: list[int] = []
+
+                def _run_archive() -> None:
+                    try:
+                        result_box.append(chat_feedback.archive_stale_rules(data, now_ts=now))
+                    finally:
+                        done_evt.set()
+
+                t = threading.Thread(target=_run_archive, daemon=True)
+                t.start()
+                time.sleep(0.08)
+                self.assertFalse(done_evt.is_set(), "archive_stale_rules must acquire .notebooks.lock first")
+                # While we hold lock A, revoke the rule in SQLite (simulating user revoke winning the lock),
+                # then release lock A; archive_stale_rules must see status='revoked' and leave it untouched.
+                with store.db:
+                    store.db.execute(
+                        "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id='r_p3_1'",
+                        (now,),
+                    )
+                os.close(held_fd)
+                self.assertTrue(done_evt.wait(timeout=3.0))
+                self.assertEqual(result_box, [0])
+                self.assertEqual(
+                    store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_p3_1'").fetchone()[0],
+                    "revoked",
+                )
             finally:
                 store.db.close()
 
