@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import tempfile
 import threading
@@ -33,6 +34,7 @@ from .acp_client import (
     AgyAcpClient,
     AllowAllPolicy,
     _extract_session_model_id,
+    is_transient_acp_error,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
 from .dream import AgyDreamRunner, DreamReadGuard
@@ -57,41 +59,25 @@ log = logging.getLogger("momo.agy_gateway")
 
 DEFAULT_AGY_CHAT_MODEL = "gemini-4-neon-high"
 MAX_PROACTIVE_SESSION_TURNS = 24
-MAX_CONCURRENT_PROACTIVE_WORKERS = 2
+MAX_CONCURRENT_PROACTIVE_WORKERS = 3
 MAX_PROACTIVE_RETRIES = 3
 PROACTIVE_RETRY_BACKOFFS: tuple[float, ...] = (8.0, 25.0, 60.0)
 THREAD_WINDOW_MAX_CHUNKS = 4
 THREAD_WINDOW_MAX_CHARS = 2400
+_THREAD_ROTATION_SUFFIX_RE = re.compile(r":r\d+$")
+
+
+def _transcript_thread_base(thread_id: str) -> str:
+    """Strip `:r<N>` rotation suffix from transcript threads so context & attach survive rotation."""
+    tid = str(thread_id or "").strip()
+    if tid.startswith("transcript:"):
+        return _THREAD_ROTATION_SUFFIX_RE.sub("", tid)
+    return tid
 
 
 def _is_retryable_proactive_error(exc: Exception) -> bool:
-    """Return True when a proactive triage failure is likely transient and worth requeuing.
-
-    Note: `agy acp` emits `-32000: Authentication required` when cold-start keyring token
-    validation hits a transient `oauth2.googleapis.com/token: EOF` network error, so generic
-    `-32000` remains retryable (resetting the poisoned ACP process between attempts) while
-    explicit permanent markers (`not logged in`, `quota`, `exhausted`, etc.) fail immediately.
-    """
-    msg = str(exc or "").lower()
-    permanent_markers = (
-        "quota",
-        "exhausted",
-        "not logged in",
-        "unauthenticated",
-        "unauthorized",
-        "invalid_api_key",
-        "permission denied",
-        "binary not found",
-    )
-    if any(tok in msg for tok in permanent_markers):
-        return False
-    if isinstance(exc, (TimeoutError, AcpTimeoutError, AcpProcessExitedError, OSError)):
-        return True
-    if isinstance(exc, AcpRpcError):
-        if exc.code in (-32602, -32603, -32000):
-            return True
-        return any(tok in msg for tok in ("eof", "timeout", "deadline", "temporar", "unavailable", "unknown model", "model config"))
-    return False
+    """Return True when a proactive triage failure is likely transient and worth requeuing."""
+    return is_transient_acp_error(exc)
 
 
 def _strip_recent_ticket_footer(text: str) -> str:
@@ -234,6 +220,7 @@ class AgyGateway(SuperAgentGateway):
         self._worker_traces: dict[str, WorkerTrace] = {}
         self._proactive_retry_counts: dict[str, int] = {}
         self._proactive_retry_not_before: dict[str, float] = {}
+        self._attach_miss_requeued: dict[str, int] = {}
         self._max_proactive_retries: int = MAX_PROACTIVE_RETRIES
         self._proactive_retry_backoffs: tuple[float, ...] = PROACTIVE_RETRY_BACKOFFS
         self._dream_read_guards: dict[str, DreamReadGuard] = {}
@@ -995,8 +982,12 @@ class AgyGateway(SuperAgentGateway):
         tid = str(thread_id or "").strip()
         if not tid:
             return None
+        target_base = _transcript_thread_base(tid)
         for ticket_id, info in self._active_workers.items():
-            if str(info.get("thread_id") or "").strip() == tid and ticket_id in self._active_worker_queues:
+            worker_tid = str(info.get("thread_id") or "").strip()
+            if not worker_tid or ticket_id not in self._active_worker_queues:
+                continue
+            if worker_tid == tid or (tid.startswith("transcript:") and _transcript_thread_base(worker_tid) == target_base):
                 return ticket_id, info
         return None
 
@@ -1451,21 +1442,40 @@ class AgyGateway(SuperAgentGateway):
         before_seq: int | None = None,
         exclude_id: str = "",
     ) -> str:
-        """Load recent prior chunks from the same transcript thread so Triage always has thread-window continuity."""
+        """Load recent prior chunks from the same transcript thread (across `:rN` rotations)."""
         tid = str(thread_id or "").strip()
         if not tid:
             return ""
+        base_tid = _transcript_thread_base(tid)
+        is_transcript = tid.startswith("transcript:")
+        like_pattern = base_tid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + ":r%"
         try:
             if before_seq is not None:
-                rows = self.bridge.db.execute(
-                    "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND seq < ? ORDER BY seq DESC LIMIT ?",
-                    (tid, int(before_seq), THREAD_WINDOW_MAX_CHUNKS),
-                ).fetchall()
+                if is_transcript:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers "
+                        "WHERE (thread_id=? OR thread_id LIKE ? ESCAPE '\\') AND seq < ? "
+                        "ORDER BY seq DESC LIMIT ?",
+                        (base_tid, like_pattern, int(before_seq), THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
+                else:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                        (tid, int(before_seq), THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
             else:
-                rows = self.bridge.db.execute(
-                    "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND id != ? ORDER BY seq DESC LIMIT ?",
-                    (tid, exclude_id, THREAD_WINDOW_MAX_CHUNKS),
-                ).fetchall()
+                if is_transcript:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers "
+                        "WHERE (thread_id=? OR thread_id LIKE ? ESCAPE '\\') AND id != ? "
+                        "ORDER BY seq DESC LIMIT ?",
+                        (base_tid, like_pattern, exclude_id, THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
+                else:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND id != ? ORDER BY seq DESC LIMIT ?",
+                        (tid, exclude_id, THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
         except Exception as exc:
             log.debug("AGY failed loading thread window for %s: %s", tid, exc)
             return ""
@@ -1719,6 +1729,73 @@ class AgyGateway(SuperAgentGateway):
         )
 
         now_iso = _iso_now()
+
+        if mode != "observe" and decision.decision == "attach":
+            target_id = decision.target_worker_id.strip()
+            fq = self._active_worker_queues.get(target_id) if target_id else None
+            target_info = self._active_workers.get(target_id) if target_id else None
+            if fq is not None and target_info is not None:
+                self._attach_miss_requeued.pop(trig_id, None)
+                payload_text = (
+                    f"[Triage 语义路由补充指引：{decision.attach_note}]\n\n{text}"
+                    if decision.attach_note
+                    else text
+                )
+                fq.put((int(trig_seq) if trig_seq is not None else None, payload_text))
+                self._record_decision(
+                    {
+                        "id": f"dec-{uuid.uuid4().hex[:10]}",
+                        "triggerId": trig_id,
+                        "kind": kind,
+                        "decision": "attach",
+                        "targetWorkerId": target_id,
+                        "title": decision.title or str(target_info.get("title") or "语义续接")[:80],
+                        "reason": decision.reason or f"语义关联线索已直达活跃 Worker（{target_id}）",
+                        "at": now_iso,
+                    }
+                )
+                self._persist_proactive_state_on_loop()
+                self.publish_live_state()
+                return
+            # Target Worker finished while Triage was evaluating (or unknown ID): requeue once for fresh triage.
+            if trig_seq is not None and self._attach_miss_requeued.get(trig_id, 0) < 1:
+                if len(self._attach_miss_requeued) >= 200:
+                    self._attach_miss_requeued.pop(next(iter(self._attach_miss_requeued)), None)
+                self._attach_miss_requeued[trig_id] = 1
+                with self.bridge.db:
+                    self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (int(trig_seq),))
+                self._trigger_wakeup.set()
+                log.info(
+                    "AGY semantic attach target %s ended before delivery; requeuing %s for fresh triage",
+                    target_id or "(empty)",
+                    trig_id,
+                )
+                return
+            self._attach_miss_requeued.pop(trig_id, None)
+            if decision.worker_scope or decision.attach_note:
+                decision = TriageDecision(
+                    decision="worker",
+                    title=decision.title,
+                    reason=decision.reason or f"目标 Worker（{target_id or 'unknown'}）已结束，转派新 Worker 跟进",
+                    worker_scope=decision.worker_scope or decision.attach_note or decision.reason,
+                )
+            else:
+                self._record_decision(
+                    {
+                        "id": f"dec-{uuid.uuid4().hex[:10]}",
+                        "triggerId": trig_id,
+                        "kind": kind,
+                        "decision": "ignore",
+                        "title": decision.title,
+                        "reason": f"目标 Worker（{target_id or 'unknown'}）已结束，跳过过时追附",
+                        "at": now_iso,
+                    }
+                )
+                self._persist_proactive_state_on_loop()
+                self.publish_live_state()
+                return
+
+        self._attach_miss_requeued.pop(trig_id, None)
         self._record_decision(
             {
                 "id": f"dec-{uuid.uuid4().hex[:10]}",
