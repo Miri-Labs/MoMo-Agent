@@ -70,6 +70,11 @@ public struct ModelQuotaBucket: Codable, Sendable, Equatable, Identifiable {
         self.group = try container.decodeIfPresent(String.self, forKey: .group) ?? ""
     }
 
+    /// Returns either `remainingPercent` or `usedPercent` depending on the display preference.
+    public func displayedPercent(showingRemaining: Bool) -> Int {
+        showingRemaining ? remainingPercent : usedPercent
+    }
+
     /// Formats `resetTime` (ISO-8601 UTC) into a concise relative countdown such as "2 小时 34 分钟后重置".
     public func formattedResetCountdown(now: Date = Date()) -> String? {
         guard !resetTime.isEmpty, let resetDate = Self.parseISO8601(resetTime) else { return nil }
@@ -178,5 +183,42 @@ public struct ModelQuotaSnapshot: Codable, Sendable, Equatable {
 
     public var fetchedDate: Date? {
         fetchedAt > 0 ? Date(timeIntervalSince1970: fetchedAt) : nil
+    }
+
+    /// Highest utilization percentage across all buckets (or 100 when exhausted).
+    public var maxUsedPercent: Int {
+        let bucketMax = buckets.map(\.usedPercent).max() ?? 0
+        return exhausted ? max(bucketMax, 100) : bucketMax
+    }
+
+    /// Primary bucket for compact indicators: escalates to the tightest bucket once any bucket
+    /// reaches >= 80% used so warning/critical windows are surfaced immediately; otherwise uses
+    /// the first bucket (typically the 5h rolling session window).
+    public var primaryBucket: ModelQuotaBucket? {
+        guard !buckets.isEmpty else { return nil }
+        if let tightest = buckets.max(by: { $0.usedPercent < $1.usedPercent }), tightest.usedPercent >= 80 {
+            return tightest
+        }
+        return buckets.first
+    }
+
+    /// Extracts a concise balance token (e.g. "¥48.20" or "$12.50") for narrow chrome surfaces
+    /// when a provider reports account balance instead of percentage buckets.
+    public var compactBalanceLabel: String? {
+        let trimmed = balanceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let pattern = #"(?:[¥$€£]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:CNY|USD|EUR|GBP|元))"#
+        guard let range = trimmed.range(of: pattern, options: .regularExpression) else { return nil }
+        let token = trimmed[range].replacingOccurrences(of: " ", with: "")
+        if token.count <= 8 {
+            return token
+        }
+        if let dot = token.firstIndex(of: ".") {
+            let whole = String(token[..<dot])
+            if whole.count <= 8 {
+                return whole
+            }
+        }
+        return String(token.prefix(8))
     }
 }
