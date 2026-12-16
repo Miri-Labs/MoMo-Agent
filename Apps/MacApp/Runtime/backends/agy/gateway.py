@@ -58,14 +58,20 @@ log = logging.getLogger("momo.agy_gateway")
 DEFAULT_AGY_CHAT_MODEL = "gemini-4-neon-high"
 MAX_PROACTIVE_SESSION_TURNS = 24
 MAX_CONCURRENT_PROACTIVE_WORKERS = 2
-MAX_PROACTIVE_RETRIES = 2
-PROACTIVE_RETRY_BACKOFFS: tuple[float, ...] = (8.0, 25.0)
+MAX_PROACTIVE_RETRIES = 3
+PROACTIVE_RETRY_BACKOFFS: tuple[float, ...] = (8.0, 25.0, 60.0)
 THREAD_WINDOW_MAX_CHUNKS = 4
 THREAD_WINDOW_MAX_CHARS = 2400
 
 
 def _is_retryable_proactive_error(exc: Exception) -> bool:
-    """Return True when a proactive triage failure is likely transient and worth requeuing."""
+    """Return True when a proactive triage failure is likely transient and worth requeuing.
+
+    Note: `agy acp` emits `-32000: Authentication required` when cold-start keyring token
+    validation hits a transient `oauth2.googleapis.com/token: EOF` network error, so generic
+    `-32000` remains retryable (resetting the poisoned ACP process between attempts) while
+    explicit permanent markers (`not logged in`, `quota`, `exhausted`, etc.) fail immediately.
+    """
     msg = str(exc or "").lower()
     permanent_markers = (
         "quota",
