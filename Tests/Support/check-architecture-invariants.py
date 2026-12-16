@@ -3559,6 +3559,25 @@ def main() -> int:
         "provider_notice.py / superagent_gateway.py / Vendor/SuperAgent: must classify multi-provider plan/quota limits generically across Python + DSH and route app-owned failure receipts instead of masking provider/timeout errors as unaccepted requests",
     )
 
+    # 51. MacSpeech non-blocking status/health & lock-free accelerator metadata
+    #     (prevents UI freezes on Settings → Voiceprints & Transcription and /internal/v1/health timeouts
+    #     both during 76s CoreML warm-up and during active MOSS/ReDimNet inference).
+    bundle_mgr_swift = read("Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/CoreMLBundleManager.swift")
+    moss_tx_swift = read("Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/MOSSTranscriber.swift")
+    redimnet_swift = read("Packages/MoMoMacSpeech/Sources/MoMoMacSpeech/ReDimNetVoiceEncoder.swift")
+    speech_host_swift = read("Apps/MacApp/Desktop/MacSpeechHost.swift")
+    check(
+        "private let stateLock = NSLock()" in bundle_mgr_swift
+        and "private let mossLoadLock = NSLock()" in bundle_mgr_swift
+        and "private let vadLoadLock = NSLock()" in bundle_mgr_swift
+        and "public let acceleratorMask: Int32" in moss_tx_swift
+        and "public let shortKvLen: Int32" in moss_tx_swift
+        and "public let acceleratorMask: Int32" in redimnet_swift
+        and "func refreshStatusAsync() async -> SpeechBundleStatus?" in speech_host_swift
+        and "Task.detached(priority: .userInitiated)" in speech_host_swift,
+        "MoMoMacSpeech / MacSpeechHost: CoreMLBundleManager must split stateLock from per-model load locks, MOSSTranscriber/ReDimNetVoiceEncoder acceleratorMask must be immutable lock-free `let` properties, and MacSpeechHost must refresh status off @MainActor",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
