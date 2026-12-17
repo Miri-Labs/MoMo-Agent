@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from transcript_speakers import classify_transcript_span
+from transcript_speakers import classify_transcript_span, is_anonymous_speaker_label
 
 EMBEDDING_DIM = 192
 MAX_SUBCENTERS = 3
@@ -77,6 +77,8 @@ def _source_kind_weight_multiplier(source_kind: str | None) -> float:
     kind = str(source_kind or "").strip().lower()
     if kind == "auto_adapt":
         return 0.55
+    if kind == "auto_claim":
+        return 0.70
     if kind in ("transcript_bind", "transcript_confirm"):
         return 1.0
     return 1.25
@@ -84,7 +86,20 @@ def _source_kind_weight_multiplier(source_kind: str | None) -> float:
 
 def _is_anchor_source_kind(source_kind: str | None) -> bool:
     kind = str(source_kind or "").strip().lower()
-    return kind not in ("transcript_bind", "transcript_confirm", "auto_adapt")
+    return kind not in ("transcript_bind", "transcript_confirm", "auto_adapt", "auto_claim")
+
+
+def _norm_person_key(name: str | None) -> str:
+    import unicodedata
+
+    return unicodedata.normalize("NFKC", str(name or "")).strip().casefold()
+
+
+def _is_anonymous_or_generic_name(name: str | None) -> bool:
+    clean = str(name or "").strip()
+    if not clean or clean in ("我", "本人", "说话人", "发言人", "身份待确认", "未知", "陌生人"):
+        return True
+    return bool(re.fullmatch(r"(?:说话人|发言人|speaker|spk)\s*[-#]?\s*(?:\d+|[a-z])", clean, re.IGNORECASE))
 
 
 def _cluster_half_key(tag: str | None) -> str:
@@ -93,77 +108,151 @@ def _cluster_half_key(tag: str | None) -> str:
     return s[:idx] if s.startswith("B") and idx > 0 else "B1"
 
 
-def init_voiceprint_schema(db: sqlite3.Connection) -> None:
-    db.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS voice_profiles (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            is_owner INTEGER NOT NULL DEFAULT 0,
-            aliases TEXT NOT NULL DEFAULT '[]',
-            memory_file TEXT,
-            notes TEXT NOT NULL DEFAULT '',
-            created_at REAL NOT NULL,
-            updated_at REAL NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS voice_embeddings (
-            id TEXT PRIMARY KEY,
-            profile_id TEXT NOT NULL REFERENCES voice_profiles(id) ON DELETE CASCADE,
-            source_kind TEXT NOT NULL,
-            source_device TEXT NOT NULL DEFAULT 'mac',
-            embedding BLOB NOT NULL,
-            dim INTEGER NOT NULL DEFAULT 192,
-            clean_seconds REAL NOT NULL DEFAULT 0.0,
-            snr_db REAL NOT NULL DEFAULT 0.0,
-            clip_relative_path TEXT,
-            origin_source_id TEXT,
-            origin_span_id TEXT,
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_voice_embeddings_profile ON voice_embeddings(profile_id);
-
-        CREATE TABLE IF NOT EXISTS voice_rejections (
-            id TEXT PRIMARY KEY,
-            profile_id TEXT NOT NULL REFERENCES voice_profiles(id) ON DELETE CASCADE,
-            embedding BLOB NOT NULL,
-            source_id TEXT,
-            cluster_key TEXT,
-            reason TEXT NOT NULL DEFAULT '',
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_voice_rejections_profile ON voice_rejections(profile_id);
-
-        CREATE TABLE IF NOT EXISTS voice_guest_dismissals (
-            id TEXT PRIMARY KEY,
-            embedding BLOB NOT NULL,
-            created_at REAL NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS session_speaker_clusters (
-            source_id TEXT NOT NULL,
-            cluster_key TEXT NOT NULL,
-            window_id TEXT NOT NULL DEFAULT '',
-            raw_speaker_tag TEXT NOT NULL DEFAULT '',
-            embedding BLOB,
-            clean_seconds REAL NOT NULL DEFAULT 0.0,
-            snr_db REAL NOT NULL DEFAULT 0.0,
-            sample_start_sec REAL NOT NULL DEFAULT 0.0,
-            sample_end_sec REAL NOT NULL DEFAULT 0.0,
-            matched_profile_id TEXT REFERENCES voice_profiles(id) ON DELETE SET NULL,
-            matched_name TEXT,
-            match_score REAL,
-            match_margin REAL,
-            locked_by_user INTEGER NOT NULL DEFAULT 0,
-            span_ids TEXT NOT NULL DEFAULT '[]',
-            updated_at REAL NOT NULL,
-            PRIMARY KEY(source_id, cluster_key)
-        );
-        CREATE INDEX IF NOT EXISTS idx_clusters_profile ON session_speaker_clusters(matched_profile_id);
-        CREATE INDEX IF NOT EXISTS idx_clusters_source ON session_speaker_clusters(source_id);
-        CREATE INDEX IF NOT EXISTS idx_clusters_unmatched_updated ON session_speaker_clusters(matched_profile_id, updated_at DESC);
-        """
+_VOICEPRINT_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS voice_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        is_owner INTEGER NOT NULL DEFAULT 0,
+        aliases TEXT NOT NULL DEFAULT '[]',
+        memory_file TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS voice_embeddings (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES voice_profiles(id) ON DELETE CASCADE,
+        source_kind TEXT NOT NULL,
+        source_device TEXT NOT NULL DEFAULT 'mac',
+        embedding BLOB NOT NULL,
+        dim INTEGER NOT NULL DEFAULT 192,
+        clean_seconds REAL NOT NULL DEFAULT 0.0,
+        snr_db REAL NOT NULL DEFAULT 0.0,
+        clip_relative_path TEXT,
+        origin_source_id TEXT,
+        origin_span_id TEXT,
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_voice_embeddings_profile ON voice_embeddings(profile_id)",
+    """
+    CREATE TABLE IF NOT EXISTS voice_rejections (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES voice_profiles(id) ON DELETE CASCADE,
+        embedding BLOB NOT NULL,
+        source_id TEXT,
+        cluster_key TEXT,
+        reason TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_voice_rejections_profile ON voice_rejections(profile_id)",
+    """
+    CREATE TABLE IF NOT EXISTS voice_guest_dismissals (
+        id TEXT PRIMARY KEY,
+        embedding BLOB NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS session_speaker_clusters (
+        source_id TEXT NOT NULL,
+        cluster_key TEXT NOT NULL,
+        window_id TEXT NOT NULL DEFAULT '',
+        raw_speaker_tag TEXT NOT NULL DEFAULT '',
+        embedding BLOB,
+        clean_seconds REAL NOT NULL DEFAULT 0.0,
+        snr_db REAL NOT NULL DEFAULT 0.0,
+        sample_start_sec REAL NOT NULL DEFAULT 0.0,
+        sample_end_sec REAL NOT NULL DEFAULT 0.0,
+        matched_profile_id TEXT REFERENCES voice_profiles(id) ON DELETE SET NULL,
+        matched_name TEXT,
+        match_score REAL,
+        match_margin REAL,
+        locked_by_user INTEGER NOT NULL DEFAULT 0,
+        span_ids TEXT NOT NULL DEFAULT '[]',
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(source_id, cluster_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_clusters_profile ON session_speaker_clusters(matched_profile_id)",
+    "CREATE INDEX IF NOT EXISTS idx_clusters_source ON session_speaker_clusters(source_id)",
+    "CREATE INDEX IF NOT EXISTS idx_clusters_unmatched_updated ON session_speaker_clusters(matched_profile_id, updated_at DESC)",
+)
+
+
+def init_voiceprint_schema(db: sqlite3.Connection) -> None:
+    """Initializes voiceprint tables/indexes without calling `executescript()` (which implicitly
+    commits any enclosing transaction if called inside `store.write()`)."""
+    for stmt in _VOICEPRINT_SCHEMA_STATEMENTS:
+        db.execute(stmt)
+
+
+def has_acoustic_cross_day_recurrence_readonly(
+    db: sqlite3.Connection,
+    source_id: str,
+    span_ids: list[str],
+    existing_days: set[_dt.date],
+) -> bool:
+    """Pure read-only check for cross-day acoustic recurrence; never runs DDL or writes."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_speaker_clusters'"
+    ).fetchone():
+        return False
+    wanted = {str(s).lower() for s in (span_ids or []) if str(s).strip()}
+    if not wanted:
+        return False
+    seed_vecs: list[list[float]] = []
+    for row in db.execute(
+        """
+        SELECT embedding, span_ids FROM session_speaker_clusters
+        WHERE source_id=? AND matched_profile_id IS NULL AND embedding IS NOT NULL
+        """,
+        (source_id,),
+    ).fetchall():
+        c_spans = {str(s).lower() for s in json.loads(row["span_ids"] or "[]")}
+        if c_spans & wanted:
+            v = unpack_embedding(row["embedding"])
+            if v is not None:
+                seed_vecs.append(v)
+    if not seed_vecs:
+        return False
+
+    other_rows = db.execute(
+        """
+        SELECT c.source_id, c.embedding, c.updated_at, s.payload
+        FROM session_speaker_clusters c
+        JOIN sources s ON s.id = c.source_id
+        WHERE c.source_id != ?
+          AND s.deleted = 0
+          AND c.matched_profile_id IS NULL
+          AND c.embedding IS NOT NULL
+          AND c.clean_seconds >= ?
+        ORDER BY c.updated_at DESC
+        LIMIT 300
+        """,
+        (source_id, GUEST_MIN_CLEAN_SECONDS),
+    ).fetchall()
+    for row in other_rows:
+        ov = unpack_embedding(row["embedding"])
+        if ov is None:
+            continue
+        if max(cosine(sv, ov) for sv in seed_vecs) < GUEST_CLUSTER_THRESHOLD:
+            continue
+        try:
+            payload = json.loads(row["payload"])
+        except Exception:
+            continue
+        ts = float(payload.get("recorded_at") or row["updated_at"] or 0.0)
+        if ts <= 0:
+            continue
+        day = _dt.datetime.fromtimestamp(ts).date()
+        if day not in existing_days:
+            return True
+    return False
 
 
 def pack_embedding(vec: list[float]) -> bytes:
@@ -475,7 +564,9 @@ class VoiceprintStore:
             """
             SELECT p.*,
                    COUNT(e.id) AS sample_count,
-                   COALESCE(SUM(e.clean_seconds), 0.0) AS total_clean_seconds
+                   COALESCE(SUM(e.clean_seconds), 0.0) AS total_clean_seconds,
+                   COALESCE(SUM(CASE WHEN e.source_kind NOT IN ('auto_adapt', 'auto_claim') THEN 1 ELSE 0 END), 0) AS manual_sample_count,
+                   COALESCE(SUM(CASE WHEN e.source_kind = 'auto_claim' THEN 1 ELSE 0 END), 0) AS auto_claim_sample_count
             FROM voice_profiles p
             LEFT JOIN voice_embeddings e ON e.profile_id = p.id
             GROUP BY p.id
@@ -484,12 +575,14 @@ class VoiceprintStore:
         ).fetchall()
         profiles = []
         for r in rows:
+            is_auto_claimed = int(r["sample_count"]) > 0 and int(r["manual_sample_count"]) == 0 and int(r["auto_claim_sample_count"]) > 0
             if compact:
                 profiles.append(
                     {
                         "id": r["id"],
                         "name": r["name"],
                         "is_owner": bool(r["is_owner"]),
+                        "auto_claimed": is_auto_claimed,
                         "aliases": json.loads(r["aliases"] or "[]"),
                         "memory_file": r["memory_file"],
                         "notes": r["notes"] or "",
@@ -520,6 +613,7 @@ class VoiceprintStore:
                     "id": r["id"],
                     "name": r["name"],
                     "is_owner": bool(r["is_owner"]),
+                    "auto_claimed": is_auto_claimed,
                     "aliases": json.loads(r["aliases"] or "[]"),
                     "memory_file": r["memory_file"],
                     "notes": r["notes"] or "",
@@ -1123,6 +1217,8 @@ class VoiceprintStore:
                 "profile_id": pid,
                 "score": res["score"],
                 "margin": res["margin"],
+                "centered_score": res.get("centered_score"),
+                "match_reason": res.get("reason"),
                 "embedding": item.get("embedding"),
                 "clean_seconds": float(item.get("clean_seconds") or 0.0),
                 "snr_db": float(item.get("snr_db") or 0.0),
@@ -1266,12 +1362,19 @@ class VoiceprintStore:
                     continue
                 score = info.get("score")
                 match_margin = info.get("margin")
+                match_reason = info.get("match_reason")
+                centered_score = info.get("centered_score")
                 clean_sec = float(info.get("clean_seconds") or 0.0)
                 snr_db = float(info.get("snr_db") or 0.0)
                 if score is None or float(score) < min_score:
                     continue
                 if match_margin is None or float(match_margin) < min_margin:
                     continue
+                if match_reason == "locked_cone":
+                    # Under a shared reverberation cone, raw scores are inflated across all speakers;
+                    # require strong cone-centered confidence and margin before auto-adapting.
+                    if centered_score is None or float(centered_score) < 0.50 or float(match_margin) < max(0.14, float(margin) + 0.06):
+                        continue
                 if clean_sec < AUTO_ADAPT_MIN_CLEAN_SECONDS or snr_db < AUTO_ADAPT_MIN_SNR_DB:
                     continue
 
@@ -1616,12 +1719,12 @@ class VoiceprintStore:
                     """,
                     (now, source_id, c["cluster_key"]),
                 )
-            # Roll back any auto-adapted sample originating from this rejected recording.
+            # Roll back any auto-adapted or auto-claimed sample originating from this rejected recording.
             if profile:
                 self.db.execute(
                     """
                     DELETE FROM voice_embeddings
-                    WHERE profile_id=? AND source_kind='auto_adapt' AND origin_source_id=?
+                    WHERE profile_id=? AND source_kind IN ('auto_adapt', 'auto_claim') AND origin_source_id=?
                     """,
                     (profile["id"], source_id),
                 )
@@ -1790,6 +1893,97 @@ class VoiceprintStore:
             return _dt.datetime.fromtimestamp(float(ts), tz=tz).date().isoformat()
         return _dt.datetime.fromtimestamp(float(ts)).astimezone().date().isoformat()
 
+    def _try_link_profile_memory_file(self, profile_name: str) -> None:
+        """Links a newly created/claimed non-owner profile to an existing `people/*.md` note if present."""
+        clean = str(profile_name or "").strip()
+        if not clean or clean == "我":
+            return
+        try:
+            import memory_review
+
+            people_dir = self.data_dir / "memories" / "people"
+            if not people_dir.is_dir():
+                return
+            target_key = _norm_person_key(clean)
+            for md in sorted(people_dir.glob("*.md")):
+                rel = f"people/{md.name}"
+                try:
+                    text = md.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                first_line = next((ln.lstrip("#").strip() for ln in text.splitlines() if ln.strip().startswith("#")), "")
+                stem_key = _norm_person_key(md.stem)
+                head_key = _norm_person_key(re.split(r"[·•\-—–:：|（(]", first_line, maxsplit=1)[0]) if first_line else ""
+                if target_key in (stem_key, head_key) or (len(clean) == 3 and _norm_person_key(clean[1:]) in (stem_key, head_key)):
+                    memory_review.auto_link_voiceprint_memory_file(self.store, rel, title=first_line, content=text)
+                    return
+        except Exception:
+            return
+
+    def _try_save_cluster_preview_clip(
+        self,
+        profile_id: str,
+        sample_id: str,
+        source_id: str,
+        span_ids: list[str],
+    ) -> str | None:
+        """Fail-open extraction of a compact playable AAC clip (<=6s) for a claimed/auto-claimed sample."""
+        try:
+            from audio_playback_clip import playback_clip
+
+            srow = self.db.execute("SELECT payload FROM sources WHERE id=? AND deleted=0", (source_id,)).fetchone()
+            if not srow:
+                return None
+            payload = json.loads(srow["payload"])
+            wanted = {str(s).lower() for s in (span_ids or []) if str(s).strip()}
+            spans = [
+                sp for sp in (payload.get("spans") or [])
+                if isinstance(sp, dict) and str(sp.get("id") or "").lower() in wanted and sp.get("chunk_id")
+            ]
+            if not spans:
+                return None
+            spans.sort(
+                key=lambda sp: (
+                    1 if 2.0 <= max(0.0, float(sp.get("end_at") or 0.0) - float(sp.get("recorded_at") or 0.0)) <= 7.0 else 0,
+                    max(0.0, float(sp.get("end_at") or 0.0) - float(sp.get("recorded_at") or 0.0)),
+                ),
+                reverse=True,
+            )
+            for sp in spans[:3]:
+                cid = str(sp.get("chunk_id") or "")
+                crow = self.db.execute(
+                    "SELECT recorded_at, duration_sec, relative_path FROM audio_chunks WHERE chunk_id=?",
+                    (cid,),
+                ).fetchone()
+                if not crow or not crow["relative_path"]:
+                    continue
+                audio_path = (self.store.directory / crow["relative_path"]).resolve()
+                if not audio_path.is_file():
+                    continue
+                c_rec = float(crow["recorded_at"] or 0.0)
+                c_dur = float(crow["duration_sec"] or 0.0)
+                sp_start = float(sp.get("recorded_at") or 0.0)
+                sp_end = float(sp.get("end_at") or (sp_start + 2.5))
+                offset_s = max(0.0, sp_start - c_rec)
+                clip_dur = min(GUEST_MAX_PREVIEW_SECONDS, max(1.2, sp_end - sp_start), max(0.0, c_dur - offset_s))
+                if clip_dur < 1.0:
+                    continue
+                start_us = int(round(offset_s * 1_000_000))
+                end_us = min(int(round(c_dur * 1_000_000)), int(round((offset_s + clip_dur) * 1_000_000)))
+                if end_us <= start_us:
+                    continue
+                clip_bytes = playback_clip(audio_path, start_us, end_us)
+                if not clip_bytes:
+                    continue
+                pdir = self.clips_dir / profile_id
+                pdir.mkdir(parents=True, exist_ok=True)
+                dest = pdir / f"{sample_id}.m4a"
+                dest.write_bytes(clip_bytes)
+                return str(dest.relative_to(self.store.directory))
+        except Exception:
+            return None
+        return None
+
     def list_unclaimed_guests(
         self,
         *,
@@ -1801,8 +1995,8 @@ class VoiceprintStore:
         """Aggregates recurring unmatched speaker clusters across recordings into claimable guests.
 
         Uses single-connection batched SQLite queries (zero N+1), applies cannot-link within each
-        window, guards against grey-zone known-speaker splitting, and attaches a playable audio clip
-        and verbatim transcript excerpt from the cleanest span.
+        window, guards against grey-zone known-speaker splitting and already-labeled spans, and
+        attaches a playable audio clip and verbatim transcript excerpt from the cleanest span.
         """
         cutoff = time.time() - max(1, int(lookback_days)) * 86400.0
         cluster_rows = self.db.execute(
@@ -1835,16 +2029,21 @@ class VoiceprintStore:
                 payload = json.loads(srow["payload"])
             except Exception:
                 continue
-            spans = payload.get("spans") or []
+            sid_key = str(srow["id"])
+            raw_spans = payload.get("spans") or []
+            try:
+                effective_spans = self.store._apply_speaker_overrides(sid_key, raw_spans)
+            except Exception:
+                effective_spans = raw_spans
             spans_by_id: dict[str, dict[str, Any]] = {}
-            for sp in spans:
+            for sp in effective_spans:
                 if not isinstance(sp, dict) or not sp.get("id"):
                     continue
                 spans_by_id[str(sp["id"]).lower()] = sp
                 cid = sp.get("chunk_id")
                 if cid:
                     chunk_ids_needed.add(str(cid))
-            sources_by_id[str(srow["id"])] = {
+            sources_by_id[sid_key] = {
                 "title": str(payload.get("title") or "").strip(),
                 "recorded_at": float(payload.get("recorded_at") or 0.0),
                 "timezone_offset": payload.get("timezone_offset"),
@@ -1883,7 +2082,7 @@ class VoiceprintStore:
         eff_thr, eff_margin = self._configured_thresholds()
         grey_zone_guard = max(0.45, eff_thr - 0.04)
 
-        # Prepare valid candidate clusters, filtering out dismissed voices and known-speaker fragments.
+        # Prepare valid candidate clusters, filtering out dismissed voices, labeled spans, and known-speaker fragments.
         candidates: list[dict[str, Any]] = []
         for r in cluster_rows:
             src_id = str(r["source_id"])
@@ -1901,6 +2100,13 @@ class VoiceprintStore:
             if not matched_spans:
                 continue
             if all(sp.get("speaker_attribution_excluded") for sp in matched_spans):
+                continue
+            # Skip clusters whose spans were already given an explicit non-anonymous name (e.g. selection override).
+            explicit_named = sum(
+                1 for sp in matched_spans
+                if (lbl := classify_transcript_span(sp)[0]) and not is_anonymous_speaker_label(lbl)
+            )
+            if explicit_named * 2 >= len(matched_spans):
                 continue
 
             known_near = False
@@ -2204,15 +2410,21 @@ class VoiceprintStore:
                     if any(cosine(vec, prev) >= 0.96 for prev in claimed_vecs):
                         continue
                     spans = json.loads(row["span_ids"] or "[]")
+                    sample_id = str(uuid.uuid4())
+                    clip_rel = (
+                        self._try_save_cluster_preview_clip(profile["id"], sample_id, str(row["source_id"]), spans)
+                        if enrolled_samples == 0
+                        else None
+                    )
                     self.db.execute(
                         """
                         INSERT INTO voice_embeddings(
                             id, profile_id, source_kind, source_device, embedding, dim,
-                            clean_seconds, snr_db, origin_source_id, origin_span_id, created_at
-                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                            clean_seconds, snr_db, clip_relative_path, origin_source_id, origin_span_id, created_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
                         (
-                            str(uuid.uuid4()),
+                            sample_id,
                             profile["id"],
                             "transcript_bind",
                             "mac",
@@ -2220,6 +2432,7 @@ class VoiceprintStore:
                             EMBEDDING_DIM,
                             clean_sec,
                             snr_db,
+                            clip_rel,
                             str(row["source_id"]),
                             (str(spans[0]) if spans else None),
                             now,
@@ -2257,6 +2470,8 @@ class VoiceprintStore:
 
         if touched_sources:
             self.store.refresh_mac_source_speakers(touched_sources)
+        if profile and not resolved_is_owner:
+            self._try_link_profile_memory_file(resolved_name)
 
         rematch_summary = None
         should_rematch = bool(enroll_voiceprint and rematch_history and enrolled_samples > 0)
@@ -2327,6 +2542,464 @@ class VoiceprintStore:
             self.store.advance()
         return {"success": True, "dismissal_id": dismissal_id}
 
+    def auto_claim_recurring_voices(
+        self,
+        *,
+        threshold: float | None = None,
+        margin: float | None = None,
+        auto_adapt_enabled: bool = True,
+        auto_claim_enabled: bool = True,
+        lookback_days: int = GUEST_DEFAULT_LOOKBACK_DAYS,
+    ) -> dict[str, Any]:
+        """Two-layer automatic speaker claiming with zero manual prompts:
+
+        Pass 1 (Transductive Acoustic Auto-Claim):
+            Clusters unmatched anonymous segments across recordings (with intra-window cannot-link).
+            When a multi-cluster pooled centroid (>=2 clusters, >=4.0s clean) confidently locks onto
+            an already-enrolled profile and every member cluster stays acoustically compatible with
+            that profile (and unrejected), automatically attributes the whole group and absorbs at
+            most one clean novel `auto_adapt` embedding.
+
+        Pass 2 (Cross-Recording Semantic + Acoustic Consensus Auto-Claim):
+            Checks pending `speaker_proposals` pointing to the same non-owner person across >=2
+            distinct recordings. When their underlying unmatched 192-d clusters agree acoustically
+            (>=0.60) and do not conflict with any other enrolled profile or rejection, automatically
+            claims/creates the profile (`source_kind='auto_claim'`, reversible via reject/delete),
+            links any matching `people/*.md` memory file, marks those proposals `auto_applied`,
+            and runs historical rematch.
+        """
+        if not auto_claim_enabled:
+            return {"acoustic_claimed_clusters": 0, "semantic_claimed_people": [], "touched_sources": []}
+
+        cfg_thr, cfg_margin = self._configured_thresholds()
+        eff_thr = cfg_thr if threshold is None else float(threshold)
+        eff_margin = cfg_margin if margin is None else float(margin)
+        member_floor = max(0.42, eff_thr - 0.14)
+        cutoff = time.time() - max(1, int(lookback_days)) * 86400.0
+
+        touched_sources: set[str] = set()
+        acoustic_claimed_clusters = 0
+        semantic_claimed_people: list[dict[str, Any]] = []
+        rematch_profile_ids: set[str] = set()
+
+        # Preload window cannot-link reservations for already-matched profiles.
+        window_claimed_profiles: dict[tuple[str, str, str], set[str]] = {}
+        for lrow in self.db.execute(
+            """
+            SELECT source_id, window_id, raw_speaker_tag, matched_profile_id
+            FROM session_speaker_clusters
+            WHERE matched_profile_id IS NOT NULL
+            """
+        ).fetchall():
+            wk = (str(lrow["source_id"]), str(lrow["window_id"] or ""), _cluster_half_key(lrow["raw_speaker_tag"]))
+            window_claimed_profiles.setdefault(wk, set()).add(str(lrow["matched_profile_id"]))
+
+        # --------------------------------------------------------------
+        # Pass 1: Transductive Acoustic Auto-Claim into known profiles
+        # --------------------------------------------------------------
+        protos = self._load_profile_prototypes()
+        proto_by_id = {p["id"]: p for p in protos}
+        if protos:
+            unmatched_rows = self.db.execute(
+                """
+                SELECT c.source_id, c.cluster_key, c.window_id, c.raw_speaker_tag, c.embedding,
+                       c.clean_seconds, c.snr_db, c.span_ids, c.updated_at
+                FROM session_speaker_clusters c
+                JOIN sources s ON s.id = c.source_id
+                WHERE s.deleted = 0
+                  AND c.matched_profile_id IS NULL
+                  AND c.locked_by_user = 0
+                  AND c.embedding IS NOT NULL
+                  AND c.clean_seconds >= ?
+                  AND c.updated_at >= ?
+                ORDER BY c.clean_seconds DESC, c.updated_at DESC
+                LIMIT 600
+                """,
+                (GUEST_MIN_CLEAN_SECONDS, cutoff),
+            ).fetchall()
+
+            groups: list[dict[str, Any]] = []
+            for r in unmatched_rows:
+                vec = unpack_embedding(r["embedding"])
+                if vec is None:
+                    continue
+                vec = _l2_normalize(vec)
+                wk = (str(r["source_id"]), str(r["window_id"] or ""), _cluster_half_key(r["raw_speaker_tag"]))
+                item = {
+                    "row": r,
+                    "source_id": str(r["source_id"]),
+                    "cluster_key": str(r["cluster_key"]),
+                    "window_key": wk,
+                    "vec": vec,
+                    "clean_seconds": float(r["clean_seconds"] or 0.0),
+                    "snr_db": float(r["snr_db"] or 0.0),
+                    "span_ids": [str(s).lower() for s in json.loads(r["span_ids"] or "[]") if str(s).strip()],
+                }
+                best_grp = None
+                best_sim = -1.0
+                for grp in groups:
+                    if wk in grp["window_keys"]:
+                        continue
+                    sim = cosine(vec, grp["centroid"])
+                    if sim >= GUEST_CLUSTER_THRESHOLD and sim > best_sim:
+                        best_sim = sim
+                        best_grp = grp
+                if best_grp is not None:
+                    best_grp["items"].append(item)
+                    best_grp["window_keys"].add(wk)
+                    wts = [max(0.5, min(6.0, it["clean_seconds"])) for it in best_grp["items"]]
+                    best_grp["centroid"] = _weighted_unit_mean([it["vec"] for it in best_grp["items"]], wts) or best_grp["centroid"]
+                else:
+                    groups.append({"items": [item], "window_keys": {wk}, "centroid": vec})
+
+            now = time.time()
+            for grp in groups:
+                items = grp["items"]
+                if len(items) < 2 or sum(it["clean_seconds"] for it in items) < 4.0:
+                    continue
+                mres = self.match_embedding(grp["centroid"], threshold=eff_thr, margin=eff_margin, prototypes=protos)
+                if not mres["matched"]:
+                    continue
+                pid = str(mres["profile_id"])
+                prof = proto_by_id.get(pid)
+                if not prof:
+                    continue
+                pname = str(mres["name"])
+                is_owner = bool(mres["is_owner"])
+                rejs = prof.get("rejections") or []
+
+                # Every member cluster must individually stay acoustically plausible, unrejected, and cannot-link free.
+                eligible_items: list[dict[str, Any]] = []
+                for it in items:
+                    if pid in window_claimed_profiles.get(it["window_key"], set()):
+                        continue
+                    member_sim = max(cosine(it["vec"], c) for c in prof["centers"])
+                    if member_sim < member_floor:
+                        continue
+                    max_neg = max((cosine(it["vec"], rv) for rv in rejs), default=-1.0)
+                    if max_neg > -0.5 and (member_sim - max_neg) < DEFAULT_NEGATIVE_MARGIN:
+                        continue
+                    eligible_items.append(it)
+                if len(eligible_items) < 2:
+                    continue
+
+                with self.store.write():
+                    for it in eligible_items:
+                        window_claimed_profiles.setdefault(it["window_key"], set()).add(pid)
+                        self.db.execute(
+                            """
+                            UPDATE session_speaker_clusters
+                            SET matched_profile_id=?, matched_name=?, match_score=?, match_margin=?, updated_at=?
+                            WHERE source_id=? AND cluster_key=? AND locked_by_user=0
+                            """,
+                            (pid, pname, mres["score"], mres["margin"], now, it["source_id"], it["cluster_key"]),
+                        )
+                        for spid in it["span_ids"]:
+                            self.db.execute(
+                                """
+                                INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
+                                VALUES(?,?,?,?,?,?)
+                                ON CONFLICT(source_id, span_id) DO UPDATE SET
+                                    speaker=excluded.speaker, is_owner=excluded.is_owner,
+                                    reason=excluded.reason, updated_at=excluded.updated_at
+                                """,
+                                (
+                                    it["source_id"],
+                                    spid,
+                                    pname,
+                                    int(is_owner),
+                                    f"Voiceprint auto-claim ({mres['score']:.2f})",
+                                    now,
+                                ),
+                            )
+                        touched_sources.add(it["source_id"])
+                        acoustic_claimed_clusters += 1
+
+                    # Absorb at most one cleanest novel channel vector as low-weight `auto_adapt`.
+                    if auto_adapt_enabled:
+                        best_it = max(eligible_items, key=lambda x: (x["clean_seconds"], x["snr_db"]))
+                        if best_it["clean_seconds"] >= AUTO_ADAPT_MIN_CLEAN_SECONDS and best_it["snr_db"] >= AUTO_ADAPT_MIN_SNR_DB:
+                            self.maybe_auto_adapt_from_window(
+                                best_it["source_id"],
+                                {
+                                    "AUTO": {
+                                        "profile_id": pid,
+                                        "embedding": best_it["vec"],
+                                        "score": max(float(mres["score"]), AUTO_ADAPT_MIN_SCORE),
+                                        "margin": max(float(mres["margin"]), AUTO_ADAPT_MIN_MARGIN),
+                                        "centered_score": mres.get("centered_score"),
+                                        "match_reason": mres.get("reason"),
+                                        "clean_seconds": best_it["clean_seconds"],
+                                        "snr_db": best_it["snr_db"],
+                                    }
+                                },
+                                {"AUTO": best_it["span_ids"]},
+                                source_device="auto_claim",
+                                threshold=eff_thr,
+                                margin=eff_margin,
+                                enabled=True,
+                            )
+                    self.store.advance()
+
+        # --------------------------------------------------------------
+        # Pass 2: Cross-Recording Semantic + Acoustic Consensus Auto-Claim
+        # --------------------------------------------------------------
+        try:
+            proposal_rows = self.db.execute(
+                """
+                SELECT id, source_id, payload
+                FROM speaker_proposals
+                WHERE state = 'pending'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            proposal_rows = []
+
+        if proposal_rows:
+            # Refresh prototypes after Pass 1
+            protos = self._load_profile_prototypes()
+            by_person_key: dict[str, list[dict[str, Any]]] = {}
+            for prow in proposal_rows:
+                try:
+                    item = json.loads(prow["payload"])
+                    args = item.get("args") or {}
+                except Exception:
+                    continue
+                target_name = str(args.get("target_speaker") or "").strip()
+                is_owner = bool(args.get("is_owner", False))
+                if is_owner or _is_anonymous_or_generic_name(target_name):
+                    continue
+                src_id = str(prow["source_id"] or "").strip()
+                span_ids = {str(s).lower() for s in (args.get("span_ids") or []) if str(s).strip()}
+                if not src_id or not span_ids:
+                    continue
+                # Ensure recording exists and isn't deleted or memory-excluded.
+                if not self.db.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (src_id,)).fetchone():
+                    continue
+                if self.db.execute("SELECT 1 FROM memory_exclusions WHERE source_id=?", (src_id,)).fetchone():
+                    continue
+                # Skip if user explicitly rejected this name on these spans.
+                excluded = False
+                for erow in self.db.execute(
+                    "SELECT speaker, span_ids FROM speaker_exclusions WHERE source_id=?", (src_id,)
+                ).fetchall():
+                    if _norm_person_key(erow["speaker"]) == _norm_person_key(target_name):
+                        excl_spans = {str(s).lower() for s in json.loads(erow["span_ids"] or "[]")}
+                        if excl_spans & span_ids:
+                            excluded = True
+                            break
+                if excluded:
+                    continue
+
+                # Locate unmatched cluster(s) carrying these spans with a usable 192-d vector.
+                matched_clusters = []
+                for crow in self.db.execute(
+                    """
+                    SELECT * FROM session_speaker_clusters
+                    WHERE source_id=? AND matched_profile_id IS NULL AND locked_by_user=0
+                      AND embedding IS NOT NULL AND clean_seconds >= 1.2
+                    """,
+                    (src_id,),
+                ).fetchall():
+                    c_spans = {str(s).lower() for s in json.loads(crow["span_ids"] or "[]")}
+                    if c_spans & span_ids:
+                        vec = unpack_embedding(crow["embedding"])
+                        if vec is not None:
+                            matched_clusters.append((crow, _l2_normalize(vec)))
+                if not matched_clusters:
+                    continue
+                best_crow, best_vec = max(
+                    matched_clusters,
+                    key=lambda pair: (float(pair[0]["clean_seconds"] or 0.0), float(pair[0]["snr_db"] or 0.0)),
+                )
+                pkey = _norm_person_key(target_name)
+                by_person_key.setdefault(pkey, []).append(
+                    {
+                        "proposal_id": int(prow["id"]),
+                        "target_name": target_name,
+                        "source_id": src_id,
+                        "cluster_row": best_crow,
+                        "cluster_key": str(best_crow["cluster_key"]),
+                        "window_key": (src_id, str(best_crow["window_id"] or ""), _cluster_half_key(best_crow["raw_speaker_tag"])),
+                        "vec": best_vec,
+                        "clean_seconds": float(best_crow["clean_seconds"] or 0.0),
+                        "snr_db": float(best_crow["snr_db"] or 0.0),
+                        "span_ids": [str(s).lower() for s in json.loads(best_crow["span_ids"] or "[]") if str(s).strip()],
+                    }
+                )
+
+            # Evaluate each candidate person with >=2 distinct recordings.
+            now = time.time()
+            for pkey, entries in by_person_key.items():
+                # Deduplicate to cleanest entry per source_id
+                by_src: dict[str, dict[str, Any]] = {}
+                for ent in entries:
+                    prev = by_src.get(ent["source_id"])
+                    if prev is None or (ent["clean_seconds"], ent["snr_db"]) > (prev["clean_seconds"], prev["snr_db"]):
+                        by_src[ent["source_id"]] = ent
+                if len(by_src) < 2:
+                    continue
+
+                # Find the strongest acoustically consistent clique (>=2 distinct sources, >=0.60 cosine).
+                src_entries = sorted(by_src.values(), key=lambda e: (e["clean_seconds"], e["snr_db"]), reverse=True)
+                best_clique: list[dict[str, Any]] = []
+                for seed in src_entries:
+                    clique = [seed]
+                    for other in src_entries:
+                        if other["source_id"] == seed["source_id"]:
+                            continue
+                        if all(cosine(other["vec"], c["vec"]) >= GUEST_CLUSTER_THRESHOLD for c in clique):
+                            clique.append(other)
+                    if len(clique) > len(best_clique):
+                        best_clique = clique
+                if len(best_clique) < 2:
+                    continue
+
+                wts = [max(0.5, min(6.0, e["clean_seconds"])) for e in best_clique]
+                centroid = _weighted_unit_mean([e["vec"] for e in best_clique], wts)
+                if centroid is None:
+                    continue
+                if min(cosine(e["vec"], centroid) for e in best_clique) < GUEST_CLUSTER_THRESHOLD:
+                    continue
+
+                canonical_name = best_clique[0]["target_name"]
+                # Guard: never auto-claim if this voice matches a DIFFERENT enrolled person!
+                if protos:
+                    conflict = self.match_embedding(centroid, threshold=eff_thr, margin=eff_margin, prototypes=protos)
+                    if conflict["matched"] and _norm_person_key(conflict["name"]) != pkey:
+                        continue
+                    # Also guard if strongly aligned to another person's rejections/profile when creating a new person.
+                    existing_same = self.find_profile_by_name(canonical_name, is_owner=False)
+                    if existing_same:
+                        rej_rows = self.db.execute(
+                            "SELECT embedding FROM voice_rejections WHERE profile_id=?", (existing_same["id"],)
+                        ).fetchall()
+                        if any(
+                            (rv := unpack_embedding(rr["embedding"])) is not None and cosine(centroid, rv) >= 0.55
+                            for rr in rej_rows
+                        ):
+                            continue
+                else:
+                    existing_same = self.find_profile_by_name(canonical_name, is_owner=False)
+
+                profile = existing_same or self.create_or_update_profile(name=canonical_name, is_owner=False)
+                pid = str(profile["id"])
+                pname = str(profile["name"])
+
+                # Guard against intra-window cannot-link conflict with already-locked same profile.
+                clique_ok = [e for e in best_clique if pid not in window_claimed_profiles.get(e["window_key"], set())]
+                if len(clique_ok) < 2:
+                    continue
+
+                enrolled = 0
+                enrolled_vecs: list[list[float]] = []
+                proposal_ids_applied = {e["proposal_id"] for e in entries if e["source_id"] in {x["source_id"] for x in clique_ok}}
+                with self.store.write():
+                    for ent in clique_ok:
+                        window_claimed_profiles.setdefault(ent["window_key"], set()).add(pid)
+                        self.db.execute(
+                            """
+                            UPDATE session_speaker_clusters
+                            SET matched_profile_id=?, matched_name=?, match_score=?, match_margin=?, updated_at=?
+                            WHERE source_id=? AND cluster_key=? AND locked_by_user=0
+                            """,
+                            (pid, pname, round(cosine(ent["vec"], centroid), 4), None, now, ent["source_id"], ent["cluster_key"]),
+                        )
+                        for spid in ent["span_ids"]:
+                            self.db.execute(
+                                """
+                                INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
+                                VALUES(?,?,?,?,?,?)
+                                ON CONFLICT(source_id, span_id) DO UPDATE SET
+                                    speaker=excluded.speaker, is_owner=excluded.is_owner,
+                                    reason=excluded.reason, updated_at=excluded.updated_at
+                                """,
+                                (ent["source_id"], spid, pname, 0, "Cross-recording semantic + acoustic auto-claim", now),
+                            )
+                        touched_sources.add(ent["source_id"])
+
+                        if enrolled < 3 and not any(cosine(ent["vec"], prev) >= 0.96 for prev in enrolled_vecs):
+                            sample_id = str(uuid.uuid4())
+                            clip_rel = (
+                                self._try_save_cluster_preview_clip(pid, sample_id, ent["source_id"], ent["span_ids"])
+                                if enrolled == 0
+                                else None
+                            )
+                            self.db.execute(
+                                """
+                                INSERT INTO voice_embeddings(
+                                    id, profile_id, source_kind, source_device, embedding, dim,
+                                    clean_seconds, snr_db, clip_relative_path, origin_source_id, origin_span_id, created_at
+                                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                                """,
+                                (
+                                    sample_id,
+                                    pid,
+                                    "auto_claim",
+                                    "auto_claim",
+                                    pack_embedding(ent["vec"]),
+                                    EMBEDDING_DIM,
+                                    ent["clean_seconds"],
+                                    ent["snr_db"],
+                                    clip_rel,
+                                    ent["source_id"],
+                                    (ent["span_ids"][0] if ent["span_ids"] else None),
+                                    now,
+                                ),
+                            )
+                            enrolled_vecs.append(ent["vec"])
+                            enrolled += 1
+
+                    # Mark consensus proposals as auto_applied so chat never redundantly asks the user.
+                    auto_result = json.dumps(
+                        {
+                            "success": True,
+                            "changed": True,
+                            "state": "auto_applied",
+                            "profile_id": pid,
+                            "target_speaker": pname,
+                            "enrolled_samples": enrolled,
+                        },
+                        ensure_ascii=False,
+                    )
+                    for prop_id in sorted(proposal_ids_applied):
+                        self.db.execute(
+                            "UPDATE speaker_proposals SET state='auto_applied', result=? WHERE id=? AND state='pending'",
+                            (auto_result, prop_id),
+                        )
+                    self.db.execute("UPDATE voice_profiles SET updated_at=? WHERE id=?", (now, pid))
+                    self.store.advance()
+
+                self._try_link_profile_memory_file(pname)
+                rematch_profile_ids.add(pid)
+                semantic_claimed_people.append(
+                    {
+                        "profile_id": pid,
+                        "name": pname,
+                        "sources": sorted({e["source_id"] for e in clique_ok}),
+                        "enrolled_samples": enrolled,
+                    }
+                )
+                protos = self._load_profile_prototypes()
+
+        if touched_sources:
+            self.store.refresh_mac_source_speakers(touched_sources)
+
+        if rematch_profile_ids:
+            rematch = self.rematch_history(
+                profile_ids=sorted(rematch_profile_ids),
+                threshold=eff_thr,
+                margin=eff_margin,
+            )
+            touched_sources.update(rematch.get("touched_sources") or [])
+
+        return {
+            "acoustic_claimed_clusters": acoustic_claimed_clusters,
+            "semantic_claimed_people": semantic_claimed_people,
+            "touched_sources": sorted(touched_sources),
+        }
+
     def has_acoustic_cross_day_recurrence(
         self,
         source_id: str,
@@ -2334,57 +3007,7 @@ class VoiceprintStore:
         existing_days: set[_dt.date],
     ) -> bool:
         """Checks whether an anonymous cluster's voiceprint recurs acoustically on another day."""
-        wanted = {str(s).lower() for s in (span_ids or []) if str(s).strip()}
-        if not wanted:
-            return False
-        seed_vecs: list[list[float]] = []
-        for row in self.db.execute(
-            """
-            SELECT embedding, span_ids FROM session_speaker_clusters
-            WHERE source_id=? AND matched_profile_id IS NULL AND embedding IS NOT NULL
-            """,
-            (source_id,),
-        ).fetchall():
-            c_spans = {str(s).lower() for s in json.loads(row["span_ids"] or "[]")}
-            if c_spans & wanted:
-                v = unpack_embedding(row["embedding"])
-                if v is not None:
-                    seed_vecs.append(v)
-        if not seed_vecs:
-            return False
-
-        other_rows = self.db.execute(
-            """
-            SELECT c.source_id, c.embedding, c.updated_at, s.payload
-            FROM session_speaker_clusters c
-            JOIN sources s ON s.id = c.source_id
-            WHERE c.source_id != ?
-              AND s.deleted = 0
-              AND c.matched_profile_id IS NULL
-              AND c.embedding IS NOT NULL
-              AND c.clean_seconds >= ?
-            ORDER BY c.updated_at DESC
-            LIMIT 300
-            """,
-            (source_id, GUEST_MIN_CLEAN_SECONDS),
-        ).fetchall()
-        for row in other_rows:
-            ov = unpack_embedding(row["embedding"])
-            if ov is None:
-                continue
-            if max(cosine(sv, ov) for sv in seed_vecs) < GUEST_CLUSTER_THRESHOLD:
-                continue
-            try:
-                payload = json.loads(row["payload"])
-            except Exception:
-                continue
-            ts = float(payload.get("recorded_at") or row["updated_at"] or 0.0)
-            if ts <= 0:
-                continue
-            day = _dt.datetime.fromtimestamp(ts).date()
-            if day not in existing_days:
-                return True
-        return False
+        return has_acoustic_cross_day_recurrence_readonly(self.db, source_id, span_ids, existing_days)
 
     # ------------------------------------------------------------------
     # Dynamic MOSS Hotwords Builder (Voiceprints + Memory)

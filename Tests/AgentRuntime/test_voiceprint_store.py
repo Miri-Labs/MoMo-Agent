@@ -566,6 +566,212 @@ class VoiceprintStoreEnhancementTests(unittest.TestCase):
         finally:
             svc.close()
 
+    def test_cone_mode_auto_adapt_requires_strong_centered_confidence(self) -> None:
+        v_owner = _basis(30)
+        owner = self.vp.create_or_update_profile(name="我", is_owner=True)
+        self.vp.add_sample(owner["id"], v_owner, source_kind="enrollment", clean_seconds=5.0)
+        v_novel = _mix((v_owner, 0.80), (_basis(31), 0.60))
+
+        # High raw score under locked_cone but weak centered_score (<0.50) must be rejected
+        weak_cone = {
+            "S01": {
+                "profile_id": owner["id"],
+                "embedding": v_novel,
+                "score": 0.80,
+                "margin": 0.16,
+                "centered_score": 0.38,
+                "match_reason": "locked_cone",
+                "clean_seconds": 4.5,
+                "snr_db": 18.0,
+            }
+        }
+        self.assertEqual(self.vp.maybe_auto_adapt_from_window("l/cone-weak", weak_cone, {"S01": ["sp-1"]}), [])
+
+        # Strong centered_score (>=0.50) + strong margin (>=0.14) passes
+        strong_cone = dict(weak_cone)
+        strong_cone["S01"] = {**weak_cone["S01"], "centered_score": 0.58}
+        self.assertEqual(len(self.vp.maybe_auto_adapt_from_window("l/cone-strong", strong_cone, {"S01": ["sp-2"]})), 1)
+
+    def test_transductive_acoustic_auto_claim_into_known_profile(self) -> None:
+        v_alice = _basis(100)
+        v_bob = _basis(101)
+        alice = self.vp.create_or_update_profile(name="Alice")
+        bob = self.vp.create_or_update_profile(name="Bob")
+        self.vp.add_sample(alice["id"], v_alice, source_kind="enrollment", clean_seconds=5.0)
+        self.vp.add_sample(bob["id"], v_bob, source_kind="enrollment", clean_seconds=5.0)
+
+        # Two noisy far-field recordings of Alice that individually sit below 0.56 (~0.55),
+        # sharing a far-field room component with opposite orthogonal noise so their pooled
+        # centroid cancels noise (~0.59 >= 0.56) and clusters cleanly (~0.73 >= 0.60).
+        room = _basis(104)
+        v_far_1 = _mix((v_alice, 0.55), (room, 0.75), (_basis(102), 0.367))
+        v_far_2 = _mix((v_alice, 0.55), (room, 0.75), (_basis(102), -0.367))
+        self.assertLess(cosine(v_far_1, v_alice), 0.56)
+        self.assertLess(cosine(v_far_2, v_alice), 0.56)
+        self.assertGreater(cosine(v_far_1, v_far_2), 0.60)
+
+        now = time.time()
+        src1 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        src2 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src1, window_id="tf1", cluster_key="tf1:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=v_far_1, recorded_at=now - 7200,
+            clean_seconds=3.5, snr_db=14.0, span_texts=["我在会议室远处说话第一句。"],
+        )
+        _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src2, window_id="tf2", cluster_key="tf2:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=v_far_2, recorded_at=now - 3600,
+            clean_seconds=3.5, snr_db=14.0, span_texts=["我在会议室远处说话第二句。"],
+        )
+
+        res = self.vp.auto_claim_recurring_voices(auto_claim_enabled=True, auto_adapt_enabled=True)
+        self.assertEqual(res["acoustic_claimed_clusters"], 2, res)
+        self.assertIn(src1, res["touched_sources"])
+        self.assertIn(src2, res["touched_sources"])
+        p1 = json.loads(self.store.db.execute("SELECT payload FROM sources WHERE id=?", (src1,)).fetchone()["payload"])
+        p2 = json.loads(self.store.db.execute("SELECT payload FROM sources WHERE id=?", (src2,)).fetchone()["payload"])
+        self.assertEqual(p1["spans"][0]["speaker"], "Alice")
+        self.assertEqual(p2["spans"][0]["speaker"], "Alice")
+
+    def test_cross_recording_semantic_acoustic_consensus_auto_claim_and_rollback(self) -> None:
+        # Prepare existing person memory file to verify auto-linking
+        people_dir = self.data_dir / "memories" / "people"
+        people_dir.mkdir(parents=True, exist_ok=True)
+        (people_dir / "李四.md").write_text("# 李四（产品负责）\n\n协作同事。\n", encoding="utf-8")
+
+        v_lisi = _basis(120)
+        now = time.time()
+        src1 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        src2 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        src3 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+
+        _, sp1, _ = _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src1, window_id="ls1", cluster_key="ls1:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_mix((v_lisi, 0.96), (_basis(121), 0.25)),
+            recorded_at=now - 86400 * 2, clean_seconds=4.2, snr_db=18.0,
+            span_texts=["我是李四，这周我跟进发布节奏。"],
+        )
+        _, sp2, _ = _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src2, window_id="ls2", cluster_key="ls2:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_mix((v_lisi, 0.95), (_basis(122), 0.28)),
+            recorded_at=now - 1800, clean_seconds=3.9, snr_db=17.0,
+            span_texts=["李四这边已经验收完毕。"],
+        )
+        # 3rd short fragment that Dream hasn't proposed yet — should be swept by rematch after auto-claim!
+        _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src3, window_id="ls3", cluster_key="ls3:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_mix((v_lisi, 0.94), (_basis(123), 0.31)),
+            recorded_at=now - 600, clean_seconds=1.1, snr_db=16.0,
+            span_texts=["收到。"],
+        )
+
+        # Single recording proposal stays pending (no hasty auto-claim from one turn)
+        p1 = speaker_proposals.propose(
+            self.store, src1, "李四", is_owner=False, span_ids=sp1, scope="selection",
+            reason="自报姓名李四", importance="recurring", benefit="自动识别李四",
+        )
+        self.assertEqual(p1["state"], "pending")
+
+        # Second independent recording proposal + matching 192-d voiceprint triggers automatic claim!
+        p2 = speaker_proposals.propose(
+            self.store, src2, "李四", is_owner=False, span_ids=sp2, scope="selection",
+            reason="第二次会议中确认为李四", importance="recurring", benefit="自动识别李四",
+        )
+        self.assertEqual(p2["state"], "auto_applied", p2)
+        self.assertTrue(p2.get("auto_claimed"))
+        self.assertFalse(p2.get("eligible_for_question"))
+
+        prof = self.vp.find_profile_by_name("李四")
+        self.assertIsNotNone(prof)
+        self.assertTrue(prof["auto_claimed"])
+        self.assertEqual(prof["memory_file"], "people/李四.md")
+        self.assertEqual(self.vp.list_unclaimed_guests(), [])
+        # Chat should not ask about already auto_applied proposals
+        self.assertIsNone(speaker_proposals.next_question(self.store))
+
+        # Verify all 3 recordings (including short fragment src3) are labeled 李四
+        for sid in (src1, src2, src3):
+            pl = json.loads(self.store.db.execute("SELECT payload FROM sources WHERE id=?", (sid,)).fetchone()["payload"])
+            self.assertEqual(pl["spans"][0]["speaker"], "李四")
+
+        # Rollback check: rejecting src1 removes its auto_claim sample and strips the label
+        self.vp.reject_speaker_match(source_id=src1, profile_id=prof["id"], cluster_key="ls1:S01")
+        rem = self.store.db.execute(
+            "SELECT COUNT(*) FROM voice_embeddings WHERE profile_id=? AND source_kind='auto_claim' AND origin_source_id=?",
+            (prof["id"], src1),
+        ).fetchone()[0]
+        self.assertEqual(rem, 0)
+
+        # Negative acoustic check: two orthogonal voices both proposed as "王五" must NOT auto-claim!
+        src_w1 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        src_w2 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        _, sp_w1, _ = _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src_w1, window_id="ww1", cluster_key="ww1:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_basis(140), recorded_at=now - 86400,
+            clean_seconds=4.0, span_texts=["王五一号。"],
+        )
+        _, sp_w2, _ = _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src_w2, window_id="ww2", cluster_key="ww2:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_basis(141), recorded_at=now - 500,
+            clean_seconds=4.0, span_texts=["王五二号。"],
+        )
+        pw1 = speaker_proposals.propose(
+            self.store, src_w1, "王五", is_owner=False, span_ids=sp_w1, scope="selection",
+            reason="疑似王五", importance="recurring", benefit="识别王五",
+        )
+        pw2 = speaker_proposals.propose(
+            self.store, src_w2, "王五", is_owner=False, span_ids=sp_w2, scope="selection",
+            reason="疑似王五", importance="recurring", benefit="识别王五",
+        )
+        self.assertEqual(pw1["state"], "pending")
+        self.assertEqual(pw2["state"], "pending")
+        self.assertIsNone(self.vp.find_profile_by_name("王五"))
+
+    def test_chat_proposal_decide_syncs_mac_voiceprint_and_skips_named_overrides_in_guests(self) -> None:
+        v_zhao = _basis(150)
+        now = time.time()
+        src1 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        src2 = f"{uuid.uuid4()}/{uuid.uuid4()}"
+        _, sp1, _ = _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src1, window_id="zh1", cluster_key="zh1:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_mix((v_zhao, 0.97), (_basis(151), 0.22)),
+            recorded_at=now - 86400, clean_seconds=4.0, span_texts=["我是赵六，下周对齐。"],
+        )
+        _seed_mac_source_with_cluster(
+            self.store, self.vp, self.pipeline,
+            source_id=src2, window_id="zh2", cluster_key="zh2:S01", raw_tag="S01",
+            speaker_label="说话人 1", embedding=_mix((v_zhao, 0.96), (_basis(152), 0.26)),
+            recorded_at=now - 1000, clean_seconds=3.8, span_texts=["好的下周见。"],
+        )
+
+        # Before confirmation, user explicitly naming src1's span via override excludes src1 from unclaimed guests
+        prop = speaker_proposals.propose(
+            self.store, src1, "赵六", is_owner=False, span_ids=sp1, scope="selection",
+            reason="自报姓名赵六", importance="task", benefit="明确下周对齐负责人",
+        )
+        self.assertEqual(prop["state"], "pending")
+        with self.store.write():
+            self.store.db.execute("UPDATE speaker_proposals SET delivered=? WHERE id=?", (now - 10, prop["proposal_id"]))
+        decided = speaker_proposals.decide(self.store, prop["proposal_id"], True, "op-zhao-1")
+        self.assertEqual(decided["state"], "applied")
+        self.assertTrue(decided.get("mac_voiceprint_enrolled"))
+
+        # Confirming in chat enrolled Mac voiceprint AND automatically rematched src2!
+        prof = self.vp.find_profile_by_name("赵六")
+        self.assertIsNotNone(prof)
+        self.assertFalse(prof["auto_claimed"])  # user-confirmed, not auto-claimed
+        p2 = json.loads(self.store.db.execute("SELECT payload FROM sources WHERE id=?", (src2,)).fetchone()["payload"])
+        self.assertEqual(p2["spans"][0]["speaker"], "赵六")
+        self.assertEqual(self.vp.list_unclaimed_guests(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

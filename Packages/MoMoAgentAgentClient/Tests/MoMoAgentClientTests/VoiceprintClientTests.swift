@@ -54,6 +54,7 @@ final class VoiceprintClientTests: XCTestCase, @unchecked Sendable {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let decoded = try decoder.decode(MacSpeechSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertTrue(decoded.autoAdaptVoiceprints)
+        XCTAssertTrue(decoded.autoClaimGuests)
         XCTAssertEqual(decoded.customHotwords, ["MoMo"])
     }
 
@@ -109,6 +110,7 @@ final class VoiceprintClientTests: XCTestCase, @unchecked Sendable {
         let client = try makeClient(transport: transport)
         let roster = try await client.voiceprintRoster(includeGuests: true)
         XCTAssertEqual(roster.profiles.count, 1)
+        XCTAssertFalse(roster.profiles[0].autoClaimed)
         XCTAssertEqual(roster.unclaimedGuests?.count, 1)
         XCTAssertEqual(roster.unclaimedGuests?.first?.previewClip?.chunkId, "chunk-1")
         XCTAssertEqual(roster.unclaimedGuests?.first?.recordingCount, 3)

@@ -122,6 +122,7 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
     public var audioMaxGb: Double
     public var autoEnrollFromConfirm: Bool
     public var autoAdaptVoiceprints: Bool
+    public var autoClaimGuests: Bool
 
     public init(
         enabled: Bool = true,
@@ -136,7 +137,8 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
         audioRetentionDays: Int = 30,
         audioMaxGb: Double = 10.0,
         autoEnrollFromConfirm: Bool = true,
-        autoAdaptVoiceprints: Bool = true
+        autoAdaptVoiceprints: Bool = true,
+        autoClaimGuests: Bool = true
     ) {
         self.enabled = enabled
         self.paused = paused
@@ -151,6 +153,7 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
         self.audioMaxGb = audioMaxGb
         self.autoEnrollFromConfirm = autoEnrollFromConfirm
         self.autoAdaptVoiceprints = autoAdaptVoiceprints
+        self.autoClaimGuests = autoClaimGuests
     }
 
     public init(from decoder: Decoder) throws {
@@ -168,6 +171,7 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
         audioMaxGb = try c.decodeIfPresent(Double.self, forKey: .audioMaxGb) ?? 10.0
         autoEnrollFromConfirm = try c.decodeIfPresent(Bool.self, forKey: .autoEnrollFromConfirm) ?? true
         autoAdaptVoiceprints = try c.decodeIfPresent(Bool.self, forKey: .autoAdaptVoiceprints) ?? true
+        autoClaimGuests = try c.decodeIfPresent(Bool.self, forKey: .autoClaimGuests) ?? true
     }
 }
 
@@ -225,6 +229,7 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let name: String
     public let isOwner: Bool
+    public let autoClaimed: Bool
     public let aliases: [String]
     public let memoryFile: String?
     public let notes: String
@@ -239,6 +244,7 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
         id: String,
         name: String,
         isOwner: Bool,
+        autoClaimed: Bool = false,
         aliases: [String] = [],
         memoryFile: String? = nil,
         notes: String = "",
@@ -252,6 +258,7 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
         self.id = id
         self.name = name
         self.isOwner = isOwner
+        self.autoClaimed = autoClaimed
         self.aliases = aliases
         self.memoryFile = memoryFile
         self.notes = notes
@@ -261,6 +268,23 @@ public struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.samples = samples
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        isOwner = try c.decode(Bool.self, forKey: .isOwner)
+        autoClaimed = try c.decodeIfPresent(Bool.self, forKey: .autoClaimed) ?? false
+        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        memoryFile = try c.decodeIfPresent(String.self, forKey: .memoryFile)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        sampleCount = try c.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 0
+        totalCleanSeconds = try c.decodeIfPresent(Double.self, forKey: .totalCleanSeconds) ?? 0
+        rejectionCount = try c.decodeIfPresent(Int.self, forKey: .rejectionCount) ?? 0
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        samples = try c.decodeIfPresent([VoiceprintSample].self, forKey: .samples) ?? []
     }
 }
 

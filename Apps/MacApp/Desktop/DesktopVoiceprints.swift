@@ -24,6 +24,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
     @State private var settings = MacSpeechSettings()
     @State private var hotwordsText = ""
     @State private var showAdvanced = false
+    @State private var showUnclaimedGuests = false
     @State private var busyMessage: String?
     @State private var statusBanner: String?
     @State private var saveGeneration = 0
@@ -140,6 +141,13 @@ struct DesktopVoiceprintsAndSpeechView: View {
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1)
                         .background(MoMoPalette.successBackground, in: Capsule())
+                } else if profile.autoClaimed {
+                    Text("自动")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(MoMoPalette.ink.opacity(0.06), in: Capsule())
                 }
             }
 
@@ -190,9 +198,11 @@ struct DesktopVoiceprintsAndSpeechView: View {
     // MARK: - 1b. Recurring Unclaimed Voices
 
     private var unclaimedGuestsSection: some View {
-        Section("待认领的常见声音") {
-            ForEach(unclaimedGuests) { guest in
-                unclaimedGuestRow(guest)
+        Section {
+            DisclosureGroup("未命名的常见声音（\(unclaimedGuests.count)）", isExpanded: $showUnclaimedGuests) {
+                ForEach(unclaimedGuests) { guest in
+                    unclaimedGuestRow(guest)
+                }
             }
         }
     }
@@ -442,6 +452,14 @@ struct DesktopVoiceprintsAndSpeechView: View {
                     get: { settings.autoAdaptVoiceprints },
                     set: { val in
                         settings.autoAdaptVoiceprints = val
+                        Task { await saveSettings(silent: true) }
+                    }
+                ))
+
+                Toggle("自动认领常见声音", isOn: Binding(
+                    get: { settings.autoClaimGuests },
+                    set: { val in
+                        settings.autoClaimGuests = val
                         Task { await saveSettings(silent: true) }
                     }
                 ))
@@ -839,6 +857,7 @@ private struct EditVoiceprintProfileSheet: View {
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
+        if s.sourceKind == "auto_claim" { return "自动认领" }
         if s.sourceKind == "auto_adapt" { return "自动优化" }
         if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return "录音" }
         if s.sourceDevice.contains("iphone") { return "iPhone" }

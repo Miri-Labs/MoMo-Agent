@@ -423,10 +423,19 @@ class ContextService:
                         if url.path == "/v1/voiceprints/rematch" and self.command == "POST":
                             body = json.loads(self._read_body_bytes(65_536) or b"{}")
                             settings = pipeline.read_settings()
+                            eff_thr = float(body.get("threshold") or settings.get("speaker_lock_threshold", 0.56))
+                            eff_margin = float(body.get("margin") or settings.get("speaker_lock_margin", 0.08))
+                            if body.get("profile_ids") is None and settings.get("auto_claim_guests", True):
+                                vp.auto_claim_recurring_voices(
+                                    threshold=eff_thr,
+                                    margin=eff_margin,
+                                    auto_adapt_enabled=bool(settings.get("auto_adapt_voiceprints", True)),
+                                    auto_claim_enabled=True,
+                                )
                             result = vp.rematch_history(
                                 profile_ids=body.get("profile_ids"),
-                                threshold=float(body.get("threshold") or settings.get("speaker_lock_threshold", 0.56)),
-                                margin=float(body.get("margin") or settings.get("speaker_lock_margin", 0.08)),
+                                threshold=eff_thr,
+                                margin=eff_margin,
                             )
                             self.respond(200, result); return
 

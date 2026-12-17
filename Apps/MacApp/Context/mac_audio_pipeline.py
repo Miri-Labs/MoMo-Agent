@@ -50,6 +50,7 @@ DEFAULT_SPEECH_SETTINGS: dict[str, Any] = {
     "audio_max_gb": 10.0,
     "auto_enroll_from_confirm": True,
     "auto_adapt_voiceprints": True,
+    "auto_claim_guests": True,
 }
 
 
@@ -697,6 +698,8 @@ class MacAudioPipeline:
             updates["auto_enroll_from_confirm"] = bool(patch["auto_enroll_from_confirm"])
         if "auto_adapt_voiceprints" in patch:
             updates["auto_adapt_voiceprints"] = bool(patch["auto_adapt_voiceprints"])
+        if "auto_claim_guests" in patch:
+            updates["auto_claim_guests"] = bool(patch["auto_claim_guests"])
 
         if updates:
             with self.store.write():
@@ -1692,6 +1695,7 @@ class MacAudioPipeline:
                 window_acoustic=window_acoustic,
                 source_device=window_source_device,
                 auto_adapt_enabled=bool(settings.get("auto_adapt_voiceprints", True)),
+                auto_claim_enabled=bool(settings.get("auto_claim_guests", True)),
                 lock_threshold=float(settings.get("speaker_lock_threshold", 0.56)),
                 lock_margin=float(settings.get("speaker_lock_margin", 0.08)),
             )
@@ -1774,6 +1778,7 @@ class MacAudioPipeline:
         window_acoustic: dict[str, Any] | None = None,
         source_device: str = "watch",
         auto_adapt_enabled: bool = True,
+        auto_claim_enabled: bool = True,
         lock_threshold: float = 0.56,
         lock_margin: float = 0.08,
     ) -> dict[str, Any]:
@@ -1928,6 +1933,16 @@ class MacAudioPipeline:
                 f"UPDATE audio_chunks SET transcription_status='done', retry_at=0, error=NULL, updated_at=? WHERE chunk_id IN ({placeholders})",
                 (now, *chunk_ids),
             )
+        if auto_claim_enabled:
+            try:
+                vp.auto_claim_recurring_voices(
+                    threshold=lock_threshold,
+                    margin=lock_margin,
+                    auto_adapt_enabled=auto_adapt_enabled,
+                    auto_claim_enabled=True,
+                )
+            except Exception as exc:
+                logging.debug("Auto-claim recurring voices skipped after window %s: %s", window_id[:8], exc)
         return sync_res
 
     # ------------------------------------------------------------------

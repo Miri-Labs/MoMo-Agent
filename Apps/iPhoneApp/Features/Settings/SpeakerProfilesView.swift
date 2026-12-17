@@ -260,6 +260,7 @@ struct SpeakerProfilesView: View {
 
     @State private var showingOnboarding = false
     @State private var showingNewPerson = false
+    @State private var showUnclaimedGuests = false
     @State private var selectedProfile: VoiceprintProfile?
     @State private var claimingGuest: VoiceprintUnclaimedGuest?
     @State private var deletingMacProfile: VoiceprintProfile?
@@ -479,16 +480,18 @@ struct SpeakerProfilesView: View {
         }
 
         if !unclaimedGuests.isEmpty {
-            Section("待认领的常见声音") {
-                ForEach(unclaimedGuests) { guest in
-                    unclaimedGuestRow(guest)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(role: .destructive) {
-                                Task { await dismissUnclaimedGuest(guest) }
-                            } label: {
-                                Label("忽略", systemImage: "eye.slash")
+            Section {
+                DisclosureGroup("未命名的常见声音（\(unclaimedGuests.count)）", isExpanded: $showUnclaimedGuests) {
+                    ForEach(unclaimedGuests) { guest in
+                        unclaimedGuestRow(guest)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    Task { await dismissUnclaimedGuest(guest) }
+                                } label: {
+                                    Label("忽略", systemImage: "eye.slash")
+                                }
                             }
-                        }
+                    }
                 }
             }
         }
@@ -581,6 +584,13 @@ struct SpeakerProfilesView: View {
                                 .padding(.vertical, 1.5)
                                 .background(MoMoPalette.successBackground, in: Capsule())
                                 .foregroundStyle(MoMoPalette.success)
+                        } else if person.autoClaimed {
+                            Text("自动")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(MoMoPalette.ink.opacity(0.06), in: Capsule())
+                                .foregroundStyle(MoMoPalette.muted)
                         }
                     }
                     Spacer(minLength: 8)
@@ -969,6 +979,7 @@ private struct MacVoiceprintPersonDetailSheet: View {
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
+        if s.sourceKind == "auto_claim" { return "自动认领" }
         if s.sourceKind == "auto_adapt" { return "自动优化" }
         if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return "录音" }
         if s.sourceDevice.contains("iphone") { return "iPhone" }
