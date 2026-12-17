@@ -49,6 +49,7 @@ DEFAULT_SPEECH_SETTINGS: dict[str, Any] = {
     "audio_retention_days": 30,
     "audio_max_gb": 10.0,
     "auto_enroll_from_confirm": True,
+    "auto_adapt_voiceprints": True,
 }
 
 
@@ -694,6 +695,8 @@ class MacAudioPipeline:
             updates["audio_max_gb"] = round(v, 2)
         if "auto_enroll_from_confirm" in patch:
             updates["auto_enroll_from_confirm"] = bool(patch["auto_enroll_from_confirm"])
+        if "auto_adapt_voiceprints" in patch:
+            updates["auto_adapt_voiceprints"] = bool(patch["auto_adapt_voiceprints"])
 
         if updates:
             with self.store.write():
@@ -1669,6 +1672,7 @@ class MacAudioPipeline:
         window_acoustic = aggregate_acoustic_tags(chunk_acoustics)
 
         # Commit spans into ContextStore.sources + record clusters + mark chunks done atomically
+        window_source_device = str(chunks[0]["source_kind"] or "watch") if chunks else "watch"
         try:
             sync_result = self._commit_window_to_source(
                 source_id=source_id,
@@ -1686,6 +1690,10 @@ class MacAudioPipeline:
                 duration_sec=float(resp.get("duration_sec") or 0.0),
                 elapsed_sec=elapsed,
                 window_acoustic=window_acoustic,
+                source_device=window_source_device,
+                auto_adapt_enabled=bool(settings.get("auto_adapt_voiceprints", True)),
+                lock_threshold=float(settings.get("speaker_lock_threshold", 0.56)),
+                lock_margin=float(settings.get("speaker_lock_margin", 0.08)),
             )
         except Exception as exc:
             logging.error("Failed committing transcribed window %s for %s: %s", window_id, source_id, exc)
@@ -1764,6 +1772,10 @@ class MacAudioPipeline:
         duration_sec: float,
         elapsed_sec: float,
         window_acoustic: dict[str, Any] | None = None,
+        source_device: str = "watch",
+        auto_adapt_enabled: bool = True,
+        lock_threshold: float = 0.56,
+        lock_margin: float = 0.08,
     ) -> dict[str, Any]:
         # Load existing source payload and merge new spans in chronological order
         row = self.db.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
@@ -1894,6 +1906,15 @@ class MacAudioPipeline:
         window_acoustic_json = json.dumps(window_acoustic, ensure_ascii=False) if window_acoustic else None
         with self.store.write():
             vp.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
+            vp.maybe_auto_adapt_from_window(
+                source_id,
+                resolved_speakers,
+                tag_span_ids,
+                source_device=source_device,
+                threshold=lock_threshold,
+                margin=lock_margin,
+                enabled=auto_adapt_enabled,
+            )
             self.db.execute(
                 """
                 UPDATE transcription_windows

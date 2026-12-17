@@ -30,6 +30,7 @@ CORE_TEST_FILES: tuple[str, ...] = (
     "Tests/AgentRuntime/test_transcript_ingestion.py",
     "Tests/AgentRuntime/test_dream_evidence.py",
     "Tests/AgentRuntime/test_acoustic_context.py",
+    "Tests/AgentRuntime/test_voiceprint_store.py",
     "Tests/AgentRuntime/test_webrtc.py",
     "Tests/AgentRuntime/test_relay_access.py",
     "Tests/AgentRuntime/test_momo_memory.py",

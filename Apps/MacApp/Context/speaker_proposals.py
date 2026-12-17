@@ -2,6 +2,7 @@
 import datetime
 import json
 import re
+import sqlite3
 import time
 import unicodedata
 
@@ -32,7 +33,19 @@ def _worth_asking(store, item):
         times = [s["recorded_at"] for s in spans if s.get("recorded_at")]
         if times:
             days.add(datetime.datetime.fromtimestamp(min(times)).date())
-    return len(days) >= 2
+    if len(days) >= 2:
+        return True
+    args = item.get("args") or {}
+    source_id = str(args.get("source_id") or "").strip()
+    span_ids = args.get("span_ids") or []
+    if source_id and span_ids:
+        try:
+            from voiceprint_store import VoiceprintStore
+
+            return VoiceprintStore(store).has_acoustic_cross_day_recurrence(source_id, span_ids, days)
+        except (ImportError, sqlite3.OperationalError):
+            return False
+    return False
 
 
 def _snapshot(store, source_id):

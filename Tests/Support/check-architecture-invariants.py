@@ -1814,6 +1814,8 @@ def main() -> int:
         "func requestRetranscribe(",
         "func dictateAudio(",
         "func rematchVoiceprints(",
+        "func claimUnclaimedGuest(",
+        "func dismissUnclaimedGuest(",
     ):
         idx = speech_client.find(fn_sig)
         check(idx != -1, f"SpeechBackendClient.swift: missing {fn_sig}")

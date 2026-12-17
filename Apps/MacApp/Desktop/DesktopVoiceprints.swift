@@ -19,6 +19,7 @@ private final class MacSampleClipDelegate: NSObject, AVAudioPlayerDelegate, @unc
 struct DesktopVoiceprintsAndSpeechView: View {
     @Bindable var model: DesktopModel
     @State private var profiles: [VoiceprintProfile] = []
+    @State private var unclaimedGuests: [VoiceprintUnclaimedGuest] = []
     @State private var txStatus: MacTranscriptionStatus?
     @State private var settings = MacSpeechSettings()
     @State private var hotwordsText = ""
@@ -30,6 +31,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
 
     @State private var showingNewProfileSheet = false
     @State private var editingProfile: VoiceprintProfile?
+    @State private var claimingGuest: VoiceprintUnclaimedGuest?
     @State private var playingProfileID: String?
     @State private var loadingProfileID: String?
     @State private var playGeneration: UInt64 = 0
@@ -44,6 +46,9 @@ struct DesktopVoiceprintsAndSpeechView: View {
     var body: some View {
         Form {
             peopleSection
+            if !unclaimedGuests.isEmpty {
+                unclaimedGuestsSection
+            }
             transcriptionSection
             advancedSection
         }
@@ -57,6 +62,16 @@ struct DesktopVoiceprintsAndSpeechView: View {
         }
         .sheet(item: $editingProfile) { profile in
             EditVoiceprintProfileSheet(model: model, profile: profile) {
+                Task { await reloadAll() }
+            }
+        }
+        .sheet(item: $claimingGuest) { guest in
+            ClaimUnclaimedGuestSheet(
+                model: model,
+                guest: guest,
+                profiles: sortedProfiles
+            ) { banner in
+                statusBanner = banner
                 Task { await reloadAll() }
             }
         }
@@ -170,6 +185,87 @@ struct DesktopVoiceprintsAndSpeechView: View {
             .fixedSize()
         }
         .padding(.vertical, 2)
+    }
+
+    // MARK: - 1b. Recurring Unclaimed Voices
+
+    private var unclaimedGuestsSection: some View {
+        Section("待认领的常见声音") {
+            ForEach(unclaimedGuests) { guest in
+                unclaimedGuestRow(guest)
+            }
+        }
+    }
+
+    private func unclaimedGuestRow(_ guest: VoiceprintUnclaimedGuest) -> some View {
+        let playKey = "guest:\(guest.id)"
+        let isActive = (playingProfileID == playKey || loadingProfileID == playKey)
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(MoMoPalette.ink.opacity(0.06))
+                .frame(width: 30, height: 30)
+                .overlay {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(guestSummaryTitle(guest))
+                        .font(.callout.weight(.medium))
+                    Text(String(format: "%.0fs", max(1, guest.totalCleanSeconds)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                if !guest.sampleExcerpt.isEmpty {
+                    Text("“\(guest.sampleExcerpt)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let clip = guest.previewClip {
+                Button {
+                    togglePlayGuestClip(guestID: guest.id, clip: clip)
+                } label: {
+                    Image(systemName: isActive ? "stop.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(isActive ? MoMoPalette.success : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(isActive ? "停止试听" : "试听声音")
+            }
+
+            Button("认领") {
+                stopPlayback()
+                claimingGuest = guest
+            }
+            .controlSize(.small)
+
+            Button {
+                Task { await dismissGuest(guest) }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("忽略这个声音")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func guestSummaryTitle(_ guest: VoiceprintUnclaimedGuest) -> String {
+        if guest.dayCount >= 2 {
+            return "\(guest.recordingCount) 段录音 · \(guest.dayCount) 天"
+        }
+        return "\(guest.recordingCount) 段录音"
     }
 
     // MARK: - 2. Transcription (Auto-saving, clean, zero jargon)
@@ -342,6 +438,14 @@ struct DesktopVoiceprintsAndSpeechView: View {
                         .frame(width: 32, alignment: .trailing)
                 }
 
+                Toggle("自动优化声纹", isOn: Binding(
+                    get: { settings.autoAdaptVoiceprints },
+                    set: { val in
+                        settings.autoAdaptVoiceprints = val
+                        Task { await saveSettings(silent: true) }
+                    }
+                ))
+
                 Picker("原音保留", selection: Binding(
                     get: { settings.audioRetentionDays },
                     set: { val in
@@ -382,10 +486,11 @@ struct DesktopVoiceprintsAndSpeechView: View {
         error = nil
         async let statusRefresh: SpeechBundleStatus? = model.speechHost.refreshStatusAsync()
         do {
-            async let p = model.voiceprintProfiles()
+            async let roster = model.voiceprintRoster(includeGuests: true)
             async let st = model.transcriptionStatus()
-            let (fetchedProfiles, fetchedStatus, _) = try await (p, st, statusRefresh)
-            profiles = fetchedProfiles
+            let (fetchedRoster, fetchedStatus, _) = try await (roster, st, statusRefresh)
+            profiles = fetchedRoster.profiles
+            unclaimedGuests = fetchedRoster.unclaimedGuests ?? []
             txStatus = fetchedStatus
             settings = fetchedStatus.settings
             hotwordsText = settings.customHotwords.joined(separator: ", ")
@@ -491,6 +596,60 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 loadingProfileID = nil
                 self.error = error.localizedDescription
             }
+        }
+    }
+
+    private func togglePlayGuestClip(guestID: String, clip: VoiceprintGuestPreviewClip) {
+        let playKey = "guest:\(guestID)"
+        if playingProfileID == playKey || loadingProfileID == playKey {
+            stopPlayback()
+            return
+        }
+        stopPlayback()
+        playGeneration &+= 1
+        let generation = playGeneration
+        loadingProfileID = playKey
+        playTask = Task {
+            do {
+                let data = try await model.fetchAudioClip(
+                    chunkIDString: clip.chunkId,
+                    startMicroseconds: clip.startUs,
+                    endMicroseconds: clip.endUs
+                )
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                let p = try await EnhancedPlaybackAudioRenderer.makeEnhancedAudioPlayer(fromRawData: data)
+                guard !Task.isCancelled, generation == playGeneration else { return }
+                clipDelegate.onFinish = {
+                    Task { @MainActor in
+                        if generation == playGeneration && playingProfileID == playKey {
+                            playingProfileID = nil
+                            clipPlayer = nil
+                        }
+                    }
+                }
+                p.delegate = clipDelegate
+                p.play()
+                clipPlayer = p
+                loadingProfileID = nil
+                playingProfileID = playKey
+            } catch is CancellationError {
+                return
+            } catch {
+                guard generation == playGeneration else { return }
+                loadingProfileID = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func dismissGuest(_ guest: VoiceprintUnclaimedGuest) async {
+        stopPlayback()
+        error = nil
+        do {
+            _ = try await model.dismissUnclaimedGuest(clusters: guest.clusters)
+            unclaimedGuests.removeAll { $0.id == guest.id }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -680,6 +839,7 @@ private struct EditVoiceprintProfileSheet: View {
     }
 
     private func friendlySource(_ s: VoiceprintSample) -> String {
+        if s.sourceKind == "auto_adapt" { return "自动优化" }
         if s.sourceKind == "transcript_bind" || s.sourceKind == "transcript_confirm" { return "录音" }
         if s.sourceDevice.contains("iphone") { return "iPhone" }
         if s.sourceDevice.contains("mac") { return "Mac" }
@@ -765,6 +925,136 @@ private struct EditVoiceprintProfileSheet: View {
             )
             onSaved()
             dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct ClaimUnclaimedGuestSheet: View {
+    let model: DesktopModel
+    let guest: VoiceprintUnclaimedGuest
+    let profiles: [VoiceprintProfile]
+    let onClaimed: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var isOwner = false
+    @State private var saving = false
+    @State private var error: String?
+    @FocusState private var nameFocused: Bool
+
+    private var hasOwner: Bool { profiles.contains(where: \.isOwner) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("认领声音").font(.headline)
+                if !guest.sampleExcerpt.isEmpty {
+                    Text("“\(guest.sampleExcerpt)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Form {
+                Section("新建人物") {
+                    TextField("姓名", text: $name)
+                        .focused($nameFocused)
+                    if !hasOwner {
+                        Toggle("这是我本人", isOn: $isOwner)
+                    }
+                }
+
+                if !profiles.isEmpty {
+                    Section("或合并到已有的人物") {
+                        ForEach(profiles) { profile in
+                            Button {
+                                Task { await claimInto(profile: profile) }
+                            } label: {
+                                HStack {
+                                    Text(profile.name)
+                                    if profile.isOwner {
+                                        Text("本人")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(MoMoPalette.success)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(MoMoPalette.successBackground, in: Capsule())
+                                    }
+                                    Spacer()
+                                    Text("合并")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(saving)
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            if let error {
+                Text(error).font(.caption).foregroundStyle(MoMoPalette.failure)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .disabled(saving)
+                Button("认领并记住声纹") { Task { await claimAsNew() } }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(saving || (!isOwner && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            }
+        }
+        .padding(18)
+        .frame(width: 380, height: profiles.isEmpty ? 250 : 360)
+        .onAppear { nameFocused = true }
+    }
+
+    private func claimAsNew() async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isOwner || !trimmed.isEmpty, !saving else { return }
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            let res = try await model.claimUnclaimedGuest(
+                clusters: guest.clusters,
+                targetName: trimmed.isEmpty && isOwner ? "我" : trimmed,
+                isOwner: isOwner,
+                enrollVoiceprint: true,
+                rematchHistory: true
+            )
+            let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
+            let banner = total > 0 ? "已认领「\(res.targetName)」· 更新 \(total) 处" : "已认领「\(res.targetName)」"
+            dismiss()
+            onClaimed(banner)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func claimInto(profile: VoiceprintProfile) async {
+        guard !saving else { return }
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            let res = try await model.claimUnclaimedGuest(
+                clusters: guest.clusters,
+                profileID: profile.id,
+                targetName: profile.name,
+                isOwner: profile.isOwner,
+                enrollVoiceprint: true,
+                rematchHistory: true
+            )
+            let total = res.updatedSpanCount + (res.rematch?.updatedSpans ?? 0)
+            let banner = total > 0 ? "已合并到「\(res.targetName)」· 更新 \(total) 处" : "已合并到「\(res.targetName)」"
+            dismiss()
+            onClaimed(banner)
         } catch {
             self.error = error.localizedDescription
         }
