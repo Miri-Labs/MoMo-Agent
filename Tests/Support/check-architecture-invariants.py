@@ -1795,15 +1795,15 @@ def main() -> int:
           "voiceprint_store.py: init_voiceprint_schema must cache schema-ready DB paths")
 
     # 3. No per-chunk os.fsync inside normal batch/single ingestion hot path
-    pipe = read("Apps/MacApp/Context/mac_audio_pipeline.py")
+    pipe = read("Apps/MacApp/Context/audio_pipeline.py")
     for fn_name in ("def ingest_audio_chunk(", "def ingest_audio_chunks_batch("):
         idx = pipe.find(fn_name)
-        check(idx != -1, f"mac_audio_pipeline.py: missing {fn_name}")
+        check(idx != -1, f"audio_pipeline.py: missing {fn_name}")
         if idx != -1:
             next_def = pipe.find("\n    def ", idx + len(fn_name))
             body = pipe[idx : next_def if next_def != -1 else len(pipe)]
             check("os.fsync(" not in body,
-                  f"mac_audio_pipeline.py: {fn_name} must not call os.fsync() on normal ingestion hot path")
+                  f"audio_pipeline.py: {fn_name} must not call os.fsync() on normal ingestion hot path")
 
     # 4. Idempotency-Key on idempotent audio/speech POST endpoints + bounded status timeouts
     speech_client = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SpeechBackendClient.swift")

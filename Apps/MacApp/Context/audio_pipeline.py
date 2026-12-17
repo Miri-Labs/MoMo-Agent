@@ -675,7 +675,7 @@ class MacSpeechBridgeClient:
         return self._call("POST", "/internal/v1/unload", {}, timeout=10.0)
 
 
-class MacAudioPipeline:
+class AudioPipeline:
     def __init__(self, context_store, data_dir: Path | None = None):
         self.store = context_store
         self.db = context_store.db

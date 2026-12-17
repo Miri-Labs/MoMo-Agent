@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from momo_memory import memory_home
 from context_store import Conflict, canonical, digest
-from mac_audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
+from audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
 import memory_review as review
 import transcript_ingestion as ingestion
 

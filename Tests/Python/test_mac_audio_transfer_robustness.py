@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "Apps/MacApp/Context"))
 
 from context_store import ContextStore
-from mac_audio_pipeline import MacAudioPipeline
+from audio_pipeline import AudioPipeline
 
 
 def _fake_wav(seed: bytes, length: int = 4096) -> bytes:
@@ -86,7 +86,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         self.ctx_dir = self.data_dir / "context"
         self.ctx_dir.mkdir(parents=True)
         self.store = ContextStore(self.ctx_dir)
-        self.pipeline = MacAudioPipeline(self.store, data_dir=self.data_dir)
+        self.pipeline = AudioPipeline(self.store, data_dir=self.data_dir)
 
     def tearDown(self):
         self.store.close()
@@ -113,7 +113,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
 
         now = time.time()
         for attempt in range(4):
-            with patch("mac_audio_pipeline.time.time", return_value=now), patch.object(
+            with patch("audio_pipeline.time.time", return_value=now), patch.object(
                 bridge, "transcribe_window", side_effect=urllib.error.HTTPError("local", 503, "unavailable", {}, None)
             ):
                 result = self.pipeline.process_next_batch(bridge, flush_immediately=True)
@@ -122,14 +122,14 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
                 self.assertIsNone(self.pipeline.process_next_batch(bridge, flush_immediately=True))
             if attempt == 0:
                 ingest(b"HEALTHY")
-                with patch("mac_audio_pipeline.time.time", return_value=now):
+                with patch("audio_pipeline.time.time", return_value=now):
                     self.assertEqual(self.pipeline.process_next_batch(bridge, flush_immediately=True)["status"], "done")
                 self.store.close()
                 self.store = ContextStore(self.ctx_dir)
-                self.pipeline = MacAudioPipeline(self.store, data_dir=self.data_dir)
+                self.pipeline = AudioPipeline(self.store, data_dir=self.data_dir)
                 self.pipeline.recover_interrupted()
             now = retry_at() + 1
-        with patch("mac_audio_pipeline.time.time", return_value=now):
+        with patch("audio_pipeline.time.time", return_value=now):
             self.assertEqual(self.pipeline.process_next_batch(bridge, flush_immediately=True)["status"], "done")
         self.assertEqual(retry_at(), 0)
 
@@ -240,7 +240,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         )
         legacy_store._audio_pipeline_schema_ready = False
         try:
-            pipe = MacAudioPipeline(legacy_store, data_dir=legacy_dir)
+            pipe = AudioPipeline(legacy_store, data_dir=legacy_dir)
             lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
             b1, b2 = _fake_wav(b"LEGACY_B_"), _fake_wav(b"LEGACY_A_")
             c2_id, c1_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -834,7 +834,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         def _worker(lane_name: str):
             st = ContextStore(self.ctx_dir)
             try:
-                pipe = MacAudioPipeline(st, data_dir=self.data_dir)
+                pipe = AudioPipeline(st, data_dir=self.data_dir)
                 while True:
                     r = pipe.process_next_transcription_window(bridge, lane=lane_name, flush_immediately=True)
                     if r is None:
@@ -867,7 +867,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
     def test_legacy_window_max_seconds_180_migrates_once_to_60(self):
         """Legacy databases with saved default window_max_seconds=180 migrate once to 60s short-KV,
         while explicit future user edits to 180 remain respected."""
-        from mac_audio_pipeline import init_audio_pipeline_schema
+        from audio_pipeline import init_audio_pipeline_schema
 
         with self.store.write():
             self.store.db.execute("DELETE FROM speech_settings WHERE key='_migrated_short_kv_window_v1'")

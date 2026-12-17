@@ -10,7 +10,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from device_telemetry import probe_mac_telemetry
-from mac_audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
+from audio_pipeline import aggregate_acoustic_tags, format_acoustic_cue, query_acoustic_chunks
 
 WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 

@@ -10,7 +10,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_store import ContextStore, canonical, read_day_start_hour
-from mac_audio_pipeline import format_acoustic_cue, parse_acoustic_tags_json
+from audio_pipeline import format_acoustic_cue, parse_acoustic_tags_json
 from momo_memory import memory_home
 from situational_context import read_situational_context
 from transcript_speakers import classify_transcript_span

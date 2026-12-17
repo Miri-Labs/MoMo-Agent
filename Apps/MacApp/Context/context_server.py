@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
-from mac_audio_pipeline import MacAudioPipeline, MacSpeechBridgeClient
+from audio_pipeline import AudioPipeline, MacSpeechBridgeClient
 from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
@@ -242,7 +242,7 @@ class ContextService:
                         or url.path.startswith("/v1/speech/")
                         or url.path.startswith("/v1/voiceprints/")
                     ):
-                        pipeline = MacAudioPipeline(store, data_dir=service.data)
+                        pipeline = AudioPipeline(store, data_dir=service.data)
 
                         if url.path == "/v1/audio/chunks" and self.command == "POST":
                             audio_bytes, meta = self._read_audio_payload()
@@ -660,7 +660,7 @@ class ContextService:
         try:
             store = ContextStore(self.directory)
             try:
-                MacAudioPipeline(store, data_dir=self.data).recover_interrupted()
+                AudioPipeline(store, data_dir=self.data).recover_interrupted()
             finally:
                 store.close()
         except Exception as exc:
@@ -700,7 +700,7 @@ class ContextService:
                 store = None
                 try:
                     store = ContextStore(self.directory)
-                    pipeline = MacAudioPipeline(store, data_dir=self.data)
+                    pipeline = AudioPipeline(store, data_dir=self.data)
                     settings = pipeline.read_settings()
                     pipeline.voiceprints.rematch_history(
                         profile_ids=pids,
@@ -786,7 +786,7 @@ class ContextService:
                 break
             store = ContextStore(self.directory)
             try:
-                pipeline = MacAudioPipeline(store, data_dir=self.data)
+                pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     stats = pipeline.process_pending_vad_batch(self.speech_bridge, limit=4, analyze_acoustic=False)
                     if stats["speech"] > 0:
@@ -811,7 +811,7 @@ class ContextService:
             store = ContextStore(self.directory)
             ran_any = False
             try:
-                pipeline = MacAudioPipeline(store, data_dir=self.data)
+                pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     res = pipeline.process_next_transcription_window(
                         self.speech_bridge,
@@ -838,7 +838,7 @@ class ContextService:
                 break
             store = ContextStore(self.directory)
             try:
-                pipeline = MacAudioPipeline(store, data_dir=self.data)
+                pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     if pipeline.has_ready_live_window():
                         self.audio_live_wake.set()
@@ -868,7 +868,7 @@ class ContextService:
                 break
             store = ContextStore(self.directory)
             try:
-                pipeline = MacAudioPipeline(store, data_dir=self.data)
+                pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     stats = pipeline.process_pending_acoustic_batch(self.speech_bridge, limit=4)
                     if stats["processed"] == 0 or stats["failed"] > 0:
