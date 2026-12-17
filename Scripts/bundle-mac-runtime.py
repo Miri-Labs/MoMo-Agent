@@ -36,7 +36,7 @@ EXCLUDED_HERMES_PLUGINS = {
     'platforms', 'hermes-achievements', 'kanban', 'google_meet',
     'teams_pipeline', 'video_gen', 'dashboard_auth', 'browser',
     'security-guidance', 'disk-cleanup', 'cron_providers',
-    'computer_use', 'context_engine', 'memory', 'image_gen',
+    'computer_use', 'context_engine', 'memory', 'image_gen', 'web',
 }
 RETIRED_ENTRY_POINTS = {'cli.py', 'run_agent.py', 'gateway/run.py', 'hermes_cli/main.py', 'uv.lock'}
 
@@ -311,12 +311,12 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
     # Verify relocation with no user site, no developer PATH, and no downloads.
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'PYTHONDONTWRITEBYTECODE': '1', 'UV_OFFLINE': '1'}
     run(target / 'python/bin/python3.14', '-I', '-B', '-c',
-        'import sys, ssl, sqlite3, aiohttp, aiortc, cryptography, openai, anthropic, mcp; '
+        'import sys, ssl, sqlite3, aiohttp, aiortc, cryptography, openai, anthropic, mcp, requests; '
         'sys.path.insert(0, sys.argv[1]); '
-        'from tools import web_tools; web_tools._ensure_web_plugins_loaded(); '
-        'assert web_tools._keyless_backend(), "Missing keyless web search provider in bundled runtime"; '
-        'print("Bundled Python + web_tools imports passed")',
-        str(target / 'Vendor/HermesAgent'), env=env)
+        'import web_search; '
+        'assert web_search.KEYLESS_VENDORS == ("parallel", "exa", "keenable"), web_search.KEYLESS_VENDORS; '
+        'print("Bundled Python + standalone web_search imports passed")',
+        str(target / 'Apps/MacApp/Runtime'), env=env)
     run(target / 'superagent/node_modules/.bin/dsh', '--version', env=env)
     run(target / 'node/bin/node', '-e',
         'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.close(); '

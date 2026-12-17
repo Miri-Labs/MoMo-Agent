@@ -83,7 +83,7 @@ class BundledRuntimeTests(unittest.TestCase):
             self.assertEqual(phases, ["ready"])
             self.assertFalse((data / "runtime/superagent").exists())
 
-    def test_bundle_copy_sources_preserves_hermes_web_plugins_and_excludes_top_level_web(self):
+    def test_bundle_copy_sources_ships_standalone_web_search_without_hermes_web_plugins(self):
         bundle_spec = importlib.util.spec_from_file_location(
             "bundle_mac_runtime", ROOT / "Scripts/bundle-mac-runtime.py"
         )
@@ -95,19 +95,18 @@ class BundledRuntimeTests(unittest.TestCase):
             stage.mkdir()
             bundle_mod.copy_sources(stage)
 
+            runtime_root = stage / "Apps/MacApp/Runtime"
             hermes_root = stage / "Vendor/HermesAgent"
-            # plugins/web must be bundled so tools.web_tools + keyless search providers work offline.
-            self.assertTrue((hermes_root / "plugins/web/__init__.py").is_file())
-            self.assertTrue((hermes_root / "plugins/web/firecrawl/provider.py").is_file())
-            self.assertTrue((hermes_root / "plugins/web/parallel/provider.py").is_file())
-            self.assertTrue((hermes_root / "plugins/web/keyless_mcp.py").is_file())
-            # Top-level unused directories and excluded plugins must still be omitted.
+            # MoMo's standalone web_search module must be bundled and self-contained.
+            self.assertTrue((runtime_root / "web_search.py").is_file())
+            # Unused top-level Hermes dirs and retired Hermes web plugins are omitted cleanly.
             self.assertFalse((hermes_root / "web").exists())
             self.assertFalse((hermes_root / "tests").exists())
             self.assertFalse((hermes_root / "scripts").exists())
             self.assertFalse((hermes_root / "plugins/browser").exists())
+            self.assertFalse((hermes_root / "plugins/web").exists())
 
-            # Importing tools.web_tools solely against the staged Vendor/HermesAgent must succeed.
+            # Importing standalone web_search WITHOUT Vendor/HermesAgent on sys.path must succeed.
             import subprocess
             import sys
             probe = subprocess.run(
@@ -118,11 +117,11 @@ class BundledRuntimeTests(unittest.TestCase):
                     "-c",
                     (
                         "import sys; sys.path.insert(0, sys.argv[1]); "
-                        "from tools import web_tools; "
-                        "web_tools._ensure_web_plugins_loaded(); "
-                        "assert web_tools._keyless_backend(), 'expected keyless backend'"
+                        "import web_search; "
+                        "assert web_search.KEYLESS_VENDORS == ('parallel', 'exa', 'keenable'); "
+                        "assert 'tools.web_tools' not in sys.modules"
                     ),
-                    str(hermes_root),
+                    str(runtime_root),
                 ],
                 env={"PATH": "/usr/bin:/bin", "HOME": tmp},
                 capture_output=True,

@@ -2093,73 +2093,21 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
     def test_round5_web_tools_thread_safety_zero_global_mutation(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
-        from types import ModuleType
         import momo_cli
+        import web_search
 
-        fake_keyless_provider = Mock()
-        fake_keyless_provider.name = "keyless-test"
-        fake_keyless_provider.supports_search.return_value = True
-        fake_keyless_provider.supports_extract.return_value = True
-
-        fake_search_only_provider = Mock()
-        fake_search_only_provider.name = "search-only"
-        fake_search_only_provider.supports_extract.return_value = False
-
-        def orig_get_search_backend() -> str:
-            return "openai-native"
-
-        def orig_get_extract_backend() -> str:
-            return "search-only"
-
-        def _memoized_search(provider, query, limit):
+        def _fake_search(query: str, *, limit: int = 6, env=None, **_kwargs):
             time.sleep(0.01)
             return {
                 "success": True,
                 "data": {"web": [{"title": f"Res {query}", "url": f"https://example.com/{query}", "description": "ok"}]},
             }
 
-        async def _extract_safe_urls(provider, safe_urls, fmt):
-            await asyncio.sleep(0.01)
-            return [{"url": u, "title": "Title", "content": f"Body for {u}", "error": None} for u in safe_urls]
-
-        async def _async_is_safe_url(url):
-            return True
-
-        fake_web_tools = ModuleType("tools.web_tools")
-        fake_web_tools._ensure_web_plugins_loaded = lambda: None
-        fake_web_tools._get_search_backend = orig_get_search_backend
-        fake_web_tools._get_extract_backend = orig_get_extract_backend
-        fake_web_tools._configured_backend = lambda key="backend": ""
-        fake_web_tools._keyless_backend = lambda: "keyless-test"
-        fake_web_tools._ddgs_package_importable = lambda: False
-        fake_web_tools.selection_exists = lambda key: False
-        fake_web_tools._strict_selection_error = lambda cap, backend: f"strict {cap} {backend}"
-        fake_web_tools._memoized_search = _memoized_search
-
-        fake_registry = ModuleType("agent.web_search_registry")
-        fake_registry.get_provider = lambda name: fake_keyless_provider if name == "keyless-test" else fake_search_only_provider
-        fake_registry.get_active_search_provider = lambda: fake_keyless_provider
-
-        fake_url_safety = ModuleType("tools.url_safety")
-        fake_url_safety.async_is_safe_url = _async_is_safe_url
-
-        fake_extract_mod = ModuleType("tools.web_tools_extract")
-        fake_extract_mod._validate_extract_urls = lambda urls: (list(urls), list(range(len(urls))), {}, None)
-        fake_extract_mod._resolve_extract_provider = lambda backend: (fake_keyless_provider, None)
-        fake_extract_mod._extract_safe_urls = _extract_safe_urls
-        fake_extract_mod._merge_in_order = lambda total, fixed, idx, urls, results: results
-        fake_extract_mod._result_entry = lambda url, err: {"url": url, "title": "", "content": "", "error": err}
-
-        fake_truncate_mod = ModuleType("tools.web_tools_truncate")
-        fake_truncate_mod._effective_char_limit = lambda lim: lim or 6000
-        fake_truncate_mod._truncate_results = lambda res, lim, dbg: None
-        fake_truncate_mod._trim_results = lambda res: res
-        fake_truncate_mod.convert_base64_images_to_links = lambda s: s
-
-        fake_tools_pkg = ModuleType("tools")
-        fake_tools_pkg.web_tools = fake_web_tools
-        fake_agent_pkg = ModuleType("agent")
-        fake_agent_pkg.web_search_registry = fake_registry
+        def _fake_extract(urls, *, char_limit: int = 6000, env=None, **_kwargs):
+            time.sleep(0.01)
+            return {
+                "results": [{"url": u, "title": "Title", "content": f"Body for {u}", "error": None} for u in urls]
+            }
 
         orig_stdout = sys.stdout
         orig_env = dict(os.environ)
@@ -2176,26 +2124,14 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 observed_stdout_mismatch.append(idx)
             return res
 
-        with patch.dict(
-            sys.modules,
-            {
-                "tools": fake_tools_pkg,
-                "tools.web_tools": fake_web_tools,
-                "tools.url_safety": fake_url_safety,
-                "tools.web_tools_extract": fake_extract_mod,
-                "tools.web_tools_truncate": fake_truncate_mod,
-                "agent": fake_agent_pkg,
-                "agent.web_search_registry": fake_registry,
-            },
-        ):
+        with patch.object(web_search, "host_web_search", side_effect=_fake_search), \
+                patch.object(web_search, "host_web_extract", side_effect=_fake_extract):
             with ThreadPoolExecutor(max_workers=8) as ex:
                 results = list(ex.map(_worker, range(8)))
 
         self.assertEqual(observed_stdout_mismatch, [])
         self.assertIs(sys.stdout, orig_stdout)
         self.assertEqual(dict(os.environ), orig_env)
-        self.assertIs(fake_web_tools._get_search_backend, orig_get_search_backend)
-        self.assertIs(fake_web_tools._get_extract_backend, orig_get_extract_backend)
         for idx, res in enumerate(results):
             if idx % 2 == 0:
                 self.assertTrue(res.get("success"), msg=res)
