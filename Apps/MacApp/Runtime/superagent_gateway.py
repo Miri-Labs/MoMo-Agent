@@ -1767,6 +1767,7 @@ class SuperAgentGateway:
         "INVALID_REPLAY_STATE",
         "INVALID_REQUEST",
         "MISSING_CREDENTIAL",
+        "MODEL_SWITCH_COMPACTION_FAILED",
         "MODEL_UNSUPPORTED",
         "NO_ADAPTER",
         "NO_CREDENTIAL_STORE",
@@ -1789,6 +1790,15 @@ class SuperAgentGateway:
         r"insufficient[_\s-]*quota|quota[_\s-]*exceeded|budget[_\s-]*exceeded|"
         r"billing[_\s-]*hard[_\s-]*limit|context[_\s-]*(?:length|window)[_\s-]*exceeded"
         r")\b",
+        re.IGNORECASE,
+    )
+
+    _CONTEXT_OVERFLOW_DETAIL_RE = re.compile(
+        r"context[_\s-]*(?:length|window)[_\s-]*(?:exceeded|limit|full|overflow)"
+        r"|maximum\s+context\s+length"
+        r"|exceeds?\s+(?:the\s+)?(?:model'?s?\s+)?context\s+(?:length|window)"
+        r"|prompt\s+is\s+too\s+long"
+        r"|too\s+many\s+tokens",
         re.IGNORECASE,
     )
 
@@ -1938,7 +1948,9 @@ class SuperAgentGateway:
         elif not detail and code and code != "UNKNOWN":
             detail = code
         suffix = f"（{detail}）" if detail else ""
-        if code == "CONTEXT_WINDOW_EXCEEDED" or re.search(r"context[_\s-]*(?:length|window)", detail, re.IGNORECASE):
+        if code == "MODEL_SWITCH_COMPACTION_FAILED":
+            return f"切换模型后压缩历史上下文失败，请重试或新开对话{suffix}。"
+        if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(detail):
             return f"当前上下文超出模型长度限制，请新开对话或精简内容后重试{suffix}。"
         if (
             status == 404
@@ -1993,7 +2005,9 @@ class SuperAgentGateway:
             status = orch_error.get("status")
             code = str(orch_error.get("code") or "").strip().upper()
             raw_msg = str(orch_error.get("message") or "")
-            if code == "CONTEXT_WINDOW_EXCEEDED" or re.search(r"context[_\s-]*(?:length|window)", raw_msg, re.IGNORECASE):
+            if code == "MODEL_SWITCH_COMPACTION_FAILED":
+                return "切换模型后压缩历史上下文失败，请重试或新开对话。"
+            if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(raw_msg):
                 return "当前上下文超出模型长度限制，请新开对话或精简内容后重试。"
             if (
                 status == 404

@@ -624,6 +624,11 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             patch_entries = json.loads((instance["state_dir"] / "momo-runtime.patch.yml").read_text(encoding="utf-8"))
             pi_ai_cfg = next(e for e in patch_entries if e["id"] == "llm-pi-ai")["config"]
             self.assertEqual(pi_ai_cfg["providers"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+            compaction_cfg = next(e for e in patch_entries if e["id"] == "compaction-basic")["config"]
+            self.assertEqual(
+                compaction_cfg,
+                {"summarizationProvider": "momo-custom", "summarizationModel": "deepseek-chat"},
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(
@@ -3847,6 +3852,29 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         None,
                     )
                 )
+
+                # 10. MODEL_SWITCH_COMPACTION_FAILED must fail fast (non-retryable) and must NOT be
+                # misclassified as a context-window overflow just because its hint mentions "larger context window".
+                switch_err = {
+                    "code": "MODEL_SWITCH_COMPACTION_FAILED",
+                    "status": None,
+                    "provider": "momo-custom",
+                    "message": (
+                        'Cannot switch to momo-custom/deepseek-v4-flash: context compaction failed: '
+                        'pi-ai provider "momo-custom" has no configured model "MiniMax-M3.1-Flash". '
+                        'The previous request model is preserved; retry or select a model with a larger context window.'
+                    ),
+                }
+                self.assertTrue(gateway._is_non_retryable_orchestrator_error(switch_err, None))
+                formatted_turn = gateway._format_orchestrator_turn_error(switch_err, None)
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_turn)
+                self.assertNotIn("超出模型长度限制", formatted_turn)
+                formatted_unaccepted = gateway._format_unaccepted_chat_failure_reply(
+                    {"intent": "chat"},
+                    orch_error=switch_err,
+                )
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_unaccepted)
+                self.assertNotIn("超出模型长度限制", formatted_unaccepted)
 
                 # Statusless token errors must name the active service and its recovery action.
                 cases = (
