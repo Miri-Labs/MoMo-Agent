@@ -82,6 +82,7 @@ final class DesktopModel {
     var selection = "chat"
     var managingConnection = false
     var managingModel = false
+    var managingSpeech = false
     var managingDiagnostics = false
     var isPairingDevice = false
     var isPrepared: Bool { connection != nil }

@@ -65,9 +65,9 @@ struct DesktopVoiceprintsAndSpeechView: View {
     // MARK: - 1. People (Clean management + playback; mic recording lives on iPhone)
 
     private var peopleSection: some View {
-        Section("人物") {
+        Section("人物声纹") {
             if sortedProfiles.isEmpty {
-                Label("在 iPhone 录下本人声音，或在转录中点击说话人", systemImage: "iphone")
+                Label("在 iPhone 录下本人声音，或在转录中点击说话人标注", systemImage: "iphone")
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(sortedProfiles) { profile in
@@ -175,7 +175,7 @@ struct DesktopVoiceprintsAndSpeechView: View {
     // MARK: - 2. Transcription (Auto-saving, clean, zero jargon)
 
     private var transcriptionSection: some View {
-        Section("转录") {
+        Section("本地转录") {
             if model.speechHost.hasMissingModels || model.speechHost.downloadState != .idle {
                 modelDownloadRow
             }
@@ -187,32 +187,44 @@ struct DesktopVoiceprintsAndSpeechView: View {
                     Task { await saveSettings(silent: true) }
                 }
             )) {
-                HStack(spacing: 6) {
-                    Text("自动转录")
-                    if let pending = txStatus?.queue.pending, pending > 0 {
-                        Text("处理中 · \(pending)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("自动转录新录音")
+                        if let pending = txStatus?.queue.pending, pending > 0 {
+                            Text("队列中 · \(pending)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    Text("手机或手表同步录音到 Mac 后自动在本地转为文字。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
             }
+            .toggleStyle(.switch)
+            .controlSize(.small)
 
-            Picker("语言", selection: Binding(
+            Picker("主要语言", selection: Binding(
                 get: { settings.languageHint },
                 set: { val in
                     settings.languageHint = val
                     Task { await saveSettings(silent: true) }
                 }
             )) {
-                Text("自动").tag("auto")
+                Text("自动识别").tag("auto")
                 Text("中文").tag("中文")
                 Text("English").tag("English")
                 Text("日本語").tag("日本語")
                 Text("한국어").tag("한국어")
             }
 
-            TextField("热词", text: $hotwordsText, prompt: Text("人名、专有名词，逗号分隔"))
-                .onSubmit { Task { await saveSettings(silent: false) } }
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("自定义热词", text: $hotwordsText, prompt: Text("人名、专有名词，逗号分隔"))
+                    .onSubmit { Task { await saveSettings(silent: false) } }
+                Text("帮助本地模型更准确地识别常见人名、项目与专有名词。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -281,9 +293,9 @@ struct DesktopVoiceprintsAndSpeechView: View {
             case .idle:
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("缺少 Mac CoreML 语音模型")
+                        Text("需下载本地语音模型")
                             .font(.callout.weight(.medium))
-                        Text("缺少：\(model.speechHost.missingModelNames.joined(separator: "、"))（约 \(Self.formatByteCount(model.speechHost.catalogTotalBytes))，下载后自动启用本地转录与声纹）")
+                        Text("约 \(Self.formatByteCount(model.speechHost.catalogTotalBytes))，下载后即可离线进行语音转录与说话人识别。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -294,13 +306,13 @@ struct DesktopVoiceprintsAndSpeechView: View {
                 }
             }
 
-            Picker("下载源", selection: Binding(
+            Picker("下载线路", selection: Binding(
                 get: { model.speechHost.downloadSource },
                 set: { next in model.speechHost.selectDownloadSource(next) }
             )) {
-                Text("自动（优先可用源）").tag(MacSpeechModelDownloadSource.automatic)
-                Text("国内镜像（魔搭 / hf-mirror）").tag(MacSpeechModelDownloadSource.chinaMirror)
-                Text("Hugging Face 官方").tag(MacSpeechModelDownloadSource.official)
+                Text("自动（优先最快线路）").tag(MacSpeechModelDownloadSource.automatic)
+                Text("国内加速线路").tag(MacSpeechModelDownloadSource.chinaMirror)
+                Text("官方直连").tag(MacSpeechModelDownloadSource.official)
             }
             .controlSize(.small)
         }
@@ -316,58 +328,102 @@ struct DesktopVoiceprintsAndSpeechView: View {
     private var advancedSection: some View {
         Section {
             DisclosureGroup("高级", isExpanded: $showAdvanced) {
-                HStack {
-                    Text("语音灵敏度")
-                    Spacer()
-                    Slider(value: $settings.vadThreshold, in: 0.15...0.85, step: 0.05) { editing in
-                        if !editing { Task { await saveSettings(silent: true) } }
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("原音保留时长", selection: Binding(
+                        get: { settings.audioRetentionDays },
+                        set: { val in
+                            settings.audioRetentionDays = val
+                            Task { await saveSettings(silent: true) }
+                        }
+                    )) {
+                        Text("7 天").tag(7)
+                        Text("30 天").tag(30)
+                        Text("90 天").tag(90)
+                        Text("1 年").tag(365)
+                        Text("永久").tag(0)
                     }
-                    .frame(width: 160)
-                    Text(String(format: "%.2f", settings.vadThreshold))
-                        .font(.caption.monospacedDigit())
+                    Text("到期后仅清理原始音频文件，转录文字与记忆永久保留。")
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                }
-
-                HStack {
-                    Text("声纹严格度")
-                    Spacer()
-                    Slider(value: $settings.speakerLockThreshold, in: 0.40...0.80, step: 0.02) { editing in
-                        if !editing { Task { await saveSettings(silent: true) } }
-                    }
-                    .frame(width: 160)
-                    Text(String(format: "%.2f", settings.speakerLockThreshold))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                }
-
-                Picker("原音保留", selection: Binding(
-                    get: { settings.audioRetentionDays },
-                    set: { val in
-                        settings.audioRetentionDays = val
-                        Task { await saveSettings(silent: true) }
-                    }
-                )) {
-                    Text("7 天").tag(7)
-                    Text("30 天").tag(30)
-                    Text("90 天").tag(90)
-                    Text("1 年").tag(365)
-                    Text("永久").tag(0)
                 }
 
                 if let st = txStatus?.storage {
-                    LabeledContent("原音缓存") {
+                    LabeledContent("当前原音占用") {
                         Text(String(format: "%.1f MB", st.totalMb))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                HStack(spacing: 10) {
-                    Button("重新匹配历史") { Task { await triggerRematch() } }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("人声判定阈值")
+                        Spacer()
+                        Text("\(String(format: "%.2f", settings.vadThreshold))（默认 0.45）")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Text("灵敏")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $settings.vadThreshold, in: 0.15...0.85, step: 0.05) { editing in
+                            if !editing { Task { await saveSettings(silent: true) } }
+                        }
+                        Text("抗噪")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("阈值越低越容易收进轻声说话；环境嘈杂常误录背景音时往右调高。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("声纹匹配严格度")
+                        Spacer()
+                        Text("\(String(format: "%.2f", settings.speakerLockThreshold))（默认 0.56）")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Text("宽松")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(value: $settings.speakerLockThreshold, in: 0.40...0.80, step: 0.02) { editing in
+                            if !editing { Task { await saveSettings(silent: true) } }
+                        }
+                        Text("严格")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("调高可减少认错人，但声音沙哑或距离较远时可能识别为未知说话人。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("重新识别历史录音")
+                        Text("按最新的人物声纹重新匹配过往转录中的说话人。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("重新识别") { Task { await triggerRematch() } }
                         .disabled(profiles.isEmpty || busyMessage != nil)
-                    Button("释放模型内存") {
+                }
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("释放语音模型内存")
+                        Text("立即回收本地模型内存；下次有新录音时自动重新加载，无需重新下载。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("释放") {
                         model.speechHost.unloadHeavyModels()
                         statusBanner = "已释放内存"
                     }
