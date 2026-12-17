@@ -2564,21 +2564,21 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
     def test_host_web_search_logs_and_surfaces_primary_error_when_fallback_fails(self) -> None:
         from unittest.mock import patch
         import momo_cli
+        import web_search
 
+        web_search.clear_search_cache()
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            with patch.dict(sys.modules, {"tools.web_tools": None}), \
-                    patch.object(
-                        momo_cli,
-                        "_stdlib_duckduckgo_search",
-                        return_value={"success": False, "data": {"web": []}, "error": "No web results returned"},
-                    ), \
-                    self.assertLogs("momo.cli", level="WARNING") as captured:
+            with patch.object(
+                web_search,
+                "_default_http_request",
+                side_effect=web_search.WebSearchError("upstream 503"),
+            ), self.assertLogs("momo.web_search", level="WARNING") as captured:
                 res = momo_cli.run_host_web_search(base, "test query", limit=4)
 
         self.assertFalse(res.get("success"))
-        self.assertIn("ModuleNotFoundError", str(res.get("error") or ""))
-        self.assertTrue(any("Host web search primary backend failed" in line for line in captured.output))
+        self.assertIn("upstream 503", str(res.get("error") or ""))
+        self.assertTrue(any("exhausted all providers" in line for line in captured.output))
 
 
 if __name__ == "__main__":
