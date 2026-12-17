@@ -131,7 +131,12 @@ TODO_PRIOR_AUTO_CANDIDATE_DAYS = 2
 _EPHEMERAL_DUE_RE = re.compile(r"^(?:今天|今日|今晚)(?:[\s·,，:：\-]*.*)?$")
 
 
-def logical_today_day(data_dir: Path | str, *, now: float | None = None) -> str:
+def logical_today_day(
+    data_dir: Path | str,
+    *,
+    now: float | None = None,
+    tz: _dt.tzinfo | None = None,
+) -> str:
     """Return the active Today edition date honoring the user's configured day_start_hour.
 
     Before day_start_hour (e.g. 01:30 when day_start_hour=8), the active Today day stays
@@ -139,7 +144,7 @@ def logical_today_day(data_dir: Path | str, *, now: float | None = None) -> str:
     todos into tomorrow or label them '昨日'.
     """
     ts = time.time() if now is None else float(now)
-    dt = _dt.datetime.fromtimestamp(ts)
+    dt = _dt.datetime.fromtimestamp(ts, tz) if tz is not None else _dt.datetime.fromtimestamp(ts)
     day_hour = 8
     with contextlib.suppress(Exception):
         from context_store import read_day_start_hour
