@@ -336,4 +336,167 @@ final class MoMoMacSpeechTests: XCTestCase {
         XCTAssertFalse(secondRunner === firstRunner)
         XCTAssertEqual(loadCalls.withLock { $0 }, 2)
     }
+
+    func testPriorityInferenceSchedulerOrdersDictateOverLiveOverBackfill() {
+        final class LockedLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ s: String) {
+                lock.lock()
+                items.append(s)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+
+        let scheduler = PriorityInferenceScheduler(label: "test.priority.scheduler")
+        let log = LockedLog()
+        let firstStarted = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let allDone = DispatchGroup()
+
+        allDone.enter()
+        scheduler.enqueue(priority: .backfill) {
+            log.append("in-flight")
+            firstStarted.signal()
+            _ = releaseFirst.wait(timeout: .now() + 5)
+            allDone.leave()
+        }
+        XCTAssertEqual(firstStarted.wait(timeout: .now() + 5), .success)
+
+        // While one backfill job is in flight, enqueue mixed priorities.
+        let queued: [(InferencePriority, String)] = [
+            (.backfill, "backfill-1"),
+            (.backfill, "backfill-2"),
+            (.live, "live-1"),
+            (.dictate, "dictate-1"),
+            (.live, "live-2"),
+        ]
+        for (prio, name) in queued {
+            allDone.enter()
+            scheduler.enqueue(priority: prio) {
+                log.append(name)
+                allDone.leave()
+            }
+        }
+
+        releaseFirst.signal()
+        XCTAssertEqual(allDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(
+            log.snapshot(),
+            ["in-flight", "dictate-1", "live-1", "live-2", "backfill-1", "backfill-2"]
+        )
+    }
+
+    func testVADEndpointDoesNotBlockBehindSlowAcousticRequest() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-vad-acoustic-decouple-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Seed minimal marker files so `audioSetAvailable` is true and `/internal/v1/acoustic` enters `audioSetLoader`.
+        let astRequired = [
+            "AudioSetAST/AudioSetAST.mlmodelc/weights/weight.bin",
+            "AudioSetAST/ast_config.json",
+            "AudioSetAST/audioset_labels.json",
+            "AudioSetAST/kaldi_mel_128x257.bin",
+            "AudioSetAST/hanning_window_400.bin",
+        ]
+        for rel in astRequired {
+            let fileURL = tmpDir.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("stub".utf8).write(to: fileURL)
+        }
+
+        // Write a tiny valid 1-second silent PCM WAV file.
+        let wavURL = tmpDir.appendingPathComponent("sample.wav")
+        try Self.writeSilentWav(to: wavURL, sampleRate: 16_000, samplesCount: 16_000)
+
+        let enteredAcoustic = DispatchSemaphore(value: 0)
+        let releaseAcoustic = DispatchSemaphore(value: 0)
+
+        let mgr = CoreMLBundleManager(
+            modelsRoot: tmpDir,
+            idleEvictionSeconds: 0,
+            audioSetLoader: { _ in
+                enteredAcoustic.signal()
+                _ = releaseAcoustic.wait(timeout: .now() + 10)
+                throw SpeechEngineError.inferenceFailed("simulated slow GPU AST")
+            }
+        )
+
+        let port = UInt16.random(in: 24000...29000)
+        let token = "decouple-test"
+        let server = MacSpeechHTTPServer(port: port, authToken: token, bundleManager: mgr)
+        try server.start()
+        defer {
+            releaseAcoustic.signal()
+            server.stop()
+        }
+
+        // Fire slow `/internal/v1/acoustic` request in background.
+        let acousticTask = Task {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/internal/v1/acoustic")!)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["audio_path": wavURL.path, "engine": "ast"])
+            _ = try? await URLSession.shared.data(for: req)
+        }
+
+        XCTAssertEqual(enteredAcoustic.wait(timeout: .now() + 5), .success, "Acoustic handler should have started")
+
+        // `/internal/v1/vad` with `analyze_acoustic: false` MUST complete immediately without waiting for `acousticQueue`!
+        let vadStart = Date()
+        var vadReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/internal/v1/vad")!)
+        vadReq.httpMethod = "POST"
+        vadReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        vadReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        vadReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "audio_path": wavURL.path,
+            "threshold": 0.45,
+            "analyze_acoustic": false,
+        ])
+        let (vadData, vadResp) = try await URLSession.shared.data(for: vadReq)
+        let vadElapsed = Date().timeIntervalSince(vadStart)
+        XCTAssertEqual((vadResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertLessThan(vadElapsed, 1.5, "VAD blocked behind slow acoustic request (\(vadElapsed)s)")
+        let vadObj = try XCTUnwrap(JSONSerialization.jsonObject(with: vadData) as? [String: Any])
+        XCTAssertNil(vadObj["acoustic"])
+
+        releaseAcoustic.signal()
+        _ = await acousticTask.result
+    }
+
+    private static func writeSilentWav(to url: URL, sampleRate: UInt32, samplesCount: Int) throws {
+        let dataBytes = UInt32(samplesCount * 2)
+        var data = Data()
+        data.append(contentsOf: "RIFF".utf8)
+        var chunkSize = (36 + dataBytes).littleEndian
+        data.append(Data(bytes: &chunkSize, count: 4))
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        var subchunk1 = UInt32(16).littleEndian
+        data.append(Data(bytes: &subchunk1, count: 4))
+        var audioFormat = UInt16(1).littleEndian
+        var numChannels = UInt16(1).littleEndian
+        var sr = sampleRate.littleEndian
+        var byteRate = (sampleRate * 2).littleEndian
+        var blockAlign = UInt16(2).littleEndian
+        var bitsPerSample = UInt16(16).littleEndian
+        data.append(Data(bytes: &audioFormat, count: 2))
+        data.append(Data(bytes: &numChannels, count: 2))
+        data.append(Data(bytes: &sr, count: 4))
+        data.append(Data(bytes: &byteRate, count: 4))
+        data.append(Data(bytes: &blockAlign, count: 2))
+        data.append(Data(bytes: &bitsPerSample, count: 2))
+        data.append(contentsOf: "data".utf8)
+        var subchunk2 = dataBytes.littleEndian
+        data.append(Data(bytes: &subchunk2, count: 4))
+        data.append(Data(count: Int(dataBytes)))
+        try data.write(to: url)
+    }
 }

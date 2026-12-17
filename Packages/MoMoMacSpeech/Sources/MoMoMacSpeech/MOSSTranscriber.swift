@@ -174,7 +174,8 @@ public final class MOSSTranscriber: @unchecked Sendable {
             samples: samples,
             hotwords: hotwords,
             languageHint: languageHint,
-            bisectDepth: allowBisectRetry ? 2 : 0,
+            bisectDepth: allowBisectRetry ? 1 : 0,
+            preSplitDepth: 3,
             cancelToken: cancelToken
         )
     }
@@ -184,6 +185,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
         hotwords: [String],
         languageHint: String?,
         bisectDepth: Int,
+        preSplitDepth: Int,
         cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
         if cancelToken?.isCancelled == true {
@@ -198,15 +200,18 @@ public final class MOSSTranscriber: @unchecked Sendable {
         }
 
         let dur = Double(samples.count) / Double(config.sampleRate)
-        // Ensure prompt + reasonable decode headroom fits inside maxKvLen.
-        // At 12.5 audio tokens/sec + time markers (~13 tok/sec), 180s = ~2350 prompt tokens, leaving ~1740 decode tokens.
-        let maxSinglePassSec = max(30.0, Double(config.maxKvLen - 1200) / 13.5)
-        if dur > maxSinglePassSec && bisectDepth > 0 {
+        // Dense multi-speaker Chinese audio > 120s routinely exceeds 4096 KV tokens (~2400 prompt + ~1700 decode),
+        // burning ~30s before discarding and bisecting. Pre-split > 120s clips at quiet midpoints upfront
+        // without consuming the 1-level error-retry budget, while keeping <= 120s clips single-pass.
+        let kvSinglePassSec = max(30.0, Double(config.maxKvLen - 1200) / 13.5)
+        let maxSinglePassSec = min(120.0, kvSinglePassSec)
+        if dur > maxSinglePassSec && preSplitDepth > 0 {
             return try transcribeBisected(
                 samples: samples,
                 hotwords: hotwords,
                 languageHint: languageHint,
-                remainingDepth: bisectDepth - 1,
+                remainingDepth: bisectDepth,
+                remainingPreSplitDepth: preSplitDepth - 1,
                 cancelToken: cancelToken
             )
         }
@@ -220,17 +225,17 @@ public final class MOSSTranscriber: @unchecked Sendable {
         if cancelToken?.isCancelled == true {
             throw SpeechEngineError.cancelled
         }
-        // Avoid recursive 7x bisection storms when a single <=65s noise/cough chunk produces only empty tags.
+        // Avoid recursive bisection storms when a single <=65s noise/cough chunk produces only empty tags.
         if emptyTagLoop && first.segments.isEmpty && dur <= 65.0 {
             return first
         }
         if bisectDepth > 0 && dur >= 25.0 && (first.possiblyTruncated || detectRepetitionAnomaly(first.rawText, segments: first.segments)) {
-            let nextDepth = emptyTagLoop ? min(bisectDepth - 1, 1) : (bisectDepth - 1)
             return try transcribeBisected(
                 samples: samples,
                 hotwords: hotwords,
                 languageHint: languageHint,
-                remainingDepth: nextDepth,
+                remainingDepth: bisectDepth - 1,
+                remainingPreSplitDepth: 0,
                 cancelToken: cancelToken
             )
         }
@@ -428,6 +433,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
         hotwords: [String],
         languageHint: String?,
         remainingDepth: Int,
+        remainingPreSplitDepth: Int,
         cancelToken: CancellationToken?
     ) throws -> MOSSTranscriptionResult {
         if cancelToken?.isCancelled == true {
@@ -443,6 +449,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             hotwords: hotwords,
             languageHint: languageHint,
             bisectDepth: remainingDepth,
+            preSplitDepth: remainingPreSplitDepth,
             cancelToken: cancelToken
         )
         let right = try transcribeInternal(
@@ -450,6 +457,7 @@ public final class MOSSTranscriber: @unchecked Sendable {
             hotwords: hotwords,
             languageHint: languageHint,
             bisectDepth: remainingDepth,
+            preSplitDepth: remainingPreSplitDepth,
             cancelToken: cancelToken
         )
 

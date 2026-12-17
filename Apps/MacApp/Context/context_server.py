@@ -59,6 +59,10 @@ class ContextService:
         self.illustration_wake = threading.Event()
         self.illustration_manual = threading.Event()
         self.audio_wake = threading.Event()
+        self.audio_vad_wake = threading.Event()
+        self.audio_live_wake = threading.Event()
+        self.audio_backfill_wake = threading.Event()
+        self.audio_acoustic_wake = threading.Event()
         self.next_dispatch = time.monotonic() + 60
         base_port = int(connection.get("port") or (urllib.parse.urlsplit(connection["data_url"]).port - 1))
         speech_url = os.environ.get("MOMO_SPEECH_URL") or f"http://127.0.0.1:{base_port + 4}"
@@ -243,13 +247,13 @@ class ContextService:
                         if url.path == "/v1/audio/chunks" and self.command == "POST":
                             audio_bytes, meta = self._read_audio_payload()
                             result = pipeline.ingest_audio_chunk(meta=meta, audio_bytes=audio_bytes)
-                            service.audio_wake.set()
+                            service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                             self.respond(200, result); return
                         if url.path == "/v1/audio/chunks/batch" and self.command == "POST":
                             items = self._read_audio_batch_payload()
                             result = pipeline.ingest_audio_chunks_batch(items)
                             if any(r.get("accepted") for r in result.get("results") or []):
-                                service.audio_wake.set()
+                                service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                             self.respond(200, result); return
                         if url.path == "/v1/audio/chunks" and self.command == "GET":
                             sid = query.get("source_id", [""])[0]
@@ -293,7 +297,7 @@ class ContextService:
                                 body["source_id"],
                                 only_failed=bool(body.get("only_failed", False)),
                             )
-                            service.audio_wake.set()
+                            service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                             self.respond(200, result); return
 
                         if url.path == "/v1/speech/settings":
@@ -303,7 +307,7 @@ class ContextService:
                                 body = json.loads(self._read_body_bytes(65_536) or b"{}")
                                 result = pipeline.update_settings(body)
                                 if not result.get("paused"):
-                                    service.audio_wake.set()
+                                    service.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
                                 self.respond(200, result); return
                         if url.path == "/v1/speech/dictate" and self.command == "POST":
                             audio_bytes, meta = self._read_audio_payload()
@@ -645,7 +649,10 @@ class ContextService:
         self.threads = [threading.Thread(target=self.server.serve_forever, daemon=True, name="momo-sync"),
                         threading.Thread(target=self.dispatch, daemon=True, name="momo-transcript-dispatch"),
                         threading.Thread(target=self.dispatch_summaries, daemon=True, name="momo-summary-dispatch"),
-                        threading.Thread(target=self.dispatch_audio_transcription, daemon=True, name="momo-audio-transcription")]
+                        threading.Thread(target=self.dispatch_audio_vad, daemon=True, name="momo-audio-vad"),
+                        threading.Thread(target=self.dispatch_audio_live_transcription, daemon=True, name="momo-audio-asr-live"),
+                        threading.Thread(target=self.dispatch_audio_backfill_transcription, daemon=True, name="momo-audio-asr-backfill"),
+                        threading.Thread(target=self.dispatch_audio_acoustic, daemon=True, name="momo-audio-acoustic")]
         self.threads.append(threading.Thread(target=self.dispatch_illustrations, daemon=True, name='momo-life-illustrations'))
         self.threads.append(threading.Thread(target=self.dispatch_connectors, daemon=True, name="momo-connector-sync"))
 
@@ -737,13 +744,23 @@ class ContextService:
             except Exception as exc:
                 logging.warning("MoMo connector sync failed: %s", type(exc).__name__)
 
+    def wake_audio_pipeline(self, *, vad: bool = True, asr: bool = True, acoustic: bool = False) -> None:
+        self.audio_wake.set()
+        if vad:
+            self.audio_vad_wake.set()
+        if asr:
+            self.audio_live_wake.set()
+            self.audio_backfill_wake.set()
+        if acoustic:
+            self.audio_acoustic_wake.set()
+
     def close(self):
         _EMAIL_OAUTH.stop()
         _FEISHU_OAUTH.stop()
         self.stopped.set()
         self._connector_wake.set()
         self.illustration_wake.set()
-        self.audio_wake.set()
+        self.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
         if self.threads[0].is_alive():
             self.server.shutdown()
         self.server.server_close()
@@ -751,29 +768,86 @@ class ContextService:
             if thread.ident is not None:
                 thread.join(timeout=6)
 
-    def dispatch_audio_transcription(self):
-        """Background single-pass CoreML transcription worker (Silero VAD -> MOSS -> ReDimNet2+ -> ContextStore)."""
-        last_prune = 0.0
+    def _notify_audio_source_committed(self, source_id: str, _sync_res: dict) -> None:
+        try:
+            self.request("/momo/v1/proactive/ingest", {"origin": "mac_audio_transcription", "source_id": source_id})
+        except Exception:
+            pass
+        self.illustration_wake.set()
+        self.next_dispatch = 0
+        self.notify_domain_changed("transcripts")
+
+    def dispatch_audio_vad(self):
+        """Dedicated CPU Silero VAD thread (~0.13s/min, newest-first) feeding ASR & acoustic queues immediately."""
         while not self.stopped.is_set():
-            self.audio_wake.wait(4.0)
-            self.audio_wake.clear()
+            self.audio_vad_wake.wait(4.0)
+            self.audio_vad_wake.clear()
             if self.stopped.is_set():
                 break
             store = ContextStore(self.directory)
             try:
                 pipeline = MacAudioPipeline(store, data_dir=self.data)
-
-                def _notify_ingest(source_id, _sync_res):
-                    try:
-                        self.request("/momo/v1/proactive/ingest", {"origin": "mac_audio_transcription", "source_id": source_id})
-                    except Exception:
-                        pass
-                    self.illustration_wake.set()
-                    self.next_dispatch = 0
-                    self.notify_domain_changed("transcripts")
-
                 while not self.stopped.is_set():
-                    res = pipeline.process_next_batch(self.speech_bridge, on_source_committed=_notify_ingest)
+                    stats = pipeline.process_pending_vad_batch(self.speech_bridge, limit=4, analyze_acoustic=False)
+                    if stats["speech"] > 0:
+                        self.audio_live_wake.set()
+                        self.audio_backfill_wake.set()
+                    if stats["speech"] > 0 or stats["silent"] > 0:
+                        self.audio_acoustic_wake.set()
+                    if stats["processed"] == 0:
+                        break
+            except Exception as error:
+                logging.error("MoMo audio VAD dispatch failed: %s: %s", type(error).__name__, error)
+            finally:
+                store.close()
+
+    def dispatch_audio_live_transcription(self):
+        """Dedicated Live-Lane ASR thread (fresh speech <= 10 min, fast 60s short-KV windows)."""
+        while not self.stopped.is_set():
+            self.audio_live_wake.wait(2.0)
+            self.audio_live_wake.clear()
+            if self.stopped.is_set():
+                break
+            store = ContextStore(self.directory)
+            ran_any = False
+            try:
+                pipeline = MacAudioPipeline(store, data_dir=self.data)
+                while not self.stopped.is_set():
+                    res = pipeline.process_next_transcription_window(
+                        self.speech_bridge,
+                        lane="live",
+                        on_source_committed=self._notify_audio_source_committed,
+                    )
+                    if res is None:
+                        break
+                    ran_any = True
+            except Exception as error:
+                logging.error("MoMo audio live ASR dispatch failed: %s: %s", type(error).__name__, error)
+            finally:
+                store.close()
+                if ran_any and not self.stopped.is_set():
+                    self.audio_backfill_wake.set()
+
+    def dispatch_audio_backfill_transcription(self):
+        """Dedicated Backfill-Lane ASR thread (newest historical session first; yields immediately to Live Lane)."""
+        last_prune = 0.0
+        while not self.stopped.is_set():
+            self.audio_backfill_wake.wait(4.0)
+            self.audio_backfill_wake.clear()
+            if self.stopped.is_set():
+                break
+            store = ContextStore(self.directory)
+            try:
+                pipeline = MacAudioPipeline(store, data_dir=self.data)
+                while not self.stopped.is_set():
+                    if pipeline.has_ready_live_window():
+                        self.audio_live_wake.set()
+                        break
+                    res = pipeline.process_next_transcription_window(
+                        self.speech_bridge,
+                        lane="backfill",
+                        on_source_committed=self._notify_audio_source_committed,
+                    )
                     if res is None:
                         break
                 now = time.monotonic()
@@ -781,7 +855,26 @@ class ContextService:
                     pipeline.prune_expired_audio()
                     last_prune = now
             except Exception as error:
-                logging.error("MoMo Mac audio transcription dispatch failed: %s: %s", type(error).__name__, error)
+                logging.error("MoMo audio backfill ASR dispatch failed: %s: %s", type(error).__name__, error)
+            finally:
+                store.close()
+
+    def dispatch_audio_acoustic(self):
+        """Dedicated low-priority Metal GPU acoustic tagging thread; never blocks VAD or ASR."""
+        while not self.stopped.is_set():
+            self.audio_acoustic_wake.wait(6.0)
+            self.audio_acoustic_wake.clear()
+            if self.stopped.is_set():
+                break
+            store = ContextStore(self.directory)
+            try:
+                pipeline = MacAudioPipeline(store, data_dir=self.data)
+                while not self.stopped.is_set():
+                    stats = pipeline.process_pending_acoustic_batch(self.speech_bridge, limit=4)
+                    if stats["processed"] == 0 or stats["failed"] > 0:
+                        break
+            except Exception as error:
+                logging.error("MoMo audio acoustic dispatch failed: %s: %s", type(error).__name__, error)
             finally:
                 store.close()
 

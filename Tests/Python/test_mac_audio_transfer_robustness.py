@@ -389,6 +389,8 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
 
         lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         source_id = f"{lib_id}/{sess_id}"
+        # Explicit 180s window so all three 60s chunks batch into one window on pass 1.
+        self.pipeline.update_settings({"window_max_seconds": 180})
         c1, c2, c3 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         for idx, cid in enumerate((c1, c2, c3)):
             wav = _fake_wav(f"ISO_{idx}_".encode())
@@ -632,6 +634,256 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         res_30 = self.pipeline.prune_expired_audio()
         self.assertEqual(res_30["deleted_files"], 1)
         self.assertFalse(audio_file.is_file())
+
+    def test_decoupled_vad_acoustic_and_dual_lane_session_scheduling(self):
+        """VAD runs newest-first without acoustic blocking; Live Lane beats Backfill on the same
+        single-day source_id; Backfill picks newest session first and runs ASC within each session;
+        async GPU acoustic tagging enriches committed sources without creating duplicate jobs."""
+        lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        source_id = f"{lib_id}/{sess_id}"
+        now = time.time()
+
+        # Single day-long source_id containing:
+        # - Session A (morning, 4h ago): a1, a2
+        # - Session B (afternoon, 1h ago): b1, b2
+        # - Live speech (2 min ago): l1 (speech), l2 (silent ambient)
+        chunks_spec = [
+            ("a1", now - 4 * 3600, True),
+            ("a2", now - 4 * 3600 + 60.0, True),
+            ("b1", now - 3600, True),
+            ("b2", now - 3600 + 60.0, True),
+            ("l1", now - 120.0, True),
+            ("l2", now - 60.0, False),
+        ]
+        cid_by_name: dict[str, str] = {}
+        name_by_path: dict[str, str] = {}
+        for idx, (name, rec_at, _has_speech) in enumerate(chunks_spec):
+            cid = f"{sess_id}:{name}"
+            cid_by_name[name] = cid
+            wav = _fake_wav(f"LANE_{name}_".encode())
+            self.pipeline.ingest_audio_chunk(
+                meta={
+                    "chunk_id": cid,
+                    "library_id": lib_id,
+                    "session_id": sess_id,
+                    "device_id": dev_id,
+                    "chunk_seq": idx,
+                    "recorded_at": rec_at,
+                    "duration_sec": 60.0,
+                    "codec": "wav",
+                    "sha256": hashlib.sha256(wav).hexdigest(),
+                },
+                audio_bytes=wav,
+            )
+            rel = self.store.db.execute("SELECT relative_path FROM audio_chunks WHERE chunk_id=?", (cid,)).fetchone()["relative_path"]
+            name_by_path[str(self.store.directory / rel)] = name
+
+        vad_order: list[tuple[str, bool]] = []
+        tx_order: list[tuple[list[str], str | None]] = []
+        acoustic_order: list[str] = []
+        speech_map = {name: sp for name, _, sp in chunks_spec}
+
+        class DecoupledBridge:
+            def vad(self, audio_path: str, threshold: float = 0.45, *, analyze_acoustic: bool = True):
+                nm = name_by_path[audio_path]
+                vad_order.append((nm, analyze_acoustic))
+                sp = speech_map[nm]
+                return {
+                    "has_speech": sp,
+                    "speech_seconds": 25.0 if sp else 0.0,
+                    "intervals": [[1.0, 26.0]] if sp else [],
+                    "duration_sec": 60.0,
+                }
+
+            def acoustic(self, audio_path: str, *, engine: str = "auto"):
+                nm = name_by_path[audio_path]
+                acoustic_order.append(nm)
+                hint = "键盘敲击(办公)" if nm == "l2" else "室内对话"
+                return {
+                    "engine": "ast_coreml",
+                    "duration_sec": 60.0,
+                    "total_windows": 10,
+                    "speech_ratio": 0.0 if nm == "l2" else 0.8,
+                    "music_ratio": 0.0,
+                    "bgm_dominant": False,
+                    "media_likely": False,
+                    "tags": [{"label": "typing_computer_keyboard" if nm == "l2" else "speech", "window_ratio": 0.5, "consecutive_windows": 3, "hit_windows": 5, "mean_confidence": 0.6, "peak_confidence": 0.8}],
+                    "scene_hints": [hint],
+                }
+
+            def transcribe_window(self, audio_paths: list[str], *, lane: str | None = None, **_kwargs):
+                names = [name_by_path[p] for p in audio_paths]
+                tx_order.append((names, lane))
+                return {
+                    "segments": [{"start_sec": 1.0, "end_sec": 5.0, "speaker_tag": "S01", "text": f"内容_{'_'.join(names)}"}],
+                    "speaker_embeddings": [],
+                    "raw_text": f"[1.0][S01]内容_{'_'.join(names)}[5.0]",
+                    "duration_sec": 60.0 * len(audio_paths),
+                }
+
+        bridge = DecoupledBridge()
+
+        # 1. Decoupled VAD drains newest-first with analyze_acoustic=False
+        vad_stats = self.pipeline.process_pending_vad_batch(bridge, limit=12, analyze_acoustic=False)
+        self.assertEqual(vad_stats, {"processed": 6, "speech": 5, "silent": 1, "failed": 0})
+        self.assertEqual([nm for nm, _ in vad_order], ["l2", "l1", "b2", "b1", "a2", "a1"])
+        self.assertTrue(all(ac is False for _, ac in vad_order))
+        self.assertEqual(acoustic_order, [])
+
+        # 2. ASR drains in exact Dual-Lane order: Live (l1) -> Backfill newest session ASC (b1, b2) -> older session ASC (a1, a2)
+        results = []
+        while True:
+            r = self.pipeline.process_next_transcription_window(bridge, lane="any", flush_immediately=True)
+            if r is None:
+                break
+            results.append(r)
+        self.assertEqual(len(results), 5)
+        self.assertEqual(
+            tx_order,
+            [
+                (["l1"], "live"),
+                (["b1"], "backfill"),
+                (["b2"], "backfill"),
+                (["a1"], "backfill"),
+                (["a2"], "backfill"),
+            ],
+        )
+
+        # Record job count and source revision before async acoustic tagging
+        jobs_before = self.store.db.execute("SELECT COUNT(*) FROM jobs WHERE source_id=?", (source_id,)).fetchone()[0]
+        rev_before = self.store.db.execute("SELECT revision FROM sources WHERE id=?", (source_id,)).fetchone()[0]
+
+        # 3. Decoupled acoustic tagging runs newest-first on both speech and silent chunks & backfills source metadata
+        ac_stats = self.pipeline.process_pending_acoustic_batch(bridge, limit=12)
+        self.assertEqual(ac_stats, {"processed": 6, "tagged": 6, "skipped": 0, "failed": 0})
+        self.assertEqual(acoustic_order, ["l2", "l1", "b2", "b1", "a2", "a1"])
+
+        jobs_after = self.store.db.execute("SELECT COUNT(*) FROM jobs WHERE source_id=?", (source_id,)).fetchone()[0]
+        rev_after = self.store.db.execute("SELECT revision FROM sources WHERE id=?", (source_id,)).fetchone()[0]
+        self.assertEqual(jobs_after, jobs_before, "Async acoustic metadata refresh must not spawn duplicate analysis jobs")
+        self.assertEqual(rev_after, rev_before, "Async acoustic metadata refresh must preserve source revision")
+
+        read_doc = self.store.read_source(source_id)
+        self.assertIn("acoustic_tags", read_doc)
+        self.assertIn("键盘敲击(办公)", read_doc["acoustic_tags"]["scene_hints"])
+
+    def test_concurrent_live_and_backfill_workers_commit_same_source_without_losing_spans(self):
+        """Two ASR threads (Live + Backfill) transcribing different windows of the SAME source_id
+        concurrently must never double-claim chunks or overwrite each other's spans."""
+        import threading
+
+        lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        source_id = f"{lib_id}/{sess_id}"
+        now = time.time()
+
+        chunk_specs = [
+            ("bf1", now - 3600.0),
+            ("bf2", now - 3540.0),
+            ("live1", now - 120.0),
+            ("live2", now - 60.0),
+        ]
+        name_by_path: dict[str, str] = {}
+        for idx, (name, rec_at) in enumerate(chunk_specs):
+            cid = f"{sess_id}:{name}"
+            wav = _fake_wav(f"CONC_{name}_".encode())
+            self.pipeline.ingest_audio_chunk(
+                meta={
+                    "chunk_id": cid,
+                    "library_id": lib_id,
+                    "session_id": sess_id,
+                    "device_id": dev_id,
+                    "chunk_seq": idx,
+                    "recorded_at": rec_at,
+                    "duration_sec": 60.0,
+                    "codec": "wav",
+                    "sha256": hashlib.sha256(wav).hexdigest(),
+                },
+                audio_bytes=wav,
+            )
+            rel = self.store.db.execute("SELECT relative_path FROM audio_chunks WHERE chunk_id=?", (cid,)).fetchone()["relative_path"]
+            name_by_path[str(self.store.directory / rel)] = name
+        with self.store.write():
+            self.store.db.execute("UPDATE audio_chunks SET vad_status='speech', speech_seconds=30.0")
+
+        seen_lock = threading.Lock()
+        seen_names: list[str] = []
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        class ConcurrentBridge:
+            def transcribe_window(self, audio_paths: list[str], *, lane: str | None = None, **_kwargs):
+                nm = name_by_path[audio_paths[0]]
+                with seen_lock:
+                    seen_names.append(nm)
+                # Force the first window of Live and Backfill to overlap right before commit!
+                if nm in ("bf1", "live1"):
+                    try:
+                        barrier.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                time.sleep(0.02)
+                return {
+                    "segments": [{"start_sec": 2.0, "end_sec": 8.0, "speaker_tag": "S01", "text": f"句子_{nm}"}],
+                    "speaker_embeddings": [],
+                    "raw_text": f"[2.0][S01]句子_{nm}[8.0]",
+                    "duration_sec": 60.0,
+                }
+
+        bridge = ConcurrentBridge()
+        errors: list[Exception] = []
+
+        def _worker(lane_name: str):
+            st = ContextStore(self.ctx_dir)
+            try:
+                pipe = MacAudioPipeline(st, data_dir=self.data_dir)
+                while True:
+                    r = pipe.process_next_transcription_window(bridge, lane=lane_name, flush_immediately=True)
+                    if r is None:
+                        break
+                    if r.get("status") != "done":
+                        raise AssertionError(f"Unexpected window result in {lane_name}: {r}")
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                st.close()
+
+        t_live = threading.Thread(target=_worker, args=("live",))
+        t_bf = threading.Thread(target=_worker, args=("backfill",))
+        t_live.start()
+        t_bf.start()
+        t_live.join(timeout=10)
+        t_bf.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(seen_names), ["bf1", "bf2", "live1", "live2"])
+
+        payload = json.loads(self.store.db.execute("SELECT payload FROM sources WHERE id=?", (source_id,)).fetchone()["payload"])
+        texts = [sp["text"] for sp in payload["spans"]]
+        for name, _ in chunk_specs:
+            self.assertTrue(any(f"句子_{name}" in t for t in texts), f"Missing span for {name} in {texts}")
+        # Spans must remain strictly chronologically sorted
+        rec_times = [float(sp["recorded_at"]) for sp in payload["spans"]]
+        self.assertEqual(rec_times, sorted(rec_times))
+
+    def test_legacy_window_max_seconds_180_migrates_once_to_60(self):
+        """Legacy databases with saved default window_max_seconds=180 migrate once to 60s short-KV,
+        while explicit future user edits to 180 remain respected."""
+        from mac_audio_pipeline import init_audio_pipeline_schema
+
+        with self.store.write():
+            self.store.db.execute("DELETE FROM speech_settings WHERE key='_migrated_short_kv_window_v1'")
+            self.store.db.execute(
+                "INSERT INTO speech_settings(key, value, updated_at) VALUES('window_max_seconds', '180', 1) "
+                "ON CONFLICT(key) DO UPDATE SET value='180'"
+            )
+        init_audio_pipeline_schema(self.store.db)
+        settings = self.pipeline.read_settings()
+        self.assertEqual(settings["window_max_seconds"], 60)
+        self.assertNotIn("_migrated_short_kv_window_v1", settings)
+
+        # Subsequent explicit user override to 180 must survive future schema init calls.
+        self.pipeline.update_settings({"window_max_seconds": 180})
+        init_audio_pipeline_schema(self.store.db)
+        self.assertEqual(self.pipeline.read_settings()["window_max_seconds"], 180)
 
 
 if __name__ == "__main__":

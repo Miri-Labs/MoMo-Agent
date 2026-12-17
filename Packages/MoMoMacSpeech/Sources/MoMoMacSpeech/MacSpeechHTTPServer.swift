@@ -16,7 +16,9 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
 
     private let listenerQueue = DispatchQueue(label: "com.momoagent.macspeech.http", qos: .userInitiated)
     private let vadQueue = DispatchQueue(label: "com.momoagent.macspeech.vad", qos: .userInitiated)
-    private let workerQueue = DispatchQueue(label: "com.momoagent.macspeech.inference", qos: .userInitiated)
+    private let acousticQueue = DispatchQueue(label: "com.momoagent.macspeech.acoustic", qos: .utility)
+    private let prepQueue = DispatchQueue(label: "com.momoagent.macspeech.prep", qos: .userInitiated, attributes: .concurrent)
+    private let inferenceScheduler = PriorityInferenceScheduler(label: "com.momoagent.macspeech.inference")
     private var listener: NWListener?
 
     private static func makeEncoder() -> JSONEncoder {
@@ -243,11 +245,19 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
         }
 
         if method == "POST" && path == "/internal/v1/acoustic" {
-            vadQueue.async { [weak self] in
+            let cancelToken = MOSSTranscriber.CancellationToken()
+            monitorClientDisconnect(conn: conn, cancelToken: cancelToken)
+            acousticQueue.async { [weak self] in
                 guard let self else { return }
                 do {
+                    if cancelToken.isCancelled {
+                        throw SpeechEngineError.cancelled
+                    }
                     let req = try Self.makeDecoder().decode(AcousticRequest.self, from: body)
                     let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
+                    if cancelToken.isCancelled {
+                        throw SpeechEngineError.cancelled
+                    }
                     let pref = req.engine.flatMap(AcousticEnginePreference.init(rawValue:)) ?? .auto
                     let res = AcousticContextAnalyzer.analyze(
                         samples: decoded.samples,
@@ -262,10 +272,22 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
             return
         }
 
+        if method == "POST" && path == "/internal/v1/unload" {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else { return }
+                self.bundleManager.unloadHeavyModels()
+                self.sendResponse(conn: conn, status: 200, json: ["ok": true])
+            }
+            return
+        }
+
         let cancelToken = MOSSTranscriber.CancellationToken()
         monitorClientDisconnect(conn: conn, cancelToken: cancelToken)
 
-        workerQueue.async { [weak self] in
+        // Decode audio on concurrent CPU `prepQueue` BEFORE acquiring the serialized ANE scheduler,
+        // so the next Live/Backfill/Dictate window finishes AAC->PCM decode while ANE is still busy
+        // and enters ANE in strict priority order (dictate > live/embed > backfill) with zero dead time.
+        prepQueue.async { [weak self] in
             guard let self else { return }
             do {
                 if cancelToken.isCancelled {
@@ -281,44 +303,56 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     let urls = req.audioPaths.map { URL(fileURLWithPath: $0) }
                     let (decoded, _) = try AudioDecoder.decodeConcatenated(urls: urls)
                     let normalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
-                    let tx = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
-                        try moss.transcribe(
-                            samples: normalized,
-                            hotwords: req.hotwords ?? [],
-                            languageHint: req.languageHint,
-                            allowBisectRetry: req.allowBisectRetry ?? true,
-                            cancelToken: cancelToken
-                        )
-                    }
+                    let priority: InferencePriority = (req.lane?.lowercased() == "live") ? .live : .backfill
 
-                    var speakerEmbeddings: [SpeakerClusterEmbedding] = []
-                    if !cancelToken.isCancelled && (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !tx.segments.isEmpty {
-                        if let encoder = try? self.bundleManager.getReDimNet() {
-                            let segInputs = tx.segments.map {
-                                SpeakerSegmentInput(speakerTag: $0.speakerTag, startSec: $0.startSec, endSec: $0.endSec)
+                    self.inferenceScheduler.enqueue(priority: priority) { [weak self] in
+                        guard let self else { return }
+                        do {
+                            if cancelToken.isCancelled {
+                                throw SpeechEngineError.cancelled
                             }
-                            speakerEmbeddings = encoder.extractPerSpeakerEmbeddings(
-                                windowSamples: decoded.samples,
-                                segments: segInputs,
-                                vad: self.bundleManager.getVAD()
+                            let tx = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
+                                try moss.transcribe(
+                                    samples: normalized,
+                                    hotwords: req.hotwords ?? [],
+                                    languageHint: req.languageHint,
+                                    allowBisectRetry: req.allowBisectRetry ?? true,
+                                    cancelToken: cancelToken
+                                )
+                            }
+
+                            var speakerEmbeddings: [SpeakerClusterEmbedding] = []
+                            if !cancelToken.isCancelled && (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !tx.segments.isEmpty {
+                                if let encoder = try? self.bundleManager.getReDimNet() {
+                                    let segInputs = tx.segments.map {
+                                        SpeakerSegmentInput(speakerTag: $0.speakerTag, startSec: $0.startSec, endSec: $0.endSec)
+                                    }
+                                    speakerEmbeddings = encoder.extractPerSpeakerEmbeddings(
+                                        windowSamples: decoded.samples,
+                                        segments: segInputs,
+                                        vad: self.bundleManager.getVAD()
+                                    )
+                                }
+                            }
+
+                            let resp = TranscribeWindowResponse(
+                                segments: tx.segments,
+                                speakerEmbeddings: speakerEmbeddings,
+                                rawText: tx.rawText,
+                                durationSec: tx.durationSec,
+                                encodeSec: tx.encodeSec,
+                                decodeSec: tx.decodeSec,
+                                totalSec: tx.totalSec,
+                                generatedTokens: tx.generatedTokens,
+                                possiblyTruncated: tx.possiblyTruncated,
+                                retriedWithBisection: tx.retriedWithBisection,
+                                acceleratorMask: tx.acceleratorMask
                             )
+                            self.sendEncodable(conn: conn, status: 200, value: resp)
+                        } catch {
+                            self.handleRequestError(conn: conn, method: method, path: path, error: error)
                         }
                     }
-
-                    let resp = TranscribeWindowResponse(
-                        segments: tx.segments,
-                        speakerEmbeddings: speakerEmbeddings,
-                        rawText: tx.rawText,
-                        durationSec: tx.durationSec,
-                        encodeSec: tx.encodeSec,
-                        decodeSec: tx.decodeSec,
-                        totalSec: tx.totalSec,
-                        generatedTokens: tx.generatedTokens,
-                        possiblyTruncated: tx.possiblyTruncated,
-                        retriedWithBisection: tx.retriedWithBisection,
-                        acceleratorMask: tx.acceleratorMask
-                    )
-                    self.sendEncodable(conn: conn, status: 200, value: resp)
 
                 case ("POST", "/internal/v1/embed"):
                     let req = try decoder.decode(EmbedRequest.self, from: body)
@@ -329,31 +363,47 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     } else {
                         slice = decoded.samples
                     }
-                    let encoder = try self.bundleManager.getReDimNet()
-                    let vad = (req.applyVad ?? true) ? self.bundleManager.getVAD() : nil
-                    let res = try encoder.extractEmbedding(
-                        samples: slice,
-                        vad: vad,
-                        requireMinSeconds: req.minSeconds ?? ReDimNetVoiceEncoder.minCleanSeconds
-                    )
-                    self.sendEncodable(conn: conn, status: 200, value: res)
+                    self.inferenceScheduler.enqueue(priority: .live) { [weak self] in
+                        guard let self else { return }
+                        do {
+                            if cancelToken.isCancelled {
+                                throw SpeechEngineError.cancelled
+                            }
+                            let encoder = try self.bundleManager.getReDimNet()
+                            let vad = (req.applyVad ?? true) ? self.bundleManager.getVAD() : nil
+                            let res = try encoder.extractEmbedding(
+                                samples: slice,
+                                vad: vad,
+                                requireMinSeconds: req.minSeconds ?? ReDimNetVoiceEncoder.minCleanSeconds
+                            )
+                            self.sendEncodable(conn: conn, status: 200, value: res)
+                        } catch {
+                            self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                        }
+                    }
 
                 case ("POST", "/internal/v1/dictate"):
                     let req = try decoder.decode(DictateRequest.self, from: body)
                     let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
                     let normalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
-                    let res = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
-                        try moss.dictate(samples: normalized, hotwords: req.hotwords ?? [], cancelToken: cancelToken)
+                    self.inferenceScheduler.enqueue(priority: .dictate) { [weak self] in
+                        guard let self else { return }
+                        do {
+                            if cancelToken.isCancelled {
+                                throw SpeechEngineError.cancelled
+                            }
+                            let res = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
+                                try moss.dictate(samples: normalized, hotwords: req.hotwords ?? [], cancelToken: cancelToken)
+                            }
+                            self.sendEncodable(
+                                conn: conn,
+                                status: 200,
+                                value: DictateResponse(text: res.text, durationSec: res.durationSec, elapsedSec: res.elapsedSec)
+                            )
+                        } catch {
+                            self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                        }
                     }
-                    self.sendEncodable(
-                        conn: conn,
-                        status: 200,
-                        value: DictateResponse(text: res.text, durationSec: res.durationSec, elapsedSec: res.elapsedSec)
-                    )
-
-                case ("POST", "/internal/v1/unload"):
-                    self.bundleManager.unloadHeavyModels()
-                    self.sendResponse(conn: conn, status: 200, json: ["ok": true])
 
                 default:
                     self.sendResponse(conn: conn, status: 404, json: ["error": "Not found: \(method) \(path)"])
@@ -463,6 +513,84 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
     }
 }
 
+// MARK: - Priority ANE Inference Scheduler
+
+enum InferencePriority: Int, Comparable {
+    case backfill = 1
+    case live = 2
+    case dictate = 3
+
+    static func < (lhs: InferencePriority, rhs: InferencePriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// Serializes ANE inference (Apple Silicon has a single Neural Engine; running 2 MOSS instances
+/// concurrently yields ~1.02x throughput at 2x RAM) while enforcing strict priority ordering
+/// (`dictate` > `live`/`embed` > `backfill`) and FIFO order within the same priority.
+final class PriorityInferenceScheduler: @unchecked Sendable {
+    private struct Item {
+        let priority: InferencePriority
+        let seq: UInt64
+        let work: @Sendable () -> Void
+    }
+
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var pending: [Item] = []
+    private var nextSeq: UInt64 = 0
+    private var isDraining = false
+
+    init(label: String) {
+        self.queue = DispatchQueue(label: label, qos: .userInitiated)
+    }
+
+    func enqueue(priority: InferencePriority, work: @escaping @Sendable () -> Void) {
+        let shouldStartDrain: Bool
+        lock.lock()
+        nextSeq &+= 1
+        pending.append(Item(priority: priority, seq: nextSeq, work: work))
+        if !isDraining {
+            isDraining = true
+            shouldStartDrain = true
+        } else {
+            shouldStartDrain = false
+        }
+        lock.unlock()
+
+        if shouldStartDrain {
+            queue.async { [weak self] in
+                self?.drainLoop()
+            }
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            let nextWork: (@Sendable () -> Void)?
+            lock.lock()
+            if pending.isEmpty {
+                isDraining = false
+                nextWork = nil
+            } else {
+                var bestIdx = 0
+                for idx in 1..<pending.count {
+                    let cand = pending[idx]
+                    let best = pending[bestIdx]
+                    if cand.priority > best.priority || (cand.priority == best.priority && cand.seq < best.seq) {
+                        bestIdx = idx
+                    }
+                }
+                nextWork = pending.remove(at: bestIdx).work
+            }
+            lock.unlock()
+
+            guard let work = nextWork else { return }
+            work()
+        }
+    }
+}
+
 // MARK: - Wire DTOs
 
 private struct VADRequest: Decodable {
@@ -507,6 +635,7 @@ private struct TranscribeWindowRequest: Decodable {
     let languageHint: String?
     let extractSpeakerEmbeddings: Bool?
     let allowBisectRetry: Bool?
+    let lane: String?
 }
 
 private struct TranscribeWindowResponse: Encodable {

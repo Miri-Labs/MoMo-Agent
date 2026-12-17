@@ -62,9 +62,26 @@ struct MoMoSpeechCLI {
                 let hotwords = argValue(args, flag: "--hotwords")?
                     .split(separator: ",")
                     .map { String($0).trimmingCharacters(in: .whitespaces) } ?? []
+                let computeMode: MOSSTranscriber.ComputeMode
+                switch (argValue(args, flag: "--compute-mode") ?? "auto").lowercased() {
+                case "gpu", "cpu_and_gpu", "cpuandgpu":
+                    computeMode = .cpuAndGPU
+                case "cpu", "cpu_only", "cpuonly":
+                    computeMode = .cpuOnly
+                default:
+                    computeMode = .auto
+                }
                 let mgr = CoreMLBundleManager(modelsRoot: modelsDir, idleEvictionSeconds: 0)
                 let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: path))
-                let moss = try mgr.getMOSS()
+                let moss: MOSSTranscriber
+                if computeMode == .auto {
+                    moss = try mgr.getMOSS()
+                } else {
+                    moss = try MOSSTranscriber(
+                        bundleDirectory: modelsDir.appendingPathComponent("MOSSCoreML"),
+                        computeMode: computeMode
+                    )
+                }
                 let res = try moss.transcribe(samples: decoded.samples, hotwords: hotwords)
                 try printJSON(res)
 
