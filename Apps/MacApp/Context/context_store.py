@@ -232,7 +232,7 @@ class ContextStore:
                 id TEXT PRIMARY KEY, speaker TEXT NOT NULL, source_id TEXT, span_ids TEXT NOT NULL,
                 recorded_from REAL, applied_on_phone INTEGER NOT NULL DEFAULT 0)""")
             from voiceprint_store import init_voiceprint_schema
-            from mac_audio_pipeline import init_audio_pipeline_schema
+            from audio_pipeline import init_audio_pipeline_schema
             init_voiceprint_schema(self.db)
             init_audio_pipeline_schema(self.db)
             # Legacy agents used this placeholder as a positive identity. Keep the original receipts for migration.
@@ -345,6 +345,8 @@ class ContextStore:
             out = dict(doc)
             out.pop('pending_transcription_ranges', None)
             out.pop('recorded_at', None)
+            out.pop('acoustic_tags', None)
+            out.pop('acoustic_windows', None)
             if isinstance(out.get("spans"), list):
                 out["spans"] = [
                     {k: v for k, v in s.items() if k not in ("is_owner", "timezone_offset", "end_at")} if isinstance(s, dict) else s

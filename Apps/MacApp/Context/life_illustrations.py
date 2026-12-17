@@ -16,7 +16,7 @@ import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_store import canonical, digest, read_day_start_hour, read_early_transcript_hour, source_clock
-from mac_audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json, query_acoustic_chunks
+from audio_pipeline import aggregate_acoustic_tags, parse_acoustic_tags_json, query_acoustic_chunks
 
 INTERVALS = (2, 3, 4, 6)
 SETTLE_SECONDS = 600
