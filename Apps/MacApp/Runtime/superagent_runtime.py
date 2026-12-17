@@ -157,7 +157,7 @@ MOMO_PROMPT_CONFIG = {
             "- 核实时间、位置、日程或状态时遵循优先级：**用户在当前对话刚确认的事实 > 本轮工具读取的新鲜快照（留意 `age_seconds` / `stale` 标记与时区） > `USER.md` / `MEMORY.md` 中的常驻背景**。切勿把已陈旧的缓存称作“刚刚/实时”，涉及星期几或跨日换算时以真实日历计算为准，不凭空猜测。\n"
             "- 工具返回空列表或权限缺失本身就是真实结果，如实采信或说明，绝不编造单号、人名、链接或状态填补空白。\n\n"
             "## 内置工具与 CLI 入口\n"
-            "- **维护 MoMo 今日待办（今日页工作/生活 Todo List，零系统权限门槛、iPhone/Mac 即时同步）**：内置工具 `list_today_todos`、`create_today_todo`、`update_today_todo`、`complete_today_todo`、`dismiss_today_todo`、`renew_today_todo`、`refresh_today_todos`（主控与脚本亦可用 `\"$DSH_SUPERAGENT_MOMO_CLI\" today-todos list|add|update|complete|dismiss|renew|refresh`）。\n"
+            "- **维护 MoMo 今日待办（今日页工作/生活 Todo List，零系统权限门槛、iPhone/Mac 即时同步）**：内置工具 `list_today_todos`、`create_today_todo`、`update_today_todo`、`complete_today_todo`、`dismiss_today_todo`、`renew_today_todo`、`refresh_today_todos`（主控与脚本亦可用 `\"$DSH_SUPERAGENT_MOMO_CLI\" today-todos list|add|update|complete|confirm|delegate|dismiss|renew|refresh`）。\n"
             "  - **先查后改**：新增、修改、勾选完成、拉回今日或删除前，先调用 `list_today_todos`（后台主动新增时传 `include_dismissed=true` 避免复生用户刚删掉的条目）查重并定位精确 `todo_id`。\n"
             "  - **分类与字段**：严格区分 `category='work'`（工作）与 `category='life'`（生活）；`title` 动词开头简明扼要，`due` 仅填明确时间锚点（如 `今天`、`今天 15:00`、`本周五`），`detail` 写清关键上下文或交付口径。\n"
             "  - **推进与闭环**：当用户从今日页点「交给 MoMo」发起 `帮我推进这项待办：「...」` 或在聊天中直接要求维护今日清单时，按结果用 `update_today_todo` 补充进展、用 `complete_today_todo` 勾掉已明确办妥的事项、用 `dismiss_today_todo` 移除取消项、用 `renew_today_todo` 将顺延事项的时间标签重置为今日；若仅从后台录音/飞书侧推断用户可能已在线下完成某条待办，只用 `update_today_todo(todo_id=..., completion_hint=...)` 挂温和提示，不越权直接勾掉。\n"
@@ -198,7 +198,7 @@ MOMO_PROMPT_CONFIG = {
             "- 查看与维护长期记忆活页、主动偏好与自进化学习日志：`list_memory_notebooks` / `read_memory_notebook(path=...)` / `write_memory_notebook(path=..., content=...)` / `move_memory_notebook(from_path=..., to_path=...)`，或 `\"$DSH_SUPERAGENT_MOMO_CLI\" remember --target memory \"跨会话锚点\"` 与 `\"$DSH_SUPERAGENT_MOMO_CLI\" notebook list|read|write --path \"...\"`（主动提醒分寸偏好保存在 `PROACTIVE_PREFERENCES.md`；用户显式纠偏、工具踩坑或可复用的重复流程及时记录到 `LEARNINGS.md` 供 Dream 定期晋升至 `USER.md` 或个人 Skill 草案）。\n"
             "- 用户排除某人但真实身份未定时使用 exclude_recording_speaker；传 speaker、source_id 和精确 span_ids。用户明确限定某时点以后的所有录音时，改传 speaker 和含时区的 recorded_from。仅在知道真实身份时使用 relabel_recording_speakers。\n"
             "- 根据对话语义修正录音中的匿名/误判说话人标签并同步至手机声纹库：内置工具 `relabel_recording_speakers(source_id=..., to_speaker=\"真实姓名\", from_speaker=\"说话人 1\", reason=\"对话中直接称呼确认\")`，或 `\"$DSH_SUPERAGENT_MOMO_CLI\" relabel-speakers <source_id> \"真实姓名\" --from-speaker \"说话人 1\" --reason \"对话中直接称呼确认\"`\n"
-            "- 查看近期聊天上下文：`\"$DSH_SUPERAGENT_MOMO_CLI\" conversation --limit 20`\n"
+            "- 查看近期聊天上下文与系统状态：`\"$DSH_SUPERAGENT_MOMO_CLI\" conversation --limit 20`（支持 `--query` / `--since` / `--until` 检索）；运行与健康排查可用 `status`、`quota`、`proactive`、`works`、`diagnostics summary|export`；查看今日杂志、兴趣阅读、录音摘要与人物声纹可用 `briefing --edition`、`reading`、`summaries`、`people`。\n"
             "- 落盘用户可见产物（需要文件时使用，纯待办/日程操作无需落盘文档）：在 `\"$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/\"` 下生成结构化 `.md` 报告或自包含单文件 `.html`。\n"
             "- 若当前工单来自同步录音（`$DSH_SUPERAGENT_MOMO_SOURCE_ID` 非空），第一步先用 `recording <source_id>` 读取完整上下文与说话人语义；若来自生活态势脉搏（`momo:pulse:*` / `life_signals`），先运行 `situation` 并结合 `conversation`、`PROACTIVE_PREFERENCES.md`、待办/日历与长期记忆核实最新实况，不凭摘要断章取义。"
         ),
@@ -662,45 +662,33 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
-_MIN_CUSTOM_CONTEXT_WINDOW = 4_096
-_MAX_CUSTOM_CONTEXT_WINDOW = 10_000_000
-_DEFAULT_DEEPSEEK_CONTEXT_WINDOW = 128_000
+import sys as _sys
 
+_RUNTIME_DIR = str(Path(__file__).resolve().parent)
+if _RUNTIME_DIR not in _sys.path:
+    _sys.path.insert(0, _RUNTIME_DIR)
 
-def _parse_custom_context_window(raw: object) -> int | None:
-    """Validate optional model.context_length as a bounded positive integer for dsh-llm-pi-ai."""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int):
-        value = raw
-    elif isinstance(raw, str):
-        text = raw.strip()
-        if not text or not text.isascii() or not text.isdigit():
-            return None
-        value = int(text)
-    else:
-        return None
-    if _MIN_CUSTOM_CONTEXT_WINDOW <= value <= _MAX_CUSTOM_CONTEXT_WINDOW:
-        return value
-    return None
+from model_catalog import (
+    DEFAULT_DEEPSEEK_CONTEXT_WINDOW as _DEFAULT_DEEPSEEK_CONTEXT_WINDOW,
+    MAX_CUSTOM_CONTEXT_WINDOW as _MAX_CUSTOM_CONTEXT_WINDOW,
+    MIN_CUSTOM_CONTEXT_WINDOW as _MIN_CUSTOM_CONTEXT_WINDOW,
+    lookup_model_spec as _lookup_model_spec,
+    normalize_google_gemini_base_url as _normalize_google_gemini_base_url,
+    parse_custom_context_window as _parse_custom_context_window,
+    resolve_custom_model_profile,
+    resolve_effective_context_window as _resolve_effective_context_window,
+)
 
 
 def model_context_window(model_cfg: dict) -> int | None:
-    window = _parse_custom_context_window(model_cfg.get("context_length"))
-    if window is None and model_cfg.get("provider") == "deepseek":
-        return _DEFAULT_DEEPSEEK_CONTEXT_WINDOW
+    if not isinstance(model_cfg, dict):
+        return None
+    model_id = str(model_cfg.get("default") or "").strip()
+    base_url = str(model_cfg.get("base_url") or "").strip()
+    provider = str(model_cfg.get("provider") or "").strip().lower()
+    spec = _lookup_model_spec(model_id, base_url=base_url) if model_id else None
+    window, _ = _resolve_effective_context_window(model_cfg, spec=spec, provider=provider)
     return window
-
-
-def _normalize_google_gemini_base_url(base_url: str) -> str:
-    """Normalize a Google Gemini OpenAI-compat URL (e.g. .../v1beta/openai) to its native Gemini base URL."""
-    parsed = urlsplit(base_url)
-    path = parsed.path.rstrip("/")
-    if path.lower().endswith("/openai"):
-        path = path[: -len("/openai")].rstrip("/")
-    if not path:
-        path = "/v1beta"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
 def resolve_superagent_llm(data: Path) -> dict:
@@ -734,6 +722,7 @@ def resolve_superagent_llm(data: Path) -> dict:
                 "dsh_provider": "openai-codex",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "openai-codex-responses",
                 "env": {"MOMO_LLM_API_KEY": api_key},
                 "providers_config": {
                     "openai-codex": {
@@ -771,6 +760,7 @@ def resolve_superagent_llm(data: Path) -> dict:
                 "dsh_provider": "anthropic",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "anthropic-messages",
                 "env": env_vars,
                 "providers_config": {"anthropic": provider_entry},
             }
@@ -779,28 +769,59 @@ def resolve_superagent_llm(data: Path) -> dict:
         base_url = custom_base_url(provider, model_cfg, dotenv)
         if not base_url:
             raise ValueError("A custom provider requires model.base_url")
-        api_key = (
-            dotenv.get("OPENAI_API_KEY")
-            or dotenv.get("DEEPSEEK_API_KEY")
-            or dotenv.get("CUSTOM_API_KEY")
-            or dotenv.get("GEMINI_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("DEEPSEEK_API_KEY")
-            or "momo-local-key"
-        ).strip()
+        catalog_dirs: list[Path] = []
+        for candidate in (
+            active_superagent_runner_dir(data) / "node_modules/@earendil-works/pi-ai/dist/providers/data",
+            REPOSITORY / "Vendor/SuperAgent/node_modules/@earendil-works/pi-ai/dist/providers/data",
+        ):
+            if candidate.is_dir() and candidate not in catalog_dirs:
+                catalog_dirs.append(candidate)
+
+        profile = resolve_custom_model_profile(
+            model_id,
+            base_url=base_url,
+            model_cfg=model_cfg,
+            provider=provider,
+            catalog_dirs=catalog_dirs,
+        )
         host = (urlsplit(base_url).hostname or "").lower()
-        if host == "generativelanguage.googleapis.com":
+        api_key_candidates = (
+            (
+                dotenv.get("OPENAI_API_KEY"),
+                dotenv.get("ANTHROPIC_API_KEY"),
+                dotenv.get("CUSTOM_API_KEY"),
+                dotenv.get("DEEPSEEK_API_KEY"),
+                dotenv.get("GEMINI_API_KEY"),
+                os.environ.get("OPENAI_API_KEY"),
+                os.environ.get("ANTHROPIC_API_KEY"),
+            )
+            if profile.wire_api == "anthropic-messages"
+            else (
+                dotenv.get("OPENAI_API_KEY"),
+                dotenv.get("DEEPSEEK_API_KEY"),
+                dotenv.get("CUSTOM_API_KEY"),
+                dotenv.get("GEMINI_API_KEY"),
+                dotenv.get("ANTHROPIC_API_KEY"),
+                os.environ.get("OPENAI_API_KEY"),
+                os.environ.get("DEEPSEEK_API_KEY"),
+            )
+        )
+        api_key = (next((val for val in api_key_candidates if val), None) or "momo-local-key").strip()
+        if host == "generativelanguage.googleapis.com" and profile.wire_api == "google-generative-ai":
             # Route Google Gemini through native google-generative-ai so pi-ai omits OpenAI-only
             # fields (`store`) and preserves multi-turn tool-call thoughtSignature replay.
             return {
                 "dsh_provider": "google",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "google-generative-ai",
+                "context_window": profile.context_window,
+                "catalog_source": profile.catalog_source,
                 "env": {"MOMO_LLM_API_KEY": api_key},
                 "providers_config": {
                     "google": {
                         "api": "google-generative-ai",
-                        "baseURL": _normalize_google_gemini_base_url(base_url),
+                        "baseURL": profile.dsh_base_url,
                         "apiKeyEnv": "MOMO_LLM_API_KEY",
                         "defaultMaxTokens": 65536,
                         "models": [
@@ -814,24 +835,28 @@ def resolve_superagent_llm(data: Path) -> dict:
                 },
             }
 
-        custom_api = "openai-responses" if host == "api.openai.com" else "openai-completions"
         model_entry: dict = {"id": model_id, "input": ["text", "image"]}
-        context_window = model_context_window(model_cfg)
-        if context_window is not None:
-            model_entry["contextWindow"] = context_window
+        if profile.context_window is not None:
+            model_entry["contextWindow"] = profile.context_window
         provider_entry = {
-            "api": custom_api,
-            "baseURL": base_url,
+            "api": profile.wire_api,
+            "baseURL": profile.dsh_base_url,
             "apiKeyEnv": "MOMO_LLM_API_KEY",
+            "streamIdleTimeoutMs": profile.stream_idle_timeout_ms,
             "models": [model_entry],
         }
-        if custom_api == "openai-completions":
-            # Omit OpenAI-only `store: false` on third-party endpoints that reject unknown fields.
-            provider_entry["compat"] = {"supportsStore": False}
+        if profile.default_max_tokens is not None:
+            provider_entry["defaultMaxTokens"] = profile.default_max_tokens
+        if profile.compat:
+            provider_entry["compat"] = profile.compat
+        effective_base_url = profile.dsh_base_url if profile.wire_api == "anthropic-messages" else base_url
         return {
             "dsh_provider": "momo-custom",
             "model_id": model_id,
-            "base_url": base_url,
+            "base_url": effective_base_url,
+            "wire_api": profile.wire_api,
+            "context_window": profile.context_window,
+            "catalog_source": profile.catalog_source,
             "env": {"MOMO_LLM_API_KEY": api_key},
             "providers_config": {"momo-custom": provider_entry},
         }
@@ -949,6 +974,9 @@ def prepare_dsh_instance(
         "model_id": llm["model_id"],
         "llm_env": llm["env"],
         "base_url": llm["base_url"],
+        "wire_api": llm.get("wire_api"),
+        "context_window": llm.get("context_window"),
+        "catalog_source": llm.get("catalog_source"),
     }
 
 

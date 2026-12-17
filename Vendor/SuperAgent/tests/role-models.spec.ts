@@ -222,3 +222,82 @@ it('exposes activeRoleSelection and preserves system head, tool-call pairing, an
     text: '[Earlier conversation messages were omitted to fit the compaction model context window.]',
   })
 })
+
+it('recovers compaction from reasoning-only max-tokens truncation and empty-text stops by trimming, dropping reasoningEffort, and raising maxTokens', async () => {
+  const ctx = new Context(); contexts.push(ctx)
+  await ctx.plugin(LlmRuntime)
+  const calls: Array<{ messageCount: number; maxTokens?: number; reasoningEffort?: string }> = []
+
+  class ReasoningTruncationAdapter extends LlmAdapter {
+    override async resolveModel(provider: string, model: string) {
+      return {
+        provider,
+        id: model,
+        name: model,
+        context: { contextWindow: 128_000 },
+        reasoning: { efforts: [{ id: ReasoningEffortId('high'), name: 'High' }] },
+      }
+    }
+    override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+      calls.push({
+        messageCount: options.messages.length,
+        ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+        ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
+      })
+      if (calls.length === 1) {
+        // Attempt 1: reasoning tokens exhaust maxTokens=4096 before emitting any text summary.
+        yield { type: 'reasoning-delta', index: 0, text: 'thinking about everything...' }
+        yield { type: 'finish', reason: { kind: 'max-tokens' } }
+        return
+      }
+      if (calls.length === 2) {
+        // Attempt 2: finishes stop with reasoning only and zero text blocks.
+        yield { type: 'reasoning-delta', index: 0, text: 'still thinking only' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      yield { type: 'text-delta', index: 0, text: '## Primary Request and Intent\n- recovered summary' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+
+  ctx.llm.registerAdapter(['momo-custom'], new ReasoningTruncationAdapter())
+  installCompactionModelFallback(ctx, () => ({ provider: 'momo-custom', model: 'MiniMax-M3.1-Flash' }))
+
+  const modelSource = { kind: 'model' as const, provider: 'momo-custom', model: 'MiniMax-M3.1-Flash' }
+  const msg = (value: Record<string, unknown>) => value as unknown as RequestMessage
+  const compactionPurpose = 'compaction' as unknown as GenerateOptions['purpose']
+  const messages: RequestMessage[] = [
+    msg({ role: 'system', content: [{ type: 'text', text: 'System' }] }),
+    msg({ role: 'user', content: [{ type: 'text', text: 'Turn 1 ' + 'a'.repeat(400) }] }),
+    msg({ role: 'assistant', source: modelSource, content: [{ type: 'text', text: 'Ans 1 ' + 'b'.repeat(400) }] }),
+    msg({ role: 'user', content: [{ type: 'text', text: 'Turn 2 ' + 'c'.repeat(400) }] }),
+    msg({ role: 'assistant', source: modelSource, content: [{ type: 'text', text: 'Ans 2 ' + 'd'.repeat(400) }] }),
+    msg({ role: 'user', content: [{ type: 'text', text: 'Turn 3 ' + 'e'.repeat(1200) }] }),
+    msg({ role: 'user', content: [{ type: 'text', text: 'Condense ABOVE.' }] }),
+  ]
+
+  const chunks: StreamChunk[] = []
+  for await (const chunk of ctx.llm.stream({
+    provider: 'momo-custom',
+    model: 'MiniMax-M3.1-Flash',
+    maxTokens: 4096,
+    reasoningEffort: ReasoningEffortId('high'),
+    messages,
+    sessionId: SessionId('master'),
+    purpose: compactionPurpose,
+  })) {
+    chunks.push(chunk)
+  }
+
+  // Discards failed attempts' reasoning-only chunks and yields only the recovered summary stream.
+  expect(calls).toHaveLength(3)
+  expect(calls[0]).toMatchObject({ messageCount: 7, maxTokens: 4096, reasoningEffort: 'high' })
+  expect(calls[1]).toMatchObject({ maxTokens: 16_384 })
+  expect(calls[1]!.reasoningEffort).toBeUndefined()
+  expect(calls[1]!.messageCount).toBeLessThan(calls[0]!.messageCount)
+  expect(calls[2]!.messageCount).toBeLessThanOrEqual(calls[1]!.messageCount)
+  expect(chunks.some(c => c.type === 'reasoning-delta')).toBe(false)
+  expect(chunks.some(c => c.type === 'text-delta' && c.text.includes('recovered summary'))).toBe(true)
+  expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
+})

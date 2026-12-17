@@ -690,6 +690,8 @@ class SuperAgentGateway:
         self.bridge_secret = ""
         self.model_name = ""
         self.dsh_provider = ""
+        self.dsh_wire_api = ""
+        self.dsh_context_window: int | None = None
         self.dsh_ready = False
         self.dsh_error: str | None = None
         self.dsh_proc: subprocess.Popen | None = None
@@ -1103,6 +1105,8 @@ class SuperAgentGateway:
         self.bridge_secret = instance["bridge_secret"]
         self.model_name = instance["model_id"]
         self.dsh_provider = instance["dsh_provider"]
+        self.dsh_wire_api = str(instance.get("wire_api") or "")
+        self.dsh_context_window = instance.get("context_window")
         self.dsh_provider_scope = provider_scope(self.data, self.dsh_provider, base_url=instance.get("base_url"))
         self.dsh_work_dir = instance["work_dir"]
         workspace_dir = self.data / "workspace"
@@ -1144,12 +1148,14 @@ class SuperAgentGateway:
         finally:
             os.close(log_fd)
         log.info(
-            "dsh.started pid=%d port=%d provider=%s model=%s host=%s rotated=%s",
+            "dsh.started pid=%d port=%d provider=%s model=%s host=%s wire_api=%s ctx=%s rotated=%s",
             proc.pid,
             self.dsh_port,
             self.dsh_provider,
             self.model_name,
             safe_endpoint_host(instance.get("base_url")) or "-",
+            self.dsh_wire_api or "-",
+            self.dsh_context_window if self.dsh_context_window is not None else "-",
             rotated,
         )
         self.dsh_proc = proc
@@ -1959,6 +1965,8 @@ class SuperAgentGateway:
         suffix = f"（{detail}）" if detail else ""
         if code == "MODEL_SWITCH_COMPACTION_FAILED":
             return f"切换模型后压缩历史上下文失败，请重试或新开对话{suffix}。"
+        if code == "MAX_TOKENS":
+            return "当前会话上下文已接近模型上限导致回复被截断，系统正在自动整理会话，请稍后重试。"
         if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(detail):
             return f"当前上下文超出模型长度限制，请新开对话或精简内容后重试{suffix}。"
         if (
@@ -2540,10 +2548,12 @@ class SuperAgentGateway:
                             (failure_reply, trig_id, row["run_id"], f"chat:{row['work_id']}"),
                         )
                 if new_status == "failed":
+                    master_sess = state.get("masterSession") if isinstance(state, dict) and isinstance(state.get("masterSession"), dict) else {}
                     log.warning(
                         "chat_run.failed run_id=%s branch=%s gen=%d intent=%s ticket_id=%s trigger_id=%s "
                         "polled_age_s=%s updated_age_s=%.1f orch_idle=%s dsh_ready=%s dec_kind=%s "
-                        "notice_kind=%s orch_status=%s orch_code=%s reply=%s",
+                        "notice_kind=%s orch_status=%s orch_code=%s master_status=%s master_tokens=%s "
+                        "master_ctx=%s last_turn=%s reply=%s",
                         row["run_id"],
                         failure_branch or "unknown",
                         int(row["execution_generation"] or 1),
@@ -2558,6 +2568,10 @@ class SuperAgentGateway:
                         (failure_notice.get("kind") if isinstance(failure_notice, dict) else None) or "-",
                         (failure_orch_error.get("status") if isinstance(failure_orch_error, dict) else None) or "-",
                         (failure_orch_error.get("code") if isinstance(failure_orch_error, dict) else None) or "-",
+                        master_sess.get("status") or "-",
+                        master_sess.get("estimatedTokens") if master_sess.get("estimatedTokens") is not None else "-",
+                        master_sess.get("contextWindow") if master_sess.get("contextWindow") is not None else "-",
+                        master_sess.get("lastTurnEndReason") or "-",
                         (failure_reply or err or "")[:120],
                     )
                 elif new_status in ("completed", "cancelled"):
@@ -4608,11 +4622,15 @@ class SuperAgentGateway:
             "engine": engine_name,
             "provider": str(getattr(self, "dsh_provider", "") or ""),
             "model": str(getattr(self, "model_name", "") or ""),
+            "wire_api": getattr(self, "dsh_wire_api", "") or None,
+            "context_window": getattr(self, "dsh_context_window", None),
             "dsh_ready": bool(getattr(self, "dsh_ready", False)),
             "dsh_error": getattr(self, "dsh_error", None),
             "uptime_s": round(max(0.0, time.time() - float(getattr(self, "_started_at", time.time()))), 1),
             "health": state.get("health") if isinstance(state, dict) else None,
             "paused": state.get("paused") if isinstance(state, dict) else None,
+            "orchestratorError": state.get("orchestratorError") if isinstance(state, dict) else None,
+            "masterSession": state.get("masterSession") if isinstance(state, dict) else None,
             "tickets": tickets,
             "decisions": decisions,
         }
