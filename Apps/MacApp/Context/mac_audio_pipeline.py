@@ -1438,7 +1438,7 @@ class MacAudioPipeline:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
+    def _read_http_error_info(exc: urllib.error.HTTPError) -> tuple[str, dict[str, Any] | None]:
         raw = b""
         try:
             raw = exc.read(4096) or b""
@@ -1450,11 +1450,13 @@ class MacAudioPipeline:
             except Exception:
                 pass
         detail = ""
+        payload: dict[str, Any] | None = None
         if raw:
             text = raw.decode("utf-8", errors="replace").strip()
             try:
                 parsed = json.loads(text)
                 if isinstance(parsed, dict):
+                    payload = parsed
                     err = parsed.get("error")
                     if isinstance(err, dict):
                         detail = str(err.get("message") or err.get("code") or "").strip()
@@ -1462,7 +1464,12 @@ class MacAudioPipeline:
                         detail = str(err).strip()
             except Exception:
                 detail = text
-        return detail or str(exc)
+        return (detail or str(exc)), payload
+
+    @classmethod
+    def _read_http_error_detail(cls, exc: urllib.error.HTTPError) -> str:
+        detail, _ = cls._read_http_error_info(exc)
+        return detail
 
     @staticmethod
     def _needs_single_chunk_isolation(row: sqlite3.Row) -> bool:
@@ -2176,7 +2183,30 @@ class MacAudioPipeline:
             )
         except urllib.error.HTTPError as exc:
             code = int(exc.code)
-            detail = self._read_http_error_detail(exc)
+            detail, payload = self._read_http_error_info(exc)
+            if code == 503 and isinstance(payload, dict) and payload.get("preempted") is True:
+                logging.info(
+                    "MacSpeech window %s (%d chunk(s), lane=%s) preempted by interactive request; requeuing cleanly",
+                    window_id[:8], len(chunks), lane,
+                )
+                now_ts = time.time()
+                with self.store.write():
+                    self.db.execute(
+                        "UPDATE transcription_windows SET status='preempted', error=NULL, finished_at=? WHERE window_id=?",
+                        (now_ts, window_id),
+                    )
+                    placeholders = ",".join("?" for _ in chunk_ids)
+                    self.db.execute(
+                        f"UPDATE audio_chunks SET transcription_status='pending', retry_at=0, error=NULL, window_id=NULL, updated_at=? WHERE chunk_id IN ({placeholders})",
+                        (now_ts, *chunk_ids),
+                    )
+                return {
+                    "window_id": window_id,
+                    "source_id": source_id,
+                    "lane": lane,
+                    "status": "preempted",
+                    "preempted": True,
+                }
             return _mark_window_failure(f"Speech engine HTTP {code}: {detail}", retryable=(code >= 500), http_status=code)
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             return _mark_window_failure(str(exc), retryable=True)

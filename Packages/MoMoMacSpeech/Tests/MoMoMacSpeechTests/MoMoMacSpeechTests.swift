@@ -392,6 +392,244 @@ final class MoMoMacSpeechTests: XCTestCase {
         )
     }
 
+    func testPriorityInferenceSchedulerAgingBoostPreventsBackfillStarvation() {
+        final class LockedLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ s: String) {
+                lock.lock()
+                items.append(s)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+
+        let scheduler = PriorityInferenceScheduler(
+            label: "test.priority.aging",
+            maxPending: 32,
+            agingBoostSeconds: 0.05
+        )
+        let log = LockedLog()
+        let blockerStarted = DispatchSemaphore(value: 0)
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        let allDone = DispatchGroup()
+
+        allDone.enter()
+        scheduler.enqueue(priority: .live) {
+            log.append("blocker")
+            blockerStarted.signal()
+            _ = releaseBlocker.wait(timeout: .now() + 5)
+            allDone.leave()
+        }
+        XCTAssertEqual(blockerStarted.wait(timeout: .now() + 5), .success)
+
+        // Enqueue an old backfill item and let it age past `agingBoostSeconds` (0.05s).
+        allDone.enter()
+        scheduler.enqueue(priority: .backfill) {
+            log.append("aged-backfill")
+            allDone.leave()
+        }
+        Thread.sleep(forTimeInterval: 0.08)
+
+        // Now enqueue a fresh `.live` item and a fresh `.dictate` item.
+        // Aged backfill has effective priority `.live` with an earlier seq, so it MUST beat `fresh-live`,
+        // while `dictate` MUST still beat `aged-backfill`.
+        allDone.enter()
+        scheduler.enqueue(priority: .live) {
+            log.append("fresh-live")
+            allDone.leave()
+        }
+        allDone.enter()
+        scheduler.enqueue(priority: .dictate) {
+            log.append("dictate")
+            allDone.leave()
+        }
+
+        releaseBlocker.signal()
+        XCTAssertEqual(allDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(
+            log.snapshot(),
+            ["blocker", "dictate", "aged-backfill", "fresh-live"]
+        )
+    }
+
+    func testPriorityInferenceSchedulerImmediateCancellationPrunesPendingAndReleasesCapture() {
+        final class PayloadSentinel: @unchecked Sendable {}
+        final class LockedBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func setTrue() {
+                lock.lock()
+                value = true
+                lock.unlock()
+            }
+            func get() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let scheduler = PriorityInferenceScheduler(label: "test.priority.cancel", maxPending: 8)
+        let blockerStarted = DispatchSemaphore(value: 0)
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        let allDone = DispatchGroup()
+
+        allDone.enter()
+        scheduler.enqueue(priority: .live) {
+            blockerStarted.signal()
+            _ = releaseBlocker.wait(timeout: .now() + 5)
+            allDone.leave()
+        }
+        XCTAssertEqual(blockerStarted.wait(timeout: .now() + 5), .success)
+
+        let cancelToken = MOSSTranscriber.CancellationToken()
+        let cancelledWorkRan = LockedBool()
+        weak var weakSentinel: PayloadSentinel?
+
+        autoreleasepool {
+            let sentinel = PayloadSentinel()
+            weakSentinel = sentinel
+            let res = scheduler.enqueue(priority: .backfill, cancelToken: cancelToken) {
+                _ = sentinel
+                cancelledWorkRan.setTrue()
+            }
+            XCTAssertEqual(res, .enqueued)
+            XCTAssertEqual(scheduler.pendingCount, 1)
+            XCTAssertNotNil(weakSentinel)
+
+            // Cancelling the token must prune from `pending` synchronously and drop the captured object immediately.
+            cancelToken.cancel()
+        }
+
+        XCTAssertEqual(scheduler.pendingCount, 0)
+        XCTAssertNil(weakSentinel, "Cancelled pending item must immediately release its captured PCM/payload object")
+
+        releaseBlocker.signal()
+        XCTAssertEqual(allDone.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(cancelledWorkRan.get(), "Cancelled pending item must never execute")
+    }
+
+    func testPriorityInferenceSchedulerEnforcesMaxPendingForNonDictate() {
+        let scheduler = PriorityInferenceScheduler(label: "test.priority.overload", maxPending: 2)
+        let blockerStarted = DispatchSemaphore(value: 0)
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        let allDone = DispatchGroup()
+
+        allDone.enter()
+        XCTAssertEqual(
+            scheduler.enqueue(priority: .live) {
+                blockerStarted.signal()
+                _ = releaseBlocker.wait(timeout: .now() + 5)
+                allDone.leave()
+            },
+            .enqueued
+        )
+        XCTAssertEqual(blockerStarted.wait(timeout: .now() + 5), .success)
+
+        // Fill `maxPending == 2` slots.
+        allDone.enter()
+        XCTAssertEqual(scheduler.enqueue(priority: .backfill) { allDone.leave() }, .enqueued)
+        allDone.enter()
+        XCTAssertEqual(scheduler.enqueue(priority: .live) { allDone.leave() }, .enqueued)
+        XCTAssertEqual(scheduler.pendingCount, 2)
+        XCTAssertFalse(scheduler.canAccept(priority: .backfill))
+        XCTAssertFalse(scheduler.canAccept(priority: .live))
+        XCTAssertTrue(scheduler.canAccept(priority: .dictate))
+
+        // Excess non-dictate requests MUST be rejected immediately.
+        XCTAssertEqual(scheduler.enqueue(priority: .backfill) { XCTFail("Should not run") }, .rejectedOverloaded)
+        XCTAssertEqual(scheduler.enqueue(priority: .live) { XCTFail("Should not run") }, .rejectedOverloaded)
+
+        // Interactive `.dictate` MUST still be admitted above `maxPending`.
+        allDone.enter()
+        XCTAssertEqual(scheduler.enqueue(priority: .dictate) { allDone.leave() }, .enqueued)
+
+        releaseBlocker.signal()
+        XCTAssertEqual(allDone.wait(timeout: .now() + 5), .success)
+    }
+
+    func testPriorityInferenceSchedulerDictatePreemptsInFlightBackfillOnly() {
+        let scheduler = PriorityInferenceScheduler(label: "test.priority.preempt")
+
+        // 1. `.dictate` arriving while `.backfill` is in flight MUST preempt it.
+        let bfStarted = DispatchSemaphore(value: 0)
+        let bfPreempted = DispatchSemaphore(value: 0)
+        let bfDone = DispatchSemaphore(value: 0)
+        let dictateDone = DispatchSemaphore(value: 0)
+        let bfToken = MOSSTranscriber.CancellationToken()
+        bfToken.onCancel {
+            bfPreempted.signal()
+        }
+
+        scheduler.enqueue(priority: .backfill, cancelToken: bfToken) {
+            bfStarted.signal()
+            _ = bfPreempted.wait(timeout: .now() + 5)
+            bfDone.signal()
+        }
+        XCTAssertEqual(bfStarted.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(bfToken.isPreempted)
+
+        scheduler.enqueue(priority: .dictate) {
+            dictateDone.signal()
+        }
+        XCTAssertEqual(bfDone.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(bfToken.isPreempted, "In-flight backfill must be preempted when dictate arrives")
+        XCTAssertFalse(bfToken.isClientCancelled, "Preemption must remain distinct from client disconnect")
+        XCTAssertTrue(bfToken.isCancelled, "Preemption must trigger cooperative cancellation in MOSS")
+        XCTAssertEqual(dictateDone.wait(timeout: .now() + 5), .success)
+
+        // 2. `.dictate` arriving while `.live` is in flight MUST NOT preempt `.live`.
+        let liveStarted = DispatchSemaphore(value: 0)
+        let releaseLive = DispatchSemaphore(value: 0)
+        let liveDone = DispatchSemaphore(value: 0)
+        let dictateAfterLiveDone = DispatchSemaphore(value: 0)
+        let liveToken = MOSSTranscriber.CancellationToken()
+
+        scheduler.enqueue(priority: .live, cancelToken: liveToken) {
+            liveStarted.signal()
+            _ = releaseLive.wait(timeout: .now() + 5)
+            liveDone.signal()
+        }
+        XCTAssertEqual(liveStarted.wait(timeout: .now() + 5), .success)
+
+        scheduler.enqueue(priority: .dictate) {
+            dictateAfterLiveDone.signal()
+        }
+        XCTAssertFalse(liveToken.isPreempted, "Dictate must NOT preempt an in-flight live request")
+        XCTAssertFalse(liveToken.isCancelled, "Dictate must NOT cancel an in-flight live request")
+        releaseLive.signal()
+        XCTAssertEqual(liveDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(dictateAfterLiveDone.wait(timeout: .now() + 5), .success)
+
+        // 3. `.dictate` arriving while another `.dictate` is in flight MUST NOT preempt it.
+        let d1Started = DispatchSemaphore(value: 0)
+        let releaseD1 = DispatchSemaphore(value: 0)
+        let d1Done = DispatchSemaphore(value: 0)
+        let d2Done = DispatchSemaphore(value: 0)
+        let d1Token = MOSSTranscriber.CancellationToken()
+
+        scheduler.enqueue(priority: .dictate, cancelToken: d1Token) {
+            d1Started.signal()
+            _ = releaseD1.wait(timeout: .now() + 5)
+            d1Done.signal()
+        }
+        XCTAssertEqual(d1Started.wait(timeout: .now() + 5), .success)
+
+        scheduler.enqueue(priority: .dictate) {
+            d2Done.signal()
+        }
+        XCTAssertFalse(d1Token.isPreempted, "Dictate must NOT preempt another in-flight dictate request")
+        XCTAssertFalse(d1Token.isCancelled)
+        releaseD1.signal()
+        XCTAssertEqual(d1Done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(d2Done.wait(timeout: .now() + 5), .success)
+    }
+
     func testVADEndpointDoesNotBlockBehindSlowAcousticRequest() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("momo-vad-acoustic-decouple-\(UUID().uuidString)", isDirectory: true)

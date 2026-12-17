@@ -885,6 +885,97 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         init_audio_pipeline_schema(self.store.db)
         self.assertEqual(self.pipeline.read_settings()["window_max_seconds"], 180)
 
+    def test_preempted_backfill_503_requeues_cleanly_without_backoff_or_split(self):
+        """HTTP 503 with `{"preempted": true}` must requeue all chunks cleanly (`retry_at=0`, `error=None`,
+        `window_id=None`) with zero backoff, zero `[retry N]` pollution, and zero multi-chunk isolation split."""
+        import io
+        import urllib.error
+
+        self.pipeline.update_settings({"window_max_seconds": 120})
+        lib_id = str(uuid.uuid4())
+        sess_id = str(uuid.uuid4())
+        dev_id = str(uuid.uuid4())
+        t0 = time.time() - 3600.0  # Historical backfill (> 10 min old)
+
+        cids: list[str] = []
+        for idx in range(2):
+            cid = str(uuid.uuid4())
+            cids.append(cid)
+            wav = _fake_wav(f"PREEMPT_{idx}".encode())
+            self.pipeline.ingest_audio_chunk(
+                meta={
+                    "chunk_id": cid,
+                    "library_id": lib_id,
+                    "session_id": sess_id,
+                    "device_id": dev_id,
+                    "chunk_seq": idx,
+                    "recorded_at": t0 + idx * 30.0,
+                    "duration_sec": 30.0,
+                    "codec": "wav",
+                    "sha256": hashlib.sha256(wav).hexdigest(),
+                },
+                audio_bytes=wav,
+            )
+        with self.store.write():
+            self.store.db.execute("UPDATE audio_chunks SET vad_status='speech', speech_seconds=25.0")
+
+        class PreemptThenSucceedBridge:
+            def __init__(self):
+                self.calls: list[list[str]] = []
+
+            def transcribe_window(self, audio_paths: list[str], *, lane: str | None = None, **_kwargs):
+                self.calls.append(list(audio_paths))
+                if len(self.calls) == 1:
+                    body = json.dumps(
+                        {"error": "Preempted by higher-priority interactive request", "preempted": True}
+                    ).encode("utf-8")
+                    raise urllib.error.HTTPError(
+                        "http://127.0.0.1:8779/internal/v1/transcribe-window",
+                        503,
+                        "Service Unavailable",
+                        {"Content-Type": "application/json"},
+                        io.BytesIO(body),
+                    )
+                return {
+                    "segments": [
+                        {"speaker_tag": "S01", "start_sec": 1.0, "end_sec": 5.0, "text": "抢占后恢复"},
+                    ],
+                    "speaker_embeddings": [],
+                    "raw_text": "[1.0][S01]抢占后恢复[5.0]",
+                    "duration_sec": 60.0,
+                }
+
+        bridge = PreemptThenSucceedBridge()
+        res1 = self.pipeline.process_next_transcription_window(bridge, lane="backfill", flush_immediately=True)
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1["status"], "preempted")
+        self.assertTrue(res1["preempted"])
+        self.assertEqual(len(bridge.calls[0]), 2)
+
+        for cid in cids:
+            row = self.store.db.execute(
+                "SELECT transcription_status, retry_at, error, window_id FROM audio_chunks WHERE chunk_id=?",
+                (cid,),
+            ).fetchone()
+            self.assertEqual(row["transcription_status"], "pending")
+            self.assertEqual(row["retry_at"], 0)
+            self.assertIsNone(row["error"])
+            self.assertIsNone(row["window_id"])
+
+        tw_row = self.store.db.execute(
+            "SELECT status, error FROM transcription_windows WHERE window_id=?",
+            (res1["window_id"],),
+        ).fetchone()
+        self.assertEqual(tw_row["status"], "preempted")
+        self.assertIsNone(tw_row["error"])
+
+        # Immediate next backfill run (no sleep, no backoff) MUST re-select BOTH chunks together without splitting!
+        res2 = self.pipeline.process_next_transcription_window(bridge, lane="backfill", flush_immediately=True)
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["status"], "done")
+        self.assertEqual(len(bridge.calls), 2)
+        self.assertEqual(len(bridge.calls[1]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

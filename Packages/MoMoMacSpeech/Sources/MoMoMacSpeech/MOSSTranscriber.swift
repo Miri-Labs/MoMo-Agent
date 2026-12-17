@@ -59,20 +59,80 @@ public final class MOSSTranscriber: @unchecked Sendable {
 
     public final class CancellationToken: @unchecked Sendable {
         private let lock = NSLock()
-        private var cancelled = false
+        private var clientCancelled = false
+        private var preempted = false
+        private var cancelHandlers: [@Sendable () -> Void] = []
 
         public init() {}
 
         public var isCancelled: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return cancelled
+            return clientCancelled || preempted
+        }
+
+        public var isClientCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return clientCancelled
+        }
+
+        public var isPreempted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return preempted
+        }
+
+        /// Registers a callback fired once when the token is cancelled or preempted.
+        /// Invoked immediately (outside the lock) if already cancelled/preempted.
+        public func onCancel(_ handler: @escaping @Sendable () -> Void) {
+            let runImmediately: Bool
+            lock.lock()
+            if clientCancelled || preempted {
+                runImmediately = true
+            } else {
+                cancelHandlers.append(handler)
+                runImmediately = false
+            }
+            lock.unlock()
+            if runImmediately {
+                handler()
+            }
         }
 
         public func cancel() {
+            let handlers: [@Sendable () -> Void]
             lock.lock()
-            cancelled = true
+            let wasAlreadyActive = clientCancelled || preempted
+            clientCancelled = true
+            if wasAlreadyActive {
+                handlers = []
+            } else {
+                handlers = cancelHandlers
+                cancelHandlers.removeAll()
+            }
             lock.unlock()
+            for handler in handlers {
+                handler()
+            }
+        }
+
+        /// Signals cooperative preemption by a higher-priority interactive request (distinct from client disconnect).
+        public func preempt() {
+            let handlers: [@Sendable () -> Void]
+            lock.lock()
+            let wasAlreadyActive = clientCancelled || preempted
+            preempted = true
+            if wasAlreadyActive {
+                handlers = []
+            } else {
+                handlers = cancelHandlers
+                cancelHandlers.removeAll()
+            }
+            lock.unlock()
+            for handler in handlers {
+                handler()
+            }
         }
     }
 

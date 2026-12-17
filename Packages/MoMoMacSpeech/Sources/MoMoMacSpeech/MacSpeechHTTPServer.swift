@@ -18,7 +18,8 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
     private let vadQueue = DispatchQueue(label: "com.momoagent.macspeech.vad", qos: .userInitiated)
     private let acousticQueue = DispatchQueue(label: "com.momoagent.macspeech.acoustic", qos: .utility)
     private let prepQueue = DispatchQueue(label: "com.momoagent.macspeech.prep", qos: .userInitiated, attributes: .concurrent)
-    private let inferenceScheduler = PriorityInferenceScheduler(label: "com.momoagent.macspeech.inference")
+    private let prepSemaphore = DispatchSemaphore(value: 4)
+    private let inferenceScheduler: PriorityInferenceScheduler
     private var listener: NWListener?
 
     private static func makeEncoder() -> JSONEncoder {
@@ -39,10 +40,21 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
         }
     }
 
-    public init(port: UInt16, authToken: String, bundleManager: CoreMLBundleManager) {
+    public init(
+        port: UInt16,
+        authToken: String,
+        bundleManager: CoreMLBundleManager,
+        maxPendingInference: Int = 32,
+        agingBoostSeconds: Double = 60.0
+    ) {
         self.port = port
         self.authToken = authToken
         self.bundleManager = bundleManager
+        self.inferenceScheduler = PriorityInferenceScheduler(
+            label: "com.momoagent.macspeech.inference",
+            maxPending: maxPendingInference,
+            agingBoostSeconds: agingBoostSeconds
+        )
     }
 
     public func start() throws {
@@ -284,11 +296,23 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
         let cancelToken = MOSSTranscriber.CancellationToken()
         monitorClientDisconnect(conn: conn, cancelToken: cancelToken)
 
-        // Decode audio on concurrent CPU `prepQueue` BEFORE acquiring the serialized ANE scheduler,
+        // Decode audio on bounded concurrent CPU `prepQueue` BEFORE acquiring the serialized ANE scheduler,
         // so the next Live/Backfill/Dictate window finishes AAC->PCM decode while ANE is still busy
-        // and enters ANE in strict priority order (dictate > live/embed > backfill) with zero dead time.
+        // and enters ANE in strict priority order (dictate/embed > live > backfill) with zero dead time.
         prepQueue.async { [weak self] in
             guard let self else { return }
+            if cancelToken.isCancelled {
+                self.handleRequestError(
+                    conn: conn,
+                    method: method,
+                    path: path,
+                    error: SpeechEngineError.cancelled,
+                    cancelToken: cancelToken
+                )
+                return
+            }
+            self.prepSemaphore.wait()
+            defer { self.prepSemaphore.signal() }
             do {
                 if cancelToken.isCancelled {
                     throw SpeechEngineError.cancelled
@@ -300,12 +324,21 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     guard !req.audioPaths.isEmpty else {
                         throw SpeechEngineError.invalidRequest("audio_paths must not be empty")
                     }
+                    let priority: InferencePriority = (req.lane?.lowercased() == "live") ? .live : .backfill
+                    if !self.inferenceScheduler.canAccept(priority: priority) {
+                        throw SpeechEngineError.queueOverloaded
+                    }
                     let urls = req.audioPaths.map { URL(fileURLWithPath: $0) }
                     let (decoded, _) = try AudioDecoder.decodeConcatenated(urls: urls)
+                    if cancelToken.isCancelled {
+                        throw SpeechEngineError.cancelled
+                    }
                     let normalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
-                    let priority: InferencePriority = (req.lane?.lowercased() == "live") ? .live : .backfill
 
-                    self.inferenceScheduler.enqueue(priority: priority) { [weak self] in
+                    let enqueueResult = self.inferenceScheduler.enqueue(
+                        priority: priority,
+                        cancelToken: cancelToken
+                    ) { [weak self] in
                         guard let self else { return }
                         do {
                             if cancelToken.isCancelled {
@@ -320,9 +353,12 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                                     cancelToken: cancelToken
                                 )
                             }
+                            if cancelToken.isCancelled {
+                                throw SpeechEngineError.cancelled
+                            }
 
                             var speakerEmbeddings: [SpeakerClusterEmbedding] = []
-                            if !cancelToken.isCancelled && (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !tx.segments.isEmpty {
+                            if (req.extractSpeakerEmbeddings ?? true) && self.bundleManager.redimnetAvailable && !tx.segments.isEmpty {
                                 if let encoder = try? self.bundleManager.getReDimNet() {
                                     let segInputs = tx.segments.map {
                                         SpeakerSegmentInput(speakerTag: $0.speakerTag, startSec: $0.startSec, endSec: $0.endSec)
@@ -333,6 +369,9 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                                         vad: self.bundleManager.getVAD()
                                     )
                                 }
+                            }
+                            if cancelToken.isCancelled {
+                                throw SpeechEngineError.cancelled
                             }
 
                             let resp = TranscribeWindowResponse(
@@ -350,20 +389,41 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                             )
                             self.sendEncodable(conn: conn, status: 200, value: resp)
                         } catch {
-                            self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                            self.handleRequestError(
+                                conn: conn,
+                                method: method,
+                                path: path,
+                                error: error,
+                                cancelToken: cancelToken
+                            )
                         }
+                    }
+                    switch enqueueResult {
+                    case .enqueued:
+                        break
+                    case .rejectedOverloaded:
+                        throw SpeechEngineError.queueOverloaded
+                    case .cancelled:
+                        throw SpeechEngineError.cancelled
                     }
 
                 case ("POST", "/internal/v1/embed"):
                     let req = try decoder.decode(EmbedRequest.self, from: body)
                     let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
+                    if cancelToken.isCancelled {
+                        throw SpeechEngineError.cancelled
+                    }
                     let slice: [Float]
                     if let s = req.startSec, let e = req.endSec, e > s {
                         slice = AudioDecoder.slice(decoded.samples, startSec: s, endSec: e)
                     } else {
                         slice = decoded.samples
                     }
-                    self.inferenceScheduler.enqueue(priority: .live) { [weak self] in
+                    // Interactive voiceprint binding/enrollment (~0.1s) shares top priority with dictate.
+                    let enqueueResult = self.inferenceScheduler.enqueue(
+                        priority: .dictate,
+                        cancelToken: cancelToken
+                    ) { [weak self] in
                         guard let self else { return }
                         do {
                             if cancelToken.isCancelled {
@@ -378,15 +438,35 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                             )
                             self.sendEncodable(conn: conn, status: 200, value: res)
                         } catch {
-                            self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                            self.handleRequestError(
+                                conn: conn,
+                                method: method,
+                                path: path,
+                                error: error,
+                                cancelToken: cancelToken
+                            )
                         }
+                    }
+                    switch enqueueResult {
+                    case .enqueued:
+                        break
+                    case .rejectedOverloaded:
+                        throw SpeechEngineError.queueOverloaded
+                    case .cancelled:
+                        throw SpeechEngineError.cancelled
                     }
 
                 case ("POST", "/internal/v1/dictate"):
                     let req = try decoder.decode(DictateRequest.self, from: body)
                     let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: req.audioPath))
+                    if cancelToken.isCancelled {
+                        throw SpeechEngineError.cancelled
+                    }
                     let normalized = AudioDecoder.applyGentleGainNormalization(decoded.samples)
-                    self.inferenceScheduler.enqueue(priority: .dictate) { [weak self] in
+                    let enqueueResult = self.inferenceScheduler.enqueue(
+                        priority: .dictate,
+                        cancelToken: cancelToken
+                    ) { [weak self] in
                         guard let self else { return }
                         do {
                             if cancelToken.isCancelled {
@@ -401,15 +481,35 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                                 value: DictateResponse(text: res.text, durationSec: res.durationSec, elapsedSec: res.elapsedSec)
                             )
                         } catch {
-                            self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                            self.handleRequestError(
+                                conn: conn,
+                                method: method,
+                                path: path,
+                                error: error,
+                                cancelToken: cancelToken
+                            )
                         }
+                    }
+                    switch enqueueResult {
+                    case .enqueued:
+                        break
+                    case .rejectedOverloaded:
+                        throw SpeechEngineError.queueOverloaded
+                    case .cancelled:
+                        throw SpeechEngineError.cancelled
                     }
 
                 default:
                     self.sendResponse(conn: conn, status: 404, json: ["error": "Not found: \(method) \(path)"])
                 }
             } catch {
-                self.handleRequestError(conn: conn, method: method, path: path, error: error)
+                self.handleRequestError(
+                    conn: conn,
+                    method: method,
+                    path: path,
+                    error: error,
+                    cancelToken: cancelToken
+                )
             }
         }
     }
@@ -427,6 +527,7 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
             if isComplete || error != nil {
                 cancelToken.cancel()
+                conn.cancel()
             }
         }
     }
@@ -462,10 +563,45 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
         }
     }
 
-    private func handleRequestError(conn: NWConnection, method: String, path: String, error: Error) {
+    private func handleRequestError(
+        conn: NWConnection,
+        method: String,
+        path: String,
+        error: Error,
+        cancelToken: MOSSTranscriber.CancellationToken? = nil
+    ) {
         if case SpeechEngineError.cancelled = error {
+            if let cancelToken, cancelToken.isPreempted, !cancelToken.isClientCancelled {
+                Self.logError("\(method) \(path) -> HTTP 503: Preempted by higher-priority interactive request")
+                self.sendResponse(
+                    conn: conn,
+                    status: 503,
+                    json: [
+                        "error": "Preempted by higher-priority interactive request",
+                        "preempted": true,
+                    ]
+                )
+                return
+            }
             Self.logError("\(method) \(path) cancelled (client disconnected)")
             conn.cancel()
+            return
+        }
+        if case SpeechEngineError.preempted = error {
+            Self.logError("\(method) \(path) -> HTTP 503: Preempted by higher-priority interactive request")
+            self.sendResponse(
+                conn: conn,
+                status: 503,
+                json: [
+                    "error": "Preempted by higher-priority interactive request",
+                    "preempted": true,
+                ]
+            )
+            return
+        }
+        if case SpeechEngineError.queueOverloaded = error {
+            Self.logError("\(method) \(path) -> HTTP 503: Speech inference queue overloaded")
+            self.sendResponse(conn: conn, status: 503, json: ["error": "Speech inference queue overloaded"])
             return
         }
         let status: Int
@@ -525,31 +661,95 @@ enum InferencePriority: Int, Comparable {
     }
 }
 
+enum InferenceEnqueueResult: Equatable {
+    case enqueued
+    case rejectedOverloaded
+    case cancelled
+}
+
 /// Serializes ANE inference (Apple Silicon has a single Neural Engine; running 2 MOSS instances
-/// concurrently yields ~1.02x throughput at 2x RAM) while enforcing strict priority ordering
-/// (`dictate` > `live`/`embed` > `backfill`) and FIFO order within the same priority.
+/// concurrently yields ~1.02x throughput at 2x RAM) while enforcing:
+///   - Strict priority ordering (`dictate`/`embed` > `live` > `backfill`) with FIFO within a tier
+///   - Aging anti-starvation (backfill items waiting >= `agingBoostSeconds` elevate to `.live`, still < `.dictate`)
+///   - Bounded pending depth (`maxPending`, rejecting excess non-dictate requests immediately with HTTP 503)
+///   - Immediate removal of cancelled items from `pending` (releasing captured PCM buffers right away)
+///   - Cooperative preemption of an in-flight `.backfill` item when a `.dictate` request arrives
 final class PriorityInferenceScheduler: @unchecked Sendable {
     private struct Item {
+        let id: UInt64
         let priority: InferencePriority
         let seq: UInt64
+        let enqueuedAt: CFAbsoluteTime
+        let cancelToken: MOSSTranscriber.CancellationToken?
         let work: @Sendable () -> Void
     }
 
     private let queue: DispatchQueue
     private let lock = NSLock()
+    private let maxPending: Int
+    private let agingBoostSeconds: Double
     private var pending: [Item] = []
     private var nextSeq: UInt64 = 0
     private var isDraining = false
+    private var inFlightPriority: InferencePriority?
+    private var inFlightCancelToken: MOSSTranscriber.CancellationToken?
 
-    init(label: String) {
+    init(label: String, maxPending: Int = 32, agingBoostSeconds: Double = 60.0) {
         self.queue = DispatchQueue(label: label, qos: .userInitiated)
+        self.maxPending = max(1, maxPending)
+        self.agingBoostSeconds = max(0.0, agingBoostSeconds)
     }
 
-    func enqueue(priority: InferencePriority, work: @escaping @Sendable () -> Void) {
-        let shouldStartDrain: Bool
+    var pendingCount: Int {
         lock.lock()
+        defer { lock.unlock() }
+        return pending.count
+    }
+
+    func canAccept(priority: InferencePriority) -> Bool {
+        if priority == .dictate {
+            return true
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.count < maxPending
+    }
+
+    @discardableResult
+    func enqueue(
+        priority: InferencePriority,
+        cancelToken: MOSSTranscriber.CancellationToken? = nil,
+        work: @escaping @Sendable () -> Void
+    ) -> InferenceEnqueueResult {
+        if cancelToken?.isCancelled == true {
+            return .cancelled
+        }
+
+        let itemId: UInt64
+        let shouldStartDrain: Bool
+        let tokenToPreempt: MOSSTranscriber.CancellationToken?
+        let now = CFAbsoluteTimeGetCurrent()
+
+        lock.lock()
+        if priority != .dictate && pending.count >= maxPending {
+            lock.unlock()
+            return .rejectedOverloaded
+        }
         nextSeq &+= 1
-        pending.append(Item(priority: priority, seq: nextSeq, work: work))
+        itemId = nextSeq
+        pending.append(Item(
+            id: itemId,
+            priority: priority,
+            seq: itemId,
+            enqueuedAt: now,
+            cancelToken: cancelToken,
+            work: work
+        ))
+        if priority == .dictate && inFlightPriority == .backfill {
+            tokenToPreempt = inFlightCancelToken
+        } else {
+            tokenToPreempt = nil
+        }
         if !isDraining {
             isDraining = true
             shouldStartDrain = true
@@ -558,35 +758,70 @@ final class PriorityInferenceScheduler: @unchecked Sendable {
         }
         lock.unlock()
 
+        // Invoke preemption & register cancellation pruning strictly outside `lock` to guarantee
+        // deadlock-free lock ordering (`CancellationToken.lock` is never held while calling back).
+        tokenToPreempt?.preempt()
+        cancelToken?.onCancel { [weak self] in
+            self?.cancelItem(id: itemId)
+        }
+
         if shouldStartDrain {
             queue.async { [weak self] in
                 self?.drainLoop()
             }
         }
+        return .enqueued
+    }
+
+    private func cancelItem(id: UInt64) {
+        var removed: Item?
+        lock.lock()
+        if let idx = pending.firstIndex(where: { $0.id == id }) {
+            removed = pending.remove(at: idx)
+        }
+        lock.unlock()
+        // Drop `removed` (and any captured Float32 PCM buffers) strictly outside `lock`.
+        _ = removed
+    }
+
+    private func effectivePriority(for item: Item, now: CFAbsoluteTime) -> InferencePriority {
+        if item.priority == .backfill && (now - item.enqueuedAt) >= agingBoostSeconds {
+            return .live
+        }
+        return item.priority
     }
 
     private func drainLoop() {
         while true {
-            let nextWork: (@Sendable () -> Void)?
+            let selected: Item?
+            let now = CFAbsoluteTimeGetCurrent()
             lock.lock()
+            inFlightPriority = nil
+            inFlightCancelToken = nil
             if pending.isEmpty {
                 isDraining = false
-                nextWork = nil
+                selected = nil
             } else {
                 var bestIdx = 0
+                var bestPriority = effectivePriority(for: pending[0], now: now)
                 for idx in 1..<pending.count {
                     let cand = pending[idx]
+                    let candPriority = effectivePriority(for: cand, now: now)
                     let best = pending[bestIdx]
-                    if cand.priority > best.priority || (cand.priority == best.priority && cand.seq < best.seq) {
+                    if candPriority > bestPriority || (candPriority == bestPriority && cand.seq < best.seq) {
                         bestIdx = idx
+                        bestPriority = candPriority
                     }
                 }
-                nextWork = pending.remove(at: bestIdx).work
+                let item = pending.remove(at: bestIdx)
+                inFlightPriority = item.priority
+                inFlightCancelToken = item.cancelToken
+                selected = item
             }
             lock.unlock()
 
-            guard let work = nextWork else { return }
-            work()
+            guard let item = selected else { return }
+            item.work()
         }
     }
 }
