@@ -413,6 +413,108 @@ class DiagnosticsBundleTests(unittest.TestCase):
 
             asyncio.run(run())
 
+    def test_diagnostics_keeps_newest_decisions_tickets_and_sanitizes_master_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+            # DSH returns decisions & tickets newest-first; ensure diagnostics retains the newest 25/20, not oldest.
+            decisions_newest_first = [
+                {
+                    "id": f"dec-{idx:02d}",
+                    "kind": "unavailable",
+                    "at": f"2026-12-17T00:{idx:02d}:00Z",
+                    "triggerIds": [f"momo:tr-{idx:02d}"],
+                    "reason": [{"code": "timeout"}],
+                }
+                for idx in range(30, 0, -1)
+            ]
+            tickets_newest_first = [
+                {
+                    "id": f"tk-{idx:02d}",
+                    "state": "ended",
+                    "createdAt": f"2026-12-16T00:{idx:02d}:00Z",
+                    "updatedAt": f"2026-12-17T00:{idx:02d}:00Z",
+                }
+                for idx in range(25, 0, -1)
+            ]
+            gw_state = {
+                "engine": "superagent",
+                "provider": "momo-custom",
+                "model": "MiniMax-M3.1-Flash",
+                "wire_api": "openai-completions",
+                "context_window": 1_000_000,
+                "paused": False,
+                "orchestratorError": {
+                    "turn": 9,
+                    "seq": 210,
+                    "at": "2026-12-17T03:00:00Z",
+                    "code": "MAX_TOKENS",
+                    "provider": "momo-custom",
+                    "triggerIds": ["momo:chat-1", "momo:chat-2"],
+                    "message": "Truncated Bearer sk-secret-diag-999999999 /Users/secretbob/file",
+                },
+                "masterSession": {
+                    "status": "idle",
+                    "inboxPending": 0,
+                    "eventCount": 420,
+                    "sizeBytes": 1_500_000,
+                    "estimatedTokens": 124_000,
+                    "contextWindow": 128_000,
+                    "lastTurnEndReason": "max-tokens",
+                    "consecutiveMaxTokensTurns": 3,
+                    "compactionFailures": 2,
+                    "recentEvents": [
+                        {
+                            "seq": 209,
+                            "at": "2026-12-17T02:59:59Z",
+                            "type": "assistant/message",
+                            "inputTokens": 124_000,
+                            "outputTokens": 1,
+                            "toolCalls": 0,
+                            "secretText": "PRIVATE_ASSISTANT_TEXT_MUST_NOT_LEAK",
+                        },
+                        {
+                            "seq": 210,
+                            "at": "2026-12-17T03:00:00Z",
+                            "type": "turn/end",
+                            "kind": "max-tokens",
+                        },
+                    ],
+                },
+                "decisions": decisions_newest_first,
+                "tickets": tickets_newest_first,
+            }
+            summary = diagnostics_bundle.build_diagnostics_summary(data, gateway_state=gw_state, repo_root=ROOT)
+            serialized = json.dumps(summary, ensure_ascii=False)
+            self.assertNotIn("sk-secret-diag", serialized)
+            self.assertNotIn("secretbob", serialized)
+            self.assertNotIn("PRIVATE_ASSISTANT_TEXT_MUST_NOT_LEAK", serialized)
+
+            self.assertEqual(summary["runtime"]["wire_api"], "openai-completions")
+            self.assertEqual(summary["runtime"]["context_window"], 1_000_000)
+
+            live = summary["live_orchestrator"]
+            self.assertEqual([d["id"] for d in live["recent_decisions"]][:3], ["dec-30", "dec-29", "dec-28"])
+            self.assertEqual(len(live["recent_decisions"]), 25)
+            self.assertEqual(live["recent_decisions"][-1]["id"], "dec-06")
+            self.assertEqual([t["id"] for t in live["recent_tickets"]][:3], ["tk-25", "tk-24", "tk-23"])
+            self.assertEqual(len(live["recent_tickets"]), 20)
+            self.assertEqual(live["recent_tickets"][-1]["id"], "tk-06")
+
+            # Also handle oldest-first inputs deterministically.
+            reversed_summary = diagnostics_bundle.build_diagnostics_summary(
+                data,
+                gateway_state={**gw_state, "decisions": list(reversed(decisions_newest_first)), "tickets": list(reversed(tickets_newest_first))},
+                repo_root=ROOT,
+            )
+            self.assertEqual(reversed_summary["live_orchestrator"]["recent_decisions"][0]["id"], "dec-30")
+            self.assertEqual(reversed_summary["live_orchestrator"]["recent_tickets"][0]["id"], "tk-25")
+
+            self.assertEqual(live["orchestrator_error"]["code"], "MAX_TOKENS")
+            self.assertEqual(live["orchestrator_error"]["trigger_count"], 2)
+            self.assertEqual(live["master_session"]["lastTurnEndReason"], "max-tokens")
+            self.assertEqual(live["master_session"]["estimatedTokens"], 124_000)
+            self.assertEqual(live["master_session"]["recent_events"][0]["outputTokens"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

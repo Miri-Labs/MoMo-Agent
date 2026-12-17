@@ -367,6 +367,84 @@ def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
     return {"recent_events": entries, "total_recorded": len(raw_events)}
 
 
+def _select_newest_records(items: list[Any], *, limit: int, time_keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Return up to `limit` newest dict entries regardless of whether caller passed newest-first or oldest-first."""
+    dicts = [item for item in items if isinstance(item, dict)]
+    if len(dicts) <= limit:
+        return dicts
+    has_ts = any(any(isinstance(item.get(k), str) and item.get(k) for k in time_keys) for item in dicts)
+    if not has_ts:
+        return dicts[:limit]
+    indexed = list(enumerate(dicts))
+    indexed.sort(
+        key=lambda pair: (
+            next((str(pair[1][k]) for k in time_keys if isinstance(pair[1].get(k), str) and pair[1].get(k)), ""),
+            -pair[0],
+        ),
+        reverse=True,
+    )
+    return [pair[1] for pair in indexed[:limit]]
+
+
+def _sanitize_orchestrator_error(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("turn", "seq", "status"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = val
+    for key, max_len in (("at", 64), ("code", 80), ("provider", 80), ("message", 200)):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = redact_paths(redact_text(val.strip(), max_len=max_len))
+    raw_triggers = raw.get("triggerIds")
+    if isinstance(raw_triggers, list):
+        out["trigger_count"] = len(raw_triggers)
+    return out or None
+
+
+def _sanitize_master_session(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("status", "lastTurnEndReason"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()[:40]
+    for key in (
+        "inboxPending",
+        "eventCount",
+        "sizeBytes",
+        "estimatedTokens",
+        "contextWindow",
+        "consecutiveMaxTokensTurns",
+        "compactionFailures",
+    ):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = val
+    raw_events = raw.get("recentEvents")
+    if isinstance(raw_events, list):
+        events: list[dict[str, Any]] = []
+        for item in raw_events[-12:]:
+            if not isinstance(item, dict):
+                continue
+            clean_ev: dict[str, Any] = {}
+            for k in ("seq", "status", "retry", "inputTokens", "outputTokens", "toolCalls"):
+                v = item.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    clean_ev[k] = v
+            for k, lim in (("at", 64), ("type", 40), ("kind", 40), ("code", 64), ("provider", 64)):
+                v = item.get(k)
+                if isinstance(v, str) and v.strip():
+                    clean_ev[k] = redact_text(v.strip(), max_len=lim)
+            if clean_ev:
+                events.append(clean_ev)
+        out["recent_events"] = events
+    return out or None
+
+
 def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(gateway_state, dict):
         return None
@@ -383,12 +461,16 @@ def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, An
         snap["health"] = sanitized_health
     if "paused" in gateway_state:
         snap["paused"] = bool(gateway_state["paused"])
+    orch_err = _sanitize_orchestrator_error(gateway_state.get("orchestratorError"))
+    if orch_err:
+        snap["orchestrator_error"] = orch_err
+    master_sess = _sanitize_master_session(gateway_state.get("masterSession"))
+    if master_sess:
+        snap["master_session"] = master_sess
     raw_decisions = gateway_state.get("decisions")
     if isinstance(raw_decisions, list):
         decs: list[dict[str, Any]] = []
-        for dec in raw_decisions[-25:]:
-            if not isinstance(dec, dict):
-                continue
+        for dec in _select_newest_records(raw_decisions, limit=25, time_keys=("at",)):
             reason_codes: list[str] = []
             raw_reason = dec.get("reason")
             if isinstance(raw_reason, list):
@@ -410,9 +492,7 @@ def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, An
     raw_tickets = gateway_state.get("tickets")
     if isinstance(raw_tickets, list):
         tks: list[dict[str, Any]] = []
-        for t in raw_tickets[-20:]:
-            if not isinstance(t, dict):
-                continue
+        for t in _select_newest_records(raw_tickets, limit=20, time_keys=("updatedAt", "createdAt")):
             ended = t.get("ended")
             tks.append({
                 "id": t.get("id"),
@@ -467,6 +547,8 @@ def build_diagnostics_summary(
         "provider": str(gw.get("provider") or profile_meta.get("provider") or ""),
         "model": str(gw.get("model") or profile_meta.get("model") or ""),
         "endpoint_host": str(gw.get("endpoint_host") or profile_meta.get("endpoint_host") or ""),
+        "wire_api": gw.get("wire_api"),
+        "context_window": gw.get("context_window"),
         "dsh_ready": gw.get("dsh_ready"),
         "dsh_error": redact_text(str(gw["dsh_error"]), max_len=200) if gw.get("dsh_error") else None,
         "uptime_s": gw.get("uptime_s"),

@@ -706,7 +706,18 @@ final class DesktopModel {
                 guard !providerKey.contains(where: { $0.isNewline || $0 == "\"" || $0 == "'" }) else { throw DesktopError.message(String(localized: "API 密钥格式不正确。")) }
                 let file = profileDirectory.appendingPathComponent("config.yaml")
                 var config = await readProfileConfiguration(from: file)
-                config["model"] = ["provider": "custom", "default": modelName, "base_url": providerURL, "context_length": 128000]
+                var nextModel: [String: Any] = ["provider": "custom", "default": modelName, "base_url": providerURL]
+                if let existing = config["model"] as? [String: Any],
+                   existing["default"] as? String == modelName,
+                   existing["base_url"] as? String == providerURL {
+                    if let existingLength = existing["context_length"] as? Int, existingLength != 128000 {
+                        nextModel["context_length"] = existingLength
+                    }
+                    if let existingAPI = existing["api"] as? String, !existingAPI.isEmpty {
+                        nextModel["api"] = existingAPI
+                    }
+                }
+                config["model"] = nextModel
                 let probeStarted = Date()
                 try await verifyModel(url: url)
                 verified = try await modelCommand("custom-verified", provider: .api, verifiedEndpoint: (url, probeStarted))
@@ -758,6 +769,25 @@ final class DesktopModel {
         }
     }
 
+    private static func isAnthropicCompatibleURL(_ url: URL) -> Bool {
+        if url.host?.lowercased() == "api.anthropic.com" { return true }
+        return url.pathComponents.contains { $0.lowercased() == "anthropic" }
+    }
+
+    private static func normalizedAnthropicBaseURL(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        let lower = path.lowercased()
+        for suffix in ["/v1/messages", "/messages", "/v1"] where lower.hasSuffix(suffix) {
+            path.removeLast(suffix.count)
+            while path.hasSuffix("/") { path.removeLast() }
+            break
+        }
+        components.path = path
+        return components.url ?? url
+    }
+
     private func verifyModel(url: URL) async throws {
         var credential = providerKey
         if credential.isEmpty {
@@ -765,10 +795,38 @@ final class DesktopModel {
             credential = env.components(separatedBy: .newlines).first(where: { $0.hasPrefix("OPENAI_API_KEY=") }).map { String($0.dropFirst(15)) } ?? ""
         }
         guard !credential.isEmpty, !credential.contains(where: { $0.isNewline }) else { throw DesktopError.message(String(localized: "请填写模型 API 密钥。")) }
-        var request = URLRequest(url: url.appendingPathComponent("chat/completions")); request.timeoutInterval = 30
-        request.httpMethod = "POST"; request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model":modelName,"messages":[["role":"user","content":"Reply OK."]],"max_tokens":16])
+        let isAnthropic = Self.isAnthropicCompatibleURL(url)
+        var request: URLRequest
+        if isAnthropic {
+            let base = Self.normalizedAnthropicBaseURL(url)
+            request = URLRequest(url: base.appendingPathComponent("v1/messages"))
+            request.timeoutInterval = 45
+            request.httpMethod = "POST"
+            if credential.hasPrefix("sk-ant-oat") {
+                request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
+            } else {
+                request.setValue(credential, forHTTPHeaderField: "x-api-key")
+            }
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: [
+                "model": modelName,
+                "max_tokens": 16,
+                "messages": [["role": "user", "content": "Reply OK."]],
+            ])
+        } else {
+            let maxTokensKey = url.host?.lowercased() == "api.openai.com" ? "max_completion_tokens" : "max_tokens"
+            request = URLRequest(url: url.appendingPathComponent("chat/completions"))
+            request.timeoutInterval = 45
+            request.httpMethod = "POST"
+            request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: [
+                "model": modelName,
+                "messages": [["role": "user", "content": "Reply OK."]],
+                maxTokensKey: 16,
+            ])
+        }
         let (data, response) = try await controlSession.data(for: request, delegate: ControlNoRedirects.shared)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         if [401, 403].contains(statusCode) {
@@ -777,9 +835,17 @@ final class DesktopModel {
         if [402, 429].contains(statusCode) {
             throw DesktopError.message(String(localized: "当前 API 服务额度不足或正处于限流状态，请检查账户额度或更换服务。"))
         }
-        guard statusCode == 200,
-              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = object["choices"] as? [[String: Any]], !choices.isEmpty else {
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let validResponse: Bool
+        if isAnthropic {
+            let content = object?["content"] as? [[String: Any]]
+            let responseID = object?["id"] as? String
+            validResponse = statusCode == 200 && ((content?.isEmpty == false) || (responseID?.isEmpty == false))
+        } else {
+            let choices = object?["choices"] as? [[String: Any]]
+            validResponse = statusCode == 200 && (choices?.isEmpty == false)
+        }
+        guard validResponse else {
             throw DesktopError.message(String(localized: "模型连接验证失败，请检查地址、模型名称和密钥。"))
         }
     }
