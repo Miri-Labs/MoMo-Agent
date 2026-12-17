@@ -681,6 +681,7 @@ struct AgentActiveTasksSheet: View {
     @State private var isIncompleteExpanded = false
     @State private var overviewFailed = false
     @State private var scheduledFailed = false
+    @State private var scheduledRetryNonce: UInt64 = 0
     @State private var scheduledActionError: String?
     @State private var togglingTaskIDs: Set<String> = []
 
@@ -805,17 +806,23 @@ struct AgentActiveTasksSheet: View {
                 do { try await Task.sleep(for: .milliseconds(3200)) } catch { return }
             }
         }
-        .task(id: "\(store.map { ObjectIdentifier($0).hashValue } ?? 0)-\(activeTab.rawValue)-\(store?.canContactServer ?? false)") {
+        .task(id: "\(store.map { ObjectIdentifier($0).hashValue } ?? 0)-\(activeTab.rawValue)-\(store?.connectionState.rawValue ?? "none")-\(store?.connectionReadyRevision ?? 0)-\(scheduledRetryNonce)") {
             guard let store, store.canContactServer else { return }
-            if activeTab == .scheduled || !store.scheduledTasksLoaded {
+            guard activeTab == .scheduled || !store.scheduledTasksLoaded else { return }
+            if store.connectionState == .ready, !store.scheduledTasksLoaded {
+                scheduledFailed = false
+            }
+            while !Task.isCancelled {
                 do {
                     try await store.refreshScheduledTasks()
                     scheduledFailed = false
+                    return
                 } catch {
                     guard !Task.isCancelled else { return }
                     if !store.scheduledTasksLoaded {
                         scheduledFailed = true
                     }
+                    do { try await Task.sleep(for: .milliseconds(3200)) } catch { return }
                 }
             }
         }
@@ -981,14 +988,7 @@ struct AgentActiveTasksSheet: View {
                 if let store, store.canContactServer {
                     Button("重试") {
                         scheduledFailed = false
-                        Task {
-                            do {
-                                try await store.refreshScheduledTasks()
-                                scheduledFailed = false
-                            } catch {
-                                scheduledFailed = true
-                            }
-                        }
+                        scheduledRetryNonce &+= 1
                     }
                     .font(.system(size: 13, weight: .medium))
                     .buttonStyle(.plain)

@@ -125,6 +125,7 @@ final class ScheduledTaskTests: XCTestCase {
             "/momo/v1/scheduled-tasks/st_1/run",
             "/momo/v1/scheduled-tasks/st_1/delete",
         ])
+        XCTAssertEqual(transport.captured.map(\.timeoutInterval), [12, 15, 15, 15])
     }
 
     @MainActor
@@ -179,5 +180,76 @@ final class ScheduledTaskTests: XCTestCase {
 
     func testDomainResourceDecodesScheduledTasks() {
         XCTAssertEqual(ConversationDomainResource(rawValue: "scheduled_tasks"), .scheduledTasks)
+    }
+
+    @MainActor
+    func testConnectionReadyRevisionIncrementsOnlyOnReconnectConfirmation() async throws {
+        let workspaceID = UUID()
+        let assistantID = UUID()
+        let instanceID = UUID()
+        let sessionID = "momo-main-\(assistantID.uuidString.lowercased())"
+        let convJSON = """
+        {
+          "conversation_id": "shared",
+          "assistant_id": "\(assistantID.uuidString)",
+          "instance_id": "\(instanceID.uuidString)",
+          "session_id": "\(sessionID)",
+          "capabilities": {
+            "shared_conversation": true,
+            "server_owned_completion": true,
+            "durable_steering": true,
+            "independent_chat_while_waiting": false,
+            "system_push": false
+          }
+        }
+        """
+        let snapJSON = """
+        {
+          "conversation_id": "shared",
+          "cursor": 0,
+          "messages": { "data": [], "next_cursor": 0, "has_more": false },
+          "runs": [],
+          "background_work": [],
+          "message_states": {}
+        }
+        """
+        let transport = StubTransport { req in
+            let path = req.url?.path ?? ""
+            if path == "/momo/v1/conversation" {
+                return (200, Data(convJSON.utf8))
+            }
+            if path == "/momo/v1/conversation/snapshot" {
+                return (200, Data(snapJSON.utf8))
+            }
+            if path == "/momo/v1/conversation/messages" {
+                return (200, Data("{\"data\":[],\"next_cursor\":0,\"has_more\":false}".utf8))
+            }
+            if path == "/momo/v1/conversation/runs" {
+                return (200, Data("{\"data\":[]}".utf8))
+            }
+            return (404, Data("{}".utf8))
+        }
+        let url = URL(string: "http://127.0.0.1:8788")!
+        let client = try AgentClient(baseURL: url, credential: "secret", assistantID: assistantID, transport: transport)
+        let conn = AgentConnection(workspaceID: workspaceID, assistantID: assistantID, instanceID: instanceID, baseURL: url)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("momo-conn-rev-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = try RemoteTaskStore(file: tmp, connection: conn, client: client)
+
+        XCTAssertEqual(store.connectionReadyRevision, 0)
+        await store.refresh()
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertEqual(store.connectionReadyRevision, 1)
+
+        // Repeated steady-state refresh in the same foreground must not spuriously bump the revision.
+        await store.refresh()
+        XCTAssertEqual(store.connectionReadyRevision, 1)
+
+        // After a transient link failure, recovering back to `.ready` must bump the revision.
+        store.recordConnectionFailure(URLError(.timedOut))
+        XCTAssertEqual(store.connectionState, .retrying)
+        await store.refresh(userInitiated: true)
+        XCTAssertEqual(store.connectionState, .ready)
+        XCTAssertEqual(store.connectionReadyRevision, 2)
     }
 }

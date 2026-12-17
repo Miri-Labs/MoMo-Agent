@@ -133,34 +133,37 @@ private struct ScheduledTaskRunEnvelope: Decodable {
 }
 
 extension AgentClient {
-    public func scheduledTasks() async throws -> [ScheduledTask] {
-        let data = try await request(path: ["momo", "v1", "scheduled-tasks"])
+    public func scheduledTasks(timeout: TimeInterval = 12) async throws -> [ScheduledTask] {
+        let data = try await request(path: ["momo", "v1", "scheduled-tasks"], timeout: timeout)
         return try JSONDecoder().decode(ScheduledTasksListEnvelope.self, from: data).tasks
     }
 
-    public func toggleScheduledTask(id: String, enabled: Bool) async throws -> ScheduledTask {
+    public func toggleScheduledTask(id: String, enabled: Bool, timeout: TimeInterval = 15) async throws -> ScheduledTask {
         let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
         let data = try await request(
             path: ["momo", "v1", "scheduled-tasks", id, "toggle"],
             method: "POST",
-            body: body
+            body: body,
+            timeout: timeout
         )
         return try JSONDecoder().decode(ScheduledTaskEnvelope.self, from: data).task
     }
 
-    public func deleteScheduledTask(id: String) async throws {
+    public func deleteScheduledTask(id: String, timeout: TimeInterval = 15) async throws {
         _ = try await request(
             path: ["momo", "v1", "scheduled-tasks", id, "delete"],
             method: "POST",
-            body: Data("{}".utf8)
+            body: Data("{}".utf8),
+            timeout: timeout
         )
     }
 
-    public func runScheduledTask(id: String) async throws -> ScheduledTaskRunReceipt {
+    public func runScheduledTask(id: String, timeout: TimeInterval = 15) async throws -> ScheduledTaskRunReceipt {
         let data = try await request(
             path: ["momo", "v1", "scheduled-tasks", id, "run"],
             method: "POST",
-            body: Data("{}".utf8)
+            body: Data("{}".utf8),
+            timeout: timeout
         )
         return try JSONDecoder().decode(ScheduledTaskRunEnvelope.self, from: data).run
     }

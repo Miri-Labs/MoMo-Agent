@@ -84,6 +84,9 @@ public final class RemoteTaskStore {
     }
     public enum ConnectionState: String, Sendable { case ready, retrying, authenticationRequired, unavailable }
     public private(set) var connectionState: ConnectionState = .ready
+    /// Incremented whenever the live connection transitions into a confirmed ready state
+    /// (including foreground reconnects where `connectionState` stayed `.ready`).
+    public private(set) var connectionReadyRevision: UInt64 = 0
     public private(set) var nextConnectionAttempt: Date?
     @ObservationIgnored public var onAuthenticationRequired: (() -> Void)?
     @ObservationIgnored public var onRunSettled: (() -> Void)?
@@ -2732,7 +2735,10 @@ public final class RemoteTaskStore {
         }
         confirmedInCurrentForeground = true
         connectionState = .ready; connectionFailures = 0; nextConnectionAttempt = nil
-        if restored { onConnectionRestored?() }
+        if restored {
+            connectionReadyRevision &+= 1
+            onConnectionRestored?()
+        }
     }
 
     private func liveConnectionConfirmed() {
