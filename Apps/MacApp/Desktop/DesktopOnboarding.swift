@@ -56,20 +56,12 @@ struct ModelConnectionFields: View {
                 if continueSetup {
                     pageTitle("配置 API")
                 } else {
-                    HStack {
-                        Label("自定义兼容 OpenAI API", systemImage: "key.horizontal").font(.system(size: 14, weight: .medium))
-                        Spacer()
-                        Button("更换服务") {
-                            choosingModel = false
-                            page = .choices
-                            model.failure = nil
-                        }
-                        .buttonStyle(DesktopSetupButton(minimumHeight: 28, fontSize: 12))
-                        .disabled(model.busy != nil || model.loadingModelAccount)
-                    }.padding(.vertical, 6)
+                    Label("自定义兼容 OpenAI API", systemImage: "key.horizontal")
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.vertical, 6)
                 }
                 apiFields
-                Text("密钥保存在这台电脑。验证时会发送一条测试消息。")
+                Text("密钥仅保存在这台 Mac，保存时会发送一条测试请求校验。")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                 if continueSetup { continueButton }
             case .subscription:
@@ -128,7 +120,7 @@ struct ModelConnectionFields: View {
                     backButton
                     Spacer()
                     if currentPage == .api || currentPage == .subscription {
-                        Button(model.status?.agentOnline == true ? "保存并重启" : "保存并启动") {
+                        Button(model.status?.agentOnline == true ? "保存并应用" : "保存并启动") {
                             Task { await model.connectModel(continueSetup: false) }
                         }
                         .buttonStyle(DesktopSetupButton(minimumHeight: 36, fontSize: 13))
@@ -182,7 +174,7 @@ struct ModelConnectionFields: View {
             .disabled(model.busy != nil || model.loadingModelAccount)
             .accessibilityIdentifier("model.back")
         } else {
-            Button(currentPage == .login ? "返回" : "更换接入服务") {
+            Button(currentPage == .login ? "返回" : "更换服务") {
                 choosingModel = false
                 let origin = currentPage
                 if origin == .login { model.cancelModelConnection() }
