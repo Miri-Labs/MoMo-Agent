@@ -159,9 +159,19 @@
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped including tools.spec.ts + locales.spec.ts + docs.spec.ts, and tsdown build) and Tests/AgentRuntime/test_superagent_runtime.py (73 tests OK)."
     },
     {
+      "file": "src/executor/dsh.ts, tests/session-management.spec.ts, lib/index.js",
+      "reason": "Generalize NON_TRANSIENT quota/plan-limit/balance exhaustion matching across English and Chinese providers so HTTP 429 plan-quota errors fail fast instead of burning transient retries.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped, and tsdown build), Tests/Support/check-architecture-invariants.py PASS, and Tests/Support/run-agent-runtime-tests.py (437 tests OK, 7 skipped)."
+    },
+    {
+      "file": "cordis.patch.yml, src/app/role-models.ts, src/app/sessions.ts, src/executor/dsh.ts, tests/{bundle-patch,role-models,session-management}.spec.ts, lib/index.js",
+      "reason": "Prevent permanent MODEL_SWITCH_COMPACTION_FAILED deadlocks when switching models/providers on resumed sessions: bind compaction-basic summarizationProvider/summarizationModel in router and worker presets to MOMO_LLM_PROVIDER/MOMO_LLM_MODEL when set, install an llm/stream compaction fallback in Sessions/role-models that transparently redirects stale/removed model failures (UNKNOWN_MODEL, NO_ADAPTER, AUTH, QUOTA, etc.) to the active switched model and trims oldest middle turns on cross-window CONTEXT_WINDOW_EXCEEDED, and mark MODEL_SWITCH_COMPACTION_FAILED non-transient.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1267 passed / 1 opt-in skipped, and tsdown build), Tests/Support/check-architecture-invariants.py PASS, and Tests/Support/run-agent-runtime-tests.py (469 tests OK, 7 skipped)."
+    },
+    {
       "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/index.js",
-      "reason": "Hot-inject LEARNINGS.md active rules (<=1200 chars, excluding cold archive/observing sections) inside tail systemPrompt.context('momo-memory') without touching surface-0 prefix cache, exclude LEARNINGS.md from Top-80 vault index duplication, and fix memories directory fallback order to prefer memories -> profile/memories -> hermes/memories.",
-      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1264 passed / 1 opt-in skipped, and tsdown build updating lib/index.js)."
+      "reason": "Hot-inject LEARNINGS.md active rules (<=1200 chars, excluding cold archive/observing sections) inside tail systemPrompt.context('momo-memory') without touching surface-0 prefix cache, align PROACTIVE_PREFERENCES.md read budget to 5000 chars, exclude LEARNINGS.md from Top-80 vault index duplication, and fix memories directory fallback order to prefer memories -> profile/memories -> hermes/memories.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files, and tsdown build updating lib/index.js)."
     }
   ]
 }

@@ -27,20 +27,42 @@ public struct SpeechBundleStatus: Codable, Sendable {
     }
 }
 
-/// Manages lazy loading, serial CoreML execution, and automatic idle eviction of
+/// Manages lazy loading, per-model single-flight CoreML initialization, and automatic idle eviction of
 /// `SileroVAD.mlmodelc`, `MOSSCoreML` (`MOSSAudioEncoder` + `MOSSDecoder` + `embedding.int8.bin`),
 /// `ReDimNet2Plus` (`ReDimNet2Plus.mlmodelc`), and `AudioSetAST` (`AudioSetAST.mlmodelc`).
+///
+/// Locking invariant:
+/// - `stateLock` protects ONLY microsecond in-memory cache/generation reads & swaps.
+/// - Heavy CoreML model compilation/loading (`MOSSTranscriber`, `ReDimNetVoiceEncoder`, `AudioSetASTRunner`,
+///   `SileroVADRunner`), CoreML handle deallocation, and filesystem `FileManager.fileExists` checks MUST NEVER
+///   run while holding `stateLock`.
+/// - Each model family has its own load lock (`vadLoadLock`, `mossLoadLock`, `redimnetLoadLock`, `audioSetLoadLock`)
+///   so a slow MOSS E5RT/ANE compile never blocks `status()`, `/internal/v1/health`, `getVAD()`, or `unload*()`.
 public final class CoreMLBundleManager: @unchecked Sendable {
     public let modelsRoot: URL
     public let idleEvictionSeconds: TimeInterval
 
-    private let lock = NSLock()
+    private let stateLock = NSLock()
+    private let vadLoadLock = NSLock()
+    private let mossLoadLock = NSLock()
+    private let redimnetLoadLock = NSLock()
+    private let audioSetLoadLock = NSLock()
+
     private var vad: SileroVADRunner?
     private var moss: MOSSTranscriber?
     private var redimnet: ReDimNetVoiceEncoder?
     private var audioSet: AudioSetASTRunner?
+    private var vadGeneration: UInt64 = 0
+    private var mossGeneration: UInt64 = 0
+    private var redimnetGeneration: UInt64 = 0
+    private var audioSetGeneration: UInt64 = 0
     private var lastUsedDate: Date?
     private var idleTimer: DispatchSourceTimer?
+
+    private let vadLoader: @Sendable (URL?) -> SileroVADRunner
+    private let mossLoader: @Sendable (URL) throws -> MOSSTranscriber
+    private let redimnetLoader: @Sendable (URL) throws -> ReDimNetVoiceEncoder
+    private let audioSetLoader: @Sendable (URL) throws -> AudioSetASTRunner
 
     public static var defaultModelsRoot: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -52,9 +74,34 @@ public final class CoreMLBundleManager: @unchecked Sendable {
             .appendingPathComponent("speech-coreml-v1", isDirectory: true)
     }
 
-    public init(modelsRoot: URL = CoreMLBundleManager.defaultModelsRoot, idleEvictionSeconds: TimeInterval = 1800) {
+    public convenience init(
+        modelsRoot: URL = CoreMLBundleManager.defaultModelsRoot,
+        idleEvictionSeconds: TimeInterval = 1800
+    ) {
+        self.init(
+            modelsRoot: modelsRoot,
+            idleEvictionSeconds: idleEvictionSeconds,
+            vadLoader: { SileroVADRunner(modelURL: $0) },
+            mossLoader: { try MOSSTranscriber(bundleDirectory: $0) },
+            redimnetLoader: { try ReDimNetVoiceEncoder(bundleDirectory: $0) },
+            audioSetLoader: { try AudioSetASTRunner(bundleDirectory: $0) }
+        )
+    }
+
+    internal init(
+        modelsRoot: URL,
+        idleEvictionSeconds: TimeInterval,
+        vadLoader: @escaping @Sendable (URL?) -> SileroVADRunner = { SileroVADRunner(modelURL: $0) },
+        mossLoader: @escaping @Sendable (URL) throws -> MOSSTranscriber = { try MOSSTranscriber(bundleDirectory: $0) },
+        redimnetLoader: @escaping @Sendable (URL) throws -> ReDimNetVoiceEncoder = { try ReDimNetVoiceEncoder(bundleDirectory: $0) },
+        audioSetLoader: @escaping @Sendable (URL) throws -> AudioSetASTRunner = { try AudioSetASTRunner(bundleDirectory: $0) }
+    ) {
         self.modelsRoot = modelsRoot
         self.idleEvictionSeconds = idleEvictionSeconds
+        self.vadLoader = vadLoader
+        self.mossLoader = mossLoader
+        self.redimnetLoader = redimnetLoader
+        self.audioSetLoader = audioSetLoader
         startIdleWatchdog()
     }
 
@@ -111,58 +158,123 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     }
 
     public func status() -> SpeechBundleStatus {
-        lock.lock()
-        defer { lock.unlock() }
+        let sileroAvail = sileroAvailable
+        let mossAvail = mossAvailable
+        let redimnetAvail = redimnetAvailable
+        let audioSetAvail = audioSetAvailable
+
+        stateLock.lock()
+        let sileroLoaded = vad?.usesCoreML ?? false
+        let mossLoaded = moss != nil
+        let redimnetLoaded = redimnet != nil
+        let audioSetLoaded = audioSet != nil
+        let mossMask = moss?.acceleratorMask ?? 0
+        let redimnetMask = redimnet?.acceleratorMask ?? 0
+        let lastUsed = lastUsedDate?.timeIntervalSince1970
+        stateLock.unlock()
+
         return SpeechBundleStatus(
             modelsRoot: modelsRoot.path,
-            sileroAvailable: sileroAvailable,
-            mossAvailable: mossAvailable,
-            redimnetAvailable: redimnetAvailable,
-            audioSetAvailable: audioSetAvailable,
+            sileroAvailable: sileroAvail,
+            mossAvailable: mossAvail,
+            redimnetAvailable: redimnetAvail,
+            audioSetAvailable: audioSetAvail,
             soundAnalysisAvailable: true,
-            sileroLoaded: vad?.usesCoreML ?? false,
-            mossLoaded: moss != nil,
-            redimnetLoaded: redimnet != nil,
-            audioSetLoaded: audioSet != nil,
-            mossAcceleratorMask: moss?.acceleratorMask ?? 0,
-            redimnetAcceleratorMask: redimnet?.acceleratorMask ?? 0,
+            sileroLoaded: sileroLoaded,
+            mossLoaded: mossLoaded,
+            redimnetLoaded: redimnetLoaded,
+            audioSetLoaded: audioSetLoaded,
+            mossAcceleratorMask: mossMask,
+            redimnetAcceleratorMask: redimnetMask,
             idleEvictionSeconds: idleEvictionSeconds,
-            lastUsedUnix: lastUsedDate?.timeIntervalSince1970,
+            lastUsedUnix: lastUsed,
             thermalState: Self.thermalStateString()
         )
     }
 
     public func getVAD() -> SileroVADRunner {
-        lock.lock()
-        defer { lock.unlock() }
+        let available = sileroAvailable
+        stateLock.lock()
         lastUsedDate = Date()
-        if let existing = vad, (existing.usesCoreML || !sileroAvailable) { return existing }
-        let url = sileroAvailable ? sileroDir.appendingPathComponent("SileroVAD.mlmodelc") : nil
-        let runner = SileroVADRunner(modelURL: url)
-        vad = runner
+        if let existing = vad, (existing.usesCoreML || !available) {
+            stateLock.unlock()
+            return existing
+        }
+        stateLock.unlock()
+
+        vadLoadLock.lock()
+        defer { vadLoadLock.unlock() }
+
+        let availableNow = sileroAvailable
+        stateLock.lock()
+        lastUsedDate = Date()
+        if let existing = vad, (existing.usesCoreML || !availableNow) {
+            stateLock.unlock()
+            return existing
+        }
+        let loadGen = vadGeneration
+        stateLock.unlock()
+
+        let url = availableNow ? sileroDir.appendingPathComponent("SileroVAD.mlmodelc") : nil
+        let runner = vadLoader(url)
+
+        var evicted: SileroVADRunner?
+        stateLock.lock()
+        lastUsedDate = Date()
+        if vadGeneration == loadGen {
+            evicted = vad
+            vad = runner
+        }
+        stateLock.unlock()
+        withExtendedLifetime(evicted) {}
         return runner
     }
 
     public func getMOSS() throws -> MOSSTranscriber {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
         lastUsedDate = Date()
-        if let existing = moss { return existing }
+        if let existing = moss {
+            stateLock.unlock()
+            return existing
+        }
+        stateLock.unlock()
+
+        mossLoadLock.lock()
+        defer { mossLoadLock.unlock() }
+
+        stateLock.lock()
+        lastUsedDate = Date()
+        if let existing = moss {
+            stateLock.unlock()
+            return existing
+        }
+        let loadGen = mossGeneration
+        stateLock.unlock()
+
         guard mossAvailable else {
             throw SpeechEngineError.invalidBundle(
                 "MOSSCoreML bundle missing in \(mossDir.path). Download Mac speech models in Settings (Voiceprints & Transcription) or run: uv run Native/SpeechVendor/prepare-mac-speech-models.py"
             )
         }
-        let engine = try MOSSTranscriber(bundleDirectory: mossDir)
-        moss = engine
+        let engine = try mossLoader(mossDir)
+
+        stateLock.lock()
+        lastUsedDate = Date()
+        if mossGeneration == loadGen {
+            moss = engine
+        }
+        stateLock.unlock()
         return engine
     }
 
     /// Evicts the cached MOSS CoreML handle so the next call reloads fresh CoreML/ANE state.
     public func invalidateMOSS() {
-        lock.lock()
+        stateLock.lock()
+        mossGeneration &+= 1
+        let oldMoss = moss
         moss = nil
-        lock.unlock()
+        stateLock.unlock()
+        withExtendedLifetime(oldMoss) {}
     }
 
     /// Creates a one-shot fallback MOSS transcriber (e.g. CPU+GPU or CPU-only) without replacing
@@ -178,32 +290,76 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     }
 
     public func getReDimNet() throws -> ReDimNetVoiceEncoder {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
         lastUsedDate = Date()
-        if let existing = redimnet { return existing }
+        if let existing = redimnet {
+            stateLock.unlock()
+            return existing
+        }
+        stateLock.unlock()
+
+        redimnetLoadLock.lock()
+        defer { redimnetLoadLock.unlock() }
+
+        stateLock.lock()
+        lastUsedDate = Date()
+        if let existing = redimnet {
+            stateLock.unlock()
+            return existing
+        }
+        let loadGen = redimnetGeneration
+        stateLock.unlock()
+
         guard redimnetAvailable else {
             throw SpeechEngineError.invalidBundle(
                 "ReDimNet2Plus bundle missing in \(redimnetDir.path). Download Mac speech models in Settings (Voiceprints & Transcription) or run: uv run Native/SpeechVendor/prepare-mac-speech-models.py"
             )
         }
-        let encoder = try ReDimNetVoiceEncoder(bundleDirectory: redimnetDir)
-        redimnet = encoder
+        let encoder = try redimnetLoader(redimnetDir)
+
+        stateLock.lock()
+        lastUsedDate = Date()
+        if redimnetGeneration == loadGen {
+            redimnet = encoder
+        }
+        stateLock.unlock()
         return encoder
     }
 
     public func getAudioSetAST() throws -> AudioSetASTRunner {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
         lastUsedDate = Date()
-        if let existing = audioSet { return existing }
+        if let existing = audioSet {
+            stateLock.unlock()
+            return existing
+        }
+        stateLock.unlock()
+
+        audioSetLoadLock.lock()
+        defer { audioSetLoadLock.unlock() }
+
+        stateLock.lock()
+        lastUsedDate = Date()
+        if let existing = audioSet {
+            stateLock.unlock()
+            return existing
+        }
+        let loadGen = audioSetGeneration
+        stateLock.unlock()
+
         guard audioSetAvailable else {
             throw SpeechEngineError.invalidBundle(
                 "AudioSetAST bundle missing in \(audioSetDir.path). Export via Tools/AudioSetASTCoreML/export_ast_audioset_coreml.py or download Mac speech models."
             )
         }
-        let runner = try AudioSetASTRunner(bundleDirectory: audioSetDir)
-        audioSet = runner
+        let runner = try audioSetLoader(audioSetDir)
+
+        stateLock.lock()
+        lastUsedDate = Date()
+        if audioSetGeneration == loadGen {
+            audioSet = runner
+        }
+        stateLock.unlock()
         return runner
     }
 
@@ -229,20 +385,36 @@ public final class CoreMLBundleManager: @unchecked Sendable {
 
     /// Unloads heavy CoreML handles (MOSS + ReDimNet2+ + AudioSetAST) to release unified memory.
     public func unloadHeavyModels() {
-        lock.lock()
+        stateLock.lock()
+        mossGeneration &+= 1
+        redimnetGeneration &+= 1
+        audioSetGeneration &+= 1
+        let oldMoss = moss
+        let oldReDimNet = redimnet
+        let oldAudioSet = audioSet
         moss = nil
         redimnet = nil
         audioSet = nil
-        lock.unlock()
+        stateLock.unlock()
+        withExtendedLifetime((oldMoss, oldReDimNet, oldAudioSet)) {}
     }
 
     public func unloadAll() {
-        lock.lock()
+        stateLock.lock()
+        vadGeneration &+= 1
+        mossGeneration &+= 1
+        redimnetGeneration &+= 1
+        audioSetGeneration &+= 1
+        let oldVad = vad
+        let oldMoss = moss
+        let oldReDimNet = redimnet
+        let oldAudioSet = audioSet
         vad = nil
         moss = nil
         redimnet = nil
         audioSet = nil
-        lock.unlock()
+        stateLock.unlock()
+        withExtendedLifetime((oldVad, oldMoss, oldReDimNet, oldAudioSet)) {}
     }
 
     private func startIdleWatchdog() {
@@ -251,19 +423,29 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         timer.schedule(deadline: .now() + 30, repeating: 30)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            self.lock.lock()
+            self.stateLock.lock()
             let shouldEvict: Bool
             if let last = self.lastUsedDate, (self.moss != nil || self.redimnet != nil || self.audioSet != nil) {
                 shouldEvict = Date().timeIntervalSince(last) >= self.idleEvictionSeconds
             } else {
                 shouldEvict = false
             }
+            var oldMoss: MOSSTranscriber?
+            var oldReDimNet: ReDimNetVoiceEncoder?
+            var oldAudioSet: AudioSetASTRunner?
             if shouldEvict {
+                self.mossGeneration &+= 1
+                self.redimnetGeneration &+= 1
+                self.audioSetGeneration &+= 1
+                oldMoss = self.moss
+                oldReDimNet = self.redimnet
+                oldAudioSet = self.audioSet
                 self.moss = nil
                 self.redimnet = nil
                 self.audioSet = nil
             }
-            self.lock.unlock()
+            self.stateLock.unlock()
+            withExtendedLifetime((oldMoss, oldReDimNet, oldAudioSet)) {}
         }
         timer.resume()
         self.idleTimer = timer

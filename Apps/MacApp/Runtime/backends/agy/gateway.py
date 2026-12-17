@@ -4,11 +4,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import suppress
+import hashlib
 import hmac
 import json
 import logging
 import os
 from pathlib import Path
+import queue
+import re
 import secrets
 import tempfile
 import threading
@@ -20,13 +23,19 @@ from aiohttp import web
 
 from backends.registry import read_configured_model
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
+from runtime_logging import build_startup_banner, configure_runtime_logging
 from superagent_gateway import SuperAgentGateway
 from superagent_runtime import DEFAULT_PROACTIVE_RULES, MOMO_PROMPT_CONFIG, REPOSITORY
 from .acp_client import (
     DREAM_MCP_READ_TOOLS,
     AcpError,
+    AcpProcessExitedError,
+    AcpRpcError,
+    AcpTimeoutError,
     AgyAcpClient,
     AllowAllPolicy,
+    _extract_session_model_id,
+    is_transient_acp_error,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
 from .dream import AgyDreamRunner, DreamReadGuard
@@ -50,8 +59,40 @@ from .triage import (
 log = logging.getLogger("momo.agy_gateway")
 
 DEFAULT_AGY_CHAT_MODEL = "gemini-4-neon-high"
+# Foreground interactive chat follows SuperAgent / Codex / Claude Code semantics:
+# no arbitrary wall-clock cap while ACP activity is still flowing; abort only if the
+# ACP server goes completely silent for `DEFAULT_CHAT_IDLE_TIMEOUT` seconds.
+DEFAULT_CHAT_TOTAL_TIMEOUT: float | None = None
+DEFAULT_CHAT_IDLE_TIMEOUT = 600.0
 MAX_PROACTIVE_SESSION_TURNS = 24
-MAX_CONCURRENT_PROACTIVE_WORKERS = 2
+MAX_CONCURRENT_PROACTIVE_WORKERS = 3
+MAX_PROACTIVE_RETRIES = 3
+PROACTIVE_RETRY_BACKOFFS: tuple[float, ...] = (8.0, 25.0, 60.0)
+THREAD_WINDOW_MAX_CHUNKS = 4
+THREAD_WINDOW_MAX_CHARS = 2400
+_THREAD_ROTATION_SUFFIX_RE = re.compile(r":r\d+$")
+
+
+def _transcript_thread_base(thread_id: str) -> str:
+    """Strip `:r<N>` rotation suffix from transcript threads so context & attach survive rotation."""
+    tid = str(thread_id or "").strip()
+    if tid.startswith("transcript:"):
+        return _THREAD_ROTATION_SUFFIX_RE.sub("", tid)
+    return tid
+
+
+def _is_retryable_proactive_error(exc: Exception) -> bool:
+    """Return True when a proactive triage failure is likely transient and worth requeuing."""
+    return is_transient_acp_error(exc)
+
+
+def _strip_recent_ticket_footer(text: str) -> str:
+    """Remove appended `[近期相关工单：...]` footer before reusing an older chunk as thread context."""
+    marker = "\n[近期相关工单："
+    idx = text.find(marker)
+    if idx >= 0:
+        return text[:idx].strip()
+    return text.strip()
 
 
 def _iso_now(ts: float | None = None) -> str:
@@ -165,6 +206,8 @@ class AgyGateway(SuperAgentGateway):
         self._notebook_index_cache: tuple[str, str, str] | None = None
         self._work_sessions: dict[str, str] = {}
         self._main_session_lock = asyncio.Lock()
+        self._chat_total_timeout: float | None = DEFAULT_CHAT_TOTAL_TIMEOUT
+        self._chat_idle_timeout: float | None = DEFAULT_CHAT_IDLE_TIMEOUT
 
         # Persistent warm stateful Proactive Orchestrator ACP process + continuous session.
         self._proactive_client: AgyAcpClient | None = None
@@ -173,6 +216,7 @@ class AgyGateway(SuperAgentGateway):
         self._proactive_session_id: str = ""
         self._proactive_turns_in_session: int = 0
         self._proactive_mem_fingerprint: str = ""
+        self._proactive_prompt_hash: str = ""
         self._proactive_session_lock = asyncio.Lock()
 
         # Tracked async tasks for non-blocking chat, orchestrator triage, and concurrent workers.
@@ -183,7 +227,13 @@ class AgyGateway(SuperAgentGateway):
         self._worker_tasks: set[asyncio.Task[Any]] = set()
         self._worker_sem = asyncio.Semaphore(MAX_CONCURRENT_PROACTIVE_WORKERS)
         self._active_workers: dict[str, dict[str, Any]] = {}
+        self._active_worker_queues: dict[str, queue.Queue[tuple[int | None, str]]] = {}
         self._worker_traces: dict[str, WorkerTrace] = {}
+        self._proactive_retry_counts: dict[str, int] = {}
+        self._proactive_retry_not_before: dict[str, float] = {}
+        self._attach_miss_requeued: dict[str, int] = {}
+        self._max_proactive_retries: int = MAX_PROACTIVE_RETRIES
+        self._proactive_retry_backoffs: tuple[float, ...] = PROACTIVE_RETRY_BACKOFFS
         self._dream_read_guards: dict[str, DreamReadGuard] = {}
         self._cached_state = {
             "backend": "agy",
@@ -575,12 +625,21 @@ class AgyGateway(SuperAgentGateway):
             )
 
     def _persist_proactive_state_on_loop(self) -> None:
-        """Persist proactive session ID, recent tickets, and recent decisions on the event-loop thread."""
+        """Persist proactive session ID, turn count, recent tickets, and recent decisions on the event-loop thread."""
         with self.bridge.db:
             self.bridge.db.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_proactive_session_id',?)",
                 (self._proactive_session_id,),
             )
+            self.bridge.db.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_proactive_turns',?)",
+                (str(max(0, int(self._proactive_turns_in_session))),),
+            )
+            if self._proactive_prompt_hash:
+                self.bridge.db.execute(
+                    "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_proactive_prompt_hash',?)",
+                    (self._proactive_prompt_hash,),
+                )
             self.bridge.db.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES('agy_cached_tickets_json',?)",
                 (json.dumps(self._cached_tickets[:60], ensure_ascii=False),),
@@ -659,6 +718,12 @@ class AgyGateway(SuperAgentGateway):
         pro_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_session_id'").fetchone()
         if pro_row and pro_row[0]:
             self._proactive_session_id = str(pro_row[0]).strip()
+        turns_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_turns'").fetchone()
+        if turns_row and str(turns_row[0]).isdigit():
+            self._proactive_turns_in_session = int(turns_row[0])
+        ph_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_prompt_hash'").fetchone()
+        if ph_row and ph_row[0]:
+            self._proactive_prompt_hash = str(ph_row[0]).strip()
 
         tickets_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_cached_tickets_json'").fetchone()
         if tickets_row and tickets_row[0]:
@@ -903,6 +968,9 @@ class AgyGateway(SuperAgentGateway):
         if body.get("requeue_trigger_id"):
             raw_tid = str(body["requeue_trigger_id"]).strip()
             alt_tid = raw_tid.removeprefix("momo:") if raw_tid.startswith("momo:") else f"momo:{raw_tid}"
+            for key in (raw_tid, alt_tid):
+                self._proactive_retry_counts.pop(key, None)
+                self._proactive_retry_not_before.pop(key, None)
             with self.bridge.db:
                 self.bridge.db.execute(
                     "UPDATE triggers SET polled_at=NULL WHERE id IN (?, ?)",
@@ -1031,41 +1099,143 @@ class AgyGateway(SuperAgentGateway):
         task.add_done_callback(bucket.discard)
         return task
 
+    def _find_active_worker_for_thread(self, thread_id: str) -> tuple[str, dict[str, Any]] | None:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        target_base = _transcript_thread_base(tid)
+        for ticket_id, info in self._active_workers.items():
+            worker_tid = str(info.get("thread_id") or "").strip()
+            if not worker_tid or ticket_id not in self._active_worker_queues:
+                continue
+            if worker_tid == tid or (tid.startswith("transcript:") and _transcript_thread_base(worker_tid) == target_base):
+                return ticket_id, info
+        return None
+
+    def _sync_contiguous_trigger_watermarks_on_loop(self) -> None:
+        """Advance `agy_trigger_cursor`/`external_trigger_cursor` up to the highest contiguous polled seq."""
+        min_row = self.bridge.db.execute("SELECT MIN(seq) FROM triggers WHERE polled_at IS NULL").fetchone()
+        if min_row and min_row[0] is not None:
+            watermark = max(0, int(min_row[0]) - 1)
+        else:
+            max_row = self.bridge.db.execute("SELECT coalesce(max(seq), 0) FROM triggers").fetchone()
+            watermark = int(max_row[0]) if max_row else 0
+        if watermark > 0:
+            self._advance_trigger_watermarks_on_loop(watermark)
+
     async def _agy_dispatch_loop(self) -> None:
         while not self._stopping:
             try:
                 self.bridge.coalesce_unpolled_transcripts(min_group_size=2)
-                rows = self.bridge.db.execute(
-                    "SELECT * FROM triggers WHERE polled_at IS NULL ORDER BY seq ASC LIMIT 20"
+                chat_rows = self.bridge.db.execute(
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind='chat' ORDER BY seq ASC LIMIT 20"
+                ).fetchall()
+                proactive_rows = self.bridge.db.execute(
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind != 'chat' ORDER BY seq ASC LIMIT 20"
                 ).fetchall()
             except Exception as exc:
                 log.warning("AGY trigger poll error: %s", exc)
                 await asyncio.sleep(1.0)
                 continue
 
-            if not rows:
+            now = time.time()
+            did_work = False
+            earliest_retry: float | None = None
+
+            # 1. Foreground chat triggers ALWAYS dispatch immediately without waiting on proactive work.
+            if chat_rows:
+                claimed_chat: list[dict[str, Any]] = [dict(r) for r in chat_rows]
+                with self.bridge.db:
+                    for item in claimed_chat:
+                        self.bridge.db.execute("UPDATE triggers SET polled_at=? WHERE seq=?", (now, item["seq"]))
+                    self._sync_contiguous_trigger_watermarks_on_loop()
+                for item in claimed_chat:
+                    try:
+                        self._schedule_chat_trigger(item)
+                        did_work = True
+                    except Exception as exc:
+                        log.exception("AGY failed scheduling chat trigger seq=%s: %s", item.get("seq"), exc)
+
+            # 2. Proactive triggers:
+            #    - Streaming transcript chunks matching an actively running Worker attach directly to that Worker.
+            #    - Otherwise claim at most ONE proactive trigger while idle so buffered chunks keep coalescing.
+            if proactive_rows:
+                proactive_busy = any(not t.done() for t in self._proactive_tasks) or self._proactive_session_lock.locked()
+                attached_items: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+                next_proactive: dict[str, Any] | None = None
+
+                for raw_row in proactive_rows:
+                    item = dict(raw_row)
+                    kind = str(item.get("kind") or "")
+                    thread_id = str(item.get("thread_id") or "").strip()
+                    trig_id = str(item.get("id") or "")
+
+                    if kind == "transcripts" and thread_id:
+                        active_match = self._find_active_worker_for_thread(thread_id)
+                        if active_match is not None:
+                            attached_items.append((item, active_match[0], active_match[1]))
+                            continue
+
+                    if proactive_busy or next_proactive is not None:
+                        continue
+
+                    not_before = self._proactive_retry_not_before.get(trig_id, 0.0)
+                    if not_before > now:
+                        if earliest_retry is None or not_before < earliest_retry:
+                            earliest_retry = not_before
+                        continue
+
+                    next_proactive = item
+
+                if attached_items or next_proactive is not None:
+                    with self.bridge.db:
+                        for item, _, _ in attached_items:
+                            self.bridge.db.execute("UPDATE triggers SET polled_at=? WHERE seq=?", (now, item["seq"]))
+                        if next_proactive is not None:
+                            self.bridge.db.execute(
+                                "UPDATE triggers SET polled_at=? WHERE seq=?",
+                                (now, next_proactive["seq"]),
+                            )
+                        self._sync_contiguous_trigger_watermarks_on_loop()
+
+                    for item, ticket_id, worker_info in attached_items:
+                        fq = self._active_worker_queues.get(ticket_id)
+                        if fq is not None:
+                            fq.put((int(item["seq"]), str(item.get("text") or "")))
+                            self._record_decision(
+                                {
+                                    "id": f"dec-{uuid.uuid4().hex[:10]}",
+                                    "triggerId": str(item.get("id") or ""),
+                                    "kind": str(item.get("kind") or "transcripts"),
+                                    "decision": "attach",
+                                    "title": str(worker_info.get("title") or "同场对话续传")[:80],
+                                    "reason": f"同场对话新片段已直达活跃 Worker（{ticket_id}）",
+                                    "at": _iso_now(now),
+                                }
+                            )
+                            self._persist_proactive_state_on_loop()
+                            self.publish_live_state()
+                            did_work = True
+                        else:
+                            # Worker ended between selection and delivery; requeue so nothing is lost.
+                            with self.bridge.db:
+                                self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (item["seq"],))
+
+                    if next_proactive is not None:
+                        try:
+                            ptask = self._track_task(self._proactive_tasks, self._dispatch_proactive_trigger(next_proactive))
+                            ptask.add_done_callback(lambda _: self._trigger_wakeup.set())
+                            did_work = True
+                        except Exception as exc:
+                            log.exception("AGY failed scheduling proactive trigger seq=%s: %s", next_proactive.get("seq"), exc)
+
+            if not did_work:
+                wait_timeout = 1.0
+                if earliest_retry is not None:
+                    wait_timeout = max(0.05, min(1.0, earliest_retry - time.time()))
                 self._trigger_wakeup.clear()
                 with suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self._trigger_wakeup.wait(), timeout=1.0)
-                continue
-
-            now = time.time()
-            claimed: list[dict[str, Any]] = [dict(r) for r in rows]
-            max_seq = max(int(r["seq"]) for r in claimed)
-            with self.bridge.db:
-                for item in claimed:
-                    self.bridge.db.execute("UPDATE triggers SET polled_at=? WHERE seq=?", (now, item["seq"]))
-                self._advance_trigger_watermarks_on_loop(max_seq)
-
-            for item in claimed:
-                try:
-                    kind = str(item.get("kind") or "")
-                    if kind == "chat":
-                        self._schedule_chat_trigger(item)
-                    else:
-                        self._track_task(self._proactive_tasks, self._dispatch_proactive_trigger(item))
-                except Exception as exc:
-                    log.exception("AGY failed scheduling trigger seq=%s: %s", item.get("seq"), exc)
+                    await asyncio.wait_for(self._trigger_wakeup.wait(), timeout=wait_timeout)
 
     def _schedule_chat_trigger(self, trig: dict[str, Any]) -> None:
         run_id = str(trig.get("run_id") or "")
@@ -1215,10 +1385,7 @@ class AgyGateway(SuperAgentGateway):
                     if target_sid:
                         if freshly_started:
                             try:
-                                client.resume_session(target_sid, cwd=workspace, mcp_servers=mcp_servers)
-                                client.set_model(target_sid, desired_model)
-                                self._chat_client_model = desired_model
-                                active_sid = target_sid
+                                resumed_info = client.resume_session(target_sid, cwd=workspace, mcp_servers=mcp_servers)
                             except Exception as exc:
                                 log.warning(
                                     "AGY failed resuming session %s (model=%s); resetting to fresh session: %s",
@@ -1227,10 +1394,16 @@ class AgyGateway(SuperAgentGateway):
                                     exc,
                                 )
                                 active_sid = ""
+                            else:
+                                resumed_model = _extract_session_model_id(resumed_info)
+                                if desired_model and resumed_model != desired_model:
+                                    client.set_model(target_sid, desired_model, stop=stop_ev)
+                                self._chat_client_model = desired_model
+                                active_sid = target_sid
                         else:
                             active_sid = target_sid
                             if self._chat_client_model != desired_model:
-                                client.set_model(active_sid, desired_model)
+                                client.set_model(active_sid, desired_model, stop=stop_ev)
                                 self._chat_client_model = desired_model
                     if not active_sid:
                         active_sid = client.new_session(
@@ -1245,7 +1418,8 @@ class AgyGateway(SuperAgentGateway):
                         active_sid,
                         prompt_text,
                         policy=AllowAllPolicy(),
-                        timeout=240.0,
+                        timeout=self._chat_total_timeout,
+                        idle_timeout=self._chat_idle_timeout,
                         stop=stop_ev,
                         on_update=lambda su: trace.record_acp_update(su, cli_path=cli_str),
                     )
@@ -1253,7 +1427,10 @@ class AgyGateway(SuperAgentGateway):
 
                 try:
                     turn_started_ns = time.time_ns()
+                    turn_mono = time.monotonic()
+                    log.info("agy.chat_start run_id=%s ticket_id=%s model=%s intent=%s", run_id, ticket_id, desired_model, intent)
                     active_sid, reply_text, stop_reason = await asyncio.to_thread(_run_chat_turn)
+                    elapsed_ms = int((time.monotonic() - turn_mono) * 1000)
                     if active_sid:
                         self._main_chat_session_id = active_sid
                         self._main_chat_mode = chat_mode
@@ -1266,11 +1443,20 @@ class AgyGateway(SuperAgentGateway):
                         self._main_mem_index_fingerprint = mem_parts["index_fp"]
 
                     if stop_reason == "cancelled" or stop_ev.is_set():
+                        log.info("agy.chat_cancelled run_id=%s ticket_id=%s elapsed_ms=%d", run_id, ticket_id, elapsed_ms)
                         self._mark_chat_run_cancelled(run_id, ticket_id=ticket_id)
                         return
 
                     if not reply_text:
                         reply_text = "我刚刚没收到完整回复，你可以再说一遍试试。"
+                    log.info(
+                        "agy.chat_done run_id=%s ticket_id=%s elapsed_ms=%d stop_reason=%s reply_chars=%d",
+                        run_id,
+                        ticket_id,
+                        elapsed_ms,
+                        stop_reason or "end_turn",
+                        len(reply_text),
+                    )
                     self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=reply_text[:400])
                     self._deliver_outbound(
                         {
@@ -1294,7 +1480,15 @@ class AgyGateway(SuperAgentGateway):
                             await asyncio.to_thread(self._reset_warm_chat_client)
                         return
 
-                    log.warning("AGY chat turn failed (%s): %s", run_id, exc)
+                    elapsed_ms = int((time.monotonic() - turn_mono) * 1000) if "turn_mono" in locals() else -1
+                    log.warning(
+                        "agy.chat_failed run_id=%s ticket_id=%s elapsed_ms=%d error_type=%s detail=%s",
+                        run_id,
+                        ticket_id,
+                        elapsed_ms,
+                        type(exc).__name__,
+                        exc,
+                    )
                     if isinstance(exc, (AcpError, TimeoutError)):
                         await asyncio.to_thread(self._reset_warm_chat_client)
                     notice = self._record_provider_issue(exc, provider="agy")
@@ -1304,7 +1498,16 @@ class AgyGateway(SuperAgentGateway):
                             notice = record_quota_notice_if_exhausted(self.data, quota)
                         except Exception as qexc:
                             log.warning("AGY quota lookup failed after chat error (%s): %s", run_id, qexc)
-                    err_msg = notice["short_error"] if notice else "Antigravity 执行失败，请稍后重试。"
+                    if notice is None:
+                        notice = self._active_provider_notice_for_failure(time.time())
+                    if notice:
+                        err_msg = notice["short_error"]
+                    elif isinstance(exc, AcpTimeoutError) and exc.reason == "idle_timeout":
+                        err_msg = "Antigravity 长时间无响应，已中止本次请求，请重试。"
+                    elif isinstance(exc, (AcpTimeoutError, TimeoutError)):
+                        err_msg = "Antigravity 响应超时，已中止本次请求，请重试。"
+                    else:
+                        err_msg = "Antigravity 执行失败，请稍后重试。"
                     self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=err_msg)
                     with self.bridge.db:
                         self.bridge.db.execute(
@@ -1391,6 +1594,102 @@ class AgyGateway(SuperAgentGateway):
 
         return recent_tickets, proactive_feedback, life_ctx
 
+    def _recent_thread_context_on_loop(
+        self,
+        *,
+        thread_id: str,
+        before_seq: int | None = None,
+        exclude_id: str = "",
+    ) -> str:
+        """Load recent prior chunks from the same transcript thread (across `:rN` rotations)."""
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return ""
+        base_tid = _transcript_thread_base(tid)
+        is_transcript = tid.startswith("transcript:")
+        like_pattern = base_tid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + ":r%"
+        try:
+            if before_seq is not None:
+                if is_transcript:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers "
+                        "WHERE (thread_id=? OR thread_id LIKE ? ESCAPE '\\') AND seq < ? "
+                        "ORDER BY seq DESC LIMIT ?",
+                        (base_tid, like_pattern, int(before_seq), THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
+                else:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                        (tid, int(before_seq), THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
+            else:
+                if is_transcript:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers "
+                        "WHERE (thread_id=? OR thread_id LIKE ? ESCAPE '\\') AND id != ? "
+                        "ORDER BY seq DESC LIMIT ?",
+                        (base_tid, like_pattern, exclude_id, THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
+                else:
+                    rows = self.bridge.db.execute(
+                        "SELECT seq, at_iso, text FROM triggers WHERE thread_id=? AND id != ? ORDER BY seq DESC LIMIT ?",
+                        (tid, exclude_id, THREAD_WINDOW_MAX_CHUNKS),
+                    ).fetchall()
+        except Exception as exc:
+            log.debug("AGY failed loading thread window for %s: %s", tid, exc)
+            return ""
+        if not rows:
+            return ""
+        parts: list[str] = []
+        total_chars = 0
+        per_chunk_budget = max(350, THREAD_WINDOW_MAX_CHARS // max(1, len(rows)))
+        for row in reversed(rows):
+            body = _strip_recent_ticket_footer(str(row["text"] or ""))
+            if not body:
+                continue
+            if len(body) > per_chunk_budget:
+                body = "…" + body[-(per_chunk_budget - 1) :]
+            if total_chars + len(body) > THREAD_WINDOW_MAX_CHARS:
+                rem = THREAD_WINDOW_MAX_CHARS - total_chars
+                if rem <= 120:
+                    break
+                body = "…" + body[-(rem - 1) :]
+            parts.append(body)
+            total_chars += len(body)
+        return "\n\n---\n\n".join(parts)
+
+    def _schedule_proactive_retry_on_loop(
+        self,
+        *,
+        trig_id: str,
+        trig_seq: int,
+        exc: Exception,
+    ) -> bool:
+        """Requeue a transiently failed proactive trigger with bounded exponential backoff."""
+        attempt = self._proactive_retry_counts.get(trig_id, 0)
+        if attempt >= self._max_proactive_retries:
+            return False
+        if len(self._proactive_retry_counts) >= 200:
+            oldest = next(iter(self._proactive_retry_counts))
+            self._proactive_retry_counts.pop(oldest, None)
+            self._proactive_retry_not_before.pop(oldest, None)
+        backoff = float(self._proactive_retry_backoffs[min(attempt, len(self._proactive_retry_backoffs) - 1)])
+        self._proactive_retry_counts[trig_id] = attempt + 1
+        self._proactive_retry_not_before[trig_id] = time.time() + backoff
+        with self.bridge.db:
+            self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (int(trig_seq),))
+        log.warning(
+            "AGY proactive triage transient failure (%s, attempt %d/%d); requeuing in %.1fs: %s",
+            trig_id,
+            attempt + 1,
+            self._max_proactive_retries + 1,
+            backoff,
+            exc,
+        )
+        with suppress(RuntimeError):
+            asyncio.get_running_loop().call_later(backoff, self._trigger_wakeup.set)
+        return True
+
     async def _dispatch_proactive_trigger(self, trig: dict[str, Any]) -> None:
         cfg = read_engine_config(self.data)
         mode = cfg.get("proactive_mode", "auto")
@@ -1403,6 +1702,7 @@ class AgyGateway(SuperAgentGateway):
         source_id = str(trig.get("source_id") or "").strip() or None
         thread_id = str(trig.get("thread_id") or "").strip()
         trig_id = str(trig.get("id") or f"agy-trig-{uuid.uuid4().hex[:8]}")
+        trig_seq = trig.get("seq")
         if not text:
             return
 
@@ -1417,6 +1717,15 @@ class AgyGateway(SuperAgentGateway):
                     return
 
                 mem_snapshot, mem_fp = self._read_memory_snapshot()
+                thread_context = (
+                    self._recent_thread_context_on_loop(
+                        thread_id=thread_id,
+                        before_seq=int(trig_seq) if trig_seq is not None else None,
+                        exclude_id=trig_id,
+                    )
+                    if kind == "transcripts" and thread_id
+                    else ""
+                )
                 recent_tickets, proactive_feedback, life_ctx = await asyncio.to_thread(
                     self._build_proactive_context_pack_sync,
                     kind=kind,
@@ -1430,17 +1739,28 @@ class AgyGateway(SuperAgentGateway):
                 triage_dir = self.data / "agy/triage"
                 triage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-                rollover = self._proactive_turns_in_session >= MAX_PROACTIVE_SESSION_TURNS
+                sys_prompt_base = build_proactive_orchestrator_system_prompt(
+                    self._momo_cli_path,
+                    has_mcp=bool(mcp_servers),
+                    memory_snapshot="",
+                )
+                prompt_hash = hashlib.sha256(sys_prompt_base.encode("utf-8")).hexdigest()[:16]
+                prompt_changed = bool(self._proactive_session_id and self._proactive_prompt_hash != prompt_hash)
+                rollover = self._proactive_turns_in_session >= MAX_PROACTIVE_SESSION_TURNS or prompt_changed
                 target_sid = "" if rollover else self._proactive_session_id
                 mem_update = (
                     mem_snapshot
                     if (target_sid and mem_snapshot and self._proactive_mem_fingerprint and self._proactive_mem_fingerprint != mem_fp)
                     else ""
                 )
-                sys_prompt = build_proactive_orchestrator_system_prompt(
-                    self._momo_cli_path,
-                    has_mcp=bool(mcp_servers),
-                    memory_snapshot=mem_snapshot,
+                sys_prompt = (
+                    build_proactive_orchestrator_system_prompt(
+                        self._momo_cli_path,
+                        has_mcp=bool(mcp_servers),
+                        memory_snapshot=mem_snapshot,
+                    )
+                    if mem_snapshot.strip()
+                    else sys_prompt_base
                 )
                 user_prompt = build_proactive_trigger_prompt(
                     kind=kind,
@@ -1448,6 +1768,7 @@ class AgyGateway(SuperAgentGateway):
                     title=title,
                     source_id=source_id,
                     thread_id=thread_id,
+                    thread_context=thread_context,
                     active_workers=active_workers_snapshot,
                     recent_tickets=recent_tickets,
                     proactive_feedback=proactive_feedback,
@@ -1463,7 +1784,10 @@ class AgyGateway(SuperAgentGateway):
                     model=desired_model,
                 )
 
+                prompt_started = False
+
                 def _run_orchestrator_turn() -> tuple[str, bool, TriageDecision]:
+                    nonlocal prompt_started
                     client, freshly_started = self._ensure_warm_proactive_client(triage_dir)
                     active_sid = ""
                     reused = False
@@ -1473,11 +1797,7 @@ class AgyGateway(SuperAgentGateway):
                     if target_sid:
                         if freshly_started:
                             try:
-                                client.resume_session(target_sid, cwd=triage_dir, mcp_servers=mcp_servers)
-                                client.set_model(target_sid, desired_model)
-                                self._proactive_client_model = desired_model
-                                active_sid = target_sid
-                                reused = True
+                                resumed_info = client.resume_session(target_sid, cwd=triage_dir, mcp_servers=mcp_servers)
                             except Exception as exc:
                                 log.warning(
                                     "AGY failed resuming proactive session %s; creating fresh session: %s",
@@ -1485,11 +1805,18 @@ class AgyGateway(SuperAgentGateway):
                                     exc,
                                 )
                                 active_sid = ""
+                            else:
+                                resumed_model = _extract_session_model_id(resumed_info)
+                                if desired_model and resumed_model != desired_model:
+                                    client.set_model(target_sid, desired_model, stop=triage_stop)
+                                self._proactive_client_model = desired_model
+                                active_sid = target_sid
+                                reused = True
                         else:
                             active_sid = target_sid
                             reused = True
                             if self._proactive_client_model != desired_model:
-                                client.set_model(active_sid, desired_model)
+                                client.set_model(active_sid, desired_model, stop=triage_stop)
                                 self._proactive_client_model = desired_model
                     if not active_sid:
                         active_sid = client.new_session(
@@ -1499,6 +1826,7 @@ class AgyGateway(SuperAgentGateway):
                             mcp_servers=mcp_servers,
                         )
                         self._proactive_client_model = desired_model
+                    prompt_started = True
                     dec = triage_runner.evaluate_in_session(
                         client,
                         active_sid,
@@ -1508,33 +1836,136 @@ class AgyGateway(SuperAgentGateway):
                     )
                     return active_sid, reused, dec
 
+                t_triage = time.monotonic()
                 try:
                     active_sid, reused_session, decision = await asyncio.to_thread(_run_orchestrator_turn)
                 except Exception as exc:
-                    log.warning("AGY proactive triage failed (%s): %s", trig_id, exc)
+                    triage_ms = int((time.monotonic() - t_triage) * 1000)
+                    if triage_stop.is_set() or self._stopping:
+                        return
                     if isinstance(exc, (AcpError, TimeoutError)):
-                        await asyncio.to_thread(self._reset_warm_proactive_client, drop_session=True)
+                        # Preserve persisted session_id when cold-start/set_model failed before prompt started.
+                        await asyncio.to_thread(self._reset_warm_proactive_client, drop_session=prompt_started)
+                    if trig_seq is not None and _is_retryable_proactive_error(exc):
+                        if self._schedule_proactive_retry_on_loop(trig_id=trig_id, trig_seq=int(trig_seq), exc=exc):
+                            return
+                    attempts_used = self._proactive_retry_counts.pop(trig_id, 0)
+                    self._proactive_retry_not_before.pop(trig_id, None)
+                    log.warning(
+                        "agy.triage_failed trig_id=%s kind=%s elapsed_ms=%d attempts=%d error_type=%s detail=%s",
+                        trig_id,
+                        kind,
+                        triage_ms,
+                        attempts_used,
+                        type(exc).__name__,
+                        exc,
+                    )
                     self._record_provider_issue(exc, provider="agy")
+                    self._record_decision(
+                        {
+                            "id": f"dec-{uuid.uuid4().hex[:10]}",
+                            "triggerId": trig_id,
+                            "kind": kind,
+                            "decision": "failed",
+                            "title": title[:80],
+                            "reason": f"主动评估失败（重试 {attempts_used} 次后放弃）：{str(exc)[:180]}",
+                            "at": _iso_now(),
+                        }
+                    )
+                    self._persist_proactive_state_on_loop()
+                    self.publish_live_state()
                     return
 
+                self._proactive_retry_counts.pop(trig_id, None)
+                self._proactive_retry_not_before.pop(trig_id, None)
                 if active_sid:
                     self._proactive_session_id = active_sid
                     self._proactive_turns_in_session = (self._proactive_turns_in_session + 1) if reused_session else 1
+                    self._proactive_prompt_hash = prompt_hash
                 if mem_fp:
                     self._proactive_mem_fingerprint = mem_fp
         finally:
             self._active_stops.pop(trig_id, None)
+            self._trigger_wakeup.set()
 
+        triage_ms = int((time.monotonic() - t_triage) * 1000)
         log.info(
-            "AGY proactive decision (%s, kind=%s): decision=%s title=%r reason=%r",
+            "agy.triage_done trig_id=%s kind=%s decision=%s elapsed_ms=%d reused=%s",
             trig_id,
             kind,
             decision.decision,
-            decision.title,
-            decision.reason[:140],
+            triage_ms,
+            reused_session,
         )
 
         now_iso = _iso_now()
+
+        if mode != "observe" and decision.decision == "attach":
+            target_id = decision.target_worker_id.strip()
+            fq = self._active_worker_queues.get(target_id) if target_id else None
+            target_info = self._active_workers.get(target_id) if target_id else None
+            if fq is not None and target_info is not None:
+                self._attach_miss_requeued.pop(trig_id, None)
+                payload_text = (
+                    f"[Triage 语义路由补充指引：{decision.attach_note}]\n\n{text}"
+                    if decision.attach_note
+                    else text
+                )
+                fq.put((int(trig_seq) if trig_seq is not None else None, payload_text))
+                self._record_decision(
+                    {
+                        "id": f"dec-{uuid.uuid4().hex[:10]}",
+                        "triggerId": trig_id,
+                        "kind": kind,
+                        "decision": "attach",
+                        "targetWorkerId": target_id,
+                        "title": decision.title or str(target_info.get("title") or "语义续接")[:80],
+                        "reason": decision.reason or f"语义关联线索已直达活跃 Worker（{target_id}）",
+                        "at": now_iso,
+                    }
+                )
+                self._persist_proactive_state_on_loop()
+                self.publish_live_state()
+                return
+            # Target Worker finished while Triage was evaluating (or unknown ID): requeue once for fresh triage.
+            if trig_seq is not None and self._attach_miss_requeued.get(trig_id, 0) < 1:
+                if len(self._attach_miss_requeued) >= 200:
+                    self._attach_miss_requeued.pop(next(iter(self._attach_miss_requeued)), None)
+                self._attach_miss_requeued[trig_id] = 1
+                with self.bridge.db:
+                    self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (int(trig_seq),))
+                self._trigger_wakeup.set()
+                log.info(
+                    "AGY semantic attach target %s ended before delivery; requeuing %s for fresh triage",
+                    target_id or "(empty)",
+                    trig_id,
+                )
+                return
+            self._attach_miss_requeued.pop(trig_id, None)
+            if decision.worker_scope or decision.attach_note:
+                decision = TriageDecision(
+                    decision="worker",
+                    title=decision.title,
+                    reason=decision.reason or f"目标 Worker（{target_id or 'unknown'}）已结束，转派新 Worker 跟进",
+                    worker_scope=decision.worker_scope or decision.attach_note or decision.reason,
+                )
+            else:
+                self._record_decision(
+                    {
+                        "id": f"dec-{uuid.uuid4().hex[:10]}",
+                        "triggerId": trig_id,
+                        "kind": kind,
+                        "decision": "ignore",
+                        "title": decision.title,
+                        "reason": f"目标 Worker（{target_id or 'unknown'}）已结束，跳过过时追附",
+                        "at": now_iso,
+                    }
+                )
+                self._persist_proactive_state_on_loop()
+                self.publish_live_state()
+                return
+
+        self._attach_miss_requeued.pop(trig_id, None)
         self._record_decision(
             {
                 "id": f"dec-{uuid.uuid4().hex[:10]}",
@@ -1650,7 +2081,10 @@ class AgyGateway(SuperAgentGateway):
             worktree_dir = self.dsh_work_dir / ticket_id
             worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             scope = decision.worker_scope or decision.reason
-            # Register active worker & ticket synchronously before spawning task so back-to-back triggers deduplicate cleanly.
+            followup_q: queue.Queue[tuple[int | None, str]] = queue.Queue()
+            # Register active worker, follow-up queue & ticket synchronously before spawning task so
+            # back-to-back triggers on the same thread stream directly to this Worker cleanly.
+            self._active_worker_queues[ticket_id] = followup_q
             self._active_workers[ticket_id] = {
                 "id": ticket_id,
                 "title": decision.title,
@@ -1689,6 +2123,7 @@ class AgyGateway(SuperAgentGateway):
                     thread_id=thread_id,
                     now_iso=now_iso,
                     worktree_dir=worktree_dir,
+                    followup_queue=followup_q,
                 ),
             )
 
@@ -1703,6 +2138,7 @@ class AgyGateway(SuperAgentGateway):
         thread_id: str,
         now_iso: str,
         worktree_dir: Path,
+        followup_queue: queue.Queue[tuple[int | None, str]] | None = None,
     ) -> None:
         stop_ev = threading.Event()
         self._active_stops[ticket_id] = stop_ev
@@ -1730,6 +2166,8 @@ class AgyGateway(SuperAgentGateway):
                 def _on_trace(tr: WorkerTrace) -> None:
                     self._record_worker_trace(ticket_id, tr)
 
+                t_worker = time.monotonic()
+                log.info("agy.worker_start ticket_id=%s model=%s", ticket_id, self.model_name)
                 res = await asyncio.to_thread(
                     worker.run_task,
                     ticket_id=ticket_id,
@@ -1740,10 +2178,20 @@ class AgyGateway(SuperAgentGateway):
                     memory_snapshot=mem_snapshot,
                     stop=stop_ev,
                     on_trace=_on_trace,
+                    followup_queue=followup_queue,
                 )
+                worker_ms = int((time.monotonic() - t_worker) * 1000)
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
                 outcome = "completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status)
+                log.info(
+                    "agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d reply_chars=%d",
+                    ticket_id,
+                    outcome,
+                    worker_ms,
+                    res.trace.turn_count if res.trace is not None else 0,
+                    len(res.reply_text or ""),
+                )
                 self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=res.summary)
                 self._persist_proactive_state_on_loop()
                 if res.status == "completed" and res.reply_text:
@@ -1776,6 +2224,22 @@ class AgyGateway(SuperAgentGateway):
         finally:
             self._active_stops.pop(ticket_id, None)
             self._active_workers.pop(ticket_id, None)
+            fq = self._active_worker_queues.pop(ticket_id, None)
+            if fq is not None:
+                straggler_seqs: list[int] = []
+                while True:
+                    try:
+                        seq_val, _ = fq.get_nowait()
+                    except queue.Empty:
+                        break
+                    if seq_val is not None:
+                        straggler_seqs.append(int(seq_val))
+                if straggler_seqs and not self._stopping:
+                    with suppress(Exception):
+                        with self.bridge.db:
+                            for seq_val in straggler_seqs:
+                                self.bridge.db.execute("UPDATE triggers SET polled_at=NULL WHERE seq=?", (seq_val,))
+                        self._trigger_wakeup.set()
 
 
 def run_agy_gateway(
@@ -1788,6 +2252,7 @@ def run_agy_gateway(
     """Start ContextService + AgyGateway on MoMo's configured loopback ports (zero DSH, zero Gemini API Key)."""
     from context_server import ContextService
 
+    configure_runtime_logging("momo.agy_gateway", log_path=data / "runtime/desktop-momo_agent.log")
     auth = AgyAuthProvider()
     if not auth.binary():
         raise ValueError("Antigravity CLI (agy) is not installed; install agy or switch model provider")
@@ -1801,17 +2266,21 @@ def run_agy_gateway(
         manage_acp=True,
     )
     app = gateway.create_app()
-    print(
-        json.dumps(
-            {
-                "application": "MoMoAgent",
-                "engine": "agy",
-                "backend": "agy",
-                "data_directory": str(data),
-                "model": gateway.model_name,
-            }
-        ),
-        flush=True,
+    banner = build_startup_banner(
+        data,
+        engine="agy",
+        provider="agy",
+        model=gateway.model_name,
+        repo_root=REPOSITORY,
+        extra={"backend": "agy", "runtime_source": str(REPOSITORY / "Apps/MacApp/Runtime/backends/agy")},
+    )
+    print(json.dumps(banner, ensure_ascii=False), flush=True)
+    log.info(
+        "gateway.started engine=agy app=%s(%s) model=%s port=%s",
+        banner["app_version"],
+        banner["app_build"],
+        banner["model"] or "-",
+        connection["port"],
     )
 
     async def start_context(_: web.Application) -> None:

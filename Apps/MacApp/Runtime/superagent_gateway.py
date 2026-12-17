@@ -59,17 +59,31 @@ from provider_notice import (
     check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
+    looks_like_provider_issue_line,
     provider_display_label,
     read_provider_notice,
     record_provider_issue,
 )
+from provider_quota import QuotaCache
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
 from recording_triage import (
     READ_HISTORY, REFERENCE_MARKER, TRANSCRIPT_CARD_CHARS, TRANSCRIPT_SESSION_GAP_SECONDS,
     RecordingTriage, transcript_session_start,
 )
+from diagnostics_bundle import (
+    DiagnosticsUploadError,
+    export_diagnostics_zip,
+    upload_diagnostics_zip,
+)
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
+from runtime_logging import (
+    build_startup_banner,
+    configure_runtime_logging,
+    rotate_log_file,
+    safe_endpoint_host,
+    write_dsh_launch_header,
+)
 from superagent_runtime import (
     classify_transcript_span,
     dsh_api_request,
@@ -698,6 +712,7 @@ class SuperAgentGateway:
         self._dsh_seeded_failure_baseline: bool = False
         self._started_at: float = time.time()
         self._last_dsh_model_health: dict = {}
+        self._last_dsh_runtime_state: str | None = None
         self._seen_dsh_failure_keys: dict[str, None] = {}
         self._retried_orch_error_keys: dict[tuple[str, str], None] = {}
         self._source_meta_cache: dict[str, tuple[str | None, float | None]] = {}
@@ -721,6 +736,7 @@ class SuperAgentGateway:
         self._pending_transcript_sources: dict[str, dict[str, object]] = {}
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
+        self._quota_cache = QuotaCache()
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
 
@@ -734,6 +750,9 @@ class SuperAgentGateway:
         app.router.add_post("/v1/runs/{run_id}/stop", self.handle_stop_run)
         app.router.add_get("/momo/v1/proactive", self.handle_get_proactive)
         app.router.add_post("/momo/v1/proactive", self.handle_post_proactive)
+        app.router.add_get("/momo/v1/model/quota", self.handle_get_model_quota)
+        app.router.add_post("/momo/v1/diagnostics/export", self.handle_diagnostics_export)
+        app.router.add_post("/momo/v1/diagnostics/upload", self.handle_diagnostics_upload)
         app.router.add_post("/momo/v1/proactive/ingest", self.handle_proactive_ingest)
         app.router.add_post("/momo/v1/briefing/regenerate", self.handle_regenerate_briefing)
         app.router.add_get("/momo/v1/briefing/editions", self.handle_list_briefing_editions)
@@ -764,6 +783,7 @@ class SuperAgentGateway:
         app.router.add_post("/momo/internal/superagent/computer", self.handle_internal_computer)
         app.router.add_post("/momo/internal/superagent/pim", self.handle_internal_pim)
         app.on_startup.append(self.on_startup)
+        app.on_shutdown.append(self.on_shutdown)
         app.on_cleanup.append(self.on_cleanup)
         return app
 
@@ -787,6 +807,9 @@ class SuperAgentGateway:
     # ── Lifecycle & dsh supervision ─────────────────────────────────────────────
 
     async def on_startup(self, _: web.Application) -> None:
+        self._stopping = False
+        if hasattr(self.store.events, "_closing"):
+            self.store.events._closing = False
         # Remove transcript snapshots created by the earlier recording-reference implementation.
         for path in (self.data / "workspace/attachments").glob("recording-*.jsonl"):
             operation = path.stem.removeprefix("recording-")
@@ -825,6 +848,10 @@ class SuperAgentGateway:
             self._tasks.append(asyncio.create_task(self.recording_triage.run(self._background_hold)))
             self._tasks.append(asyncio.create_task(self._supervise_dsh_loop()))
             self._tasks.append(asyncio.create_task(self._reconcile_dsh_loop()))
+
+    async def on_shutdown(self, _: web.Application) -> None:
+        self._stopping = True
+        self.store.events.close()
 
     async def on_cleanup(self, _: web.Application) -> None:
         self._stopping = True
@@ -1090,10 +1117,19 @@ class SuperAgentGateway:
         env["DSH_SUPERAGENT_MOMO_WORKSPACE"] = str(workspace_dir)
         log_path = self.data / "superagent/dsh.log"
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with suppress(OSError):
-            self._dsh_log_offset = log_path.stat().st_size if log_path.is_file() else 0
+        rotated = rotate_log_file(log_path)
         log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
+            write_dsh_launch_header(
+                log_fd,
+                gateway_pid=os.getpid(),
+                provider=str(self.dsh_provider),
+                model=str(self.model_name),
+                base_url=str(instance.get("base_url") or ""),
+                repo_root=REPOSITORY,
+            )
+            with suppress(OSError):
+                self._dsh_log_offset = os.lseek(log_fd, 0, os.SEEK_END)
             proc = subprocess.Popen(
                 [str(dsh_bin), "--profile", "momo", "--patch", str(instance["state_dir"] / "momo-runtime.patch.yml")],
                 cwd=str(workspace_dir),
@@ -1105,6 +1141,15 @@ class SuperAgentGateway:
             )
         finally:
             os.close(log_fd)
+        log.info(
+            "dsh.started pid=%d port=%d provider=%s model=%s host=%s rotated=%s",
+            proc.pid,
+            self.dsh_port,
+            self.dsh_provider,
+            self.model_name,
+            safe_endpoint_host(instance.get("base_url")) or "-",
+            rotated,
+        )
         self.dsh_proc = proc
         with suppress(OSError):
             pid_file = self._dsh_pid_file()
@@ -1144,7 +1189,11 @@ class SuperAgentGateway:
         while not self._stopping:
             try:
                 if not self.dsh_ready or self.dsh_proc is None or self.dsh_proc.poll() is not None:
+                    prev_exit = self.dsh_proc.poll() if self.dsh_proc is not None else None
+                    if self.dsh_proc is not None and prev_exit is not None:
+                        log.warning("dsh.exited exit_code=%s; restarting supervisor cycle", prev_exit)
                     self.dsh_ready = False
+                    t_dsh_start = time.monotonic()
                     await asyncio.to_thread(self._stop_dsh_process)
                     await asyncio.to_thread(self._start_dsh_process)
                     # Wait for dsh /orchestrator/api/state to come online on loopback.
@@ -1173,9 +1222,27 @@ class SuperAgentGateway:
                         self._dsh_consecutive_failures = 0
                         self.dsh_ready = True
                         self.dsh_error = None
-                        log.info("DeepSeek SuperAgent ready on 127.0.0.1:%s (model=%s)", self.dsh_port, self.model_name)
+                        elapsed_ms = int((time.monotonic() - t_dsh_start) * 1000)
+                        log.info(
+                            "dsh.ready port=%s provider=%s model=%s elapsed_ms=%d proactive_mode=%s",
+                            self.dsh_port,
+                            self.dsh_provider,
+                            self.model_name,
+                            elapsed_ms,
+                            proactive_mode,
+                        )
                     else:
+                        elapsed_ms = int((time.monotonic() - t_dsh_start) * 1000)
+                        exit_code = self.dsh_proc.poll() if self.dsh_proc is not None else None
                         self.dsh_error = "dsh_startup_timeout"
+                        log.warning(
+                            "dsh.startup_failed reason=%s elapsed_ms=%d exit_code=%s provider=%s model=%s",
+                            self.dsh_error,
+                            elapsed_ms,
+                            exit_code,
+                            self.dsh_provider,
+                            self.model_name,
+                        )
                         await asyncio.to_thread(self._stop_dsh_process)
             except Exception as exc:
                 self.dsh_ready = False
@@ -1190,9 +1257,18 @@ class SuperAgentGateway:
             if self.dsh_ready:
                 try:
                     fetched = await asyncio.to_thread(self._fetch_dsh_snapshots)
-                    runtime_state = fetched[0].get("health", {}).get("runtime", {}).get("state")
+                    runtime_info = fetched[0].get("health", {}).get("runtime", {})
+                    runtime_state = runtime_info.get("state") if isinstance(runtime_info, dict) else None
+                    if runtime_state != self._last_dsh_runtime_state:
+                        log.info(
+                            "dsh.runtime_state prev=%s next=%s detail=%s",
+                            self._last_dsh_runtime_state or "-",
+                            runtime_state or "-",
+                            str(runtime_info.get("detail") or "")[:160] if isinstance(runtime_info, dict) else "",
+                        )
+                        self._last_dsh_runtime_state = runtime_state
                     if runtime_state == "error":
-                        raise RuntimeError(f"DSH runtime reported error state: {fetched[0].get('health', {}).get('runtime')}")
+                        raise RuntimeError(f"DSH runtime reported error state: {runtime_info}")
                     self._dsh_consecutive_failures = 0
                     cancelled = await self._reconcile_cancelled_tickets(fetched[1], fetched[2])
                     expired = await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in cancelled])
@@ -1609,15 +1685,26 @@ class SuperAgentGateway:
         provider: str = "",
         status_code: int | None = None,
     ) -> dict | None:
-        return record_provider_issue(
+        resolved_provider = provider or self._active_provider_hint()
+        notice = record_provider_issue(
             self.data,
             raw_error,
-            provider=provider or self._active_provider_hint(),
+            provider=resolved_provider,
             status_code=status_code,
         )
+        if notice is not None:
+            log.warning(
+                "provider.issue_recorded provider=%s kind=%s status=%s",
+                notice.get("provider") or resolved_provider,
+                notice.get("kind") or "unknown",
+                status_code if status_code is not None else "-",
+            )
+        return notice
 
     def _clear_provider_notice_if_recovered(self, provider: str = "") -> None:
-        if clear_provider_notice(self.data, provider=provider or self._active_provider_hint()):
+        resolved_provider = provider or self._active_provider_hint()
+        if clear_provider_notice(self.data, provider=resolved_provider):
+            log.info("provider.issue_cleared provider=%s", resolved_provider)
             with suppress(Exception):
                 self.publish_live_state()
 
@@ -1661,11 +1748,7 @@ class SuperAgentGateway:
             if not stripped:
                 continue
             # Only inspect lines that look like LLM/HTTP/provider errors, never generic prompt echoes.
-            if not re.search(
-                r"\b(401|402|403|429|529|insufficient_quota|usage_limit|quota|credit balance|overloaded_error|authentication_error|invalid_api_key|budget_exceeded|rate_limit|resource_exhausted)\b",
-                stripped,
-                re.IGNORECASE,
-            ):
+            if not looks_like_provider_issue_line(stripped):
                 continue
             if self._record_provider_issue(stripped):
                 break
@@ -1691,6 +1774,7 @@ class SuperAgentGateway:
         "INVALID_REPLAY_STATE",
         "INVALID_REQUEST",
         "MISSING_CREDENTIAL",
+        "MODEL_SWITCH_COMPACTION_FAILED",
         "MODEL_UNSUPPORTED",
         "NO_ADAPTER",
         "NO_CREDENTIAL_STORE",
@@ -1716,8 +1800,22 @@ class SuperAgentGateway:
         re.IGNORECASE,
     )
 
+    _CONTEXT_OVERFLOW_DETAIL_RE = re.compile(
+        r"context[_\s-]*(?:length|window)[_\s-]*(?:exceeded|limit|full|overflow)"
+        r"|maximum\s+context\s+length"
+        r"|exceeds?\s+(?:the\s+)?(?:model'?s?\s+)?context\s+(?:length|window)"
+        r"|prompt\s+is\s+too\s+long"
+        r"|too\s+many\s+tokens",
+        re.IGNORECASE,
+    )
+
     _ORCH_HTTP_STATUS_RE = re.compile(
         r"(?:^\s*\[?|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bError\s+code:\s*|\bAPI\s+error\s*\()([45]\d\d)\b",
+        re.IGNORECASE,
+    )
+
+    _TIMEOUT_ERROR_RE = re.compile(
+        r"\[code=TIMEOUT\b|\b(?:api[_-]?timeout[_-]?error|timed?\s*out|timeout|etimedout|gateway\s+timeout)\b|请求超时",
         re.IGNORECASE,
     )
 
@@ -1778,6 +1876,12 @@ class SuperAgentGateway:
 
     @classmethod
     def _is_non_retryable_orchestrator_error(cls, orch_error: dict, notice: dict | None = None) -> bool:
+        if notice is None and orch_error.get("raw_for_notice"):
+            notice = classify_provider_issue(
+                orch_error["raw_for_notice"],
+                provider=orch_error.get("provider", ""),
+                status_code=orch_error.get("status"),
+            )
         if notice and notice.get("kind") in ("auth", "quota"):
             return True
         code = str(orch_error.get("code") or "").strip().upper()
@@ -1851,7 +1955,9 @@ class SuperAgentGateway:
         elif not detail and code and code != "UNKNOWN":
             detail = code
         suffix = f"（{detail}）" if detail else ""
-        if code == "CONTEXT_WINDOW_EXCEEDED" or re.search(r"context[_\s-]*(?:length|window)", detail, re.IGNORECASE):
+        if code == "MODEL_SWITCH_COMPACTION_FAILED":
+            return f"切换模型后压缩历史上下文失败，请重试或新开对话{suffix}。"
+        if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(detail):
             return f"当前上下文超出模型长度限制，请新开对话或精简内容后重试{suffix}。"
         if (
             status == 404
@@ -1859,6 +1965,8 @@ class SuperAgentGateway:
             or re.search(r"model[_\s-]*not[_\s-]*found|does\s+not\s+exist|not\s+found", detail, re.IGNORECASE)
         ):
             return f"{label} 模型不可用或不存在，请前往「设置 → 模型」检查模型名称或切换服务{suffix}。"
+        if status in (408, 504) or code == "TIMEOUT" or self._TIMEOUT_ERROR_RE.search(detail):
+            return f"{label} 请求超时，请稍后重试或检查网络连接。"
         if (
             (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
             or code in self._NON_RETRYABLE_ORCHESTRATOR_CODES
@@ -1866,7 +1974,87 @@ class SuperAgentGateway:
             return f"{label} 请求被拒绝，请前往「设置 → 模型」检查模型或接口配置{suffix}。"
         return f"{label} 调用失败，请稍后重试或在「设置 → 模型」检查配置{suffix}。"
 
-    def _requeue_chat_run_retry(self, row: sqlite3.Row, trig_row: sqlite3.Row, now: float) -> None:
+    def _active_provider_notice_for_failure(self, now: float) -> dict | None:
+        notice = read_provider_notice(self.data, now=now)
+        if not notice:
+            return None
+        active_scope = provider_scope(self.data, self._active_provider_hint())
+        notice_scope = str(notice.get("scope") or notice.get("provider") or "unknown")
+        same_scope = (
+            active_scope == "unknown"
+            or notice_scope in (active_scope, "unknown")
+            or (active_scope.startswith("custom:") and notice_scope == "custom")
+            or (notice_scope.startswith("custom:") and active_scope == "custom")
+        )
+        if not same_scope:
+            return None
+        updated_at = float(notice.get("updated_at", 0.0))
+        if notice.get("kind") in ("quota", "auth"):
+            return notice if updated_at <= now + 5.0 else None
+        return notice if (now - updated_at) <= 180.0 else None
+
+    def _format_unaccepted_chat_failure_reply(
+        self,
+        row: sqlite3.Row,
+        *,
+        notice: dict | None = None,
+        orch_error: dict | None = None,
+        timed_out: bool = False,
+    ) -> str:
+        """Build app-owned chat failure copy for runs that failed before ticket creation (never echoes raw SDK text)."""
+        if row["intent"] == "steer":
+            return "这条补充消息未被原任务接收。"
+        if notice and notice.get("short_error"):
+            return str(notice["short_error"])
+        if orch_error:
+            provider = orch_error.get("provider") or self._active_provider_hint()
+            label = provider_display_label(provider)
+            status = orch_error.get("status")
+            code = str(orch_error.get("code") or "").strip().upper()
+            raw_msg = str(orch_error.get("message") or "")
+            if code == "MODEL_SWITCH_COMPACTION_FAILED":
+                return "切换模型后压缩历史上下文失败，请重试或新开对话。"
+            if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(raw_msg):
+                return "当前上下文超出模型长度限制，请新开对话或精简内容后重试。"
+            if (
+                status == 404
+                or code in ("UNKNOWN_MODEL", "MODEL_UNSUPPORTED", "NO_ADAPTER")
+                or re.search(r"model[_\s-]*not[_\s-]*found|does\s+not\s+exist|not\s+found", raw_msg, re.IGNORECASE)
+            ):
+                return f"{label} 模型不可用或不存在，请前往「设置 → 模型」检查模型名称或切换服务。"
+            if status in (408, 504) or code == "TIMEOUT" or self._TIMEOUT_ERROR_RE.search(raw_msg):
+                return f"{label} 请求超时，请稍后重试或检查网络连接。"
+            if (
+                (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
+                or code in self._NON_RETRYABLE_ORCHESTRATOR_CODES
+            ):
+                return f"{label} 请求被拒绝，请前往「设置 → 模型」检查模型或接口配置。"
+            return f"{label} 暂时无法响应，请稍后重试或在「设置 → 模型」检查配置。"
+        if timed_out:
+            return "等待回复超时，请重新发送。"
+        return "这条请求未能确认受理，请重新发送。"
+
+    @classmethod
+    def _format_ticket_failure_reply(cls, notice: dict | None, reason: str) -> str:
+        """Build app-owned chat failure copy for an accepted task ticket that ended in failure."""
+        base = "这次交办的任务没能完成。"
+        if notice:
+            if notice.get("kind") == "rate_limit":
+                return base + "当时服务繁忙。"
+            if notice.get("kind") in ("quota", "auth") and notice.get("short_error"):
+                return base + str(notice["short_error"])
+        if reason and cls._TIMEOUT_ERROR_RE.search(reason):
+            return base + "模型请求超时，请稍后重试。"
+        return base
+
+    def _requeue_chat_run_retry(
+        self,
+        row: sqlite3.Row,
+        trig_row: sqlite3.Row,
+        now: float,
+        *,
+        reason: str = "",
+    ) -> None:
         gen = int(row["execution_generation"] or 1)
         retry_trig_id = f"{trig_row['id']}-r{gen}"
         with self.bridge.db:
@@ -1897,7 +2085,15 @@ class SuperAgentGateway:
                 parent_id=trig_row["parent_id"],
             )
         self._trigger_wakeup.set()
-        log.info("Auto-retrying interrupted chat run %s with %s", row["run_id"], retry_trig_id)
+        log.info(
+            "chat_run.retry run_id=%s reason=%s gen=%d->%d trigger=%s->%s",
+            row["run_id"],
+            reason or "interrupted",
+            gen,
+            gen + 1,
+            trig_row["id"],
+            retry_trig_id,
+        )
 
     def _inspect_dsh_provider_health(
         self, state: dict, tickets: list[dict], decisions: list[dict],
@@ -2071,6 +2267,11 @@ class SuperAgentGateway:
             err = row["error"]
             legacy_failure = row["legacy_failure_ticket_id"]
             failure_reply = None
+            failure_notice: dict | None = None
+            failure_orch_error: dict | None = None
+            failure_branch = ""
+            polled_age_s: float | None = None
+            timed_out_failure = False
             followup_timeout = False
             if not ticket_id and dec and dec.get("kind") == "fanout":
                 # A subsequent snapshot can lose the route. Keep waiting for a handback or an exact receipt.
@@ -2096,16 +2297,26 @@ class SuperAgentGateway:
                     if not ticket_id and row["intent"] == "steer":
                         new_status = "failed"
                         wait_reason = None
+                        failure_branch = "ignore_steer_rejected"
                         err = "原任务未接收这条补充消息。"
                     elif orch_error and self._orchestrator_error_matches_run(orch_error, row, trig_row, orch_idle=orch_idle):
                         notice = _ensure_orch_notice(orch_error)
                         new_status = "failed"
                         wait_reason = None
+                        failure_branch = "ignore_orch_error"
                         err = self._format_orchestrator_turn_error(orch_error, notice)
+                        failure_notice = notice
+                        failure_orch_error = orch_error
                     elif orch_idle and now - float(row["updated_at"]) >= 120.0:
                         new_status = "failed"
                         wait_reason = None
-                        err = "这条消息的回复未送达，请重试。"
+                        failure_branch = "ignore_idle_120s"
+                        active_notice = self._active_provider_notice_for_failure(now)
+                        if active_notice:
+                            err = active_notice["short_error"]
+                            failure_notice = active_notice
+                        else:
+                            err = "这条消息的回复未送达，请重试。"
             elif ticket:
                 ended_info = ticket.get("ended")
                 ended_outcome = (
@@ -2146,6 +2357,7 @@ class SuperAgentGateway:
                     wait_reason = None
                     if relay_expired:
                         followup_timeout = True
+                        failure_branch = "followup_relay_expired"
                         failure_reply = err = "这条补充消息没有收到单独答复。"
                 elif ended_outcome == "failed" and not relay_expired and legacy_report:
                     # A legacy worker authorized a separate answer. Allow its relay to enqueue the verified text.
@@ -2156,18 +2368,19 @@ class SuperAgentGateway:
                     wait_reason = None
                     missing_result = isinstance(ended_info, dict) and ended_info.get("reason") == "workerResultMissing"
                     if missing_result:
+                        failure_branch = "ticket_missing_result"
                         err = "这次任务已停止，但没有可确认的结果。"
                         if ticket_strength(ticket) != "inferred" and not row["cancel_requested"]:
                             failure_reply = err
                     else:
+                        failure_branch = "ticket_failed"
                         reason = self._extract_ticket_failure_text(ticket)
                         notice = self._record_provider_issue(reason)
+                        failure_notice = notice
                         err = notice["short_error"] if notice else "无法完成。"
                         if (ticket_strength(ticket) != "inferred" and not row["cancel_requested"]
                                 and (delivery != "sent" or not self._has_settled_non_ack_reply_for_work(row, ticket_id, origin))):
-                            failure_reply = "这次交办的任务没能完成。"
-                            if notice and notice["kind"] == "rate_limit":
-                                failure_reply += "当时服务繁忙。"
+                            failure_reply = self._format_ticket_failure_reply(notice, reason)
                 elif ended_outcome in ("dropped",) or t_state in ("dropped",):
                     ended_reason = str(ended_info.get("reason") or "") if isinstance(ended_info, dict) else ""
                     if ended_reason == "staleAttentionExpired":
@@ -2185,6 +2398,8 @@ class SuperAgentGateway:
                     new_status = "failed" if delivery == "dropped" else "completed"
                     wait_reason = None
                     err = "任务已完成，但结果未送达。" if delivery == "dropped" else None
+                    if delivery == "dropped":
+                        failure_branch = "ticket_delivery_dropped"
                     if ticket_strength(ticket) == "explicit" and not row["cancel_requested"] and not (
                             accepted_steer and delivery == "sent"):
                         if delivery == "dropped":
@@ -2194,6 +2409,7 @@ class SuperAgentGateway:
                             new_status = "started"
                             if relay_expired:
                                 new_status = "failed"
+                                failure_branch = "ticket_relay_expired"
                                 failure_reply = err = "任务已结束，但没有收到可确认的结果。"
                 elif not origin and (ticket.get("stage") or t_state) == "idle" and self._has_settled_non_ack_reply_for_work(row, ticket_id):
                     # Ticket finished its current turn without ending (e.g. waiting for external reply) and
@@ -2207,6 +2423,7 @@ class SuperAgentGateway:
             elif ticket_id in self._missing_chat_tickets and now - self._missing_chat_tickets[ticket_id] >= 120:
                 new_status = "failed"
                 wait_reason = None
+                failure_branch = "ticket_missing_120s"
                 failure_reply = err = "未能找回这次任务的结果。"
             elif row["status"] in ("queued", "started") and not ticket_id and trig_id and wait_reason != "fanout":
                 has_reply = self._has_non_ack_reply(row["run_id"])
@@ -2216,6 +2433,8 @@ class SuperAgentGateway:
                 ).fetchone()
                 is_unavailable = bool(dec and dec.get("kind") == "unavailable")
                 polled_at = float(trig_row["polled_at"]) if (trig_row and trig_row["polled_at"] is not None) else None
+                if polled_at is not None:
+                    polled_age_s = max(0.0, now - polled_at)
                 matched_orch_error = (
                     orch_error
                     if (
@@ -2233,37 +2452,64 @@ class SuperAgentGateway:
                     notice = _ensure_orch_notice(matched_orch_error)
                     gen = int(row["execution_generation"] or 1)
                     if row["intent"] != "steer" and not self._is_non_retryable_orchestrator_error(matched_orch_error, notice) and gen < 2:
-                        self._requeue_chat_run_retry(row, trig_row, now)
+                        self._requeue_chat_run_retry(row, trig_row, now, reason=f"orch_error:{matched_orch_error.get('code') or matched_orch_error.get('status') or 'unknown'}")
                         self._retried_orch_error_keys[(row["run_id"], matched_orch_error["key"])] = None
                         while len(self._retried_orch_error_keys) > 400:
                             self._retried_orch_error_keys.pop(next(iter(self._retried_orch_error_keys)))
                         continue
                     new_status = "failed"
                     wait_reason = None
+                    failure_branch = "orch_error"
                     err = self._format_orchestrator_turn_error(matched_orch_error, notice)
+                    failure_notice = notice
+                    failure_orch_error = matched_orch_error
                 elif (trig_row is not None and polled_at is None and orch_idle and not dec
                       and now - float(row["updated_at"]) >= 120.0):
                     # The idle runtime never claimed it. Retire the trigger before inviting a resend.
                     new_status = "failed"
                     wait_reason = None
-                    err = "这条消息未被领取。"
+                    failure_branch = "unpolled_120s"
+                    active_notice = self._active_provider_notice_for_failure(now)
+                    if active_notice:
+                        err = active_notice["short_error"]
+                        failure_notice = active_notice
+                    else:
+                        err = "这条消息未被领取。"
                 elif trig_row is not None and polled_at is not None and orch_idle and (
                     (is_unavailable and (now - polled_at) >= 45.0)
                     or ((now - polled_at) >= 120.0 and (now - float(row["updated_at"])) >= 120.0)
                 ):
+                    active_notice = self._active_provider_notice_for_failure(now)
+                    non_retryable_notice = bool(
+                        active_notice
+                        and active_notice.get("kind") in ("quota", "auth")
+                        and float(active_notice.get("updated_at", 0.0)) >= polled_at - 5.0
+                    )
                     gen = int(row["execution_generation"] or 1)
-                    if gen < 2 and row["intent"] != "steer":
-                        self._requeue_chat_run_retry(row, trig_row, now)
+                    if gen < 2 and row["intent"] != "steer" and not non_retryable_notice:
+                        self._requeue_chat_run_retry(
+                            row,
+                            trig_row,
+                            now,
+                            reason="unavailable_45s" if is_unavailable else "polled_idle_120s",
+                        )
                         continue
                     new_status = "failed"
                     wait_reason = None
-                    recent_notice = self.current_provider_notice()
-                    if recent_notice and (now - float(recent_notice.get("updated_at", 0))) <= 180.0:
-                        err = recent_notice["short_error"]
+                    failure_branch = "unavailable_timeout_45s" if is_unavailable else "polled_idle_timeout_120s"
+                    if active_notice:
+                        err = active_notice["short_error"]
+                        failure_notice = active_notice
                     else:
                         err = "等待回复超时，请重新发送。"
+                        timed_out_failure = True
             if new_status == "failed" and not ticket_id and not row["cancel_requested"]:
-                failure_reply = "这条补充消息未被原任务接收。" if row["intent"] == "steer" else "这条请求未能确认受理，请重新发送。"
+                failure_reply = self._format_unaccepted_chat_failure_reply(
+                    row,
+                    notice=failure_notice,
+                    orch_error=failure_orch_error,
+                    timed_out=timed_out_failure,
+                )
             if (new_status, ticket_id, wait_reason, err, legacy_failure) != (
                     row["status"], row["ticket_id"], row["wait_reason"], row["error"], row["legacy_failure_ticket_id"]):
                 with self.bridge.db:
@@ -2291,6 +2537,36 @@ class SuperAgentGateway:
                                WHERE id=? AND run_id=? AND kind='chat' AND human=1 AND thread_id=?""",
                             (failure_reply, trig_id, row["run_id"], f"chat:{row['work_id']}"),
                         )
+                if new_status == "failed":
+                    log.warning(
+                        "chat_run.failed run_id=%s branch=%s gen=%d intent=%s ticket_id=%s trigger_id=%s "
+                        "polled_age_s=%s updated_age_s=%.1f orch_idle=%s dsh_ready=%s dec_kind=%s "
+                        "notice_kind=%s orch_status=%s orch_code=%s reply=%s",
+                        row["run_id"],
+                        failure_branch or "unknown",
+                        int(row["execution_generation"] or 1),
+                        row["intent"],
+                        ticket_id or "-",
+                        trig_id or "-",
+                        f"{polled_age_s:.1f}" if polled_age_s is not None else "unpolled",
+                        max(0.0, now - float(row["updated_at"])),
+                        orch_idle,
+                        self.dsh_ready,
+                        (dec.get("kind") if isinstance(dec, dict) else None) or "-",
+                        (failure_notice.get("kind") if isinstance(failure_notice, dict) else None) or "-",
+                        (failure_orch_error.get("status") if isinstance(failure_orch_error, dict) else None) or "-",
+                        (failure_orch_error.get("code") if isinstance(failure_orch_error, dict) else None) or "-",
+                        (failure_reply or err or "")[:120],
+                    )
+                elif new_status in ("completed", "cancelled"):
+                    log.info(
+                        "chat_run.terminal run_id=%s status=%s ticket_id=%s gen=%d elapsed_s=%.1f",
+                        row["run_id"],
+                        new_status,
+                        ticket_id or "-",
+                        int(row["execution_generation"] or 1),
+                        max(0.0, now - float(row["created_at"])),
+                    )
                 if new_status in ("completed", "failed", "cancelled"):
                     self._settle_steer(row, "not_applied")
                     terminal_runs.append((row["run_id"], new_status))
@@ -4160,6 +4436,7 @@ class SuperAgentGateway:
                     "runs": {"method": "POST", "path": "/v1/runs"},
                     "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
                     "proactive": {"method": "GET", "path": "/momo/v1/proactive"},
+                    "model_quota": {"method": "GET", "path": "/momo/v1/model/quota"},
                 },
             }
         )
@@ -4168,6 +4445,111 @@ class SuperAgentGateway:
         if refused := self._check_bearer(request):
             return refused
         return web.json_response({"object": "list", "data": [{"id": self.model_name or "default", "object": "model"}]})
+
+    async def handle_get_model_quota(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        raw_refresh = str(request.query.get("refresh") or "").strip().lower()
+        force = raw_refresh in {"1", "true", "yes"}
+        snap = await asyncio.to_thread(self._quota_cache.get, self.data, force=force)
+        return web.json_response(snap.to_dict())
+
+    def _diagnostics_gateway_state(self) -> dict:
+        state = self._cached_state if isinstance(getattr(self, "_cached_state", None), dict) else {}
+        tickets = self._cached_tickets if isinstance(getattr(self, "_cached_tickets", None), list) else []
+        decisions = self._cached_decisions if isinstance(getattr(self, "_cached_decisions", None), list) else []
+        engine_name = "agy" if getattr(self, "dsh_provider", "") == "agy" else "superagent"
+        return {
+            "engine": engine_name,
+            "provider": str(getattr(self, "dsh_provider", "") or ""),
+            "model": str(getattr(self, "model_name", "") or ""),
+            "dsh_ready": bool(getattr(self, "dsh_ready", False)),
+            "dsh_error": getattr(self, "dsh_error", None),
+            "uptime_s": round(max(0.0, time.time() - float(getattr(self, "_started_at", time.time()))), 1),
+            "health": state.get("health") if isinstance(state, dict) else None,
+            "paused": state.get("paused") if isinstance(state, dict) else None,
+            "tickets": tickets,
+            "decisions": decisions,
+        }
+
+    async def _read_optional_json_body(self, request: web.Request, *, max_bytes: int = 262_144) -> dict:
+        raw = await request.read()
+        if not raw:
+            return {}
+        if len(raw) > max_bytes:
+            raise ValueError("Payload too large")
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON object required")
+        return parsed
+
+    async def handle_diagnostics_export(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        try:
+            body = await self._read_optional_json_body(request)
+        except (ValueError, UnicodeDecodeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        client_context = {
+            k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
+        }
+        client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        gw_state = self._diagnostics_gateway_state()
+        try:
+            result = await asyncio.to_thread(
+                export_diagnostics_zip,
+                self.data,
+                gateway_state=gw_state,
+                client_context=client_context,
+                client_diagnostics=client_diag,
+                repo_root=REPOSITORY,
+            )
+            return web.json_response(result)
+        except Exception as exc:
+            log.warning("diagnostics.export_failed error_type=%s detail=%s", type(exc).__name__, exc)
+            return web.json_response(
+                {"error": {"code": "export_failed", "message": "导出诊断日志失败，请稍后重试。"}},
+                status=500,
+            )
+
+    async def handle_diagnostics_upload(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        try:
+            body = await self._read_optional_json_body(request)
+        except (ValueError, UnicodeDecodeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        client_context = {
+            k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
+        }
+        client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        gw_state = self._diagnostics_gateway_state()
+        try:
+            result = await asyncio.to_thread(
+                upload_diagnostics_zip,
+                self.data,
+                gateway_state=gw_state,
+                client_context=client_context,
+                client_diagnostics=client_diag,
+                repo_root=REPOSITORY,
+            )
+            return web.json_response(result)
+        except DiagnosticsUploadError as exc:
+            return web.json_response(
+                {"error": {"code": exc.code, "message": str(exc)}},
+                status=exc.status,
+            )
+        except ValueError as exc:
+            return web.json_response(
+                {"error": {"code": "invalid_config", "message": str(exc)}},
+                status=400,
+            )
+        except Exception as exc:
+            log.warning("diagnostics.upload_unexpected error_type=%s detail=%s", type(exc).__name__, exc)
+            return web.json_response(
+                {"error": {"code": "upload_failed", "message": "上传诊断日志失败，请稍后重试或先导出本地 ZIP。"}},
+                status=500,
+            )
 
     # ── /v1/runs (Recording summary & direct background runs) ───────────────────
 
@@ -6961,6 +7343,15 @@ class SuperAgentGateway:
                     )
             if speaker_decision is None:
                 self._trigger_wakeup.set()
+                log.info(
+                    "chat_run.submitted run_id=%s work_id=%s trigger_id=%s intent=%s mode=%s dsh_ready=%s",
+                    run_id,
+                    row["work_id"],
+                    trigger_id,
+                    intent,
+                    mode,
+                    self.dsh_ready,
+                )
         # The user echo is in a separate database. A retried POST can repair admission
         # after the bridge transaction committed without inserting a second trigger.
         with self.store.db:
@@ -7205,6 +7596,7 @@ class SuperAgentGateway:
                         "UPDATE chat_runs SET status='started', updated_at=? WHERE run_id=? AND status='queued'",
                         (now, run_id),
                     )
+            log.info("chat_run.polled run_ids=%s total_events=%d next_cursor=%s", ",".join(polled_runs), len(items), cursor)
             self.publish_live_state()
         return web.json_response({"events": items, "next_cursor": cursor})
 
@@ -7299,7 +7691,7 @@ class SuperAgentGateway:
             return web.json_response(result)
         except PermissionError as error:
             return web.json_response({"error": str(error)}, status=409)
-        except (ValueError, RuntimeError, OSError, TimeoutError, sqlite3.Error) as error:
+        except (ValueError, RuntimeError, OSError, TimeoutError, subprocess.SubprocessError, sqlite3.Error) as error:
             return web.json_response({"error": str(error)}, status=400)
 
     async def _run_today_todo_tool_op(self, op: str, args: dict) -> dict:
@@ -8044,7 +8436,8 @@ def run_superagent_gateway(data: Path, connection: dict, *, python_executable: P
     """Start ContextService + SuperAgentGateway on the configured MoMo loopback ports."""
     from context_server import ContextService
 
-    resolve_superagent_llm(data)
+    configure_runtime_logging("momo.superagent_gateway", log_path=data / "runtime/desktop-momo_agent.log")
+    llm = resolve_superagent_llm(data)
     try:
         prepared_dsh_binary(data)
     except ValueError:
@@ -8060,17 +8453,27 @@ def run_superagent_gateway(data: Path, connection: dict, *, python_executable: P
         manage_dsh=True,
     )
     app = gateway.create_app()
-    print(
-        json.dumps(
-            {
-                "application": "MoMoAgent",
-                "engine": "superagent",
-                "runtime_source": str(REPOSITORY / "Vendor/SuperAgent"),
-                "data_directory": str(data),
-                "upstream_commit": superagent_fingerprint()["upstream_commit"],
-            }
-        ),
-        flush=True,
+    banner = build_startup_banner(
+        data,
+        engine="superagent",
+        provider=str(llm.get("dsh_provider") or ""),
+        model=str(llm.get("model_id") or ""),
+        base_url=str(llm.get("base_url") or ""),
+        repo_root=REPOSITORY,
+        extra={
+            "runtime_source": str(REPOSITORY / "Vendor/SuperAgent"),
+            "upstream_commit": superagent_fingerprint()["upstream_commit"],
+        },
+    )
+    print(json.dumps(banner, ensure_ascii=False), flush=True)
+    log.info(
+        "gateway.started engine=superagent app=%s(%s) provider=%s model=%s host=%s port=%s",
+        banner["app_version"],
+        banner["app_build"],
+        banner["provider"] or "-",
+        banner["model"] or "-",
+        banner["endpoint_host"] or "-",
+        connection["port"],
     )
     async def start_context(_: web.Application) -> None:
         context.start()

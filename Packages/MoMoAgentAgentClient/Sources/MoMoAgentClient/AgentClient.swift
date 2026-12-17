@@ -94,6 +94,39 @@ public struct AgentClient: Sendable {
         try JSONDecoder().decode(AgentCapabilities.self, from: await request(path: ["v1", "capabilities"]))
     }
 
+    public func modelQuota(refresh: Bool = false) async throws -> ModelQuotaSnapshot {
+        let query = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        let data = try await request(
+            path: ["momo", "v1", "model", "quota"],
+            method: "GET",
+            query: query,
+            timeout: 15
+        )
+        return try JSONDecoder().decode(ModelQuotaSnapshot.self, from: data)
+    }
+
+    public func uploadDiagnostics(_ payload: DiagnosticsUploadPayload) async throws -> DiagnosticsUploadResult {
+        let body = try JSONEncoder().encode(payload)
+        let data = try await request(
+            path: ["momo", "v1", "diagnostics", "upload"],
+            method: "POST",
+            body: body,
+            timeout: 45
+        )
+        return try JSONDecoder().decode(DiagnosticsUploadResult.self, from: data)
+    }
+
+    public func exportDiagnostics(_ payload: DiagnosticsUploadPayload) async throws -> DiagnosticsExportResult {
+        let body = try JSONEncoder().encode(payload)
+        let data = try await request(
+            path: ["momo", "v1", "diagnostics", "export"],
+            method: "POST",
+            body: body,
+            timeout: 30
+        )
+        return try JSONDecoder().decode(DiagnosticsExportResult.self, from: data)
+    }
+
     public func desktopFrames() -> AsyncThrowingStream<DesktopPicture, Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let worker = Task {

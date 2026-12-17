@@ -196,4 +196,144 @@ final class MoMoMacSpeechTests: XCTestCase {
         XCTAssertNotNil(obj["redimnet_available"])
         XCTAssertEqual(obj["silero_available"] as? Bool, true)
     }
+
+    func testStatusVADHealthAndUnloadDoNotBlockDuringSlowMOSSLoad() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-bundle-lock-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Seed minimal marker files so `mossAvailable` returns true and `getMOSS()` enters `mossLoader`.
+        let mossRequired = [
+            "MOSSCoreML/MOSSAudioEncoder.mlmodelc/weights/weight.bin",
+            "MOSSCoreML/MOSSDecoder.mlmodelc/weights/weight.bin",
+            "MOSSCoreML/embedding.int8.bin",
+            "MOSSCoreML/moss_coreml_config.json",
+            "MOSSCoreML/whisper_mel_filters_80x201.bin",
+            "MOSSCoreML/vocab.json",
+            "MOSSCoreML/merges.txt",
+        ]
+        for rel in mossRequired {
+            let fileURL = tmpDir.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("stub".utf8).write(to: fileURL)
+        }
+
+        let enteredMOSSLoad = DispatchSemaphore(value: 0)
+        let releaseMOSSLoad = DispatchSemaphore(value: 0)
+        let finishedMOSSLoad = DispatchSemaphore(value: 0)
+
+        let mgr = CoreMLBundleManager(
+            modelsRoot: tmpDir,
+            idleEvictionSeconds: 0,
+            mossLoader: { _ in
+                enteredMOSSLoad.signal()
+                _ = releaseMOSSLoad.wait(timeout: .now() + 10)
+                throw SpeechEngineError.inferenceFailed("simulated slow MOSS compile")
+            }
+        )
+
+        let port = UInt16.random(in: 24000...29000)
+        let server = MacSpeechHTTPServer(port: port, authToken: "lock-test", bundleManager: mgr)
+        try server.start()
+        defer { server.stop() }
+
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? mgr.getMOSS()
+            finishedMOSSLoad.signal()
+        }
+
+        XCTAssertEqual(enteredMOSSLoad.wait(timeout: .now() + 5), .success, "MOSS loader should have started")
+
+        // 1. `status()` must NOT block while `getMOSS()` is compiling/loading.
+        let t0 = Date()
+        let st = mgr.status()
+        let statusElapsed = Date().timeIntervalSince(t0)
+        XCTAssertTrue(st.mossAvailable)
+        XCTAssertFalse(st.mossLoaded)
+        XCTAssertLessThan(statusElapsed, 0.5, "status() blocked on slow MOSS load (\(statusElapsed)s)")
+
+        // 2. `getVAD()` must NOT head-of-line block behind `getMOSS()`.
+        let t1 = Date()
+        let vad = mgr.getVAD()
+        let vadElapsed = Date().timeIntervalSince(t1)
+        XCTAssertFalse(vad.usesCoreML)
+        XCTAssertLessThan(vadElapsed, 0.5, "getVAD() blocked on slow MOSS load (\(vadElapsed)s)")
+
+        // 3. `unloadHeavyModels()` must NOT block while `getMOSS()` is in flight.
+        let t2 = Date()
+        mgr.unloadHeavyModels()
+        let unloadElapsed = Date().timeIntervalSince(t2)
+        XCTAssertLessThan(unloadElapsed, 0.5, "unloadHeavyModels() blocked on slow MOSS load (\(unloadElapsed)s)")
+
+        // 4. `/internal/v1/health` must respond immediately while `getMOSS()` is blocked.
+        let healthStart = Date()
+        let url = URL(string: "http://127.0.0.1:\(port)/internal/v1/health")!
+        let (_, resp) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertLessThan(Date().timeIntervalSince(healthStart), 1.0, "/internal/v1/health blocked on slow MOSS load")
+
+        releaseMOSSLoad.signal()
+        XCTAssertEqual(finishedMOSSLoad.wait(timeout: .now() + 5), .success)
+    }
+
+    func testUnloadAllDuringInFlightVADLoadDoesNotCacheStaleHandle() throws {
+        final class LockedBox<T>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: T
+            init(_ initial: T) { self.storage = initial }
+            func withLock<R>(_ body: (inout T) -> R) -> R {
+                lock.lock()
+                defer { lock.unlock() }
+                return body(&storage)
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-bundle-gen-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let enteredLoad = DispatchSemaphore(value: 0)
+        let releaseLoad = DispatchSemaphore(value: 0)
+        let finishedLoad = DispatchSemaphore(value: 0)
+        let loadCalls = LockedBox(0)
+
+        let mgr = CoreMLBundleManager(
+            modelsRoot: tmpDir,
+            idleEvictionSeconds: 0,
+            vadLoader: { url in
+                let callNumber = loadCalls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if callNumber == 1 {
+                    enteredLoad.signal()
+                    _ = releaseLoad.wait(timeout: .now() + 10)
+                }
+                return SileroVADRunner(modelURL: url)
+            }
+        )
+
+        let firstRunnerBox = LockedBox<SileroVADRunner?>(nil)
+        DispatchQueue.global(qos: .utility).async {
+            let runner = mgr.getVAD()
+            firstRunnerBox.withLock { $0 = runner }
+            finishedLoad.signal()
+        }
+
+        XCTAssertEqual(enteredLoad.wait(timeout: .now() + 5), .success)
+        // Evict while the first load is in flight; this bumps `vadGeneration`.
+        mgr.unloadAll()
+        releaseLoad.signal()
+        XCTAssertEqual(finishedLoad.wait(timeout: .now() + 5), .success)
+        let firstRunner = firstRunnerBox.withLock { $0 }
+        XCTAssertNotNil(firstRunner)
+
+        // Because `unloadAll()` bumped `vadGeneration`, the stale runner must not have been cached,
+        // so the next `getVAD()` must invoke `vadLoader` a second time.
+        let secondRunner = mgr.getVAD()
+        XCTAssertFalse(secondRunner === firstRunner)
+        XCTAssertEqual(loadCalls.withLock { $0 }, 2)
+    }
 }

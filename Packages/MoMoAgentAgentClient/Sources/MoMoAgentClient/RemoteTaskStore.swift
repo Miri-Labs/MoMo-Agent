@@ -2109,6 +2109,21 @@ public final class RemoteTaskStore {
         return try JSONDecoder().decode(Preference.self, from: data).mode
     }
 
+    /// Queries the Mac gateway for the active model provider's quota/balance snapshot.
+    public func fetchModelQuota(refresh: Bool = false) async throws -> ModelQuotaSnapshot {
+        try await client.modelQuota(refresh: refresh)
+    }
+
+    /// Triggers the paired Mac gateway to build and upload a redacted diagnostics `.zip` bundle.
+    public func uploadDiagnostics(_ payload: DiagnosticsUploadPayload) async throws -> DiagnosticsUploadResult {
+        try await client.uploadDiagnostics(payload)
+    }
+
+    /// Triggers the Mac gateway to export a redacted diagnostics `.zip` locally.
+    public func exportDiagnostics(_ payload: DiagnosticsUploadPayload) async throws -> DiagnosticsExportResult {
+        try await client.exportDiagnostics(payload)
+    }
+
     public func fetchWorkOverview(limit: Int = 15) async throws -> ConversationWorkOverview {
         guard canContactServer else { throw CancellationError() }
         return try await client.workOverview(limit: limit)

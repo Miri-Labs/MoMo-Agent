@@ -5704,6 +5704,7 @@ const NON_TRANSIENT_CODES = /* @__PURE__ */ new Set([
 	"MISSING_CREDENTIAL",
 	"INVALID_REQUEST",
 	"CONTEXT_WINDOW_EXCEEDED",
+	"MODEL_SWITCH_COMPACTION_FAILED",
 	"CONTENT_REFUSED",
 	"NO_ADAPTER",
 	"UNKNOWN_MODEL",
@@ -5736,10 +5737,24 @@ const NON_TRANSIENT = new RegExp([
 	"unauthorized",
 	"unauthenticated",
 	"no credits? remaining",
-	"insufficient[\\s_-]*(?:quota|credits?|balance)",
+	"insufficient[\\s_-]*(?:quota|credits?|balance|funds)",
+	"credit balance is too low",
+	"budget[\\s_-]*exceeded",
+	"budget has been exceeded",
+	"out of (?:credits?|quota)",
+	"payment[\\s_-]*required",
+	"account[\\s_-]*quota",
 	"usage limit has been reached",
+	"usage[\\s_-]*limit(?:[\\s_-]*reached)?",
 	"quota[\\s_-]*exceeded",
-	"billing[\\s_-]*hard[\\s_-]*limit"
+	"billing[\\s_-]*hard[\\s_-]*limit",
+	"(?:reached|exceeded|hit)\\s+(?:your|the)\\s+(?:[\\w-]+\\s+){0,3}(?:usage|plan|model|credit|quota|billing|spending|daily|weekly|monthly|account|subscription)\\s+limit",
+	"(?:usage|plan|token\\s+plan|coding\\s+plan|subscription|billing|spending|credit|free\\s+tier)\\s+(?:usage\\s+)?(?:limit|quota|cap)\\s+(?:reached|exceeded|exhausted|hit)",
+	"(?:quota|credits?|balance|allowance)\\s+(?:has\\s+been\\s+|is\\s+)?(?:exhausted|depleted|used\\s+up)",
+	"(?:额度|配额|余额|积分|点数|算力|资源包|套餐(?:用量|额度|配额)?)(?:已)?(?:不足|用完|用尽|耗尽|超限|用罄|归零|为\\s*0)",
+	"(?:用量|额度|配额|积分|套餐)(?:已)?(?:达|达到|到达|超出|超过|触及)上限",
+	"(?:已)?(?:达到|到达|超出|超过|触及)[^。\\n]{0,24}(?:用量|额度|配额|套餐|积分|消费|账单)(?:上限|限额)",
+	"欠费"
 ].join("|"), "i");
 const PASSING = new RegExp([
 	"ECONNRESET",
@@ -8302,6 +8317,23 @@ const THREAD_FILTERS = [
 ];
 //#endregion
 //#region src/app/role-models.ts
+/** Failure codes that indicate a compaction call targeted a removed, unconfigured, or unusable prior model. */
+const COMPACTION_MODEL_FALLBACK_CODES = /* @__PURE__ */ new Set([
+	"UNKNOWN_MODEL",
+	"NO_ADAPTER",
+	"INVALID_CONFIG",
+	"MISSING_CREDENTIAL",
+	"INVALID_CREDENTIAL",
+	"MODEL_UNSUPPORTED",
+	"AUTH",
+	"QUOTA",
+	"ACCOUNT_QUOTA",
+	"ACCOUNT_SIGN_IN_REQUIRED",
+	"ACCOUNT_TOKEN_INVALID"
+]);
+const MAX_COMPACTION_OVERFLOW_TRIMS = 3;
+const COMPACTION_OMISSION_NOTE = "[Earlier conversation messages were omitted to fit the compaction model context window.]";
+const MIN_TRUNCATED_BLOCK_CHARS = 512;
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 async function resolveRoleModel(ctx, model) {
 	const value = await ctx.llm.resolveCallConfig({
@@ -8335,6 +8367,10 @@ function currentSessionSelection(agent) {
 	return header?.provider && header?.model ? header : void 0;
 }
 const activeOverrides = /* @__PURE__ */ new WeakMap();
+/** Returns the pending or assembled role-model override installed on `agent`, if any. */
+function activeRoleSelection(agent) {
+	return activeOverrides.get(agent)?.current();
+}
 function installSelectionOverride(ctx, agent, initialSelection) {
 	const existing = activeOverrides.get(agent);
 	if (existing) {
@@ -8343,9 +8379,14 @@ function installSelectionOverride(ctx, agent, initialSelection) {
 	}
 	let pending = initialSelection;
 	let assembled;
-	activeOverrides.set(agent, { update(selection) {
-		pending = selection;
-	} });
+	activeOverrides.set(agent, {
+		update(selection) {
+			pending = selection;
+		},
+		current() {
+			return pending ?? assembled;
+		}
+	});
 	agent.ctx.effect(() => {
 		const disposers = [
 			agent.ctx.on("system-prompt/assemble", async (_assembly, _context, next) => {
@@ -8385,6 +8426,181 @@ function installSelectionOverride(ctx, agent, initialSelection) {
 			activeOverrides.delete(agent);
 			disposers.forEach((dispose) => dispose());
 		};
+	});
+}
+function messageCharWeight(message) {
+	if (!Array.isArray(message.content)) return 0;
+	let total = 0;
+	for (const block of message.content) if (block.type === "text" || block.type === "reasoning") total += block.text.length;
+	else if (block.type === "tool-call") total += block.name.length + block.arguments.length;
+	else total += 64;
+	return total;
+}
+function prependOmissionNotice(message) {
+	const noticeBlock = {
+		type: "text",
+		text: COMPACTION_OMISSION_NOTE
+	};
+	const content = message.content;
+	if (Array.isArray(content)) {
+		const first = content[0];
+		if (first && first.type === "text" && first.text === COMPACTION_OMISSION_NOTE) return message;
+		return {
+			...message,
+			content: [noticeBlock, ...content]
+		};
+	}
+	return message;
+}
+function shrinkOversizedMessageBlocks(messages) {
+	let shrunk = false;
+	const next = messages.map((message) => {
+		if (!Array.isArray(message.content)) return message;
+		let changed = false;
+		const content = message.content.map((block) => {
+			if ((block.type === "text" || block.type === "reasoning") && block.text.length > MIN_TRUNCATED_BLOCK_CHARS * 2) {
+				const keep = Math.max(MIN_TRUNCATED_BLOCK_CHARS, Math.floor(block.text.length / 2));
+				const head = Math.floor(keep * .65);
+				const tail = keep - head;
+				changed = true;
+				shrunk = true;
+				return {
+					...block,
+					text: `${block.text.slice(0, head)}\n...[truncated to fit compaction context window]...\n${block.text.slice(block.text.length - tail)}`
+				};
+			}
+			return block;
+		});
+		return changed ? {
+			...message,
+			content
+		} : message;
+	});
+	return shrunk ? next : null;
+}
+/**
+* Progressively trims the oldest middle messages of a compaction summarization request when the target
+* model's context window is smaller than the history accumulated under a previous wider-window model.
+* Preserves leading system messages, tool-call/result pairing by cutting on `user` turns, and the final
+* compaction instruction message. Returns `null` when no further reduction is possible.
+*/
+function trimCompactionMessagesForOverflow(messages) {
+	if (messages.length < 3) return null;
+	let headEnd = 0;
+	while (headEnd < messages.length - 1 && messages[headEnd].role === "system") headEnd += 1;
+	const tailIdx = messages.length - 1;
+	const middle = messages.slice(headEnd, tailIdx);
+	if (middle.length === 0) return null;
+	const head = messages.slice(0, headEnd);
+	const tail = messages[tailIdx];
+	if (middle.length >= 2) {
+		const weights = middle.map(messageCharWeight);
+		const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+		const targetDrop = Math.max(1, Math.floor(totalWeight * .45));
+		let dropped = 0;
+		let cutIdx = -1;
+		for (let i = 0; i < middle.length; i++) {
+			if (i > 0 && dropped >= targetDrop && middle[i].role === "user") {
+				cutIdx = i;
+				break;
+			}
+			dropped += weights[i];
+		}
+		if (cutIdx === -1) {
+			for (let i = middle.length - 1; i >= 1; i--) if (middle[i].role === "user") {
+				cutIdx = i;
+				break;
+			}
+		}
+		if (cutIdx > 0 && cutIdx < middle.length) {
+			const kept = middle.slice(cutIdx);
+			kept[0] = prependOmissionNotice(kept[0]);
+			return [
+				...head,
+				...kept,
+				tail
+			];
+		}
+	}
+	const shrunk = shrinkOversizedMessageBlocks(middle);
+	return shrunk ? [
+		...head,
+		...shrunk,
+		tail
+	] : null;
+}
+/**
+* Guards `purpose === 'compaction'` LLM stream calls against stale/removed previous models during model switches
+* and against context-window overflow when switching from a wider-window model to a narrower one.
+* Only intervenes when an attempt fails before emitting any output chunks.
+*/
+function installCompactionModelFallback(ctx, resolveFallback) {
+	const internalCalls = /* @__PURE__ */ new WeakSet();
+	return ctx.on("llm/stream", (options, next) => {
+		if (options.purpose !== "compaction" || internalCalls.has(options)) return next();
+		return (async function* () {
+			let currentOptions = options;
+			let currentStream = next();
+			let switchedModel = false;
+			let overflowTrims = 0;
+			while (true) {
+				let emittedOutput = false;
+				let failedChunk;
+				let failureCode = "";
+				for await (const chunk of currentStream) {
+					if (chunk.type === "finish") {
+						if (!emittedOutput && chunk.reason.kind === "error") {
+							failedChunk = chunk;
+							failureCode = String(chunk.reason.failure.code || "").trim().toUpperCase();
+							break;
+						}
+						yield chunk;
+						return;
+					}
+					emittedOutput = true;
+					yield chunk;
+				}
+				if (!failedChunk) return;
+				if (currentOptions.signal?.aborted) {
+					yield failedChunk;
+					return;
+				}
+				if (!switchedModel && COMPACTION_MODEL_FALLBACK_CODES.has(failureCode)) {
+					const fallback = resolveFallback(currentOptions.sessionId);
+					if (fallback && (fallback.provider !== currentOptions.provider || fallback.model !== currentOptions.model)) {
+						switchedModel = true;
+						ctx.logger.warn("dsh-superagent compaction model %s/%s failed (%s); retrying with %s/%s", currentOptions.provider, currentOptions.model, failureCode, fallback.provider, fallback.model);
+						const { reasoningEffort: _staleEffort, ...rest } = currentOptions;
+						const nextOptions = {
+							...rest,
+							provider: fallback.provider,
+							model: fallback.model
+						};
+						internalCalls.add(nextOptions);
+						currentOptions = nextOptions;
+						currentStream = ctx.llm.stream(nextOptions);
+						continue;
+					}
+				}
+				if (failureCode === "CONTEXT_WINDOW_EXCEEDED" && overflowTrims < MAX_COMPACTION_OVERFLOW_TRIMS) {
+					const trimmed = trimCompactionMessagesForOverflow(currentOptions.messages);
+					if (trimmed) {
+						overflowTrims += 1;
+						ctx.logger.warn("dsh-superagent compaction input exceeded context window for %s/%s; trimming oldest messages (%d -> %d, pass %d)", currentOptions.provider, currentOptions.model, currentOptions.messages.length, trimmed.length, overflowTrims);
+						const nextOptions = {
+							...currentOptions,
+							messages: trimmed
+						};
+						internalCalls.add(nextOptions);
+						currentOptions = nextOptions;
+						currentStream = ctx.llm.stream(nextOptions);
+						continue;
+					}
+				}
+				yield failedChunk;
+				return;
+			}
+		})();
 	});
 }
 /** Actively align an existing or newly created session with its configured role model without mutating the global DSH default. */
@@ -11102,6 +11318,42 @@ var Sessions = class {
 				this.updateModelHealth();
 			}
 		});
+		installCompactionModelFallback(ctx, (sessionId) => this.compactionFallbackTarget(sessionId));
+	}
+	compactionFallbackTarget(sessionId) {
+		if (sessionId) {
+			const agent = this.ctx.agents.get(sessionId);
+			const override = agent ? activeRoleSelection(agent) : void 0;
+			if (override) return {
+				provider: override.provider,
+				model: override.model
+			};
+			const role = sessionId === this.host.masterId ? "orchestrator" : ticketOfSession(sessionId) !== void 0 || isMemorySession(sessionId) ? "worker" : void 0;
+			const roleModel = role ? this.effectiveRoleModel(role) : null;
+			if (roleModel) return {
+				provider: roleModel.provider,
+				model: roleModel.model
+			};
+			if (agent) {
+				const events = agent.session.snapshotEvents();
+				for (let i = events.length - 1; i >= 0; i--) {
+					const event = events[i];
+					if (event.type === "model/selection" && event.data && typeof event.data === "object") {
+						const sel = event.data;
+						if (sel.provider && sel.model) return {
+							provider: sel.provider,
+							model: sel.model
+						};
+					}
+				}
+			}
+		}
+		const momoProvider = process.env.MOMO_LLM_PROVIDER?.trim();
+		const momoModel = process.env.MOMO_LLM_MODEL?.trim();
+		if (momoProvider && momoModel) return {
+			provider: momoProvider,
+			model: momoModel
+		};
 	}
 	workerPreset(ticketId) {
 		const ticket = ticketId ? this.host.store.tickets.get(ticketId) : void 0;

@@ -66,7 +66,7 @@ import provider_notice
 
 # Fake stdio ACP server simulating realistic AGY responses (including real HTTP MCP calls!) for oneshot, curator, triage, worker, dream, and chat.
 SMART_FAKE_ACP_SERVER = r'''
-import json, os, pathlib, sys, threading, time, urllib.error, urllib.request
+import json, os, pathlib, re, sys, threading, time, urllib.error, urllib.request
 
 sessions = {}
 cancelled = set()
@@ -166,6 +166,31 @@ def handle_prompt(rid, params):
     if "SLOW_DREAM_WAIT" in text:
         time.sleep(0.8)
         reply = json.dumps({"proposals": [], "memory_review": {"outcome": "no_change", "reason": "slow dream done"}}, ensure_ascii=False)
+    elif "STREAM_CHAT_ACTIVE:" in text and "主动评估与自主派发规则" not in sys_prompt:
+        parts = text.split("STREAM_CHAT_ACTIVE:", 1)[1].strip().split()[0].split(":")
+        count = int(parts[0])
+        interval_s = int(parts[1]) / 1000.0
+        for idx in range(count):
+            if sid in cancelled:
+                cancelled.discard(sid)
+                emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                return
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": f"chat-step-{idx}",
+                        "name": "search_web",
+                        "title": f"Step {idx}",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            time.sleep(interval_s)
+        reply = f"ACTIVE_STREAM_COMPLETED={count}"
     elif "HANG_CHAT_TURN" in text and "主动评估与自主派发规则" not in sys_prompt:
         for _ in range(200):
             if sid in cancelled:
@@ -310,6 +335,40 @@ def handle_prompt(rid, params):
                 },
                 ensure_ascii=False,
             )
+        elif "THREAD_WINDOW_ECHO" in raw_text:
+            has_window = "[同场对话前序上下文（thread_window" in raw_text
+            has_chunk1 = "CHUNK1_L1_L3_XML" in raw_text
+            has_chunk2 = "CHUNK2_MARKDOWN_BOTH_REPOS" in raw_text
+            has_stale_footer = "STALE_FOOTER_SHOULD_STRIP" in raw_text
+            reply = json.dumps(
+                {
+                    "decision": "reply",
+                    "title": "线程窗口回显",
+                    "reason": "验证同场对话上下文窗口",
+                    "reply_text": f"WINDOW={has_window}|C1={has_chunk1}|C2={has_chunk2}|NO_FOOTER={not has_stale_footer}",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_STREAM_WORKER" in raw_text:
+            reply = json.dumps(
+                {
+                    "decision": "worker",
+                    "title": "流式续航核查",
+                    "reason": "测试同场录音续传给活跃 Worker",
+                    "worker_scope": "WORKER_STREAM_DEMO",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_DROPPED_WORKER" in raw_text:
+            reply = json.dumps(
+                {
+                    "decision": "worker",
+                    "title": "查证后静默结案",
+                    "reason": "测试 Worker [dropped] 静默退场",
+                    "worker_scope": "WORKER_DROPPED_DEMO",
+                },
+                ensure_ascii=False,
+            )
         elif "TRIAGE_SLOW_WORKER" in raw_text:
             reply = json.dumps(
                 {
@@ -327,6 +386,46 @@ def handle_prompt(rid, params):
                 "reason": "需要生成单文件 HTML 报告",
                 "worker_scope": "CREATE_HTML_DELIVERABLE",
             }, ensure_ascii=False)
+        elif "TRIAGE_SEMANTIC_ATTACH" in raw_text:
+            # Extract first active worker id from the injected active_workers JSON section.
+            target_wid = ""
+            m_aw = re.search(r'"id":\s*"(agy-work-[a-f0-9]+)"', text)
+            if m_aw:
+                target_wid = m_aw.group(1)
+            reply = json.dumps(
+                {
+                    "decision": "attach",
+                    "target_worker_id": target_wid,
+                    "attach_note": "跨源脉搏补充证据",
+                    "title": "跨源语义续接",
+                    "reason": "与当前活跃 Worker 为同一议题，直接语义续接",
+                },
+                ensure_ascii=False,
+            )
+        elif "TRIAGE_STALE_ATTACH" in raw_text:
+            # First time return a dead target_worker_id; after requeue, reply cleanly!
+            stale_key = "stale_attach_seen"
+            if not sess.get(stale_key):
+                sess[stale_key] = True
+                reply = json.dumps(
+                    {
+                        "decision": "attach",
+                        "target_worker_id": "agy-work-already-ended",
+                        "title": "过时目标追附",
+                        "reason": "测试目标 Worker 结束后的重排自愈",
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                reply = json.dumps(
+                    {
+                        "decision": "reply",
+                        "title": "重排后送达",
+                        "reason": "目标 Worker 已结束，重排后直接送达",
+                        "reply_text": "STALE_ATTACH_REQUEUED_OK",
+                    },
+                    ensure_ascii=False,
+                )
         elif "TRIAGE_REPLY" in raw_text:
             reply = json.dumps({"decision": "reply", "title": "会前提醒", "reason": "需要及时提醒", "reply_text": "刚听到你约了明天下午三点评审，已帮你整理好要点。"}, ensure_ascii=False)
         elif "TRIAGE_DEPOSIT" in raw_text:
@@ -338,6 +437,16 @@ def handle_prompt(rid, params):
             }, ensure_ascii=False)
         else:
             reply = json.dumps({"decision": "ignore", "title": "闲聊跳过", "reason": "无实质行动增量"}, ensure_ascii=False)
+    elif "WORKER_STREAM_DEMO" in text:
+        time.sleep(0.45)
+        reply = "初步核查完成，正在整理结论。"
+    elif "新到达的关联补充上下文" in text:
+        reply = (
+            f"已吸收实时录音补充（TURN={sess['turn']}）：{'FOLLOWUP_MARKER_99' in text}"
+            f"|CROSS_SOURCE={'PULSE_CROSS_MARKER_77' in text}|NOTE={'跨源脉搏补充证据' in text}。"
+        )
+    elif "WORKER_DROPPED_DEMO" in text:
+        reply = "[dropped] 已核实线上已修复，无需打扰主人。"
     elif "WORKER_SLOW_HTML_DELIVERABLE" in text:
         time.sleep(0.35)
         cwd = pathlib.Path(sess.get("cwd") or ".")
@@ -579,7 +688,9 @@ for raw in sys.stdin:
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/resume":
         sid = params["sessionId"]
-        sessions.setdefault(sid, {"turn": 0, "sys": "", "model": "old-model", "cwd": params.get("cwd", ""), "mcp_servers": list(params.get("mcpServers") or [])})
+        cwd_s = str(params.get("cwd", ""))
+        restored_sys = "主动评估与自主派发规则" if cwd_s.rstrip("/").endswith("/triage") else ""
+        sessions.setdefault(sid, {"turn": 0, "sys": restored_sys, "model": "old-model", "cwd": cwd_s, "mcp_servers": list(params.get("mcpServers") or [])})
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
     elif method == "session/cancel":
         cancelled.add(params.get("sessionId"))
@@ -1036,7 +1147,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("situational_stewardship", triage_mcp_prompt)
         self.assertIn("momo-choices", triage_mcp_prompt)
 
-        # 4. Gateway concurrency bounds (_summary_pool=1, _worker_sem=2, decoupled _proactive_session_lock) + MCP hints.
+        # 4. Gateway concurrency bounds (_summary_pool=1, _worker_sem=3, decoupled _proactive_session_lock) + MCP hints.
         gw = AgyGateway(
             self.data,
             self.connection,
@@ -1047,7 +1158,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addCleanup(gw._close_acp_resources)
         self.assertEqual(gw._summary_pool._max_clients, 1)
-        self.assertEqual(gw._worker_sem._value, 2)
+        self.assertEqual(gw._worker_sem._value, 3)
         self.assertIsNotNone(gw._proactive_session_lock)
 
         chat_prompt = gw._build_main_chat_system_prompt(memory_snapshot="")
@@ -3101,7 +3212,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                         "title": "历史跟进事项",
                         "state": "ended",
                         "summary": "已完成历史查证",
-                        "updatedAt": "2026-12-15T10:00:00Z",
+                        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)),
                     }
                 )
 
@@ -3220,6 +3331,460 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_meta_val("agy_proactive_session_id"), sid1)
                 self.assertTrue(_meta_val("agy_cached_tickets_json"))
                 self.assertTrue(_meta_val("agy_cached_decisions_json"))
+            finally:
+                await client.close()
+
+    async def test_proactivity_retry_thread_window_worker_streaming_and_prompt_decoupling(self) -> None:
+        from backends.agy.acp_client import AcpRpcError
+        from backends.agy.gateway import (
+            MAX_CONCURRENT_PROACTIVE_WORKERS,
+            MAX_PROACTIVE_RETRIES,
+            PROACTIVE_RETRY_BACKOFFS,
+            _is_retryable_proactive_error,
+            _transcript_thread_base,
+        )
+        from backends.agy.triage import (
+            DEFAULT_WORKER_IDLE_TIMEOUT,
+            DEFAULT_WORKER_TIMEOUT,
+            TRIAGE_DECISION_SCHEMA,
+            AgyWorkerRunner,
+            _parse_triage_decision_json,
+            build_proactive_orchestrator_system_prompt,
+        )
+
+        # 0. Verify worker removes hard wall-clock turn cap (using idle stall watchdog instead),
+        #    concurrency (3), ~93s retry backoff window, Codex-parity 4-way schema, and rotation normalization.
+        self.assertIsNone(DEFAULT_WORKER_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_WORKER_IDLE_TIMEOUT, 600.0)
+
+        # 0b. Active streaming worker exceeding idle_timeout still completes cleanly when timeout=None!
+        stream_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=self._client_factory,
+            timeout=None,
+            idle_timeout=0.25,
+        )
+        stream_res = stream_worker.run_task(
+            ticket_id="agy-worker-stream-ok",
+            title="长链路调研",
+            scope="STREAM_CHAT_ACTIVE:6:80",
+        )
+        self.assertEqual(stream_res.status, "completed")
+        self.assertIn("ACTIVE_STREAM_COMPLETED=6", stream_res.reply_text)
+        self.assertEqual(MAX_CONCURRENT_PROACTIVE_WORKERS, 3)
+        self.assertEqual(MAX_PROACTIVE_RETRIES, 3)
+        self.assertEqual(PROACTIVE_RETRY_BACKOFFS, (8.0, 25.0, 60.0))
+        self.assertEqual(
+            TRIAGE_DECISION_SCHEMA["properties"]["decision"]["enum"],
+            ["ignore", "reply", "worker", "attach"],
+        )
+        self.assertNotIn("deposit_note", TRIAGE_DECISION_SCHEMA["properties"])
+        self.assertEqual(_transcript_thread_base("transcript:src-1:s1:r2"), "transcript:src-1:s1")
+        self.assertEqual(_transcript_thread_base("transcript:src-1:s1:r14"), "transcript:src-1:s1")
+        self.assertEqual(_transcript_thread_base("pulse:2026-12-16:r3"), "pulse:2026-12-16:r3")
+        dec_bad_attach, err_bad_attach = _parse_triage_decision_json(
+            json.dumps({"decision": "attach", "reason": "missing target"}), fallback_title="t"
+        )
+        self.assertIsNone(dec_bad_attach)
+        self.assertIn("target_worker_id", err_bad_attach)
+        self.assertTrue(_is_retryable_proactive_error(AcpRpcError(-32000, "Authentication required")))
+        self.assertTrue(_is_retryable_proactive_error(AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")))
+        self.assertFalse(_is_retryable_proactive_error(AcpRpcError(-32000, "quota_exceeded: usage limit reached")))
+        self.assertFalse(_is_retryable_proactive_error(AcpRpcError(-32000, "You are not logged into Antigravity")))
+
+        # 0b. Worker cold-start retries transient -32602 / -32000 before prompt without replaying tools,
+        #     and fails immediately on permanent quota error.
+        boot_calls = {"count": 0, "closed": 0}
+        real_factory = self._client_factory
+
+        def _flaky_worker_client_factory(cwd: Path):
+            boot_calls["count"] += 1
+            n = boot_calls["count"]
+            if n in (1, 2):
+                class _FlakyBootClient:
+                    def start(self):
+                        pass
+                    def new_session(self, **kwargs):
+                        if n == 1:
+                            raise AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def close(self):
+                        boot_calls["closed"] += 1
+                return _FlakyBootClient()
+            return real_factory(cwd)
+
+        retry_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=_flaky_worker_client_factory,
+            cold_start_retries=2,
+            cold_start_backoffs=(0.01, 0.01),
+        )
+        wres_ok = retry_worker.run_task(ticket_id="agy-boot-retry", title="冷启动自愈", scope="WORKER_DROPPED_DEMO")
+        self.assertEqual(wres_ok.status, "dropped")
+        self.assertEqual(boot_calls["count"], 3)
+        self.assertEqual(boot_calls["closed"], 2)
+
+        perm_calls = {"count": 0}
+        def _quota_worker_client_factory(cwd: Path):
+            perm_calls["count"] += 1
+            class _QuotaBootClient:
+                def start(self):
+                    pass
+                def new_session(self, **kwargs):
+                    raise AcpRpcError(-32000, "quota_exceeded: usage limit reached")
+                def close(self):
+                    pass
+            return _QuotaBootClient()
+
+        perm_worker = AgyWorkerRunner(
+            self.data,
+            client_factory=_quota_worker_client_factory,
+            cold_start_retries=2,
+            cold_start_backoffs=(0.01, 0.01),
+        )
+        with self.assertRaises(AcpRpcError):
+            perm_worker.run_task(ticket_id="agy-boot-quota", title="配额失败不重试", scope="WORKER_DROPPED_DEMO")
+        self.assertEqual(perm_calls["count"], 1)
+
+        # 1. Triage system prompt separates 0-cost background Worker dispatch from Worker-side default silence,
+        #    reflects 12-minute worker budget, and omits direct Triage deposit shortcut.
+        triage_prompt = build_proactive_orchestrator_system_prompt(self.data / "agy/bin/momo-cli", has_mcp=True)
+        self.assertIn("打扰成本为 0", triage_prompt)
+        self.assertIn("12 分钟独立预算", triage_prompt)
+        self.assertIn("0–2 次轻量查证", triage_prompt)
+        self.assertIn("decision='attach'", triage_prompt)
+        self.assertNotIn("decision='deposit'", triage_prompt)
+        self.assertNotIn("后台巡检、例行评估或核查期间默认保持静默", triage_prompt)
+
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=True,
+        )
+        gw._max_proactive_retries = 2
+        gw._proactive_retry_backoffs = (0.03, 0.05)
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+
+        with patch("life_pulse.compute_proactive_engagement_feedback", return_value={}), patch(
+            "life_context.build_life_context_pack", return_value={}
+        ):
+            server = TestServer(gw.create_app())
+            client = TestClient(server)
+            await client.start_server()
+            gw.connection["port"] = server.port
+            try:
+                def _insert_trigger(
+                    tid: str,
+                    *,
+                    kind: str = "transcripts",
+                    thread_id: str = "transcript:src-th:s0",
+                    source_id: str = "src-th",
+                    text: str,
+                    polled_at: float | None = None,
+                ) -> int:
+                    with gw.bridge.db:
+                        cur = gw.bridge.db.execute(
+                            """INSERT INTO triggers(id, kind, thread_id, message_id, source_id, title,
+                               actor_id, actor_name, addressed, human, observed, text, at_iso, run_id, polled_at)
+                               VALUES(?, ?, ?, ?, ?, ?, 'recorder', 'MoMo', 0, 0, 1, ?, '2026-12-16T04:00:00Z', NULL, ?)""",
+                            (tid, kind, thread_id, tid, source_id, tid, text, polled_at),
+                        )
+                        return int(cur.lastrowid)
+
+                def _assistant_msgs() -> list[str]:
+                    rows = gw.store.db.execute("SELECT content FROM messages WHERE role='assistant' ORDER BY seq ASC").fetchall()
+                    return [str(r["content"] or "") for r in rows]
+
+                async def _wait_until(pred, timeout: float = 8.0) -> None:
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if pred():
+                            return
+                        await asyncio.sleep(0.05)
+                    self.fail(f"Timed out after {timeout}s waiting for condition")
+
+                # 2. Thread window context injects prior chunks across `:rN` thread rotations and strips stale footers.
+                _insert_trigger(
+                    "momo:transcript:tw:1",
+                    thread_id="transcript:tw:s0",
+                    source_id="tw",
+                    text="CHUNK1_L1_L3_XML\n[近期相关工单：STALE_FOOTER_SHOULD_STRIP]",
+                    polled_at=time.time() - 60.0,
+                )
+                _insert_trigger(
+                    "momo:transcript:tw:2",
+                    thread_id="transcript:tw:s0:r2",
+                    source_id="tw",
+                    text="CHUNK2_MARKDOWN_BOTH_REPOS",
+                    polled_at=time.time() - 30.0,
+                )
+                _insert_trigger(
+                    "momo:transcript:tw:3",
+                    thread_id="transcript:tw:s0:r3",
+                    source_id="tw",
+                    text="THREAD_WINDOW_ECHO 我来看一下",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any("WINDOW=True|C1=True|C2=True|NO_FOOTER=True" in m for m in _assistant_msgs()))
+                saved_sid = gw._proactive_session_id
+                self.assertTrue(saved_sid)
+                turns_row = gw.bridge.db.execute("SELECT value FROM meta WHERE key='agy_proactive_turns'").fetchone()
+                self.assertEqual(int(turns_row["value"]), 1)
+
+                # 3. Transient -32602 then cold-start -32000 ("Authentication required" from oauth2 EOF)
+                # both preserve session_id, reset the poisoned client, requeue, and succeed on retry!
+                orig_ensure = gw._ensure_warm_proactive_client
+                fail_state = {"calls": 0}
+
+                class _FailSetModelClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        return {"sessionId": sid}
+                    def set_model(self, sid, model_id, **kwargs):
+                        raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                    def close(self):
+                        pass
+
+                class _FailColdAuthClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def new_session(self, **kwargs):
+                        raise AcpRpcError(-32000, "Authentication required")
+                    def close(self):
+                        pass
+
+                def _flaky_ensure(triage_dir):
+                    fail_state["calls"] += 1
+                    if fail_state["calls"] == 1:
+                        return _FailSetModelClient(), True
+                    if fail_state["calls"] == 2:
+                        return _FailColdAuthClient(), True
+                    return orig_ensure(triage_dir)
+
+                with patch.object(gw, "_ensure_warm_proactive_client", side_effect=_flaky_ensure):
+                    _insert_trigger(
+                        "momo:pulse:retry-ok",
+                        kind="life_signals",
+                        thread_id="pulse:retry",
+                        source_id="",
+                        text="TRIAGE_REPLY 重试后必须成功",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(lambda: any("明天下午三点评审" in m for m in _assistant_msgs()))
+                self.assertEqual(fail_state["calls"], 3)
+                self.assertEqual(gw._proactive_session_id, saved_sid, "Pre-prompt transient errors must NOT drop persisted session_id")
+
+                # 4. Exhausted retries record a visible `decision='failed'` entry instead of silently disappearing.
+                class _AlwaysFailClient:
+                    alive = True
+                    def resume_session(self, sid, **kwargs):
+                        return {"sessionId": sid}
+                    def set_model(self, sid, model_id, **kwargs):
+                        raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                    def close(self):
+                        pass
+
+                with patch.object(gw, "_ensure_warm_proactive_client", return_value=(_AlwaysFailClient(), True)):
+                    _insert_trigger(
+                        "momo:pulse:retry-exhausted",
+                        kind="life_signals",
+                        thread_id="pulse:fail",
+                        source_id="",
+                        text="TRIAGE_REPLY 持续失败",
+                        polled_at=None,
+                    )
+                    gw._trigger_wakeup.set()
+                    await _wait_until(
+                        lambda: any(
+                            d.get("triggerId") == "momo:pulse:retry-exhausted" and d.get("decision") == "failed"
+                            for d in gw._cached_decisions
+                        )
+                    )
+
+                # 5. Streaming transcript chunk across `:r2 -> :r3` rotation AND cross-source `life_signals`
+                #    semantic `decision='attach'` both stream directly into the active Worker!
+                _insert_trigger(
+                    "momo:transcript:stream:1",
+                    thread_id="transcript:stream-1:s0:r2",
+                    source_id="stream-1",
+                    text="TRIAGE_STREAM_WORKER 开始调查",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any(w.get("thread_id") == "transcript:stream-1:s0:r2" for w in gw._active_workers.values()))
+
+                _insert_trigger(
+                    "momo:transcript:stream:2",
+                    thread_id="transcript:stream-1:s0:r3",
+                    source_id="stream-1",
+                    text="FOLLOWUP_MARKER_99 刚补充了关键条件",
+                    polled_at=None,
+                )
+                _insert_trigger(
+                    "momo:pulse:semantic-attach:1",
+                    kind="life_signals",
+                    thread_id="pulse:2026-12-16:r4",
+                    source_id="",
+                    text="TRIAGE_SEMANTIC_ATTACH PULSE_CROSS_MARKER_77 脉搏补充同议题证据",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(
+                    lambda: any(
+                        "已吸收实时录音补充（TURN=2）：True|CROSS_SOURCE=True|NOTE=True" in m
+                        for m in _assistant_msgs()
+                    )
+                )
+                self.assertTrue(
+                    any(
+                        d.get("triggerId") == "momo:transcript:stream:2" and d.get("decision") == "attach"
+                        for d in gw._cached_decisions
+                    ),
+                    msg=f"Expected cross-rotation attach decision: {gw._cached_decisions[:8]}",
+                )
+                self.assertTrue(
+                    any(
+                        d.get("triggerId") == "momo:pulse:semantic-attach:1" and d.get("decision") == "attach"
+                        for d in gw._cached_decisions
+                    ),
+                    msg=f"Expected cross-source semantic attach decision: {gw._cached_decisions[:8]}",
+                )
+
+                # 5b. Semantic attach targeting an already-ended Worker requeues once and re-evaluates cleanly!
+                _insert_trigger(
+                    "momo:pulse:stale-attach:1",
+                    kind="life_signals",
+                    thread_id="pulse:2026-12-16:r5",
+                    source_id="",
+                    text="TRIAGE_STALE_ATTACH 测试目标 Worker 刚结束",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(lambda: any("STALE_ATTACH_REQUEUED_OK" in m for m in _assistant_msgs()))
+
+                # 6. Worker returning `[dropped]` closes silently without spamming chat!
+                msg_count_before = len(_assistant_msgs())
+                _insert_trigger(
+                    "momo:transcript:drop:1",
+                    thread_id="transcript:drop-1:s0",
+                    source_id="drop-1",
+                    text="TRIAGE_DROPPED_WORKER 验证静默退场",
+                    polled_at=None,
+                )
+                gw._trigger_wakeup.set()
+                await _wait_until(
+                    lambda: any(
+                        t.get("title") == "查证后静默结案" and (t.get("ended") or {}).get("outcome") == "dropped"
+                        for t in gw._cached_tickets
+                    )
+                )
+                self.assertEqual(len(_assistant_msgs()), msg_count_before)
+            finally:
+                await client.close()
+
+    async def test_chat_turn_uses_idle_timeout_without_wall_clock_cap_and_surfaces_timeout_copy(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from backends.agy.dream import DEFAULT_DREAM_IDLE_TIMEOUT, DEFAULT_DREAM_TOTAL_TIMEOUT
+        from backends.agy.gateway import DEFAULT_CHAT_IDLE_TIMEOUT, DEFAULT_CHAT_TOTAL_TIMEOUT
+        from provider_notice import clear_provider_notice, record_provider_issue
+
+        # 0. Foreground chat & Dream defaults: no hard wall-clock turn cap; generous silent-stall watchdogs.
+        self.assertIsNone(DEFAULT_CHAT_TOTAL_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_CHAT_IDLE_TIMEOUT, 600.0)
+        self.assertIsNone(DEFAULT_DREAM_TOTAL_TIMEOUT)
+        self.assertGreaterEqual(DEFAULT_DREAM_IDLE_TIMEOUT, 360.0)
+
+        with patch("superagent_gateway.dsh_api_request", side_effect=AssertionError("AGY must never call DSH HTTP")):
+            gw = AgyGateway(
+                self.data,
+                self.connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                client_factory=self._client_factory,
+                manage_acp=True,
+            )
+            self.addCleanup(gw._close_acp_resources)
+            self.addCleanup(gw.bridge.db.close)
+            self.addCleanup(gw.store.db.close)
+            gw._chat_total_timeout = None
+            gw._chat_idle_timeout = 0.25
+            server = TestServer(gw.create_app())
+            client = TestClient(server)
+            await client.start_server()
+            gw.connection["port"] = server.port
+            try:
+                api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
+                headers = {"Authorization": f"Bearer {api_key}"}
+
+                async def _wait_run(run_id: str, expected_statuses: tuple[str, ...], timeout: float = 8.0):
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                        if row is not None and row["status"] in expected_statuses:
+                            return row
+                        await asyncio.sleep(0.05)
+                    self.fail(f"Run {run_id} did not reach {expected_statuses} within {timeout}s")
+
+                # 1. Active streaming turn lasting ~0.48s (> 0.25s idle_timeout) completes without being killed!
+                r_active = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "STREAM_CHAT_ACTIVE:6:80"},
+                )
+                self.assertEqual(r_active.status, 200)
+                active_run_id = (await r_active.json())["run_id"]
+                active_row = await _wait_run(active_run_id, ("completed", "failed"))
+                self.assertEqual(active_row["status"], "completed")
+                msgs = [
+                    str(r["content"] or "")
+                    for r in gw.store.db.execute("SELECT content FROM messages WHERE role='assistant' ORDER BY seq ASC").fetchall()
+                ]
+                self.assertTrue(any("ACTIVE_STREAM_COMPLETED=6" in m for m in msgs), msg=f"Missing reply: {msgs}")
+
+                # 2. Completely silent hang trips idle_timeout, surfaces explicit timeout copy (not generic failure),
+                #    and resets the warm client so the subsequent turn recovers cleanly.
+                r_hang = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "HANG_CHAT_TURN"},
+                )
+                hang_run_id = (await r_hang.json())["run_id"]
+                hang_row = await _wait_run(hang_run_id, ("failed", "completed"))
+                self.assertEqual(hang_row["status"], "failed")
+                self.assertEqual(hang_row["error"], "Antigravity 长时间无响应，已中止本次请求，请重试。")
+
+                r_recover = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "WHOAMI_SESSION after-idle-timeout"},
+                )
+                rec_run_id = (await r_recover.json())["run_id"]
+                rec_row = await _wait_run(rec_run_id, ("completed", "failed"))
+                self.assertEqual(rec_row["status"], "completed")
+
+                # 3. If an active AGY quota notice exists when timeout fires, surface the quota notice instead of masking it.
+                quota_notice = record_provider_issue(self.data, "quota_exceeded: usage limit reached", provider="agy")
+                self.assertIsNotNone(quota_notice)
+                try:
+                    r_quota = await client.post(
+                        "/momo/v1/conversation/messages",
+                        headers=headers,
+                        json={"operation_id": str(uuid.uuid4()), "content": "HANG_CHAT_TURN"},
+                    )
+                    quota_run_id = (await r_quota.json())["run_id"]
+                    quota_row = await _wait_run(quota_run_id, ("failed", "completed"))
+                    self.assertEqual(quota_row["status"], "failed")
+                    self.assertEqual(quota_row["error"], quota_notice["short_error"])
+                finally:
+                    clear_provider_notice(self.data, provider="agy")
             finally:
                 await client.close()
 

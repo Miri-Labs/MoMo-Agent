@@ -624,6 +624,11 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             patch_entries = json.loads((instance["state_dir"] / "momo-runtime.patch.yml").read_text(encoding="utf-8"))
             pi_ai_cfg = next(e for e in patch_entries if e["id"] == "llm-pi-ai")["config"]
             self.assertEqual(pi_ai_cfg["providers"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+            compaction_cfg = next(e for e in patch_entries if e["id"] == "compaction-basic")["config"]
+            self.assertEqual(
+                compaction_cfg,
+                {"summarizationProvider": "momo-custom", "summarizationModel": "deepseek-chat"},
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(
@@ -3791,7 +3796,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 receipt_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
                 receipt_ev = json.loads(receipt_frame.split(b"\ndata: ", 1)[1])
                 self.assertEqual((receipt_ev["event"], receipt_ev["run_id"]), ("message.committed", run6))
-                self.assertEqual(receipt_ev["message"]["content"], "这条请求未能确认受理，请重新发送。")
+                self.assertEqual(receipt_ev["message"]["content"], gateway.current_provider_notice()["short_error"])
+                self.assertIn("当前额度已用完", receipt_ev["message"]["content"])
+                self.assertNotIn("insufficient_quota", receipt_ev["message"]["content"])
                 fail_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
                 fail_ev = json.loads(fail_frame.split(b"\ndata: ", 1)[1])
                 sse_resp.close()
@@ -3846,6 +3853,29 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
+                # 10. MODEL_SWITCH_COMPACTION_FAILED must fail fast (non-retryable) and must NOT be
+                # misclassified as a context-window overflow just because its hint mentions "larger context window".
+                switch_err = {
+                    "code": "MODEL_SWITCH_COMPACTION_FAILED",
+                    "status": None,
+                    "provider": "momo-custom",
+                    "message": (
+                        'Cannot switch to momo-custom/deepseek-v4-flash: context compaction failed: '
+                        'pi-ai provider "momo-custom" has no configured model "MiniMax-M3.1-Flash". '
+                        'The previous request model is preserved; retry or select a model with a larger context window.'
+                    ),
+                }
+                self.assertTrue(gateway._is_non_retryable_orchestrator_error(switch_err, None))
+                formatted_turn = gateway._format_orchestrator_turn_error(switch_err, None)
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_turn)
+                self.assertNotIn("超出模型长度限制", formatted_turn)
+                formatted_unaccepted = gateway._format_unaccepted_chat_failure_reply(
+                    {"intent": "chat"},
+                    orch_error=switch_err,
+                )
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_unaccepted)
+                self.assertNotIn("超出模型长度限制", formatted_unaccepted)
+
                 # Statusless token errors must name the active service and its recovery action.
                 cases = (
                     ("openai-codex", "Codex 登录状态已过期"),
@@ -3876,6 +3906,273 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(failed["execution_generation"], 1)
                         self.assertIn(expected, failed["error"])
                         self.assertIn("「设置 → 模型」", failed["error"])
+                        receipt = gateway.store.db.execute(
+                            "SELECT content FROM messages WHERE role='assistant' AND run_id=?",
+                            (expired_run["run_id"],),
+                        ).fetchone()
+                        self.assertIsNotNone(receipt)
+                        self.assertIn(expected, receipt[0])
+                        self.assertNotIn("Provided authentication token", receipt[0])
+
+    async def test_chat_failure_receipts_surface_provider_quota_auth_and_timeout_generically(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from datetime import datetime, timezone
+        import provider_notice as pn
+
+        def iso_at(epoch: float) -> str:
+            return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19835)
+            gateway = SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env=momo_agent.child_environment(data),
+                manage_dsh=False,
+            )
+            gateway.dsh_provider = "custom"
+            app = gateway.create_app()
+            idle = {"state": "ready", "detail": "Nothing waiting"}
+            base_health = {"assessment": idle, "relay": idle}
+
+            async with TestClient(TestServer(app)) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                cursor = 0
+
+                def run_row(run_id: str):
+                    return gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+
+                def trig_row(run_id: str):
+                    return gateway.bridge.db.execute(
+                        "SELECT * FROM triggers WHERE run_id=? ORDER BY seq DESC LIMIT 1", (run_id,)
+                    ).fetchone()
+
+                def assistant_reply(run_id: str) -> str | None:
+                    r = gateway.store.db.execute(
+                        "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq DESC LIMIT 1",
+                        (run_id,),
+                    ).fetchone()
+                    return r[0] if r else None
+
+                async def submit_and_poll(content: str) -> tuple[str, sqlite3.Row]:
+                    nonlocal cursor
+                    turn = await (await client.post(
+                        "/momo/v1/conversation/messages",
+                        headers=auth,
+                        json={"operation_id": str(uuid.uuid4()), "content": content},
+                    )).json()
+                    polled = await (await client.get(
+                        f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                    )).json()
+                    cursor = int(polled["next_cursor"])
+                    return turn["run_id"], trig_row(turn["run_id"])
+
+                # 1. Chinese 429 Token Plan cap on orchestratorError fails fast (gen=1) with app-owned quota copy.
+                run_quota, t_quota = await submit_and_poll("帮我看下今天的日程")
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 1,
+                            "seq": 3,
+                            "at": iso_at(float(t_quota["polled_at"]) + 0.5),
+                            "code": "RATE_LIMIT",
+                            "status": 429,
+                            "message": "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056) /private/secret.key",
+                            "provider": "custom",
+                            "triggerIds": [t_quota["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_quota)["status"], "failed")
+                self.assertEqual(run_row(run_quota)["execution_generation"], 1)
+                self.assertEqual(gateway.current_provider_notice()["kind"], "quota")
+                quota_reply = assistant_reply(run_quota)
+                self.assertIn("当前额度已用完", quota_reply)
+                self.assertNotIn("未能确认受理", quota_reply)
+                self.assertNotIn("/private/secret.key", quota_reply)
+
+                # Clear notice before testing pure timeout path.
+                pn.clear_provider_notice(data)
+
+                # 2. Orchestrator TIMEOUT error retries once, then emits app-owned timeout copy without leaking raw text.
+                run_to, t_to = await submit_and_poll("超时测试")
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 2,
+                            "seq": 6,
+                            "at": iso_at(float(t_to["polled_at"]) + 0.5),
+                            "code": "TIMEOUT",
+                            "message": "Request timed out after 120s at https://api.internal.example/v1",
+                            "provider": "custom",
+                            "triggerIds": [t_to["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_to)["status"], "queued")
+                self.assertEqual(run_row(run_to)["execution_generation"], 2)
+                polled_retry = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_retry["next_cursor"])
+                t_to_r1 = trig_row(run_to)
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 3,
+                            "seq": 9,
+                            "at": iso_at(float(t_to_r1["polled_at"]) + 0.5),
+                            "code": "TIMEOUT",
+                            "message": "Request timed out after 120s at https://api.internal.example/v1",
+                            "provider": "custom",
+                            "triggerIds": [t_to_r1["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_to)["status"], "failed")
+                to_reply = assistant_reply(run_to)
+                self.assertIn("请求超时", to_reply)
+                self.assertNotIn("未能确认受理", to_reply)
+                self.assertNotIn("api.internal.example", to_reply)
+
+                # 3. Polled trigger timing out with no provider notice surfaces timeout copy after retry.
+                run_idle_to, t_idle_to = await submit_and_poll("静默超时测试")
+                polled_ts = float(t_idle_to["polled_at"])
+                with patch("superagent_gateway.time.time", return_value=polled_ts + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_idle_to)["execution_generation"], 2)
+                polled_idle_r1 = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_idle_r1["next_cursor"])
+                t_idle_r1 = trig_row(run_idle_to)
+                with patch("superagent_gateway.time.time", return_value=float(t_idle_r1["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_idle_to)["status"], "failed")
+                self.assertEqual(assistant_reply(run_idle_to), "等待回复超时，请重新发送。")
+
+                # 4. dsh.log Chinese quota line surfaces quota notice without futile retry on unavailable/timeout.
+                run_log_quota, t_log_quota = await submit_and_poll("日志额度测试")
+                dsh_log = data / "superagent/dsh.log"
+                dsh_log.parent.mkdir(parents=True, exist_ok=True)
+                dsh_log.write_text(
+                    "ERROR llm request failed: 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。\n",
+                    encoding="utf-8",
+                )
+                with patch("superagent_gateway.time.time", return_value=float(t_log_quota["polled_at"]) + 50.0):
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [],
+                        [{"id": "dec-u1", "kind": "unavailable", "triggerIds": [t_log_quota["id"]]}],
+                    )
+                self.assertEqual(run_row(run_log_quota)["status"], "failed")
+                self.assertEqual(run_row(run_log_quota)["execution_generation"], 1)
+                self.assertIn("当前额度已用完", assistant_reply(run_log_quota))
+
+                # 5. Cross-provider notice isolation: Codex quota notice must not be attributed to Claude timeout.
+                pn.clear_provider_notice(data)
+                pn.record_provider_issue(data, "usage_limit_reached", provider="openai-codex", now=time.time())
+                gateway.dsh_provider = "anthropic"
+                run_other_prov, t_other_prov = await submit_and_poll("切换服务后的超时")
+                with patch("superagent_gateway.time.time", return_value=float(t_other_prov["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                polled_other_r1 = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_other_r1["next_cursor"])
+                t_other_r1 = trig_row(run_other_prov)
+                with patch("superagent_gateway.time.time", return_value=float(t_other_r1["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_other_prov)["status"], "failed")
+                self.assertEqual(assistant_reply(run_other_prov), "等待回复超时，请重新发送。")
+
+                # 6. Accepted ticket failing due to quota/auth/timeout carries app-owned reason without leaking paths.
+                gateway.dsh_provider = "custom"
+                for idx, (label_name, reason_text, expected_substr) in enumerate((
+                    ("tkt-quota", "HTTP 429: 已达到 Token Plan 用量上限 /private/key", "当前额度已用完"),
+                    ("tkt-auth", "401 Unauthorized: invalid_api_key /etc/secret", "密钥不可用"),
+                    ("tkt-timeout", "LlmError: Request timed out after 300s /tmp/trace", "模型请求超时"),
+                ), start=1):
+                    r_tkt, tr_tkt = await submit_and_poll(f"任务 {label_name}")
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [{
+                            "id": label_name,
+                            "state": "ended",
+                            "strength": "explicit",
+                            "summary": reason_text,
+                            "ended": {"outcome": "failed", "reason": reason_text},
+                        }],
+                        [{"id": f"dec-tkt-{idx}", "kind": "accept", "triggerId": tr_tkt["id"], "ticketId": label_name}],
+                    )
+                    reply = assistant_reply(r_tkt)
+                    self.assertTrue(reply.startswith("这次交办的任务没能完成。"), reply)
+                    self.assertIn(expected_substr, reply)
+                    self.assertNotIn("/private/key", reply)
+                    self.assertNotIn("/etc/secret", reply)
+                    self.assertNotIn("/tmp/trace", reply)
+
+                # 7. Active same-scope quota notice also overrides generic "未能确认受理" on
+                #    ignore-without-delivery (120s) and unpolled-idle (120s) timeouts.
+                pn.clear_provider_notice(data)
+                gateway.dsh_provider = "anthropic"
+                pn.record_provider_issue(
+                    data,
+                    "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', "
+                    "'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+                    provider="anthropic",
+                    now=time.time(),
+                )
+                run_ign_quota, t_ign_quota = await submit_and_poll("忽略超时仍需报额度")
+                with patch("superagent_gateway.time.time", return_value=float(t_ign_quota["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [],
+                        [{"id": "dec-ign-q", "kind": "ignore", "triggerIds": [t_ign_quota["id"]]}],
+                    )
+                self.assertEqual(run_row(run_ign_quota)["status"], "failed")
+                ign_reply = assistant_reply(run_ign_quota)
+                self.assertIn("当前额度已用完", ign_reply)
+                self.assertNotIn("未能确认受理", ign_reply)
+
+                unpolled_resp = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "未领取超时仍需报额度"},
+                )
+                self.assertEqual(unpolled_resp.status, 200)
+                run_unp_quota = (await unpolled_resp.json())["run_id"]
+                with patch("superagent_gateway.time.time", return_value=time.time() + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_unp_quota)["status"], "failed")
+                unp_reply = assistant_reply(run_unp_quota)
+                self.assertIn("当前额度已用完", unp_reply)
+                self.assertNotIn("未能确认受理", unp_reply)
+
+                # 8. Gateway registers on_shutdown hook to wake/close active SSE streams before aiohttp cancels tasks.
+                app = gateway.create_app()
+                self.assertIn(gateway.on_shutdown, app.on_shutdown)
 
     async def test_live_transcript_windowed_coalescing_wake_fast_path_and_origin_scoping(self) -> None:
         import time

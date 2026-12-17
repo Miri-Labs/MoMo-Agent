@@ -64,12 +64,26 @@ struct DesktopRoot: View {
                     busy: model.taskStore?.hasActiveTask == true,
                     memoryCount: model.vaultSnapshot.flatVisibleItems.count,
                     updater: model.updater,
+                    isPrepared: model.isPrepared,
+                    modelQuota: model.modelQuota,
+                    loadingModelQuota: model.loadingModelQuota,
+                    modelQuotaError: model.modelQuotaError,
                     onSelect: { target in
                         if target == "sources" && model.selection == "sources" {
                             sourcesResetToken &+= 1
                         } else {
                             model.selection = target
                         }
+                    },
+                    onOpenQuotaPopover: {
+                        Task { await model.refreshModelQuota(force: false) }
+                    },
+                    onRefreshQuota: {
+                        Task { await model.refreshModelQuota(force: true) }
+                    },
+                    onOpenModelSettings: {
+                        model.managingModel = true
+                        openWindow(id: MoMoAgentMacApp.settingsID)
                     },
                     onOpenSettings: {
                         openWindow(id: MoMoAgentMacApp.settingsID)
@@ -88,6 +102,14 @@ struct DesktopRoot: View {
                                 .font(.system(size: 12.5))
                                 .lineLimit(2)
                             Spacer()
+                            Button("上传日志") {
+                                model.managingDiagnostics = true
+                                openWindow(id: MoMoAgentMacApp.settingsID)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .accessibilityIdentifier("desktop.failure.uploadDiagnostics")
                             Button("关闭") { model.failure = nil }
                                 .buttonStyle(.plain)
                                 .font(.system(size: 12, weight: .medium))
@@ -293,6 +315,19 @@ struct DesktopRoot: View {
             }
         } message: { notice in
             Text(verbatim: notice.message)
+        }
+        .task(id: model.isPrepared && model.busy == nil) {
+            guard model.isPrepared && model.busy == nil else { return }
+            while !Task.isCancelled {
+                await model.refreshModelQuota(force: false)
+                do { try await Task.sleep(for: .seconds(300)) } catch { break }
+            }
+        }
+        .onChange(of: model.status?.agentOnline) { oldValue, newValue in
+            if newValue == true, oldValue != true, model.isPrepared, model.busy == nil,
+               model.modelQuota == nil || model.modelQuotaError != nil {
+                Task { await model.refreshModelQuota(force: false) }
+            }
         }
     }
 }
@@ -542,12 +577,27 @@ private struct DesktopSidebarRail: View {
     let busy: Bool
     let memoryCount: Int
     let updater: DesktopUpdater
+    let isPrepared: Bool
+    let modelQuota: ModelQuotaSnapshot?
+    let loadingModelQuota: Bool
+    let modelQuotaError: String?
     let onSelect: (String) -> Void
+    let onOpenQuotaPopover: () -> Void
+    let onRefreshQuota: () -> Void
+    let onOpenModelSettings: () -> Void
     let onOpenSettings: () -> Void
     @State private var commandHeld = false
     @State private var flagsMonitor: Any?
     @Namespace private var activeTileNamespace
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private var shouldShowQuotaButton: Bool {
+        guard isPrepared else { return false }
+        if let snapshot = modelQuota {
+            return snapshot.supported
+        }
+        return loadingModelQuota || modelQuotaError != nil
+    }
 
     private var brandHelpText: String {
         if busy { return "MoMo 正在处理任务…" }
@@ -656,6 +706,18 @@ private struct DesktopSidebarRail: View {
                 ) {
                     updater.expandFloatingCard()
                 }
+                .padding(.bottom, 4)
+            }
+
+            if shouldShowQuotaButton {
+                DesktopSidebarQuotaButton(
+                    snapshot: modelQuota,
+                    loading: loadingModelQuota,
+                    errorMessage: modelQuotaError,
+                    onOpenPopover: onOpenQuotaPopover,
+                    onRefresh: onRefreshQuota,
+                    onOpenModelSettings: onOpenModelSettings
+                )
                 .padding(.bottom, 4)
             }
 
@@ -1081,6 +1143,262 @@ private struct DesktopSidebarRailItem: View {
             btn.accessibilityIdentifier(accessibilityID)
         } else {
             btn
+        }
+    }
+}
+
+/// Compact bottom-rail quota ring surfacing the active model provider's quota/balance with a detail popover.
+private struct DesktopSidebarQuotaButton: View {
+    let snapshot: ModelQuotaSnapshot?
+    let loading: Bool
+    let errorMessage: String?
+    let onOpenPopover: () -> Void
+    let onRefresh: () -> Void
+    let onOpenModelSettings: () -> Void
+    @State private var hovered = false
+    @State private var showingPopover = false
+    @State private var pulsing = false
+    @AppStorage(ModelQuotaDisplayMode.storageKey) private var displayModeRaw = ModelQuotaDisplayMode.used.rawValue
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(
+        snapshot: ModelQuotaSnapshot?,
+        loading: Bool,
+        errorMessage: String?,
+        onOpenPopover: @escaping () -> Void,
+        onRefresh: @escaping () -> Void,
+        onOpenModelSettings: @escaping () -> Void
+    ) {
+        self.snapshot = snapshot
+        self.loading = loading
+        self.errorMessage = errorMessage
+        self.onOpenPopover = onOpenPopover
+        self.onRefresh = onRefresh
+        self.onOpenModelSettings = onOpenModelSettings
+    }
+
+    private var displayMode: ModelQuotaDisplayMode {
+        ModelQuotaDisplayMode(rawValue: displayModeRaw) ?? .used
+    }
+
+    private var isInitialLoading: Bool {
+        loading && snapshot == nil
+    }
+
+    private var shouldPulse: Bool {
+        isInitialLoading && !reducedMotion && scenePhase == .active
+    }
+
+    private var primaryBucket: ModelQuotaBucket? {
+        snapshot?.primaryBucket
+    }
+
+    private var maxUsedPercent: Int {
+        snapshot?.maxUsedPercent ?? 0
+    }
+
+    private var isExhausted: Bool {
+        snapshot?.exhausted == true
+    }
+
+    private var isAlertState: Bool {
+        guard snapshot != nil else { return false }
+        return isExhausted || maxUsedPercent >= 80
+    }
+
+    private var ringColor: Color {
+        ModelQuotaStyle.ringColor(
+            maxUsedPercent: maxUsedPercent,
+            exhausted: isExhausted,
+            colorScheme: colorScheme
+        )
+    }
+
+    private var ringFraction: Double {
+        guard let bucket = primaryBucket else { return 0 }
+        let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+        guard value > 0 else { return 0 }
+        return max(0.05, min(1.0, Double(value) / 100.0))
+    }
+
+    private var captionText: String {
+        if isInitialLoading { return "额度" }
+        if errorMessage != nil && snapshot == nil { return "额度" }
+        if let bucket = primaryBucket {
+            let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+            return "\(value)%"
+        }
+        if let snapshot, !snapshot.balanceText.isEmpty {
+            return snapshot.compactBalanceLabel ?? (snapshot.exhausted ? "耗尽" : "余额")
+        }
+        return "额度"
+    }
+
+    private var hasNumericCaption: Bool {
+        primaryBucket != nil || snapshot?.compactBalanceLabel != nil
+    }
+
+    private var captionColor: Color {
+        if isAlertState { return ringColor }
+        if showingPopover || hovered { return MoMoPalette.ink.opacity(0.86) }
+        return MoMoPalette.muted.opacity(0.88)
+    }
+
+    private var activeTileFill: Color {
+        colorScheme == .dark
+            ? Color(.sRGB, red: 38.0 / 255, green: 38.0 / 255, blue: 43.0 / 255, opacity: 1.0)
+            : Color(.sRGB, red: 1.0, green: 1.0, blue: 1.0, opacity: 1.0)
+    }
+
+    private var activeTileRim: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.13)
+            : Color.black.opacity(0.07)
+    }
+
+    private var helpText: String {
+        if isInitialLoading {
+            return String(localized: "正在获取模型额度…")
+        }
+        if let snapshot {
+            let provider = snapshot.displayProviderLabel.isEmpty ? String(localized: "模型额度") : snapshot.displayProviderLabel
+            if !snapshot.buckets.isEmpty {
+                let prefix = displayMode.showingRemaining ? "剩余" : "已用"
+                let parts = snapshot.buckets.prefix(3).map { bucket in
+                    let label = bucket.name.isEmpty ? bucket.window : bucket.name
+                    let pct = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
+                    return "\(label) \(prefix) \(pct)%"
+                }
+                return "\(provider) · \(parts.joined(separator: " · "))"
+            }
+            if !snapshot.balanceText.isEmpty {
+                return "\(provider) · \(snapshot.balanceText)"
+            }
+            if !snapshot.summary.isEmpty {
+                return "\(provider) · \(snapshot.summary)"
+            }
+            return "\(provider) 额度详情"
+        }
+        if let errorMessage, !errorMessage.isEmpty {
+            return errorMessage
+        }
+        return String(localized: "模型额度与用量")
+    }
+
+    private func syncPulse() {
+        if shouldPulse {
+            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        } else {
+            withAnimation(nil) {
+                pulsing = false
+            }
+        }
+    }
+
+    var body: some View {
+        let tileShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let trackColor = MoMoPalette.ink.opacity(colorScheme == .dark ? 0.14 : 0.10)
+
+        Button {
+            showingPopover.toggle()
+        } label: {
+            VStack(spacing: 3.5) {
+                ZStack {
+                    if showingPopover {
+                        tileShape
+                            .fill(activeTileFill)
+                            .shadow(
+                                color: colorScheme == .dark ? Color.black.opacity(0.36) : Color.black.opacity(0.065),
+                                radius: colorScheme == .dark ? 6 : 4,
+                                x: 0,
+                                y: colorScheme == .dark ? 2 : 1.5
+                            )
+                            .overlay {
+                                tileShape.strokeBorder(activeTileRim, lineWidth: 0.5)
+                            }
+                    } else if hovered {
+                        tileShape.fill(MoMoPalette.hoverFill)
+                    }
+
+                    ZStack {
+                        Circle()
+                            .stroke(trackColor, lineWidth: 2.3)
+
+                        if isInitialLoading {
+                            Circle()
+                                .stroke(MoMoPalette.ink.opacity(pulsing ? 0.30 : 0.10), lineWidth: 2.3)
+                        } else if errorMessage != nil && snapshot == nil {
+                            Image(systemName: "exclamationmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.muted)
+                        } else if primaryBucket != nil {
+                            if ringFraction > 0 {
+                                Circle()
+                                    .trim(from: 0, to: ringFraction)
+                                    .stroke(
+                                        ringColor,
+                                        style: StrokeStyle(lineWidth: 2.3, lineCap: .round)
+                                    )
+                                    .rotationEffect(.degrees(-90))
+                                    .animation(reducedMotion ? nil : .easeOut(duration: 0.25), value: ringFraction)
+                            }
+                        } else if let snapshot, !snapshot.balanceText.isEmpty {
+                            Circle()
+                                .stroke(ringColor, lineWidth: 2.3)
+                            Circle()
+                                .fill(ringColor)
+                                .frame(width: 4, height: 4)
+                        }
+                    }
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                }
+                .frame(width: 42, height: 34)
+
+                Text(verbatim: captionText)
+                    .font(.system(
+                        size: 10.5,
+                        weight: (isAlertState || showingPopover) ? .semibold : (hasNumericCaption ? .medium : .regular)
+                    ))
+                    .tracking(-0.08)
+                    .monospacedDigit()
+                    .foregroundStyle(captionColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(height: 13)
+            }
+            .frame(width: 58)
+            .padding(.vertical, 2)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.95))
+        .onHover { hovered = $0 }
+        .onAppear { syncPulse() }
+        .onDisappear { pulsing = false }
+        .onChange(of: shouldPulse) { _, _ in syncPulse() }
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .accessibilityIdentifier("desktop.sidebar.quota")
+        .popover(isPresented: $showingPopover, arrowEdge: .trailing) {
+            ModelQuotaPopoverContent(
+                snapshot: snapshot,
+                loading: loading,
+                errorMessage: errorMessage,
+                onRefresh: onRefresh,
+                onOpenModelSettings: {
+                    showingPopover = false
+                    onOpenModelSettings()
+                }
+            )
+        }
+        .onChange(of: showingPopover) { _, isOpen in
+            if isOpen {
+                onOpenPopover()
+            }
         }
     }
 }
@@ -2192,6 +2510,7 @@ struct DesktopSettings: View {
             model.loadLifePulseConfiguration()
             if model.managingModel { open(.model); model.managingModel = false }
             else if model.managingConnection { open(.pairing); model.managingConnection = false }
+            else if model.managingDiagnostics { open(.runtime); model.managingDiagnostics = false }
         }
         .sheet(isPresented: $showingProactivePromptEditor) {
             DesktopProactivePromptEditorSheet(model: model)
@@ -2201,6 +2520,9 @@ struct DesktopSettings: View {
         }
         .onChange(of: model.managingModel) { _, show in
             if show { open(.model); model.managingModel = false }
+        }
+        .onChange(of: model.managingDiagnostics) { _, show in
+            if show { open(.runtime); model.managingDiagnostics = false }
         }
     }
 
@@ -2217,8 +2539,8 @@ struct DesktopSettings: View {
             switch destination {
             case .general: terms = [String(localized: "通用"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "更新方式"), String(localized: "版本"), "Updates", String(localized: "主动守护"), String(localized: "巡检频率"), String(localized: "勿扰时段"), String(localized: "守护规则"), "Life Pulse", String(localized: "提示词"), String(localized: "时间线"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画")]
             case .controls: terms = [String(localized: "电脑控制"), String(localized: "屏幕与控制权限"), String(localized: "连接与权限")]
-            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "结果文件夹"), "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
-            case .model: terms = [String(localized: "模型"), String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy"]
+            case .runtime: terms = [String(localized: "运行环境"), String(localized: "智能体引擎"), String(localized: "结果文件夹"), String(localized: "诊断日志"), String(localized: "上传日志"), String(localized: "导出日志"), "Diagnostics", "Logs", "DeepSeek Harness", "SuperAgent", "Antigravity", "ACP", "Proactive"]
+            case .model: terms = [String(localized: "模型"), String(localized: "额度"), String(localized: "用量"), String(localized: "配额"), "Quota", "Usage", String(localized: "聊天模式"), String(localized: "创作"), "Creator", "API", "Codex", "Claude", "Antigravity", "Gemini", "agy", "MiniMax", "DeepSeek", "Kimi", "GLM", String(localized: "智谱")]
             case .speech: terms = [String(localized: "声纹与转录"), String(localized: "声纹"), String(localized: "转录"), String(localized: "说话人"), "MOSS", "ReDimNet2", "Core ML", String(localized: "热词")]
             case .pairing: terms = [String(localized: "设备"), String(localized: "配对手机"), String(localized: "网络代理"), "Tailscale", String(localized: "远程访问")]
             case .connectors: terms = [String(localized: "连接器"), String(localized: "飞书"), "Feishu", "Lark", String(localized: "邮件"), "Email", "Composio", "Outlook", "Gmail", "OAuth"]
@@ -2251,6 +2573,17 @@ struct DesktopSettings: View {
             if let store = model.taskStore {
                 ChatModeSettings(store: store)
             }
+            if model.isPrepared {
+                Section("额度与用量") {
+                    ModelQuotaCardView(
+                        snapshot: model.modelQuota,
+                        loading: model.loadingModelQuota,
+                        errorMessage: model.modelQuotaError,
+                        onRefresh: { Task { await model.refreshModelQuota(force: true) } }
+                    )
+                    .padding(.vertical, 2)
+                }
+            }
             Section("接入方式") {
                 ModelConnectionFields(model: model)
             }
@@ -2270,6 +2603,9 @@ struct DesktopSettings: View {
             if let failure = model.failure { Text(failure).font(.callout).foregroundStyle(MoMoPalette.failure).textSelection(.enabled) }
         }
         .formStyle(.grouped)
+        .task(id: model.modelProvider) {
+            await model.refreshModelQuota()
+        }
     }
 
     private var preferences: some View {
@@ -2535,6 +2871,17 @@ struct DesktopSettings: View {
             settingsAction("结果文件夹", action: "打开", id: "settings.openResults") { model.showFiles() }
             if let busy = model.busy { ProgressView(busy).controlSize(.small) }
             if let failure = model.failure { Text(failure).font(.system(size: 12)).foregroundStyle(MoMoPalette.failure) }
+        }
+        Section("诊断日志") {
+            DiagnosticsUploadSection(
+                canUpload: true,
+                onUpload: { note in
+                    try await model.uploadDiagnostics(note: note)
+                },
+                onExport: { note in
+                    try await model.exportDiagnostics(note: note)
+                }
+            )
         }
     }
 

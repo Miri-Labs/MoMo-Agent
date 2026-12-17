@@ -461,6 +461,7 @@ class ContextStore:
                             {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                             auto_background=True,
                             window_end_at=g["end_at"],
+                            source_id=source_id,
                         )
                         active_fps.add(fp)
                     except Exception:
@@ -760,6 +761,7 @@ class ContextStore:
                                 {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                                 auto_background=True,
                                 window_end_at=w["end_at"],
+                                source_id=sid,
                             )
                             active_fps.add(fp)
                         except Exception:

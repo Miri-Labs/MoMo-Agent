@@ -302,6 +302,57 @@ class ModelSetupTests(unittest.TestCase):
         self.assertEqual(pn.classify_provider_issue('code=QUOTA limit reached', provider='codex')['kind'], 'quota')
         self.assertEqual(pn.classify_provider_issue('code=ACCOUNT_QUOTA exhausted', provider='codex')['kind'], 'quota')
 
+        # 6. General multi-provider Chinese & English plan/quota caps wrapped in HTTP 429 rate_limit_error
+        for quota_err in (
+            "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+            'HTTP 429: 您的套餐配额已用完，请充值或升级套餐',
+            'Error 429: 达到本月免费额度上限',
+            '429: 账户余额不足，请先充值',
+            '429: 积分已耗尽',
+            'HTTP 429: You have reached your Token Plan usage limit',
+            'HTTP 429: Coding Plan limit reached; please upgrade your plan',
+            '429 rate_limit_error: Monthly spending limit exceeded',
+            'Credit balance is depleted',
+        ):
+            classified = pn.classify_provider_issue(quota_err, provider='custom')
+            self.assertIsNotNone(classified, quota_err)
+            self.assertEqual(classified['kind'], 'quota', quota_err)
+            self.assertTrue(pn.looks_like_provider_issue_line(quota_err), quota_err)
+
+        # Short-term rate limits and service overload must remain rate_limit (never misclassified as quota).
+        for busy_err in (
+            "Error code: 529 - {'type': 'error', 'error': {'type': 'overloaded_error', 'message': '当前服务集群负载较高，请稍后重试，感谢您的耐心等待。 (2064)', 'http_code': '529'}}",
+            '当前服务集群负载较高，请稍后重试',
+            '429 Too Many Requests: Rate limit exceeded (RPM limit reached)',
+            '请求过于频繁，触发每分钟速率限制',
+        ):
+            classified = pn.classify_provider_issue(busy_err, provider='custom')
+            self.assertIsNotNone(classified, busy_err)
+            self.assertEqual(classified['kind'], 'rate_limit', busy_err)
+            self.assertTrue(pn.looks_like_provider_issue_line(busy_err), busy_err)
+
+        # Context/token length limits and normal prose must NOT be classified as quota/rate-limit notices.
+        for non_notice in (
+            '400 Bad Request: context length exceeded: maximum context length is 128000 tokens',
+            '400 Bad Request: max_tokens limit exceeded',
+            '今天天气不错，顺便聊一下日常安排',
+        ):
+            self.assertIsNone(pn.classify_provider_issue(non_notice, provider='custom'), non_notice)
+        self.assertFalse(pn.looks_like_provider_issue_line('普通日志：开始整理今日会议纪要'))
+
+        # Plan quota errors must enforce 24h background backoff (not 60s short-term rate_limit backoff).
+        now = 2_000_000_000.0
+        pn.record_provider_issue(
+            self.data,
+            "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+            provider='custom',
+            now=now,
+        )
+        hold = pn.background_provider_hold(self.data, 'custom', now=now + 1)
+        self.assertIsNotNone(hold)
+        self.assertEqual(hold['kind'], 'quota')
+        self.assertGreaterEqual(hold['until'], now + 86400 - 1)
+
     def test_provider_notice_coalesces_retries_and_clears_on_verified_model_save(self):
         import provider_notice as pn
 

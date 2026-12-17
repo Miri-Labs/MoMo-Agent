@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MoMoArchive
 import MoMoContracts
 import MoMoAgentClient
@@ -32,6 +33,11 @@ struct SettingsView: View {
                     PhoneMacConnectionView(agent: remoteAgent, showsDoneButton: false)
                 }
                 if remoteAgent.connection != nil {
+                    if let store = remoteAgent.store {
+                        settingsLink("模型额度", symbol: "chart.bar.xaxis", id: "settings.modelQuota") {
+                            RemoteModelQuotaView(store: store)
+                        }
+                    }
                     settingsLink("连接器", symbol: "link", value: "邮件与飞书", id: "settings.connectors") {
                         PhoneConnectorsView(remoteAgent: remoteAgent)
                     }
@@ -92,6 +98,9 @@ struct SettingsView: View {
                 }
             }
             Section {
+                settingsLink("诊断日志", symbol: "doc.text.magnifyingglass", id: "settings.diagnostics") {
+                    PhoneDiagnosticsView(remoteAgent: remoteAgent)
+                }
                 settingsLink("储存空间", symbol: "internaldrive", id: "settings.storage") {
                     StorageUsageView(archive: archive)
                 }
@@ -242,6 +251,67 @@ private struct DayStartSettingsView: View {
             if let failure = settings.failure { Text(verbatim: failure).foregroundStyle(MoMoPalette.failure) }
         }
         .navigationTitle("凌晨记录默认折叠至")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct PhoneDiagnosticsView: View {
+    let remoteAgent: PhoneRemoteAgent
+
+    private var canUpload: Bool {
+        remoteAgent.connection != nil && remoteAgent.store != nil
+    }
+
+    private var unavailableHint: String? {
+        if remoteAgent.connection == nil {
+            return String(localized: "尚未配对 Mac。配对后可从手机一键触发 Mac 打包上传诊断日志，也可直接在 Mac「设置 → 运行环境」上传。")
+        }
+        if remoteAgent.store == nil {
+            return String(localized: "正在建立与 Mac 的连接，请稍后再试。")
+        }
+        return nil
+    }
+
+    var body: some View {
+        Form {
+            Section("一键上传诊断日志") {
+                DiagnosticsUploadSection(
+                    canUpload: canUpload,
+                    unavailableHint: unavailableHint,
+                    onUpload: { note in
+                        guard let store = remoteAgent.store else {
+                            throw AgentClientError.http(
+                                status: 503,
+                                code: "unavailable",
+                                message: String(localized: "尚未连接到 Mac，请确认 Mac 端 MoMo 正在运行后重试。"),
+                                retryAfter: nil
+                            )
+                        }
+                        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                        let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+                        var clientDiag: [String: String] = [
+                            "ios_version": UIDevice.current.systemVersion,
+                            "device_model": UIDevice.current.model,
+                            "connection_state": remoteAgent.connectionManager.state.label,
+                            "network_mode": remoteAgent.connection?.network ?? "direct",
+                            "tailnet_state": remoteAgent.tailnet.state,
+                        ]
+                        if let warning = remoteAgent.tailnet.controlPlaneWarning, !warning.isEmpty {
+                            clientDiag["tailnet_warning"] = String(warning.prefix(160))
+                        }
+                        let payload = DiagnosticsUploadPayload(
+                            note: note,
+                            platform: "iOS",
+                            clientVersion: appVersion,
+                            clientBuild: appBuild,
+                            clientDiagnostics: clientDiag
+                        )
+                        return try await store.uploadDiagnostics(payload)
+                    }
+                )
+            }
+        }
+        .navigationTitle("诊断日志")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
