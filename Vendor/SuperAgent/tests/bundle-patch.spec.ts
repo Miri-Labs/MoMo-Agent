@@ -72,7 +72,7 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
     expect(configs.map(cfg => Object.fromEntries(Object.entries(cfg).map(([k, v]) => [k, evalJs(v)])))).toEqual([
       {
         headroomTokens: 8192,
-        maxTokens: 4096,
+        maxTokens: 16384,
         retainRatio: 0.06,
         compactionRetries: 0,
         summarizationProvider: '',
