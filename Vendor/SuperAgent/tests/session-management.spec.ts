@@ -80,6 +80,7 @@ it('classifies WebSocket 1006, stream idle timeout, connection error, and overlo
   expect(transient(new LlmError('Busy', 'RATE_LIMIT', { status: 429 }))).toBe(true)
   expect(transient(new LlmError('WebSocket closed', 'AUTH', { status: 401 }))).toBe(false)
   expect(transient(new LlmError('Rate limit', 'QUOTA'))).toBe(false)
+  expect(transient(new LlmError('Cannot switch to momo-custom/deepseek-v4-flash', 'MODEL_SWITCH_COMPACTION_FAILED'))).toBe(false)
   expect(formatFailureSummary(new LlmError('WebSocket closed', 'AUTH', { status: 401 }))).toContain('[code=AUTH status=401]')
 })
 

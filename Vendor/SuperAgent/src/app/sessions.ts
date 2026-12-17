@@ -16,7 +16,7 @@ import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth, type TurnErrorStatus } from './retry-health.ts'
-import { initializeRoleModel, syncRoleModel } from './role-models.ts'
+import { activeRoleSelection, initializeRoleModel, installCompactionModelFallback, syncRoleModel } from './role-models.ts'
 import type { RoleModel } from '../policy.ts'
 import { bundledSkills, creatorSkill } from './skill-files.ts'
 import type { PromptVersion, Prompts } from './prompts.ts'
@@ -515,6 +515,32 @@ export class Sessions {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
+    installCompactionModelFallback(ctx, sessionId => this.compactionFallbackTarget(sessionId))
+  }
+  private compactionFallbackTarget(sessionId: string | undefined): { provider: string; model: string } | undefined {
+    if (sessionId) {
+      const agent = this.ctx.agents.get(sessionId as SessionId)
+      const override = agent ? activeRoleSelection(agent) : undefined
+      if (override) return { provider: override.provider, model: override.model }
+      const role = sessionId === this.host.masterId ? 'orchestrator'
+        : (ticketOfSession(sessionId) !== undefined || isMemorySession(sessionId)) ? 'worker' : undefined
+      const roleModel = role ? this.effectiveRoleModel(role) : null
+      if (roleModel) return { provider: roleModel.provider, model: roleModel.model }
+      if (agent) {
+        const events = agent.session.snapshotEvents()
+        for (let i = events.length - 1; i >= 0; i--) {
+          const event = events[i]!
+          if (event.type === 'model/selection' && event.data && typeof event.data === 'object') {
+            const sel = event.data as { provider?: string; model?: string }
+            if (sel.provider && sel.model) return { provider: sel.provider, model: sel.model }
+          }
+        }
+      }
+    }
+    const momoProvider = process.env.MOMO_LLM_PROVIDER?.trim()
+    const momoModel = process.env.MOMO_LLM_MODEL?.trim()
+    if (momoProvider && momoModel) return { provider: momoProvider, model: momoModel }
+    return undefined
   }
   private workerPreset(ticketId: string | undefined): string {
     const ticket = ticketId ? this.host.store.tickets.get(ticketId) : undefined

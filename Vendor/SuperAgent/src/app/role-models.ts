@@ -1,8 +1,26 @@
 /** Resolves and seeds per-role default models on newly created sessions without mutating the global DSH default. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, type ContentBlock, type GenerateOptions, type RequestMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
+
+/** Failure codes that indicate a compaction call targeted a removed, unconfigured, or unusable prior model. */
+const COMPACTION_MODEL_FALLBACK_CODES = new Set([
+  'UNKNOWN_MODEL',
+  'NO_ADAPTER',
+  'INVALID_CONFIG',
+  'MISSING_CREDENTIAL',
+  'INVALID_CREDENTIAL',
+  'MODEL_UNSUPPORTED',
+  'AUTH',
+  'QUOTA',
+  'ACCOUNT_QUOTA',
+  'ACCOUNT_SIGN_IN_REQUIRED',
+  'ACCOUNT_TOKEN_INVALID',
+])
+const MAX_COMPACTION_OVERFLOW_TRIMS = 3
+const COMPACTION_OMISSION_NOTE = '[Earlier conversation messages were omitted to fit the compaction model context window.]'
+const MIN_TRUNCATED_BLOCK_CHARS = 512
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {
@@ -35,7 +53,12 @@ function currentSessionSelection(agent: Agent): ModelSelection | undefined {
   return header?.provider && header?.model ? header : undefined
 }
 
-const activeOverrides = new WeakMap<Agent, { update(selection: ModelSelection): void }>()
+const activeOverrides = new WeakMap<Agent, { update(selection: ModelSelection): void; current(): ModelSelection | undefined }>()
+
+/** Returns the pending or assembled role-model override installed on `agent`, if any. */
+export function activeRoleSelection(agent: Agent): ModelSelection | undefined {
+  return activeOverrides.get(agent)?.current()
+}
 
 function installSelectionOverride(ctx: Context, agent: Agent, initialSelection: ModelSelection): void {
   const existing = activeOverrides.get(agent)
@@ -48,6 +71,9 @@ function installSelectionOverride(ctx: Context, agent: Agent, initialSelection: 
   const controller = {
     update(selection: ModelSelection) {
       pending = selection
+    },
+    current() {
+      return pending ?? assembled
     },
   }
   activeOverrides.set(agent, controller)
@@ -80,6 +106,202 @@ function installSelectionOverride(ctx: Context, agent: Agent, initialSelection: 
       activeOverrides.delete(agent)
       disposers.forEach(dispose => dispose())
     }
+  })
+}
+
+function messageCharWeight(message: RequestMessage): number {
+  if (!Array.isArray(message.content)) return 0
+  let total = 0
+  for (const block of message.content) {
+    if (block.type === 'text' || block.type === 'reasoning') total += block.text.length
+    else if (block.type === 'tool-call') total += block.name.length + block.arguments.length
+    else total += 64
+  }
+  return total
+}
+
+function prependOmissionNotice(message: RequestMessage): RequestMessage {
+  const noticeBlock: ContentBlock = { type: 'text', text: COMPACTION_OMISSION_NOTE }
+  const content = message.content
+  if (Array.isArray(content)) {
+    const first = content[0]
+    if (first && first.type === 'text' && first.text === COMPACTION_OMISSION_NOTE) return message
+    return { ...message, content: [noticeBlock, ...content] } as RequestMessage
+  }
+  return message
+}
+
+function shrinkOversizedMessageBlocks(messages: readonly RequestMessage[]): RequestMessage[] | null {
+  let shrunk = false
+  const next = messages.map(message => {
+    if (!Array.isArray(message.content)) return message
+    let changed = false
+    const content = message.content.map(block => {
+      if ((block.type === 'text' || block.type === 'reasoning') && block.text.length > MIN_TRUNCATED_BLOCK_CHARS * 2) {
+        const keep = Math.max(MIN_TRUNCATED_BLOCK_CHARS, Math.floor(block.text.length / 2))
+        const head = Math.floor(keep * 0.65)
+        const tail = keep - head
+        changed = true
+        shrunk = true
+        return {
+          ...block,
+          text: `${block.text.slice(0, head)}\n...[truncated to fit compaction context window]...\n${block.text.slice(block.text.length - tail)}`,
+        }
+      }
+      return block
+    })
+    return changed ? ({ ...message, content } as RequestMessage) : message
+  })
+  return shrunk ? next : null
+}
+
+/**
+ * Progressively trims the oldest middle messages of a compaction summarization request when the target
+ * model's context window is smaller than the history accumulated under a previous wider-window model.
+ * Preserves leading system messages, tool-call/result pairing by cutting on `user` turns, and the final
+ * compaction instruction message. Returns `null` when no further reduction is possible.
+ */
+export function trimCompactionMessagesForOverflow(messages: readonly RequestMessage[]): RequestMessage[] | null {
+  if (messages.length < 3) return null
+  let headEnd = 0
+  while (headEnd < messages.length - 1 && messages[headEnd]!.role === 'system') headEnd += 1
+  const tailIdx = messages.length - 1
+  const middle = messages.slice(headEnd, tailIdx)
+  if (middle.length === 0) return null
+
+  const head = messages.slice(0, headEnd)
+  const tail = messages[tailIdx]!
+
+  if (middle.length >= 2) {
+    const weights = middle.map(messageCharWeight)
+    const totalWeight = weights.reduce((sum, w) => sum + w, 0)
+    const targetDrop = Math.max(1, Math.floor(totalWeight * 0.45))
+
+    let dropped = 0
+    let cutIdx = -1
+    for (let i = 0; i < middle.length; i++) {
+      if (i > 0 && dropped >= targetDrop && middle[i]!.role === 'user') {
+        cutIdx = i
+        break
+      }
+      dropped += weights[i]!
+    }
+    if (cutIdx === -1) {
+      for (let i = middle.length - 1; i >= 1; i--) {
+        if (middle[i]!.role === 'user') {
+          cutIdx = i
+          break
+        }
+      }
+    }
+    if (cutIdx > 0 && cutIdx < middle.length) {
+      const kept = middle.slice(cutIdx)
+      kept[0] = prependOmissionNotice(kept[0]!)
+      return [...head, ...kept, tail]
+    }
+  }
+
+  const shrunk = shrinkOversizedMessageBlocks(middle)
+  return shrunk ? [...head, ...shrunk, tail] : null
+}
+
+/**
+ * Guards `purpose === 'compaction'` LLM stream calls against stale/removed previous models during model switches
+ * and against context-window overflow when switching from a wider-window model to a narrower one.
+ * Only intervenes when an attempt fails before emitting any output chunks.
+ */
+export function installCompactionModelFallback(
+  ctx: Context,
+  resolveFallback: (sessionId: string | undefined) => { provider: string; model: string } | undefined,
+): () => void {
+  const internalCalls = new WeakSet<GenerateOptions>()
+
+  return ctx.on('llm/stream', (options, next) => {
+    if ((options.purpose as string | undefined) !== 'compaction' || internalCalls.has(options)) return next()
+
+    return (async function* (): AsyncGenerator<StreamChunk> {
+      let currentOptions = options
+      let currentStream: AsyncIterable<StreamChunk> = next()
+      let switchedModel = false
+      let overflowTrims = 0
+
+      while (true) {
+        let emittedOutput = false
+        let failedChunk: Extract<StreamChunk, { type: 'finish' }> | undefined
+        let failureCode = ''
+
+        for await (const chunk of currentStream) {
+          if (chunk.type === 'finish') {
+            if (!emittedOutput && chunk.reason.kind === 'error') {
+              failedChunk = chunk
+              failureCode = String(chunk.reason.failure.code || '').trim().toUpperCase()
+              break
+            }
+            yield chunk
+            return
+          }
+          emittedOutput = true
+          yield chunk
+        }
+
+        if (!failedChunk) return
+        if (currentOptions.signal?.aborted) {
+          yield failedChunk
+          return
+        }
+
+        if (!switchedModel && COMPACTION_MODEL_FALLBACK_CODES.has(failureCode)) {
+          const fallback = resolveFallback(currentOptions.sessionId)
+          if (fallback && (fallback.provider !== currentOptions.provider || fallback.model !== currentOptions.model)) {
+            switchedModel = true
+            ctx.logger.warn(
+              'dsh-superagent compaction model %s/%s failed (%s); retrying with %s/%s',
+              currentOptions.provider,
+              currentOptions.model,
+              failureCode,
+              fallback.provider,
+              fallback.model,
+            )
+            const { reasoningEffort: _staleEffort, ...rest } = currentOptions
+            const nextOptions: GenerateOptions = {
+              ...rest,
+              provider: fallback.provider,
+              model: fallback.model,
+            }
+            internalCalls.add(nextOptions)
+            currentOptions = nextOptions
+            currentStream = ctx.llm.stream(nextOptions)
+            continue
+          }
+        }
+
+        if (failureCode === 'CONTEXT_WINDOW_EXCEEDED' && overflowTrims < MAX_COMPACTION_OVERFLOW_TRIMS) {
+          const trimmed = trimCompactionMessagesForOverflow(currentOptions.messages)
+          if (trimmed) {
+            overflowTrims += 1
+            ctx.logger.warn(
+              'dsh-superagent compaction input exceeded context window for %s/%s; trimming oldest messages (%d -> %d, pass %d)',
+              currentOptions.provider,
+              currentOptions.model,
+              currentOptions.messages.length,
+              trimmed.length,
+              overflowTrims,
+            )
+            const nextOptions: GenerateOptions = {
+              ...currentOptions,
+              messages: trimmed,
+            }
+            internalCalls.add(nextOptions)
+            currentOptions = nextOptions
+            currentStream = ctx.llm.stream(nextOptions)
+            continue
+          }
+        }
+
+        yield failedChunk
+        return
+      }
+    })()
   })
 }
 

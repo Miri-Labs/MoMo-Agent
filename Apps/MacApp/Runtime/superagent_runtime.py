@@ -922,6 +922,13 @@ def prepare_dsh_instance(
             "id": "agent-default-model",
             "config": {"provider": llm["dsh_provider"], "model": llm["model_id"]},
         },
+        {
+            "id": "compaction-basic",
+            "config": {
+                "summarizationProvider": llm["dsh_provider"],
+                "summarizationModel": llm["model_id"],
+            },
+        },
         {"id": "llm-pi-ai", "config": {"providers": llm["providers_config"]}},
         {"id": "dsh-superagent", "config": {"stateDir": str(state_dir)}},
         {"id": "dsh-superagent-github", "disabled": False},
