@@ -66,6 +66,9 @@ class BundledRuntimeTests(unittest.TestCase):
             installed_bundle = root / "superagent/node_modules/dsh-superagent/lib/index.js"
             installed_bundle.parent.mkdir(parents=True)
             installed_bundle.write_bytes(bundle_src.read_bytes())
+            preset_src = ROOT / "Vendor/SuperAgent/cordis.patch.yml"
+            installed_preset = root / "superagent/node_modules/dsh-superagent/cordis.patch.yml"
+            installed_preset.write_bytes(preset_src.read_bytes())
             fp = sa_runtime.superagent_fingerprint()
             marker = {k: v for k, v in fp.items() if k != "source"}
             (root / "superagent/prepared.json").write_text(json.dumps(marker))
@@ -80,6 +83,8 @@ class BundledRuntimeTests(unittest.TestCase):
                 env = sa_runtime.node_environment({"PATH": "/usr/bin:/bin"})
                 self.assertTrue(env["PATH"].startswith(str(node_bin.parent) + ":"))
                 run_mock.assert_not_called()
+                installed_preset.write_text("# stale preset\n", encoding="utf-8")
+                self.assertIsNone(sa_runtime.bundled_superagent_dir())
             self.assertEqual(phases, ["ready"])
             self.assertFalse((data / "runtime/superagent").exists())
 
