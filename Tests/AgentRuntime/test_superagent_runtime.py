@@ -717,6 +717,27 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             self.assertEqual(relayed.context_window, 1_000_000)
             self.assertEqual(relayed.compat, {"supportsStore": False})
 
+    def test_superagent_runtime_loads_standalone_via_spec_from_file_location(self) -> None:
+        # Mirrors Scripts/bundle-mac-runtime.py loading superagent_runtime.py in an isolated
+        # interpreter without Apps/MacApp/Runtime pre-added to sys.path.
+        probe = (
+            "import importlib.util, pathlib, sys; "
+            "repo = pathlib.Path(sys.argv[1]); "
+            "bundle_spec = importlib.util.spec_from_file_location('bundle_mac_runtime', repo / 'Scripts/bundle-mac-runtime.py'); "
+            "bundle_mod = importlib.util.module_from_spec(bundle_spec); "
+            "bundle_spec.loader.exec_module(bundle_mod); "
+            "sa = bundle_mod.load_module('bundle_superagent_runtime', repo / 'Apps/MacApp/Runtime/superagent_runtime.py'); "
+            "assert callable(sa.resolve_superagent_llm); "
+            "assert sa.model_context_window({'default': 'MiniMax-M3.1-Flash', 'context_length': 128000}) == 1_000_000"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe, str(REPOSITORY)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Standalone load failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
+
     def test_official_openai_custom_api_keeps_openai_responses_without_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(

@@ -658,6 +658,12 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
+import sys as _sys
+
+_RUNTIME_DIR = str(Path(__file__).resolve().parent)
+if _RUNTIME_DIR not in _sys.path:
+    _sys.path.insert(0, _RUNTIME_DIR)
+
 from model_catalog import (
     DEFAULT_DEEPSEEK_CONTEXT_WINDOW as _DEFAULT_DEEPSEEK_CONTEXT_WINDOW,
     MAX_CUSTOM_CONTEXT_WINDOW as _MAX_CUSTOM_CONTEXT_WINDOW,
