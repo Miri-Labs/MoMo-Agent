@@ -58,7 +58,6 @@ class ContextService:
         self._connector_wake = threading.Event()
         self.illustration_wake = threading.Event()
         self.illustration_manual = threading.Event()
-        self.audio_wake = threading.Event()
         self.audio_vad_wake = threading.Event()
         self.audio_live_wake = threading.Event()
         self.audio_backfill_wake = threading.Event()
@@ -745,7 +744,6 @@ class ContextService:
                 logging.warning("MoMo connector sync failed: %s", type(exc).__name__)
 
     def wake_audio_pipeline(self, *, vad: bool = True, asr: bool = True, acoustic: bool = False) -> None:
-        self.audio_wake.set()
         if vad:
             self.audio_vad_wake.set()
         if asr:

@@ -345,6 +345,8 @@ class ContextStore:
             out = dict(doc)
             out.pop('pending_transcription_ranges', None)
             out.pop('recorded_at', None)
+            out.pop('acoustic_tags', None)
+            out.pop('acoustic_windows', None)
             if isinstance(out.get("spans"), list):
                 out["spans"] = [
                     {k: v for k, v in s.items() if k not in ("is_owner", "timezone_offset", "end_at")} if isinstance(s, dict) else s

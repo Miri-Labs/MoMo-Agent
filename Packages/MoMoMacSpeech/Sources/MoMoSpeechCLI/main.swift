@@ -63,13 +63,16 @@ struct MoMoSpeechCLI {
                     .split(separator: ",")
                     .map { String($0).trimmingCharacters(in: .whitespaces) } ?? []
                 let computeMode: MOSSTranscriber.ComputeMode
-                switch (argValue(args, flag: "--compute-mode") ?? "auto").lowercased() {
+                let modeArg = (argValue(args, flag: "--compute-mode") ?? "auto").lowercased()
+                switch modeArg {
+                case "auto":
+                    computeMode = .auto
                 case "gpu", "cpu_and_gpu", "cpuandgpu":
                     computeMode = .cpuAndGPU
                 case "cpu", "cpu_only", "cpuonly":
                     computeMode = .cpuOnly
                 default:
-                    computeMode = .auto
+                    throw SpeechEngineError.invalidRequest("Unsupported --compute-mode '\(modeArg)' (expected auto|gpu|cpu)")
                 }
                 let mgr = CoreMLBundleManager(modelsRoot: modelsDir, idleEvictionSeconds: 0)
                 let decoded = try AudioDecoder.decodeFile(at: URL(fileURLWithPath: path))

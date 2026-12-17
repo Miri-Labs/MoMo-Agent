@@ -34,7 +34,7 @@ class FakeSpeechBridge:
     def __init__(self):
         self.transcribed_paths: list[list[str]] = []
 
-    def vad(self, audio_path: str, threshold: float = 0.45) -> dict:
+    def vad(self, audio_path: str, threshold: float = 0.45, **_kwargs) -> dict:
         return {"has_speech": True, "speech_seconds": 10.0, "duration_sec": 30.0, "intervals": [[0.0, 10.0]]}
 
     def transcribe_window(self, audio_paths: list[str], **kwargs) -> dict:
@@ -416,7 +416,7 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         transcribe_calls: list[list[str]] = []
 
         class FakeBridge:
-            def vad(self, audio_path, threshold=0.45):
+            def vad(self, audio_path, threshold=0.45, **_kwargs):
                 return {"has_speech": True, "speech_seconds": 10.0, "intervals": [[0.0, 10.0]], "duration_sec": 60.0}
 
             def transcribe_window(self, audio_paths, **_kwargs):
@@ -975,6 +975,122 @@ class MacAudioTransferRobustnessTests(unittest.TestCase):
         self.assertEqual(res2["status"], "done")
         self.assertEqual(len(bridge.calls), 2)
         self.assertEqual(len(bridge.calls[1]), 2)
+
+    def test_polling_query_plans_use_partial_indexes_and_acoustic_never_starves_short_window(self):
+        """EXPLAIN QUERY PLAN must avoid full historical 'speech' scans and temp B-trees;
+        repeated transient acoustic failures and preemption requeues must not delay <51s ASR settlement;
+        and same-revision sync_source replay after async acoustic enrichment must not Conflict."""
+        # 1. Verify EXPLAIN QUERY PLAN for all 4 hot polling queries
+        def plan(sql: str, params: tuple = ()) -> str:
+            return " | ".join(str(r[3]) for r in self.store.db.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall())
+
+        p_sel = plan(
+            "SELECT * FROM audio_chunks WHERE vad_status='speech' AND transcription_status='pending' AND retry_at<=? "
+            "ORDER BY source_id ASC, recorded_at ASC, chunk_seq ASC, chunk_id ASC",
+            (time.time(),),
+        )
+        self.assertIn("idx_audio_chunks_status", p_sel)
+
+        p_live = plan(
+            "SELECT COUNT(*) FROM audio_chunks WHERE vad_status='speech' AND transcription_status='pending' AND (recorded_at + duration_sec) >= ?",
+            (time.time() - 600.0,),
+        )
+        self.assertIn("idx_audio_chunks_status", p_live)
+
+        p_vad = plan(
+            "SELECT * FROM audio_chunks WHERE vad_status='pending' AND retry_at<=? ORDER BY recorded_at DESC, chunk_seq DESC LIMIT 4",
+            (time.time(),),
+        )
+        self.assertIn("idx_audio_chunks_vad_pending", p_vad)
+        self.assertNotIn("TEMP B-TREE", p_vad)
+
+        p_ac = plan(
+            "SELECT chunk_id, source_id, relative_path FROM audio_chunks "
+            "WHERE acoustic_status='pending' AND vad_status IN ('speech', 'silent') "
+            "ORDER BY recorded_at DESC, chunk_seq DESC LIMIT 4"
+        )
+        self.assertIn("idx_audio_chunks_acoustic_pending", p_ac)
+        self.assertNotIn("TEMP B-TREE", p_ac)
+
+        # 2. A short 20s trailing speech chunk created 15s ago must stay settled (flush_immediately=False)
+        # even after repeated transient acoustic failures and a dictate preemption!
+        import io
+        import urllib.error
+
+        lib_id, sess_id, dev_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        source_id = f"{lib_id}/{sess_id}"
+        cid = str(uuid.uuid4())
+        wav = _fake_wav(b"SHORT_TRAIL_")
+        now = time.time()
+        self.pipeline.ingest_audio_chunk(
+            meta={
+                "chunk_id": cid, "library_id": lib_id, "session_id": sess_id, "device_id": dev_id,
+                "chunk_seq": 0, "recorded_at": now - 900.0, "duration_sec": 20.0,
+                "codec": "wav", "sha256": hashlib.sha256(wav).hexdigest(),
+            },
+            audio_bytes=wav,
+        )
+        with self.store.write():
+            self.store.db.execute(
+                "UPDATE audio_chunks SET vad_status='speech', speech_seconds=12.0, created_at=?, updated_at=? WHERE chunk_id=?",
+                (now - 20.0, now - 20.0, cid),
+            )
+
+        class FailingAcousticBridge:
+            def acoustic(self, _path: str, *, engine: str = "auto"):
+                raise TimeoutError("simulated transient GPU timeout")
+
+        ac_stats = self.pipeline.process_pending_acoustic_batch(FailingAcousticBridge(), limit=4)
+        self.assertEqual(ac_stats["failed"], 1)
+
+        class PreemptThenOkBridge:
+            def __init__(self):
+                self.n = 0
+
+            def transcribe_window(self, audio_paths: list[str], *, lane: str | None = None, **_kwargs):
+                self.n += 1
+                if self.n == 1:
+                    body = json.dumps({"error": "Preempted", "preempted": True}).encode("utf-8")
+                    raise urllib.error.HTTPError("local", 503, "Unavailable", {}, io.BytesIO(body))
+                return {
+                    "segments": [{"speaker_tag": "S01", "start_sec": 1.0, "end_sec": 4.0, "text": "短尾片"}],
+                    "speaker_embeddings": [],
+                    "raw_text": "[1.0][S01]短尾片[4.0]",
+                    "duration_sec": 20.0,
+                }
+
+            def acoustic(self, _path: str, *, engine: str = "auto"):
+                return {
+                    "engine": "ast_coreml", "duration_sec": 20.0, "total_windows": 4,
+                    "speech_ratio": 0.6, "music_ratio": 0.0, "bgm_dominant": False, "media_likely": False,
+                    "tags": [{"label": "rain", "window_ratio": 0.5, "consecutive_windows": 2, "hit_windows": 2, "mean_confidence": 0.7, "peak_confidence": 0.8}],
+                    "scene_hints": ["雨声"],
+                }
+
+        bridge = PreemptThenOkBridge()
+        # Note flush_immediately=False: settles via immutable created_at even after acoustic failure & preemption!
+        r1 = self.pipeline.process_next_transcription_window(bridge, lane="backfill", flush_immediately=False)
+        self.assertIsNotNone(r1)
+        self.assertEqual(r1["status"], "preempted")
+
+        r2 = self.pipeline.process_next_transcription_window(bridge, lane="backfill", flush_immediately=False)
+        self.assertIsNotNone(r2)
+        self.assertEqual(r2["status"], "done")
+
+        # 3. Async acoustic enrichment must refresh transcription_windows + sources.payload without causing
+        # a Conflict on a same-revision sync_source replay omitting acoustic_tags/acoustic_windows.
+        src_row_before = self.store.db.execute("SELECT payload FROM sources WHERE id=?", (source_id,)).fetchone()
+        replay_payload = json.loads(src_row_before["payload"])
+        replay_payload.pop("acoustic_tags", None)
+        replay_payload.pop("acoustic_windows", None)
+
+        ac_ok = self.pipeline.process_pending_acoustic_batch(bridge, limit=4)
+        self.assertEqual(ac_ok["tagged"], 1)
+        tw = self.store.db.execute("SELECT acoustic_tags FROM transcription_windows WHERE window_id=?", (r2["window_id"],)).fetchone()
+        self.assertIsNotNone(tw["acoustic_tags"])
+        # Same-revision replay omitting acoustic_tags must NOT raise Conflict!
+        res_replay = self.store.sync_source(replay_payload)
+        self.assertEqual(res_replay["source_id"], source_id)
 
 
 if __name__ == "__main__":

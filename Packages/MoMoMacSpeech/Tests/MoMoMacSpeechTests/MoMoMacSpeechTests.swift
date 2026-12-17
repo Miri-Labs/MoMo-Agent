@@ -337,22 +337,22 @@ final class MoMoMacSpeechTests: XCTestCase {
         XCTAssertEqual(loadCalls.withLock { $0 }, 2)
     }
 
-    func testPriorityInferenceSchedulerOrdersDictateOverLiveOverBackfill() {
-        final class LockedLog: @unchecked Sendable {
-            private let lock = NSLock()
-            private var items: [String] = []
-            func append(_ s: String) {
-                lock.lock()
-                items.append(s)
-                lock.unlock()
-            }
-            func snapshot() -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return items
-            }
+    private final class LockedLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [String] = []
+        func append(_ s: String) {
+            lock.lock()
+            items.append(s)
+            lock.unlock()
         }
+        func snapshot() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return items
+        }
+    }
 
+    func testPriorityInferenceSchedulerOrdersDictateOverLiveOverBackfill() {
         let scheduler = PriorityInferenceScheduler(label: "test.priority.scheduler")
         let log = LockedLog()
         let firstStarted = DispatchSemaphore(value: 0)
@@ -393,21 +393,6 @@ final class MoMoMacSpeechTests: XCTestCase {
     }
 
     func testPriorityInferenceSchedulerAgingBoostPreventsBackfillStarvation() {
-        final class LockedLog: @unchecked Sendable {
-            private let lock = NSLock()
-            private var items: [String] = []
-            func append(_ s: String) {
-                lock.lock()
-                items.append(s)
-                lock.unlock()
-            }
-            func snapshot() -> [String] {
-                lock.lock()
-                defer { lock.unlock() }
-                return items
-            }
-        }
-
         let scheduler = PriorityInferenceScheduler(
             label: "test.priority.aging",
             maxPending: 32,

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
-import inspect
 import json
 import logging
 import mimetypes
@@ -88,16 +87,6 @@ def _get_commit_lock(directory: Path) -> threading.RLock:
 
 class _WindowClaimConflict(Exception):
     """Raised internally when another worker atomically claims a chunk before us."""
-
-
-def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    if kwarg in params:
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def parse_acoustic_tags_json(raw: Any) -> dict[str, Any] | None:
@@ -480,8 +469,16 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
                 db.rollback()
             raise
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_status ON audio_chunks(transcription_status, recorded_at)")
-    db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_vad ON audio_chunks(vad_status, recorded_at)")
-    db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_acoustic ON audio_chunks(acoustic_status, vad_status, recorded_at)")
+    # Drop legacy full-table indexes that tricked SQLite's planner into scanning all historical 'speech' rows
+    # (and using a temp B-tree for acoustic ORDER BY). Partial indexes cover only the ~0-5 pending rows.
+    db.execute("DROP INDEX IF EXISTS idx_audio_chunks_vad")
+    db.execute("DROP INDEX IF EXISTS idx_audio_chunks_acoustic")
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audio_chunks_vad_pending ON audio_chunks(recorded_at DESC, chunk_seq DESC) WHERE vad_status = 'pending'"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audio_chunks_acoustic_pending ON audio_chunks(recorded_at DESC, chunk_seq DESC) WHERE acoustic_status = 'pending'"
+    )
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
     db.execute(
         """
@@ -1483,33 +1480,6 @@ class AudioPipeline:
                 (time.time() + 30, time.time(), chunk_id),
             )
 
-    @staticmethod
-    def _call_bridge_vad(speech_bridge: Any, audio_path: str, *, threshold: float, analyze_acoustic: bool) -> dict[str, Any]:
-        vad_fn = speech_bridge.vad
-        if _accepts_kwarg(vad_fn, "analyze_acoustic"):
-            return vad_fn(audio_path, threshold=threshold, analyze_acoustic=analyze_acoustic)
-        return vad_fn(audio_path, threshold=threshold)
-
-    @staticmethod
-    def _call_bridge_transcribe_window(
-        speech_bridge: Any,
-        audio_paths: list[str],
-        *,
-        hotwords: list[str],
-        language_hint: str | None,
-        extract_speaker_embeddings: bool,
-        lane: str | None,
-    ) -> dict[str, Any]:
-        tx_fn = speech_bridge.transcribe_window
-        kwargs: dict[str, Any] = {
-            "hotwords": hotwords,
-            "language_hint": language_hint,
-            "extract_speaker_embeddings": extract_speaker_embeddings,
-        }
-        if lane and _accepts_kwarg(tx_fn, "lane"):
-            kwargs["lane"] = lane
-        return tx_fn(audio_paths, **kwargs)
-
     def process_pending_vad_batch(
         self,
         speech_bridge: MacSpeechBridgeClient,
@@ -1563,8 +1533,7 @@ class AudioPipeline:
                 failed_cnt += 1
                 continue
             try:
-                vad_res = self._call_bridge_vad(
-                    speech_bridge,
+                vad_res = speech_bridge.vad(
                     str(fpath),
                     threshold=float(settings.get("vad_threshold", 0.45)),
                     analyze_acoustic=analyze_acoustic,
@@ -1653,7 +1622,7 @@ class AudioPipeline:
 
         rows = self.db.execute(
             """
-            SELECT chunk_id, source_id, relative_path, window_id
+            SELECT chunk_id, source_id, relative_path
             FROM audio_chunks
             WHERE acoustic_status='pending' AND vad_status IN ('speech', 'silent')
             ORDER BY recorded_at DESC, chunk_seq DESC
@@ -1671,10 +1640,12 @@ class AudioPipeline:
 
         for row in rows:
             chunk_id = row["chunk_id"]
+            # Never touch `updated_at` for orthogonal acoustic tagging — `_is_group_settled`
+            # uses `updated_at` as the ASR trailing-silence flush clock.
             with self.store.write():
                 claimed = self.db.execute(
-                    "UPDATE audio_chunks SET acoustic_status='processing', updated_at=? WHERE chunk_id=? AND acoustic_status='pending'",
-                    (time.time(), chunk_id),
+                    "UPDATE audio_chunks SET acoustic_status='processing' WHERE chunk_id=? AND acoustic_status='pending'",
+                    (chunk_id,),
                 ).rowcount
             if claimed != 1:
                 continue
@@ -1683,8 +1654,8 @@ class AudioPipeline:
             if not fpath.is_file():
                 with self.store.write():
                     self.db.execute(
-                        "UPDATE audio_chunks SET acoustic_status='skipped', updated_at=? WHERE chunk_id=?",
-                        (time.time(), chunk_id),
+                        "UPDATE audio_chunks SET acoustic_status='skipped' WHERE chunk_id=?",
+                        (chunk_id,),
                     )
                 processed += 1
                 skipped += 1
@@ -1698,8 +1669,8 @@ class AudioPipeline:
                     logging.warning("MacSpeech acoustic permanent HTTP %s for %s: %s", exc.code, chunk_id, detail)
                     with self.store.write():
                         self.db.execute(
-                            "UPDATE audio_chunks SET acoustic_status='skipped', updated_at=? WHERE chunk_id=?",
-                            (time.time(), chunk_id),
+                            "UPDATE audio_chunks SET acoustic_status='skipped' WHERE chunk_id=?",
+                            (chunk_id,),
                         )
                     processed += 1
                     skipped += 1
@@ -1707,8 +1678,8 @@ class AudioPipeline:
                 logging.warning("MacSpeech acoustic transient HTTP %s for %s: %s", exc.code, chunk_id, detail)
                 with self.store.write():
                     self.db.execute(
-                        "UPDATE audio_chunks SET acoustic_status='pending', updated_at=? WHERE chunk_id=?",
-                        (time.time(), chunk_id),
+                        "UPDATE audio_chunks SET acoustic_status='pending' WHERE chunk_id=?",
+                        (chunk_id,),
                     )
                 failed += 1
                 break
@@ -1716,30 +1687,31 @@ class AudioPipeline:
                 logging.warning("MacSpeech acoustic transient failure for %s: %s", chunk_id, exc)
                 with self.store.write():
                     self.db.execute(
-                        "UPDATE audio_chunks SET acoustic_status='pending', updated_at=? WHERE chunk_id=?",
-                        (time.time(), chunk_id),
+                        "UPDATE audio_chunks SET acoustic_status='pending' WHERE chunk_id=?",
+                        (chunk_id,),
                     )
                 failed += 1
                 break
 
             acoustic_obj = parse_acoustic_tags_json(ac_res)
-            now = time.time()
             if acoustic_obj is not None:
                 acoustic_json = json.dumps(acoustic_obj, ensure_ascii=False)
                 with self.store.write():
                     self.db.execute(
-                        "UPDATE audio_chunks SET acoustic_tags=?, acoustic_status='done', updated_at=? WHERE chunk_id=?",
-                        (acoustic_json, now, chunk_id),
+                        "UPDATE audio_chunks SET acoustic_tags=?, acoustic_status='done' WHERE chunk_id=?",
+                        (acoustic_json, chunk_id),
                     )
                 tagged += 1
                 touched_sources.add(str(row["source_id"]))
-                if row["window_id"]:
-                    touched_windows.add(str(row["window_id"]))
+                # Re-read latest window_id in case ASR claimed/committed this chunk during GPU AST.
+                cur_win = self.db.execute("SELECT window_id FROM audio_chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
+                if cur_win and cur_win["window_id"]:
+                    touched_windows.add(str(cur_win["window_id"]))
             else:
                 with self.store.write():
                     self.db.execute(
-                        "UPDATE audio_chunks SET acoustic_status='skipped', updated_at=? WHERE chunk_id=?",
-                        (now, chunk_id),
+                        "UPDATE audio_chunks SET acoustic_status='skipped' WHERE chunk_id=?",
+                        (chunk_id,),
                     )
                 skipped += 1
             processed += 1
@@ -1748,13 +1720,13 @@ class AudioPipeline:
             try:
                 self._refresh_window_acoustic_metadata(wid)
             except Exception as exc:
-                logging.debug("Skipping window acoustic refresh for %s: %s", wid, exc)
+                logging.warning("Failed refreshing window acoustic metadata for %s: %s", wid, exc)
 
         for sid in touched_sources:
             try:
                 self._refresh_source_acoustic_metadata(sid)
             except Exception as exc:
-                logging.debug("Skipping source acoustic refresh for %s: %s", sid, exc)
+                logging.warning("Failed refreshing source acoustic metadata for %s: %s", sid, exc)
 
         return {"processed": processed, "tagged": tagged, "skipped": skipped, "failed": failed}
 
@@ -1881,7 +1853,9 @@ class AudioPipeline:
         if acc_dur >= max_win_sec * 0.85:
             return True
         last_row = group[-1]
-        if now - float(last_row["updated_at"]) >= flush_age_sec:
+        # Settle against immutable `created_at` (arrival time) so orthogonal acoustic tagging,
+        # preemption requeues, or restart recovery can never reset the trailing-silence flush clock.
+        if now - float(last_row["created_at"]) >= flush_age_sec:
             return True
         next_chunk = self.db.execute(
             """
@@ -2173,8 +2147,7 @@ class AudioPipeline:
             return {"window_id": window_id, "source_id": source_id, "lane": lane, "status": next_status, "error": err_msg}
 
         try:
-            resp = self._call_bridge_transcribe_window(
-                speech_bridge,
+            resp = speech_bridge.transcribe_window(
                 audio_paths,
                 hotwords=hotwords,
                 language_hint=settings.get("language_hint"),
@@ -2196,9 +2169,10 @@ class AudioPipeline:
                         (now_ts, window_id),
                     )
                     placeholders = ",".join("?" for _ in chunk_ids)
+                    # Preserve `updated_at` so a preempted <51s window re-enters ASR immediately without another 12s settle wait.
                     self.db.execute(
-                        f"UPDATE audio_chunks SET transcription_status='pending', retry_at=0, error=NULL, window_id=NULL, updated_at=? WHERE chunk_id IN ({placeholders})",
-                        (now_ts, *chunk_ids),
+                        f"UPDATE audio_chunks SET transcription_status='pending', retry_at=0, error=NULL, window_id=NULL WHERE chunk_id IN ({placeholders})",
+                        tuple(chunk_ids),
                     )
                 return {
                     "window_id": window_id,

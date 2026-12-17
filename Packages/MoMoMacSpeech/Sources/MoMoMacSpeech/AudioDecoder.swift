@@ -9,7 +9,6 @@ public enum SpeechEngineError: Error, LocalizedError, Sendable {
     case audioTooShort(Double)
     case invalidRequest(String)
     case cancelled
-    case preempted
     case queueOverloaded
 
     public var errorDescription: String? {
@@ -20,7 +19,6 @@ public enum SpeechEngineError: Error, LocalizedError, Sendable {
         case .audioTooShort(let sec): return String(format: "Audio too short: %.2fs", sec)
         case .invalidRequest(let m): return "Invalid request: \(m)"
         case .cancelled: return "Speech inference cancelled"
-        case .preempted: return "Preempted by higher-priority interactive request"
         case .queueOverloaded: return "Speech inference queue overloaded"
         }
     }

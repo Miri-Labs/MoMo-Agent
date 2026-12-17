@@ -101,28 +101,23 @@ public final class MOSSTranscriber: @unchecked Sendable {
         }
 
         public func cancel() {
-            let handlers: [@Sendable () -> Void]
-            lock.lock()
-            let wasAlreadyActive = clientCancelled || preempted
-            clientCancelled = true
-            if wasAlreadyActive {
-                handlers = []
-            } else {
-                handlers = cancelHandlers
-                cancelHandlers.removeAll()
-            }
-            lock.unlock()
-            for handler in handlers {
-                handler()
-            }
+            transition(preempt: false)
         }
 
         /// Signals cooperative preemption by a higher-priority interactive request (distinct from client disconnect).
         public func preempt() {
+            transition(preempt: true)
+        }
+
+        private func transition(preempt: Bool) {
             let handlers: [@Sendable () -> Void]
             lock.lock()
             let wasAlreadyActive = clientCancelled || preempted
-            preempted = true
+            if preempt {
+                preempted = true
+            } else {
+                clientCancelled = true
+            }
             if wasAlreadyActive {
                 handlers = []
             } else {
@@ -263,8 +258,6 @@ public final class MOSSTranscriber: @unchecked Sendable {
         // Dense multi-speaker Chinese audio > 120s routinely exceeds 4096 KV tokens (~2400 prompt + ~1700 decode),
         // burning ~30s before discarding and bisecting. Pre-split > 120s clips at quiet midpoints upfront
         // without consuming the 1-level error-retry budget, while keeping <= 120s clips single-pass.
-        let kvSinglePassSec = max(30.0, Double(config.maxKvLen - 1200) / 13.5)
-        let maxSinglePassSec = min(120.0, kvSinglePassSec)
         if dur > maxSinglePassSec && preSplitDepth > 0 {
             return try transcribeBisected(
                 samples: samples,
@@ -302,6 +295,10 @@ public final class MOSSTranscriber: @unchecked Sendable {
         return first
     }
 
+    private var maxSinglePassSec: Double {
+        min(120.0, max(30.0, Double(config.maxKvLen - 1200) / 13.5))
+    }
+
     /// Lightweight short dictation mode (e.g. iPhone chat voice input <= 120s), returning clean joined text.
     public func dictate(
         samples: [Float],
@@ -309,7 +306,6 @@ public final class MOSSTranscriber: @unchecked Sendable {
         cancelToken: CancellationToken? = nil
     ) throws -> (text: String, durationSec: Double, elapsedSec: Double) {
         let dur = Double(samples.count) / Double(config.sampleRate)
-        let maxSinglePassSec = max(30.0, Double(config.maxKvLen - 1200) / 13.5)
         let res = try transcribe(
             samples: samples,
             hotwords: hotwords,
