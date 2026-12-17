@@ -1992,12 +1992,20 @@ it('keeps static MoMo policy in byte-stable node 0, injects dynamic memory via t
     // Selected 80-item set must be deterministically sorted by path.
     expect(listedPaths).toEqual([...listedPaths].sort((a, b) => a.localeCompare(b)))
 
-    // Hot-inject LEARNINGS.md active section (<=1200 chars, excluding cold archive) in tail context only, never surface-0.
+    // Hot-inject LEARNINGS.md active section (<=1200 chars, excluding cold archive) and full 5000-char PROACTIVE_PREFERENCES.md in tail context only, never surface-0.
+    const longPrefsPrefix = '# 主动守护规则\n' + '保留现有默认偏好说明。'.repeat(280) + '\n'
+    const tailLearnedRule = '超过三千字后追加的晚间推送偏好必须完整可见'
+    writeFileSync(
+      join(memDir, 'PROACTIVE_PREFERENCES.md'),
+      `${longPrefsPrefix}\n## 近期学到的互动偏好\n<!-- momo-fb:start -->\n- ${tailLearnedRule} <!-- momo-fb:id=rule_tail_5k -->\n<!-- momo-fb:end -->\n`,
+    )
     writeFileSync(
       join(memDir, 'LEARNINGS.md'),
       `# MoMo 学习日志\n\n## 学到的偏好\n- 方案对比先给表格结论再展开细节\n\n## 历史归档\n- ARCHIVED_COLD_RULE_NEVER_HOT\n`,
     )
     const learningsBlock = momoMemoryPromptBlock({ includeBriefing: false })
+    expect(learningsBlock).toContain('### PROACTIVE_PREFERENCES.md')
+    expect(learningsBlock).toContain(tailLearnedRule)
     expect(learningsBlock).toContain('### LEARNINGS.md')
     expect(learningsBlock).toContain('方案对比先给表格结论再展开细节')
     expect(learningsBlock).not.toContain('ARCHIVED_COLD_RULE_NEVER_HOT')

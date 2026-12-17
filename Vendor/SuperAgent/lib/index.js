@@ -11201,7 +11201,7 @@ function momoMemoryPromptBlock(options = {}) {
 	if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`);
 	const memMd = readMd("MEMORY.md", 4e3);
 	if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`);
-	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 1800);
+	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 5e3);
 	if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`);
 	const learningsMd = extractHotLearnings(readMd("LEARNINGS.md", 8e3), 1200);
 	if (learningsMd) sections.push(`### LEARNINGS.md (已验证的偏好、纠偏与高频工作流规则)\n${learningsMd}`);

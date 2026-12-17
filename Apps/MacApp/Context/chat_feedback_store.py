@@ -6,7 +6,7 @@ fail-closed consistency (never committing `status='active'` when Markdown persis
 """
 from __future__ import annotations
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import logging
@@ -55,6 +55,44 @@ _SOURCE_TAG_SUFFIX_RE = re.compile(r"\s*[（(](?:来自[^）)]{1,48}|已编辑)[
 
 class PreferencePersistenceError(RuntimeError):
     """Raised when Markdown persistence fails so SQLite transactions roll back without split-brain."""
+
+
+@contextmanager
+def _dual_store_locks(data_dir: Path, *, include_user_md: bool = True):
+    """Acquire dual-store file locks in strict global acyclic order: `.notebooks.lock` -> `USER.md.lock`."""
+    from momo_memory import MoMoMemory
+
+    mem = MoMoMemory(Path(data_dir))
+    with mem.notebook_lock():
+        if include_user_md:
+            with mem.user_md_lock():
+                yield
+        else:
+            yield
+
+
+@contextmanager
+def _immediate_tx(conn: sqlite3.Connection):
+    """Execute an explicit SQLite `BEGIN IMMEDIATE` transaction, rolling back unless `commit()` is called."""
+    prev_isolation = conn.isolation_level
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+    committed = False
+    try:
+        def _commit() -> None:
+            nonlocal committed
+            if not committed:
+                conn.execute("COMMIT")
+                committed = True
+
+        yield _commit
+    finally:
+        if not committed:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        conn.isolation_level = prev_isolation
 
 
 def find_managed_block_bounds(lines: list[str], start_marker: str, end_marker: str) -> tuple[int | None, int | None]:
@@ -406,7 +444,7 @@ def _upsert_rule_in_markdown_detailed(
             return ok_rm, [], ("" if ok_rm else (err_rm or "Failed removing rule from USER.md"))
         entry_text = f"{rule_text.strip()} {marker}"
         try:
-            with mem.store() as store:
+            with mem.user_md_lock(), mem.store() as store:
                 existing_match = next((e for e in store.user_entries if marker in e), None)
                 if existing_match is not None:
                     res = store.patch("user", existing_match, entry_text)
@@ -563,7 +601,7 @@ def _remove_rule_from_markdown(
     marker = f"<!-- momo-fb:{rule_id} -->"
     if target_file == "USER.md":
         try:
-            with mem.store() as store:
+            with mem.user_md_lock(), mem.store() as store:
                 # Strict marker-only removal on USER.md so hand-written user entries are never touched.
                 match = next((e for e in store.user_entries if marker in e), None)
                 if match is None:
@@ -638,159 +676,185 @@ def _remove_rule_from_markdown(
     return ok, (removed_flag if ok else False), err
 
 
+def _apply_live_markdown_edit_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    row: sqlite3.Row,
+    target_file: str,
+    matched_line: str,
+    now_ts: float,
+) -> bool:
+    """Sync a user's manual Markdown edit of a managed active rule inside an open SQLite transaction."""
+    live_text = _strip_managed_bullet_text(matched_line)
+    if not live_text or _rule_text_fingerprint(live_text) == _rule_text_fingerprint(row["rule_text"]):
+        return False
+    rule_id = row["id"]
+    new_sig = rule_signature(target_file, live_text)
+    conflict = conn.execute(
+        "SELECT 1 FROM feedback_learned_rules WHERE signature=? AND id != ?",
+        (new_sig, rule_id),
+    ).fetchone()
+    if conflict is not None:
+        return False
+    cur = conn.execute(
+        """UPDATE feedback_learned_rules
+           SET rule_text=?, signature=?, user_edited=1, source_priority=?,
+               source_tag='已编辑', updated_at=?
+           WHERE id=? AND status='active'""",
+        (live_text[:400], new_sig, RULE_PRIORITY["user_edited"], now_ts, rule_id),
+    )
+    return cur.rowcount == 1
+
+
+def _revoke_active_rule_with_tombstone_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    row: sqlite3.Row,
+    target_file: str,
+    now_ts: float,
+) -> bool:
+    """CAS-transition an active rule to revoked and write a tombstone ONLY when `rowcount == 1`."""
+    cur = conn.execute(
+        "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=? AND status='active'",
+        (now_ts, row["id"]),
+    )
+    if cur.rowcount != 1:
+        return False
+    _upsert_revoked_tombstone(
+        conn,
+        signature=row["signature"],
+        rule_text=row["rule_text"],
+        target_file=target_file,
+        revoked_at=now_ts,
+    )
+    return True
+
+
 def sync_user_markdown_deletions(data_dir: Path, *, now_ts: float | None = None) -> dict[str, int]:
-    """Detect user manual deletions/edits strictly when file is readable and managed block bounds remain intact."""
+    """Detect user manual deletions/edits strictly under `.notebooks.lock` -> `USER.md.lock` -> `BEGIN IMMEDIATE`."""
+    base = Path(data_dir)
     ts = float(time.time() if now_ts is None else now_ts)
-    conn = _open_conversation_db(Path(data_dir), readonly=False)
-    if conn is None:
-        return {"revoked": 0, "edited": 0, "archived": 0}
     revoked_count = 0
     edited_count = 0
     archived_count = 0
-    with closing(conn):
-        active_rows = conn.execute(
-            "SELECT * FROM feedback_learned_rules WHERE status='active'"
-        ).fetchall()
-        if not active_rows:
+    # Strict acyclic lock order: `.notebooks.lock` -> `USER.md.lock` -> SQLite `BEGIN IMMEDIATE`.
+    with _dual_store_locks(base, include_user_md=True):
+        conn = _open_conversation_db(base, readonly=False)
+        if conn is None:
             return {"revoked": 0, "edited": 0, "archived": 0}
-        active_user_ids = {row["id"] for row in active_rows if row["target_file"] == "USER.md"}
-        cache: dict[str, str | None] = {}
-        user_markers_cache: set[str] | None = None
-        for row in active_rows:
-            tfile = row["target_file"]
-            if tfile not in cache:
-                cache[tfile] = _read_target_markdown(Path(data_dir), tfile)
-            content = cache[tfile]
-            rule_id = row["id"]
-            marker = f"<!-- momo-fb:{rule_id} -->"
-            # Missing file or OSError -> NEVER bulk-revoke or write false tombstones.
-            if content is None:
-                continue
+        with closing(conn), _immediate_tx(conn) as commit:
+            active_rows = conn.execute(
+                "SELECT * FROM feedback_learned_rules WHERE status='active'"
+            ).fetchall()
+            if not active_rows:
+                return {"revoked": 0, "edited": 0, "archived": 0}
+            active_user_ids = {row["id"] for row in active_rows if row["target_file"] == "USER.md"}
+            cache: dict[str, str | None] = {}
+            user_markers_cache: set[str] | None = None
+            for row in active_rows:
+                tfile = row["target_file"]
+                if tfile not in cache:
+                    cache[tfile] = _read_target_markdown(base, tfile)
+                content = cache[tfile]
+                rule_id = row["id"]
+                marker = f"<!-- momo-fb:{rule_id} -->"
+                # Missing file or OSError -> NEVER bulk-revoke or write false tombstones.
+                if content is None:
+                    continue
 
-            if tfile == "USER.md":
-                if not content.strip():
-                    continue
-                matched_line = next((ln for ln in content.splitlines() if marker in ln), None)
-                if matched_line is not None:
-                    live_text = _strip_managed_bullet_text(matched_line)
-                    if live_text and _rule_text_fingerprint(live_text) != _rule_text_fingerprint(row["rule_text"]):
-                        new_sig = rule_signature(tfile, live_text)
-                        conflict = conn.execute(
-                            "SELECT 1 FROM feedback_learned_rules WHERE signature=? AND id != ?",
-                            (new_sig, rule_id),
-                        ).fetchone()
-                        if conflict is None:
-                            with conn:
-                                conn.execute(
-                                    """UPDATE feedback_learned_rules
-                                       SET rule_text=?, signature=?, user_edited=1, source_priority=?,
-                                           source_tag='已编辑', updated_at=?
-                                       WHERE id=?""",
-                                    (live_text[:400], new_sig, RULE_PRIORITY["user_edited"], ts, rule_id),
-                                )
+                if tfile == "USER.md":
+                    if not content.strip():
+                        continue
+                    matched_line = next((ln for ln in content.splitlines() if marker in ln), None)
+                    if matched_line is not None:
+                        if _apply_live_markdown_edit_in_tx(
+                            conn,
+                            row=row,
+                            target_file=tfile,
+                            matched_line=matched_line,
+                            now_ts=ts,
+                        ):
                             edited_count += 1
+                        continue
+                    # USER.md has no managed block delimiters: only tombstone when other managed momo-fb
+                    # markers remain present AND only this active rule's marker disappeared.
+                    if user_markers_cache is None:
+                        user_markers_cache = {
+                            m.group(1)
+                            for m in _ANY_RULE_MARKER_RE.finditer(content)
+                            if m.group(1) not in ("start", "end")
+                        }
+                    other_markers_present = bool(user_markers_cache - {rule_id})
+                    missing_active_user_ids = active_user_ids - user_markers_cache
+                    if not other_markers_present or missing_active_user_ids != {rule_id}:
+                        continue
+                    expected_fp = _rule_text_fingerprint(row["rule_text"])
+                    still_present = bool(
+                        expected_fp
+                        and any(expected_fp in _rule_text_fingerprint(ln) for ln in content.splitlines() if ln.strip())
+                    )
+                    if not still_present and _revoke_active_rule_with_tombstone_in_tx(
+                        conn,
+                        row=row,
+                        target_file=tfile,
+                        now_ts=ts,
+                    ):
+                        revoked_count += 1
                     continue
-                # USER.md has no managed block delimiters: only tombstone when other managed momo-fb
-                # markers remain present AND only this active rule's marker disappeared.
-                if user_markers_cache is None:
-                    user_markers_cache = {
-                        m.group(1)
-                        for m in _ANY_RULE_MARKER_RE.finditer(content)
-                        if m.group(1) not in ("start", "end")
-                    }
-                other_markers_present = bool(user_markers_cache - {rule_id})
-                missing_active_user_ids = active_user_ids - user_markers_cache
-                if not other_markers_present or missing_active_user_ids != {rule_id}:
+
+                lines = content.splitlines()
+                start_idx, end_idx = find_managed_block_bounds(lines, MANAGED_BLOCK_START, MANAGED_BLOCK_END)
+                arch_start, arch_end = find_managed_block_bounds(lines, ARCHIVE_BLOCK_START, ARCHIVE_BLOCK_END)
+                if arch_start is not None and arch_end is not None:
+                    archive_lines = lines[arch_start + 1 : arch_end]
+                else:
+                    cold_idx = next((i for i, ln in enumerate(lines) if ln.strip() == _COLD_ARCHIVE_HEADING), None)
+                    archive_lines = lines[cold_idx + 1 :] if cold_idx is not None else []
+
+                if start_idx is not None and end_idx is not None:
+                    managed_lines = lines[start_idx + 1 : end_idx]
+                    matched_line = next((ln for ln in managed_lines if marker in ln), None)
+                    if matched_line is not None:
+                        if _apply_live_markdown_edit_in_tx(
+                            conn,
+                            row=row,
+                            target_file=tfile,
+                            matched_line=matched_line,
+                            now_ts=ts,
+                        ):
+                            edited_count += 1
+                        continue
+                else:
+                    managed_lines = []
+
+                # If the marker moved into the cold archive block (e.g. hot-budget demotion),
+                # sync DB status to 'archived' — NEVER revoke and NEVER write a tombstone.
+                if any(marker in ln for ln in archive_lines):
+                    cur = conn.execute(
+                        "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=? AND status='active'",
+                        (ts, rule_id),
+                    )
+                    if cur.rowcount == 1:
+                        archived_count += 1
                     continue
+
+                # Only inspect deletions when managed block boundaries are intact (never bulk-revoke if block missing).
+                if start_idx is None or end_idx is None:
+                    continue
+
                 expected_fp = _rule_text_fingerprint(row["rule_text"])
                 still_present = bool(
                     expected_fp
-                    and any(expected_fp in _rule_text_fingerprint(ln) for ln in content.splitlines() if ln.strip())
+                    and any(expected_fp in _rule_text_fingerprint(ln) for ln in managed_lines if ln.strip())
                 )
-                if not still_present:
-                    with conn:
-                        conn.execute(
-                            "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?",
-                            (ts, rule_id),
-                        )
-                        _upsert_revoked_tombstone(
-                            conn,
-                            signature=row["signature"],
-                            rule_text=row["rule_text"],
-                            target_file=tfile,
-                            revoked_at=ts,
-                        )
+                if not still_present and _revoke_active_rule_with_tombstone_in_tx(
+                    conn,
+                    row=row,
+                    target_file=tfile,
+                    now_ts=ts,
+                ):
                     revoked_count += 1
-                continue
-
-            lines = content.splitlines()
-            start_idx, end_idx = find_managed_block_bounds(lines, MANAGED_BLOCK_START, MANAGED_BLOCK_END)
-            arch_start, arch_end = find_managed_block_bounds(lines, ARCHIVE_BLOCK_START, ARCHIVE_BLOCK_END)
-            if arch_start is not None and arch_end is not None:
-                archive_lines = lines[arch_start + 1 : arch_end]
-            else:
-                cold_idx = next((i for i, ln in enumerate(lines) if ln.strip() == _COLD_ARCHIVE_HEADING), None)
-                archive_lines = lines[cold_idx + 1 :] if cold_idx is not None else []
-
-            if start_idx is not None and end_idx is not None:
-                managed_lines = lines[start_idx + 1 : end_idx]
-                matched_line = next((ln for ln in managed_lines if marker in ln), None)
-                if matched_line is not None:
-                    live_text = _strip_managed_bullet_text(matched_line)
-                    if live_text and _rule_text_fingerprint(live_text) != _rule_text_fingerprint(row["rule_text"]):
-                        new_sig = rule_signature(tfile, live_text)
-                        conflict = conn.execute(
-                            "SELECT 1 FROM feedback_learned_rules WHERE signature=? AND id != ?",
-                            (new_sig, rule_id),
-                        ).fetchone()
-                        if conflict is None:
-                            with conn:
-                                conn.execute(
-                                    """UPDATE feedback_learned_rules
-                                       SET rule_text=?, signature=?, user_edited=1, source_priority=?,
-                                           source_tag='已编辑', updated_at=?
-                                       WHERE id=?""",
-                                    (live_text[:400], new_sig, RULE_PRIORITY["user_edited"], ts, rule_id),
-                                )
-                            edited_count += 1
-                    continue
-            else:
-                managed_lines = []
-
-            # If the marker moved into the cold archive block (e.g. hot-budget demotion),
-            # sync DB status to 'archived' — NEVER revoke and NEVER write a tombstone.
-            if any(marker in ln for ln in archive_lines):
-                with conn:
-                    conn.execute(
-                        "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=?",
-                        (ts, rule_id),
-                    )
-                archived_count += 1
-                continue
-
-            # Only inspect deletions when managed block boundaries are intact (never bulk-revoke if block missing).
-            if start_idx is None or end_idx is None:
-                continue
-
-            expected_fp = _rule_text_fingerprint(row["rule_text"])
-            still_present = bool(
-                expected_fp
-                and any(expected_fp in _rule_text_fingerprint(ln) for ln in managed_lines if ln.strip())
-            )
-            if not still_present:
-                with conn:
-                    conn.execute(
-                        "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?",
-                        (ts, rule_id),
-                    )
-                    _upsert_revoked_tombstone(
-                        conn,
-                        signature=row["signature"],
-                        rule_text=row["rule_text"],
-                        target_file=tfile,
-                        revoked_at=ts,
-                    )
-                revoked_count += 1
+            commit()
     return {"revoked": revoked_count, "edited": edited_count, "archived": archived_count}
 
 
@@ -804,51 +868,61 @@ def archive_stale_rules(
     base = Path(data_dir)
     ts = float(time.time() if now_ts is None else now_ts)
     cutoff = ts - float(archive_after_days) * 86400.0
-    from momo_memory import MoMoMemory
 
-    # Global lock order A->B: acquire `.notebooks.lock` before opening SQLite write transactions.
-    with MoMoMemory(base).notebook_lock():
+    # Strict acyclic lock order: `.notebooks.lock` -> `USER.md.lock` -> SQLite `BEGIN IMMEDIATE`.
+    with _dual_store_locks(base, include_user_md=True):
         conn = _open_conversation_db(base, readonly=False)
         if conn is None:
             return 0
         archived = 0
         with closing(conn):
-            stale = conn.execute(
-                """SELECT * FROM feedback_learned_rules
-                   WHERE status='active' AND user_edited=0 AND last_evidenced_at < ?""",
-                (cutoff,),
-            ).fetchall()
-            for row in stale:
-                tfile = row["target_file"]
-                if tfile == "LEARNINGS.md":
-                    ok, _ = _upsert_rule_in_markdown(
-                        base,
-                        target_file=tfile,
-                        rule_id=row["id"],
-                        rule_text=row["rule_text"],
-                        source_tag=row["source_tag"],
-                        archived=True,
-                    )
-                    if not ok:
-                        log.warning("Skipping stale archive for rule %s: Markdown write failed", row["id"])
+            candidate_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    """SELECT id FROM feedback_learned_rules
+                       WHERE status='active' AND user_edited=0 AND last_evidenced_at < ?""",
+                    (cutoff,),
+                ).fetchall()
+            ]
+            for rid in candidate_ids:
+                with _immediate_tx(conn) as commit:
+                    row = conn.execute(
+                        """SELECT * FROM feedback_learned_rules
+                           WHERE id=? AND status='active' AND user_edited=0 AND last_evidenced_at < ?""",
+                        (rid, cutoff),
+                    ).fetchone()
+                    if row is None:
                         continue
-                else:
-                    rm_ok, _removed, rm_err = _remove_rule_from_markdown(
-                        base,
-                        target_file=tfile,
-                        rule_id=row["id"],
-                        rule_text=row["rule_text"],
-                    )
-                    if not rm_ok:
-                        log.warning("Skipping stale archive for rule %s: Markdown removal failed (%s)", row["id"], rm_err)
-                        continue
-                with conn:
+                    tfile = row["target_file"]
+                    if tfile == "LEARNINGS.md":
+                        ok, _ = _upsert_rule_in_markdown(
+                            base,
+                            target_file=tfile,
+                            rule_id=rid,
+                            rule_text=row["rule_text"],
+                            source_tag=row["source_tag"],
+                            archived=True,
+                        )
+                        if not ok:
+                            log.warning("Skipping stale archive for rule %s: Markdown write failed", rid)
+                            continue
+                    else:
+                        rm_ok, _removed, rm_err = _remove_rule_from_markdown(
+                            base,
+                            target_file=tfile,
+                            rule_id=rid,
+                            rule_text=row["rule_text"],
+                        )
+                        if not rm_ok:
+                            log.warning("Skipping stale archive for rule %s: Markdown removal failed (%s)", rid, rm_err)
+                            continue
                     cur = conn.execute(
                         "UPDATE feedback_learned_rules SET status='archived', updated_at=? WHERE id=? AND status='active'",
-                        (ts, row["id"]),
+                        (ts, rid),
                     )
-                if cur.rowcount == 1:
-                    archived += 1
+                    if cur.rowcount == 1:
+                        commit()
+                        archived += 1
         return archived
 
 
@@ -863,20 +937,29 @@ def run_idle_maintenance(data_dir: str | Path, *, now_ts: float | None = None) -
     return {"revoked": sync_res["revoked"], "edited": sync_res["edited"], "archived": archived}
 
 
-def _load_revoked_and_active(
-    conn: sqlite3.Connection,
-) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]]]:
+def _load_revoked_tombstones(conn: sqlite3.Connection) -> tuple[set[str], set[str], list[dict[str, Any]]]:
+    """Query fresh revoked signatures, fingerprints, and raw tombstone rows from SQLite."""
     revoked_rows = [
         dict(r)
         for r in conn.execute("SELECT signature, rule_text, target_file, revoked_at FROM feedback_revoked_rules").fetchall()
     ]
-    revoked_sigs = {r["signature"] for r in revoked_rows}
+    revoked_sigs = {r["signature"] for r in revoked_rows if r.get("signature")}
     revoked_fps: set[str] = set()
     for r in revoked_rows:
-        revoked_sigs.add(rule_signature(r["target_file"], r["rule_text"]))
-        fp = _rule_text_fingerprint(r["rule_text"])
+        tfile = str(r.get("target_file") or "")
+        rtext = str(r.get("rule_text") or "")
+        if tfile and rtext:
+            revoked_sigs.add(rule_signature(tfile, rtext))
+        fp = _rule_text_fingerprint(rtext)
         if fp:
             revoked_fps.add(fp)
+    return revoked_sigs, revoked_fps, revoked_rows
+
+
+def _load_revoked_and_active(
+    conn: sqlite3.Connection,
+) -> tuple[set[str], set[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    revoked_sigs, revoked_fps, revoked_rows = _load_revoked_tombstones(conn)
     # Two indexed equality queries hitting feedback_learned_rules_status_updated(status, updated_at DESC)
     # without SQLite TEMP B-TREE FOR ORDER BY.
     active_rows = [
@@ -1061,181 +1144,165 @@ def decide_preference_proposal(
     if act not in ("approve", "reject"):
         raise ValueError("action must be 'approve' or 'reject'")
     ts = float(time.time() if now_ts is None else now_ts)
-    # Lock order: acquire `.notebooks.lock` BEFORE SQLite `BEGIN IMMEDIATE` when Markdown will be written
-    # so waiting on Dream never holds a conversation.sqlite write transaction open (NB3).
-    from momo_memory import MoMoMemory
-
-    lock_ctx = MoMoMemory(base).notebook_lock() if act == "approve" else nullcontext()
+    # Lock order: acquire `.notebooks.lock` -> `USER.md.lock` BEFORE SQLite `BEGIN IMMEDIATE` when
+    # Markdown will be written so waiting on Dream/USER.md never holds a conversation.sqlite write tx open.
+    lock_ctx = _dual_store_locks(base, include_user_md=True) if act == "approve" else nullcontext()
     with lock_ctx:
         conn = _open_conversation_db(base, readonly=False)
         assert conn is not None
-        with closing(conn):
-            conn.isolation_level = None
-            conn.execute("BEGIN IMMEDIATE")
-            committed = False
-            try:
-                prop = conn.execute(
-                    "SELECT * FROM feedback_preference_proposals WHERE id=?",
-                    (pid,),
+        with closing(conn), _immediate_tx(conn) as commit:
+            prop = conn.execute(
+                "SELECT * FROM feedback_preference_proposals WHERE id=?",
+                (pid,),
+            ).fetchone()
+            if prop is None:
+                raise LookupError("Preference proposal not found")
+            target_status = "approved" if act == "approve" else "rejected"
+            if prop["status"] == target_status:
+                existing_rule = conn.execute(
+                    "SELECT * FROM feedback_learned_rules WHERE signature=?",
+                    (prop["signature"],),
                 ).fetchone()
-                if prop is None:
-                    raise LookupError("Preference proposal not found")
-                target_status = "approved" if act == "approve" else "rejected"
-                if prop["status"] == target_status:
-                    existing_rule = conn.execute(
-                        "SELECT * FROM feedback_learned_rules WHERE signature=?",
-                        (prop["signature"],),
-                    ).fetchone()
-                    conn.execute("ROLLBACK")
-                    committed = True
-                    return {
-                        "ok": True,
-                        "changed": False,
-                        "proposal": _format_proposal_row(prop),
-                        "item": _format_rule_row(existing_rule) if existing_rule and act == "approve" else None,
-                    }
-                if prop["status"] != "pending":
-                    raise ValueError(f"Proposal already {prop['status']}")
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "proposal": _format_proposal_row(prop),
+                    "item": _format_rule_row(existing_rule) if existing_rule and act == "approve" else None,
+                }
+            if prop["status"] != "pending":
+                raise ValueError(f"Proposal already {prop['status']}")
 
-                if act == "approve":
-                    sig = prop["signature"]
-                    prop_keys = set(prop.keys())
-                    prop_prio = _safe_int(
-                        prop["source_priority"] if "source_priority" in prop_keys else None,
-                        RULE_PRIORITY["repeated_decision"] if prop["category"] == "decision" else RULE_PRIORITY["repeated_thumb"],
-                    )
-                    prop_topic = str((prop["bucket_topic"] if "bucket_topic" in prop_keys else "") or "")
-                    prop_direction = str((prop["bucket_direction"] if "bucket_direction" in prop_keys else "") or "")
-                    prop_ev_raw = (prop["evidence_seqs_json"] if "evidence_seqs_json" in prop_keys else "{}") or "{}"
-                    prop_ev_map = _parse_evidence_map(prop_ev_raw)
-
-                    cur = conn.execute(
-                        "UPDATE feedback_preference_proposals SET status='approved', decided_at=? WHERE id=? AND status='pending'",
-                        (ts, pid),
-                    )
-                    if cur.rowcount != 1:
-                        raise ValueError("Proposal state changed concurrently")
-                    conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (sig,))
-                    existing = conn.execute(
-                        "SELECT * FROM feedback_learned_rules WHERE signature=?",
-                        (sig,),
-                    ).fetchone()
-                    if existing is not None:
-                        rid = str(existing["id"])
-                        merged_map, new_hits, new_days, _ = _merge_evidence(
-                            _parse_evidence_map(existing["evidence_seqs_json"]),
-                            prop_ev_map,
-                            existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
-                            existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
-                        )
-                        existing_keys = set(existing.keys())
-                        existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing_keys else "") or "")
-                        conn.execute(
-                            """UPDATE feedback_learned_rules
-                               SET rule_text=?, target_file=?, category=?, status='active',
-                                   source_tag=?, evidence_quote=?, hit_count=?, distinct_days=?,
-                                   source_priority=MAX(source_priority, ?),
-                                   evidence_seqs_json=?, bucket_topic=?, bucket_direction=?,
-                                   last_evidenced_at=?, updated_at=?
-                               WHERE id=?""",
-                            (
-                                prop["rule_text"],
-                                prop["target_file"],
-                                prop["category"],
-                                prop["source_tag"],
-                                prop["evidence_quote"],
-                                new_hits,
-                                new_days,
-                                prop_prio,
-                                _serialize_evidence_map(merged_map),
-                                prop_topic or str(existing["bucket_topic"] or ""),
-                                prop_direction or existing_dir,
-                                ts,
-                                ts,
-                                rid,
-                            ),
-                        )
-                    else:
-                        rid = f"rule_{uuid.uuid4().hex[:12]}"
-                        init_hits = max(1, len(prop_ev_map))
-                        init_days = max(1, len({d for d in prop_ev_map.values() if d and d != "unknown"})) if prop_ev_map else 1
-                        conn.execute(
-                            """INSERT INTO feedback_learned_rules(
-                                   id, signature, rule_text, target_file, category, status,
-                                   source_tag, evidence_quote, hit_count, distinct_days,
-                                   last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
-                                   bucket_topic, bucket_direction, created_at, updated_at
-                               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                            (
-                                rid,
-                                sig,
-                                prop["rule_text"],
-                                prop["target_file"],
-                                prop["category"],
-                                "active",
-                                prop["source_tag"],
-                                prop["evidence_quote"],
-                                init_hits,
-                                init_days,
-                                ts,
-                                0,
-                                prop_prio,
-                                _serialize_evidence_map(prop_ev_map),
-                                prop_topic,
-                                prop_direction,
-                                ts,
-                                ts,
-                            ),
-                        )
-                    ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                        base,
-                        target_file=prop["target_file"],
-                        rule_id=rid,
-                        rule_text=prop["rule_text"],
-                        source_tag=prop["source_tag"],
-                    )
-                    if not ok:
-                        raise PreferencePersistenceError(md_err or f"Failed to persist rule to {prop['target_file']}")
-                    _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
-                    conn.execute("COMMIT")
-                    committed = True
-                    updated_prop = conn.execute("SELECT * FROM feedback_preference_proposals WHERE id=?", (pid,)).fetchone()
-                    updated_rule = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                    return {
-                        "ok": True,
-                        "changed": True,
-                        "proposal": _format_proposal_row(updated_prop),
-                        "item": _format_rule_row(updated_rule),
-                    }
+            if act == "approve":
+                sig = prop["signature"]
+                prop_keys = set(prop.keys())
+                prop_prio = _safe_int(
+                    prop["source_priority"] if "source_priority" in prop_keys else None,
+                    RULE_PRIORITY["repeated_decision"] if prop["category"] == "decision" else RULE_PRIORITY["repeated_thumb"],
+                )
+                prop_topic = str((prop["bucket_topic"] if "bucket_topic" in prop_keys else "") or "")
+                prop_direction = str((prop["bucket_direction"] if "bucket_direction" in prop_keys else "") or "")
+                prop_ev_raw = (prop["evidence_seqs_json"] if "evidence_seqs_json" in prop_keys else "{}") or "{}"
+                prop_ev_map = _parse_evidence_map(prop_ev_raw)
 
                 cur = conn.execute(
-                    "UPDATE feedback_preference_proposals SET status='rejected', decided_at=? WHERE id=? AND status='pending'",
+                    "UPDATE feedback_preference_proposals SET status='approved', decided_at=? WHERE id=? AND status='pending'",
                     (ts, pid),
                 )
                 if cur.rowcount != 1:
                     raise ValueError("Proposal state changed concurrently")
-                _upsert_revoked_tombstone(
-                    conn,
-                    signature=prop["signature"],
-                    rule_text=prop["rule_text"],
+                conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (sig,))
+                existing = conn.execute(
+                    "SELECT * FROM feedback_learned_rules WHERE signature=?",
+                    (sig,),
+                ).fetchone()
+                if existing is not None:
+                    rid = str(existing["id"])
+                    merged_map, new_hits, new_days, _ = _merge_evidence(
+                        _parse_evidence_map(existing["evidence_seqs_json"]),
+                        prop_ev_map,
+                        existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
+                        existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
+                    )
+                    existing_keys = set(existing.keys())
+                    existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing_keys else "") or "")
+                    conn.execute(
+                        """UPDATE feedback_learned_rules
+                           SET rule_text=?, target_file=?, category=?, status='active',
+                               source_tag=?, evidence_quote=?, hit_count=?, distinct_days=?,
+                               source_priority=MAX(source_priority, ?),
+                               evidence_seqs_json=?, bucket_topic=?, bucket_direction=?,
+                               last_evidenced_at=?, updated_at=?
+                           WHERE id=?""",
+                        (
+                            prop["rule_text"],
+                            prop["target_file"],
+                            prop["category"],
+                            prop["source_tag"],
+                            prop["evidence_quote"],
+                            new_hits,
+                            new_days,
+                            prop_prio,
+                            _serialize_evidence_map(merged_map),
+                            prop_topic or str(existing["bucket_topic"] or ""),
+                            prop_direction or existing_dir,
+                            ts,
+                            ts,
+                            rid,
+                        ),
+                    )
+                else:
+                    rid = f"rule_{uuid.uuid4().hex[:12]}"
+                    init_hits = max(1, len(prop_ev_map))
+                    init_days = max(1, len({d for d in prop_ev_map.values() if d and d != "unknown"})) if prop_ev_map else 1
+                    conn.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status,
+                               source_tag, evidence_quote, hit_count, distinct_days,
+                               last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            rid,
+                            sig,
+                            prop["rule_text"],
+                            prop["target_file"],
+                            prop["category"],
+                            "active",
+                            prop["source_tag"],
+                            prop["evidence_quote"],
+                            init_hits,
+                            init_days,
+                            ts,
+                            0,
+                            prop_prio,
+                            _serialize_evidence_map(prop_ev_map),
+                            prop_topic,
+                            prop_direction,
+                            ts,
+                            ts,
+                        ),
+                    )
+                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
+                    base,
                     target_file=prop["target_file"],
-                    revoked_at=ts,
+                    rule_id=rid,
+                    rule_text=prop["rule_text"],
+                    source_tag=prop["source_tag"],
                 )
-                conn.execute("COMMIT")
-                committed = True
+                if not ok:
+                    raise PreferencePersistenceError(md_err or f"Failed to persist rule to {prop['target_file']}")
+                _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
+                commit()
                 updated_prop = conn.execute("SELECT * FROM feedback_preference_proposals WHERE id=?", (pid,)).fetchone()
+                updated_rule = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
                 return {
                     "ok": True,
                     "changed": True,
                     "proposal": _format_proposal_row(updated_prop),
-                    "item": None,
+                    "item": _format_rule_row(updated_rule),
                 }
-            finally:
-                if not committed:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+
+            cur = conn.execute(
+                "UPDATE feedback_preference_proposals SET status='rejected', decided_at=? WHERE id=? AND status='pending'",
+                (ts, pid),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("Proposal state changed concurrently")
+            _upsert_revoked_tombstone(
+                conn,
+                signature=prop["signature"],
+                rule_text=prop["rule_text"],
+                target_file=prop["target_file"],
+                revoked_at=ts,
+            )
+            commit()
+            updated_prop = conn.execute("SELECT * FROM feedback_preference_proposals WHERE id=?", (pid,)).fetchone()
+            return {
+                "ok": True,
+                "changed": True,
+                "proposal": _format_proposal_row(updated_prop),
+                "item": None,
+            }
 
 
 def edit_learned_preference(
@@ -1254,57 +1321,45 @@ def edit_learned_preference(
     if not clean_text:
         raise ValueError("rule_text must be non-empty")
     ts = float(time.time() if now_ts is None else now_ts)
-    from momo_memory import MoMoMemory
 
-    with MoMoMemory(base).notebook_lock():
+    with _dual_store_locks(base, include_user_md=True):
         conn = _open_conversation_db(base, readonly=False)
         assert conn is not None
-        with closing(conn):
-            conn.isolation_level = None
-            conn.execute("BEGIN IMMEDIATE")
-            committed = False
-            try:
-                row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                if row is None:
-                    raise LookupError("Learned preference not found")
-                if row["status"] == "revoked":
-                    raise ValueError("Cannot edit a revoked preference")
-                new_sig = rule_signature(row["target_file"], clean_text)
-                conflict = conn.execute(
-                    "SELECT id FROM feedback_learned_rules WHERE signature=? AND id != ?",
-                    (new_sig, rid),
-                ).fetchone()
-                if conflict is not None:
-                    raise ValueError("An identical preference rule already exists")
-                conn.execute(
-                    """UPDATE feedback_learned_rules
-                       SET rule_text=?, signature=?, user_edited=1, source_priority=?,
-                           source_tag='已编辑', last_evidenced_at=?, updated_at=?
-                       WHERE id=?""",
-                    (clean_text, new_sig, RULE_PRIORITY["user_edited"], ts, ts, rid),
+        with closing(conn), _immediate_tx(conn) as commit:
+            row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            if row is None:
+                raise LookupError("Learned preference not found")
+            if row["status"] == "revoked":
+                raise ValueError("Cannot edit a revoked preference")
+            new_sig = rule_signature(row["target_file"], clean_text)
+            conflict = conn.execute(
+                "SELECT id FROM feedback_learned_rules WHERE signature=? AND id != ?",
+                (new_sig, rid),
+            ).fetchone()
+            if conflict is not None:
+                raise ValueError("An identical preference rule already exists")
+            conn.execute(
+                """UPDATE feedback_learned_rules
+                   SET rule_text=?, signature=?, user_edited=1, source_priority=?,
+                       source_tag='已编辑', last_evidenced_at=?, updated_at=?
+                   WHERE id=?""",
+                (clean_text, new_sig, RULE_PRIORITY["user_edited"], ts, ts, rid),
+            )
+            conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (new_sig,))
+            if row["status"] == "active":
+                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
+                    base,
+                    target_file=row["target_file"],
+                    rule_id=rid,
+                    rule_text=clean_text,
+                    source_tag="已编辑",
                 )
-                conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (new_sig,))
-                if row["status"] == "active":
-                    ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                        base,
-                        target_file=row["target_file"],
-                        rule_id=rid,
-                        rule_text=clean_text,
-                        source_tag="已编辑",
-                    )
-                    if not ok:
-                        raise PreferencePersistenceError(md_err or f"Failed to persist rule to {row['target_file']}")
-                    _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
-                conn.execute("COMMIT")
-                committed = True
-                updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                return {"ok": True, "changed": True, "item": _format_rule_row(updated)}
-            finally:
-                if not committed:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                if not ok:
+                    raise PreferencePersistenceError(md_err or f"Failed to persist rule to {row['target_file']}")
+                _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
+            commit()
+            updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            return {"ok": True, "changed": True, "item": _format_rule_row(updated)}
 
 
 def revoke_learned_preference(
@@ -1320,78 +1375,61 @@ def revoke_learned_preference(
     if not rid:
         raise ValueError("Missing rule_id")
     ts = float(time.time() if now_ts is None else now_ts)
-    from momo_memory import MoMoMemory
 
-    with MoMoMemory(base).notebook_lock():
+    with _dual_store_locks(base, include_user_md=True):
         conn = _open_conversation_db(base, readonly=False)
         assert conn is not None
-        with closing(conn):
-            conn.isolation_level = None
-            conn.execute("BEGIN IMMEDIATE")
-            committed = False
-            try:
-                row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                if row is None:
-                    raise LookupError("Learned preference not found")
-                if not restore:
-                    if row["status"] == "revoked":
-                        conn.execute("ROLLBACK")
-                        committed = True
-                        return {"ok": True, "changed": False, "restored": False, "item": _format_rule_row(row)}
-                    rm_ok, _removed, rm_err = _remove_rule_from_markdown(
-                        base,
-                        target_file=row["target_file"],
-                        rule_id=rid,
-                        rule_text=row["rule_text"],
-                    )
-                    if not rm_ok:
-                        raise PreferencePersistenceError(
-                            rm_err or f"Failed to remove rule from {row['target_file']}"
-                        )
-                    conn.execute(
-                        "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?",
-                        (ts, rid),
-                    )
-                    _upsert_revoked_tombstone(
-                        conn,
-                        signature=row["signature"],
-                        rule_text=row["rule_text"],
-                        target_file=row["target_file"],
-                        revoked_at=ts,
-                    )
-                    conn.execute("COMMIT")
-                    committed = True
-                    updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                    return {"ok": True, "changed": True, "restored": False, "item": _format_rule_row(updated)}
-
-                target_status = "observing" if row["category"] == "observing" else "active"
-                if row["status"] == target_status:
-                    conn.execute("ROLLBACK")
-                    committed = True
-                    return {"ok": True, "changed": False, "restored": True, "item": _format_rule_row(row)}
-                conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (row["signature"],))
-                conn.execute(
-                    "UPDATE feedback_learned_rules SET status=?, updated_at=? WHERE id=?",
-                    (target_status, ts, rid),
+        with closing(conn), _immediate_tx(conn) as commit:
+            row = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            if row is None:
+                raise LookupError("Learned preference not found")
+            if not restore:
+                if row["status"] == "revoked":
+                    return {"ok": True, "changed": False, "restored": False, "item": _format_rule_row(row)}
+                rm_ok, _removed, rm_err = _remove_rule_from_markdown(
+                    base,
+                    target_file=row["target_file"],
+                    rule_id=rid,
+                    rule_text=row["rule_text"],
                 )
-                if target_status == "active":
-                    ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                        base,
-                        target_file=row["target_file"],
-                        rule_id=rid,
-                        rule_text=row["rule_text"],
-                        source_tag=row["source_tag"],
+                if not rm_ok:
+                    raise PreferencePersistenceError(
+                        rm_err or f"Failed to remove rule from {row['target_file']}"
                     )
-                    if not ok:
-                        raise PreferencePersistenceError(md_err or f"Failed to restore rule to {row['target_file']}")
-                    _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
-                conn.execute("COMMIT")
-                committed = True
+                conn.execute(
+                    "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id=?",
+                    (ts, rid),
+                )
+                _upsert_revoked_tombstone(
+                    conn,
+                    signature=row["signature"],
+                    rule_text=row["rule_text"],
+                    target_file=row["target_file"],
+                    revoked_at=ts,
+                )
+                commit()
                 updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
-                return {"ok": True, "changed": True, "restored": True, "item": _format_rule_row(updated)}
-            finally:
-                if not committed:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
+                return {"ok": True, "changed": True, "restored": False, "item": _format_rule_row(updated)}
+
+            target_status = "observing" if row["category"] == "observing" else "active"
+            if row["status"] == target_status:
+                return {"ok": True, "changed": False, "restored": True, "item": _format_rule_row(row)}
+            conn.execute("DELETE FROM feedback_revoked_rules WHERE signature=?", (row["signature"],))
+            conn.execute(
+                "UPDATE feedback_learned_rules SET status=?, updated_at=? WHERE id=?",
+                (target_status, ts, rid),
+            )
+            if target_status == "active":
+                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
+                    base,
+                    target_file=row["target_file"],
+                    rule_id=rid,
+                    rule_text=row["rule_text"],
+                    source_tag=row["source_tag"],
+                )
+                if not ok:
+                    raise PreferencePersistenceError(md_err or f"Failed to restore rule to {row['target_file']}")
+                _archive_demoted_rules(conn, demoted_ids, now_ts=ts, commit=False)
+            commit()
+            updated = conn.execute("SELECT * FROM feedback_learned_rules WHERE id=?", (rid,)).fetchone()
+            return {"ok": True, "changed": True, "restored": True, "item": _format_rule_row(updated)}

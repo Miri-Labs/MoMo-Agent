@@ -824,8 +824,41 @@ class AgyGateway:
         )
         return core_specs
 """
+        base_sa_ts = """
+const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 5000)
+"""
+        base_sa_js = """
+const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 5e3);
+"""
+        base_life_pulse = """
+from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+def _read_proactive_preferences(data_dir):
+    return text[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]
+"""
+        base_memory_review = """
+from chat_feedback_sources import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+DREAM_INSTRUCTION = f"`LEARNINGS.md` 活跃段控在 {LEARNINGS_HOT_MAX_CHARS} 字内、`PROACTIVE_PREFERENCES.md` 控在 {PROACTIVE_PREFERENCES_HOT_MAX_CHARS} 字内。"
+"""
+        base_morning_briefing = """
+from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+def load_brief(prefs_file):
+    proactive_prefs = prefs_file.read_text(encoding="utf-8").strip()[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]
+    return proactive_prefs
+"""
         self.assertEqual(
-            INV._find_proactive_preferences_budget_violations(base_sources, base_store, base_agy),
+            INV._find_proactive_preferences_budget_violations(
+                base_sources,
+                base_store,
+                base_agy,
+                sa_sessions_ts=base_sa_ts,
+                sa_index_js=base_sa_js,
+                life_pulse_py=base_life_pulse,
+                memory_review_py=base_memory_review,
+                morning_briefing_py=base_morning_briefing,
+            ),
             [],
         )
 
@@ -834,8 +867,13 @@ class AgyGateway:
             base_sources.replace("5000", "1800"),
             base_store,
             base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
         )
-        self.assertEqual(len(v_const), 1, v_const)
+        self.assertGreaterEqual(len(v_const), 1, v_const)
         self.assertIn("5000", v_const[0])
 
         # Mutation 2: store hardcodes max_chars=1800 instead of shared constant
@@ -843,6 +881,11 @@ class AgyGateway:
             base_sources,
             base_store.replace("max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS", "max_chars=1800"),
             base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
         )
         self.assertGreaterEqual(len(v_store), 1, v_store)
 
@@ -854,9 +897,72 @@ class AgyGateway:
                 '("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False)',
                 '("PROACTIVE_PREFERENCES.md", 5000, False)',
             ),
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
         )
         self.assertEqual(len(v_agy), 1, v_agy)
         self.assertIn("PROACTIVE_PREFERENCES_HOT_MAX_CHARS", v_agy[0])
+
+        # Mutation 4: SuperAgent sessions.ts / lib/index.js drifts back to 1800
+        v_sa = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts.replace("5000", "1800"),
+            sa_index_js=base_sa_js.replace("5e3", "1800"),
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertEqual(len(v_sa), 2, v_sa)
+
+        # Mutation 5: life_pulse.py regresses to hardcoded text[:3000]
+        v_lp = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse.replace("PROACTIVE_PREFERENCES_HOT_MAX_CHARS", "3000").replace(
+                "from chat_feedback_sources import 3000",
+                "from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS",
+            ),
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertGreaterEqual(len(v_lp), 1, v_lp)
+        self.assertIn("life_pulse.py", v_lp[0])
+
+        # Mutation 6: memory_review.py DREAM_INSTRUCTION drifts back to 1800 字内
+        v_mr = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py='DREAM_INSTRUCTION = "`PROACTIVE_PREFERENCES.md` 控在 1800 字内。"\n',
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertEqual(len(v_mr), 1, v_mr)
+        self.assertIn("memory_review.py", v_mr[0])
+
+        # Mutation 7: morning_briefing.py regresses to hardcoded [:1200]
+        v_mb = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing.replace("[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]", "[:1200]"),
+        )
+        self.assertEqual(len(v_mb), 1, v_mb)
+        self.assertIn("morning_briefing.py", v_mb[0])
 
 
 if __name__ == "__main__":

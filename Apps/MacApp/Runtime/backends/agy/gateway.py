@@ -216,6 +216,7 @@ class AgyGateway(SuperAgentGateway):
         self._proactive_session_id: str = ""
         self._proactive_turns_in_session: int = 0
         self._proactive_mem_fingerprint: str = ""
+        self._proactive_mem_section_fps: dict[str, str] = {}
         self._proactive_prompt_hash: str = ""
         self._proactive_session_lock = asyncio.Lock()
 
@@ -466,7 +467,13 @@ class AgyGateway(SuperAgentGateway):
         parts = self._read_memory_snapshot_parts()
         return parts["full_snapshot"], parts["core_fp"]
 
-    def _build_resumed_memory_refresh(self, parts: dict[str, Any]) -> str:
+    def _build_resumed_memory_refresh(
+        self,
+        parts: dict[str, Any],
+        *,
+        prev_fp: str | None = None,
+        prev_section_fps: dict[str, str] | None = None,
+    ) -> str:
         """Build per-section incremental memory update for resumed ACP sessions.
 
         Always prioritizes PROACTIVE_PREFERENCES.md and LEARNINGS.md within their dedicated hot budgets
@@ -476,8 +483,12 @@ class AgyGateway(SuperAgentGateway):
         core_fp = str(parts.get("core_fp") or "")
         core_sections: dict[str, str] = parts.get("core_sections") or {}
         section_fps: dict[str, str] = parts.get("section_fps") or {}
-        prev_fp = str(getattr(self, "_main_mem_fingerprint", "") or "")
-        prev_section_fps: dict[str, str] = dict(getattr(self, "_main_mem_section_fps", None) or {})
+        prev_fp = str(getattr(self, "_main_mem_fingerprint", "") or "") if prev_fp is None else str(prev_fp or "")
+        prev_section_fps = (
+            dict(getattr(self, "_main_mem_section_fps", None) or {})
+            if prev_section_fps is None
+            else dict(prev_section_fps or {})
+        )
         if prev_fp == core_fp:
             return ""
         if not prev_fp and not core_sections:
@@ -1716,7 +1727,9 @@ class AgyGateway(SuperAgentGateway):
                 if mode == "off":
                     return
 
-                mem_snapshot, mem_fp = self._read_memory_snapshot()
+                mem_parts = self._read_memory_snapshot_parts()
+                mem_snapshot = str(mem_parts.get("full_snapshot") or "")
+                mem_fp = str(mem_parts.get("core_fp") or "")
                 thread_context = (
                     self._recent_thread_context_on_loop(
                         thread_id=thread_id,
@@ -1749,8 +1762,12 @@ class AgyGateway(SuperAgentGateway):
                 rollover = self._proactive_turns_in_session >= MAX_PROACTIVE_SESSION_TURNS or prompt_changed
                 target_sid = "" if rollover else self._proactive_session_id
                 mem_update = (
-                    mem_snapshot
-                    if (target_sid and mem_snapshot and self._proactive_mem_fingerprint and self._proactive_mem_fingerprint != mem_fp)
+                    self._build_resumed_memory_refresh(
+                        mem_parts,
+                        prev_fp=self._proactive_mem_fingerprint,
+                        prev_section_fps=self._proactive_mem_section_fps,
+                    )
+                    if (target_sid and self._proactive_mem_fingerprint and self._proactive_mem_fingerprint != mem_fp)
                     else ""
                 )
                 sys_prompt = (
@@ -1882,8 +1899,9 @@ class AgyGateway(SuperAgentGateway):
                     self._proactive_session_id = active_sid
                     self._proactive_turns_in_session = (self._proactive_turns_in_session + 1) if reused_session else 1
                     self._proactive_prompt_hash = prompt_hash
-                if mem_fp:
+                if mem_fp or self._proactive_mem_fingerprint:
                     self._proactive_mem_fingerprint = mem_fp
+                    self._proactive_mem_section_fps = dict(mem_parts.get("section_fps") or {})
         finally:
             self._active_stops.pop(trig_id, None)
             self._trigger_wakeup.set()

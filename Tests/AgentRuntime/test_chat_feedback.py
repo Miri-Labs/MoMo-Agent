@@ -3911,6 +3911,574 @@ class Round5ReviewClosureTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.db.close()
 
+    def test_r6_b2_proactive_preferences_5000_budget_life_pulse_and_dream_parity(self) -> None:
+        import life_pulse
+        import memory_review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19899)
+            mem = MoMoMemory(data)
+            prefs_path = mem.memories_dir / "PROACTIVE_PREFERENCES.md"
+            # Seed >3,300 chars of existing content so a rule appended at the end sits well past 1,800 and 3,000 chars.
+            prefix = "# 主动守护规则（Life Pulse）\n\n" + ("保留既有主动守护偏好描述文本。" * 230) + "\n"
+            prefs_path.write_text(prefix, encoding="utf-8")
+            tail_rule = "晚间九点后非紧急提醒汇总到次日晨报，不单独打扰"
+            ok, demoted, err = chat_feedback._upsert_rule_in_markdown_detailed(
+                data,
+                target_file="PROACTIVE_PREFERENCES.md",
+                rule_id="r_b2_5k",
+                rule_text=tail_rule,
+                source_tag="来自多次反馈",
+            )
+            self.assertTrue(ok, err)
+            self.assertEqual(demoted, [])
+            disk_text = prefs_path.read_text(encoding="utf-8")
+            self.assertGreater(len(disk_text), 3300)
+            self.assertLessEqual(len(disk_text), chat_feedback.PROACTIVE_PREFERENCES_HOT_MAX_CHARS)
+
+            # Life Pulse must see the full 5,000-char budget without truncating at 3,000.
+            lp_text = life_pulse._read_proactive_preferences(data)
+            self.assertGreater(len(lp_text), 3300)
+            self.assertIn(tail_rule, lp_text)
+
+            # Dream instruction must state 5000 (not 1800) for PROACTIVE_PREFERENCES.md.
+            self.assertIn("`PROACTIVE_PREFERENCES.md` 控在 5000 字内", memory_review.DREAM_INSTRUCTION)
+            self.assertNotIn("`PROACTIVE_PREFERENCES.md` 控在 1800 字内", memory_review.DREAM_INSTRUCTION)
+
+    def test_r6_b3a_sync_user_markdown_deletions_locked_and_cas_preserves_archived_rules(self) -> None:
+        import fcntl
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19900)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734930000.0
+                mem = MoMoMemory(data)
+                prefs_path = mem.memories_dir / "PROACTIVE_PREFERENCES.md"
+                # Fill PROACTIVE_PREFERENCES.md near the 5,000-char ceiling so adding a new rule evicts r_old.
+                base_padding = "# 主动守护规则（Life Pulse）\n\n" + ("这是既有主动守护规则说明内容。" * 320) + "\n"
+                prefs_path.write_text(base_padding, encoding="utf-8")
+
+                old_text = "旧的周报推送频率偏好规则需要保留在测试里观察驱逐行为"
+                old_sig = chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", old_text)
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               created_at, updated_at
+                           ) VALUES('r_b3a_old', ?, ?, 'PROACTIVE_PREFERENCES.md', 'decision', 'active',
+                                    '来自反馈', '', 2, 2, ?, 0, 60, ?, ?)""",
+                        (old_sig, old_text, now - 10, now - 10, now - 10),
+                    )
+                ok_old, demoted_old, err_old = chat_feedback._upsert_rule_in_markdown_detailed(
+                    data,
+                    target_file="PROACTIVE_PREFERENCES.md",
+                    rule_id="r_b3a_old",
+                    rule_text=old_text,
+                    source_tag="来自反馈",
+                )
+                self.assertTrue(ok_old, err_old)
+                self.assertEqual(demoted_old, [])
+
+                new_text = "新增的高优先级晚间免打扰偏好规则，触发热区预算驱逐旧规则并保持归档不误杀。" * 3
+                new_sig = chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", new_text)
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_preference_proposals(
+                               id, rule_text, target_file, category, source_tag, evidence_quote,
+                               signature, status, created_at
+                           ) VALUES('prop_b3a_new', ?, 'PROACTIVE_PREFERENCES.md', 'decision',
+                                    '来自多次反馈', '', ?, 'pending', ?)""",
+                        (new_text, new_sig, now),
+                    )
+
+                # Hold .notebooks.lock while sync_user_markdown_deletions starts; it must wait on lock.
+                lock_path = mem.memories_dir / ".notebooks.lock"
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                held_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(held_fd, fcntl.LOCK_EX)
+                sync_done = threading.Event()
+                sync_res: list[dict[str, int]] = []
+
+                def _run_sync() -> None:
+                    try:
+                        sync_res.append(chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 2))
+                    finally:
+                        sync_done.set()
+
+                t = threading.Thread(target=_run_sync, daemon=True)
+                t.start()
+                time.sleep(0.08)
+                self.assertFalse(sync_done.is_set(), "sync_user_markdown_deletions must wait on .notebooks.lock")
+                os.close(held_fd)
+                self.assertTrue(sync_done.wait(timeout=3.0))
+                self.assertEqual(sync_res[0]["revoked"], 0)
+
+                # Now approve the new proposal -> evicts r_b3a_old from PROACTIVE_PREFERENCES.md & marks it archived.
+                decided = chat_feedback.decide_preference_proposal(data, "prop_b3a_new", "approve", now_ts=now + 5)
+                self.assertTrue(decided["ok"])
+                self.assertEqual(
+                    store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_b3a_old'").fetchone()[0],
+                    "archived",
+                )
+
+                # Follow-up sync_user_markdown_deletions MUST NOT overwrite archived -> revoked or add false tombstones.
+                post_sync = chat_feedback.sync_user_markdown_deletions(data, now_ts=now + 6)
+                self.assertEqual(post_sync["revoked"], 0)
+                self.assertEqual(
+                    store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_b3a_old'").fetchone()[0],
+                    "archived",
+                )
+                self.assertEqual(
+                    store.db.execute("SELECT COUNT(*) FROM feedback_revoked_rules WHERE signature=?", (old_sig,)).fetchone()[0],
+                    0,
+                )
+
+                # Defense-in-depth CAS check: even if a row transitions to 'archived' before CAS revoke helper runs,
+                # rowcount == 0 prevents any tombstone write.
+                import chat_feedback_store
+
+                with store.db:
+                    row_old = store.db.execute("SELECT * FROM feedback_learned_rules WHERE id='r_b3a_old'").fetchone()
+                    self.assertFalse(
+                        chat_feedback_store._revoke_active_rule_with_tombstone_in_tx(
+                            store.db,
+                            row=row_old,
+                            target_file="PROACTIVE_PREFERENCES.md",
+                            now_ts=now + 7,
+                        )
+                    )
+                self.assertEqual(
+                    store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_b3a_old'").fetchone()[0],
+                    "archived",
+                )
+                self.assertEqual(
+                    store.db.execute("SELECT COUNT(*) FROM feedback_revoked_rules WHERE signature=?", (old_sig,)).fetchone()[0],
+                    0,
+                )
+            finally:
+                store.db.close()
+
+    def test_r6_b3b_consolidator_rereads_fresh_tombstones_after_inflight_reject_and_revoke(self) -> None:
+        from backends.protocols import OneshotResponse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19901)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734940000.0
+                # Seed an explicit-reason decline event (maps to direct _upsert_active_rule write)
+                # AND a pending proposal with the same rule text.
+                rejected_rule = "不用自动帮我整理每周例会纪要，我自己会写"
+                rejected_sig = chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", rejected_rule)
+                mid = store.append_assistant(
+                    "chat:b3b",
+                    '需要帮你整理周会纪要吗？\n```momo-choices\n{"id":"weekly-notes","options":["立即整理","先不用"]}\n```',
+                    now - 100,
+                )
+                store.record_choice_decision(
+                    "op-b3b-decline",
+                    mid,
+                    "weekly-notes",
+                    disposition="decline",
+                    card_topic="weekly-notes",
+                    card_title="整理每周例会纪要",
+                    reason="不用自动帮我整理每周例会纪要，我自己会写",
+                    now=now - 50,
+                )
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_preference_proposals(
+                               id, rule_text, target_file, category, source_tag, evidence_quote,
+                               signature, status, created_at
+                           ) VALUES('prop_b3b_reject', ?, 'PROACTIVE_PREFERENCES.md', 'decision',
+                                    '来自近期反馈', '', ?, 'pending', ?)""",
+                        (rejected_rule, rejected_sig, now - 40),
+                    )
+
+                # Also seed an active rule in LEARNINGS.md that will be revoked while LLM is in flight.
+                revoked_active_text = "回答技术问题前先列三点摘要"
+                revoked_active_sig = chat_feedback.rule_signature("LEARNINGS.md", revoked_active_text)
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES('r_b3b_active', ?, ?, 'LEARNINGS.md', 'decision', 'active',
+                                    '来自反馈', '', 2, 2, ?, 0, 40, 'weekly-notes', 'negative', ?, ?)""",
+                        (revoked_active_sig, revoked_active_text, now - 200, now - 200, now - 200),
+                    )
+                ok_seed, _ = chat_feedback._upsert_rule_in_markdown(
+                    data,
+                    target_file="LEARNINGS.md",
+                    rule_id="r_b3b_active",
+                    rule_text=revoked_active_text,
+                    source_tag="来自反馈",
+                )
+                self.assertTrue(ok_seed)
+
+                # Mock runner: DURING runner.complete(), simulate user rejecting prop_b3b_reject
+                # AND revoking r_b3b_active, then return ops trying to activate/strengthen/supersede both!
+                class _RacingRunner:
+                    def complete(self, req):
+                        chat_feedback.decide_preference_proposal(data, "prop_b3b_reject", "reject", now_ts=now + 1)
+                        chat_feedback.revoke_learned_preference(data, "r_b3b_active", restore=False, now_ts=now + 2)
+                        # Extract the exact bucket key from digest JSON inside req.prompt.
+                        import json as _json
+
+                        digest = _json.loads(req.prompt.splitlines()[1])
+                        bkey = digest["promotion_candidates"][0]["key"]
+                        return OneshotResponse(
+                            text="",
+                            structured={
+                                "operations": [
+                                    {
+                                        "op": "add_proposal",
+                                        "bucket_key": bkey,
+                                        "rule_text": rejected_rule,
+                                        "target_file": "PROACTIVE_PREFERENCES.md",
+                                        "category": "decision",
+                                        "source_tag": "来自明确原因",
+                                        "evidence_quote": "我自己会写",
+                                    },
+                                    {
+                                        "op": "add_observing",
+                                        "bucket_key": bkey,
+                                        "rule_text": rejected_rule,
+                                        "target_file": "LEARNINGS.md",
+                                    },
+                                    {
+                                        "op": "strengthen_rule",
+                                        "bucket_key": bkey,
+                                        "rule_id": "r_b3b_active",
+                                    },
+                                    {
+                                        "op": "supersede_rule",
+                                        "bucket_key": bkey,
+                                        "old_rule_id": "r_b3b_active",
+                                        "rule_text": "替代后的技术摘要规则",
+                                        "target_file": "LEARNINGS.md",
+                                    },
+                                ]
+                            },
+                        )
+
+                result = chat_feedback.FeedbackConsolidator().consolidate(
+                    data,
+                    now_ts=now,
+                    force=True,
+                    oneshot_runner=_RacingRunner(),
+                )
+                self.assertEqual(result["rules_updated"], 0)
+                self.assertEqual(result["proposals_added"], 0)
+                self.assertEqual(result["observing_added"], 0)
+                self.assertGreaterEqual(result["skipped_guardrail"], 4)
+
+                # Rejected rule must NOT be resurrected in DB or written to PROACTIVE_PREFERENCES.md / LEARNINGS.md.
+                self.assertEqual(
+                    store.db.execute(
+                        "SELECT COUNT(*) FROM feedback_learned_rules WHERE signature=? AND status='active'",
+                        (rejected_sig,),
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    store.db.execute(
+                        "SELECT COUNT(*) FROM feedback_revoked_rules WHERE signature=?",
+                        (rejected_sig,),
+                    ).fetchone()[0],
+                    1,
+                )
+                mem = MoMoMemory(data)
+                prefs_file = mem.memories_dir / "PROACTIVE_PREFERENCES.md"
+                if prefs_file.is_file():
+                    self.assertNotIn(rejected_rule, prefs_file.read_text(encoding="utf-8"))
+                learnings_file = mem.memories_dir / "LEARNINGS.md"
+                if learnings_file.is_file():
+                    learnings_txt = learnings_file.read_text(encoding="utf-8")
+                    self.assertNotIn(rejected_rule, learnings_txt)
+                    self.assertNotIn("替代后的技术摘要规则", learnings_txt)
+                    self.assertNotIn("r_b3b_active", learnings_txt)
+                self.assertEqual(
+                    store.db.execute("SELECT status FROM feedback_learned_rules WHERE id='r_b3b_active'").fetchone()[0],
+                    "revoked",
+                )
+            finally:
+                store.db.close()
+
+    def test_r6_nb1_consolidator_and_archive_never_touch_markdown_when_rule_revoked_before_tx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19902)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734950000.0
+                mem = MoMoMemory(data)
+                sig_a = chat_feedback.rule_signature("LEARNINGS.md", "方案先给风险清单")
+                sig_b = chat_feedback.rule_signature("PROACTIVE_PREFERENCES.md", "低优推送延迟到晚间")
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES('r_nb1_a', ?, '方案先给风险清单', 'LEARNINGS.md', 'thumb', 'revoked',
+                                    '来自赞成', '', 2, 2, ?, 0, 40, 'risk-list', 'positive', ?, ?)""",
+                        (sig_a, now - 10, now - 10, now - 10),
+                    )
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               bucket_topic, bucket_direction, created_at, updated_at
+                           ) VALUES('r_nb1_b', ?, '低优推送延迟到晚间', 'PROACTIVE_PREFERENCES.md', 'decision', 'active',
+                                    '来自反馈', '', 2, 2, ?, 0, 40, 'evening-digest', 'negative', ?, ?)""",
+                        (sig_b, now - 60 * 86400, now - 60 * 86400, now - 60 * 86400),
+                    )
+                chat_feedback._upsert_rule_in_markdown(
+                    data, target_file="LEARNINGS.md", rule_id="r_nb1_keep", rule_text="保留原内容", source_tag="来自反馈"
+                )
+                chat_feedback._upsert_rule_in_markdown(
+                    data,
+                    target_file="PROACTIVE_PREFERENCES.md",
+                    rule_id="r_nb1_b",
+                    rule_text="低优推送延迟到晚间",
+                    source_tag="来自反馈",
+                )
+                learnings_before = (mem.memories_dir / "LEARNINGS.md").read_text(encoding="utf-8")
+                prefs_before = (mem.memories_dir / "PROACTIVE_PREFERENCES.md").read_text(encoding="utf-8")
+
+                bucket = chat_feedback.AggregatedBucket(
+                    key="chat:thumb:positive:risk-list",
+                    source="chat",
+                    category="thumb",
+                    topic="risk-list",
+                    disposition="positive",
+                    direction="positive",
+                    priority_tier=40,
+                    hit_count=2,
+                    distinct_days=2,
+                    decayed_score=2.0,
+                    promotion_eligible=True,
+                    observing_only=False,
+                    instance_decline=False,
+                    has_explicit_reason=False,
+                    latest_ts=now,
+                    evidence_map={"ev1": "2026-12-16", "ev2": "2026-12-17"},
+                )
+                report = chat_feedback.AggregationReport(
+                    now_ts=now,
+                    since_ts=now - 86400.0,
+                    through_seq=2,
+                    total_signals=2,
+                    undistilled_effective_count=2,
+                    promotion_candidates=[bucket],
+                    observing_items=[],
+                    instance_declines=[],
+                    repeated_decline_topics=[],
+                    auxiliary_signals=[],
+                )
+
+                # 1. _apply_strengthen_rule / _apply_weaken_rule / _apply_supersede_rule on already-revoked rule
+                # must NOT touch disk Markdown at all.
+                with patch.object(MoMoMemory, "read_modify_write_notebook", wraps=mem.read_modify_write_notebook) as spy:
+                    stats = chat_feedback.FeedbackConsolidator()._apply_operations(
+                        data,
+                        operations=[
+                            {"op": "strengthen_rule", "bucket_key": bucket.key, "rule_id": "r_nb1_a"},
+                            {"op": "weaken_rule", "bucket_key": bucket.key, "rule_id": "r_nb1_a"},
+                            {
+                                "op": "supersede_rule",
+                                "bucket_key": bucket.key,
+                                "old_rule_id": "r_nb1_a",
+                                "rule_text": "绝不应写入磁盘的替换规则",
+                                "target_file": "LEARNINGS.md",
+                            },
+                        ],
+                        report=report,
+                        now_ts=now,
+                    )
+                    self.assertEqual(spy.call_count, 0)
+                self.assertEqual(stats["rules_updated"], 0)
+                self.assertEqual(stats["skipped_guardrail"], 3)
+                self.assertEqual((mem.memories_dir / "LEARNINGS.md").read_text(encoding="utf-8"), learnings_before)
+
+                # 2. archive_stale_rules: if rule becomes revoked right before per-row BEGIN IMMEDIATE,
+                # it must NOT touch disk Markdown!
+                import chat_feedback_store
+
+                real_immediate = chat_feedback_store._immediate_tx
+                revoked_once = {"done": False}
+
+                def _revoke_before_tx(conn):
+                    if not revoked_once["done"]:
+                        revoked_once["done"] = True
+                        with store.db:
+                            store.db.execute(
+                                "UPDATE feedback_learned_rules SET status='revoked', updated_at=? WHERE id='r_nb1_b'",
+                                (now,),
+                            )
+                    return real_immediate(conn)
+
+                with (
+                    patch.object(chat_feedback_store, "_immediate_tx", side_effect=_revoke_before_tx),
+                    patch.object(MoMoMemory, "read_modify_write_notebook", wraps=mem.read_modify_write_notebook) as spy2,
+                ):
+                    archived_cnt = chat_feedback.archive_stale_rules(data, now_ts=now)
+                    self.assertEqual(spy2.call_count, 0)
+                self.assertEqual(archived_cnt, 0)
+                self.assertEqual((mem.memories_dir / "PROACTIVE_PREFERENCES.md").read_text(encoding="utf-8"), prefs_before)
+            finally:
+                store.db.close()
+
+    def test_r6_nb2_user_md_lock_acquired_before_sqlite_begin_immediate(self) -> None:
+        import fcntl
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            momo_agent.initialize(data, 19903)
+            store = ProductStore(data / "runtime" / "conversation.sqlite", {"assistant_id": "asst-1", "instance_id": "inst-1"})
+            try:
+                now = 1734960000.0
+                sig = chat_feedback.rule_signature("USER.md", "偏好简洁中文汇报")
+                with store.db:
+                    store.db.execute(
+                        """INSERT INTO feedback_learned_rules(
+                               id, signature, rule_text, target_file, category, status, source_tag, evidence_quote,
+                               hit_count, distinct_days, last_evidenced_at, user_edited, source_priority,
+                               created_at, updated_at
+                           ) VALUES('r_nb2_user', ?, '偏好简洁中文汇报', 'USER.md', 'thumb', 'active',
+                                    '来自赞成', '', 2, 2, ?, 0, 40, ?, ?)""",
+                        (sig, now, now, now),
+                    )
+                ok_seed, _, err_seed = chat_feedback._upsert_rule_in_markdown_detailed(
+                    data,
+                    target_file="USER.md",
+                    rule_id="r_nb2_user",
+                    rule_text="偏好简洁中文汇报",
+                    source_tag="来自赞成",
+                )
+                self.assertTrue(ok_seed, err_seed)
+
+                # Hold ONLY USER.md.lock externally: edit_learned_preference must wait on USER.md.lock
+                # BEFORE entering SQLite BEGIN IMMEDIATE (so foreground SQLite write succeeds immediately).
+                user_lock_path = MoMoMemory(data).memories_dir / "USER.md.lock"
+                user_lock_path.parent.mkdir(parents=True, exist_ok=True)
+                held_fd = os.open(user_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(held_fd, fcntl.LOCK_EX)
+                worker_done = threading.Event()
+                worker_err: list[BaseException] = []
+
+                def _run_edit() -> None:
+                    try:
+                        chat_feedback.edit_learned_preference(data, "r_nb2_user", "偏好极简结论先行汇报", now_ts=now + 1)
+                    except BaseException as exc:  # pragma: no cover
+                        worker_err.append(exc)
+                    finally:
+                        worker_done.set()
+
+                t = threading.Thread(target=_run_edit, daemon=True)
+                t.start()
+                time.sleep(0.08)
+                self.assertFalse(worker_done.is_set(), "Worker must wait on USER.md.lock before BEGIN IMMEDIATE")
+                try:
+                    fg = sqlite3.connect(data / "runtime" / "conversation.sqlite", timeout=0.05)
+                    try:
+                        fg.isolation_level = None
+                        fg.execute("BEGIN IMMEDIATE")
+                        fg.execute("ROLLBACK")
+                    finally:
+                        fg.close()
+                finally:
+                    os.close(held_fd)
+                self.assertTrue(worker_done.wait(timeout=3.0))
+                self.assertEqual(worker_err, [])
+                self.assertEqual(
+                    store.db.execute("SELECT rule_text FROM feedback_learned_rules WHERE id='r_nb2_user'").fetchone()[0],
+                    "偏好极简结论先行汇报",
+                )
+                user_md = (MoMoMemory(data).memories_dir / "USER.md").read_text(encoding="utf-8")
+                self.assertIn("偏好极简结论先行汇报", user_md)
+            finally:
+                store.db.close()
+
+    def test_r6_nb3_ordered_sublist_inline_fence_parity_with_marked_js(self) -> None:
+        import json as _json
+        import subprocess
+        import momo_choices_parser
+
+        marked_path = ROOT / "Apps/iPhoneApp/Features/Assistant/Rendering/Web/vendor/marked.js"
+        cases = [
+            (
+                "ordered_sublist_4sp_inline",
+                '10. outer\n    - ```momo-choices\n      {"options":["立即执行"]}\n      ```',
+                1,
+            ),
+            (
+                "ordered_sublist_7sp_boundary_valid",
+                '10. outer\n       - ```momo-choices\n         {"options":["立即执行"]}\n         ```',
+                1,
+            ),
+            (
+                "ordered_sublist_8sp_indented_code_invalid",
+                '10. outer\n        - ```momo-choices\n          {"options":["立即执行"]}\n          ```',
+                0,
+            ),
+            (
+                "ordered_sublist_inside_blockquote",
+                '> 10. outer\n>     - ```momo-choices\n>       {"options":["立即执行"]}\n>       ```',
+                1,
+            ),
+            (
+                "ordered_sublist_nested_blockquote",
+                '10. outer\n    > ```momo-choices\n    > {"options":["立即执行"]}\n    > ```',
+                1,
+            ),
+            (
+                "ordered_sublist_3sp_after_marker_valid",
+                '10. outer\n    -   ```momo-choices\n        {"options":["立即执行"]}\n        ```',
+                1,
+            ),
+            (
+                "ordered_sublist_5sp_after_marker_invalid",
+                '10. outer\n    -     ```momo-choices\n          {"options":["立即执行"]}\n          ```',
+                0,
+            ),
+            (
+                "ordered_sublist_tab_indent_valid",
+                '10. outer\n\t- ```momo-choices\n\t  {"options":["立即执行"]}\n\t  ```',
+                1,
+            ),
+        ]
+        node_script = (
+            "const fs = require('fs'); const vm = require('vm');"
+            "const src = fs.readFileSync(process.argv[1], 'utf8');"
+            "const mod = { exports: {} };"
+            "vm.runInNewContext(src, { module: mod, exports: mod.exports, window: {}, globalThis: {} });"
+            "const marked = mod.exports.marked || mod.exports;"
+            "const inputs = JSON.parse(fs.readFileSync(0, 'utf8'));"
+            "process.stdout.write(JSON.stringify(inputs.map(s => (marked.parse(s).match(/language-momo-choices/g) || []).length)));"
+        )
+        proc = subprocess.run(
+            ["node", "-e", node_script, str(marked_path)],
+            input=_json.dumps([md for _name, md, _exp in cases]),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        marked_counts = _json.loads(proc.stdout)
+        for (name, md, expected), marked_cnt in zip(cases, marked_counts):
+            py_cnt = len(momo_choices_parser.extract_momo_choices_blocks(md))
+            self.assertEqual(marked_cnt, expected, f"marked.js expectation drift on {name}")
+            self.assertEqual(py_cnt, marked_cnt, f"Python/marked.js mismatch on {name}: py={py_cnt} marked={marked_cnt}")
+
 
 if __name__ == "__main__":
     unittest.main()

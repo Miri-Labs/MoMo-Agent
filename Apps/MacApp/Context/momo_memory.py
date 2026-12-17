@@ -425,6 +425,13 @@ class MoMoMemoryStore:
             "note": "Saved." if changed else "Already up to date.",
         }
 
+    @contextmanager
+    def user_md_lock(self):
+        """Acquire `USER.md.lock` (reentrant on the same thread) before dual-store SQLite+USER.md writes."""
+        path = self._path_for("user")
+        with _file_lock(path.with_suffix(path.suffix + ".lock")):
+            yield
+
     def _mutate(self, target: str, mutate) -> dict[str, Any]:
         path = self._path_for(target)
         with _file_lock(path.with_suffix(path.suffix + ".lock")):
@@ -1129,6 +1136,12 @@ class MoMoMemory:
     def notebook_lock(self):
         """Acquire `.notebooks.lock` (reentrant on the same thread) before dual-store SQLite+Markdown writes."""
         with _file_lock(self.memories_dir / ".notebooks.lock"):
+            yield
+
+    @contextmanager
+    def user_md_lock(self):
+        """Acquire `USER.md.lock` (reentrant on the same thread); always nest inside `notebook_lock()`."""
+        with _file_lock(self.memories_dir / "USER.md.lock"):
             yield
 
     @_notebook_mutation

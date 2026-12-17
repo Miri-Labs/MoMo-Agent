@@ -1295,12 +1295,32 @@ def _find_list_learned_preferences_read_only_violations(
     return violations
 
 
+def _parse_js_int_literal(raw: str) -> int | None:
+    token = raw.strip().replace("_", "")
+    if not token:
+        return None
+    if not re.fullmatch(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", token):
+        return None
+    try:
+        val = float(token)
+    except ValueError:
+        return None
+    if not val.is_integer():
+        return None
+    return int(val)
+
+
 def _find_proactive_preferences_budget_violations(
     sources_py: str,
     store_py: str,
     agy_gw_py: str,
+    sa_sessions_ts: str | None = None,
+    sa_index_js: str | None = None,
+    life_pulse_py: str | None = None,
+    memory_review_py: str | None = None,
+    morning_briefing_py: str | None = None,
 ) -> list[str]:
-    """AST-verify PROACTIVE_PREFERENCES.md read & write hot budgets share PROACTIVE_PREFERENCES_HOT_MAX_CHARS == 5000."""
+    """AST/code-verify PROACTIVE_PREFERENCES.md read/write/prompt hot budgets align on PROACTIVE_PREFERENCES_HOT_MAX_CHARS == 5000."""
     expected_budget = 5000
     violations: list[str] = []
 
@@ -1413,6 +1433,150 @@ def _find_proactive_preferences_budget_violations(
             if not matched_pref_spec:
                 violations.append(
                     "backends/agy/gateway.py: core_specs missing PROACTIVE_PREFERENCES.md entry in _read_memory_snapshot_parts"
+                )
+
+    for label, js_src in (
+        ("Vendor/SuperAgent/src/app/sessions.ts", sa_sessions_ts),
+        ("Vendor/SuperAgent/lib/index.js", sa_index_js),
+    ):
+        if js_src is None:
+            continue
+        cleaned = _strip_js_comments(js_src)
+        matches = list(
+            re.finditer(
+                r"""\breadMd\s*\(\s*['"]PROACTIVE_PREFERENCES\.md['"]\s*,\s*([^)]+)\)""",
+                cleaned,
+            )
+        )
+        if not matches:
+            violations.append(
+                f"{label}: missing readMd('PROACTIVE_PREFERENCES.md', {expected_budget}) call"
+            )
+        else:
+            for m in matches:
+                parsed_num = _parse_js_int_literal(m.group(1))
+                if parsed_num != expected_budget:
+                    violations.append(
+                        f"{label}: readMd('PROACTIVE_PREFERENCES.md', ...) budget must be {expected_budget}, got {m.group(1).strip()!r}"
+                    )
+
+    if life_pulse_py is not None:
+        try:
+            lp_tree = ast.parse(life_pulse_py, filename="life_pulse.py")
+        except SyntaxError as exc:
+            violations.append(f"life_pulse.py syntax error: {exc}")
+            lp_tree = None
+        if lp_tree is not None:
+            lp_imported = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module in ("chat_feedback", "chat_feedback_sources")
+                and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+                for n in ast.walk(lp_tree)
+            )
+            if not lp_imported:
+                violations.append(
+                    "life_pulse.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback_sources"
+                )
+            read_fn = _find_func_ast(lp_tree, "_read_proactive_preferences")
+            if read_fn is None:
+                violations.append("life_pulse.py: missing _read_proactive_preferences")
+            else:
+                uses_shared_slice = False
+                for sub in ast.walk(read_fn):
+                    if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Slice):
+                        upper = sub.slice.upper
+                        if isinstance(upper, ast.Name) and upper.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS":
+                            uses_shared_slice = True
+                        elif upper is not None and _eval_int_ast(upper) is not None:
+                            violations.append(
+                                f"life_pulse.py: _read_proactive_preferences must not hardcode slice [: {_eval_int_ast(upper)}]"
+                            )
+                if not uses_shared_slice:
+                    violations.append(
+                        "life_pulse.py: _read_proactive_preferences must slice using PROACTIVE_PREFERENCES_HOT_MAX_CHARS (5000)"
+                    )
+
+    if memory_review_py is not None:
+        try:
+            mr_tree = ast.parse(memory_review_py, filename="memory_review.py")
+        except SyntaxError as exc:
+            violations.append(f"memory_review.py syntax error: {exc}")
+            mr_tree = None
+        if mr_tree is not None:
+            dream_val: ast.AST | None = None
+            for node in mr_tree.body:
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "DREAM_INSTRUCTION" for t in node.targets
+                ):
+                    dream_val = node.value
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and isinstance(node.target, ast.Name)
+                    and node.target.id == "DREAM_INSTRUCTION"
+                    and node.value is not None
+                ):
+                    dream_val = node.value
+            if dream_val is None:
+                violations.append("memory_review.py: missing DREAM_INSTRUCTION")
+            else:
+                rendered = ""
+                if isinstance(dream_val, ast.Constant) and isinstance(dream_val.value, str):
+                    rendered = dream_val.value
+                elif isinstance(dream_val, ast.JoinedStr):
+                    parts: list[str] = []
+                    for part in dream_val.values:
+                        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                            parts.append(part.value)
+                        elif isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name):
+                            if part.value.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS":
+                                parts.append(str(expected_budget if budget_val is None else budget_val))
+                            elif part.value.id == "LEARNINGS_HOT_MAX_CHARS":
+                                parts.append("1200")
+                            else:
+                                parts.append(f"{{{part.value.id}}}")
+                    rendered = "".join(parts)
+                m_dream = re.search(r"PROACTIVE_PREFERENCES\.md[^。\n]{0,16}?(\d+)\s*字内", rendered)
+                if m_dream is None:
+                    violations.append(
+                        f"memory_review.py: DREAM_INSTRUCTION must state PROACTIVE_PREFERENCES.md {expected_budget} 字内 budget"
+                    )
+                elif int(m_dream.group(1)) != expected_budget:
+                    violations.append(
+                        f"memory_review.py: DREAM_INSTRUCTION PROACTIVE_PREFERENCES.md budget must be {expected_budget}, got {m_dream.group(1)}"
+                    )
+
+    if morning_briefing_py is not None:
+        try:
+            mb_tree = ast.parse(morning_briefing_py, filename="morning_briefing.py")
+        except SyntaxError as exc:
+            violations.append(f"morning_briefing.py syntax error: {exc}")
+            mb_tree = None
+        if mb_tree is not None:
+            mb_imported = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module in ("chat_feedback", "chat_feedback_sources")
+                and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+                for n in ast.walk(mb_tree)
+            )
+            if not mb_imported:
+                violations.append(
+                    "morning_briefing.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback_sources"
+                )
+            matched_assign = False
+            for sub in ast.walk(mb_tree):
+                if isinstance(sub, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "proactive_prefs" for t in sub.targets
+                ):
+                    if isinstance(sub.value, ast.Subscript) and isinstance(sub.value.slice, ast.Slice):
+                        matched_assign = True
+                        upper = sub.value.slice.upper
+                        if not (isinstance(upper, ast.Name) and upper.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS"):
+                            violations.append(
+                                "morning_briefing.py: proactive_prefs slice must use PROACTIVE_PREFERENCES_HOT_MAX_CHARS (5000), not a hardcoded literal"
+                            )
+            if not matched_assign:
+                violations.append(
+                    "morning_briefing.py: missing proactive_prefs slice referencing PROACTIVE_PREFERENCES_HOT_MAX_CHARS"
                 )
 
     return violations
@@ -4272,10 +4436,18 @@ def main() -> int:
         chat_feedback_py,
     ):
         FAILURES.append(f"Learned preferences read-only / single-writer invariant: {violation}")
+    life_pulse_py = read("Apps/MacApp/Context/life_pulse.py")
+    memory_review_py = read("Apps/MacApp/Context/memory_review.py")
+    morning_briefing_py = read("Apps/MacApp/Context/morning_briefing.py")
     for violation in _find_proactive_preferences_budget_violations(
         chat_feedback_sources_py,
         chat_feedback_store_py,
         agy_gw_py,
+        sa_sessions_ts=sa_sessions_ts,
+        sa_index_js=sa_index_js,
+        life_pulse_py=life_pulse_py,
+        memory_review_py=memory_review_py,
+        morning_briefing_py=morning_briefing_py,
     ):
         FAILURES.append(f"PROACTIVE_PREFERENCES.md budget parity: {violation}")
 

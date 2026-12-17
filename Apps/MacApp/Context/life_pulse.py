@@ -20,6 +20,7 @@ _RUNTIME_DIR = str(Path(__file__).resolve().parents[1] / "Runtime")
 if _RUNTIME_DIR not in sys.path:
     sys.path.insert(0, _RUNTIME_DIR)
 
+from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS
 from context_store import canonical, digest
 from momo_choices_parser import (
     contains_action_confirm_marker,
@@ -879,7 +880,7 @@ def _read_proactive_preferences(data_dir) -> str:
             except OSError:
                 continue
             if text:
-                return text[:3000]
+                return text[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]
     return ""
 
 

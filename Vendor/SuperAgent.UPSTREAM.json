@@ -171,7 +171,7 @@
     {
       "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/index.js",
       "reason": "Hot-inject LEARNINGS.md active rules (<=1200 chars, excluding cold archive/observing sections) inside tail systemPrompt.context('momo-memory') without touching surface-0 prefix cache, align PROACTIVE_PREFERENCES.md read budget to 5000 chars, exclude LEARNINGS.md from Top-80 vault index duplication, and fix memories directory fallback order to prefer memories -> profile/memories -> hermes/memories.",
-      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files, and tsdown build updating lib/index.js)."
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1267 passed / 1 opt-in skipped, and tsdown build updating lib/index.js)."
     }
   ]
 }

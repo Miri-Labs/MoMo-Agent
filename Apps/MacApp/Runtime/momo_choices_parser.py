@@ -105,7 +105,6 @@ def sanitize_prompt_grant_text(text: str | None) -> str:
 
 # ── CommonMark Line-Level Fenced Code Block Scanner ───────────────────────────
 
-_MD_CONTAINER_MARKERS_RE = re.compile(r"^(?:[ ]{0,3}(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*")
 _MD_ANY_CONTAINER_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*[ \t]*")
 _MD_LIST_MARKER_RE = re.compile(r"^([-*+]|\d{1,9}[.)])([ \t]+|$)")
 _OPENING_FENCE_RE = re.compile(r"^(`{3,}|~{3,})[ \t]*(.*)$")
@@ -205,6 +204,68 @@ def strip_blockquote_depth(line: str, depth: int) -> tuple[bool, str]:
     return True, rest
 
 
+def _leading_ws_from_col(text: str, start_col: int) -> tuple[int, int, str]:
+    """Advance over leading spaces/tabs from `start_col`; return `(ws_chars, end_col, rest)`."""
+    col = start_col
+    idx = 0
+    n = len(text)
+    while idx < n and text[idx] in (" ", "\t"):
+        if text[idx] == "\t":
+            col += 4 - (col % 4)
+        else:
+            col += 1
+        idx += 1
+    return idx, col, text[idx:]
+
+
+def _strip_strict_containers(line: str, base_indent_cols: int = 0) -> tuple[str, int, str, int]:
+    """Strip CommonMark blockquote/list containers honoring `base_indent_cols` from enclosing list items.
+
+    Returns `(prefix, content_col, rest, allowed_base_col)` where a fenced opener is valid iff
+    `content_col <= allowed_base_col + 3`.
+    """
+    _bq_depth, bq_prefix, _after_bq = _strip_all_blockquotes(line)
+    pos = len(bq_prefix)
+    rel_col = 0
+    allowed_base = max(0, int(base_indent_cols))
+    n = len(line)
+    while pos < n:
+        ws_chars, ws_end_col, rest = _leading_ws_from_col(line[pos:], rel_col)
+        if ws_end_col > allowed_base + 3:
+            return line[:pos], ws_end_col, rest, allowed_base
+        if rest.startswith(">"):
+            pos += ws_chars + 1
+            gt_end_col = ws_end_col + 1
+            if pos < n and line[pos] == " ":
+                pos += 1
+                rel_col = 0
+            elif pos < n and line[pos] == "\t":
+                tab_stop = gt_end_col + (4 - (gt_end_col % 4))
+                pos += 1
+                rel_col = max(0, tab_stop - gt_end_col - 1)
+            else:
+                rel_col = 0
+            allowed_base = 0
+            continue
+        m_list = _MD_LIST_MARKER_RE.match(rest)
+        if m_list and m_list.group(2):
+            marker = m_list.group(1)
+            sep = m_list.group(2)
+            marker_end_col = ws_end_col + len(marker)
+            sep_end_col = _visual_column_advance(sep, marker_end_col)
+            sep_width = sep_end_col - marker_end_col
+            if sep_width >= 5:
+                # CommonMark: >=5 columns after list marker is an indented code block inside the item.
+                prefix_end = pos + ws_chars + len(marker) + 1
+                return line[:prefix_end], sep_end_col, rest[m_list.end() :], marker_end_col + 1
+            pos += ws_chars + m_list.end()
+            rel_col = sep_end_col
+            allowed_base = sep_end_col
+            continue
+        return line[:pos], ws_end_col, rest, allowed_base
+    return line[:pos], rel_col, "", allowed_base
+
+
 def match_fence_opener(
     line: str,
     *,
@@ -215,37 +276,24 @@ def match_fence_opener(
 
     Returns `(prefix, fence_char, fence_len, info, raw_lang, decoded_lang, valid_non_choice_indent)`.
     - In strict mode (`allow_any_indent_for_choice=False`, aligned with `marked.js`), any fence requires
-      `indent_cols <= base_indent_cols + 3` after valid container markers (`>`, list markers). Top-level
+      `indent_cols <= allowed_base_col + 3` after valid container markers (`>`, list markers). Top-level
       lines indented by 4+ spaces or a leading tab are indented code blocks and never open a fence, while
-      fences inside active list items inherit the list item's `base_indent_cols`.
+      nested sub-lists, blockquotes, and fences inside active list items inherit `base_indent_cols`.
     - In defense-in-depth sanitizer mode (`allow_any_indent_for_choice=True`), `momo-choices` openers
       also match at arbitrary indentation.
     """
-    m_strict = _MD_CONTAINER_MARKERS_RE.match(line)
-    strict_prefix = m_strict.group(0) if m_strict else ""
-    effective_base = 0 if strict_prefix else max(0, int(base_indent_cols))
-    indent_cols, strict_rest = leading_indent_columns(line[len(strict_prefix) :])
+    strict_prefix, content_col, strict_rest, allowed_base = _strip_strict_containers(
+        line,
+        base_indent_cols=base_indent_cols,
+    )
     m_strict_open = _OPENING_FENCE_RE.match(strict_rest)
-    if m_strict_open and indent_cols <= effective_base + 3:
+    if m_strict_open and content_col <= allowed_base + 3:
         fence_str = m_strict_open.group(1)
         fence_char = fence_str[0]
         info = m_strict_open.group(2)
         if not (fence_char == "`" and "`" in info):
             raw_lang, decoded_lang = normalize_fence_lang(info)
             return strict_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, True
-
-    if base_indent_cols > 0:
-        bq_depth, bq_prefix, after_bq = _strip_all_blockquotes(line)
-        if bq_depth > 0:
-            bq_indent, bq_rest = leading_indent_columns(after_bq)
-            m_bq_open = _OPENING_FENCE_RE.match(bq_rest)
-            if m_bq_open and bq_indent <= int(base_indent_cols) + 3:
-                fence_str = m_bq_open.group(1)
-                fence_char = fence_str[0]
-                info = m_bq_open.group(2)
-                if not (fence_char == "`" and "`" in info):
-                    raw_lang, decoded_lang = normalize_fence_lang(info)
-                    return bq_prefix, fence_char, len(fence_str), info, raw_lang, decoded_lang, True
 
     if allow_any_indent_for_choice:
         m_any = _MD_ANY_CONTAINER_PREFIX_RE.match(line)
@@ -310,14 +358,20 @@ def scan_fenced_blocks(
             marker_end_col = scan_col + len(marker)
             if not sep or not after_marker.strip():
                 content_col = marker_end_col + 1
+                next_col_base = content_col
             else:
                 sep_end_col = _visual_column_advance(sep, marker_end_col)
                 # CommonMark: >4 spaces after list marker means indented code inside list, content col = marker + 1.
-                content_col = (marker_end_col + 1) if (sep_end_col - marker_end_col) >= 5 else sep_end_col
+                if (sep_end_col - marker_end_col) >= 5:
+                    content_col = marker_end_col + 1
+                    next_col_base = sep_end_col
+                else:
+                    content_col = sep_end_col
+                    next_col_base = content_col
             list_stack.append((line_bq, content_col))
             item_base_col = content_col
             sub_indent, sub_rest = leading_indent_columns(after_marker)
-            scan_col = content_col + sub_indent
+            scan_col = next_col_base + sub_indent
             scan_rest = sub_rest
 
         opened = match_fence_opener(
