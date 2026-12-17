@@ -227,6 +227,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         switch path {
         case "/momo/v1/conversation/messages": return "messages"
         case "/momo/v1/conversation/works": return "work-overview"
+        case "/momo/v1/scheduled-tasks": return "scheduled-tasks"
         case "/momo/v1/conversation/runs": return "runs"
         case "/momo/v1/conversation/read": return "read"
         case "/momo/v1/conversation/subscribe": return "conversation-events"
@@ -256,6 +257,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/device-telemetry": return "device-telemetry"
         case "/context/v1/keyboard-diag": return "keyboard-diag"
         default:
+            if path.hasPrefix("/momo/v1/scheduled-tasks/") { return "scheduled-tasks-action" }
             if path.hasPrefix("/momo/v1/briefing/reading/image/") { return "interest-reading-image" }
             if path.hasPrefix("/desktop/") {
                 return ["frame", "frames", "status"].contains(url?.lastPathComponent ?? "") ? "desktop-" + (url?.lastPathComponent ?? "") : "desktop-control"

@@ -1988,7 +1988,13 @@ struct DesktopChat: View {
                             Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                         }
 
-                        AgentActiveTasksSheet(store: model.taskStore, isPopover: true)
+                        AgentActiveTasksSheet(
+                            store: model.taskStore,
+                            isPopover: true,
+                            onPrefillChat: { prompt in
+                                model.taskStore?.prefillDraftAndFocus(prompt)
+                            }
+                        )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -2332,7 +2338,7 @@ private struct DesktopComposerHost: View {
             inputID: "desktop.message",
             sendID: "desktop.send",
             prompt: String(localized: "发消息给 MoMo"),
-            focusRequestToken: focusRequestToken,
+            focusRequestToken: focusRequestToken &+ store.composerFocusRevision,
             onPreviewAttachment: onPreviewAttachment,
             onError: onError
         ) {

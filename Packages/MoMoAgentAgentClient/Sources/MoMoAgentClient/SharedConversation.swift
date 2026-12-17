@@ -3,6 +3,7 @@ import Foundation
 public enum ConversationDomainResource: String, CaseIterable, Sendable {
     case illustrations
     case memories
+    case scheduledTasks = "scheduled_tasks"
     case summaries
     case today
     case transcripts
