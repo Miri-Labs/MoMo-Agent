@@ -414,9 +414,10 @@ class AgyGateway(SuperAgentGateway):
                 "`momo_read_notebook`、`momo_write_notebook`、`momo_move_notebook`、`momo_remove_notebook`、"
                 "`momo_update_core_memory`、`momo_relabel_speakers`、`momo_list_connector_activity`、"
                 "`momo_list_people_roster`、`momo_session_search`、`momo_phone_context`、`momo_recording_reference`、"
-                "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_pim_read`、`momo_pim_write`、"
+                "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_list_scheduled_tasks`、`momo_manage_scheduled_task`、"
+                "`momo_pim_read`、`momo_pim_write`、"
                 "`momo_web_search`、`momo_web_extract`），同时也具备完整的本机命令行能力（`gh`、`lark-cli`、`git`、`python3` 等）。\n"
-                "读写个人录音、录音引用（`momo_recording_reference`）、记忆活页、今日待办与 Apple 日历/提醒/备忘录时优先直接调用上述原生 MCP 工具。\n"
+                "读写个人录音、录音引用（`momo_recording_reference`）、记忆活页、今日待办、定时任务与 Apple 日历/提醒/备忘录时优先直接调用上述原生 MCP 工具。\n"
             )
         else:
             tool_section = (
@@ -2006,6 +2007,72 @@ class AgyGateway(SuperAgentGateway):
                 ),
             )
 
+    def _dispatch_scheduled_task(
+        self,
+        task: dict,
+        *,
+        slot_key: str,
+        work_id: str,
+        trigger_kind: str,
+    ) -> None:
+        """Run a scheduled task directly via `AgyWorkerRunner` with full MoMo Host MCP tools."""
+        import scheduled_tasks as scheduled_tasks_mod
+
+        now_iso = _iso_now()
+        prompt_text = scheduled_tasks_mod.build_scheduled_trigger_prompt(task, trigger_kind=trigger_kind)
+        thread_id = f"scheduled:{task['id']}:{slot_key}"
+        worktree_dir = self.dsh_work_dir / work_id
+        worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._active_workers[work_id] = {
+            "id": work_id,
+            "title": task["title"],
+            "thread_id": thread_id,
+            "source_id": "",
+            "scope": task["prompt"][:200],
+            "started_at": now_iso,
+        }
+        self._upsert_ticket(
+            {
+                "id": work_id,
+                "title": task["title"],
+                "state": "active",
+                "strength": "explicit",
+                "threads": [f"momo:{thread_id}"],
+                "createdAt": now_iso,
+                "updatedAt": now_iso,
+                "directory": str(worktree_dir),
+                "mandate": {"scope": task["prompt"]},
+            }
+        )
+        self._persist_proactive_state_on_loop()
+        self._notify_scheduled_tasks_changed()
+        self.publish_live_state()
+
+        task_id = task["id"]
+
+        def _on_settled(outcome: str, summary: str) -> None:
+            status_map = {"completed": "completed", "dropped": "skipped", "stopped": "cancelled"}
+            status = status_map.get(outcome, "failed")
+            with suppress(Exception):
+                self.scheduled_tasks.record_outcome(task_id, status=status, summary=summary)
+            self._notify_scheduled_tasks_changed()
+
+        self._track_task(
+            self._worker_tasks,
+            self._run_proactive_worker(
+                ticket_id=work_id,
+                title=task["title"],
+                scope=prompt_text,
+                context_text="",
+                source_id=None,
+                thread_id=thread_id,
+                now_iso=now_iso,
+                worktree_dir=worktree_dir,
+                channel_id=thread_id,
+                on_settled=_on_settled,
+            ),
+        )
+
     async def _run_proactive_worker(
         self,
         *,
@@ -2018,6 +2085,8 @@ class AgyGateway(SuperAgentGateway):
         now_iso: str,
         worktree_dir: Path,
         followup_queue: queue.Queue[tuple[int | None, str]] | None = None,
+        channel_id: str | None = None,
+        on_settled: Callable[[str, str], None] | None = None,
     ) -> None:
         stop_ev = threading.Event()
         self._active_stops[ticket_id] = stop_ev
@@ -2027,6 +2096,8 @@ class AgyGateway(SuperAgentGateway):
                 if stop_ev.is_set():
                     self._upsert_ticket_state(ticket_id, state="ended", outcome="stopped", summary="已停止")
                     self._persist_proactive_state_on_loop()
+                    if on_settled is not None:
+                        on_settled("stopped", "已停止")
                     self.publish_live_state()
                     return
 
@@ -2073,6 +2144,8 @@ class AgyGateway(SuperAgentGateway):
                 )
                 self._upsert_ticket_state(ticket_id, state="ended", outcome=outcome, summary=res.summary)
                 self._persist_proactive_state_on_loop()
+                if on_settled is not None:
+                    on_settled(outcome, res.summary)
                 if res.status == "completed" and res.reply_text:
                     # Omit delivery_cwd so SuperAgentGateway._collect_ticket_attachments uses
                     # allowed_roots=[workspace_root, work_root] + ticket["directory"] (worktree_dir).
@@ -2082,7 +2155,7 @@ class AgyGateway(SuperAgentGateway):
                             "kind": "reply",
                             "text": res.reply_text,
                             "ticket_id": ticket_id,
-                            "channel": {"id": f"proactive:{ticket_id}"},
+                            "channel": {"id": channel_id or f"proactive:{ticket_id}"},
                         }
                     )
                 else:
@@ -2092,6 +2165,8 @@ class AgyGateway(SuperAgentGateway):
             with suppress(Exception):
                 self._upsert_ticket_state(ticket_id, state="ended", outcome="stopped", summary="已停止")
                 self._persist_proactive_state_on_loop()
+                if on_settled is not None:
+                    on_settled("stopped", "已停止")
                 self.publish_live_state()
             raise
         except Exception as exc:
@@ -2099,6 +2174,8 @@ class AgyGateway(SuperAgentGateway):
             self._record_provider_issue(exc, provider="agy")
             self._upsert_ticket_state(ticket_id, state="ended", outcome="failed", summary=str(exc)[:200])
             self._persist_proactive_state_on_loop()
+            if on_settled is not None:
+                on_settled("failed", str(exc)[:200])
             self.publish_live_state()
         finally:
             self._active_stops.pop(ticket_id, None)

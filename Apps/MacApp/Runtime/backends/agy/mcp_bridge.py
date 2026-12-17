@@ -223,6 +223,14 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "momo_list_scheduled_tasks",
+        "description": "List user-defined recurring/one-shot scheduled MoMo tasks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
         "name": "momo_pim_read",
         "description": f"Read local Apple Calendar, Reminders, or Notes. Allowed ops: {', '.join(_PIM_READ_OPS)}.",
         "inputSchema": {
@@ -378,6 +386,39 @@ MOMO_MCP_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "momo_manage_scheduled_task",
+        "description": (
+            "Create, update, pause/resume (toggle), delete, or immediately run a user-defined scheduled MoMo task. "
+            "For update/toggle/delete/run, call momo_list_scheduled_tasks first to locate task_id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["create", "update", "toggle", "delete", "run"],
+                },
+                "task_id": {"type": "string", "description": "Required for update/toggle/delete/run."},
+                "title": {"type": "string", "description": "Short descriptive title (e.g. 每日承诺与思考复盘)."},
+                "prompt": {"type": "string", "description": "Full natural-language prompt executed on schedule with MoMo's full tools."},
+                "schedule_kind": {
+                    "type": "string",
+                    "enum": ["daily", "weekdays", "weekly", "once"],
+                    "default": "daily",
+                },
+                "time": {"type": "string", "description": "Local 24-hour HH:MM trigger time (e.g. 22:00)."},
+                "weekdays": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0, "maximum": 6},
+                    "description": "Required for schedule_kind='weekly' (0=Mon .. 6=Sun).",
+                },
+                "once_date": {"type": "string", "description": "YYYY-MM-DD, required for schedule_kind='once'."},
+                "enabled": {"type": "boolean", "default": True},
+            },
+            "required": ["op"],
+        },
+    },
+    {
         "name": "momo_pim_write",
         "description": f"Modify local Apple Calendar, Reminders, or Notes. Allowed ops: {', '.join(_PIM_WRITE_OPS)}.",
         "inputSchema": {
@@ -484,6 +525,50 @@ async def _execute_mcp_tool(
 
     if name == "momo_list_today_todos":
         return await gateway._run_today_todo_tool_op("list_today_todos", args)
+
+    if name == "momo_list_scheduled_tasks":
+        tasks = await asyncio.to_thread(gateway.scheduled_tasks.list_tasks)
+        return {"ok": True, "tasks": tasks}
+
+    if name == "momo_manage_scheduled_task":
+        import time as _time
+
+        op = str(args.get("op") or "").strip().lower()
+        if op == "create":
+            created = await asyncio.to_thread(
+                gateway.scheduled_tasks.create_task,
+                title=args.get("title", ""),
+                prompt=args.get("prompt", ""),
+                schedule_kind=args.get("schedule_kind") or "daily",
+                time_hhmm=args.get("time") or "22:00",
+                weekdays=args.get("weekdays"),
+                once_date=args.get("once_date"),
+                enabled=bool(args.get("enabled", True)),
+            )
+            gateway._notify_scheduled_tasks_changed()
+            return {"ok": True, "task": created}
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError(f"task_id is required for scheduled task op '{op}'")
+        if op == "update":
+            fields = {k: v for k, v in args.items() if k in ("title", "prompt", "schedule_kind", "time", "weekdays", "once_date", "enabled") and v is not None}
+            updated = await asyncio.to_thread(gateway.scheduled_tasks.update_task, task_id, fields)
+            gateway._notify_scheduled_tasks_changed()
+            return {"ok": True, "task": updated}
+        if op == "toggle":
+            enabled_arg = None if "enabled" not in args else bool(args["enabled"])
+            updated = await asyncio.to_thread(gateway.scheduled_tasks.toggle_task, task_id, enabled_arg)
+            gateway._notify_scheduled_tasks_changed()
+            return {"ok": True, "task": updated}
+        if op == "delete":
+            await asyncio.to_thread(gateway.scheduled_tasks.delete_task, task_id)
+            gateway._notify_scheduled_tasks_changed()
+            return {"ok": True, "deleted": task_id}
+        if op == "run":
+            task, slot_key, work_id = await asyncio.to_thread(gateway.scheduled_tasks.claim_manual_run, task_id)
+            gateway._dispatch_scheduled_task(task, slot_key=slot_key, work_id=work_id, trigger_kind="manual")
+            return {"ok": True, "run": {"run_id": work_id, "task_id": task_id, "state": "running", "started_at": _time.time()}}
+        raise ValueError(f"Unsupported scheduled task op: {op!r}")
 
     if name == "momo_manage_today_todo":
         op = str(args.get("op") or "").strip()

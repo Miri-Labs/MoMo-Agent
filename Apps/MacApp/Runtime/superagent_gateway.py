@@ -63,6 +63,7 @@ from provider_notice import (
     record_provider_issue,
 )
 from provider_quota import QuotaCache
+import scheduled_tasks as scheduled_tasks_mod
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
 from recording_triage import (
@@ -111,7 +112,7 @@ CAPABILITIES = dict(
 )
 
 ALLOWED_INVALIDATION_RESOURCES = frozenset(
-    {"illustrations", "memories", "summaries", "transcripts", "today", "voiceprints"}
+    {"illustrations", "memories", "scheduled_tasks", "summaries", "transcripts", "today", "voiceprints"}
 )
 
 # Outer gateway hang ceilings for Today's Interest Reading curation and cover backfill.
@@ -734,6 +735,7 @@ class SuperAgentGateway:
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
         self._quota_cache = QuotaCache()
+        self.scheduled_tasks = scheduled_tasks_mod.ScheduledTaskStore(self.data)
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
 
@@ -769,6 +771,12 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/weekly-wrapped/generate", self.handle_generate_weekly_wrapped)
         app.router.add_get("/momo/v1/weekly-wrapped/config", self.handle_get_weekly_wrapped_config)
         app.router.add_post("/momo/v1/weekly-wrapped/config", self.handle_post_weekly_wrapped_config)
+        app.router.add_get("/momo/v1/scheduled-tasks", self.handle_list_scheduled_tasks)
+        app.router.add_post("/momo/v1/scheduled-tasks", self.handle_create_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/toggle", self.handle_toggle_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/update", self.handle_update_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/delete", self.handle_delete_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/run", self.handle_run_scheduled_task)
         app.router.add_route("*", "/momo/v1/conversation{tail:.*}", self.handle_conversation)
         app.router.add_get("/momo/internal/superagent/triggers", self.handle_internal_triggers)
         app.router.add_get("/momo/internal/superagent/context", self.handle_internal_context)
@@ -836,6 +844,7 @@ class SuperAgentGateway:
         self.ingest_context_sources(force_flush=True)  # Recover committed sources once after downtime.
         self._tasks.append(asyncio.create_task(self._transcript_buffer_flush_loop()))
         self._tasks.append(asyncio.create_task(self._morning_briefings()))
+        self._tasks.append(asyncio.create_task(self._scheduled_tasks_loop()))
         self._deliver_pending_chat_failure_replies()
         if self.manage_dsh:
             self._tasks.append(asyncio.create_task(self.recording_triage.run(self._background_hold)))
@@ -3242,6 +3251,150 @@ class SuperAgentGateway:
                 "end": end_day,
                 "deliver": deliver,
             },
+            status=202,
+        )
+
+    # ── User-Defined Scheduled Tasks (/momo/v1/scheduled-tasks*) ────────────────
+
+    def _notify_scheduled_tasks_changed(self) -> None:
+        store = getattr(self, "store", None)
+        events = getattr(store, "events", None)
+        if events is not None:
+            events.publish_ephemeral("resource.changed", {"resource": "scheduled_tasks"})
+
+    async def _scheduled_tasks_loop(self) -> None:
+        while not self._stopping:
+            try:
+                if not self._background_hold():
+                    due = await asyncio.to_thread(self.scheduled_tasks.claim_due_tasks)
+                    for task, slot_key, work_id in due:
+                        if self._stopping:
+                            break
+                        self._dispatch_scheduled_task(
+                            task,
+                            slot_key=slot_key,
+                            work_id=work_id,
+                            trigger_kind="scheduled",
+                        )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log.warning("Scheduled tasks dispatch tick failed: %s", type(exc).__name__)
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                return
+
+    def _dispatch_scheduled_task(
+        self,
+        task: dict,
+        *,
+        slot_key: str,
+        work_id: str,
+        trigger_kind: str,
+    ) -> None:
+        """Dispatch a scheduled task into MoMo's real Agent runtime (DSH explicit trigger; overridden by AgyGateway)."""
+        prompt_text = scheduled_tasks_mod.build_scheduled_trigger_prompt(task, trigger_kind=trigger_kind)
+        thread_id = f"scheduled:{task['id']}:{slot_key}"
+        self.bridge.enqueue_trigger(
+            trigger_id=f"momo:sched:{work_id}",
+            kind="scheduled_task",
+            thread_id=thread_id,
+            message_id=f"sched-{work_id}",
+            actor_id="owner",
+            actor_name="User",
+            addressed=True,
+            human=True,
+            observed=False,
+            text=prompt_text,
+            title=task["title"],
+        )
+        self._notify_scheduled_tasks_changed()
+        self.publish_live_state()
+
+    async def handle_list_scheduled_tasks(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        tasks = await asyncio.to_thread(self.scheduled_tasks.list_tasks)
+        return web.json_response({"tasks": tasks})
+
+    async def handle_create_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            created = await asyncio.to_thread(
+                self.scheduled_tasks.create_task,
+                title=body.get("title", ""),
+                prompt=body.get("prompt", ""),
+                schedule_kind=body.get("schedule_kind", "daily"),
+                time_hhmm=body.get("time", "22:00"),
+                weekdays=body.get("weekdays"),
+                once_date=body.get("once_date"),
+                enabled=bool(body.get("enabled", True)),
+            )
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": created}, status=201)
+
+    async def handle_toggle_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        enabled_arg: bool | None = None
+        if request.can_read_body:
+            with suppress(Exception):
+                parsed = await request.json()
+                if isinstance(parsed, dict) and "enabled" in parsed and parsed["enabled"] is not None:
+                    enabled_arg = bool(parsed["enabled"])
+        try:
+            updated = await asyncio.to_thread(self.scheduled_tasks.toggle_task, task_id, enabled_arg)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": updated})
+
+    async def handle_update_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            updated = await asyncio.to_thread(self.scheduled_tasks.update_task, task_id, body)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": updated})
+
+    async def handle_delete_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            await asyncio.to_thread(self.scheduled_tasks.delete_task, task_id)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"ok": True, "deleted": task_id})
+
+    async def handle_run_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            task, slot_key, work_id = await asyncio.to_thread(self.scheduled_tasks.claim_manual_run, task_id)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._dispatch_scheduled_task(task, slot_key=slot_key, work_id=work_id, trigger_kind="manual")
+        return web.json_response(
+            {"ok": True, "run": {"run_id": work_id, "task_id": task_id, "state": "running", "started_at": time.time()}},
             status=202,
         )
 
@@ -5994,7 +6147,14 @@ class SuperAgentGateway:
             or basis_scope.get("stream") == "life_signals"
             or any(th.removeprefix("momo:").startswith(("signal:", "pulse:")) for th in threads)
         )
-        if is_transcript:
+        is_scheduled = (
+            (trig_row is not None and trig_row["kind"] == "scheduled_task")
+            or basis_scope.get("stream") == "scheduled_task"
+            or any(th.removeprefix("momo:").startswith("scheduled:") for th in threads)
+        )
+        if is_scheduled:
+            origin_kind, origin_label = "scheduled", "定时任务"
+        elif is_transcript:
             origin_kind, origin_label = "proactive_transcript", "录音主动派发"
         elif is_signal:
             origin_kind, origin_label = "proactive_signal", "生活信号派发"
@@ -8123,6 +8283,18 @@ class SuperAgentGateway:
         self._emit_run_stream(run_id, event)
         if not is_ack and not is_question and not intermediate:
             self._finish_run_stream(run_id, terminal_status)
+            clean_channel = channel_id.removeprefix("momo:")
+            if clean_channel.startswith("scheduled:"):
+                parts = clean_channel.split(":")
+                if len(parts) >= 2 and parts[1]:
+                    with suppress(Exception):
+                        self.scheduled_tasks.record_outcome(
+                            parts[1],
+                            status=terminal_status,
+                            summary=text[:200],
+                            now_ts=now,
+                        )
+                        self._notify_scheduled_tasks_changed()
         self.publish_live_state()
         return web.json_response({"status": "sent", "message_id": msg_id})
 

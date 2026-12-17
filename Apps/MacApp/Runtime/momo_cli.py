@@ -967,6 +967,83 @@ def _cmd_pulse_config(data: Path, args: argparse.Namespace) -> dict:
     }
 
 
+def _parse_bool_flag(raw) -> bool:
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _gateway_http_json(data: Path, method: str, path: str, body: dict | None = None, *, timeout: float = 20.0) -> dict:
+    """Single-seam loopback HTTP call to the live MoMo Gateway."""
+    conn = json.loads((data / "connection.json").read_text(encoding="utf-8"))
+    api_key = (data / "api-key").read_text(encoding="utf-8").strip()
+    url = f"{conn['base_url'].rstrip('/')}{path}"
+    payload = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method=method,
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_obj = json.loads(raw)
+            err_inner = err_obj.get("error")
+            msg = err_inner.get("message") if isinstance(err_inner, dict) else (err_inner or raw)
+        except ValueError:
+            msg = raw or str(exc)
+        raise ValueError(msg) from exc
+
+
+def _cmd_scheduled_tasks(data: Path, args: argparse.Namespace) -> dict:
+    act = str(args.action or "").strip().lower()
+    if act == "list":
+        return {"ok": True, **_gateway_http_json(data, "GET", "/momo/v1/scheduled-tasks")}
+    if act == "create":
+        body: dict = {
+            "title": getattr(args, "title", "") or "",
+            "prompt": getattr(args, "prompt", "") or "",
+            "schedule_kind": getattr(args, "schedule_kind", None) or "daily",
+            "time": getattr(args, "time", None) or "22:00",
+        }
+        if getattr(args, "weekdays", None) is not None:
+            body["weekdays"] = args.weekdays
+        if getattr(args, "once_date", None) is not None:
+            body["once_date"] = args.once_date
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        return {"ok": True, **_gateway_http_json(data, "POST", "/momo/v1/scheduled-tasks", body)}
+    task_id = str(getattr(args, "task_id", None) or "").strip()
+    if not task_id:
+        raise ValueError(f"--task-id is required for action={act}")
+    if act == "update":
+        body = {}
+        for attr in ("title", "prompt", "schedule_kind", "time", "weekdays", "once_date"):
+            val = getattr(args, attr, None)
+            if val is not None:
+                body[attr] = val
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        return {"ok": True, **_gateway_http_json(data, "POST", f"/momo/v1/scheduled-tasks/{task_id}/update", body)}
+    if act == "toggle":
+        body = {}
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        return {"ok": True, **_gateway_http_json(data, "POST", f"/momo/v1/scheduled-tasks/{task_id}/toggle", body)}
+    if act == "delete":
+        return _gateway_http_json(data, "POST", f"/momo/v1/scheduled-tasks/{task_id}/delete", {})
+    if act == "run":
+        return _gateway_http_json(data, "POST", f"/momo/v1/scheduled-tasks/{task_id}/run", {})
+    raise ValueError(f"Unknown scheduled-tasks action: {act}")
+
+
 def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
     import weekly_wrapped
 
@@ -1205,6 +1282,17 @@ def main() -> int:
     weekly_cmd.add_argument("--hour", type=int, default=None, help="Auto-delivery local hour (0..23)")
     weekly_cmd.add_argument("--minute", type=int, default=None, help="Auto-delivery local minute (0..59)")
 
+    sched_cmd = sub.add_parser("scheduled-tasks", help="List, create, update, toggle, delete, or trigger user-defined scheduled MoMo tasks", allow_abbrev=False)
+    sched_cmd.add_argument("action", choices=("list", "create", "update", "toggle", "delete", "run"))
+    sched_cmd.add_argument("--task-id", default=None, help="Task ID for update/toggle/delete/run")
+    sched_cmd.add_argument("--title", default=None, help="Short descriptive task title")
+    sched_cmd.add_argument("--prompt", default=None, help="Full natural-language prompt executed on schedule")
+    sched_cmd.add_argument("--schedule-kind", choices=("daily", "weekdays", "weekly", "once"), default=None)
+    sched_cmd.add_argument("--time", default=None, help="Local 24-hour trigger time HH:MM (e.g. 22:00)")
+    sched_cmd.add_argument("--weekdays", default=None, help="Comma-separated weekdays 0..6 (0=Mon..6=Sun) for weekly schedule")
+    sched_cmd.add_argument("--once-date", default=None, help="YYYY-MM-DD for schedule_kind=once")
+    sched_cmd.add_argument("--enabled", default=None, help="Enable or pause task (true|false)")
+
     args = parser.parse_args()
     data = args.data_dir.expanduser().resolve()
     if args.command in ("web-search", "web-extract"):
@@ -1237,6 +1325,7 @@ def main() -> int:
         "connectors": _cmd_connectors,
         "pulse-config": _cmd_pulse_config,
         "weekly-wrapped": _cmd_weekly_wrapped,
+        "scheduled-tasks": _cmd_scheduled_tasks,
     }
     try:
         output = handlers[args.command](data, args)
