@@ -2471,6 +2471,115 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
             self.assertEqual([it["id"] for it in loaded_after_v2["items"]], ["id_v2"])
             self.assertEqual(loaded_after_v2["items"][0]["image_file"], v2_cover_name)
 
+    def test_generate_interest_reading_raises_on_total_search_failure_without_locking_empty_or_clobbering_ready(self) -> None:
+        from unittest.mock import patch
+        import conversation_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mem_dir = base / "memories"
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            (mem_dir / "USER.md").write_text("# User\n\nBuilding local AI agents and climbing.\n", encoding="utf-8")
+            (base / "runtime").mkdir(parents=True, exist_ok=True)
+            conversation_store.ProductStore(base / "runtime/conversation.sqlite", {"assistant_id": "test"}).db.close()
+            store = ir.InterestReadingStore(base)
+            day = "2026-12-17"
+
+            def _fake_curator_all_search_fail(
+                data_dir, system_prompt, user_prompt, *, search_fn, extract_fn, discovered_urls, max_rounds=6, stop=None
+            ):
+                r1 = search_fn("local ai agents", 6)
+                r2 = search_fn("bouldering technique", 6)
+                self.assertFalse(r1.get("success"))
+                self.assertFalse(r2.get("success"))
+                return json.dumps({"related_reading": [], "notes": "all web searches failed"})
+
+            # 1. Fresh day with total web-search failure: must raise InterestReadingSearchError and NOT lock day as empty.
+            with patch.object(ir, "_run_llm_curator_loop", side_effect=_fake_curator_all_search_fail):
+                with self.assertRaises(ir.InterestReadingSearchError) as ctx:
+                    ir.generate_interest_reading(
+                        base,
+                        day=day,
+                        fill_covers=False,
+                        search_fn=lambda q, lim: {"success": False, "error": "ModuleNotFoundError: No module named 'plugins.web'"},
+                        extract_fn=lambda urls, clim: {"results": []},
+                    )
+            self.assertIn("plugins.web", str(ctx.exception))
+            self.assertFalse(store.has_edition_for_day(day))
+
+            # 2. Existing 'ready' edition must be preserved untouched if a manual refresh hits total search failure.
+            existing = store.save_edition(
+                day,
+                [
+                    {
+                        "id": "ir_existing_1",
+                        "day": day,
+                        "title": "Existing Verified Article",
+                        "source": "Example",
+                        "url": "https://example.org/existing-1",
+                        "hook": "Keep me on transient search outage",
+                        "reason": "Must not be clobbered",
+                    }
+                ],
+                status="ready",
+            )
+            self.assertEqual(existing["status"], "ready")
+            with patch.object(ir, "_run_llm_curator_loop", side_effect=_fake_curator_all_search_fail):
+                with self.assertRaises(ir.InterestReadingSearchError):
+                    ir.generate_interest_reading(
+                        base,
+                        day=day,
+                        fill_covers=False,
+                        search_fn=lambda q, lim: {"success": False, "error": "upstream search 503"},
+                        extract_fn=lambda urls, clim: {"results": []},
+                    )
+            after = store.load_edition(day=day, fallback_recent_days=0)
+            self.assertEqual(after["status"], "ready")
+            self.assertEqual([it["id"] for it in after["items"]], ["ir_existing_1"])
+
+            # 3. Genuine empty curation (at least one search returned candidates, curator picked 0) still saves status='empty'.
+            day_empty = "2026-12-18"
+
+            def _fake_curator_search_ok_zero_picked(
+                data_dir, system_prompt, user_prompt, *, search_fn, extract_fn, discovered_urls, max_rounds=6, stop=None
+            ):
+                r = search_fn("local ai agents", 6)
+                self.assertTrue(r.get("success"))
+                return json.dumps({"related_reading": [], "notes": "no high-signal match today"})
+
+            with patch.object(ir, "_run_llm_curator_loop", side_effect=_fake_curator_search_ok_zero_picked):
+                ed_empty = ir.generate_interest_reading(
+                    base,
+                    day=day_empty,
+                    fill_covers=False,
+                    search_fn=lambda q, lim: {
+                        "success": True,
+                        "data": {"web": [{"title": "Candidate", "url": "https://example.org/cand", "description": "d"}]},
+                    },
+                    extract_fn=lambda urls, clim: {"results": []},
+                )
+            self.assertEqual(ed_empty["status"], "empty")
+            self.assertTrue(store.has_edition_for_day(day_empty))
+
+    def test_host_web_search_logs_and_surfaces_primary_error_when_fallback_fails(self) -> None:
+        from unittest.mock import patch
+        import momo_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with patch.dict(sys.modules, {"tools.web_tools": None}), \
+                    patch.object(
+                        momo_cli,
+                        "_stdlib_duckduckgo_search",
+                        return_value={"success": False, "data": {"web": []}, "error": "No web results returned"},
+                    ), \
+                    self.assertLogs("momo.cli", level="WARNING") as captured:
+                res = momo_cli.run_host_web_search(base, "test query", limit=4)
+
+        self.assertFalse(res.get("success"))
+        self.assertIn("ModuleNotFoundError", str(res.get("error") or ""))
+        self.assertTrue(any("Host web search primary backend failed" in line for line in captured.output))
+
 
 if __name__ == "__main__":
     unittest.main()

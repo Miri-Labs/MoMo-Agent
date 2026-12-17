@@ -83,6 +83,53 @@ class BundledRuntimeTests(unittest.TestCase):
             self.assertEqual(phases, ["ready"])
             self.assertFalse((data / "runtime/superagent").exists())
 
+    def test_bundle_copy_sources_preserves_hermes_web_plugins_and_excludes_top_level_web(self):
+        bundle_spec = importlib.util.spec_from_file_location(
+            "bundle_mac_runtime", ROOT / "Scripts/bundle-mac-runtime.py"
+        )
+        bundle_mod = importlib.util.module_from_spec(bundle_spec)
+        bundle_spec.loader.exec_module(bundle_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "AgentRuntime"
+            stage.mkdir()
+            bundle_mod.copy_sources(stage)
+
+            hermes_root = stage / "Vendor/HermesAgent"
+            # plugins/web must be bundled so tools.web_tools + keyless search providers work offline.
+            self.assertTrue((hermes_root / "plugins/web/__init__.py").is_file())
+            self.assertTrue((hermes_root / "plugins/web/firecrawl/provider.py").is_file())
+            self.assertTrue((hermes_root / "plugins/web/parallel/provider.py").is_file())
+            self.assertTrue((hermes_root / "plugins/web/keyless_mcp.py").is_file())
+            # Top-level unused directories and excluded plugins must still be omitted.
+            self.assertFalse((hermes_root / "web").exists())
+            self.assertFalse((hermes_root / "tests").exists())
+            self.assertFalse((hermes_root / "scripts").exists())
+            self.assertFalse((hermes_root / "plugins/browser").exists())
+
+            # Importing tools.web_tools solely against the staged Vendor/HermesAgent must succeed.
+            import subprocess
+            import sys
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "from tools import web_tools; "
+                        "web_tools._ensure_web_plugins_loaded(); "
+                        "assert web_tools._keyless_backend(), 'expected keyless backend'"
+                    ),
+                    str(hermes_root),
+                ],
+                env={"PATH": "/usr/bin:/bin", "HOME": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(probe.returncode, 0, msg=f"stderr={probe.stderr}\nstdout={probe.stdout}")
+
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
