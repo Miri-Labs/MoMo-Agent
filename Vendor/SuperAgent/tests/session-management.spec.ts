@@ -925,3 +925,48 @@ it('delivers delayed second-retry failure after resume without reusing the first
     text: '重试成功，已交付验证结果。',
   })
 })
+
+it('auto-rotates main session on repeated max-tokens truncations and consecutive evaluation timeouts with cooldown protection', async () => {
+  const prevCooldown = process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS
+  process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS = '600000'
+  try {
+    const initialMaster = h.runtime.masterId
+    const masterAgent = h.agents.get(initialMaster)!
+    masterAgent.status = 'idle'
+
+    // 1. First max-tokens turn alone does NOT rotate immediately.
+    h.runtime.sessionManager.observeMasterTurnEnd(initialMaster, 'max-tokens')
+    expect(h.runtime.masterId).toBe(initialMaster)
+
+    // 2. Second consecutive max-tokens turn schedules and executes automatic recovery rotation when idle.
+    h.runtime.sessionManager.observeMasterTurnEnd(initialMaster, 'max-tokens')
+    await vi.waitFor(() => expect(h.runtime.masterId).not.toBe(initialMaster))
+    const rotatedMaster = h.runtime.masterId
+    expect(h.runtime.store.get(KV.runtime.masterId)).toBe(rotatedMaster)
+
+    // 3. Cooldown prevents immediate thrashing from consecutive timeout decisions inside the 10-minute window.
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(h.runtime.masterId).toBe(rotatedMaster)
+
+    // 4. With cooldown lowered to 0, two consecutive eval timeouts trigger recovery rotation cleanly.
+    process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS = '0'
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    h.runtime.sessionManager.observeDecision('unavailable', ['timeout'])
+    await vi.waitFor(() => expect(h.runtime.masterId).not.toBe(rotatedMaster))
+
+    // 5. Privacy-safe masterTelemetry reports structural fields without leaking user/assistant text.
+    const telemetry = h.runtime.sessionManager.masterTelemetry()
+    expect(telemetry).toMatchObject({
+      sessionId: h.runtime.masterId,
+      status: 'idle',
+      inboxPending: 0,
+      consecutiveMaxTokensTurns: 0,
+      compactionFailures: 0,
+    })
+  } finally {
+    if (prevCooldown === undefined) delete process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS
+    else process.env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS = prevCooldown
+  }
+})

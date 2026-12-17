@@ -19,6 +19,7 @@ const COMPACTION_MODEL_FALLBACK_CODES = new Set([
   'ACCOUNT_TOKEN_INVALID',
 ])
 const MAX_COMPACTION_OVERFLOW_TRIMS = 3
+const MIN_COMPACTION_RETRY_MAX_TOKENS = 16_384
 const COMPACTION_OMISSION_NOTE = '[Earlier conversation messages were omitted to fit the compaction model context window.]'
 const MIN_TRUNCATED_BLOCK_CHARS = 512
 
@@ -206,9 +207,10 @@ export function trimCompactionMessagesForOverflow(messages: readonly RequestMess
 }
 
 /**
- * Guards `purpose === 'compaction'` LLM stream calls against stale/removed previous models during model switches
- * and against context-window overflow when switching from a wider-window model to a narrower one.
- * Only intervenes when an attempt fails before emitting any output chunks.
+ * Guards `purpose === 'compaction'` LLM stream calls against stale/removed previous models during model switches,
+ * context-window overflow when switching from a wider-window model to a narrower one, and reasoning-model
+ * `max-tokens` / no-text exhaustion where thinking tokens consume the summary budget before emitting text.
+ * Buffers each attempt's stream chunks so failed or truncated attempts can be discarded and retried cleanly.
  */
 export function installCompactionModelFallback(
   ctx: Context,
@@ -224,33 +226,37 @@ export function installCompactionModelFallback(
       let currentStream: AsyncIterable<StreamChunk> = next()
       let switchedModel = false
       let overflowTrims = 0
+      let relaxedBudgetOnce = false
 
       while (true) {
-        let emittedOutput = false
-        let failedChunk: Extract<StreamChunk, { type: 'finish' }> | undefined
-        let failureCode = ''
+        const buffered: StreamChunk[] = []
+        let hasText = false
+        let finishChunk: Extract<StreamChunk, { type: 'finish' }> | undefined
 
         for await (const chunk of currentStream) {
-          if (chunk.type === 'finish') {
-            if (!emittedOutput && chunk.reason.kind === 'error') {
-              failedChunk = chunk
-              failureCode = String(chunk.reason.failure.code || '').trim().toUpperCase()
-              break
-            }
-            yield chunk
-            return
+          buffered.push(chunk)
+          if (chunk.type === 'text-delta' && chunk.text.trim().length > 0) {
+            hasText = true
+          } else if (chunk.type === 'finish') {
+            finishChunk = chunk
           }
-          emittedOutput = true
-          yield chunk
         }
 
-        if (!failedChunk) return
-        if (currentOptions.signal?.aborted) {
-          yield failedChunk
+        if (currentOptions.signal?.aborted || !finishChunk) {
+          for (const chunk of buffered) yield chunk
           return
         }
 
-        if (!switchedModel && COMPACTION_MODEL_FALLBACK_CODES.has(failureCode)) {
+        if (finishChunk.reason.kind === 'stop' && hasText) {
+          for (const chunk of buffered) yield chunk
+          return
+        }
+
+        const failureCode = finishChunk.reason.kind === 'error'
+          ? String(finishChunk.reason.failure.code || '').trim().toUpperCase()
+          : ''
+
+        if (!switchedModel && finishChunk.reason.kind === 'error' && COMPACTION_MODEL_FALLBACK_CODES.has(failureCode)) {
           const fallback = resolveFallback(currentOptions.sessionId)
           if (fallback && (fallback.provider !== currentOptions.provider || fallback.model !== currentOptions.model)) {
             switchedModel = true
@@ -275,21 +281,44 @@ export function installCompactionModelFallback(
           }
         }
 
-        if (failureCode === 'CONTEXT_WINDOW_EXCEEDED' && overflowTrims < MAX_COMPACTION_OVERFLOW_TRIMS) {
+        const isTruncationOrEmpty = finishChunk.reason.kind === 'max-tokens'
+          || failureCode === 'MAX_TOKENS'
+          || (finishChunk.reason.kind === 'stop' && !hasText)
+        const isOverflow = failureCode === 'CONTEXT_WINDOW_EXCEEDED'
+
+        if ((isOverflow || isTruncationOrEmpty) && overflowTrims < MAX_COMPACTION_OVERFLOW_TRIMS) {
           const trimmed = trimCompactionMessagesForOverflow(currentOptions.messages)
-          if (trimmed) {
-            overflowTrims += 1
+          const currentMaxTokens = typeof currentOptions.maxTokens === 'number' && Number.isFinite(currentOptions.maxTokens)
+            ? currentOptions.maxTokens
+            : undefined
+          const bumpedMaxTokens = isTruncationOrEmpty && (currentMaxTokens === undefined || currentMaxTokens < MIN_COMPACTION_RETRY_MAX_TOKENS)
+            ? MIN_COMPACTION_RETRY_MAX_TOKENS
+            : currentMaxTokens
+          const canRelaxWithoutTrim = !trimmed
+            && isTruncationOrEmpty
+            && !relaxedBudgetOnce
+            && (currentOptions.reasoningEffort !== undefined || bumpedMaxTokens !== currentMaxTokens)
+
+          if (trimmed || canRelaxWithoutTrim) {
+            if (trimmed) overflowTrims += 1
+            else relaxedBudgetOnce = true
+            const cause = isOverflow ? 'context window exceeded'
+              : finishChunk.reason.kind === 'max-tokens' || failureCode === 'MAX_TOKENS' ? 'max-tokens truncation'
+                : 'empty summary text'
             ctx.logger.warn(
-              'dsh-superagent compaction input exceeded context window for %s/%s; trimming oldest messages (%d -> %d, pass %d)',
+              'dsh-superagent compaction for %s/%s hit %s; retrying (%d -> %d messages, pass %d)',
               currentOptions.provider,
               currentOptions.model,
+              cause,
               currentOptions.messages.length,
-              trimmed.length,
+              trimmed ? trimmed.length : currentOptions.messages.length,
               overflowTrims,
             )
+            const { reasoningEffort: _dropEffort, ...rest } = currentOptions
             const nextOptions: GenerateOptions = {
-              ...currentOptions,
-              messages: trimmed,
+              ...rest,
+              messages: trimmed ?? currentOptions.messages,
+              ...(bumpedMaxTokens !== undefined ? { maxTokens: bumpedMaxTokens } : {}),
             }
             internalCalls.add(nextOptions)
             currentOptions = nextOptions
@@ -298,7 +327,7 @@ export function installCompactionModelFallback(
           }
         }
 
-        yield failedChunk
+        for (const chunk of buffered) yield chunk
         return
       }
     })()
