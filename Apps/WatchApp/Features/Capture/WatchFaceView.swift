@@ -92,58 +92,65 @@ struct WatchFaceView: View {
         isLuminanceReduced ? .black : Color(.sRGB, red: 11.0 / 255, green: 10.0 / 255, blue: 9.0 / 255)
     }
 
-    // MARK: - 1. 静伴 (Companion): Peeking MoMo + Light Editorial Time, Sleeping Eyes in AOD
+    // MARK: - 1. 静伴 (Companion): Full Unclipped MoMo + Light Editorial Time, Sleeping Eyes in AOD
 
     private func companionFace(date: Date) -> some View {
         GeometryReader { geometry in
             let w = geometry.size.width
             let h = geometry.size.height
-            let topSafe = max(44, h * 0.19)
-            let timeFontSize = min(50, max(38, w * 0.245))
-            let markSize = min(132, max(98, w * 0.62))
+            let topPad = max(24, h * 0.12)
+            let bottomPad = max(12, h * 0.065)
+            let availH = max(120, h - topPad - bottomPad)
+            let dateFontSize = min(13, max(10.5, w * 0.062))
+            let timeFontSize = min(46, max(34, min(w * 0.235, availH * 0.26)))
+            let markVisualH = min(88, max(58, min(w * 0.44, availH * 0.43)))
+            let midGap = max(8, min(16, availH * 0.08))
 
             ZStack {
                 if !isLuminanceReduced {
                     RadialGradient(
                         colors: [MoMoPalette.ink.opacity(0.065), .clear],
-                        center: UnitPoint(x: 0.5, y: 0.90),
+                        center: UnitPoint(x: 0.5, y: 0.72),
                         startRadius: 4,
-                        endRadius: w * 0.65
+                        endRadius: w * 0.62
                     )
                     .ignoresSafeArea()
                 }
 
-                VStack(spacing: 1) {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 2)
+
                     Text(shortWeekdayDay(date))
-                        .font(.system(size: max(11.5, w * 0.062), weight: .regular))
-                        .tracking(1.1)
+                        .font(.system(size: dateFontSize, weight: .regular))
+                        .tracking(1.0)
                         .foregroundStyle(MoMoPalette.ink.opacity(isLuminanceReduced ? 0.28 : 0.50))
                         .lineLimit(1)
 
                     Text(hourMinute(date))
                         .font(.system(size: timeFontSize, weight: .light, design: .default))
                         .monospacedDigit()
-                        .tracking(-1.4)
+                        .tracking(-1.3)
                         .foregroundStyle(MoMoPalette.ink.opacity(isLuminanceReduced ? 0.48 : 0.96))
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
 
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, topSafe)
-                .padding(.horizontal, 16)
+                    Spacer()
+                        .frame(height: midGap)
 
-                VStack {
-                    Spacer(minLength: 0)
                     MoMoWatchCharacter(
-                        size: markSize,
+                        visualHeight: markVisualH,
                         bodyOpacity: isLuminanceReduced ? 0.30 : 0.94,
                         eyeColor: isLuminanceReduced ? .black : Color(.sRGB, red: 16.0 / 255, green: 15.0 / 255, blue: 13.0 / 255),
                         sleeping: isLuminanceReduced,
                         blinking: !isLuminanceReduced && isBlinking
                     )
-                    .offset(y: markSize * 0.22)
+
+                    Spacer(minLength: 4)
                 }
+                .padding(.top, topPad)
+                .padding(.bottom, bottomPad)
+                .padding(.horizontal, 14)
+                .frame(width: w, height: h)
             }
             .frame(width: w, height: h)
         }
@@ -156,9 +163,8 @@ struct WatchFaceView: View {
         GeometryReader { geometry in
             let w = geometry.size.width
             let h = geometry.size.height
-            let topClearance = max(36, h * 0.155)
-            let dialSize = min(w * 0.90, (h - topClearance - 6) * 0.96)
-            let dialOffsetY = topClearance * 0.46
+            let dialSize = min(w * 0.89, (h - 32) * 0.94)
+            let dialOffsetY = max(4, h * 0.028)
             let components = Calendar.current.dateComponents([.hour, .minute, .second, .day], from: date)
             let hour = Double(components.hour ?? 10)
             let minute = Double(components.minute ?? 10)
@@ -173,9 +179,10 @@ struct WatchFaceView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
+                // 60-dot bezel ring beneath dial emblems and hands
                 Canvas { context, size in
                     let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                    let radius = min(size.width, size.height) * 0.44
+                    let radius = min(size.width, size.height) * 0.45
 
                     for i in 0..<60 {
                         let isHour = i % 5 == 0
@@ -191,6 +198,30 @@ struct WatchFaceView: View {
                         let rect = CGRect(x: x - dotRadius, y: y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)
                         context.fill(Path(ellipseIn: rect), with: .color(MoMoPalette.ink.opacity(opacity)))
                     }
+                }
+                .frame(width: dialSize, height: dialSize)
+
+                // Miniature MoMo crest under 12 o'clock (beneath hands like a printed dial emblem)
+                MoMoWatchCharacter(
+                    visualHeight: max(13, dialSize * 0.095),
+                    bodyOpacity: isLuminanceReduced ? 0.28 : 0.72,
+                    eyeColor: .black,
+                    sleeping: isLuminanceReduced,
+                    blinking: false
+                )
+                .offset(y: -dialSize * 0.235)
+
+                // Minimalist date numeral at 6 o'clock (beneath hands)
+                Text("\(day)")
+                    .font(.system(size: max(11, dialSize * 0.068), weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(MoMoPalette.ink.opacity(isLuminanceReduced ? 0.28 : 0.56))
+                    .offset(y: dialSize * 0.265)
+
+                // Watch hands & center pivot sweeping cleanly over dial markings
+                Canvas { context, size in
+                    let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                    let radius = min(size.width, size.height) * 0.45
 
                     // Hour hand
                     drawHand(
@@ -236,23 +267,6 @@ struct WatchFaceView: View {
                     context.fill(Path(ellipseIn: innerPivot), with: .color(.black))
                 }
                 .frame(width: dialSize, height: dialSize)
-
-                // Miniature MoMo crest under 12 o'clock
-                MoMoWatchCharacter(
-                    size: max(16, dialSize * 0.105),
-                    bodyOpacity: isLuminanceReduced ? 0.28 : 0.70,
-                    eyeColor: .black,
-                    sleeping: isLuminanceReduced,
-                    blinking: false
-                )
-                .offset(y: -dialSize * 0.235)
-
-                // Minimalist date numeral at 6 o'clock
-                Text("\(day)")
-                    .font(.system(size: max(11, dialSize * 0.068), weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(MoMoPalette.ink.opacity(isLuminanceReduced ? 0.28 : 0.56))
-                    .offset(y: dialSize * 0.265)
             }
             .offset(y: dialOffsetY)
             .frame(width: w, height: h)
@@ -284,29 +298,31 @@ struct WatchFaceView: View {
         GeometryReader { geometry in
             let w = geometry.size.width
             let h = geometry.size.height
-            let topSafe = max(44, h * 0.19)
-            let timeFontSize = min(50, max(38, w * 0.245))
+            let topPad = max(24, h * 0.12)
+            let bottomPad = max(14, h * 0.075)
+            let availH = max(120, h - topPad - bottomPad)
+            let timeFontSize = min(48, max(35, min(w * 0.24, availH * 0.27)))
             let tickIndex = Int(date.timeIntervalSinceReferenceDate / 2.0) % 15
 
             VStack(spacing: 0) {
-                Spacer(minLength: topSafe)
+                Spacer(minLength: 2)
 
                 VStack(spacing: 5) {
                     MoMoWatchCharacter(
-                        size: max(22, w * 0.13),
+                        visualHeight: min(22, max(16, w * 0.105)),
                         bodyOpacity: isLuminanceReduced ? 0.28 : 0.78,
                         eyeColor: backgroundFill,
                         sleeping: isLuminanceReduced,
                         blinking: false
                     )
                     Text(monthDayWeekday(date))
-                        .font(.system(size: max(11, w * 0.060), weight: .regular))
-                        .tracking(1.1)
+                        .font(.system(size: min(12, max(10, w * 0.058)), weight: .regular))
+                        .tracking(1.0)
                         .foregroundStyle(MoMoPalette.ink.opacity(isLuminanceReduced ? 0.24 : 0.48))
                         .lineLimit(1)
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
 
                 Text(hourMinute(date))
                     .font(.system(size: timeFontSize, weight: .ultraLight, design: .default))
@@ -316,11 +332,13 @@ struct WatchFaceView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
 
-                Spacer(minLength: 14)
+                Spacer(minLength: 10)
 
                 Canvas { context, size in
                     let count = 15
-                    let step = size.width / CGFloat(count - 1)
+                    let inset: CGFloat = 3
+                    let span = max(1, size.width - inset * 2)
+                    let step = span / CGFloat(count - 1)
                     let cy = size.height / 2
                     for idx in 0..<count {
                         let centerDist = abs(Double(idx) - 7.0)
@@ -329,15 +347,17 @@ struct WatchFaceView: View {
                             ? max(0.08, 0.16 - centerDist * 0.012)
                             : min(0.92, 0.16 + (1.0 - centerDist / 8.0) * 0.28 + highlight * 0.48)
                         let r: CGFloat = (isLuminanceReduced ? 2.4 : (2.3 + highlight * 1.1)) / 2
-                        let cx = CGFloat(idx) * step
+                        let cx = inset + CGFloat(idx) * step
                         let rect = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
                         context.fill(Path(ellipseIn: rect), with: .color(MoMoPalette.ink.opacity(opacity)))
                     }
                 }
-                .frame(width: min(w - 44, 152), height: 6)
+                .frame(width: min(w - 30, 158), height: 8)
 
-                Spacer(minLength: max(16, h * 0.08))
+                Spacer(minLength: 6)
             }
+            .padding(.top, topPad)
+            .padding(.bottom, bottomPad)
             .padding(.horizontal, 14)
             .frame(width: w, height: h)
         }
@@ -359,10 +379,16 @@ struct WatchFaceView: View {
     }
 }
 
-/// Renders the authentic solid `MoMoWatchMarkSolid` vector silhouette with open, blinking, or sleeping
-/// eyes drawn in the exact `(-150, -168, 300, 300)` SVG coordinate space (zero hole-patching rectangles).
+/// Renders the authentic solid `MoMoWatchMarkSolid` vector silhouette sized by its actual visible
+/// character height (trimming the SVG's uniform ~18% transparent viewBox margins) with open,
+/// blinking, or sleeping eyes drawn in the exact `(-150, -168, 300, 300)` SVG coordinate space.
 private struct MoMoWatchCharacter: View {
-    let size: CGFloat
+    /// Visible silhouette bounds inside `viewBox="-150 -168 300 300"`:
+    /// width = 188.22 / 300 (0.6274), height = 192.79 / 300 (0.6426), centered within 0.1%.
+    private static let visibleHeightFraction: CGFloat = 192.79 / 300.0
+    private static let visibleAspectRatio: CGFloat = 188.22 / 192.79
+
+    let visualHeight: CGFloat
     var bodyColor: Color = MoMoPalette.ink
     let bodyOpacity: Double
     let eyeColor: Color
@@ -370,12 +396,15 @@ private struct MoMoWatchCharacter: View {
     let blinking: Bool
 
     var body: some View {
+        let svgSize = visualHeight / Self.visibleHeightFraction
+        let visualWidth = visualHeight * Self.visibleAspectRatio
+
         ZStack {
             Image("MoMoWatchMarkSolid")
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
-                .frame(width: size, height: size)
+                .frame(width: svgSize, height: svgSize)
                 .foregroundStyle(bodyColor.opacity(bodyOpacity))
 
             Canvas { context, canvasSize in
@@ -419,9 +448,9 @@ private struct MoMoWatchCharacter: View {
                     }
                 }
             }
-            .frame(width: size, height: size)
+            .frame(width: svgSize, height: svgSize)
         }
-        .frame(width: size, height: size)
+        .frame(width: visualWidth, height: visualHeight)
         .accessibilityHidden(true)
     }
 }
