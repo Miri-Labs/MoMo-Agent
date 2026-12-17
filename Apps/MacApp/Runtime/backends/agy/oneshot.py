@@ -571,7 +571,10 @@ def run_agy_curator_loop(
                             "url": u,
                             "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
                         })
-            return {"success": bool(compact), "results": compact}
+            payload: dict[str, Any] = {"success": bool(compact), "results": compact}
+            if not compact and isinstance(res, dict) and res.get("error"):
+                payload["error"] = str(res["error"])[:300]
+            return payload
 
         if tool_name == "momo_curator_web_extract":
             raw_urls = args.get("urls")

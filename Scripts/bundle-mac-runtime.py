@@ -22,10 +22,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MAGICS = {bytes.fromhex(x) for x in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
-EXCLUDED = {
-    'tests', 'website', 'apps', 'ui', 'ui-tui', 'docs', 'contributors', '.github',
-    '__pycache__', '.venv', 'node_modules',
-    # Unused upstream Hermes directories not imported by MoMo's Mac runtime.
+EXCLUDED_ANYWHERE = {'tests', '__pycache__', '.venv', 'node_modules', '.github'}
+EXCLUDED_HERMES_TOP_LEVEL = {
+    'website', 'apps', 'ui', 'ui-tui', 'docs', 'contributors',
+    # Unused top-level upstream Hermes directories not imported by MoMo's Mac runtime.
+    # Matched strictly against upstream_path.parts[0] so nested runtime packages such as
+    # plugins/web/ are never stripped by accident.
     'optional-skills', 'locales', 'skills', 'web', 'scripts', 'plugin-catalog',
     'tui_gateway', 'evals', 'acp_adapter', 'cron', 'docker', 'benchmarks',
     'examples', 'assets',
@@ -54,7 +56,8 @@ def copy_sources(destination: Path) -> None:
         if relative.parts[:2] == ('Vendor', 'HermesAgent'):
             upstream_path = relative.relative_to('Vendor/HermesAgent')
             if (upstream_path.as_posix() in RETIRED_ENTRY_POINTS
-                    or any(p in EXCLUDED for p in upstream_path.parts)
+                    or upstream_path.parts[0] in EXCLUDED_HERMES_TOP_LEVEL
+                    or any(p in EXCLUDED_ANYWHERE for p in upstream_path.parts)
                     or (len(upstream_path.parts) >= 2
                         and upstream_path.parts[0] == 'plugins'
                         and upstream_path.parts[1] in EXCLUDED_HERMES_PLUGINS)):
@@ -308,7 +311,12 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
     # Verify relocation with no user site, no developer PATH, and no downloads.
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'PYTHONDONTWRITEBYTECODE': '1', 'UV_OFFLINE': '1'}
     run(target / 'python/bin/python3.14', '-I', '-B', '-c',
-        'import ssl,sqlite3,aiohttp,aiortc,cryptography,openai,anthropic,mcp; print("Bundled Python imports passed")', env=env)
+        'import sys, ssl, sqlite3, aiohttp, aiortc, cryptography, openai, anthropic, mcp; '
+        'sys.path.insert(0, sys.argv[1]); '
+        'from tools import web_tools; web_tools._ensure_web_plugins_loaded(); '
+        'assert web_tools._keyless_backend(), "Missing keyless web search provider in bundled runtime"; '
+        'print("Bundled Python + web_tools imports passed")',
+        str(target / 'Vendor/HermesAgent'), env=env)
     run(target / 'superagent/node_modules/.bin/dsh', '--version', env=env)
     run(target / 'node/bin/node', '-e',
         'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(":memory:"); db.close(); '

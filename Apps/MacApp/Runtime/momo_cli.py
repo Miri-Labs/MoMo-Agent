@@ -15,6 +15,7 @@ from html import unescape
 from html.parser import HTMLParser
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -38,6 +39,7 @@ sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
 from superagent_runtime import classify_transcript_span
 
 _HOST_GRANT_TOKEN_RE = re.compile(r"\[#[0-9a-f]{12}\]")
+log = logging.getLogger("momo.cli")
 
 
 def _redact_host_grant_tokens(value):
@@ -1057,6 +1059,7 @@ def run_host_web_search(data_dir: Path, query: str, limit: int = 6) -> dict:
     if not clean_query:
         return {"success": False, "error": "Query is required"}
     parsed: dict | None = None
+    primary_error = ""
     try:
         from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider
         from tools import web_tools
@@ -1082,14 +1085,16 @@ def run_host_web_search(data_dir: Path, query: str, limit: int = 6) -> dict:
                 parsed = response_data
                 if parsed.get("success") and (parsed.get("data") or {}).get("web"):
                     return parsed
-    except Exception:
+    except Exception as exc:
+        primary_error = f"{type(exc).__name__}: {exc}"
+        log.warning("Host web search primary backend failed; falling back to DuckDuckGo HTML: %s", primary_error)
         parsed = None
 
     with contextlib.suppress(Exception):
         fallback = _stdlib_duckduckgo_search(clean_query, clean_limit)
         if fallback.get("success"):
             return fallback
-    return parsed if isinstance(parsed, dict) else {"success": False, "error": "Web search unavailable"}
+    return parsed if isinstance(parsed, dict) else {"success": False, "error": primary_error or "Web search unavailable"}
 
 
 def run_host_web_extract(data_dir: Path, urls: Sequence[str], char_limit: int = 6000) -> dict:
@@ -1100,6 +1105,7 @@ def run_host_web_extract(data_dir: Path, urls: Sequence[str], char_limit: int = 
     if not clean_urls:
         return {"results": [], "error": "No URLs supplied"}
     parsed: dict | None = None
+    primary_error = ""
     try:
         from agent.web_search_registry import get_provider as _wsp_get_provider
         from tools import web_tools
@@ -1170,7 +1176,9 @@ def run_host_web_extract(data_dir: Path, urls: Sequence[str], char_limit: int = 
             entries = loaded.get("results")
             if isinstance(entries, list) and entries and any(bool(e.get("content")) and not e.get("error") for e in entries if isinstance(e, dict)):
                 return loaded
-    except Exception:
+    except Exception as exc:
+        primary_error = f"{type(exc).__name__}: {exc}"
+        log.warning("Host web extract primary backend failed; falling back to stdlib fetch: %s", primary_error)
         parsed = None
 
     if isinstance(parsed, dict) and parsed.get("success") is False and "Blocked:" in str(parsed.get("error") or ""):
@@ -1180,7 +1188,7 @@ def run_host_web_extract(data_dir: Path, urls: Sequence[str], char_limit: int = 
         fallback = _stdlib_fetch_extract(clean_urls, clean_char_limit)
         if any(bool(e.get("content")) for e in fallback.get("results", ())):
             return fallback
-    return parsed if isinstance(parsed, dict) else {"success": False, "error": "Web extract unavailable"}
+    return parsed if isinstance(parsed, dict) else {"success": False, "error": primary_error or "Web extract unavailable"}
 
 
 def _cmd_web_search(data: Path, args: argparse.Namespace) -> dict:

@@ -3613,7 +3613,8 @@ class SuperAgentGateway:
                         _maybe_schedule_covers(ed)
                 return None
             except Exception as exc:
-                self._record_provider_issue(exc)
+                if not isinstance(exc, interest_reading.InterestReadingSearchError):
+                    self._record_provider_issue(exc)
                 log.warning("Interest reading generation failed for %s: %s", day, exc)
                 return None
 

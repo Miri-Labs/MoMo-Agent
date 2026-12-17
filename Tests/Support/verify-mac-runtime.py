@@ -73,6 +73,9 @@ with tempfile.TemporaryDirectory(prefix='momo-cold-setup-') as temp:
         '); from momo_agent import prepared_python; assert prepared_python(Path(sys.argv[1])) == Path(sys.executable)', str(data))
     run(str(root / 'Apps/MacApp/Access/access_server.py'), '--help')
     run('-c', 'import ssl,sqlite3,aiohttp,aiortc,cryptography,openai,anthropic,mcp; assert sqlite3.sqlite_version_info >= (3,51,3)')
+    run('-c', 'import sys; sys.path.insert(0, ' + repr(str(root / 'Vendor/HermesAgent')) +
+        '); from tools import web_tools; web_tools._ensure_web_plugins_loaded(); '
+        'assert web_tools._keyless_backend(), "Missing keyless web search backend in bundled runtime"')
     run('-c', 'import sys; sys.path.insert(0, ' + repr(str(script.parent)) +
         '); from superagent_gateway import run_superagent_gateway')
     after = {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest()
