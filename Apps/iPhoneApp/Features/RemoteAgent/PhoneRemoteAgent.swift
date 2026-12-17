@@ -1038,6 +1038,13 @@ final class PhoneRemoteAgent {
         Task { [weak self] in
             _ = try? await self?.refreshVoiceprintProfiles(compact: true, timeout: 15)
         }
+        // Pre-warm user-defined scheduled tasks once the link is settled so opening the
+        // Tasks sheet renders immediately without waiting on a cold fetch.
+        if let taskStore = store, !taskStore.scheduledTasksLoaded, taskStore.canContactServer {
+            Task { @MainActor [weak taskStore] in
+                _ = try? await taskStore?.refreshScheduledTasks()
+            }
+        }
     }
 
     @discardableResult
