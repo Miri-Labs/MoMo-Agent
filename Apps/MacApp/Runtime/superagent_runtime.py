@@ -658,45 +658,27 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
-_MIN_CUSTOM_CONTEXT_WINDOW = 4_096
-_MAX_CUSTOM_CONTEXT_WINDOW = 10_000_000
-_DEFAULT_DEEPSEEK_CONTEXT_WINDOW = 128_000
-
-
-def _parse_custom_context_window(raw: object) -> int | None:
-    """Validate optional model.context_length as a bounded positive integer for dsh-llm-pi-ai."""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int):
-        value = raw
-    elif isinstance(raw, str):
-        text = raw.strip()
-        if not text or not text.isascii() or not text.isdigit():
-            return None
-        value = int(text)
-    else:
-        return None
-    if _MIN_CUSTOM_CONTEXT_WINDOW <= value <= _MAX_CUSTOM_CONTEXT_WINDOW:
-        return value
-    return None
+from model_catalog import (
+    DEFAULT_DEEPSEEK_CONTEXT_WINDOW as _DEFAULT_DEEPSEEK_CONTEXT_WINDOW,
+    MAX_CUSTOM_CONTEXT_WINDOW as _MAX_CUSTOM_CONTEXT_WINDOW,
+    MIN_CUSTOM_CONTEXT_WINDOW as _MIN_CUSTOM_CONTEXT_WINDOW,
+    lookup_model_spec as _lookup_model_spec,
+    normalize_google_gemini_base_url as _normalize_google_gemini_base_url,
+    parse_custom_context_window as _parse_custom_context_window,
+    resolve_custom_model_profile,
+    resolve_effective_context_window as _resolve_effective_context_window,
+)
 
 
 def model_context_window(model_cfg: dict) -> int | None:
-    window = _parse_custom_context_window(model_cfg.get("context_length"))
-    if window is None and model_cfg.get("provider") == "deepseek":
-        return _DEFAULT_DEEPSEEK_CONTEXT_WINDOW
+    if not isinstance(model_cfg, dict):
+        return None
+    model_id = str(model_cfg.get("default") or "").strip()
+    base_url = str(model_cfg.get("base_url") or "").strip()
+    provider = str(model_cfg.get("provider") or "").strip().lower()
+    spec = _lookup_model_spec(model_id, base_url=base_url) if model_id else None
+    window, _ = _resolve_effective_context_window(model_cfg, spec=spec, provider=provider)
     return window
-
-
-def _normalize_google_gemini_base_url(base_url: str) -> str:
-    """Normalize a Google Gemini OpenAI-compat URL (e.g. .../v1beta/openai) to its native Gemini base URL."""
-    parsed = urlsplit(base_url)
-    path = parsed.path.rstrip("/")
-    if path.lower().endswith("/openai"):
-        path = path[: -len("/openai")].rstrip("/")
-    if not path:
-        path = "/v1beta"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
 def resolve_superagent_llm(data: Path) -> dict:
@@ -730,6 +712,7 @@ def resolve_superagent_llm(data: Path) -> dict:
                 "dsh_provider": "openai-codex",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "openai-codex-responses",
                 "env": {"MOMO_LLM_API_KEY": api_key},
                 "providers_config": {
                     "openai-codex": {
@@ -767,6 +750,7 @@ def resolve_superagent_llm(data: Path) -> dict:
                 "dsh_provider": "anthropic",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "anthropic-messages",
                 "env": env_vars,
                 "providers_config": {"anthropic": provider_entry},
             }
@@ -775,28 +759,59 @@ def resolve_superagent_llm(data: Path) -> dict:
         base_url = custom_base_url(provider, model_cfg, dotenv)
         if not base_url:
             raise ValueError("A custom provider requires model.base_url")
-        api_key = (
-            dotenv.get("OPENAI_API_KEY")
-            or dotenv.get("DEEPSEEK_API_KEY")
-            or dotenv.get("CUSTOM_API_KEY")
-            or dotenv.get("GEMINI_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("DEEPSEEK_API_KEY")
-            or "momo-local-key"
-        ).strip()
+        catalog_dirs: list[Path] = []
+        for candidate in (
+            active_superagent_runner_dir(data) / "node_modules/@earendil-works/pi-ai/dist/providers/data",
+            REPOSITORY / "Vendor/SuperAgent/node_modules/@earendil-works/pi-ai/dist/providers/data",
+        ):
+            if candidate.is_dir() and candidate not in catalog_dirs:
+                catalog_dirs.append(candidate)
+
+        profile = resolve_custom_model_profile(
+            model_id,
+            base_url=base_url,
+            model_cfg=model_cfg,
+            provider=provider,
+            catalog_dirs=catalog_dirs,
+        )
         host = (urlsplit(base_url).hostname or "").lower()
-        if host == "generativelanguage.googleapis.com":
+        api_key_candidates = (
+            (
+                dotenv.get("OPENAI_API_KEY"),
+                dotenv.get("ANTHROPIC_API_KEY"),
+                dotenv.get("CUSTOM_API_KEY"),
+                dotenv.get("DEEPSEEK_API_KEY"),
+                dotenv.get("GEMINI_API_KEY"),
+                os.environ.get("OPENAI_API_KEY"),
+                os.environ.get("ANTHROPIC_API_KEY"),
+            )
+            if profile.wire_api == "anthropic-messages"
+            else (
+                dotenv.get("OPENAI_API_KEY"),
+                dotenv.get("DEEPSEEK_API_KEY"),
+                dotenv.get("CUSTOM_API_KEY"),
+                dotenv.get("GEMINI_API_KEY"),
+                dotenv.get("ANTHROPIC_API_KEY"),
+                os.environ.get("OPENAI_API_KEY"),
+                os.environ.get("DEEPSEEK_API_KEY"),
+            )
+        )
+        api_key = (next((val for val in api_key_candidates if val), None) or "momo-local-key").strip()
+        if host == "generativelanguage.googleapis.com" and profile.wire_api == "google-generative-ai":
             # Route Google Gemini through native google-generative-ai so pi-ai omits OpenAI-only
             # fields (`store`) and preserves multi-turn tool-call thoughtSignature replay.
             return {
                 "dsh_provider": "google",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "google-generative-ai",
+                "context_window": profile.context_window,
+                "catalog_source": profile.catalog_source,
                 "env": {"MOMO_LLM_API_KEY": api_key},
                 "providers_config": {
                     "google": {
                         "api": "google-generative-ai",
-                        "baseURL": _normalize_google_gemini_base_url(base_url),
+                        "baseURL": profile.dsh_base_url,
                         "apiKeyEnv": "MOMO_LLM_API_KEY",
                         "defaultMaxTokens": 65536,
                         "models": [
@@ -810,24 +825,28 @@ def resolve_superagent_llm(data: Path) -> dict:
                 },
             }
 
-        custom_api = "openai-responses" if host == "api.openai.com" else "openai-completions"
         model_entry: dict = {"id": model_id, "input": ["text", "image"]}
-        context_window = model_context_window(model_cfg)
-        if context_window is not None:
-            model_entry["contextWindow"] = context_window
+        if profile.context_window is not None:
+            model_entry["contextWindow"] = profile.context_window
         provider_entry = {
-            "api": custom_api,
-            "baseURL": base_url,
+            "api": profile.wire_api,
+            "baseURL": profile.dsh_base_url,
             "apiKeyEnv": "MOMO_LLM_API_KEY",
+            "streamIdleTimeoutMs": profile.stream_idle_timeout_ms,
             "models": [model_entry],
         }
-        if custom_api == "openai-completions":
-            # Omit OpenAI-only `store: false` on third-party endpoints that reject unknown fields.
-            provider_entry["compat"] = {"supportsStore": False}
+        if profile.default_max_tokens is not None:
+            provider_entry["defaultMaxTokens"] = profile.default_max_tokens
+        if profile.compat:
+            provider_entry["compat"] = profile.compat
+        effective_base_url = profile.dsh_base_url if profile.wire_api == "anthropic-messages" else base_url
         return {
             "dsh_provider": "momo-custom",
             "model_id": model_id,
-            "base_url": base_url,
+            "base_url": effective_base_url,
+            "wire_api": profile.wire_api,
+            "context_window": profile.context_window,
+            "catalog_source": profile.catalog_source,
             "env": {"MOMO_LLM_API_KEY": api_key},
             "providers_config": {"momo-custom": provider_entry},
         }
@@ -945,6 +964,9 @@ def prepare_dsh_instance(
         "model_id": llm["model_id"],
         "llm_env": llm["env"],
         "base_url": llm["base_url"],
+        "wire_api": llm.get("wire_api"),
+        "context_window": llm.get("context_window"),
+        "catalog_source": llm.get("catalog_source"),
     }
 
 

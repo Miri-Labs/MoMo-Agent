@@ -52,7 +52,7 @@ def run_direct_http_oneshot(
     scope = provider_scope(data, provider, base_url=llm["base_url"])
     require_background_provider(data, scope)
     model_id = request.model or llm["model_id"]
-    timeout = float(request.timeout_seconds or 60.0)
+    timeout = float(request.timeout_seconds or 90.0)
     instructions = request.instructions or request.system_prompt or "Follow the user prompt accurately."
     endpoint_host = safe_endpoint_host(llm.get("base_url")) or "-"
     t0 = time.monotonic()
@@ -137,11 +137,14 @@ def _execute_direct_http_oneshot(
                         chunks.append(event.delta)
                 return OneshotResponse(text="".join(chunks).strip(), model=model_id, usage=usage)
 
-    if provider == "anthropic":
+    wire_api = str(llm.get("wire_api") or "").strip().lower()
+    if provider == "anthropic" or wire_api == "anthropic-messages":
         from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
         from agent.anthropic_credentials import _is_oauth_token
+        from model_catalog import normalize_anthropic_base_url
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
+        anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
         messages: list[dict[str, Any]] = []
         if request.system_prompt:
             messages.append({"role": "system", "content": request.system_prompt})
@@ -153,9 +156,9 @@ def _execute_direct_http_oneshot(
             max_tokens=int(request.max_tokens or 4096),
             reasoning_config={"enabled": False},
             is_oauth=_is_oauth_token(token),
-            base_url=llm["base_url"],
+            base_url=anthropic_base,
         )
-        with background_provider_request(data, scope), build_anthropic_client(token, llm["base_url"], timeout=timeout) as client:
+        with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=timeout) as client:
             resp = client.messages.create(**kwargs)
         text = "".join(getattr(block, "text", "") for block in resp.content).strip()
         return OneshotResponse(text=text, model=model_id, usage=_usage(resp))
@@ -290,13 +293,16 @@ def run_direct_http_curator_loop(
         if stop is not None and stop.is_set():
             raise RuntimeError("interest reading generation cancelled")
 
-    if provider == "anthropic":
+    wire_api = str(llm.get("wire_api") or "").strip().lower()
+    if provider == "anthropic" or wire_api == "anthropic-messages":
         from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs, create_anthropic_message
         from agent.anthropic_credentials import _is_oauth_token
+        from model_catalog import normalize_anthropic_base_url
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
+        anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
         is_oauth = _is_oauth_token(token)
-        with background_provider_request(data, scope), build_anthropic_client(token, llm["base_url"], timeout=90) as client:
+        with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=90) as client:
             for round_idx in range(max_rounds):
                 check_stop()
                 tools_for_turn = tools if round_idx < max_rounds - 1 else None
@@ -307,7 +313,7 @@ def run_direct_http_curator_loop(
                     max_tokens=4096,
                     reasoning_config={"enabled": False},
                     is_oauth=is_oauth,
-                    base_url=llm["base_url"],
+                    base_url=anthropic_base,
                 )
                 resp = create_anthropic_message(client, kwargs)
                 text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"]
