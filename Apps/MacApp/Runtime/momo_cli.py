@@ -1287,6 +1287,53 @@ def _cmd_pulse_config(data: Path, args: argparse.Namespace) -> dict:
     }
 
 
+def _cmd_scheduled_tasks(data: Path, args: argparse.Namespace) -> dict:
+    act = str(args.action or "").strip().lower()
+    if act == "list":
+        res = _local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="GET", timeout=20.0) or {}
+        return {"ok": True, **res}
+    if act == "create":
+        body: dict = {
+            "title": getattr(args, "title", "") or "",
+            "prompt": getattr(args, "prompt", "") or "",
+            "schedule_kind": getattr(args, "schedule_kind", None) or "daily",
+            "time": getattr(args, "time", None) or "22:00",
+        }
+        if getattr(args, "weekdays", None) is not None:
+            body["weekdays"] = args.weekdays
+        if getattr(args, "once_date", None) is not None:
+            body["once_date"] = args.once_date
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        res = _local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="POST", body=body, timeout=20.0) or {}
+        return {"ok": True, **res}
+    task_id = str(getattr(args, "task_id", None) or "").strip()
+    if not task_id:
+        raise ValueError(f"--task-id is required for action={act}")
+    encoded_id = quote(task_id, safe="")
+    if act == "update":
+        body = {}
+        for attr in ("title", "prompt", "schedule_kind", "time", "weekdays", "once_date"):
+            val = getattr(args, attr, None)
+            if val is not None:
+                body[attr] = val
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        res = _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/update", service="gateway", method="POST", body=body, timeout=20.0) or {}
+        return {"ok": True, **res}
+    if act == "toggle":
+        body = {}
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        res = _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/toggle", service="gateway", method="POST", body=body, timeout=20.0) or {}
+        return {"ok": True, **res}
+    if act == "delete":
+        return _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/delete", service="gateway", method="POST", body={}, timeout=20.0) or {}
+    if act == "run":
+        return _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/run", service="gateway", method="POST", body={}, timeout=20.0) or {}
+    raise ValueError(f"Unknown scheduled-tasks action: {act}")
+
+
 def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
     import weekly_wrapped
 
@@ -2112,6 +2159,17 @@ def _build_parser() -> argparse.ArgumentParser:
     weekly_cmd.add_argument("--hour", type=int, default=None, help="Auto-delivery local hour (0..23)")
     weekly_cmd.add_argument("--minute", type=int, default=None, help="Auto-delivery local minute (0..59)")
 
+    sched_cmd = sub.add_parser("scheduled-tasks", help="List, create, update, toggle, delete, or trigger user-defined scheduled MoMo tasks", allow_abbrev=False)
+    sched_cmd.add_argument("action", choices=("list", "create", "update", "toggle", "delete", "run"))
+    sched_cmd.add_argument("--task-id", default=None, help="Task ID for update/toggle/delete/run")
+    sched_cmd.add_argument("--title", default=None, help="Short descriptive task title")
+    sched_cmd.add_argument("--prompt", default=None, help="Natural-language task instructions for MoMo")
+    sched_cmd.add_argument("--schedule-kind", choices=("daily", "weekdays", "weekly", "once"), default=None, help="Schedule recurrence kind")
+    sched_cmd.add_argument("--time", default=None, help="Trigger time in local HH:MM (e.g. 22:00)")
+    sched_cmd.add_argument("--weekdays", default=None, help="Comma-separated weekdays for weekly tasks (0=Mon .. 6=Sun, e.g. 0,2,4)")
+    sched_cmd.add_argument("--once-date", default=None, help="Trigger date YYYY-MM-DD for once tasks")
+    sched_cmd.add_argument("--enabled", default=None, help="Enable or disable task (true|false)")
+
     diag_cmd = sub.add_parser("diagnostics", help="Inspect redacted runtime diagnostics or export/upload a support ZIP", allow_abbrev=False)
     diag_cmd.add_argument("action", nargs="?", choices=("summary", "export", "upload"), default="summary")
     diag_cmd.add_argument("--note", default="", help="Optional short diagnostic note")
@@ -2165,6 +2223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "proactive": _cmd_proactive,
         "pulse-config": _cmd_pulse_config,
         "weekly-wrapped": _cmd_weekly_wrapped,
+        "scheduled-tasks": _cmd_scheduled_tasks,
         "diagnostics": _cmd_diagnostics,
     }
     try:

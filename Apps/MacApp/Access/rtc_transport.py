@@ -88,6 +88,13 @@ def permitted_route(method, path):
         if method == 'POST':
             return parts.path, False, False
         return None
+    if not context and parts.path.startswith('/momo/v1/scheduled-tasks') and not parts.query:
+        suffix = parts.path.removeprefix('/momo/v1/scheduled-tasks')
+        if suffix == '' and method == 'GET':
+            return parts.path, False, False
+        if method == 'POST' and re.fullmatch(r'/[A-Za-z0-9_-]{4,64}/(?:toggle|delete|run)', suffix):
+            return parts.path, False, False
+        return None
     if not context and parts.path.startswith('/momo/v1/briefing/reading'):
         suffix = parts.path.removeprefix('/momo/v1/briefing/reading')
         query = parse_qs(parts.query, keep_blank_values=True)

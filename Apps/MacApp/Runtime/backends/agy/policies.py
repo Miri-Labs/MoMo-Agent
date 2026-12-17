@@ -50,6 +50,7 @@ MOMO_MCP_READONLY_TOOLS: frozenset[str] = frozenset({
     "momo_phone_context",
     "momo_recording_reference",
     "momo_list_today_todos",
+    "momo_list_scheduled_tasks",
     "momo_pim_read",
 })
 
@@ -80,6 +81,7 @@ MOMO_MCP_WRITE_TOOLS: frozenset[str] = frozenset({
     "momo_remove_notebook",
     "momo_relabel_speakers",
     "momo_manage_today_todo",
+    "momo_manage_scheduled_task",
     "momo_pim_write",
 })
 

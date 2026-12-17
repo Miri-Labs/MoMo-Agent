@@ -960,6 +960,8 @@ final class PhoneRemoteAgent {
             lifeIllustrations.requestRefresh(minimumInterval: 0)
         case .memories:
             Task { [weak self] in await self?.context?.refreshMemories(minimumInterval: 0) }
+        case .scheduledTasks:
+            break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
         case .today:
