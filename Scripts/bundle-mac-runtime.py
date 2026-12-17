@@ -306,7 +306,14 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
                         lib = line.strip().split(' (')[0]
                         if lib.startswith('/') and not lib.startswith(('/usr/lib/', '/System/Library/')):
                             raise ValueError(f'External library {lib} in {path.relative_to(stage)}')
-                    run('codesign', '--force', '--sign', identity, path, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    res = subprocess.run(
+                        ['codesign', '--force', '--sign', identity, '--timestamp=none', str(path)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                    )
+                    if res.returncode != 0:
+                        if res.stderr:
+                            sys.stderr.write(res.stderr)
+                        raise subprocess.CalledProcessError(res.returncode, res.args, stderr=res.stderr)
         stage.rename(target)
     # Verify relocation with no user site, no developer PATH, and no downloads.
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'PYTHONDONTWRITEBYTECODE': '1', 'UV_OFFLINE': '1'}
@@ -327,7 +334,7 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
     values = plistlib.loads(info.read_bytes())
     values.pop('MoMoRepositoryRoot', None)
     info.write_bytes(plistlib.dumps(values, fmt=plistlib.FMT_BINARY))
-    run('codesign', '--force', '--sign', identity, '--preserve-metadata=entitlements,requirements,flags,identifier', app)
+    run('codesign', '--force', '--sign', identity, '--timestamp=none', '--preserve-metadata=entitlements,requirements,flags,identifier', app)
     run('codesign', '--verify', '--deep', '--strict', app)
     print(json.dumps({'app': str(app), 'runtime_bytes': sum(p.stat().st_size for p in target.rglob('*') if p.is_file()), **manifest}))
 
