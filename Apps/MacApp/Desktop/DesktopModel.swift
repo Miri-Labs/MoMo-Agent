@@ -1668,6 +1668,42 @@ final class DesktopModel {
         try await requireDataClient().voiceprintProfiles()
     }
 
+    func voiceprintRoster(includeGuests: Bool = true) async throws -> VoiceprintProfilesResponse {
+        try await requireDataClient().voiceprintRoster(includeGuests: includeGuests)
+    }
+
+    func fetchAudioClip(chunkIDString: String, startMicroseconds: Int64, endMicroseconds: Int64) async throws -> Data {
+        try await requireDataClient().fetchAudioClip(
+            chunkIDString: chunkIDString,
+            startMicroseconds: startMicroseconds,
+            endMicroseconds: endMicroseconds
+        )
+    }
+
+    func claimUnclaimedGuest(
+        clusters: [VoiceprintGuestClusterRef],
+        profileID: String? = nil,
+        targetName: String? = nil,
+        isOwner: Bool = false,
+        enrollVoiceprint: Bool = true,
+        rematchHistory: Bool = true
+    ) async throws -> VoiceprintGuestClaimResponse {
+        let res = try await requireDataClient().claimUnclaimedGuest(
+            clusters: clusters,
+            profileID: profileID,
+            targetName: targetName,
+            isOwner: isOwner,
+            enrollVoiceprint: enrollVoiceprint,
+            rematchHistory: rematchHistory
+        )
+        await loadContext(silent: true)
+        return res
+    }
+
+    func dismissUnclaimedGuest(clusters: [VoiceprintGuestClusterRef]) async throws -> VoiceprintGuestDismissResponse {
+        try await requireDataClient().dismissUnclaimedGuest(clusters: clusters)
+    }
+
     func createVoiceprintProfile(name: String, isOwner: Bool, aliases: [String], memoryFile: String? = nil, notes: String = "") async throws -> VoiceprintProfile {
         try await requireDataClient().createVoiceprintProfile(name: name, isOwner: isOwner, aliases: aliases, memoryFile: memoryFile, notes: notes)
     }

@@ -60,6 +60,8 @@ DEFAULT_SPEECH_SETTINGS: dict[str, Any] = {
     "audio_retention_days": 30,
     "audio_max_gb": 10.0,
     "auto_enroll_from_confirm": True,
+    "auto_adapt_voiceprints": True,
+    "auto_claim_guests": True,
 }
 
 
@@ -799,6 +801,10 @@ class AudioPipeline:
             updates["audio_max_gb"] = round(v, 2)
         if "auto_enroll_from_confirm" in patch:
             updates["auto_enroll_from_confirm"] = bool(patch["auto_enroll_from_confirm"])
+        if "auto_adapt_voiceprints" in patch:
+            updates["auto_adapt_voiceprints"] = bool(patch["auto_adapt_voiceprints"])
+        if "auto_claim_guests" in patch:
+            updates["auto_claim_guests"] = bool(patch["auto_claim_guests"])
 
         if updates:
             with self.store.write():
@@ -2220,13 +2226,16 @@ class AudioPipeline:
 
         # Serialize speaker resolution + source commit per database so concurrent Live & Backfill
         # ASR workers finishing on the same source_id never lose spans or split speaker clusters.
+        window_source_device = str(chunks[0]["source_kind"] or "watch") if chunks else "watch"
         with _get_commit_lock(self.store.directory):
+            retroactive_rescues: list[Any] = []
             resolved_speakers = self.voiceprints.resolve_window_speakers(
                 source_id=source_id,
                 window_id=window_id,
                 speaker_embeddings=speaker_embeddings,
                 threshold=float(settings.get("speaker_lock_threshold", 0.56)),
                 margin=float(settings.get("speaker_lock_margin", 0.08)),
+                retroactive_out=retroactive_rescues,
             )
 
             # Build authoritative transcript spans
@@ -2294,6 +2303,12 @@ class AudioPipeline:
                     duration_sec=float(resp.get("duration_sec") or 0.0),
                     elapsed_sec=elapsed,
                     window_acoustic=window_acoustic,
+                    source_device=window_source_device,
+                    auto_adapt_enabled=bool(settings.get("auto_adapt_voiceprints", True)),
+                    auto_claim_enabled=bool(settings.get("auto_claim_guests", True)),
+                    lock_threshold=float(settings.get("speaker_lock_threshold", 0.56)),
+                    lock_margin=float(settings.get("speaker_lock_margin", 0.08)),
+                    retroactive_rescues=retroactive_rescues,
                 )
             except Exception as exc:
                 logging.error("Failed committing transcribed window %s for %s: %s", window_id, source_id, exc)
@@ -2373,6 +2388,12 @@ class AudioPipeline:
         duration_sec: float,
         elapsed_sec: float,
         window_acoustic: dict[str, Any] | None = None,
+        source_device: str = "watch",
+        auto_adapt_enabled: bool = True,
+        auto_claim_enabled: bool = True,
+        lock_threshold: float = 0.56,
+        lock_margin: float = 0.08,
+        retroactive_rescues: list[Any] | None = None,
     ) -> dict[str, Any]:
         with _get_commit_lock(self.store.directory):
             chunk_id_set = set(chunk_ids)
@@ -2465,8 +2486,24 @@ class AudioPipeline:
             now = time.time()
             vp = self.voiceprints
             window_acoustic_json = json.dumps(window_acoustic, ensure_ascii=False) if window_acoustic else None
+            prior_rescued = 0
+            profile_drifted = False
+            refreshed_sources = 0
             with self.store.write():
-                vp.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
+                profile_drifted = vp.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
+                if retroactive_rescues:
+                    prior_rescued, _, _ = vp.apply_track_rescues_in_txn(retroactive_rescues, now=now)
+                if prior_rescued > 0 or profile_drifted:
+                    refreshed_sources = self.store.refresh_mac_source_speakers({source_id})
+                vp.maybe_auto_adapt_from_window(
+                    source_id,
+                    resolved_speakers,
+                    tag_span_ids,
+                    source_device=source_device,
+                    threshold=lock_threshold,
+                    margin=lock_margin,
+                    enabled=auto_adapt_enabled,
+                )
                 self.db.execute(
                     """
                     UPDATE transcription_windows
@@ -2480,6 +2517,26 @@ class AudioPipeline:
                     f"UPDATE audio_chunks SET transcription_status='done', retry_at=0, error=NULL, updated_at=? WHERE chunk_id IN ({placeholders})",
                     (now, *chunk_ids),
                 )
+                if (prior_rescued > 0 or profile_drifted) and refreshed_sources == 0:
+                    self.store.advance()
+            if prior_rescued > 0 or profile_drifted:
+                fresh = self.db.execute("SELECT revision FROM sources WHERE id=?", (source_id,)).fetchone()
+                if fresh and fresh["revision"]:
+                    sync_res = dict(sync_res, source_revision=fresh["revision"], revision=self.store.revision)
+            if auto_claim_enabled:
+                try:
+                    ac_res = vp.auto_claim_recurring_voices(
+                        threshold=lock_threshold,
+                        margin=lock_margin,
+                        auto_adapt_enabled=auto_adapt_enabled,
+                        auto_claim_enabled=True,
+                    )
+                    if source_id in (ac_res.get("touched_sources") or ()):
+                        fresh = self.db.execute("SELECT revision FROM sources WHERE id=?", (source_id,)).fetchone()
+                        if fresh and fresh["revision"]:
+                            sync_res = dict(sync_res, source_revision=fresh["revision"], revision=self.store.revision)
+                except Exception as exc:
+                    logging.debug("Auto-claim recurring voices skipped after window %s: %s", window_id[:8], exc)
             return sync_res
 
     # ------------------------------------------------------------------

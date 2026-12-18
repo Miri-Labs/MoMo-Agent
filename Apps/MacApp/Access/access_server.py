@@ -466,7 +466,11 @@ def public_application(service):
               '/context/v1/audio/chunks', '/context/v1/audio/chunks/batch',
               '/context/v1/audio/chunks/batch-status', '/context/v1/audio/stream', '/context/v1/audio/clip',
               '/context/v1/life-illustrations/manifest',
-              '/context/v1/transcription/status'}
+              '/context/v1/transcription/status',
+              '/context/v1/voiceprints/profiles',
+              '/context/v1/voiceprints/guests',
+              '/context/v1/voiceprints/guests/claim',
+              '/context/v1/voiceprints/guests/dismiss'}
     sink = RotatingFileHandler(service.data / 'access/phone-link.log', maxBytes=256 * 1024,
                                backupCount=2, delay=True, encoding='utf-8')
     log = logging.Logger('phone-link')

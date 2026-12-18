@@ -179,9 +179,9 @@ def permitted_route(method, path):
         return None
     if context and target.startswith('/v1/voiceprints/'):
         suffix = target.removeprefix('/v1/voiceprints/')
-        if method == 'GET' and suffix == 'profiles':
+        if method == 'GET' and suffix in ('profiles', 'guests'):
             return target + ('?' + parts.query if parts.query else ''), True, False
-        if method == 'POST' and suffix in ('profiles', 'bind-transcript', 'reject', 'rematch'):
+        if method == 'POST' and suffix in ('profiles', 'bind-transcript', 'reject', 'rematch', 'guests/claim', 'guests/dismiss'):
             return target + ('?' + parts.query if parts.query else ''), True, False
         if method in ('GET', 'PATCH', 'DELETE') and re.fullmatch(r'profiles/[A-Za-z0-9_-]+', suffix):
             return target + ('?' + parts.query if parts.query else ''), True, False

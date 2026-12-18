@@ -322,7 +322,10 @@ class ContextService:
                         if url.path == "/v1/voiceprints/profiles":
                             if self.command == "GET":
                                 compact = query.get("compact", ["0"])[0] == "1"
-                                self.respond(200, {"profiles": vp.list_profiles(compact=compact)}); return
+                                payload_out = {"profiles": vp.list_profiles(compact=compact)}
+                                if query.get("include_guests", ["0"])[0] == "1":
+                                    payload_out["unclaimed_guests"] = vp.list_unclaimed_guests()
+                                self.respond(200, payload_out); return
                             if self.command == "POST":
                                 body = json.loads(self._read_body_bytes(65_536) or b"{}")
                                 prof = vp.create_or_update_profile(
@@ -423,11 +426,47 @@ class ContextService:
                         if url.path == "/v1/voiceprints/rematch" and self.command == "POST":
                             body = json.loads(self._read_body_bytes(65_536) or b"{}")
                             settings = pipeline.read_settings()
+                            eff_thr = float(body.get("threshold") or settings.get("speaker_lock_threshold", 0.56))
+                            eff_margin = float(body.get("margin") or settings.get("speaker_lock_margin", 0.08))
+                            if body.get("profile_ids") is None and settings.get("auto_claim_guests", True):
+                                vp.auto_claim_recurring_voices(
+                                    threshold=eff_thr,
+                                    margin=eff_margin,
+                                    auto_adapt_enabled=bool(settings.get("auto_adapt_voiceprints", True)),
+                                    auto_claim_enabled=True,
+                                )
                             result = vp.rematch_history(
                                 profile_ids=body.get("profile_ids"),
-                                threshold=float(body.get("threshold") or settings.get("speaker_lock_threshold", 0.56)),
-                                margin=float(body.get("margin") or settings.get("speaker_lock_margin", 0.08)),
+                                threshold=eff_thr,
+                                margin=eff_margin,
                             )
+                            self.respond(200, result); return
+
+                        if url.path == "/v1/voiceprints/guests" and self.command == "GET":
+                            limit = max(1, min(32, int(query.get("limit", ["8"])[0])))
+                            min_rec = max(1, min(10, int(query.get("min_recordings", ["2"])[0])))
+                            self.respond(200, {"guests": vp.list_unclaimed_guests(limit=limit, min_recordings=min_rec)}); return
+
+                        if url.path == "/v1/voiceprints/guests/claim" and self.command == "POST":
+                            body = json.loads(self._read_body_bytes(262_144) or b"{}")
+                            async_rematch = bool(body.get("async_rematch", False))
+                            result = vp.claim_unclaimed_guest(
+                                clusters=body.get("clusters") or [],
+                                profile_id=body.get("profile_id"),
+                                target_name=body.get("target_name"),
+                                is_owner=bool(body.get("is_owner", False)),
+                                enroll_voiceprint=bool(body.get("enroll_voiceprint", True)),
+                                rematch_history=bool(body.get("rematch_history", True)),
+                                async_rematch=async_rematch,
+                                reason=str(body.get("reason") or "User claimed recurring voice"),
+                            )
+                            if result.get("rematch_scheduled"):
+                                service.schedule_voiceprint_rematch(profile_id=result.get("profile_id"))
+                            self.respond(200, result); return
+
+                        if url.path == "/v1/voiceprints/guests/dismiss" and self.command == "POST":
+                            body = json.loads(self._read_body_bytes(262_144) or b"{}")
+                            result = vp.dismiss_unclaimed_guest(clusters=body.get("clusters") or [])
                             self.respond(200, result); return
 
                         self.respond(404, {"error": {"code": "not_found", "message": "Unknown speech/voiceprint route"}}); return
