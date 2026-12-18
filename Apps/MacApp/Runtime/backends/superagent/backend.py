@@ -116,7 +116,7 @@ class CodexAuthProvider:
             raise ModelSetupError("请先登录 Codex。")
         return resolve_codex_runtime_credentials()
 
-    def probe(self, model: str, credentials: dict[str, Any]) -> None:
+    def _probe_once(self, model: str, credentials: dict[str, Any]) -> None:
         from openai import OpenAI
         from agent.codex_headers import apply_required_codex_headers
         from agent.process_bootstrap import build_keepalive_http_client
@@ -152,10 +152,42 @@ class CodexAuthProvider:
                             provider="codex",
                         )
                         if notice is not None:
-                            raise ModelSetupError(notice["short_error"])
+                            err = ModelSetupError(notice["short_error"])
+                            setattr(err, "_momo_issue_kind", notice["kind"])
+                            raise err
                         raise ModelSetupError("Codex 连接验证失败，请检查订阅状态或更换模型。")
                 if not text.strip() or not completed:
                     raise ModelSetupError("Codex 没有完成连接验证，请重试。")
+
+    def probe(self, model: str, credentials: dict[str, Any]) -> None:
+        try:
+            self._probe_once(model, credentials)
+        except Exception as exc:
+            issue_kind = getattr(exc, "_momo_issue_kind", None)
+            status = getattr(exc, "status_code", None)
+            if issue_kind is None and not isinstance(exc, ModelSetupError):
+                classified = classify_provider_issue(exc, provider="codex", status_code=status)
+                if classified is not None:
+                    issue_kind = classified["kind"]
+                elif status == 401:
+                    issue_kind = "auth"
+            if issue_kind != "auth":
+                raise
+            # Plan upgrades (e.g. Plus -> Pro) or server-side rotation can invalidate an access_token
+            # before its local JWT exp; try one forced refresh before failing verification.
+            refreshed: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                from hermes_cli.auth import get_codex_auth_status
+                from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+
+                if get_codex_auth_status().get("logged_in"):
+                    refreshed = resolve_codex_runtime_credentials(force_refresh=True)
+            new_key = str((refreshed or {}).get("api_key") or "").strip()
+            if not new_key or new_key == str(credentials.get("api_key") or "").strip():
+                raise
+            updated = {**credentials, **refreshed}
+            self._probe_once(model, updated)
+            credentials.update(refreshed)
 
     def quota(self) -> QuotaSnapshot | None:
         from provider_quota import fetch_codex_quota

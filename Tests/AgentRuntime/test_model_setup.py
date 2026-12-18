@@ -199,6 +199,84 @@ class ModelSetupTests(unittest.TestCase):
                 self.assertEqual(factory.call_args.kwargs['max_retries'], 0)
                 self.assertIs(factory.call_args.kwargs['http_client'], transport)
 
+    def test_codex_probe_retries_once_with_forced_refresh_on_auth_error(self):
+        expired_event = SimpleNamespace(
+            type='response.failed',
+            error=SimpleNamespace(message='Provided authentication token is expired. Please try signing in again.'),
+        )
+        ok_events = [
+            SimpleNamespace(type='response.output_text.delta', delta='OK'),
+            SimpleNamespace(type='response.completed', response=SimpleNamespace(status='completed')),
+        ]
+        seen_keys = []
+
+        def fake_openai(**kwargs):
+            seen_keys.append(kwargs['api_key'])
+            stream = MagicMock()
+            stream.__enter__.return_value = [expired_event] if kwargs['api_key'] == 'stale-plus-token' else ok_events
+            client = MagicMock()
+            client.__enter__.return_value = client
+            client.responses.create.return_value = stream
+            return client
+
+        refresh = Mock(return_value={'api_key': 'fresh-pro-token', 'base_url': 'https://chatgpt.com/backend-api/codex'})
+        creds = {'api_key': 'stale-plus-token', 'base_url': 'https://chatgpt.com/backend-api/codex'}
+        with modules(**{
+            'openai': {'OpenAI': fake_openai},
+            'agent.process_bootstrap': {'build_keepalive_http_client': Mock(return_value=Mock())},
+            'agent.codex_headers': {'apply_required_codex_headers': Mock()},
+            'hermes_cli.auth': {'get_codex_auth_status': lambda: {'logged_in': True}},
+            'hermes_cli.auth_codex': {'resolve_codex_runtime_credentials': refresh},
+        }):
+            setup.probe('codex', 'gpt-5.3-codex', creds)
+        self.assertEqual(seen_keys, ['stale-plus-token', 'fresh-pro-token'])
+        refresh.assert_called_once_with(force_refresh=True)
+        self.assertEqual(creds['api_key'], 'fresh-pro-token')
+
+        # When forced refresh fails (e.g. refresh token revoked on plan upgrade), surface auth error once without looping.
+        seen_keys.clear()
+        revoked_refresh = Mock(side_effect=RuntimeError('refresh_token_revoked'))
+        stale_creds = {'api_key': 'stale-plus-token', 'base_url': 'https://chatgpt.com/backend-api/codex'}
+        with modules(**{
+            'openai': {'OpenAI': fake_openai},
+            'agent.process_bootstrap': {'build_keepalive_http_client': Mock(return_value=Mock())},
+            'agent.codex_headers': {'apply_required_codex_headers': Mock()},
+            'hermes_cli.auth': {'get_codex_auth_status': lambda: {'logged_in': True}},
+            'hermes_cli.auth_codex': {'resolve_codex_runtime_credentials': revoked_refresh},
+        }):
+            with self.assertRaises(setup.ModelSetupError) as ctx:
+                setup.probe('codex', 'gpt-5.3-codex', stale_creds)
+        self.assertIn('重新登录', str(ctx.exception))
+        self.assertNotIn('refresh_token_revoked', str(ctx.exception))
+        self.assertEqual(seen_keys, ['stale-plus-token'])
+        revoked_refresh.assert_called_once_with(force_refresh=True)
+
+        # Non-auth quota errors must NOT call force_refresh.
+        quota_event = SimpleNamespace(
+            type='response.failed',
+            error=SimpleNamespace(message='usage_limit_reached: You have hit your usage limit'),
+        )
+        quota_refresh = Mock()
+
+        def quota_openai(**kwargs):
+            stream = MagicMock()
+            stream.__enter__.return_value = [quota_event]
+            client = MagicMock()
+            client.__enter__.return_value = client
+            client.responses.create.return_value = stream
+            return client
+
+        with modules(**{
+            'openai': {'OpenAI': quota_openai},
+            'agent.process_bootstrap': {'build_keepalive_http_client': Mock(return_value=Mock())},
+            'agent.codex_headers': {'apply_required_codex_headers': Mock()},
+            'hermes_cli.auth': {'get_codex_auth_status': lambda: {'logged_in': True}},
+            'hermes_cli.auth_codex': {'resolve_codex_runtime_credentials': quota_refresh},
+        }):
+            with self.assertRaises(setup.ModelSetupError):
+                setup.probe('codex', 'gpt-5.3-codex', {'api_key': 'stale-plus-token', 'base_url': 'https://chatgpt.com/backend-api/codex'})
+        quota_refresh.assert_not_called()
+
     def test_claude_probe_uses_hermes_oauth_adapter_without_tools(self):
         client = MagicMock()
         client.__enter__.return_value = client

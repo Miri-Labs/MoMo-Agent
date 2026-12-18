@@ -88,6 +88,14 @@ class ProviderQuotaParserTests(unittest.TestCase):
         self.assertEqual(snap.buckets[0].window, "30d")
         self.assertEqual(snap.to_dict()["buckets"][0]["used_percent"], 100)
 
+    def test_codex_auth_error_prompts_relogin_in_model_settings(self) -> None:
+        token = _make_jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "acct_jwt_123"}})
+        with patch.object(pq, "_read_codex_oauth_credentials", return_value=(token, "acct_jwt_123")):
+            snap = pq.fetch_codex_quota(requester=lambda *_a, **_kw: (401, b'{"detail":"token_expired"}'), now=1000.0)
+        self.assertEqual(snap.status, "error")
+        self.assertIn("设置 → 模型", snap.error)
+        self.assertIn("重新登录", snap.error)
+
     def test_claude_oauth_usage_and_extra_usage(self) -> None:
         captured: list[tuple[str, dict[str, str]]] = []
 

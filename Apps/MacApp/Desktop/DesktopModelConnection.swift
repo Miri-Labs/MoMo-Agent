@@ -9,10 +9,24 @@ struct DesktopModelLogin: Identifiable {
     let id = UUID()
     let provider: DesktopModelProvider
     let flow: DesktopModelLoginFlow
+    let force: Bool
+    let applyAfterLogin: Bool
     var authorizationURL: URL?
     var code: String?
     var expiresAt = Date.now.addingTimeInterval(300)
     var failure: String?
+
+    init(
+        provider: DesktopModelProvider,
+        flow: DesktopModelLoginFlow,
+        force: Bool = false,
+        applyAfterLogin: Bool = false
+    ) {
+        self.provider = provider
+        self.flow = flow
+        self.force = force
+        self.applyAfterLogin = applyAfterLogin
+    }
 }
 
 private struct ModelAuthorization: Decodable {
@@ -72,6 +86,20 @@ enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
         case .api: String(localized: "填写兼容 OpenAI 的 API 地址、模型和密钥。")
         }
     }
+
+    func matches(noticeProvider: String) -> Bool {
+        let normalized = noticeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch self {
+        case .codex: return normalized == "openai-codex" || normalized == "codex"
+        case .claude: return normalized == "anthropic" || normalized == "claude"
+        case .agy: return normalized == "agy" || normalized == "antigravity"
+        case .api: return normalized == "custom" || normalized == "api"
+        }
+    }
+
+    static func subscriptionProvider(forNotice noticeProvider: String) -> DesktopModelProvider? {
+        allCases.first { $0 != .api && $0.matches(noticeProvider: noticeProvider) }
+    }
 }
 
 struct DesktopModelAccount: Decodable, Sendable {
@@ -87,7 +115,22 @@ extension DesktopModelProvider: Decodable {}
 
 extension DesktopModel {
     var subscriptionConnected: Bool { modelAccount?.provider == modelProvider && modelAccount?.connected == true }
-    var modelActionLabel: String { modelProvider == .api || subscriptionConnected ? String(localized: "验证并继续") : String(localized: "登录 \(modelProvider.name)") }
+    var activeAuthNoticeForSelectedProvider: ProviderServiceNotice? {
+        guard let notice = taskStore?.providerNotice,
+              subscriptionReloginTarget(for: notice) == modelProvider
+        else { return nil }
+        return notice
+    }
+    var subscriptionNeedsReauth: Bool { activeAuthNoticeForSelectedProvider != nil }
+
+    func subscriptionReloginTarget(for notice: ProviderServiceNotice) -> DesktopModelProvider? {
+        guard notice.kind == "auth" else { return nil }
+        if let provider = DesktopModelProvider.subscriptionProvider(forNotice: notice.provider) {
+            return provider
+        }
+        return notice.provider == "unknown" && modelProvider != .api ? modelProvider : nil
+    }
+    var modelActionLabel: String { modelProvider == .api || (subscriptionConnected && !subscriptionNeedsReauth) ? String(localized: "验证并继续") : String(localized: "登录 \(modelProvider.name)") }
 
     func refreshModelAccount(force: Bool = false) async {
         guard isPrepared, modelProvider != .api, busy == nil, modelLogin == nil else { return }
@@ -122,25 +165,46 @@ extension DesktopModel {
         await task.value
     }
 
-    func beginModelLogin(flow: DesktopModelLoginFlow = .device) {
+    func beginModelLogin(
+        flow: DesktopModelLoginFlow = .device,
+        force: Bool = false,
+        applyAfterLogin: Bool = false
+    ) {
         guard busy == nil, modelProvider != .api else { return }
         cancelModelConnection()
         modelConnectionCancelled = false
         failure = nil
-        let login = DesktopModelLogin(provider: modelProvider, flow: flow)
+        let login = DesktopModelLogin(
+            provider: modelProvider,
+            flow: flow,
+            force: force,
+            applyAfterLogin: applyAfterLogin
+        )
         modelLogin = login
         modelLoginTask = Task {
             defer { if modelLogin?.id == login.id { modelLoginTask = nil } }
             do {
-                var account = try await modelCommand("status", provider: login.provider)
-                guard modelLogin?.id == login.id else { return }
-                if !account.connected {
+                var account: DesktopModelAccount
+                if login.force {
                     account = try await modelCommand("login", provider: login.provider, timeout: max(0.1, login.expiresAt.timeIntervalSinceNow))
+                } else {
+                    account = try await modelCommand("status", provider: login.provider)
+                    guard modelLogin?.id == login.id else { return }
+                    if !account.connected {
+                        account = try await modelCommand("login", provider: login.provider, timeout: max(0.1, login.expiresAt.timeIntervalSinceNow))
+                    }
                 }
                 guard modelLogin?.id == login.id, !Task.isCancelled else { return }
-                applyModelAccount(account)
-                if account.connected { modelLoginTask = nil; modelLogin = nil }
-                else { modelLogin?.failure = String(localized: "登录尚未完成，请重试。") }
+                applyModelAccount(account, updateSelection: !login.force)
+                if account.connected {
+                    modelLoginTask = nil
+                    modelLogin = nil
+                    if login.applyAfterLogin, !modelName.isEmpty {
+                        await startAgent()
+                    }
+                } else {
+                    modelLogin?.failure = String(localized: "登录尚未完成，请重试。")
+                }
             } catch is CancellationError { }
             catch { if modelLogin?.id == login.id { modelLogin?.failure = error.localizedDescription } }
         }
@@ -148,8 +212,8 @@ extension DesktopModel {
 
     func connectModel(continueSetup: Bool) async {
         guard busy == nil, !loadingModelAccount, modelLogin == nil else { return }
-        if modelProvider != .api, !subscriptionConnected {
-            beginModelLogin()
+        if modelProvider != .api, !subscriptionConnected || subscriptionNeedsReauth {
+            beginModelLogin(force: subscriptionNeedsReauth, applyAfterLogin: !continueSetup && !modelName.isEmpty)
         } else if continueSetup { await startAndContinue() }
         else { await startAgent() }
     }

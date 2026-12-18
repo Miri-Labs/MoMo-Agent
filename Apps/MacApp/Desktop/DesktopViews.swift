@@ -301,6 +301,15 @@ struct DesktopRoot: View {
             ),
             presenting: model.taskStore?.activeProviderNotice
         ) { notice in
+            if let provider = model.subscriptionReloginTarget(for: notice) {
+                Button("重新登录") {
+                    model.taskStore?.dismissProviderNotice(notice.id)
+                    model.modelProvider = provider
+                    model.managingModel = true
+                    model.pendingModelRelogin = true
+                    openWindow(id: MoMoAgentMacApp.settingsID)
+                }
+            }
             Button("更换模型服务") {
                 model.taskStore?.dismissProviderNotice(notice.id)
                 model.managingModel = true
@@ -2584,7 +2593,7 @@ struct DesktopSettings: View {
         .environment(\.desktopSettingsDensity, true)
         .onAppear {
             model.loadLifePulseConfiguration()
-            if model.managingModel { open(.model); model.managingModel = false }
+            if model.managingModel { openModelSettingsIfRequested() }
             else if model.managingConnection { open(.devices); model.managingConnection = false }
             else if model.managingSpeech { open(.speech); model.managingSpeech = false }
             else if model.managingDiagnostics { open(.advanced); model.managingDiagnostics = false }
@@ -2596,7 +2605,7 @@ struct DesktopSettings: View {
             if show { open(.devices); model.managingConnection = false }
         }
         .onChange(of: model.managingModel) { _, show in
-            if show { open(.model); model.managingModel = false }
+            if show { openModelSettingsIfRequested() }
         }
         .onChange(of: model.managingSpeech) { _, show in
             if show { open(.speech); model.managingSpeech = false }
@@ -2609,6 +2618,15 @@ struct DesktopSettings: View {
     private func open(_ page: Page) {
         search = ""
         navigate(.pane(page))
+    }
+
+    private func openModelSettingsIfRequested() {
+        open(.model)
+        model.managingModel = false
+        if model.pendingModelRelogin {
+            model.pendingModelRelogin = false
+            model.beginModelLogin(force: true, applyAfterLogin: !model.modelName.isEmpty)
+        }
     }
 
     private var matchingPages: [Page] {
@@ -2640,9 +2658,9 @@ struct DesktopSettings: View {
         Form {
             if let notice = model.taskStore?.providerNotice {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "info.circle.fill")
+                    Image(systemName: notice.kind == "auth" ? "exclamationmark.triangle.fill" : "info.circle.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(notice.kind == "auth" ? MoMoPalette.failure : .secondary)
                         .padding(.top, 1)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
@@ -2653,7 +2671,17 @@ struct DesktopSettings: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 8)
+                    if let provider = model.subscriptionReloginTarget(for: notice),
+                       model.modelLogin == nil {
+                        Button("重新登录") {
+                            model.modelProvider = provider
+                            model.beginModelLogin(force: true, applyAfterLogin: !model.modelName.isEmpty)
+                        }
+                        .buttonStyle(DesktopSetupButton(minimumHeight: 28, fontSize: 12))
+                        .disabled(model.busy != nil)
+                        .accessibilityIdentifier("settings.providerNotice.relogin")
+                    }
                 }
                 .accessibilityIdentifier("settings.providerNotice")
             }

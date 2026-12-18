@@ -691,6 +691,33 @@ def model_context_window(model_cfg: dict) -> int | None:
     return window
 
 
+def refresh_codex_runtime_token(data: Path) -> str | None:
+    """Force-refresh MoMo's Codex OAuth token in-place and return the new access token, if any."""
+    import sys as _sys
+
+    if str(REPOSITORY / "Vendor/HermesAgent") not in _sys.path:
+        _sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
+    if str(REPOSITORY / "Apps/MacApp/Runtime") not in _sys.path:
+        _sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
+    from momo_agent import credentials_directory
+    from hermes_cli.auth import get_codex_auth_status
+    from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+
+    old_profile = os.environ.get("HERMES_HOME")
+    os.environ["HERMES_HOME"] = str(credentials_directory(data))
+    try:
+        if not get_codex_auth_status().get("logged_in"):
+            return None
+        creds = resolve_codex_runtime_credentials(force_refresh=True)
+        token = str((creds or {}).get("api_key") or "").strip()
+        return token or None
+    finally:
+        if old_profile is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = old_profile
+
+
 def resolve_superagent_llm(data: Path) -> dict:
     """Bridge MoMo's configured model & subscription/API credentials into dsh-llm-pi-ai config."""
     import sys as _sys
