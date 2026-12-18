@@ -802,6 +802,42 @@ jobs:
         self.assertEqual(len(v_bash_fallback), 1, v_bash_fallback)
         self.assertIn("bash -n", v_bash_fallback[0])
 
+    def test_agy_chat_router_isolation_guard_is_falsifiable(self) -> None:
+        gw_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/gateway.py").read_text(encoding="utf-8")
+        pol_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/policies.py").read_text(encoding="utf-8")
+        mcp_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py").read_text(encoding="utf-8")
+
+        # Real codebase passes cleanly.
+        self.assertEqual(INV._find_agy_chat_router_isolation_violations(gw_src, pol_src, mcp_src), [])
+
+        # Mutation 1: launching Chat Router with dangerously_skip_permissions=True fails.
+        m1 = gw_src.replace(
+            "self._make_client(router_dir, dangerously_skip_permissions=False)",
+            "self._make_client(router_dir, dangerously_skip_permissions=True)",
+            1,
+        )
+        v1 = INV._find_agy_chat_router_isolation_violations(m1, pol_src, mcp_src)
+        self.assertTrue(any("dangerously_skip_permissions=False" in v for v in v1), v1)
+
+        # Mutation 2: using AllowAllPolicy() inside _dispatch_chat_trigger fails.
+        m2 = gw_src.replace("policy=router_policy,", "policy=AllowAllPolicy(),", 1)
+        v2 = INV._find_agy_chat_router_isolation_violations(m2, pol_src, mcp_src)
+        self.assertTrue(any("AllowAllPolicy" in v for v in v2), v2)
+
+        # Mutation 3: leaking a write tool into CHAT_ROUTER_MCP_TOOLS fails.
+        m3 = pol_src.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_write_notebook",\n})',
+            1,
+        )
+        v3 = INV._find_agy_chat_router_isolation_violations(gw_src, m3, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3), v3)
+
+        # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker fails.
+        m4 = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",', 1)
+        v4 = INV._find_agy_chat_router_isolation_violations(m4, pol_src, mcp_src)
+        self.assertTrue(any("acknowledgement" in v for v in v4), v4)
+
 
 if __name__ == "__main__":
     unittest.main()

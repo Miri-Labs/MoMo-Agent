@@ -1135,6 +1135,134 @@ def _walk_without_nested_stmts(node: ast.AST):
         yield from _walk_without_nested_stmts(child)
 
 
+def _find_agy_chat_router_isolation_violations(
+    gateway_src: str,
+    policies_src: str,
+    mcp_bridge_src: str,
+) -> list[str]:
+    """AST-based check enforcing AGY's two-tier Chat Router + concurrent Chat Worker isolation."""
+    violations: list[str] = []
+    try:
+        gw_ast = ast.parse(gateway_src, filename="gateway.py")
+        pol_ast = ast.parse(policies_src, filename="policies.py")
+        mcp_ast = ast.parse(mcp_bridge_src, filename="mcp_bridge.py")
+    except SyntaxError as exc:
+        return [f"AGY chat router isolation syntax error: {exc}"]
+
+    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS must exist and stay strictly disjoint from write/Dream tools.
+    router_tools_val: set[str] | None = None
+    write_tools_val: set[str] = set()
+    dream_tools_val: set[str] = set()
+    for node in pol_ast.body:
+        target_name = None
+        value_node = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        if target_name in ("CHAT_ROUTER_MCP_TOOLS", "MOMO_MCP_WRITE_TOOLS", "DREAM_MCP_READ_TOOLS") and isinstance(value_node, ast.Call):
+            extracted: set[str] = set()
+            for arg in value_node.args:
+                if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
+                    for elt in arg.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            extracted.add(elt.value)
+            if target_name == "CHAT_ROUTER_MCP_TOOLS":
+                router_tools_val = extracted
+            elif target_name == "MOMO_MCP_WRITE_TOOLS":
+                write_tools_val = extracted
+            elif target_name == "DREAM_MCP_READ_TOOLS":
+                dream_tools_val = extracted
+    if not router_tools_val or not {"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker"}.issubset(router_tools_val):
+        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must declare momo_dispatch_worker, momo_attach_worker, and momo_manage_worker")
+    elif router_tools_val & (write_tools_val | dream_tools_val):
+        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from write and Dream tools")
+
+    # 2. gateway.py: warm Chat Router client must disable --dangerously-skip-permissions.
+    fn_warm_chat = _find_func_ast(gw_ast, "_ensure_warm_chat_client", class_name="AgyGateway")
+    if fn_warm_chat is None or not _ast_has_call(
+        fn_warm_chat,
+        "_make_client",
+        required_keywords={"dangerously_skip_permissions": False},
+        attr_only=True,
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _ensure_warm_chat_client must launch Chat Router with dangerously_skip_permissions=False"
+        )
+
+    # 3. gateway.py: _dispatch_chat_trigger must enforce McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS) and router_only MCP scope (never AllowAllPolicy).
+    fn_dispatch_chat = _find_func_ast(gw_ast, "_dispatch_chat_trigger", class_name="AgyGateway")
+    if (
+        fn_dispatch_chat is None
+        or not _ast_has_call(fn_dispatch_chat, "McpOnlyPolicy")
+        or not _ast_references_ident(fn_dispatch_chat, "CHAT_ROUTER_MCP_TOOLS")
+        or not _ast_has_call(fn_dispatch_chat, "_mcp_servers", required_keywords={"router_only": True}, attr_only=True)
+        or _ast_has_call(fn_dispatch_chat, "AllowAllPolicy")
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _dispatch_chat_trigger must scope Chat Router with McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS) and _mcp_servers(router_only=True), never AllowAllPolicy()"
+        )
+
+    # 4. gateway.py: _mcp_dispatch_chat_worker must emit immediate 'acknowledgement' and spawn _run_chat_worker.
+    fn_mcp_dispatch = _find_func_ast(gw_ast, "_mcp_dispatch_chat_worker", class_name="AgyGateway")
+    has_ack_deliver = False
+    if fn_mcp_dispatch is not None:
+        for node in ast.walk(fn_mcp_dispatch):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_deliver_outbound"
+                and node.args
+                and isinstance(node.args[0], ast.Dict)
+            ):
+                for k, v in zip(node.args[0].keys, node.args[0].values):
+                    if (
+                        isinstance(k, ast.Constant)
+                        and k.value == "kind"
+                        and isinstance(v, ast.Constant)
+                        and v.value == "acknowledgement"
+                    ):
+                        has_ack_deliver = True
+                        break
+            if has_ack_deliver:
+                break
+    if (
+        fn_mcp_dispatch is None
+        or not has_ack_deliver
+        or not _ast_has_call(fn_mcp_dispatch, "_run_chat_worker", attr_only=True)
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _mcp_dispatch_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound and spawn _run_chat_worker"
+        )
+
+    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem and worktree-scoped deliverable resolution.
+    fn_chat_worker = _find_func_ast(gw_ast, "_run_chat_worker", class_name="AgyGateway")
+    if (
+        fn_chat_worker is None
+        or not _ast_references_ident(fn_chat_worker, "_chat_worker_sem")
+        or not _ast_has_call(fn_chat_worker, "_deliver_outbound", attr_only=True)
+        or _ast_has_call(fn_chat_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound without delivery_cwd (preserving isolated worktree scoping)"
+        )
+
+    # 6. mcp_bridge.py: handle_mcp_jsonrpc must gate CHAT_ROUTER_MCP_TOOLS behind router_only.
+    fn_handle_mcp = _find_func_ast(mcp_ast, "handle_mcp_jsonrpc")
+    if (
+        fn_handle_mcp is None
+        or not _ast_references_ident(fn_handle_mcp, "router_only")
+        or not _ast_references_ident(fn_handle_mcp, "CHAT_ROUTER_MCP_TOOLS")
+    ):
+        violations.append(
+            "backends/agy/mcp_bridge.py: handle_mcp_jsonrpc must scope CHAT_ROUTER_MCP_TOOLS strictly behind router_only"
+        )
+
+    return violations
+
+
 def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
     """AST-based check ensuring `backends/agy/` never passes data roots via `add_dirs=` or `--add-dir`.
 
@@ -3269,6 +3397,14 @@ def main() -> int:
                 and "_worker_sem" in agy_gateway_src
             ),
             "backends/agy/{triage,gateway,oneshot}.py: AGY must maintain Codex-parity proactive orchestration (DEFAULT_PROACTIVE_RULES, PROACTIVE_PREFERENCES.md, stateful _proactive_session_id, recent_tickets/proactive_feedback/life_context, concurrent _worker_sem, worker ticket worktree deliverable resolution & DSH_SUPERAGENT_MOMO_SOURCE_ID, and fast DEFAULT_ONESHOT_MODEL default)",
+        )
+        agy_mcp_bridge_for_router = read("Apps/MacApp/Runtime/backends/agy/mcp_bridge.py")
+        FAILURES.extend(
+            _find_agy_chat_router_isolation_violations(
+                agy_gateway_src,
+                agy_policies,
+                agy_mcp_bridge_for_router,
+            )
         )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")

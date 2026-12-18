@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 from .policies import (
+    CHAT_ROUTER_MCP_TOOLS,
     DREAM_MCP_READ_TOOLS,
     MOMO_MCP_NETWORK_READ_TOOLS,
     MOMO_MCP_READONLY_TOOLS,

@@ -8198,7 +8198,7 @@ class SuperAgentGateway:
                 )
             return web.json_response({"status": "sent"})
 
-        if kind == "reply":
+        if kind == "reply" and result_outcome != "failed":
             self._clear_provider_notice_if_recovered(self._active_provider_hint())
         if linked_run:
             run_id = linked_run["run_id"]

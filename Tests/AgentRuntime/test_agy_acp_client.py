@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Runtime"))
 sys.path.insert(0, str(ROOT / "Apps/MacApp/Context"))
 
 from backends.agy.acp_client import (
+    CHAT_ROUTER_MCP_TOOLS,
     DEFAULT_AGY_CLI_DIR_NAME,
     AcpProcessExitedError,
     AcpRpcError,
@@ -668,6 +669,69 @@ class AgyAcpClientTests(unittest.TestCase):
             self.assertEqual(cancelled_turn.stop_reason, "cancelled")
         finally:
             client.close()
+
+    def test_mcp_only_policy_chat_router_scope_and_on_denied_callback(self) -> None:
+        denied: list[tuple[str, str]] = []
+        policy = McpOnlyPolicy(
+            allowed_tools=CHAT_ROUTER_MCP_TOOLS,
+            allowed_servers=("momo",),
+            on_denied=lambda tc, reason: denied.append((str(tc.get("name") or ""), reason)),
+        )
+        opts = [
+            {"optionId": "allow", "name": "Allow Once", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Reject Once", "kind": "reject_once"},
+        ]
+
+        # Allowed router MCP tool passes with allow_once.
+        ok = policy.evaluate(
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "momo", "ToolName": "momo_dispatch_worker", "Arguments": {}},
+            },
+            opts,
+        )
+        self.assertTrue(ok.allow)
+        self.assertEqual(ok.option_id, "allow")
+        self.assertEqual(denied, [])
+
+        # Built-in shell tool is denied and invokes on_denied.
+        bad_shell = policy.evaluate(
+            {"name": "run_command", "kind": "execute", "args": {"CommandLine": "ls"}},
+            opts,
+        )
+        self.assertFalse(bad_shell.allow)
+        self.assertEqual(bad_shell.option_id, "deny")
+
+        # Non-router MoMo MCP tool is denied and invokes on_denied.
+        bad_mcp = policy.evaluate(
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "momo", "ToolName": "momo_write_notebook", "Arguments": {}},
+            },
+            opts,
+        )
+        self.assertFalse(bad_mcp.allow)
+        self.assertEqual(bad_mcp.option_id, "deny")
+
+        # Wrong MCP server is denied and invokes on_denied.
+        bad_srv = policy.evaluate(
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "other", "ToolName": "momo_dispatch_worker", "Arguments": {}},
+            },
+            opts,
+        )
+        self.assertFalse(bad_srv.allow)
+        self.assertEqual(bad_srv.option_id, "deny")
+
+        self.assertEqual(len(denied), 3)
+        self.assertEqual(denied[0][0], "run_command")
+        self.assertIn("non-MCP", denied[0][1])
+        self.assertIn("momo/momo_write_notebook", denied[1][1])
+        self.assertIn("other/momo_dispatch_worker", denied[2][1])
 
 
 if __name__ == "__main__":
