@@ -3113,6 +3113,39 @@ def main() -> int:
         "DesktopViews.swift: Settings quota card and Antigravity capability sections must read committed activeModel/activeModelProvider instead of draft modelProvider",
     )
 
+    # 17b. Vendor/HermesAgent fully retired — zero imports or bundled artifacts may remain
+    check(
+        not (ROOT / "Vendor/HermesAgent").exists()
+        and not (ROOT / "Vendor/HermesAgent.UPSTREAM.json").exists()
+        and not (ROOT / "Apps/MacApp/MemoryUI").exists()
+        and not (ROOT / "Apps/MacApp/Desktop/MemoryWeb").exists(),
+        "Vendor/HermesAgent, HermesAgent.UPSTREAM.json, and dead Hermes StarMap UI (MemoryUI/MemoryWeb) must remain removed",
+    )
+    hermes_import_violations: list[str] = []
+    banned_hermes_roots = frozenset({"hermes_cli", "hermes_constants", "hermes_state", "hermes_state_runtime", "agent"})
+    for scan_root in ("Apps", "Scripts", "Tests"):
+        for py_file in sorted((ROOT / scan_root).rglob("*.py")):
+            rel = py_file.relative_to(ROOT).as_posix()
+            try:
+                tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            except (OSError, SyntaxError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top in banned_hermes_roots:
+                            hermes_import_violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top in banned_hermes_roots:
+                        hermes_import_violations.append(f"{rel}:{node.lineno} imports from {node.module}")
+    check(
+        not hermes_import_violations,
+        "Zero Python modules may import retired Vendor/HermesAgent packages (hermes_cli/hermes_constants/hermes_state/agent.*): "
+        + "; ".join(hermes_import_violations[:5]),
+    )
+
     # 18. Context-pack per-section budgeting & full-window connector retention
     ir_py = read("Apps/MacApp/Context/interest_reading.py")
     check("pack_json[:" not in ir_py and "_serialize_budgeted_context_pack(" in ir_py,

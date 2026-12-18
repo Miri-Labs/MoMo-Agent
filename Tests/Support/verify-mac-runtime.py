@@ -19,7 +19,8 @@ dsh = root / 'superagent/node_modules/.bin/dsh'
 script = root / 'Apps/MacApp/Runtime/momo_agent.py'
 info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
 assert 'MoMoRepositoryRoot' not in info
-assert not (root / 'Vendor/HermesAgent/run_agent.py').exists()
+assert not (root / 'Vendor/HermesAgent').exists()
+assert not (root / 'Vendor/HermesAgent.UPSTREAM.json').exists()
 assert not (script.parent / 'personal_agent.py').exists()
 assert os.access(node, os.X_OK), f'Missing bundled Node binary: {node}'
 assert os.access(dsh, os.X_OK), f'Missing bundled dsh binary: {dsh}'

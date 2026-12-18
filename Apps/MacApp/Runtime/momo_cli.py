@@ -29,7 +29,6 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
     sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
 sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Context"))
-sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
 
 from superagent_runtime import classify_transcript_span
 
@@ -891,7 +890,7 @@ _WEB_SEARCH_ENV_KEYS = ("TAVILY_API_KEY", "TAVILY_BASE_URL", "BRAVE_SEARCH_API_K
 
 def _configure_provider_env(data: Path) -> None:
     from momo_agent import credentials_directory
-    os.environ.setdefault("HERMES_HOME", str(credentials_directory(data)))
+    os.environ.setdefault("MOMO_PROFILE_DIR", str(credentials_directory(data)))
 
 
 def _read_web_search_env(data_dir: Path | None) -> dict[str, str]:

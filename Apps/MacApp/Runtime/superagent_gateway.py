@@ -37,8 +37,6 @@ if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
     sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
 if str(REPOSITORY / "Apps/MacApp/Context") not in sys.path:
     sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Context"))
-if str(REPOSITORY / "Vendor/HermesAgent") not in sys.path:
-    sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
 
 from momo_memory import memory_home
 from memory_search import MemorySearch, SEARCH_SCHEMA, READ_SCHEMA, execute_search_tool
@@ -5687,11 +5685,15 @@ class SuperAgentGateway:
             return output
 
         if provider == "anthropic":
-            from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs, create_anthropic_message
-            from agent.anthropic_credentials import _is_oauth_token
+            from anthropic_transport import (
+                build_anthropic_client,
+                build_anthropic_kwargs,
+                create_anthropic_message,
+                is_oauth_token,
+            )
 
             token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
-            is_oauth = _is_oauth_token(token)
+            is_oauth = is_oauth_token(token)
             with background_provider_request(self.data, scope), build_anthropic_client(token, llm["base_url"], timeout=120) as client:
                 while True:
                     check_round()
@@ -5743,8 +5745,7 @@ class SuperAgentGateway:
         from openai import OpenAI
 
         if provider == "openai-codex":
-            from agent.codex_headers import apply_required_codex_headers
-            from agent.process_bootstrap import build_keepalive_http_client
+            from codex_transport import apply_required_codex_headers, build_keepalive_http_client
 
             token = llm["env"]["MOMO_LLM_API_KEY"]
             client_kwargs: dict = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
@@ -5764,9 +5765,9 @@ class SuperAgentGateway:
         )
         with background_provider_request(self.data, scope), client_ctx as client:
             if use_responses_api:
-                from agent.auxiliary_client import _CodexCompletionsAdapter
+                from codex_transport import CodexCompletionsAdapter
 
-                completions = _CodexCompletionsAdapter(client, model_id)
+                completions = CodexCompletionsAdapter(client, model_id)
             else:
                 completions = client.chat.completions
             while True:

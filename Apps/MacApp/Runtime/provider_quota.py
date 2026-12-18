@@ -214,7 +214,7 @@ def _read_codex_oauth_credentials(auth_dir: Path | None = None) -> tuple[str, st
     """
     resolved_dir = auth_dir
     if resolved_dir is None:
-        env_home = os.environ.get("HERMES_HOME", "").strip()
+        env_home = os.environ.get("MOMO_PROFILE_DIR", "").strip() or os.environ.get("HERMES_HOME", "").strip()
         if not env_home:
             return None
         resolved_dir = Path(env_home).expanduser()
@@ -380,14 +380,13 @@ def fetch_codex_quota(
 
 
 def _read_claude_oauth_token() -> str | None:
-    with contextlib.suppress(Exception):
-        from agent.anthropic_credentials import _is_oauth_token, read_claude_code_credentials
+    from anthropic_transport import is_oauth_token, read_claude_code_credentials
 
-        creds = read_claude_code_credentials()
-        if isinstance(creds, dict):
-            token = str(creds.get("accessToken") or "").strip()
-            if token and _is_oauth_token(token):
-                return token
+    creds = read_claude_code_credentials()
+    if isinstance(creds, dict):
+        token = str(creds.get("accessToken") or "").strip()
+        if token and is_oauth_token(token):
+            return token
     return None
 
 

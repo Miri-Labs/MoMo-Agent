@@ -18,7 +18,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'Apps/MacApp/Context'), str(ROOT / 'Apps/MacApp/Runtime'),
-                str(ROOT / 'Apps/MacApp/Access'), str(ROOT / 'Vendor/HermesAgent')]
+                str(ROOT / 'Apps/MacApp/Access')]
 from context_store import ContextStore, digest
 from context_server import ContextService
 from life_illustrations import LifeIllustrations, evidence_for, is_dense_conversation, visit_evidence, trajectory_evidence, window_at

@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from momo_agent import SOURCE, profile_directory, atomic_private, child_environment, read_connection
+from momo_agent import profile_directory, atomic_private, child_environment, read_connection
 from provider_notice import classify_provider_issue, clear_verified_provider
 from backends import AutoBackend, ModelSetupError
 
@@ -46,8 +46,11 @@ def login(provider: str, authorize=lambda **fields: None, flow: str = "device") 
     return account(provider)
 
 
-def resolve_credentials(provider: str, model: str) -> dict:
-    return AutoBackend.auth_provider(provider).resolve_credentials(model)
+def resolve_credentials(provider: str, model: str, *, auth_dir: Path | None = None) -> dict:
+    auth_provider = AutoBackend.auth_provider(provider)
+    if auth_dir is not None and provider == "codex":
+        return auth_provider.resolve_credentials(model, auth_dir=auth_dir)
+    return auth_provider.resolve_credentials(model)
 
 
 def probe(provider: str, model: str, credentials: dict) -> None:
@@ -131,7 +134,6 @@ def main() -> int:
     environment["PATH"] = str(Path.home() / ".local/bin") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     environment.update(preserved)
     os.environ.clear(); os.environ.update(environment)
-    sys.path.insert(0, str(SOURCE))
     try:
         protocol = sys.stdout
         expires_at = time.time() + 300

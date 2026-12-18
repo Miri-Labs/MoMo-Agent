@@ -22,23 +22,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MAGICS = {bytes.fromhex(x) for x in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
-EXCLUDED_ANYWHERE = {'tests', '__pycache__', '.venv', 'node_modules', '.github'}
-EXCLUDED_HERMES_TOP_LEVEL = {
-    'website', 'apps', 'ui', 'ui-tui', 'docs', 'contributors',
-    # Unused top-level upstream Hermes directories not imported by MoMo's Mac runtime.
-    # Matched strictly against upstream_path.parts[0] so nested runtime packages such as
-    # plugins/web/ are never stripped by accident.
-    'optional-skills', 'locales', 'skills', 'web', 'scripts', 'plugin-catalog',
-    'tui_gateway', 'evals', 'acp_adapter', 'cron', 'docker', 'benchmarks',
-    'examples', 'assets',
-}
-EXCLUDED_HERMES_PLUGINS = {
-    'platforms', 'hermes-achievements', 'kanban', 'google_meet',
-    'teams_pipeline', 'video_gen', 'dashboard_auth', 'browser',
-    'security-guidance', 'disk-cleanup', 'cron_providers',
-    'computer_use', 'context_engine', 'memory', 'image_gen', 'web',
-}
-RETIRED_ENTRY_POINTS = {'cli.py', 'run_agent.py', 'gateway/run.py', 'hermes_cli/main.py', 'uv.lock'}
 
 
 def run(*args, **kwargs):
@@ -47,21 +30,12 @@ def run(*args, **kwargs):
 
 def copy_sources(destination: Path) -> None:
     paths = run('git', '-C', ROOT, 'ls-files', '-z', 'Apps/MacApp/Runtime', 'Apps/MacApp/Access',
-                'Apps/MacApp/Context', 'Vendor/HermesAgent', 'Vendor/HermesAgent.UPSTREAM.json',
-                'Vendor/SuperAgent', 'Vendor/SuperAgent.UPSTREAM.json', capture_output=True).stdout
+                'Apps/MacApp/Context', 'Vendor/SuperAgent', 'Vendor/SuperAgent.UPSTREAM.json',
+                capture_output=True).stdout
     for raw in paths.split(b'\0'):
         if not raw:
             continue
         relative = Path(os.fsdecode(raw))
-        if relative.parts[:2] == ('Vendor', 'HermesAgent'):
-            upstream_path = relative.relative_to('Vendor/HermesAgent')
-            if (upstream_path.as_posix() in RETIRED_ENTRY_POINTS
-                    or upstream_path.parts[0] in EXCLUDED_HERMES_TOP_LEVEL
-                    or any(p in EXCLUDED_ANYWHERE for p in upstream_path.parts)
-                    or (len(upstream_path.parts) >= 2
-                        and upstream_path.parts[0] == 'plugins'
-                        and upstream_path.parts[1] in EXCLUDED_HERMES_PLUGINS)):
-                continue
         source = ROOT / relative
         if source.name == '.env' or source.is_symlink():
             raise ValueError(f'Unexpected runtime source: {relative}')

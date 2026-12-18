@@ -20,8 +20,6 @@ from collections.abc import Callable
 
 RUNTIME_DIR = Path(__file__).resolve().parent
 REPOSITORY = Path(__file__).resolve().parents[3]
-SOURCE = REPOSITORY / "Vendor" / "HermesAgent"
-UPSTREAM = REPOSITORY / "Vendor" / "HermesAgent.UPSTREAM.json"
 DEFAULT_DATA = Path.home() / "Library/Application Support/MoMoAgent/Agent"
 RUNTIME_LOCK = REPOSITORY / "Apps/MacApp/Runtime/requirements.lock"
 ACCESS_LOCK = REPOSITORY / "Apps/MacApp/Access/requirements.lock"
@@ -133,8 +131,7 @@ def child_environment(data: Path) -> dict[str, str]:
     if "*" not in entries: entries += [host for host in ("127.0.0.1", "localhost", "::1") if host not in entries]
     environment["NO_PROXY"] = environment["no_proxy"] = ",".join(entries)
     environment.update({
-        "HERMES_HOME": str(profile_directory(data)),
-        "HERMES_RUNTIME_DIR": str(data / "runtime/tools"),
+        "MOMO_PROFILE_DIR": str(profile_directory(data)),
         "PYTHONUNBUFFERED": "1",
         "PYTHONPYCACHEPREFIX": str(data / "runtime/bytecode"),
     })
@@ -142,10 +139,8 @@ def child_environment(data: Path) -> dict[str, str]:
 
 
 def fingerprint() -> dict:
-    upstream = json.loads(UPSTREAM.read_text(encoding="utf-8"))
     return {
-        "source": str(SOURCE),
-        "upstream_commit": upstream["commit"],
+        "source": str(RUNTIME_DIR),
         "runtime_lock_sha256": hashlib.sha256(RUNTIME_LOCK.read_bytes()).hexdigest(),
     }
 
@@ -208,9 +203,7 @@ def _prepare_base_python(data: Path, progress: Callable[[str], None] = lambda ph
         executable = data / "runtime/venv/bin/python"
         if not executable.is_file():
             raise ValueError("Agent dependencies changed; prepare a new runtime directory")
-        # Allow upgrading an existing source venv when only the locked Python requirements changed.
-        if record.get("upstream_commit") != expected["upstream_commit"]:
-            raise ValueError("Agent dependencies changed; prepare a new runtime directory")
+        # Allow upgrading an existing source venv in-place when locked Python requirements or manifest schema changed.
         progress("connection")
         prepare_python_packages(data, executable=executable)
         atomic_private(marker, json.dumps(expected, indent=2) + "\n")
