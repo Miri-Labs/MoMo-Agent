@@ -8290,11 +8290,16 @@ class SuperAgentGateway:
                     (ticket_id, now, run_id),
                 )
             else:
+                terminal_error = (
+                    str(body.get("error") or "").strip()[:400] or None
+                    if terminal_status == "failed"
+                    else None
+                )
                 self.bridge.db.execute(
                     """UPDATE chat_runs
-                       SET status=?, ticket_id=coalesce(?, ticket_id), wait_reason=NULL, error=NULL, cancellable=0, updated_at=?
+                       SET status=?, ticket_id=coalesce(?, ticket_id), wait_reason=NULL, error=?, cancellable=0, updated_at=?
                        WHERE run_id=?""",
-                    (terminal_status, ticket_id, now, run_id),
+                    (terminal_status, ticket_id, terminal_error, now, run_id),
                 )
         event = self._committed_chat_event(msg_row)
         if linked_run and ticket_id and address_msg_id:

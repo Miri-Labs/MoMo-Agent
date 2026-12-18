@@ -1149,10 +1149,15 @@ def _find_agy_chat_router_isolation_violations(
     except SyntaxError as exc:
         return [f"AGY chat router isolation syntax error: {exc}"]
 
-    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS must exist and stay strictly disjoint from write/Dream tools.
+    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS must exist and stay strictly disjoint from all execution/read/write/Dream tools.
     router_tools_val: set[str] | None = None
-    write_tools_val: set[str] = set()
-    dream_tools_val: set[str] = set()
+    non_router_tools_val: set[str] = set()
+    _non_router_sets = {
+        "MOMO_MCP_WRITE_TOOLS",
+        "MOMO_MCP_READONLY_TOOLS",
+        "MOMO_MCP_NETWORK_READ_TOOLS",
+        "DREAM_MCP_READ_TOOLS",
+    }
     for node in pol_ast.body:
         target_name = None
         value_node = None
@@ -1162,7 +1167,7 @@ def _find_agy_chat_router_isolation_violations(
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             target_name = node.targets[0].id
             value_node = node.value
-        if target_name in ("CHAT_ROUTER_MCP_TOOLS", "MOMO_MCP_WRITE_TOOLS", "DREAM_MCP_READ_TOOLS") and isinstance(value_node, ast.Call):
+        if target_name in ({"CHAT_ROUTER_MCP_TOOLS"} | _non_router_sets) and isinstance(value_node, ast.Call):
             extracted: set[str] = set()
             for arg in value_node.args:
                 if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
@@ -1171,14 +1176,12 @@ def _find_agy_chat_router_isolation_violations(
                             extracted.add(elt.value)
             if target_name == "CHAT_ROUTER_MCP_TOOLS":
                 router_tools_val = extracted
-            elif target_name == "MOMO_MCP_WRITE_TOOLS":
-                write_tools_val = extracted
-            elif target_name == "DREAM_MCP_READ_TOOLS":
-                dream_tools_val = extracted
+            else:
+                non_router_tools_val |= extracted
     if not router_tools_val or not {"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker"}.issubset(router_tools_val):
         violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must declare momo_dispatch_worker, momo_attach_worker, and momo_manage_worker")
-    elif router_tools_val & (write_tools_val | dream_tools_val):
-        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from write and Dream tools")
+    elif router_tools_val & non_router_tools_val:
+        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream tools")
 
     # 2. gateway.py: warm Chat Router client must disable --dangerously-skip-permissions.
     fn_warm_chat = _find_func_ast(gw_ast, "_ensure_warm_chat_client", class_name="AgyGateway")
@@ -1249,15 +1252,23 @@ def _find_agy_chat_router_isolation_violations(
             "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound without delivery_cwd (preserving isolated worktree scoping)"
         )
 
-    # 6. mcp_bridge.py: handle_mcp_jsonrpc must gate CHAT_ROUTER_MCP_TOOLS behind router_only.
+    # 6. mcp_bridge.py: handle_mcp_jsonrpc must conditionally gate CHAT_ROUTER_MCP_TOOLS and router dispatch behind `if router_only:`.
     fn_handle_mcp = _find_func_ast(mcp_ast, "handle_mcp_jsonrpc")
-    if (
-        fn_handle_mcp is None
-        or not _ast_references_ident(fn_handle_mcp, "router_only")
-        or not _ast_references_ident(fn_handle_mcp, "CHAT_ROUTER_MCP_TOOLS")
-    ):
+    has_router_scope_branch = False
+    has_router_dispatch_branch = False
+    if fn_handle_mcp is not None:
+        for node in ast.walk(fn_handle_mcp):
+            if isinstance(node, ast.If) and _ast_references_ident(node.test, "router_only"):
+                body_block = ast.Module(body=node.body, type_ignores=[])
+                if _ast_references_ident(body_block, "CHAT_ROUTER_MCP_TOOLS") and _ast_references_ident(
+                    body_block, "CHAT_ROUTER_MCP_TOOL_SPECS"
+                ):
+                    has_router_scope_branch = True
+                if _ast_has_call(body_block, "_execute_router_mcp_tool", attr_only=True):
+                    has_router_dispatch_branch = True
+    if not has_router_scope_branch or not has_router_dispatch_branch:
         violations.append(
-            "backends/agy/mcp_bridge.py: handle_mcp_jsonrpc must scope CHAT_ROUTER_MCP_TOOLS strictly behind router_only"
+            "backends/agy/mcp_bridge.py: handle_mcp_jsonrpc must conditionally scope CHAT_ROUTER_MCP_TOOLS and _execute_router_mcp_tool behind `if router_only:`"
         )
 
     return violations

@@ -577,6 +577,7 @@ class AgyWorkerRunner:
         on_trace: Callable[[WorkerTrace], None] | None = None,
         followup_queue: queue.Queue[tuple[int | None, str]] | None = None,
         seal_followup: Callable[[], list[str]] | None = None,
+        on_closing: Callable[[], None] | None = None,
         max_followup_turns: int = 3,
     ) -> WorkerResult:
         from superagent_runtime import MOMO_PROMPT_CONFIG
@@ -759,6 +760,11 @@ class AgyWorkerRunner:
                     and turn.stop_reason != "cancelled"
                     and (stop is None or not stop.is_set())
                 ):
+                    remaining: float | None = None
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining < 20.0:
+                            break
                     chunks: list[str] = []
                     if followup_queue is not None:
                         while True:
@@ -774,11 +780,6 @@ class AgyWorkerRunner:
                         chunks = [c.strip() for c in (seal_followup() or []) if c and c.strip()]
                     if not chunks:
                         break
-                    remaining: float | None = None
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining < 20.0:
-                            break
                     followup_turns += 1
                     trace.turn_count += 1
                     if on_trace is not None:
@@ -812,6 +813,9 @@ class AgyWorkerRunner:
                     if followup_turn.text.strip():
                         turn = followup_turn
             finally:
+                if on_closing is not None:
+                    with contextlib.suppress(Exception):
+                        on_closing()
                 with contextlib.suppress(Exception):
                     client.close_session(sid, timeout=3.0)
 

@@ -824,7 +824,7 @@ jobs:
         v2 = INV._find_agy_chat_router_isolation_violations(m2, pol_src, mcp_src)
         self.assertTrue(any("AllowAllPolicy" in v for v in v2), v2)
 
-        # Mutation 3: leaking a write tool into CHAT_ROUTER_MCP_TOOLS fails.
+        # Mutation 3: leaking a write or read/network tool into CHAT_ROUTER_MCP_TOOLS fails.
         m3 = pol_src.replace(
             '"momo_manage_worker",\n})',
             '"momo_manage_worker",\n    "momo_write_notebook",\n})',
@@ -833,10 +833,36 @@ jobs:
         v3 = INV._find_agy_chat_router_isolation_violations(gw_src, m3, mcp_src)
         self.assertTrue(any("strictly disjoint" in v for v in v3), v3)
 
+        m3b = pol_src.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_web_search",\n})',
+            1,
+        )
+        v3b = INV._find_agy_chat_router_isolation_violations(gw_src, m3b, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3b), v3b)
+
         # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker fails.
         m4 = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",', 1)
         v4 = INV._find_agy_chat_router_isolation_violations(m4, pol_src, mcp_src)
         self.assertTrue(any("acknowledgement" in v for v in v4), v4)
+
+        # Mutation 5: passing delivery_cwd inside _run_chat_worker breaks worktree scoping and fails.
+        m5 = gw_src.replace(
+            "direct_run_id=target_run_id,\n                        legacy_since_ns=worker_started_ns,",
+            "delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,\n                        legacy_since_ns=worker_started_ns,",
+            1,
+        )
+        v5 = INV._find_agy_chat_router_isolation_violations(m5, pol_src, mcp_src)
+        self.assertTrue(any("delivery_cwd" in v for v in v5), v5)
+
+        # Mutation 6: removing `if router_only:` conditional scoping in handle_mcp_jsonrpc fails.
+        m6 = mcp_src.replace(
+            "if router_only:\n        allowed_tools = CHAT_ROUTER_MCP_TOOLS",
+            "if False:\n        allowed_tools = CHAT_ROUTER_MCP_TOOLS",
+            1,
+        )
+        v6 = INV._find_agy_chat_router_isolation_violations(gw_src, pol_src, m6)
+        self.assertTrue(any("if router_only:" in v for v in v6), v6)
 
 
 if __name__ == "__main__":
