@@ -314,6 +314,153 @@ class ProviderQuotaIntegrationTests(unittest.TestCase):
         self.assertFalse(called)
         self.assertFalse(snap.supported)
 
+    def test_codex_quota_never_falls_back_to_local_codex_cli_auth_when_momo_logged_out(self) -> None:
+        cli_home = Path(self.tmp.name) / "local-codex-cli"
+        cli_home.mkdir()
+        cli_token = _make_jwt({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_cli_only"},
+            "exp": 4_102_444_800,
+        })
+        (cli_home / "auth.json").write_text(
+            json.dumps({"tokens": {"access_token": cli_token, "refresh_token": "rt_cli_only"}}),
+            encoding="utf-8",
+        )
+        called = False
+
+        def fake_req(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
+            nonlocal called
+            called = True
+            return 200, b"{}"
+
+        with patch.dict(os.environ, {"CODEX_HOME": str(cli_home), "HOME": str(self.tmp.name)}, clear=False):
+            snap = pq.fetch_active_model_quota(
+                self.data,
+                provider_override="codex",
+                requester=fake_req,
+                now=1000.0,
+            )
+        self.assertFalse(called)
+        self.assertEqual(snap.status, "unavailable")
+        self.assertEqual(snap.provider_label, "Codex")
+        self.assertIn("尚未登录", snap.error)
+
+    def test_codex_quota_reads_momo_hermes_auth_and_invalidates_cache_on_auth_change(self) -> None:
+        cfg_file = self.data / "profile/config.yaml"
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        cfg["model"] = {"provider": "openai-codex", "default": "gpt-5.4"}
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+        cli_home = Path(self.tmp.name) / "other-codex-cli"
+        cli_home.mkdir()
+        cli_token = _make_jwt({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_cli_ignored"},
+            "exp": 4_102_444_800,
+        })
+        (cli_home / "auth.json").write_text(
+            json.dumps({"tokens": {"access_token": cli_token, "refresh_token": "rt_cli"}}),
+            encoding="utf-8",
+        )
+
+        momo_token = _make_jwt({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_momo_real"},
+            "exp": 4_102_444_800,
+        })
+        auth_file = self.data / "profile/auth.json"
+        seen_accounts: list[str] = []
+
+        def fake_req(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
+            seen_accounts.append(headers.get("ChatGPT-Account-Id", ""))
+            return 200, json.dumps({
+                "plan_type": "pro",
+                "rate_limit": {
+                    "primary_window": {"used_percent": 15, "limit_window_seconds": 18000, "reset_at": 1_800_000_000},
+                },
+            }).encode("utf-8")
+
+        cache = pq.QuotaCache(ttl_seconds=60.0)
+        with patch.dict(os.environ, {"CODEX_HOME": str(cli_home), "HOME": str(self.tmp.name)}, clear=False):
+            # Before MoMo Codex login: unavailable despite local Codex CLI auth.json existing.
+            before = cache.get(self.data, requester=fake_req, now=1000.0)
+            self.assertEqual(before.status, "unavailable")
+            self.assertEqual(seen_accounts, [])
+
+            # After MoMo writes its own Codex OAuth store: cache busts automatically via auth.json fingerprint,
+            # reads strictly read-only without rewriting auth.json or creating auth.lock, and caches follow-up calls.
+            raw_auth = json.dumps({
+                "auth_version": 1,
+                "active_provider": "openai-codex",
+                "providers": {
+                    "openai-codex": {
+                        "auth_mode": "chatgpt",
+                        "tokens": {"access_token": momo_token, "refresh_token": "rt_momo"},
+                        "last_refresh": "2026-12-18T10:00:00Z",
+                    }
+                },
+            })
+            auth_file.write_text(raw_auth, encoding="utf-8")
+            os.utime(auth_file, ns=(auth_file.stat().st_atime_ns, auth_file.stat().st_mtime_ns + 5_000_000))
+            after = cache.get(self.data, requester=fake_req, now=1010.0)
+            self.assertEqual(after.status, "ok")
+            self.assertEqual(after.plan_type, "Pro")
+            self.assertEqual(seen_accounts, ["acct_momo_real"])
+            self.assertEqual(auth_file.read_text(encoding="utf-8"), raw_auth)
+            self.assertFalse((self.data / "profile/auth.lock").exists())
+
+            # Second read inside TTL must hit QuotaCache (never self-bust by rewriting auth.json).
+            cached = cache.get(self.data, requester=fake_req, now=1020.0)
+            self.assertEqual(cached, after)
+            self.assertEqual(seen_accounts, ["acct_momo_real"])
+
+    def test_codex_quota_requires_refresh_token_on_singleton_and_reads_pool_oauth_readonly(self) -> None:
+        auth_file = self.data / "profile/auth.json"
+        momo_token = _make_jwt({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct_pool_real"},
+            "exp": 4_102_444_800,
+        })
+        seen_accounts: list[str] = []
+
+        def fake_req(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
+            seen_accounts.append(headers.get("ChatGPT-Account-Id", ""))
+            return 200, json.dumps({
+                "plan_type": "plus",
+                "rate_limit": {
+                    "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": 1_800_000_000},
+                },
+            }).encode("utf-8")
+
+        # Singleton missing refresh_token does not count as logged in.
+        auth_file.write_text(
+            json.dumps({
+                "providers": {"openai-codex": {"tokens": {"access_token": momo_token}}},
+            }),
+            encoding="utf-8",
+        )
+        missing_rt = pq.fetch_codex_quota(data_dir=self.data, requester=fake_req, now=1000.0)
+        self.assertEqual(missing_rt.status, "unavailable")
+        self.assertEqual(seen_accounts, [])
+
+        # Pool entry with sk- API key is skipped; OAuth pool entry works read-only even during cooldown.
+        pool_payload = json.dumps({
+            "credential_pool": {
+                "openai-codex": [
+                    {"access_token": "sk-api-key-not-oauth"},
+                    {
+                        "access_token": momo_token,
+                        "last_status": "exhausted",
+                        "last_error_code": 429,
+                        "last_error_reset_at": 4_102_444_800,
+                    },
+                ]
+            }
+        })
+        auth_file.write_text(pool_payload, encoding="utf-8")
+        pool_snap = pq.fetch_codex_quota(data_dir=self.data, requester=fake_req, now=1000.0)
+        self.assertEqual(pool_snap.status, "ok")
+        self.assertTrue(pool_snap.exhausted)
+        self.assertEqual(seen_accounts, ["acct_pool_real"])
+        self.assertEqual(auth_file.read_text(encoding="utf-8"), pool_payload)
+        self.assertFalse((self.data / "profile/auth.lock").exists())
+
     def test_quota_cache_ttl_force_and_env_invalidation(self) -> None:
         calls = 0
 

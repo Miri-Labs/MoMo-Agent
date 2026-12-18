@@ -172,7 +172,12 @@ struct ModelConnectionFields: View {
                 page = nil
             }
         }
-        .onDisappear { if model.modelLogin != nil { model.cancelModelConnection() } }
+        .onDisappear {
+            if model.modelLogin != nil { model.cancelModelConnection() }
+            if !continueSetup, model.busy == nil {
+                model.resetModelDraftToActive()
+            }
+        }
         .task {
             guard !continueSetup, !model.modelName.isEmpty, model.modelProvider != .api else { return }
             await model.refreshModelAccount()
@@ -211,6 +216,7 @@ struct ModelConnectionFields: View {
                 }
                 page = .choices
                 model.failure = nil
+                model.resetModelDraftToActive()
             }
             .buttonStyle(DesktopSetupButton(minimumHeight: 32, fontSize: 13))
             .disabled(model.busy != nil || model.loadingModelAccount)
@@ -244,7 +250,8 @@ struct ModelConnectionFields: View {
             VStack(spacing: 16) {
                 subscriptionIdentity
                 modelSelection
-                if let quota = (model.modelAccount?.quota ?? model.modelQuota), !quota.summary.isEmpty {
+                if let quota = (model.modelAccount?.quota ?? (model.modelProvider == model.activeModelProvider ? model.modelQuota : nil)),
+                   !quota.summary.isEmpty {
                     Text(quota.summary)
                         .font(.system(size: 12))
                         .foregroundStyle(quota.exhausted ? MoMoPalette.failure : .secondary)
@@ -261,7 +268,8 @@ struct ModelConnectionFields: View {
                     Spacer(minLength: 0)
                     modelSelection.frame(maxWidth: 264)
                 }.desktopSettingsRow()
-                if model.modelQuota == nil, let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
+                if (model.modelProvider != model.activeModelProvider || model.modelQuota == nil),
+                   let quota = model.modelAccount?.quota, !quota.summary.isEmpty {
                     HStack(spacing: 24) {
                         Text("额度").font(.system(size: 14, weight: .medium))
                         Spacer(minLength: 0)

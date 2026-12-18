@@ -205,28 +205,49 @@ def _extract_codex_jwt_account_id(access_token: str) -> str:
     return ""
 
 
-def _read_codex_oauth_credentials() -> tuple[str, str] | None:
-    """Read Codex OAuth (access_token, account_id) strictly read-only."""
-    with contextlib.suppress(Exception):
-        from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+def _read_codex_oauth_credentials(auth_dir: Path | None = None) -> tuple[str, str] | None:
+    """Read Codex OAuth (access_token, account_id) strictly read-only from MoMo's auth.json.
 
-        creds = resolve_codex_runtime_credentials(read_only=True)
-        token = str((creds or {}).get("api_key") or "").strip()
-        if token and not token.startswith("sk-"):
-            acct = str((creds or {}).get("account_id") or "").strip() or _extract_codex_jwt_account_id(token)
-            return token, acct
-    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    auth_file = codex_home / "auth.json"
-    if auth_file.is_file():
-        with contextlib.suppress(OSError, ValueError):
-            raw = json.loads(auth_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and not raw.get("OPENAI_API_KEY"):
-                tokens = raw.get("tokens")
-                if isinstance(tokens, dict):
-                    token = str(tokens.get("access_token") or "").strip()
-                    if token:
-                        acct = str(tokens.get("account_id") or "").strip() or _extract_codex_jwt_account_id(token)
-                        return token, acct
+    Reads `<auth_dir>/auth.json` directly as JSON without mutating `os.environ`, acquiring
+    write locks, persisting `credential_pool`, refreshing tokens, or falling back to local
+    Codex CLI (`~/.codex/auth.json`) or global `~/.hermes/auth.json`.
+    """
+    resolved_dir = auth_dir
+    if resolved_dir is None:
+        env_home = os.environ.get("HERMES_HOME", "").strip()
+        if not env_home:
+            return None
+        resolved_dir = Path(env_home).expanduser()
+    auth_path = resolved_dir / "auth.json"
+    if not auth_path.is_file():
+        return None
+    try:
+        store = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(store, dict):
+        return None
+
+    providers = store.get("providers")
+    state = providers.get("openai-codex") if isinstance(providers, dict) else None
+    tokens = state.get("tokens") if isinstance(state, dict) else None
+    if isinstance(tokens, dict):
+        access = str(tokens.get("access_token") or "").strip()
+        refresh = str(tokens.get("refresh_token") or "").strip()
+        if access and refresh and not access.startswith("sk-"):
+            acct = str(tokens.get("account_id") or "").strip() or _extract_codex_jwt_account_id(access)
+            return access, acct
+
+    pool = store.get("credential_pool")
+    entries = pool.get("openai-codex") if isinstance(pool, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            access = str(entry.get("access_token") or "").strip()
+            if access and not access.startswith("sk-"):
+                acct = str(entry.get("account_id") or "").strip() or _extract_codex_jwt_account_id(access)
+                return access, acct
     return None
 
 
@@ -316,12 +337,18 @@ def parse_codex_usage_payload(payload: dict[str, Any], *, fetched_at: float | No
 
 def fetch_codex_quota(
     *,
+    data_dir: Path | None = None,
     requester: QuotaRequester = _default_requester,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     now: float | None = None,
 ) -> QuotaSnapshot:
     ref_now = float(now if now is not None else time.time())
-    creds = _read_codex_oauth_credentials()
+    auth_dir: Path | None = None
+    if data_dir is not None:
+        from momo_agent import profile_directory
+
+        auth_dir = profile_directory(Path(data_dir))
+    creds = _read_codex_oauth_credentials(auth_dir)
     if creds is None:
         return _error_snapshot("openai-codex", "Codex", error="尚未登录 Codex 订阅账号。", status="unavailable", now=ref_now)
     access_token, account_id = creds
@@ -972,7 +999,7 @@ def fetch_active_model_quota(
     model_id = str(model_override or model_cfg.get("default") or "").strip()
 
     if raw_provider in ("codex", "openai-codex"):
-        return fetch_codex_quota(requester=requester, timeout=timeout, now=ref_now)
+        return fetch_codex_quota(data_dir=Path(data_dir), requester=requester, timeout=timeout, now=ref_now)
     if raw_provider in ("claude", "anthropic"):
         return fetch_claude_quota(requester=requester, timeout=timeout, now=ref_now)
     if raw_provider in ("agy", "antigravity"):
@@ -1024,13 +1051,21 @@ def fetch_active_model_quota(
     )
 
 
+def _file_fingerprint(path: Path) -> tuple[int, int, int]:
+    try:
+        st = path.stat()
+    except OSError:
+        return (0, 0, 0)
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 class QuotaCache:
     """Thread-safe TTL cache for active model quota reads."""
 
     def __init__(self, ttl_seconds: float = QUOTA_CACHE_TTL_SECONDS) -> None:
         self._ttl = float(ttl_seconds)
         self._lock = threading.Lock()
-        self._cached_key: tuple[str, str, str, int] | None = None
+        self._cached_key: tuple[str, str, str, tuple[int, int, int], tuple[int, int, int]] | None = None
         self._cached_at: float = 0.0
         self._cached_snap: QuotaSnapshot | None = None
 
@@ -1054,15 +1089,13 @@ class QuotaCache:
 
         cfg = load_config(Path(data_dir))
         model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
-        env_path = profile_directory(Path(data_dir)) / ".env"
-        env_mtime = 0
-        with contextlib.suppress(OSError):
-            env_mtime = env_path.stat().st_mtime_ns
+        profile_dir = profile_directory(Path(data_dir))
         key = (
             str(model_cfg.get("provider") or "").strip().lower(),
             str(model_cfg.get("base_url") or "").strip(),
             str(model_cfg.get("default") or "").strip(),
-            env_mtime,
+            _file_fingerprint(profile_dir / ".env"),
+            _file_fingerprint(profile_dir / "auth.json"),
         )
         with self._lock:
             if (

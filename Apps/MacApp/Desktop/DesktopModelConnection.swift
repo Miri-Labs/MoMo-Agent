@@ -87,6 +87,16 @@ enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    init(configProvider raw: String?) {
+        let normalized = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "openai-codex", "codex": self = .codex
+        case "anthropic", "claude": self = .claude
+        case "agy", "antigravity": self = .agy
+        default: self = .api
+        }
+    }
+
     func matches(noticeProvider: String) -> Bool {
         let normalized = noticeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch self {
@@ -100,6 +110,12 @@ enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
     static func subscriptionProvider(forNotice noticeProvider: String) -> DesktopModelProvider? {
         allCases.first { $0 != .api && $0.matches(noticeProvider: noticeProvider) }
     }
+}
+
+struct DesktopSavedModelSelection: Equatable, Sendable {
+    let provider: DesktopModelProvider
+    let modelName: String
+    let baseURL: String
 }
 
 struct DesktopModelAccount: Decodable, Sendable {
@@ -132,7 +148,8 @@ extension DesktopModel {
         if let provider = DesktopModelProvider.subscriptionProvider(forNotice: notice.provider) {
             return provider
         }
-        return notice.provider == "unknown" && modelProvider != .api ? modelProvider : nil
+        guard notice.provider == "unknown", let active = activeModelProvider, active != .api else { return nil }
+        return active
     }
 
     func refreshModelAccount(force: Bool = false) async {
@@ -210,6 +227,8 @@ extension DesktopModel {
                     modelLogin = nil
                     if login.applyAfterLogin, !modelName.isEmpty {
                         await startAgent()
+                    } else if login.provider == activeModelProvider, account.quota == nil {
+                        Task { [weak self] in await self?.refreshModelQuota(force: true) }
                     }
                 } else {
                     modelLogin?.failure = String(localized: "登录尚未完成，请重试。")
@@ -240,15 +259,17 @@ extension DesktopModel {
 
     func applyModelAccount(_ account: DesktopModelAccount, updateSelection: Bool = true) {
         modelAccount = account
-        if let quota = account.quota {
-            modelQuota = quota
-            modelQuotaError = nil
-            modelQuotaCheckedAt = .now
-        }
-        if account.provider != .codex || !account.connected {
-            lifeIllustrations.invalidateSupport()
-        } else {
-            Task { [weak self] in await self?.lifeIllustrations.refresh() }
+        if account.provider == activeModelProvider {
+            if let quota = account.quota {
+                modelQuota = quota
+                modelQuotaError = nil
+                modelQuotaCheckedAt = .now
+            }
+            if account.provider != .codex || !account.connected {
+                lifeIllustrations.invalidateSupport()
+            } else {
+                Task { [weak self] in await self?.lifeIllustrations.refresh() }
+            }
         }
         modelAccountCheckedAt = .now
         if modelName.isEmpty || updateSelection && !account.models.contains(modelName) {
@@ -263,11 +284,11 @@ extension DesktopModel {
         loadingModelQuota = false
     }
 
-    /// Loads the active or selected model provider's quota/balance snapshot.
-    /// Uses the local Mac gateway when online and matching the active config, falling back
-    /// to `model_setup.py quota` when the agent is stopped or inspecting another provider.
+    /// Loads the committed active model provider's quota/balance snapshot.
+    /// Always anchored to `activeModel` (never unsaved Settings draft edits), using the
+    /// local Mac gateway when online and falling back to `model_setup.py quota` when offline.
     func refreshModelQuota(force: Bool = false) async {
-        guard isPrepared, busy == nil, modelLogin == nil else { return }
+        guard isPrepared, busy == nil, let active = activeModel else { return }
         if !force, let existing = modelQuotaRefreshTask {
             await existing.value
             return
@@ -278,7 +299,6 @@ extension DesktopModel {
         if force {
             cancelModelQuotaRefresh()
         }
-        let provider = modelProvider
         let refreshID = UUID()
         modelQuotaRefreshID = refreshID
         loadingModelQuota = true
@@ -295,24 +315,23 @@ extension DesktopModel {
             }
             do {
                 let snapshot: ModelQuotaSnapshot
-                if let store = taskStore, status?.agentOnline == true || isAgentOnline,
-                   await matchesSavedModelProvider(provider) {
+                if let store = taskStore, status?.agentOnline == true || isAgentOnline {
                     do {
                         snapshot = try await store.fetchModelQuota(refresh: force)
                     } catch {
                         if error is CancellationError { throw error }
-                        snapshot = try await modelQuotaCommand(provider: provider)
+                        snapshot = try await modelQuotaCommand(for: active)
                     }
                 } else {
-                    snapshot = try await modelQuotaCommand(provider: provider)
+                    snapshot = try await modelQuotaCommand(for: active)
                 }
-                guard provider == modelProvider, modelQuotaRefreshID == refreshID else { return }
+                guard activeModel == active, modelQuotaRefreshID == refreshID else { return }
                 modelQuota = snapshot
                 modelQuotaError = nil
                 modelQuotaCheckedAt = .now
             } catch is CancellationError {
             } catch {
-                if provider == modelProvider, modelQuotaRefreshID == refreshID {
+                if activeModel == active, modelQuotaRefreshID == refreshID {
                     modelQuotaError = error.localizedDescription
                 }
             }
@@ -321,7 +340,7 @@ extension DesktopModel {
         await task.value
     }
 
-    private func modelQuotaCommand(provider: DesktopModelProvider) async throws -> ModelQuotaSnapshot {
+    private func modelQuotaCommand(for selection: DesktopSavedModelSelection) async throws -> ModelQuotaSnapshot {
         try Task.checkCancellation()
         let process = Process()
         process.executableURL = runtimePython
@@ -329,9 +348,9 @@ extension DesktopModel {
         var arguments = isolation + [
             "-X", "pycache_prefix=" + dataDirectory.appendingPathComponent("runtime/bytecode").path,
             repository.appendingPathComponent("Apps/MacApp/Runtime/model_setup.py").path,
-            "quota", "--provider", provider.rawValue, "--data-dir", dataDirectory.path
+            "quota", "--provider", selection.provider.rawValue, "--data-dir", dataDirectory.path
         ]
-        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = selection.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedModel.isEmpty {
             arguments += ["--model", trimmedModel]
         }

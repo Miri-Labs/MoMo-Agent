@@ -123,20 +123,20 @@ final class DesktopModel {
     let updater = DesktopUpdater()
     @ObservationIgnored var onBeforeQuitForUpdate: (() -> Void)?
     var endpoint = ""
+    private(set) var activeModel: DesktopSavedModelSelection?
+    var activeModelProvider: DesktopModelProvider? { activeModel?.provider }
+    /// Draft provider edited in Onboarding / Settings (`ModelConnectionFields`).
+    /// Never drives global quota, Sidebar/Notch rings, or background runtime state until saved.
     var modelProvider = DesktopModelProvider.codex {
         didSet {
             guard oldValue != modelProvider else { return }
             cancelModelConnection()
             modelDrafts[oldValue] = modelName
             modelName = modelDrafts[modelProvider] ?? ""
+            providerKey = ""
             modelAccount = nil
             modelAccountCheckedAt = nil
             reauthenticatedNoticeID = nil
-            cancelModelQuotaRefresh()
-            modelQuota = nil
-            modelQuotaError = nil
-            modelQuotaCheckedAt = nil
-            lifeIllustrations.invalidateSupport()
             failure = nil
         }
     }
@@ -377,7 +377,7 @@ final class DesktopModel {
                 try loadConnection()
                 let pythonPath = runtimePython.path
                 let needsPythonPrep = !FileManager.default.isExecutableFile(atPath: pythonPath)
-                let needsSuperAgentPrep = modelProvider != .agy && !isSuperAgentPreparedAndCurrent()
+                let needsSuperAgentPrep = activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent()
                 if needsPythonPrep || needsSuperAgentPrep {
                     try await prepareRuntime()
                 }
@@ -618,16 +618,7 @@ final class DesktopModel {
             prepareDesktop()
         }
         loadDayBoundaryConfiguration()
-        if let model = Self.readModelConfiguration(from: profileDirectory.appendingPathComponent("config.yaml")),
-           let name = model["default"], !name.isEmpty {
-            modelProvider = switch model["provider"] {
-            case "openai-codex", "codex": .codex
-            case "anthropic", "claude": .claude
-            case "agy": .agy
-            default: .api
-            }
-            providerURL = model["base_url"] ?? ""; modelName = name
-        }
+        loadSavedModelSelection()
         // Restore the local journal before checking network availability.
         if taskStore == nil, let connection {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -736,10 +727,12 @@ final class DesktopModel {
                     let lines = previous.components(separatedBy: .newlines).filter { !$0.hasPrefix("OPENAI_API_KEY=") }
                     try privateWrite(Data((lines.joined(separator: "\n") + "\nOPENAI_API_KEY=" + providerKey + "\n").utf8), to: envFile); providerKey = ""
                 }
+                commitActiveModel(DesktopSavedModelSelection(provider: .api, modelName: modelName, baseURL: providerURL))
             } else {
                 verified = try await modelCommand("verify", provider: modelProvider)
-                applyModelAccount(verified, updateSelection: false)
                 guard !modelConnectionCancelled else { return }
+                commitActiveModel(DesktopSavedModelSelection(provider: modelProvider, modelName: modelName, baseURL: ""))
+                applyModelAccount(verified, updateSelection: false)
             }
             if let cleared = verified.clearedNoticeID, taskStore?.providerNotice?.id == cleared {
                 taskStore?.clearProviderNotice()
@@ -752,7 +745,7 @@ final class DesktopModel {
                     await refresh()
                 }
             }
-            if modelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
+            if activeModelProvider != .agy && !isSuperAgentPreparedAndCurrent() {
                 try await prepareRuntime()
             }
             try startAccess()
@@ -769,12 +762,60 @@ final class DesktopModel {
         }
     }
 
-    func matchesSavedModelProvider(_ provider: DesktopModelProvider) async -> Bool {
-        let file = profileDirectory.appendingPathComponent("config.yaml")
-        let config = await readProfileConfiguration(from: file)
-        let savedRaw = ((config["model"] as? [String: Any])?["provider"] as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return provider.matches(noticeProvider: savedRaw.isEmpty ? "api" : savedRaw)
+    private func commitActiveModel(_ selection: DesktopSavedModelSelection) {
+        let previousProvider = activeModel?.provider
+        activeModel = selection
+        modelDrafts[selection.provider] = selection.modelName
+        if previousProvider != selection.provider {
+            cancelModelQuotaRefresh()
+            modelQuota = nil
+            modelQuotaError = nil
+            modelQuotaCheckedAt = nil
+            if selection.provider != .codex {
+                lifeIllustrations.invalidateSupport()
+            } else {
+                Task { [weak self] in await self?.lifeIllustrations.refresh() }
+            }
+        } else {
+            modelQuotaCheckedAt = nil
+        }
+    }
+
+    @discardableResult
+    func loadSavedModelSelection() -> Bool {
+        guard let saved = Self.readModelConfiguration(from: profileDirectory.appendingPathComponent("config.yaml")),
+              let name = saved["default"], !name.isEmpty else {
+            activeModel = nil
+            return false
+        }
+        let selection = DesktopSavedModelSelection(
+            provider: DesktopModelProvider(configProvider: saved["provider"]),
+            modelName: name,
+            baseURL: saved["base_url"] ?? ""
+        )
+        activeModel = selection
+        modelDrafts[selection.provider] = selection.modelName
+        if modelProvider != selection.provider {
+            modelProvider = selection.provider
+        }
+        providerURL = selection.baseURL
+        modelName = selection.modelName
+        providerKey = ""
+        return true
+    }
+
+    /// Resets the Settings editor draft back to the committed `activeModel` without
+    /// touching global quota, Companion ring, or running-service state.
+    @discardableResult
+    func resetModelDraftToActive() -> Bool {
+        guard let active = activeModel else { return false }
+        if modelProvider != active.provider {
+            modelProvider = active.provider
+        }
+        providerURL = active.baseURL
+        modelName = active.modelName
+        providerKey = ""
+        return true
     }
 
     private static func isAnthropicCompatibleURL(_ url: URL) -> Bool {
