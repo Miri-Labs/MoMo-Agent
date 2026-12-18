@@ -981,6 +981,28 @@ class ContextService:
                     review = memory_review.next_review(store, self.data, now)
                     if review:
                         self.advance_review(store, review)
+                    elif time.monotonic() >= getattr(self, "next_feedback_consolidate", 0):
+                        self.next_feedback_consolidate = time.monotonic() + 300
+                        import chat_feedback
+
+                        fb_res = chat_feedback.run_idle_consolidation(
+                            self.data, now_ts=now, stop=self.stopped
+                        )
+                        if fb_res.get("status") == "done" and (
+                            fb_res.get("proposals_added")
+                            or fb_res.get("rules_updated")
+                            or fb_res.get("observing_added")
+                        ):
+                            self.notify_domain_changed("memories")
+                        elif (
+                            not self.stopped.is_set()
+                            and fb_res.get("status") == "skipped"
+                            and time.monotonic() >= getattr(self, "next_feedback_maintenance", 0)
+                        ):
+                            self.next_feedback_maintenance = time.monotonic() + 900
+                            maint = chat_feedback.run_idle_maintenance(self.data, now_ts=now)
+                            if maint.get("revoked") or maint.get("edited") or maint.get("archived"):
+                                self.notify_domain_changed("memories")
             except Exception as error:
                 logging.error("MoMo memory dispatch transaction failed: %s", type(error).__name__)
             finally:

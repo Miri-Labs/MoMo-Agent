@@ -146,6 +146,7 @@ final class DesktopModel {
     var modelQuota: ModelQuotaSnapshot?
     var loadingModelQuota = false
     var modelQuotaError: String?
+    var composerFocusToken: UInt64 = 0
     @ObservationIgnored var modelQuotaCheckedAt: Date?
     @ObservationIgnored var modelQuotaRefreshTask: Task<Void, Never>?
     @ObservationIgnored var modelQuotaRefreshID: UUID?
@@ -160,8 +161,12 @@ final class DesktopModel {
     var dayStartHour = TranscriptReadingBoundary.defaultHour
     var lifePulseConfig = DesktopLifePulseConfig.default
     var proactiveSnapshot: DesktopProactiveSnapshot?
+    var learnedPreferencesRefreshToken = 0
     var taskStore: RemoteTaskStore? {
         didSet {
+            if taskStore != nil, taskStore !== oldValue {
+                learnedPreferencesRefreshToken &+= 1
+            }
             taskStore?.onRunSettled = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -169,6 +174,8 @@ final class DesktopModel {
                     self.interestReading.markStale()
                     if self.selection == "today" {
                         await self.interestReading.refresh(minimumInterval: 0)
+                    } else {
+                        await self.interestReading.refreshLatestTodos(minimumInterval: 0)
                     }
                     await self.refreshModelQuota(force: false)
                 }
@@ -179,6 +186,28 @@ final class DesktopModel {
                     self.interestReading.markStale()
                     if self.selection == "today" {
                         await self.interestReading.refresh(minimumInterval: 0)
+                    } else {
+                        await self.interestReading.refreshLatestTodos(minimumInterval: 0)
+                    }
+                }
+            }
+            taskStore?.onResourceInvalidated = { [weak self] domain in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch domain {
+                    case .memories:
+                        self.learnedPreferencesRefreshToken &+= 1
+                        await self.loadContext(silent: true)
+                    case .chatFeedback:
+                        // Reaction/choice sync is handled incrementally inside RemoteTaskStore.
+                        break
+                    case .today:
+                        self.interestReading.markStale()
+                        if self.selection == "today" {
+                            await self.interestReading.refresh(minimumInterval: 0)
+                        }
+                    default:
+                        break
                     }
                 }
             }
@@ -1125,7 +1154,8 @@ final class DesktopModel {
             }
             if status?.agentOnline == true {
                 Task { [weak self] in await self?.lifeIllustrations.refresh(minimumInterval: bgInterval) }
-                Task { [weak self] in await self?.interestReading.refresh(minimumInterval: 60) }
+                Task { [weak self] in await self?.interestReading.refreshLatestTodos(minimumInterval: 60) }
+                Task { [weak self] in await self?.refreshModelQuota(force: false) }
             } else if proactiveSnapshot != nil {
                 proactiveSnapshot = nil
             }
@@ -1990,6 +2020,16 @@ final class DesktopModel {
             throw DesktopError.message("请求失败 (HTTP \(http.statusCode))")
         }
         return data
+    }
+
+    func dispatchTodoToChat(_ todo: TodayTodoItem) {
+        guard let store = taskStore else { return }
+        store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
+        selection = "chat"
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            self?.composerFocusToken &+= 1
+        }
     }
 
     private func privateWrite(_ data: Data, to url: URL) throws {

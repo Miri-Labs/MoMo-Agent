@@ -351,7 +351,7 @@ def build_proactive_trigger_prompt(
     """Assemble the rich per-trigger evaluation input matching Codex's `orchestrator_eval` context."""
     sections: list[str] = []
     if memory_update.strip():
-        sections.append(f"[系统提示：个人长期记忆或 PROACTIVE_PREFERENCES.md 已更新]\n{memory_update.strip()[:4000]}")
+        sections.append(f"[系统提示：个人长期记忆或 PROACTIVE_PREFERENCES.md 已更新]\n{memory_update.strip()[:10000]}")
 
     if thread_context.strip():
         sections.append(

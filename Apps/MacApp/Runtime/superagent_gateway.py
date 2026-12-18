@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 from urllib.parse import quote, unquote
 import urllib.error
 import urllib.request
@@ -44,7 +46,7 @@ from momo_agent import profile_directory
 from memory_review import InvalidReviewReceipt, STALLED_REVIEW, outcome as verify_review_receipt
 from apple_pim import ApplePIM
 from context_store import Conflict as ContextConflict, ContextStore, logical_local_date, read_day_start_hour
-from conversation_store import ProductStore, collect_deliverable_attachments, strip_delivery_directives
+from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, strip_delivery_directives
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
@@ -109,10 +111,11 @@ CAPABILITIES = dict(
     domain_events=True,
     recording_references=True,
     proactive_agent=True,
+    chat_feedback=True,
 )
 
 ALLOWED_INVALIDATION_RESOURCES = frozenset(
-    {"illustrations", "memories", "scheduled_tasks", "summaries", "transcripts", "today", "voiceprints"}
+    {"chat_feedback", "illustrations", "memories", "scheduled_tasks", "summaries", "transcripts", "today", "voiceprints"}
 )
 
 # Outer gateway hang ceilings for Today's Interest Reading curation and cover backfill.
@@ -773,6 +776,10 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/weekly-wrapped/generate", self.handle_generate_weekly_wrapped)
         app.router.add_get("/momo/v1/weekly-wrapped/config", self.handle_get_weekly_wrapped_config)
         app.router.add_post("/momo/v1/weekly-wrapped/config", self.handle_post_weekly_wrapped_config)
+        app.router.add_get("/momo/v1/memories/learned-preferences", self.handle_get_learned_preferences)
+        app.router.add_post("/momo/v1/memories/learned-preferences/decide", self.handle_decide_learned_preference)
+        app.router.add_post("/momo/v1/memories/learned-preferences/edit", self.handle_edit_learned_preference)
+        app.router.add_post("/momo/v1/memories/learned-preferences/revoke", self.handle_revoke_learned_preference)
         app.router.add_get("/momo/v1/scheduled-tasks", self.handle_list_scheduled_tasks)
         app.router.add_post("/momo/v1/scheduled-tasks", self.handle_create_scheduled_task)
         app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/toggle", self.handle_toggle_scheduled_task)
@@ -4572,6 +4579,7 @@ class SuperAgentGateway:
             "run_stop": True,
             "run_steer": True,
             "proactive_agent": True,
+            "chat_feedback": True,
         }
         return web.json_response(
             {
@@ -6878,7 +6886,11 @@ class SuperAgentGateway:
         # this anchor are replayed even if auxiliary run pages are read in between.
         initial = runs_before is None
         top = self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0] if initial else 0
-        messages = self.store.page(before=top + 1, limit=50) if initial else {"data": [], "next_cursor": 0, "has_more": False}
+        messages = (
+            self.store.page(before=top + 1, limit=50)
+            if initial
+            else {"data": [], "next_cursor": 0, "has_more": False, "message_feedback": {}, "choice_states": {}}
+        )
         snapshot = {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
@@ -6886,6 +6898,9 @@ class SuperAgentGateway:
             "runs": [],
             "background_work": self.background_work() if initial else [],
             "message_states": {r["id"]: r["delivery_state"] for r in messages["data"] if "delivery_state" in r},
+            "message_feedback": dict(messages.get("message_feedback") or {}),
+            "choice_states": dict(messages.get("choice_states") or {}),
+            "feedback_server_ts": self.store.feedback_watermark() if initial else None,
             "provider_notice": self.current_provider_notice() if initial else None,
         }
         limit = 8 * 1024 * 1024  # buffered Swift and RTC response ceiling
@@ -7012,6 +7027,26 @@ class SuperAgentGateway:
                 return await self.store.events.subscribe(request, lambda: self._check_bearer(request) is None)
             if request.method == "POST" and suffix == "/messages":
                 return await self._handle_post_message(request)
+            if request.method == "GET" and suffix == "/feedback":
+                if set(request.query) - {"after_ts", "limit"}:
+                    raise ValueError("Invalid feedback query")
+                after_raw = request.query.get("after_ts")
+                after_ts = None
+                if after_raw is not None and after_raw != "":
+                    after_ts = float(after_raw)
+                    if not math.isfinite(after_ts) or after_ts < 0:
+                        raise ValueError("Invalid after_ts")
+                limit_raw = request.query.get("limit")
+                limit_val = 500
+                if limit_raw is not None and limit_raw != "":
+                    limit_val = int(limit_raw)
+                    if not 1 <= limit_val <= 1000:
+                        raise ValueError("Invalid limit")
+                return web.json_response(self.store.feedback_since(after_ts, limit=limit_val), dumps=self.store.wire_json)
+            if request.method == "POST" and suffix == "/feedback":
+                return await self._handle_post_feedback(request)
+            if request.method == "POST" and suffix == "/choices/respond":
+                return await self._handle_choice_respond(request)
             if request.method == "GET" and suffix == "/works":
                 if set(request.query) - {"limit"}:
                     raise ValueError("Invalid works query")
@@ -7078,8 +7113,279 @@ class SuperAgentGateway:
                 self.push.read(device, seq)
                 return web.json_response({"through_seq": seq})
             raise web.HTTPNotFound()
+        except ConversationConflictError as exc:
+            _conflict(exc.code)
+        except LookupError as exc:
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+    @staticmethod
+    def _resolve_operation_id(request: web.Request, body: dict) -> str:
+        header_op = str(request.headers.get("Idempotency-Key") or "").strip()
+        body_op = str(body.get("operation_id") or "").strip()
+        if header_op and body_op and header_op != body_op:
+            raise ValueError("operation_id does not match Idempotency-Key")
+        op = body_op or header_op
+        if not op:
+            raise ValueError("Missing operation_id")
+        return op
+
+    async def _handle_post_feedback(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Expected JSON object")
+        allowed = {"operation_id", "message_id", "reaction", "note"}
+        if set(body) - allowed:
+            raise ValueError("Invalid feedback fields")
+        operation_id = self._resolve_operation_id(request, body)
+        device_id = request.headers.get("X-MoMo-Device", "local")
+        result = self.store.record_message_feedback(
+            operation_id=operation_id,
+            message_id=body.get("message_id"),
+            reaction=body.get("reaction"),
+            device_id=device_id,
+            note=body.get("note") or "",
+        )
+        if result.get("changed"):
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+        return web.json_response(result, dumps=self.store.wire_json)
+
+    async def _handle_choice_respond(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Expected JSON object")
+        allowed = {
+            "operation_id",
+            "message_id",
+            "card_key",
+            "card_id",
+            "card_kind",
+            "card_topic",
+            "card_title",
+            "disposition",
+            "selected_option_ids",
+            "selected_labels",
+            "unselected_labels",
+            "reply_text",
+            "reason",
+            "send_reply",
+            "update_reason",
+        }
+        if set(body) - allowed:
+            raise ValueError("Invalid choice response fields")
+        operation_id = self._resolve_operation_id(request, body)
+        device_id = request.headers.get("X-MoMo-Device", "local")
+        update_reason = body.get("update_reason", False)
+        if type(update_reason) is not bool:
+            raise ValueError("update_reason must be boolean")
+
+        selected_option_ids = body.get("selected_option_ids") or []
+        selected_labels = body.get("selected_labels") or []
+        unselected_labels = body.get("unselected_labels") or []
+        if not (
+            isinstance(selected_option_ids, list)
+            and isinstance(selected_labels, list)
+            and isinstance(unselected_labels, list)
+        ):
+            raise ValueError("selected_option_ids, selected_labels, and unselected_labels must be arrays")
+
+        raw_disp = body.get("disposition")
+        norm_disp = str(raw_disp or "").strip().lower()
+        raw_send_reply = body.get("send_reply")
+        if raw_send_reply is not None and type(raw_send_reply) is not bool:
+            raise ValueError("send_reply must be boolean")
+
+        if update_reason:
+            if raw_send_reply is True:
+                raise ValueError("update_reason cannot send a chat reply")
+            result = self.store.record_choice_decision(
+                operation_id=operation_id,
+                message_id=body.get("message_id"),
+                card_key=body.get("card_key"),
+                disposition=norm_disp or None,
+                card_id=body.get("card_id"),
+                card_kind=body.get("card_kind") or "choice",
+                card_topic=body.get("card_topic") or "",
+                card_title=body.get("card_title") or "",
+                selected_option_ids=selected_option_ids,
+                selected_labels=selected_labels,
+                unselected_labels=unselected_labels,
+                reason=body.get("reason") or "",
+                update_reason=True,
+                device_id=device_id,
+            )
+            if result.get("changed"):
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+            result.pop("_recovery_reply", None)
+            return web.json_response({**result, "run": None}, dumps=self.store.wire_json)
+
+        if norm_disp not in ("proceed", "decline", "defer"):
+            raise ValueError("disposition must be proceed, decline, or defer")
+
+        send_reply = (raw_send_reply is not False) if norm_disp == "proceed" else False
+        reply_text = str(body.get("reply_text") or "")
+        if send_reply and not reply_text.strip():
+            fallback_reply = "\n".join(str(x).strip() for x in selected_labels if str(x).strip())
+            reply_text = fallback_reply
+        if send_reply:
+            if not reply_text.strip() or len(reply_text.encode("utf-8")) > 16384:
+                raise ValueError("reply_text is required and must be <= 16384 bytes when send_reply=true")
+            reply_op = str(uuid.uuid5(uuid.NAMESPACE_URL, f"choice-reply:{operation_id}"))
+            reply_msg_id = "user-" + reply_op
+        else:
+            reply_op = None
+            reply_msg_id = None
+
+        result = self.store.record_choice_decision(
+            operation_id=operation_id,
+            message_id=body.get("message_id"),
+            card_key=body.get("card_key"),
+            disposition=norm_disp,
+            card_id=body.get("card_id"),
+            card_kind=body.get("card_kind") or "choice",
+            card_topic=body.get("card_topic") or "",
+            card_title=body.get("card_title") or "",
+            selected_option_ids=selected_option_ids,
+            selected_labels=selected_labels,
+            unselected_labels=unselected_labels,
+            reason=body.get("reason") or "",
+            reply_message_id=reply_msg_id,
+            reply_op=reply_op,
+            reply_text=reply_text,
+            send_reply=send_reply,
+            update_reason=False,
+            device_id=device_id,
+        )
+        recovery_reply = result.pop("_recovery_reply", None)
+
+        run_receipt = None
+        if recovery_reply:
+            rec_op = recovery_reply["reply_op"]
+            rec_text = recovery_reply["reply_text"]
+            if result.get("already_decided"):
+                # Crash-recovery path: if choice_state was committed as submitted with send_reply=True,
+                # verify whether the deterministic reply_op actually entered inputs + chat_runs; recover if missing.
+                inp_row = self.store.db.execute(
+                    "SELECT run_id FROM inputs WHERE operation_id=?", (rec_op,)
+                ).fetchone()
+                has_run = bool(
+                    inp_row
+                    and self.bridge.db.execute(
+                        "SELECT 1 FROM chat_runs WHERE run_id=?", (inp_row["run_id"],)
+                    ).fetchone()
+                )
+                if not has_run:
+                    run_receipt = self._admit_user_message(
+                        {
+                            "operation_id": rec_op,
+                            "content": rec_text,
+                            "intent": "new",
+                        }
+                    )
+            else:
+                # Fresh submit or same-operation_id idempotent replay: _admit_user_message is idempotent by rec_op.
+                run_receipt = self._admit_user_message(
+                    {
+                        "operation_id": rec_op,
+                        "content": rec_text,
+                        "intent": "new",
+                    }
+                )
+        if result.get("changed"):
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+        return web.json_response({**result, "run": run_receipt}, dumps=self.store.wire_json)
+
+    # ── Phase 3: Learned Preferences API ───────────────────────────────────────
+
+    async def handle_get_learned_preferences(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import chat_feedback
+
+        data = await asyncio.to_thread(chat_feedback.list_learned_preferences, self.data)
+        return web.json_response(data, dumps=self.store.wire_json)
+
+    async def _run_learned_preference_mutation(
+        self,
+        request: web.Request,
+        *,
+        allowed_fields: set[str],
+        invalid_fields_message: str,
+        fn: Callable[[dict[str, Any]], Any],
+    ) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import chat_feedback
+
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) - allowed_fields:
+                raise ValueError(invalid_fields_message)
+            res = await asyncio.to_thread(fn, body)
+            if res.get("changed"):
+                # Learned-preference mutations invalidate `memories` only (never `chat_feedback`,
+                # which is scoped strictly to per-message reactions and choice-card states).
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
+            return web.json_response(res, dumps=self.store.wire_json)
+        except chat_feedback.PreferencePersistenceError as exc:
+            return web.json_response(
+                {"error": {"code": "persistence_failed", "message": str(exc)}},
+                status=500,
+                dumps=self.store.wire_json,
+            )
+        except LookupError as exc:
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
+        except (ValueError, KeyError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+    async def handle_decide_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"proposal_id", "action"},
+            invalid_fields_message="Invalid proposal decision fields",
+            fn=lambda body: chat_feedback.decide_preference_proposal(
+                self.data,
+                body.get("proposal_id"),
+                body.get("action"),
+            ),
+        )
+
+    async def handle_edit_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "rule_text"},
+            invalid_fields_message="Invalid preference edit fields",
+            fn=lambda body: chat_feedback.edit_learned_preference(
+                self.data,
+                body.get("rule_id"),
+                body.get("rule_text"),
+            ),
+        )
+
+    async def handle_revoke_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        def _invoke(body: dict[str, Any]) -> dict[str, Any]:
+            restore = body.get("restore", False)
+            if type(restore) is not bool:
+                raise ValueError("restore must be boolean")
+            return chat_feedback.revoke_learned_preference(
+                self.data,
+                body.get("rule_id"),
+                restore=restore,
+            )
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "restore"},
+            invalid_fields_message="Invalid preference revoke fields",
+            fn=_invoke,
+        )
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
         return (
@@ -7088,8 +7394,9 @@ class SuperAgentGateway:
             "引用时使用片段的 citation_url。如果引用已失效，请告知用户重新选择。"
         )
 
-    async def _handle_post_message(self, request: web.Request) -> web.Response | web.StreamResponse:
-        value = await request.json()
+    def _admit_user_message(self, value: dict) -> dict:
+        if not isinstance(value, dict):
+            raise ValueError("Invalid message payload")
         allowed = {"operation_id", "content", "intent", "target_run_id", "execution_generation", "work_id", "attachments"}
         if set(value) - allowed:
             raise ValueError("Invalid message fields")
@@ -7247,6 +7554,11 @@ class SuperAgentGateway:
             "disposition": "steering" if target else "queued",
         }
         self.store.events.changed("run:" + run_id, "run.updated", {"run": receipt})
+        return receipt
+
+    async def _handle_post_message(self, request: web.Request) -> web.Response | web.StreamResponse:
+        value = await request.json()
+        receipt = self._admit_user_message(value)
         if request.headers.get("Accept") == "text/event-stream":
             return await self._stream_run_sse(request, receipt)
         return web.json_response(receipt)
@@ -7997,16 +8309,9 @@ class SuperAgentGateway:
         """
         if not text or not deliverables:
             return text
-        from life_pulse import _CHOICE_BLOCK_RE
+        from momo_choices_parser import stash_momo_choices_blocks
 
-        saved_blocks: list[str] = []
-
-        def _stash(match: re.Match[str]) -> str:
-            idx = len(saved_blocks)
-            saved_blocks.append(match.group(0))
-            return f"__MOMO_CHOICE_BLOCK_{idx}__"
-
-        cleaned = _CHOICE_BLOCK_RE.sub(_stash, text)
+        cleaned, saved_blocks = stash_momo_choices_blocks(text)
         roots: list[str] = ["$DSH_SUPERAGENT_MOMO_WORKSPACE"]
         for root in (self.data / "workspace", self.dsh_work_dir):
             for candidate in (str(root), str(root.expanduser())):

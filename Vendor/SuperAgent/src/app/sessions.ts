@@ -463,9 +463,25 @@ export function momoMemoryGuidanceBlock(): string {
   return process.env.MOMO_DATA_DIR?.trim() ? MOMO_MEMORY_STATIC_GUIDANCE : ''
 }
 
+const LEARNINGS_HOT_STOP_HEADINGS = ['## 历史归档', '## 观察池', '## Archive', '## Archived', '## Observing']
+
+function extractHotLearnings(raw: string, maxChars = 1200): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const kept: string[] = []
+  for (const line of trimmed.split('\n')) {
+    const s = line.trim()
+    if (LEARNINGS_HOT_STOP_HEADINGS.some(h => s.startsWith(h))) break
+    kept.push(line)
+  }
+  const active = kept.join('\n').trim()
+  if (!active) return ''
+  return active.length <= maxChars ? active : `${active.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`
+}
+
 /**
  * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
- * Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, optional worker `BRIEFING.md`) and
+ * Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, `LEARNINGS.md` active section, optional worker `BRIEFING.md`) and
  * the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
  * `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
  * note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
@@ -473,7 +489,11 @@ export function momoMemoryGuidanceBlock(): string {
 export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {}): string {
   const dataDir = process.env.MOMO_DATA_DIR?.trim()
   if (!dataDir) return ''
-  const memDir = existsSync(join(dataDir, 'memories')) ? join(dataDir, 'memories') : join(dataDir, 'hermes/memories')
+  const memDir = existsSync(join(dataDir, 'memories'))
+    ? join(dataDir, 'memories')
+    : existsSync(join(dataDir, 'profile/memories'))
+      ? join(dataDir, 'profile/memories')
+      : join(dataDir, 'hermes/memories')
   if (!existsSync(memDir)) return ''
   const readMd = (rel: string, maxChars = 3600): string => {
     try {
@@ -486,8 +506,10 @@ export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {
   if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`)
   const memMd = readMd('MEMORY.md', 4000)
   if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`)
-  const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 1800)
+  const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 5000)
   if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`)
+  const learningsMd = extractHotLearnings(readMd('LEARNINGS.md', 8000), 1200)
+  if (learningsMd) sections.push(`### LEARNINGS.md (已验证的偏好、纠偏与高频工作流规则)\n${learningsMd}`)
   if (options.includeBriefing) {
     const briefingMd = readMd('BRIEFING.md', 2400)
     if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`)
@@ -506,7 +528,7 @@ export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {
         if (entry.isDirectory()) {
           collectVaultMd(relPath, depth + 1)
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
-          if (!relDir && ['MEMORY.MD', 'USER.MD', 'BRIEFING.MD', 'PROACTIVE_PREFERENCES.MD'].includes(entry.name.toUpperCase())) continue
+          if (!relDir && ['MEMORY.MD', 'USER.MD', 'BRIEFING.MD', 'PROACTIVE_PREFERENCES.MD', 'LEARNINGS.MD'].includes(entry.name.toUpperCase())) continue
           let mtimeMs = 0
           try { mtimeMs = statSync(join(absDir, entry.name)).mtimeMs } catch {}
           vaultCandidates.push({ relPath, name: entry.name, mtimeMs })

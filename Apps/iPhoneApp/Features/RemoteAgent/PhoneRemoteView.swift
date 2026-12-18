@@ -532,6 +532,15 @@ private struct PhoneTranscriptHost: View {
                     onError(error.localizedDescription)
                 }
             },
+            onMessageFeedback: { messageID, reaction in
+                Task { await store.setMessageFeedback(messageID: messageID, reaction: reaction) }
+            },
+            onChoiceDecision: { decision in
+                if decision.disposition == "proceed" {
+                    onSentQuickReply()
+                }
+                Task { _ = await store.respondToChoice(decision) }
+            },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             },
