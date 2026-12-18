@@ -59,6 +59,7 @@ from provider_notice import (
     check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
+    clear_verified_provider,
     looks_like_provider_issue_line,
     provider_display_label,
     read_provider_notice,
@@ -93,6 +94,7 @@ from superagent_runtime import (
     prepare_dsh_instance,
     prepare_superagent,
     prepared_dsh_binary,
+    refresh_codex_runtime_token,
     resolve_superagent_llm,
     seed_superagent_orchestrator,
     superagent_fingerprint,
@@ -700,6 +702,9 @@ class SuperAgentGateway:
         self.dsh_proc: subprocess.Popen | None = None
         self.dsh_reaper_proc: subprocess.Popen | None = None
         self._dsh_consecutive_failures = 0
+        self._dsh_codex_token_digest: str = ""
+        self._last_codex_refresh_attempt: float | None = None
+        self._codex_auth_refresh_needed: bool = False
         self.dsh_work_dir = self.data / "superagent/work"
         self._trigger_wakeup = asyncio.Event()
         # AGY runs its own isolated triage. The DSH source otherwise wakes the full router.
@@ -1116,6 +1121,9 @@ class SuperAgentGateway:
         self.dsh_context_window = instance.get("context_window")
         self.dsh_provider_scope = provider_scope(self.data, self.dsh_provider, base_url=instance.get("base_url"))
         self.dsh_work_dir = instance["work_dir"]
+        codex_token = str(instance["llm_env"].get("MOMO_LLM_API_KEY") or "").strip() if self.dsh_provider == "openai-codex" else ""
+        self._dsh_codex_token_digest = hashlib.sha256(codex_token.encode("utf-8")).hexdigest()[:16] if codex_token else ""
+        self._codex_auth_refresh_needed = False
         workspace_dir = self.data / "workspace"
         workspace_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         env = dict(self.base_env)
@@ -1289,7 +1297,11 @@ class SuperAgentGateway:
                     expired = await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in cancelled])
                     projected_tickets = [t for t in fetched[1] if t.get("id") not in expired] if expired else fetched[1]
                     self._apply_dsh_projections(fetched[0], projected_tickets, fetched[2])
-                    await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
+                    if self._codex_auth_refresh_needed:
+                        self._codex_auth_refresh_needed = False
+                        await self._try_refresh_codex_dsh_credentials()
+                    if self.dsh_ready:
+                        await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
                     self.publish_live_state()
                 except Exception as exc:
                     self._dsh_consecutive_failures += 1
@@ -1714,7 +1726,44 @@ class SuperAgentGateway:
                 notice.get("kind") or "unknown",
                 status_code if status_code is not None else "-",
             )
+            if (
+                notice.get("kind") == "auth"
+                and canonical_provider(str(notice.get("provider") or resolved_provider)) == "openai-codex"
+                and self.dsh_provider == "openai-codex"
+                and self.dsh_ready
+            ):
+                self._codex_auth_refresh_needed = True
         return notice
+
+    async def _try_refresh_codex_dsh_credentials(self) -> bool:
+        """Attempt one bounded Codex OAuth refresh when a running dsh process hits an auth error."""
+        if self._stopping or not self.manage_dsh or not self.dsh_ready or self.dsh_provider != "openai-codex":
+            return False
+        now = time.monotonic()
+        if self._last_codex_refresh_attempt is not None and (now - self._last_codex_refresh_attempt) < 300.0:
+            return False
+        self._last_codex_refresh_attempt = now
+        refresh_started = time.time()
+        try:
+            new_token = await asyncio.to_thread(refresh_codex_runtime_token, self.data)
+        except Exception as exc:
+            log.warning("dsh.codex_token_refresh_failed error_type=%s", type(exc).__name__)
+            return False
+        if self._stopping or not self.dsh_ready or self.dsh_provider != "openai-codex":
+            return False
+        new_digest = hashlib.sha256(new_token.encode("utf-8")).hexdigest()[:16] if new_token else ""
+        if not new_digest or new_digest == self._dsh_codex_token_digest:
+            log.warning("dsh.codex_token_refresh_unchanged; keeping auth notice for manual re-login")
+            return False
+        log.info("dsh.codex_token_refreshed; restarting dsh with fresh OAuth token")
+        clear_verified_provider(self.data, "openai-codex", probe_started=refresh_started)
+        with suppress(Exception):
+            self._quota_cache.invalidate()
+        self.dsh_ready = False
+        await asyncio.to_thread(self._stop_dsh_process)
+        with suppress(Exception):
+            self.publish_live_state()
+        return True
 
     def _clear_provider_notice_if_recovered(self, provider: str = "") -> None:
         resolved_provider = provider or self._active_provider_hint()

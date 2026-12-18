@@ -153,7 +153,7 @@ def _error_snapshot(
 
 def _http_error_message(http_status: int) -> str:
     if http_status in (401, 403):
-        return "登录已过期或密钥无效，请在模型设置中重新验证。"
+        return "登录已过期或密钥无效，请在「设置 → 模型」重新登录或更新密钥。"
     if http_status == 429:
         return "额度查询过于频繁，请稍后再试。"
     return "暂时无法获取额度信息，请稍后重试。"

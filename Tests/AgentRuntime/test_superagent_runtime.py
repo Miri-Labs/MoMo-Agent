@@ -5077,5 +5077,82 @@ class BenchmarkContributeSkillContractTests(unittest.TestCase):
         self.assertIn("momo-choices", orch_ov)
 
 
+class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_auth_error_triggers_bounded_refresh_and_dsh_restart(self) -> None:
+        import hashlib
+        import os
+        from unittest.mock import Mock, patch
+        import momo_agent as runtime
+        import provider_notice as pn
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            connection = runtime.initialize(data, 8793)
+            gateway = sg.SuperAgentGateway(
+                data,
+                connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=True,
+            )
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.close)
+
+            gateway.dsh_provider = "openai-codex"
+            gateway.dsh_ready = True
+            gateway._dsh_codex_token_digest = hashlib.sha256(b"stale-plus-token").hexdigest()[:16]
+            stop_mock = Mock()
+            gateway._stop_dsh_process = stop_mock  # type: ignore[method-assign]
+
+            # 1. Recording an expired Codex auth issue flags a refresh attempt.
+            notice = gateway._record_provider_issue(
+                "Provided authentication token is expired. Please try signing in again.",
+                provider="openai-codex",
+                status_code=401,
+            )
+            self.assertIsNotNone(notice)
+            self.assertEqual(notice["kind"], "auth")
+            self.assertTrue(gateway._codex_auth_refresh_needed)
+            self.assertIsNotNone(pn.read_provider_notice(data))
+
+            # 2. Failed refresh preserves the auth notice and 24h background hold, without restarting dsh.
+            with patch.object(sg, "refresh_codex_runtime_token", side_effect=RuntimeError("revoked")):
+                refreshed = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 3. Cooldown prevents immediate retry storm.
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token") as refresh_fn:
+                refreshed_during_cooldown = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_during_cooldown)
+            refresh_fn.assert_not_called()
+
+            # 4. Unchanged token also preserves the auth notice and background hold, without restarting dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="stale-plus-token"):
+                refreshed_same = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_same)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 5. A fresh token clears both notice and 24h background hold, invalidates quota cache, and restarts dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token"), \
+                    patch.object(gateway._quota_cache, "invalidate") as invalidate_quota:
+                refreshed_ok = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertTrue(refreshed_ok)
+            self.assertFalse(gateway.dsh_ready)
+            stop_mock.assert_called_once()
+            invalidate_quota.assert_called_once()
+            self.assertIsNone(pn.read_provider_notice(data))
+            self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
+
+
 if __name__ == "__main__":
     unittest.main()
