@@ -3044,14 +3044,74 @@ def main() -> int:
           "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE .ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0")
 
     provider_quota = read("Apps/MacApp/Runtime/provider_quota.py")
-    desktop_onboarding = read("Apps/MacApp/Desktop/DesktopOnboarding.swift")
+    codex_reader_src = _extract_python_function(provider_quota, "_read_codex_oauth_credentials") or ""
+    codex_reader_tree = ast.parse(codex_reader_src) if codex_reader_src else None
+    codex_reader_literals = (
+        {
+            node.value
+            for node in ast.walk(codex_reader_tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and not (
+                isinstance(codex_reader_tree.body[0], ast.FunctionDef)
+                and codex_reader_tree.body[0].body
+                and isinstance(codex_reader_tree.body[0].body[0], ast.Expr)
+                and codex_reader_tree.body[0].body[0].value is node
+            )
+        }
+        if codex_reader_tree is not None and codex_reader_tree.body
+        else set()
+    )
+    codex_reader_names = (
+        {
+            node.id for node in ast.walk(codex_reader_tree) if isinstance(node, ast.Name)
+        } | {
+            node.attr for node in ast.walk(codex_reader_tree) if isinstance(node, ast.Attribute)
+        }
+        if codex_reader_tree is not None
+        else set()
+    )
+    check(
+        bool(codex_reader_src)
+        and "CODEX_HOME" not in codex_reader_literals
+        and ".codex" not in codex_reader_literals
+        and "get_codex_auth_status" not in codex_reader_names
+        and "suppress" not in codex_reader_names
+        and "auth.json" in codex_reader_literals,
+        "provider_quota.py: _read_codex_oauth_credentials must read MoMo's auth.json strictly read-only without CODEX_HOME/.codex fallback, disk-mutating get_codex_auth_status, or blanket suppress",
+    )
+
+    desktop_model = read("Apps/MacApp/Desktop/DesktopModel.swift")
+    desktop_conn = read("Apps/MacApp/Desktop/DesktopModelConnection.swift")
     desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
-    check("get_codex_auth_status().get(\"logged_in\")" in provider_quota
-          and "os.environ.get(\"CODEX_HOME\")" not in provider_quota,
-          "provider_quota.py: Codex quota must follow MoMo's Hermes login truth (get_codex_auth_status) and never fall back to local ~/.codex/auth.json")
-    check("model.restoreSavedModelSelection()" in desktop_onboarding
-          and "model.isPrepared && model.modelLogin == nil" in desktop_views,
-          "DesktopOnboarding/DesktopViews: cancelling or leaving an unsaved provider switch must restore saved modelProvider and hide quota while logging in")
+    desktop_conn_funcs = {name: body for name, _, body in _extract_swift_functions(desktop_conn)}
+    refresh_quota_body = desktop_conn_funcs.get("refreshModelQuota", "")
+    apply_account_body = desktop_conn_funcs.get("applyModelAccount", "")
+    provider_didset_match = re.search(
+        r"var\s+modelProvider\s*=\s*DesktopModelProvider\.codex\s*\{([\s\S]*?)\n    \}",
+        _strip_swift_comments_and_strings(desktop_model),
+    )
+    provider_didset_body = provider_didset_match.group(1) if provider_didset_match else ""
+    check(
+        "private(set) var activeModel: DesktopSavedModelSelection?" in desktop_model
+        and bool(provider_didset_body)
+        and "modelQuota" not in provider_didset_body
+        and "lifeIllustrations" not in provider_didset_body,
+        "DesktopModel.swift: committed activeModel must stay decoupled from draft modelProvider (modelProvider.didSet must never wipe modelQuota or lifeIllustrations)",
+    )
+    check(
+        bool(refresh_quota_body)
+        and "activeModel" in refresh_quota_body
+        and "modelProvider" not in refresh_quota_body
+        and "activeModelProvider" in apply_account_body,
+        "DesktopModelConnection.swift: refreshModelQuota and applyModelAccount global quota/illustration updates must anchor strictly to activeModel, never unsaved draft modelProvider",
+    )
+    desktop_views_clean = _strip_swift_comments_and_strings(desktop_views)
+    check(
+        "model.activeModel != nil" in desktop_views_clean
+        and "model.activeModelProvider == .agy" in desktop_views_clean
+        and "model.modelProvider == .agy" not in desktop_views_clean,
+        "DesktopViews.swift: Settings quota card and Antigravity capability sections must read committed activeModel/activeModelProvider instead of draft modelProvider",
+    )
 
     # 18. Context-pack per-section budgeting & full-window connector retention
     ir_py = read("Apps/MacApp/Context/interest_reading.py")

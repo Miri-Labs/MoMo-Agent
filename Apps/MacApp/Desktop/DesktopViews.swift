@@ -2694,7 +2694,7 @@ struct DesktopSettings: View {
                 }
                 .accessibilityIdentifier("settings.providerNotice")
             }
-            if model.isPrepared && model.modelLogin == nil {
+            if model.isPrepared && model.activeModel != nil {
                 Section("额度与用量") {
                     ModelQuotaCardView(
                         snapshot: model.modelQuota,
@@ -2722,8 +2722,7 @@ struct DesktopSettings: View {
             if let failure = model.failure { Text(failure).font(.callout).foregroundStyle(MoMoPalette.failure).textSelection(.enabled) }
         }
         .formStyle(.grouped)
-        .task(id: "\(model.modelProvider.rawValue):\(model.modelLogin == nil):\(model.subscriptionConnected)") {
-            guard model.modelLogin == nil else { return }
+        .task(id: model.activeModel) {
             await model.refreshModelQuota()
         }
     }
@@ -2897,7 +2896,7 @@ struct DesktopSettings: View {
         }
 
         Section("录音自动整理") {
-            if model.modelProvider == .agy {
+            if model.activeModelProvider == .agy {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("自动整理新录音").font(.system(size: 14))
@@ -2940,7 +2939,7 @@ struct DesktopSettings: View {
             if let runningEngine = model.proactiveSnapshot?.engine?.lowercased(), !runningEngine.isEmpty {
                 return runningEngine == "agy"
             }
-            return model.modelProvider == .agy
+            return model.activeModelProvider == .agy
         }()
         Section("数据与文件") {
             HStack(spacing: 12) {
