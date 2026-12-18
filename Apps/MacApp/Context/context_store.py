@@ -945,14 +945,27 @@ class ContextStore:
                 payload = json.loads(row["payload"])
                 if not payload.get("transcribed_on_mac"):
                     continue
-                # Build cluster_key -> matched_profile_id map so voice_profile_id stays accurate
-                cluster_profiles: dict[str, str | None] = {}
+                # Build cluster_key -> (matched_profile_id, matched_name, is_owner) map so
+                # voice_profile_id stays accurate without stamping a cluster's profile onto
+                # manually overridden spans (while preserving custom-named Owner profiles whose
+                # spans normalize `speaker` to "我").
+                cluster_profiles: dict[str, tuple[str | None, str, bool]] = {}
                 try:
                     for crow in self.db.execute(
-                        "SELECT cluster_key, matched_profile_id FROM session_speaker_clusters WHERE source_id=?",
+                        """
+                        SELECT c.cluster_key, c.matched_profile_id, c.matched_name,
+                               COALESCE(p.is_owner, 0) AS profile_is_owner
+                        FROM session_speaker_clusters c
+                        LEFT JOIN voice_profiles p ON p.id = c.matched_profile_id
+                        WHERE c.source_id=?
+                        """,
                         (source_id,),
                     ):
-                        cluster_profiles[crow["cluster_key"]] = crow["matched_profile_id"]
+                        cluster_profiles[crow["cluster_key"]] = (
+                            crow["matched_profile_id"],
+                            str(crow["matched_name"] or "").strip(),
+                            bool(crow["profile_is_owner"]),
+                        )
                 except sqlite3.OperationalError:
                     pass
 
@@ -965,8 +978,10 @@ class ContextStore:
                     if clean.get("speaker_attribution_excluded"):
                         clean.pop("voice_profile_id", None)
                     elif ck and ck in cluster_profiles:
-                        pid = cluster_profiles[ck]
-                        if pid:
+                        pid, matched_name, cluster_is_owner = cluster_profiles[ck]
+                        span_speaker = str(clean.get("speaker") or "").strip()
+                        owner_match = cluster_is_owner and bool(clean.get("is_owner")) and span_speaker == "我"
+                        if pid and (not matched_name or span_speaker == matched_name or owner_match):
                             clean["voice_profile_id"] = pid
                         else:
                             clean.pop("voice_profile_id", None)

@@ -7,7 +7,8 @@ Combines:
     shared-channel cone centering (`VoiceprintCone`), cross-person chimera sanitization,
     medoid outlier filtering, negative rejection veto (`best - neg >= 0.05`), gated online
     voiceprint auto-adaptation (`auto_adapt`), recurring unclaimed guest aggregation & claiming,
-    and cross-window session cluster continuity with `cannot-link` protection.
+    cross-window session continuity with `cannot-link` protection, and unified cross-window
+    session track pooling (`cluster_session_tracks`) to rescue borderline/low-SNR utterances.
 
 All embeddings are 192-d L2-normalized float32 vectors produced by ReDimNet2+ LMFT B6 CoreML.
 """
@@ -22,6 +23,7 @@ import sqlite3
 import struct
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,8 @@ DEFAULT_LOCK_THRESHOLD = 0.56
 DEFAULT_LOCK_MARGIN = 0.08
 DEFAULT_NEGATIVE_MARGIN = 0.05
 DEFAULT_SESSION_MERGE_THRESHOLD = 0.62
+SESSION_POOL_MERGE_THRESHOLD = DEFAULT_SESSION_MERGE_THRESHOLD
+SESSION_POOL_MIN_CLUSTERS = 2
 
 # Strict guardrails for gated online voiceprint adaptation (`source_kind='auto_adapt'`).
 AUTO_ADAPT_MIN_SCORE = 0.68
@@ -108,6 +112,13 @@ def _cluster_half_key(tag: str | None) -> str:
     return s[:idx] if s.startswith("B") and idx > 0 else "B1"
 
 
+def _match_rank_score(res: dict[str, Any]) -> float:
+    """Ranks match candidates in the active scoring space (cone-centered when cone is active)."""
+    if res.get("reason") == "locked_cone" and res.get("centered_score") is not None:
+        return float(res["centered_score"])
+    return float(res.get("score") or 0.0)
+
+
 _VOICEPRINT_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS voice_profiles (
@@ -150,6 +161,7 @@ _VOICEPRINT_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_voice_rejections_profile ON voice_rejections(profile_id)",
+    "CREATE INDEX IF NOT EXISTS idx_voice_rejections_source ON voice_rejections(source_id, profile_id, cluster_key)",
     """
     CREATE TABLE IF NOT EXISTS voice_guest_dismissals (
         id TEXT PRIMARY KEY,
@@ -336,6 +348,152 @@ def _weighted_unit_mean(vectors: list[list[float]], weights: list[float] | None 
         return None
     inv = 1.0 / norm
     return [x * inv for x in acc]
+
+
+@dataclass
+class SessionClusterItem:
+    """Normalized speaker cluster node participating in cannot-link spherical track clustering."""
+
+    source_id: str
+    cluster_key: str
+    window_id: str
+    half: str
+    vec: list[float]
+    cluster_vec: list[float]
+    weight: float
+    clean_seconds: float
+    snr_db: float
+    span_ids: list[str]
+    matched_profile_id: str | None = None
+    matched_name: str | None = None
+    is_anchor: bool = False
+    is_unmatched: bool = False
+    incoming_tag: str | None = None
+
+    @property
+    def window_key(self) -> tuple[str, str, str]:
+        return (self.source_id, self.window_id, self.half)
+
+
+@dataclass
+class SessionTrack:
+    """Incremental O(M) spherical track with strict same-(source, window, half) cannot-link."""
+
+    members: list[Any]
+    window_keys: set[tuple[str, str, str]]
+    raw_sum: list[float]
+    cluster_sum: list[float]
+    centroid: list[float]
+    cluster_centroid: list[float]
+
+    @classmethod
+    def from_member(
+        cls,
+        member: Any,
+        window_key: tuple[str, str, str],
+        norm_v: list[float],
+        norm_cv: list[float],
+        weight: float,
+    ) -> SessionTrack:
+        return cls(
+            members=[member],
+            window_keys={window_key},
+            raw_sum=[x * weight for x in norm_v],
+            cluster_sum=[x * weight for x in norm_cv],
+            centroid=norm_v,
+            cluster_centroid=norm_cv,
+        )
+
+    def add_member(
+        self,
+        member: Any,
+        window_key: tuple[str, str, str],
+        norm_v: list[float],
+        norm_cv: list[float],
+        weight: float,
+    ) -> None:
+        self.members.append(member)
+        self.window_keys.add(window_key)
+        for i in range(EMBEDDING_DIM):
+            self.raw_sum[i] += norm_v[i] * weight
+            self.cluster_sum[i] += norm_cv[i] * weight
+        self.centroid = _l2_normalize(self.raw_sum)
+        self.cluster_centroid = _l2_normalize(self.cluster_sum)
+
+
+@dataclass(frozen=True)
+class TrackRescuePlan:
+    """Validated rescue assignment computed outside SQLite write locks."""
+
+    source_id: str
+    cluster_key: str
+    window_id: str
+    half: str
+    profile_id: str
+    name: str
+    is_owner: bool
+    score: float
+    margin: float
+    centered_score: float | None
+    match_reason: str
+    span_ids: tuple[str, ...]
+    incoming_tag: str | None = None
+    track_id: int = 0
+    anchor_keys: tuple[tuple[str, str], ...] = ()
+
+
+def _session_pool_weight(clean_seconds: float | None, snr_db: float | None) -> float:
+    """Monotonically non-decreasing duration×SNR weight for cross-window track pooling."""
+    dur_w = max(0.25, min(6.0, float(clean_seconds))) if clean_seconds is not None else 2.0
+    snr_w = max(0.35, min(1.50, 0.35 + max(0.0, float(snr_db)) / 20.0)) if snr_db is not None else 1.0
+    return dur_w * snr_w
+
+
+def cluster_session_tracks(
+    items: list[Any],
+    *,
+    merge_threshold: float = SESSION_POOL_MERGE_THRESHOLD,
+    min_clusters: int = SESSION_POOL_MIN_CLUSTERS,
+    get_vec: Callable[[Any], list[float]] | None = None,
+    get_cluster_vec: Callable[[Any], list[float]] | None = None,
+    get_weight: Callable[[Any], float] | None = None,
+    get_window_key: Callable[[Any], tuple[str, str, str]] | None = None,
+    allow_seed: Callable[[Any], bool] | None = None,
+) -> list[SessionTrack]:
+    """O(M) incremental greedy spherical clustering with strict per-window-half cannot-link.
+
+    Maintains running weighted vector sums so each merge is O(D) instead of O(M·D). When a
+    shared reverberation `VoiceprintCone` is active, callers pass cone-centered vectors via
+    `cluster_vec` / `get_cluster_vec` so room acoustics cannot merge orthogonal speakers.
+    """
+    tracks: list[SessionTrack] = []
+    for item in items:
+        vec = get_vec(item) if get_vec is not None else item.vec
+        if not vec or len(vec) != EMBEDDING_DIM:
+            continue
+        cvec = get_cluster_vec(item) if get_cluster_vec is not None else getattr(item, "cluster_vec", vec)
+        if cvec is not None and len(cvec) != EMBEDDING_DIM:
+            continue
+        norm_v = _l2_normalize(vec)
+        norm_cv = _l2_normalize(cvec) if cvec is not None else norm_v
+        wt = max(1e-4, float(get_weight(item) if get_weight is not None else item.weight))
+        wk = get_window_key(item) if get_window_key is not None else item.window_key
+
+        best_track: SessionTrack | None = None
+        best_sim = -1.0
+        for tr in tracks:
+            if wk in tr.window_keys:
+                continue
+            sim = cosine(norm_cv, tr.cluster_centroid)
+            if sim >= merge_threshold and sim > best_sim:
+                best_sim = sim
+                best_track = tr
+
+        if best_track is not None:
+            best_track.add_member(item, wk, norm_v, norm_cv, wt)
+        elif allow_seed is None or allow_seed(item):
+            tracks.append(SessionTrack.from_member(item, wk, norm_v, norm_cv, wt))
+    return [tr for tr in tracks if len(tr.members) >= min_clusters]
 
 
 def build_bank_cone(samples_by_profile: dict[str, list[dict[str, Any]]]) -> VoiceprintCone | None:
@@ -1159,54 +1317,108 @@ class VoiceprintStore:
         *,
         threshold: float = DEFAULT_LOCK_THRESHOLD,
         margin: float = DEFAULT_LOCK_MARGIN,
+        retroactive_out: list[TrackRescuePlan] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """Resolves each local MOSS speaker tag (`S01`, `S02`...) to either:
-          - An enrolled `voice_profile` (with `cannot-link` one-to-one conflict prevention in the same window)
-          - An existing anonymous cluster in the same `source_id` (`Speaker A`, `Speaker B`...)
-          - Or a new anonymous speaker label (`说话人 1`, `说话人 2`...)
-        Returns mapping: raw_tag -> {cluster_key, label, is_owner, profile_id, score, margin, embedding, clean_seconds, snr_db}
+        """Resolves each local MOSS speaker tag (`S01`, `S02`...) through one unified session
+        tracking model before spans are committed:
+          1. Direct `match_embedding` against enrolled profiles with per-half `cannot-link`.
+          2. Unified `SessionTrack` pooling (combining authoritative same-recording anchors and
+             unmatched clusters across windows) to rescue borderline/far-field incoming tags
+             directly before `sync_source` — and collect any prior-window retroactive rescues in
+             `retroactive_out` so callers promote earlier spans in the same commit transaction.
+          3. Centroid-backed anonymous track continuity (`说话人 N`) for remaining unmatched tags.
         """
         protos = self._load_profile_prototypes()
+        cone: VoiceprintCone | None = protos[0].get("cone") if protos else None
+        # Exclude rows belonging to `window_id` itself so retrying a window never self-blocks
+        # Pass 1 or shadows incoming tags with stale DB cluster rows in Pass 2.
         existing_clusters = self.db.execute(
-            "SELECT * FROM session_speaker_clusters WHERE source_id=?", (source_id,)
+            """
+            SELECT source_id, cluster_key, window_id, raw_speaker_tag, embedding,
+                   clean_seconds, snr_db, matched_profile_id, matched_name, locked_by_user, span_ids
+            FROM session_speaker_clusters
+            WHERE source_id=? AND window_id != ?
+            """,
+            (source_id, window_id),
         ).fetchall()
+        rejected_cluster_keys: set[tuple[str, str, str]] = {
+            (str(r["profile_id"]), str(r["source_id"]), str(r["cluster_key"]))
+            for r in self.db.execute(
+                "SELECT profile_id, source_id, cluster_key FROM voice_rejections WHERE source_id=? AND cluster_key IS NOT NULL",
+                (source_id,),
+            )
+        }
 
-        existing_anon: list[tuple[str, str, list[float]]] = []
         used_anon_nums: set[int] = set()
+        claimed_by_window: dict[tuple[str, str, str], set[str]] = {}
+        session_items: list[SessionClusterItem] = []
+
         for row in existing_clusters:
             nm = str(row["matched_name"] or "")
             m = re.fullmatch(r"说话人\s*(\d+)", nm)
             if m:
                 used_anon_nums.add(int(m.group(1)))
-            if not row["matched_profile_id"]:
-                vec = unpack_embedding(row["embedding"])
-                if vec and nm:
-                    existing_anon.append((row["cluster_key"], nm, vec))
+            win = str(row["window_id"] or "")
+            half = _cluster_half_key(row["raw_speaker_tag"])
+            pid = str(row["matched_profile_id"]) if row["matched_profile_id"] is not None else None
+            if pid is not None:
+                claimed_by_window.setdefault((source_id, win, half), set()).add(pid)
+            vec = unpack_embedding(row["embedding"])
+            if not vec:
+                continue
+            locked_user = bool(row["locked_by_user"])
+            # Only user-locked or direct single-window matches qualify as session track anchors
+            # (prevents weak prior pooled rescues from cascading into later windows).
+            is_anchor = False
+            if pid is not None:
+                if locked_user:
+                    is_anchor = True
+                elif protos:
+                    direct_res = self.match_embedding(vec, threshold=threshold, margin=margin, prototypes=protos)
+                    is_anchor = bool(direct_res["matched"] and str(direct_res["profile_id"]) == pid)
+            cvec = cone.center(vec) if cone is not None else vec
+            if cvec is None:
+                # Pure shared-room residual under an active cone: keep cannot-link, skip clustering.
+                continue
+            session_items.append(
+                SessionClusterItem(
+                    source_id=source_id,
+                    cluster_key=str(row["cluster_key"]),
+                    window_id=win,
+                    half=half,
+                    vec=vec,
+                    cluster_vec=cvec,
+                    weight=_session_pool_weight(row["clean_seconds"], row["snr_db"]),
+                    clean_seconds=float(row["clean_seconds"] or 0.0),
+                    snr_db=float(row["snr_db"] or 0.0),
+                    span_ids=[str(s).lower() for s in json.loads(row["span_ids"] or "[]") if str(s).strip()],
+                    matched_profile_id=pid,
+                    matched_name=nm or None,
+                    is_anchor=is_anchor,
+                    is_unmatched=(pid is None and not locked_user),
+                )
+            )
 
-        # Score all tags against enrolled profiles first; apply one-to-one cannot-link within the window
+        # Pass 1: Direct match against enrolled profiles with per-half cannot-link & rejection check
         tag_matches: dict[str, dict[str, Any]] = {}
         candidates: list[tuple[float, str, dict[str, Any], dict[str, Any]]] = []
         for item in speaker_embeddings:
             tag = str(item["speaker_tag"])
             emb = item.get("embedding")
-            if emb and len(emb) == EMBEDDING_DIM:
+            if emb and len(emb) == EMBEDDING_DIM and protos:
                 res = self.match_embedding(emb, threshold=threshold, margin=margin, prototypes=protos)
                 if res["matched"]:
-                    candidates.append((res["score"], tag, res, item))
-
-        # Greedy best-score assignment per bisection half ("" vs "B2_") ensures two distinct MOSS
-        # speakers in the same pass don't both lock to the same person, while allowing B2_S01 in the
-        # second half of a bisected clip to lock to the same person as S01 in the first half.
-        def _half_key(tag: str) -> str:
-            idx = tag.rfind("_")
-            return tag[:idx] if tag.startswith("B") and idx > 0 else "B1"
+                    pid = str(res["profile_id"])
+                    if (pid, source_id, f"{window_id}:{tag}") in rejected_cluster_keys:
+                        continue
+                    candidates.append((_match_rank_score(res), tag, res, item))
 
         candidates.sort(key=lambda x: x[0], reverse=True)
-        claimed_profiles_by_half: dict[str, set[str]] = {}
-        for score, tag, res, item in candidates:
-            pid = res["profile_id"]
-            half = _half_key(tag)
-            claimed = claimed_profiles_by_half.setdefault(half, set())
+        for _, tag, res, item in candidates:
+            pid = str(res["profile_id"])
+            half = _cluster_half_key(tag)
+            wk = (source_id, window_id, half)
+            claimed = claimed_by_window.setdefault(wk, set())
             if pid in claimed:
                 continue
             claimed.add(pid)
@@ -1226,34 +1438,162 @@ class VoiceprintStore:
                 "sample_end_sec": float(item.get("sample_end_sec") or 0.0),
             }
 
-        # Resolve unmatched tags against same-session anonymous clusters (and earlier bisection halves)
+        # Pass 2: Unified SessionTrack pooling (includes existing session items + this window's items)
+        incoming_by_tag: dict[str, dict[str, Any]] = {str(it["speaker_tag"]): it for it in speaker_embeddings}
+        for item in speaker_embeddings:
+            tag = str(item["speaker_tag"])
+            emb = item.get("embedding")
+            if not emb or len(emb) != EMBEDDING_DIM:
+                continue
+            vec = _l2_normalize(emb)
+            cvec = cone.center(vec) if cone is not None else vec
+            if cvec is None:
+                continue
+            half = _cluster_half_key(tag)
+            matched_info = tag_matches.get(tag)
+            pid = str(matched_info["profile_id"]) if matched_info and matched_info.get("profile_id") else None
+            session_items.append(
+                SessionClusterItem(
+                    source_id=source_id,
+                    cluster_key=f"{window_id}:{tag}",
+                    window_id=window_id,
+                    half=half,
+                    vec=vec,
+                    cluster_vec=cvec,
+                    weight=_session_pool_weight(item.get("clean_seconds"), item.get("snr_db")),
+                    clean_seconds=float(item.get("clean_seconds") or 0.0),
+                    snr_db=float(item.get("snr_db") or 0.0),
+                    span_ids=[],
+                    matched_profile_id=pid,
+                    matched_name=matched_info["label"] if matched_info else None,
+                    is_anchor=(pid is not None),
+                    is_unmatched=(pid is None),
+                    incoming_tag=tag,
+                )
+            )
+
+        if protos and len(session_items) >= SESSION_POOL_MIN_CLUSTERS:
+            rescues = self._plan_session_track_rescues(
+                session_items,
+                protos=protos,
+                claimed_by_window=claimed_by_window,
+                rejected_cluster_keys=rejected_cluster_keys,
+                threshold=threshold,
+                margin=margin,
+                allowed_pids=None,
+            )
+            incoming_keys_by_track: dict[int, list[tuple[str, str]]] = {}
+            for plan in rescues:
+                if plan.incoming_tag is not None:
+                    incoming_keys_by_track.setdefault(plan.track_id, []).append((plan.source_id, plan.cluster_key))
+            for plan in rescues:
+                if plan.incoming_tag is not None:
+                    src_item = incoming_by_tag[plan.incoming_tag]
+                    tag_matches[plan.incoming_tag] = {
+                        "cluster_key": plan.cluster_key,
+                        "label": plan.name,
+                        "is_owner": plan.is_owner,
+                        "profile_id": plan.profile_id,
+                        "score": plan.score,
+                        "margin": plan.margin,
+                        "centered_score": plan.centered_score,
+                        "match_reason": plan.match_reason,
+                        "embedding": src_item.get("embedding"),
+                        "clean_seconds": float(src_item.get("clean_seconds") or 0.0),
+                        "snr_db": float(src_item.get("snr_db") or 0.0),
+                        "sample_start_sec": float(src_item.get("sample_start_sec") or 0.0),
+                        "sample_end_sec": float(src_item.get("sample_end_sec") or 0.0),
+                    }
+                elif retroactive_out is not None:
+                    # Include incoming rescued members of this track as supporting keys since
+                    # `record_window_clusters` commits them before `apply_track_rescues_in_txn`.
+                    extra_partners = tuple(incoming_keys_by_track.get(plan.track_id) or ())
+                    if extra_partners:
+                        merged_anchors = tuple(dict.fromkeys(plan.anchor_keys + extra_partners))
+                        retroactive_out.append(
+                            TrackRescuePlan(
+                                source_id=plan.source_id,
+                                cluster_key=plan.cluster_key,
+                                window_id=plan.window_id,
+                                half=plan.half,
+                                profile_id=plan.profile_id,
+                                name=plan.name,
+                                is_owner=plan.is_owner,
+                                score=plan.score,
+                                margin=plan.margin,
+                                centered_score=plan.centered_score,
+                                match_reason=plan.match_reason,
+                                span_ids=plan.span_ids,
+                                incoming_tag=None,
+                                track_id=plan.track_id,
+                                anchor_keys=merged_anchors,
+                            )
+                        )
+                    else:
+                        retroactive_out.append(plan)
+
+        # Pass 3: Centroid-backed anonymous track continuity for remaining unmatched incoming tags
+        rescued_prior_keys = {p.cluster_key for p in (retroactive_out or ())}
+        anon_seed_items = sorted(
+            [
+                it
+                for it in session_items
+                if it.incoming_tag is None
+                and it.is_unmatched
+                and it.matched_name
+                and it.cluster_key not in rescued_prior_keys
+            ],
+            key=lambda it: (
+                0 if re.fullmatch(r"说话人\s*\d+", it.matched_name or "") else 1,
+                -it.weight,
+                it.cluster_key,
+            ),
+        )
+        anon_tracks = cluster_session_tracks(
+            anon_seed_items,
+            merge_threshold=DEFAULT_SESSION_MERGE_THRESHOLD,
+            min_clusters=1,
+        )
+        anon_track_labels: list[tuple[SessionTrack, str]] = []
+        for tr in anon_tracks:
+            lbl = next(
+                (m.matched_name for m in tr.members if m.matched_name and re.fullmatch(r"说话人\s*\d+", m.matched_name)),
+                None,
+            ) or next((m.matched_name for m in tr.members if m.matched_name), None)
+            if lbl:
+                anon_track_labels.append((tr, lbl))
+
         claimed_anon_by_half: dict[str, set[str]] = {}
         ordered_unmatched = sorted(
             [item for item in speaker_embeddings if str(item["speaker_tag"]) not in tag_matches],
-            key=lambda it: (0 if _half_key(str(it["speaker_tag"])) == "B1" else 1, str(it["speaker_tag"])),
+            key=lambda it: (0 if _cluster_half_key(str(it["speaker_tag"])) == "B1" else 1, str(it["speaker_tag"])),
         )
         for item in ordered_unmatched:
             tag = str(item["speaker_tag"])
-            half = _half_key(tag)
+            half = _cluster_half_key(tag)
             claimed_anon = claimed_anon_by_half.setdefault(half, set())
             emb = item.get("embedding")
             matched_label = None
             matched_score = None
-            if emb and len(emb) == EMBEDDING_DIM and existing_anon:
-                q = _l2_normalize(emb)
-                best_sim = -1.0
-                best_lbl = None
-                for _, lbl, vec in existing_anon:
-                    if lbl in claimed_anon:
-                        continue
-                    sim = cosine(q, vec)
-                    if sim > best_sim:
-                        best_sim = sim
-                        best_lbl = lbl
-                if best_lbl and best_sim >= DEFAULT_SESSION_MERGE_THRESHOLD:
-                    matched_label = best_lbl
-                    matched_score = round(best_sim, 4)
-                    claimed_anon.add(best_lbl)
+            best_tr: SessionTrack | None = None
+            q_vec: list[float] | None = None
+            q_cvec: list[float] | None = None
+            if emb and len(emb) == EMBEDDING_DIM:
+                q_vec = _l2_normalize(emb)
+                q_cvec = cone.center(q_vec) if cone is not None else q_vec
+                if q_cvec is not None:
+                    best_sim = -1.0
+                    for tr, lbl in anon_track_labels:
+                        if lbl in claimed_anon:
+                            continue
+                        sim = cosine(q_cvec, tr.cluster_centroid)
+                        if sim >= DEFAULT_SESSION_MERGE_THRESHOLD and sim > best_sim:
+                            best_sim = sim
+                            matched_label = lbl
+                            best_tr = tr
+                    if matched_label is not None:
+                        matched_score = round(best_sim, 4)
+                        claimed_anon.add(matched_label)
 
             if not matched_label:
                 next_num = 1
@@ -1263,8 +1603,29 @@ class VoiceprintStore:
                 matched_label = f"说话人 {next_num}"
                 claimed_anon.add(matched_label)
 
-            if emb and len(emb) == EMBEDDING_DIM:
-                existing_anon.append((f"{window_id}:{tag}", matched_label, _l2_normalize(emb)))
+            if q_vec is not None and q_cvec is not None:
+                wt = _session_pool_weight(item.get("clean_seconds"), item.get("snr_db"))
+                new_node = SessionClusterItem(
+                    source_id=source_id,
+                    cluster_key=f"{window_id}:{tag}",
+                    window_id=window_id,
+                    half=half,
+                    vec=q_vec,
+                    cluster_vec=q_cvec,
+                    weight=wt,
+                    clean_seconds=float(item.get("clean_seconds") or 0.0),
+                    snr_db=float(item.get("snr_db") or 0.0),
+                    span_ids=[],
+                    matched_name=matched_label,
+                    is_unmatched=True,
+                    incoming_tag=tag,
+                )
+                if best_tr is not None:
+                    best_tr.add_member(new_node, new_node.window_key, q_vec, q_cvec, wt)
+                else:
+                    anon_track_labels.append(
+                        (SessionTrack.from_member(new_node, new_node.window_key, q_vec, q_cvec, wt), matched_label)
+                    )
 
             tag_matches[tag] = {
                 "cluster_key": f"{window_id}:{tag}",
@@ -1287,11 +1648,47 @@ class VoiceprintStore:
         window_id: str,
         resolved: dict[str, dict[str, Any]],
         tag_span_ids: dict[str, list[str]],
-    ) -> None:
+    ) -> bool:
+        """Persists resolved window clusters and reconciles any concurrent profile deletion or
+        rename that occurred between `resolve_window_speakers` and this write transaction.
+
+        Returns True when live profile drift updated spans via `span_speaker_overrides` and the
+        caller should refresh `sources` (`refresh_mac_source_speakers`).
+        """
         now = time.time()
+        drifted = False
+        profile_live_cache: dict[str, tuple[str, bool] | None] = {}
         for tag, info in resolved.items():
             blob = pack_embedding(info["embedding"]) if info.get("embedding") else None
             spans = tag_span_ids.get(tag, [])
+            pid = info.get("profile_id")
+            orig_label = str(info.get("label") or "")
+            orig_is_owner = bool(info.get("is_owner"))
+            label = orig_label
+            score = info["score"]
+            margin_val = info["margin"]
+            drift_override: tuple[str, bool, str] | None = None
+            if pid:
+                pid_str = str(pid)
+                if pid_str not in profile_live_cache:
+                    prow = self.db.execute(
+                        "SELECT name, is_owner FROM voice_profiles WHERE id=?",
+                        (pid_str,),
+                    ).fetchone()
+                    profile_live_cache[pid_str] = (str(prow["name"]), bool(prow["is_owner"])) if prow else None
+                live_prof = profile_live_cache[pid_str]
+                if live_prof is None:
+                    # Concurrent profile deletion between resolve and commit: strip match & spans.
+                    pid = None
+                    label = "说话人"
+                    score = None
+                    margin_val = None
+                    drift_override = ("说话人", False, "Voice profile deleted")
+                else:
+                    live_name, live_is_owner = live_prof
+                    label = live_name
+                    if live_name != orig_label or live_is_owner != orig_is_owner:
+                        drift_override = (live_name, live_is_owner, "Voice profile renamed")
             self.db.execute(
                 """
                 INSERT INTO session_speaker_clusters(
@@ -1321,14 +1718,43 @@ class VoiceprintStore:
                     info["snr_db"],
                     info["sample_start_sec"],
                     info["sample_end_sec"],
-                    info["profile_id"],
-                    info["label"],
-                    info["score"],
-                    info["margin"],
+                    pid,
+                    label,
+                    score,
+                    margin_val,
                     json.dumps(spans, ensure_ascii=False),
                     now,
                 ),
             )
+            if drift_override is not None:
+                ov_name, ov_owner, ov_reason = drift_override
+                drifted = True
+                for sid in spans:
+                    clean_sid = str(sid).strip().lower()
+                    if not clean_sid:
+                        continue
+                    self.db.execute(
+                        """
+                        INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
+                        VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(source_id, span_id) DO UPDATE SET
+                            speaker=excluded.speaker,
+                            is_owner=excluded.is_owner,
+                            reason=excluded.reason,
+                            updated_at=excluded.updated_at
+                        WHERE span_speaker_overrides.reason GLOB 'Voiceprint rematch (*)'
+                           OR span_speaker_overrides.reason GLOB 'Voiceprint session pool (*)'
+                           OR span_speaker_overrides.reason GLOB 'Voiceprint auto-claim (*)'
+                           OR span_speaker_overrides.reason IN (
+                                'Voiceprint semantic auto-claim',
+                                'Cross-recording semantic + acoustic auto-claim',
+                                'Voice profile deleted',
+                                'Voice profile renamed'
+                           )
+                        """,
+                        (source_id, clean_sid, ov_name, int(ov_owner), ov_reason, now),
+                    )
+        return drifted
 
     def maybe_auto_adapt_from_window(
         self,
@@ -1369,6 +1795,9 @@ class VoiceprintStore:
                 if score is None or float(score) < min_score:
                     continue
                 if match_margin is None or float(match_margin) < min_margin:
+                    continue
+                if match_reason == "locked_session_pool":
+                    # Borderline clips rescued via cross-window pooling never feed online adaptation.
                     continue
                 if match_reason == "locked_cone":
                     # Under a shared reverberation cone, raw scores are inflated across all speakers;
@@ -1764,119 +2193,770 @@ class VoiceprintStore:
             pass
         return thr, margin
 
+    def _is_track_member_eligible(
+        self,
+        member: SessionClusterItem,
+        *,
+        track: SessionTrack,
+        profile: dict[str, Any],
+        protos: list[dict[str, Any]],
+        claimed_by_window: dict[tuple[str, str, str], set[str]],
+        rejected_cluster_keys: set[tuple[str, str, str]],
+        threshold: float,
+        merge_threshold: float,
+    ) -> bool:
+        """Per-member acoustic & safety verification preventing anchor-dominated false locks."""
+        pid = str(profile["id"])
+        if pid in claimed_by_window.get(member.window_key, ()):
+            return False
+        if (pid, member.source_id, member.cluster_key) in rejected_cluster_keys:
+            return False
+        # Post-hoc coherence against final track centroid blocks greedy chaining drift.
+        if cosine(member.cluster_vec, track.cluster_centroid) < merge_threshold:
+            return False
+
+        raw_sim = max(cosine(member.vec, c) for c in profile["centers"])
+        rejs = profile.get("rejections") or []
+        raw_neg = max((cosine(member.vec, rv) for rv in rejs), default=-1.0)
+        if raw_neg > -0.5 and (raw_sim - raw_neg) < DEFAULT_NEGATIVE_MARGIN:
+            return False
+
+        cone: VoiceprintCone | None = profile.get("cone")
+        cone_active = bool(cone is not None and profile.get("c_centers") and all(p.get("c_centers") for p in protos))
+        if cone_active:
+            assert cone is not None
+            q_centered = cone.center(member.vec)
+            if q_centered is None:
+                return False
+            c_sim = max(cosine(q_centered, c) for c in profile["c_centers"])
+            c_rejs = profile.get("c_rejections") or []
+            c_neg = max((cosine(q_centered, rv) for rv in c_rejs), default=-1.0)
+            if c_sim < max(0.24, threshold - 0.30) or raw_sim < max(0.38, threshold - 0.18):
+                return False
+            if c_neg > -0.5 and (c_sim - c_neg) < max(0.08, DEFAULT_NEGATIVE_MARGIN):
+                return False
+            best_rival_c = max(
+                (
+                    max(cosine(q_centered, c) for c in other["c_centers"])
+                    for other in protos
+                    if str(other["id"]) != pid
+                ),
+                default=-1.0,
+            )
+            best_rival_raw = max(
+                (
+                    max(cosine(member.vec, c) for c in other["centers"])
+                    for other in protos
+                    if str(other["id"]) != pid
+                ),
+                default=-1.0,
+            )
+            if best_rival_c > c_sim or best_rival_raw > raw_sim:
+                return False
+        else:
+            member_floor = max(0.42, threshold - 0.14)
+            if raw_sim < member_floor:
+                return False
+            best_rival = max(
+                (
+                    max(cosine(member.vec, c) for c in other["centers"])
+                    for other in protos
+                    if str(other["id"]) != pid
+                ),
+                default=-1.0,
+            )
+            if best_rival > raw_sim:
+                return False
+        return True
+
+    def _plan_session_track_rescues(
+        self,
+        session_items: list[SessionClusterItem],
+        *,
+        protos: list[dict[str, Any]],
+        claimed_by_window: dict[tuple[str, str, str], set[str]],
+        rejected_cluster_keys: set[tuple[str, str, str]],
+        threshold: float,
+        margin: float,
+        allowed_pids: set[str] | None,
+        merge_threshold: float = SESSION_POOL_MERGE_THRESHOLD,
+        group_by_source: bool = True,
+        min_clean_seconds: float = 0.0,
+        match_reason_override: str | None = "locked_session_pool",
+    ) -> list[TrackRescuePlan]:
+        """Pure in-memory planner (runs outside SQLite write locks): groups items into cannot-link
+        tracks (per recording when `group_by_source=True`, or cross-recording when `False`), ranks
+        candidate tracks by active-space score, validates every member & post-drop centroid
+        coherence (including anchors), and returns validated rescues."""
+        if not session_items or not protos:
+            return []
+
+        proto_by_id = {str(p["id"]): p for p in protos}
+        buckets: dict[str, list[SessionClusterItem]] = {}
+        unmatched_by_bucket: dict[str, int] = {}
+        for item in session_items:
+            # Only authoritative anchors and unmatched rescue candidates enter track clustering.
+            # Non-anchor already-matched clusters (e.g. prior pooled rescues or user-locked non-profile
+            # labels) still enforce cannot-link via `claimed_by_window` without warping centroids or cascading.
+            if not (item.is_anchor or item.is_unmatched):
+                continue
+            bkey = item.source_id if group_by_source else "*"
+            buckets.setdefault(bkey, []).append(item)
+            if item.is_unmatched:
+                unmatched_by_bucket[bkey] = unmatched_by_bucket.get(bkey, 0) + 1
+
+        candidate_tracks: list[tuple[float, int, SessionTrack, dict[str, Any]]] = []
+        for bkey, items in buckets.items():
+            if unmatched_by_bucket.get(bkey, 0) == 0 or len(items) < SESSION_POOL_MIN_CLUSTERS:
+                continue
+            if group_by_source:
+                # Seed tracks with verified/direct high-SNR anchors first, then unmatched clusters.
+                items.sort(key=lambda c: (0 if c.is_anchor else 1, -c.weight, c.cluster_key))
+            for tr in cluster_session_tracks(
+                items,
+                merge_threshold=merge_threshold,
+                min_clusters=SESSION_POOL_MIN_CLUSTERS,
+            ):
+                if not any(m.is_unmatched for m in tr.members):
+                    continue
+                if min_clean_seconds > 0.0 and sum(m.clean_seconds for m in tr.members) < min_clean_seconds:
+                    continue
+                anchor_pids = {m.matched_profile_id for m in tr.members if m.is_anchor and m.matched_profile_id}
+                if len(anchor_pids) > 1:
+                    continue  # Impure track spanning multiple distinct locked profiles
+                res = self.match_embedding(tr.centroid, threshold=threshold, margin=margin, prototypes=protos)
+                if not res["matched"]:
+                    continue
+                pid = str(res["profile_id"])
+                if anchor_pids and pid not in anchor_pids:
+                    continue
+                candidate_tracks.append((_match_rank_score(res), len(tr.members), tr, res))
+
+        if not candidate_tracks:
+            return []
+
+        candidate_tracks.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        plans: list[TrackRescuePlan] = []
+        planned_claimed: dict[tuple[str, str, str], set[str]] = {
+            wk: set(pids) for wk, pids in claimed_by_window.items()
+        }
+        next_track_id = 1
+
+        for _, _, tr, res in candidate_tracks:
+            pid = str(res["profile_id"])
+            if allowed_pids is not None and pid not in allowed_pids:
+                continue
+            prof = proto_by_id.get(pid)
+            if prof is None:
+                continue
+
+            anchors = [
+                m
+                for m in tr.members
+                if m.is_anchor
+                and m.matched_profile_id == pid
+                and cosine(m.cluster_vec, tr.cluster_centroid) >= merge_threshold
+            ]
+            eligible_unmatched = [
+                m
+                for m in tr.members
+                if m.is_unmatched
+                and self._is_track_member_eligible(
+                    m,
+                    track=tr,
+                    profile=prof,
+                    protos=protos,
+                    claimed_by_window=planned_claimed,
+                    rejected_cluster_keys=rejected_cluster_keys,
+                    threshold=threshold,
+                    merge_threshold=merge_threshold,
+                )
+            ]
+            if not eligible_unmatched:
+                continue
+
+            valid_members = anchors + eligible_unmatched
+            if len(valid_members) < SESSION_POOL_MIN_CLUSTERS:
+                continue
+
+            eff_res = res
+            if len(valid_members) < len(tr.members):
+                # Re-verify post-drop centroid coherence across BOTH anchors and unmatched members
+                # so dropping a bridge member cannot leave an incoherent low-weight anchor rescuing
+                # a drifted utterance.
+                while eligible_unmatched:
+                    valid_members = anchors + eligible_unmatched
+                    if len(valid_members) < SESSION_POOL_MIN_CLUSTERS:
+                        eligible_unmatched = []
+                        break
+                    repooled_c = _weighted_unit_mean(
+                        [m.cluster_vec for m in valid_members],
+                        [m.weight for m in valid_members],
+                    )
+                    if repooled_c is None:
+                        eligible_unmatched = []
+                        break
+                    tight_anchors = [a for a in anchors if cosine(a.cluster_vec, repooled_c) >= merge_threshold]
+                    tight_unmatched = [
+                        m for m in eligible_unmatched if cosine(m.cluster_vec, repooled_c) >= merge_threshold
+                    ]
+                    if len(tight_anchors) == len(anchors) and len(tight_unmatched) == len(eligible_unmatched):
+                        break
+                    anchors = tight_anchors
+                    eligible_unmatched = tight_unmatched
+                valid_members = anchors + eligible_unmatched
+                if not eligible_unmatched or len(valid_members) < SESSION_POOL_MIN_CLUSTERS:
+                    continue
+                if min_clean_seconds > 0.0 and sum(m.clean_seconds for m in valid_members) < min_clean_seconds:
+                    continue
+                repooled = _weighted_unit_mean(
+                    [m.vec for m in valid_members],
+                    [m.weight for m in valid_members],
+                )
+                if repooled is None:
+                    continue
+                eff_res = self.match_embedding(repooled, threshold=threshold, margin=margin, prototypes=protos)
+                if not eff_res["matched"] or str(eff_res["profile_id"]) != pid:
+                    continue
+            elif min_clean_seconds > 0.0 and sum(m.clean_seconds for m in valid_members) < min_clean_seconds:
+                continue
+
+            tid = next_track_id
+            next_track_id += 1
+            anchor_keys = tuple((a.source_id, a.cluster_key) for a in anchors)
+            plan_reason = match_reason_override if match_reason_override is not None else str(eff_res.get("reason") or "locked")
+            for m in eligible_unmatched:
+                planned_claimed.setdefault(m.window_key, set()).add(pid)
+                plans.append(
+                    TrackRescuePlan(
+                        source_id=m.source_id,
+                        cluster_key=m.cluster_key,
+                        window_id=m.window_id,
+                        half=m.half,
+                        profile_id=pid,
+                        name=str(eff_res["name"]),
+                        is_owner=bool(eff_res["is_owner"]),
+                        score=float(eff_res["score"]),
+                        margin=float(eff_res["margin"]),
+                        centered_score=eff_res.get("centered_score"),
+                        match_reason=plan_reason,
+                        span_ids=tuple(m.span_ids),
+                        incoming_tag=m.incoming_tag,
+                        track_id=tid,
+                        anchor_keys=anchor_keys,
+                    )
+                )
+
+        return plans
+
+    def _apply_cluster_profile_match_in_txn(
+        self,
+        *,
+        source_id: str,
+        cluster_key: str,
+        profile_id: str,
+        score: float,
+        margin: float | None,
+        span_ids: list[str] | tuple[str, ...],
+        override_reason: str,
+        now: float,
+        require_unmatched: bool = False,
+    ) -> tuple[int, int]:
+        """Single shared persistence path for automatic speaker matches (Pass 1 rematch, Pass 2
+        session track pooling, and transductive/semantic auto-claim). Caller holds `self.store.write()`.
+
+        Reads live `(name, is_owner)` from `voice_profiles`, guards against concurrent profile
+        deletion and user-locked clusters, and NEVER clobbers manual overrides in
+        `span_speaker_overrides`.
+        """
+        prow = self.db.execute(
+            "SELECT name, is_owner FROM voice_profiles WHERE id=?",
+            (profile_id,),
+        ).fetchone()
+        if prow is None:
+            return 0, 0
+        live_name = str(prow["name"])
+        live_is_owner = bool(prow["is_owner"])
+
+        unmatched_clause = " AND matched_profile_id IS NULL" if require_unmatched else ""
+        cur = self.db.execute(
+            f"""
+            UPDATE session_speaker_clusters
+            SET matched_profile_id=?, matched_name=?, match_score=?, match_margin=?, updated_at=?
+            WHERE source_id=? AND cluster_key=? AND locked_by_user=0{unmatched_clause}
+            """,
+            (profile_id, live_name, score, margin, now, source_id, cluster_key),
+        )
+        if cur.rowcount <= 0:
+            return 0, 0
+        updated_spans = 0
+        for sid in span_ids:
+            clean_sid = str(sid).strip().lower()
+            if not clean_sid:
+                continue
+            # Case-sensitive GLOB + exact allowlist ensures ONLY prior automatic voiceprint/system
+            # overrides are overwritten; any manual user override (even starting with "voiceprint")
+            # is strictly preserved.
+            updated_spans += self.db.execute(
+                """
+                INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(source_id, span_id) DO UPDATE SET
+                    speaker=excluded.speaker,
+                    is_owner=excluded.is_owner,
+                    reason=excluded.reason,
+                    updated_at=excluded.updated_at
+                WHERE span_speaker_overrides.reason GLOB 'Voiceprint rematch (*)'
+                   OR span_speaker_overrides.reason GLOB 'Voiceprint session pool (*)'
+                   OR span_speaker_overrides.reason GLOB 'Voiceprint auto-claim (*)'
+                   OR span_speaker_overrides.reason IN (
+                        'Voiceprint semantic auto-claim',
+                        'Cross-recording semantic + acoustic auto-claim',
+                        'Voice profile deleted',
+                        'Voice profile renamed'
+                   )
+                """,
+                (source_id, clean_sid, live_name, int(live_is_owner), override_reason, now),
+            ).rowcount
+        return 1, updated_spans
+
+    def _load_live_source_state_in_txn(
+        self,
+        source_id: str,
+        live_claimed_by_source: dict[str, dict[tuple[str, str], dict[str, set[str]]]],
+        live_cluster_state: dict[str, dict[str, tuple[str | None, int]]],
+        live_rejected_by_source: dict[str, set[tuple[str, str]]],
+    ) -> None:
+        if source_id not in live_claimed_by_source:
+            claimed_map: dict[tuple[str, str], dict[str, set[str]]] = {}
+            state_map: dict[str, tuple[str | None, int]] = {}
+            for row in self.db.execute(
+                """
+                SELECT cluster_key, window_id, raw_speaker_tag, matched_profile_id, locked_by_user
+                FROM session_speaker_clusters
+                WHERE source_id=?
+                """,
+                (source_id,),
+            ):
+                ck = str(row["cluster_key"])
+                pid = str(row["matched_profile_id"]) if row["matched_profile_id"] is not None else None
+                state_map[ck] = (pid, int(row["locked_by_user"] or 0))
+                if pid is not None:
+                    wh = (str(row["window_id"] or ""), _cluster_half_key(row["raw_speaker_tag"]))
+                    claimed_map.setdefault(wh, {}).setdefault(pid, set()).add(ck)
+            live_claimed_by_source[source_id] = claimed_map
+            live_cluster_state[source_id] = state_map
+        if source_id not in live_rejected_by_source:
+            live_rejected_by_source[source_id] = {
+                (str(r["profile_id"]), str(r["cluster_key"]))
+                for r in self.db.execute(
+                    "SELECT profile_id, cluster_key FROM voice_rejections WHERE source_id=? AND cluster_key IS NOT NULL",
+                    (source_id,),
+                )
+            }
+
+    def apply_track_rescues_in_txn(
+        self,
+        plans: list[TrackRescuePlan],
+        *,
+        now: float | None = None,
+        override_reason_prefix: str = "Voiceprint session pool",
+        min_quorum: int = SESSION_POOL_MIN_CLUSTERS,
+        committed_out: list[TrackRescuePlan] | None = None,
+    ) -> tuple[int, int, set[str]]:
+        """Commits validated `TrackRescuePlan`s atomically per track inside an open `self.store.write()`
+        transaction. Re-verifies live profile existence, rejections, cannot-link, and that ZERO
+        supporting evidence (anchors or planned members) was invalidated before committing."""
+        if not plans:
+            return 0, 0, set()
+        ts = time.time() if now is None else float(now)
+        updated_clusters = 0
+        updated_spans = 0
+        touched_sources: set[str] = set()
+        claimed_by_src: dict[str, dict[tuple[str, str], dict[str, set[str]]]] = {}
+        live_cluster_state: dict[str, dict[str, tuple[str | None, int]]] = {}
+        live_rejected_by_source: dict[str, set[tuple[str, str]]] = {}
+
+        # Group plans by (track_id, profile_id) preserving priority order.
+        grouped: list[tuple[tuple[int, str], list[TrackRescuePlan]]] = []
+        group_idx: dict[tuple[int, str], int] = {}
+        for plan in plans:
+            gkey = (plan.track_id, plan.profile_id)
+            if gkey not in group_idx:
+                group_idx[gkey] = len(grouped)
+                grouped.append((gkey, [plan]))
+            else:
+                grouped[group_idx[gkey]][1].append(plan)
+
+        for (_, pid), group_plans in grouped:
+            if not self.db.execute("SELECT 1 FROM voice_profiles WHERE id=?", (pid,)).fetchone():
+                continue
+
+            # Preload live state (seeing uncommitted Pass 1 writes on the same SQLite txn).
+            anchor_keys = tuple(dict.fromkeys(ak for p in group_plans for ak in p.anchor_keys))
+            for asrc, _ in anchor_keys:
+                self._load_live_source_state_in_txn(asrc, claimed_by_src, live_cluster_state, live_rejected_by_source)
+            for plan in group_plans:
+                self._load_live_source_state_in_txn(
+                    plan.source_id, claimed_by_src, live_cluster_state, live_rejected_by_source
+                )
+
+            # Every planned anchor must still belong to `pid` (if even one anchor was concurrently
+            # rejected or reassigned, the pooled centroid proof is invalidated -> abort track).
+            live_anchors = sum(
+                1
+                for asrc, ack in anchor_keys
+                if live_cluster_state[asrc].get(ack, (None, 0))[0] == pid
+                and (pid, ack) not in live_rejected_by_source[asrc]
+            )
+            if live_anchors < len(anchor_keys):
+                continue
+
+            # Every planned candidate must still be eligible (or already matched to the exact same
+            # `pid` without rejection); any invalidated member aborts the entire track.
+            eligible_plans: list[TrackRescuePlan] = []
+            already_same_pid = 0
+            group_claimed_windows: set[tuple[str, str, str]] = set()
+            invalidated = False
+            for plan in group_plans:
+                src_id = plan.source_id
+                if (pid, plan.cluster_key) in live_rejected_by_source[src_id]:
+                    invalidated = True
+                    break
+                cur_state = live_cluster_state[src_id].get(plan.cluster_key)
+                if cur_state is None:
+                    invalidated = True
+                    break
+                cur_pid, cur_locked = cur_state
+                if cur_pid == pid:
+                    already_same_pid += 1
+                    continue
+                if cur_pid is not None or cur_locked != 0:
+                    invalidated = True
+                    break
+                wh = (plan.window_id, plan.half)
+                wkey = (src_id, plan.window_id, plan.half)
+                if wkey in group_claimed_windows:
+                    invalidated = True
+                    break
+                if claimed_by_src[src_id].get(wh, {}).get(pid, set()):
+                    invalidated = True
+                    break
+                group_claimed_windows.add(wkey)
+                eligible_plans.append(plan)
+
+            if (
+                invalidated
+                or not eligible_plans
+                or (live_anchors + already_same_pid + len(eligible_plans)) < min_quorum
+            ):
+                continue
+
+            for plan in eligible_plans:
+                src_id = plan.source_id
+                wh = (plan.window_id, plan.half)
+                c_cnt, s_cnt = self._apply_cluster_profile_match_in_txn(
+                    source_id=src_id,
+                    cluster_key=plan.cluster_key,
+                    profile_id=pid,
+                    score=plan.score,
+                    margin=plan.margin,
+                    span_ids=plan.span_ids,
+                    override_reason=f"{override_reason_prefix} ({plan.score:.2f})",
+                    now=ts,
+                    require_unmatched=True,
+                )
+                if c_cnt > 0:
+                    claimed_by_src[src_id].setdefault(wh, {}).setdefault(pid, set()).add(plan.cluster_key)
+                    live_cluster_state[src_id][plan.cluster_key] = (pid, 0)
+                    updated_clusters += c_cnt
+                    updated_spans += s_cnt
+                    touched_sources.add(src_id)
+                    if committed_out is not None:
+                        committed_out.append(plan)
+        return updated_clusters, updated_spans, touched_sources
+
     def rematch_history(
         self,
         *,
         profile_ids: list[str] | None = None,
+        source_ids: list[str] | None = None,
         threshold: float | None = None,
         margin: float | None = None,
     ) -> dict[str, Any]:
-        """Re-matches all unlocked historical speaker clusters across all recordings using cached
-        192-d ReDimNet2+ vectors — ZERO audio re-decoding or CoreML re-inference (<100ms)."""
+        """Re-matches unlocked historical speaker clusters using cached 192-d ReDimNet2+ vectors
+        with ZERO audio re-decoding or CoreML re-inference.
+
+        All embedding unpacking, O(M) session track clustering, and scoring run outside SQLite
+        write locks; the short write transaction re-verifies live state before committing.
+        """
         t0 = time.perf_counter()
+        if profile_ids is not None:
+            allowed_pids: set[str] | None = {str(p) for p in profile_ids if str(p).strip()}
+            if not allowed_pids:
+                return {
+                    "scanned_clusters": 0,
+                    "updated_clusters": 0,
+                    "pooled_rescued_clusters": 0,
+                    "updated_spans": 0,
+                    "touched_sources": [],
+                    "elapsed_ms": 0.0,
+                }
+        else:
+            allowed_pids = None
+
+        if source_ids is not None:
+            clean_source_ids: list[str] | None = [str(s) for s in source_ids if str(s).strip()]
+            if not clean_source_ids:
+                return {
+                    "scanned_clusters": 0,
+                    "updated_clusters": 0,
+                    "pooled_rescued_clusters": 0,
+                    "updated_spans": 0,
+                    "touched_sources": [],
+                    "elapsed_ms": 0.0,
+                }
+        else:
+            clean_source_ids = None
+
         cfg_thr, cfg_margin = self._configured_thresholds()
         eff_thr = cfg_thr if threshold is None else float(threshold)
         eff_margin = cfg_margin if margin is None else float(margin)
         protos = self._load_profile_prototypes()
-        allowed_pids = set(profile_ids) if profile_ids else None
+        cone: VoiceprintCone | None = protos[0].get("cone") if protos else None
 
-        rows = self.db.execute(
-            """
-            SELECT source_id, window_id, raw_speaker_tag, cluster_key, embedding,
-                   matched_profile_id, matched_name, locked_by_user, span_ids
-            FROM session_speaker_clusters
-            WHERE embedding IS NOT NULL AND locked_by_user = 0
-            """
-        ).fetchall()
+        # Load ALL cluster rows (including `embedding IS NULL` user-locked short turns) so
+        # cannot-link reservations per (source_id, window_id, half) are never blind.
+        if clean_source_ids:
+            placeholders = ",".join("?" for _ in clean_source_ids)
+            all_rows = self.db.execute(
+                f"""
+                SELECT source_id, window_id, raw_speaker_tag, cluster_key, embedding,
+                       clean_seconds, snr_db, matched_profile_id, matched_name, locked_by_user, span_ids
+                FROM session_speaker_clusters
+                WHERE source_id IN ({placeholders})
+                """,
+                clean_source_ids,
+            ).fetchall()
+            rej_rows = self.db.execute(
+                f"""
+                SELECT profile_id, source_id, cluster_key
+                FROM voice_rejections
+                WHERE source_id IN ({placeholders}) AND cluster_key IS NOT NULL
+                """,
+                clean_source_ids,
+            ).fetchall()
+        else:
+            all_rows = self.db.execute(
+                """
+                SELECT source_id, window_id, raw_speaker_tag, cluster_key, embedding,
+                       clean_seconds, snr_db, matched_profile_id, matched_name, locked_by_user, span_ids
+                FROM session_speaker_clusters
+                """
+            ).fetchall()
+            rej_rows = self.db.execute(
+                "SELECT profile_id, source_id, cluster_key FROM voice_rejections WHERE source_id IS NOT NULL AND cluster_key IS NOT NULL"
+            ).fetchall()
 
-        # Pre-seed cannot-link per (source_id, window_id, half) with already user-locked profiles
-        def _half(tag: str) -> str:
-            idx = tag.rfind("_")
-            return tag[:idx] if tag.startswith("B") and idx > 0 else "B1"
+        rejected_cluster_keys: set[tuple[str, str, str]] = {
+            (str(r["profile_id"]), str(r["source_id"]), str(r["cluster_key"])) for r in rej_rows
+        }
+        scanned_clusters = sum(
+            1 for r in all_rows if int(r["locked_by_user"] or 0) == 0 and r["embedding"] is not None
+        )
 
-        claimed_by_window: dict[tuple[str, str, str], set[str]] = {}
-        for lrow in self.db.execute(
-            "SELECT source_id, window_id, raw_speaker_tag, matched_profile_id FROM session_speaker_clusters WHERE locked_by_user = 1 AND matched_profile_id IS NOT NULL"
-        ):
-            wk = (lrow["source_id"], lrow["window_id"], _half(str(lrow["raw_speaker_tag"] or "")))
-            claimed_by_window.setdefault(wk, set()).add(lrow["matched_profile_id"])
+        # Track per-(source_id, window_id, half) ownership: profile_id -> {cluster_keys}.
+        # Pre-seed ALL existing DB matches (both user-locked & unlocked, including embedding IS NULL)
+        # so neither Pass 1 nor Pass 2 can assign a profile already held by a sibling cluster.
+        claimed_owners_by_window: dict[tuple[str, str, str], dict[str, set[str]]] = {}
+        for row in all_rows:
+            if row["matched_profile_id"] is not None:
+                wk = (
+                    str(row["source_id"]),
+                    str(row["window_id"] or ""),
+                    _cluster_half_key(row["raw_speaker_tag"]),
+                )
+                claimed_owners_by_window.setdefault(wk, {}).setdefault(str(row["matched_profile_id"]), set()).add(
+                    str(row["cluster_key"])
+                )
 
+        # Pass 1 (CPU-only outside write lock): direct single-cluster matching (score each row ONCE).
+        unpacked_by_key: dict[tuple[str, str], list[float]] = {}
+        direct_matched_pid: dict[tuple[str, str], str] = {}
         scored: list[tuple[float, sqlite3.Row, dict[str, Any]]] = []
-        for row in rows:
+        for row in all_rows:
             vec = unpack_embedding(row["embedding"])
             if not vec:
+                continue
+            key = (str(row["source_id"]), str(row["cluster_key"]))
+            unpacked_by_key[key] = vec
+            if int(row["locked_by_user"] or 0) != 0 or not protos:
                 continue
             res = self.match_embedding(vec, threshold=eff_thr, margin=eff_margin, prototypes=protos)
             if not res["matched"]:
                 continue
-            scored.append((res["score"], row, res))
+            pid = str(res["profile_id"])
+            if (pid, key[0], key[1]) in rejected_cluster_keys:
+                continue
+            direct_matched_pid[key] = pid
+            scored.append((_match_rank_score(res), row, res))
         scored.sort(key=lambda x: x[0], reverse=True)
 
+        pass1_updates: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+        effective_pid_by_key: dict[tuple[str, str], str] = {}
+        direct_anchor_keys: set[tuple[str, str]] = set()
+
+        for _, row, res in scored:
+            src_id = str(row["source_id"])
+            ck = str(row["cluster_key"])
+            wk = (src_id, str(row["window_id"] or ""), _cluster_half_key(row["raw_speaker_tag"]))
+            pid = str(res["profile_id"])
+            if allowed_pids is not None and pid not in allowed_pids:
+                # Filtered out by profile_ids: leave DB row untouched (its real DB pid is seeded below).
+                continue
+            owners = claimed_owners_by_window.setdefault(wk, {})
+            if any(other_ck != ck for other_ck in owners.get(pid, ())):
+                continue
+            old_pid = str(row["matched_profile_id"]) if row["matched_profile_id"] is not None else None
+            if old_pid and old_pid != pid and old_pid in owners:
+                owners[old_pid].discard(ck)
+                if not owners[old_pid]:
+                    del owners[old_pid]
+            owners.setdefault(pid, set()).add(ck)
+            effective_pid_by_key[(src_id, ck)] = pid
+            direct_anchor_keys.add((src_id, ck))
+            if row["matched_profile_id"] == pid and row["matched_name"] == res["name"]:
+                continue
+            pass1_updates.append((row, res))
+
+        # Seed real DB matched_profile_id for rows not updated in Pass 1 (user-locked or filtered).
+        for row in all_rows:
+            key = (str(row["source_id"]), str(row["cluster_key"]))
+            if key in effective_pid_by_key:
+                continue
+            if row["matched_profile_id"] is not None:
+                pid = str(row["matched_profile_id"])
+                effective_pid_by_key[key] = pid
+                if int(row["locked_by_user"] or 0) == 1 or direct_matched_pid.get(key) == pid:
+                    direct_anchor_keys.add(key)
+
+        claimed_by_window: dict[tuple[str, str, str], set[str]] = {
+            wk: {pid for pid, cks in owners.items() if cks}
+            for wk, owners in claimed_owners_by_window.items()
+        }
+
+        # Pass 2 (CPU-only outside write lock): O(M) unified session track pooling.
+        session_items: list[SessionClusterItem] = []
+        for row in all_rows:
+            src_id = str(row["source_id"])
+            ck = str(row["cluster_key"])
+            vec = unpacked_by_key.get((src_id, ck))
+            if not vec:
+                continue
+            cvec = cone.center(vec) if cone is not None else vec
+            if cvec is None:
+                continue
+            eff_pid = effective_pid_by_key.get((src_id, ck))
+            locked_user = bool(row["locked_by_user"])
+            session_items.append(
+                SessionClusterItem(
+                    source_id=src_id,
+                    cluster_key=ck,
+                    window_id=str(row["window_id"] or ""),
+                    half=_cluster_half_key(row["raw_speaker_tag"]),
+                    vec=vec,
+                    cluster_vec=cvec,
+                    weight=_session_pool_weight(row["clean_seconds"], row["snr_db"]),
+                    clean_seconds=float(row["clean_seconds"] or 0.0),
+                    snr_db=float(row["snr_db"] or 0.0),
+                    span_ids=[str(s).lower() for s in json.loads(row["span_ids"] or "[]") if str(s).strip()],
+                    matched_profile_id=eff_pid,
+                    matched_name=str(row["matched_name"] or "") or None,
+                    is_anchor=((src_id, ck) in direct_anchor_keys),
+                    is_unmatched=(eff_pid is None and not locked_user),
+                )
+            )
+
+        rescue_plans = self._plan_session_track_rescues(
+            session_items,
+            protos=protos,
+            claimed_by_window=claimed_by_window,
+            rejected_cluster_keys=rejected_cluster_keys,
+            threshold=eff_thr,
+            margin=eff_margin,
+            allowed_pids=allowed_pids,
+        )
+
+        # Short critical section: commit Pass 1 + Pass 2 with shared live TOCTOU & cannot-link guards.
         updated_clusters = 0
         updated_spans = 0
+        pooled_rescued_clusters = 0
         touched_sources: set[str] = set()
         now = time.time()
 
-        with self.store.write():
-            for _, row, res in scored:
-                wk = (row["source_id"], row["window_id"], _half(str(row["raw_speaker_tag"] or "")))
-                claimed = claimed_by_window.setdefault(wk, set())
-                pid = res["profile_id"]
-                if pid in claimed:
-                    continue
-                claimed.add(pid)
-                if allowed_pids is not None and pid not in allowed_pids:
-                    continue
-                if row["matched_profile_id"] == pid and row["matched_name"] == res["name"]:
-                    continue
+        if pass1_updates or rescue_plans:
+            with self.store.write():
+                live_claimed_by_source: dict[str, dict[tuple[str, str], dict[str, set[str]]]] = {}
+                live_cluster_state: dict[str, dict[str, tuple[str | None, int]]] = {}
+                live_rejected_by_source: dict[str, set[tuple[str, str]]] = {}
 
-                self.db.execute(
-                    """
-                    UPDATE session_speaker_clusters
-                    SET matched_profile_id=?, matched_name=?, match_score=?, match_margin=?, updated_at=?
-                    WHERE source_id=? AND cluster_key=?
-                    """,
-                    (
-                        pid,
-                        res["name"],
-                        res["score"],
-                        res["margin"],
-                        now,
-                        row["source_id"],
-                        row["cluster_key"],
-                    ),
+                for row, res in pass1_updates:
+                    src_id = str(row["source_id"])
+                    ck = str(row["cluster_key"])
+                    pid = str(res["profile_id"])
+                    wh = (str(row["window_id"] or ""), _cluster_half_key(row["raw_speaker_tag"]))
+                    self._load_live_source_state_in_txn(
+                        src_id, live_claimed_by_source, live_cluster_state, live_rejected_by_source
+                    )
+                    if (pid, ck) in live_rejected_by_source[src_id]:
+                        continue
+                    owners = live_claimed_by_source[src_id].setdefault(wh, {})
+                    if any(other_ck != ck for other_ck in owners.get(pid, ())):
+                        continue
+                    c_cnt, s_cnt = self._apply_cluster_profile_match_in_txn(
+                        source_id=src_id,
+                        cluster_key=ck,
+                        profile_id=pid,
+                        score=float(res["score"]),
+                        margin=float(res["margin"]),
+                        span_ids=json.loads(row["span_ids"] or "[]"),
+                        override_reason=f"Voiceprint rematch ({res['score']:.2f})",
+                        now=now,
+                        require_unmatched=False,
+                    )
+                    if c_cnt > 0:
+                        prev_state = live_cluster_state[src_id].get(ck)
+                        prev_pid = prev_state[0] if prev_state else None
+                        if prev_pid and prev_pid != pid and prev_pid in owners:
+                            owners[prev_pid].discard(ck)
+                            if not owners[prev_pid]:
+                                del owners[prev_pid]
+                        owners.setdefault(pid, set()).add(ck)
+                        live_cluster_state[src_id][ck] = (pid, 0)
+                        updated_clusters += c_cnt
+                        updated_spans += s_cnt
+                        touched_sources.add(src_id)
+
+                p_clusters, p_spans, p_sources = self.apply_track_rescues_in_txn(
+                    rescue_plans,
+                    now=now,
                 )
-                updated_clusters += 1
-                span_ids = json.loads(row["span_ids"] or "[]")
-                for sid in span_ids:
-                    updated_spans += self.db.execute(
-                        """
-                        INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
-                        VALUES(?,?,?,?,?,?)
-                        ON CONFLICT(source_id, span_id) DO UPDATE SET
-                            speaker=excluded.speaker, is_owner=excluded.is_owner,
-                            reason=excluded.reason, updated_at=excluded.updated_at
-                        """,
-                        (
-                            row["source_id"],
-                            str(sid).lower(),
-                            res["name"],
-                            int(bool(res["is_owner"])),
-                            f"Voiceprint rematch ({res['score']:.2f})",
-                            now,
-                        ),
-                    ).rowcount
-                touched_sources.add(row["source_id"])
-            if updated_clusters > 0:
-                self.store.advance()
+                pooled_rescued_clusters = p_clusters
+                updated_clusters += p_clusters
+                updated_spans += p_spans
+                touched_sources.update(p_sources)
+
+                if updated_clusters > 0:
+                    self.store.advance()
 
         if touched_sources:
             self.store.refresh_mac_source_speakers(touched_sources)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
-            "scanned_clusters": len(rows),
+            "scanned_clusters": scanned_clusters,
             "updated_clusters": updated_clusters,
+            "pooled_rescued_clusters": pooled_rescued_clusters,
             "updated_spans": updated_spans,
             "touched_sources": sorted(touched_sources),
             "elapsed_ms": round(elapsed_ms, 2),
@@ -2079,8 +3159,10 @@ class VoiceprintStore:
                 dismissals.append(dv)
 
         protos = self._load_profile_prototypes()
+        cone: VoiceprintCone | None = protos[0].get("cone") if protos else None
         eff_thr, eff_margin = self._configured_thresholds()
         grey_zone_guard = max(0.45, eff_thr - 0.04)
+        cone_grey_zone_guard = max(0.30, eff_thr - 0.20)
 
         # Prepare valid candidate clusters, filtering out dismissed voices, labeled spans, and known-speaker fragments.
         candidates: list[dict[str, Any]] = []
@@ -2109,13 +3191,22 @@ class VoiceprintStore:
             if explicit_named * 2 >= len(matched_spans):
                 continue
 
+            norm_vec = _l2_normalize(vec)
+            cvec = cone.center(norm_vec) if cone is not None else norm_vec
+            if cvec is None:
+                continue
+
             known_near = False
             if protos:
-                mres = self.match_embedding(vec, threshold=eff_thr, margin=eff_margin, prototypes=protos)
+                mres = self.match_embedding(norm_vec, threshold=eff_thr, margin=eff_margin, prototypes=protos)
                 if mres["matched"]:
                     continue
-                if mres.get("reason") != "negative_rejection_veto" and float(mres.get("score") or 0.0) >= grey_zone_guard:
-                    known_near = True
+                if mres.get("reason") != "negative_rejection_veto":
+                    if mres.get("centered_score") is not None:
+                        if float(mres["centered_score"]) >= cone_grey_zone_guard:
+                            known_near = True
+                    elif float(mres.get("score") or 0.0) >= grey_zone_guard:
+                        known_near = True
 
             times = [float(sp["recorded_at"]) for sp in matched_spans if sp.get("recorded_at")]
             ts = max(times) if times else (src_info["recorded_at"] or float(r["updated_at"]))
@@ -2128,7 +3219,8 @@ class VoiceprintStore:
                     "source_id": src_id,
                     "cluster_key": str(r["cluster_key"]),
                     "window_key": (src_id, str(r["window_id"] or ""), _cluster_half_key(r["raw_speaker_tag"])),
-                    "vec": _l2_normalize(vec),
+                    "vec": norm_vec,
+                    "cluster_vec": cvec,
                     "clean_seconds": float(r["clean_seconds"] or 0.0),
                     "snr_db": float(r["snr_db"] or 0.0),
                     "span_ids": [str(sp["id"]) for sp in matched_spans],
@@ -2142,38 +3234,22 @@ class VoiceprintStore:
         if not candidates:
             return []
 
-        # Greedy spherical clustering (cleanest first) with strict intra-window cannot-link.
+        # Greedy spherical clustering (cleanest first) via shared O(M) cone-aware cannot-link kernel.
         candidates.sort(key=lambda c: (c["clean_seconds"], c["snr_db"], c["timestamp"]), reverse=True)
-        groups: list[dict[str, Any]] = []
-        for cand in candidates:
-            best_group = None
-            best_sim = -1.0
-            for grp in groups:
-                if cand["window_key"] in grp["window_keys"]:
-                    continue
-                sim = cosine(cand["vec"], grp["centroid"])
-                if sim >= GUEST_CLUSTER_THRESHOLD and sim > best_sim:
-                    best_sim = sim
-                    best_group = grp
-            if best_group is not None:
-                best_group["items"].append(cand)
-                best_group["window_keys"].add(cand["window_key"])
-                wts = [max(0.5, min(6.0, it["clean_seconds"])) for it in best_group["items"]]
-                best_group["centroid"] = _weighted_unit_mean(
-                    [it["vec"] for it in best_group["items"]], wts
-                ) or best_group["centroid"]
-            elif not cand["known_near"]:
-                groups.append(
-                    {
-                        "items": [cand],
-                        "window_keys": {cand["window_key"]},
-                        "centroid": cand["vec"],
-                    }
-                )
+        guest_tracks = cluster_session_tracks(
+            candidates,
+            merge_threshold=GUEST_CLUSTER_THRESHOLD,
+            min_clusters=1,
+            get_vec=lambda c: c["vec"],
+            get_cluster_vec=lambda c: c["cluster_vec"],
+            get_weight=lambda c: max(0.5, min(6.0, float(c["clean_seconds"]))),
+            get_window_key=lambda c: c["window_key"],
+            allow_seed=lambda c: not c["known_near"],
+        )
 
         guests: list[dict[str, Any]] = []
-        for grp in groups:
-            centroid = grp["centroid"]
+        for tr in guest_tracks:
+            centroid = tr.centroid
             if dismissals and max(cosine(centroid, dv) for dv in dismissals) >= GUEST_DISMISS_THRESHOLD:
                 continue
             if protos:
@@ -2181,7 +3257,7 @@ class VoiceprintStore:
                 if mres["matched"]:
                     continue
 
-            items = grp["items"]
+            items = tr.members
             rec_ids = sorted({it["source_id"] for it in items})
             day_keys = sorted({it["day_key"] for it in items})
             total_clean = sum(it["clean_seconds"] for it in items)
@@ -2574,7 +3650,6 @@ class VoiceprintStore:
         cfg_thr, cfg_margin = self._configured_thresholds()
         eff_thr = cfg_thr if threshold is None else float(threshold)
         eff_margin = cfg_margin if margin is None else float(margin)
-        member_floor = max(0.42, eff_thr - 0.14)
         cutoff = time.time() - max(1, int(lookback_days)) * 86400.0
 
         touched_sources: set[str] = set()
@@ -2596,10 +3671,18 @@ class VoiceprintStore:
 
         # --------------------------------------------------------------
         # Pass 1: Transductive Acoustic Auto-Claim into known profiles
+        #         (unified onto cone-aware `cluster_session_tracks`,
+        #          `_is_track_member_eligible`, and `apply_track_rescues_in_txn`)
         # --------------------------------------------------------------
         protos = self._load_profile_prototypes()
-        proto_by_id = {p["id"]: p for p in protos}
+        cone: VoiceprintCone | None = protos[0].get("cone") if protos else None
         if protos:
+            rejected_cluster_keys: set[tuple[str, str, str]] = {
+                (str(r["profile_id"]), str(r["source_id"]), str(r["cluster_key"]))
+                for r in self.db.execute(
+                    "SELECT profile_id, source_id, cluster_key FROM voice_rejections WHERE source_id IS NOT NULL AND cluster_key IS NOT NULL"
+                )
+            }
             unmatched_rows = self.db.execute(
                 """
                 SELECT c.source_id, c.cluster_key, c.window_id, c.raw_speaker_tag, c.embedding,
@@ -2618,128 +3701,108 @@ class VoiceprintStore:
                 (GUEST_MIN_CLEAN_SECONDS, cutoff),
             ).fetchall()
 
-            groups: list[dict[str, Any]] = []
+            unmatched_items: list[SessionClusterItem] = []
             for r in unmatched_rows:
                 vec = unpack_embedding(r["embedding"])
                 if vec is None:
                     continue
-                vec = _l2_normalize(vec)
-                wk = (str(r["source_id"]), str(r["window_id"] or ""), _cluster_half_key(r["raw_speaker_tag"]))
-                item = {
-                    "row": r,
-                    "source_id": str(r["source_id"]),
-                    "cluster_key": str(r["cluster_key"]),
-                    "window_key": wk,
-                    "vec": vec,
-                    "clean_seconds": float(r["clean_seconds"] or 0.0),
-                    "snr_db": float(r["snr_db"] or 0.0),
-                    "span_ids": [str(s).lower() for s in json.loads(r["span_ids"] or "[]") if str(s).strip()],
-                }
-                best_grp = None
-                best_sim = -1.0
-                for grp in groups:
-                    if wk in grp["window_keys"]:
-                        continue
-                    sim = cosine(vec, grp["centroid"])
-                    if sim >= GUEST_CLUSTER_THRESHOLD and sim > best_sim:
-                        best_sim = sim
-                        best_grp = grp
-                if best_grp is not None:
-                    best_grp["items"].append(item)
-                    best_grp["window_keys"].add(wk)
-                    wts = [max(0.5, min(6.0, it["clean_seconds"])) for it in best_grp["items"]]
-                    best_grp["centroid"] = _weighted_unit_mean([it["vec"] for it in best_grp["items"]], wts) or best_grp["centroid"]
-                else:
-                    groups.append({"items": [item], "window_keys": {wk}, "centroid": vec})
+                norm_v = _l2_normalize(vec)
+                cvec = cone.center(norm_v) if cone is not None else norm_v
+                if cvec is None:
+                    continue
+                clean_sec = float(r["clean_seconds"] or 0.0)
+                unmatched_items.append(
+                    SessionClusterItem(
+                        source_id=str(r["source_id"]),
+                        cluster_key=str(r["cluster_key"]),
+                        window_id=str(r["window_id"] or ""),
+                        half=_cluster_half_key(r["raw_speaker_tag"]),
+                        vec=norm_v,
+                        cluster_vec=cvec,
+                        weight=max(0.5, min(6.0, clean_sec)),
+                        clean_seconds=clean_sec,
+                        snr_db=float(r["snr_db"] or 0.0),
+                        span_ids=[str(s).lower() for s in json.loads(r["span_ids"] or "[]") if str(s).strip()],
+                        is_unmatched=True,
+                    )
+                )
+            # Plan all cross-recording tracks outside the write lock through the single shared
+            # `_plan_session_track_rescues` engine (preserving `_match_rank_score` priority order,
+            # cone-centered clustering, per-member safety, and post-drop coherence).
+            item_by_key = {(it.source_id, it.cluster_key): it for it in unmatched_items}
+            pass1_plans = self._plan_session_track_rescues(
+                unmatched_items,
+                protos=protos,
+                claimed_by_window=window_claimed_profiles,
+                rejected_cluster_keys=rejected_cluster_keys,
+                threshold=eff_thr,
+                margin=eff_margin,
+                allowed_pids=None,
+                merge_threshold=GUEST_CLUSTER_THRESHOLD,
+                group_by_source=False,
+                min_clean_seconds=4.0,
+                match_reason_override=None,
+            )
 
-            now = time.time()
-            for grp in groups:
-                items = grp["items"]
-                if len(items) < 2 or sum(it["clean_seconds"] for it in items) < 4.0:
-                    continue
-                mres = self.match_embedding(grp["centroid"], threshold=eff_thr, margin=eff_margin, prototypes=protos)
-                if not mres["matched"]:
-                    continue
-                pid = str(mres["profile_id"])
-                prof = proto_by_id.get(pid)
-                if not prof:
-                    continue
-                pname = str(mres["name"])
-                is_owner = bool(mres["is_owner"])
-                rejs = prof.get("rejections") or []
-
-                # Every member cluster must individually stay acoustically plausible, unrejected, and cannot-link free.
-                eligible_items: list[dict[str, Any]] = []
-                for it in items:
-                    if pid in window_claimed_profiles.get(it["window_key"], set()):
-                        continue
-                    member_sim = max(cosine(it["vec"], c) for c in prof["centers"])
-                    if member_sim < member_floor:
-                        continue
-                    max_neg = max((cosine(it["vec"], rv) for rv in rejs), default=-1.0)
-                    if max_neg > -0.5 and (member_sim - max_neg) < DEFAULT_NEGATIVE_MARGIN:
-                        continue
-                    eligible_items.append(it)
-                if len(eligible_items) < 2:
-                    continue
-
+            if pass1_plans:
+                now = time.time()
+                committed_plans: list[TrackRescuePlan] = []
                 with self.store.write():
-                    for it in eligible_items:
-                        window_claimed_profiles.setdefault(it["window_key"], set()).add(pid)
-                        self.db.execute(
-                            """
-                            UPDATE session_speaker_clusters
-                            SET matched_profile_id=?, matched_name=?, match_score=?, match_margin=?, updated_at=?
-                            WHERE source_id=? AND cluster_key=? AND locked_by_user=0
-                            """,
-                            (pid, pname, mres["score"], mres["margin"], now, it["source_id"], it["cluster_key"]),
-                        )
-                        for spid in it["span_ids"]:
-                            self.db.execute(
-                                """
-                                INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
-                                VALUES(?,?,?,?,?,?)
-                                ON CONFLICT(source_id, span_id) DO UPDATE SET
-                                    speaker=excluded.speaker, is_owner=excluded.is_owner,
-                                    reason=excluded.reason, updated_at=excluded.updated_at
-                                """,
-                                (
-                                    it["source_id"],
-                                    spid,
-                                    pname,
-                                    int(is_owner),
-                                    f"Voiceprint auto-claim ({mres['score']:.2f})",
-                                    now,
-                                ),
+                    c_cnt, _, p_sources = self.apply_track_rescues_in_txn(
+                        pass1_plans,
+                        now=now,
+                        override_reason_prefix="Voiceprint auto-claim",
+                        min_quorum=2,
+                        committed_out=committed_plans,
+                    )
+                    if c_cnt > 0:
+                        for cp in committed_plans:
+                            window_claimed_profiles.setdefault((cp.source_id, cp.window_id, cp.half), set()).add(
+                                cp.profile_id
                             )
-                        touched_sources.add(it["source_id"])
-                        acoustic_claimed_clusters += 1
+                        touched_sources.update(p_sources)
+                        acoustic_claimed_clusters += c_cnt
 
-                    # Absorb at most one cleanest novel channel vector as low-weight `auto_adapt`.
-                    if auto_adapt_enabled:
-                        best_it = max(eligible_items, key=lambda x: (x["clean_seconds"], x["snr_db"]))
-                        if best_it["clean_seconds"] >= AUTO_ADAPT_MIN_CLEAN_SECONDS and best_it["snr_db"] >= AUTO_ADAPT_MIN_SNR_DB:
-                            self.maybe_auto_adapt_from_window(
-                                best_it["source_id"],
-                                {
-                                    "AUTO": {
-                                        "profile_id": pid,
-                                        "embedding": best_it["vec"],
-                                        "score": max(float(mres["score"]), AUTO_ADAPT_MIN_SCORE),
-                                        "margin": max(float(mres["margin"]), AUTO_ADAPT_MIN_MARGIN),
-                                        "centered_score": mres.get("centered_score"),
-                                        "match_reason": mres.get("reason"),
-                                        "clean_seconds": best_it["clean_seconds"],
-                                        "snr_db": best_it["snr_db"],
-                                    }
-                                },
-                                {"AUTO": best_it["span_ids"]},
-                                source_device="auto_claim",
-                                threshold=eff_thr,
-                                margin=eff_margin,
-                                enabled=True,
-                            )
-                    self.store.advance()
+                        # Absorb at most one cleanest novel channel vector per committed track.
+                        if auto_adapt_enabled:
+                            committed_by_track: dict[int, list[TrackRescuePlan]] = {}
+                            for cp in committed_plans:
+                                committed_by_track.setdefault(cp.track_id, []).append(cp)
+                            for t_plans in committed_by_track.values():
+                                committed_items = [
+                                    item_by_key[(cp.source_id, cp.cluster_key)]
+                                    for cp in t_plans
+                                    if (cp.source_id, cp.cluster_key) in item_by_key
+                                ]
+                                if len(committed_items) < 2:
+                                    continue
+                                ref_plan = t_plans[0]
+                                best_it = max(committed_items, key=lambda x: (x.clean_seconds, x.snr_db))
+                                if (
+                                    best_it.clean_seconds >= AUTO_ADAPT_MIN_CLEAN_SECONDS
+                                    and best_it.snr_db >= AUTO_ADAPT_MIN_SNR_DB
+                                ):
+                                    self.maybe_auto_adapt_from_window(
+                                        best_it.source_id,
+                                        {
+                                            "AUTO": {
+                                                "profile_id": ref_plan.profile_id,
+                                                "embedding": best_it.vec,
+                                                "score": max(ref_plan.score, AUTO_ADAPT_MIN_SCORE),
+                                                "margin": max(ref_plan.margin, AUTO_ADAPT_MIN_MARGIN),
+                                                "centered_score": ref_plan.centered_score,
+                                                "match_reason": ref_plan.match_reason,
+                                                "clean_seconds": best_it.clean_seconds,
+                                                "snr_db": best_it.snr_db,
+                                            }
+                                        },
+                                        {"AUTO": best_it.span_ids},
+                                        source_device="auto_claim",
+                                        threshold=eff_thr,
+                                        margin=eff_margin,
+                                        enabled=True,
+                                    )
+                        self.store.advance()
 
         # --------------------------------------------------------------
         # Pass 2: Cross-Recording Semantic + Acoustic Consensus Auto-Claim
@@ -2894,30 +3957,25 @@ class VoiceprintStore:
 
                 enrolled = 0
                 enrolled_vecs: list[list[float]] = []
-                proposal_ids_applied = {e["proposal_id"] for e in entries if e["source_id"] in {x["source_id"] for x in clique_ok}}
+                applied_sources: set[str] = set()
                 with self.store.write():
                     for ent in clique_ok:
-                        window_claimed_profiles.setdefault(ent["window_key"], set()).add(pid)
-                        self.db.execute(
-                            """
-                            UPDATE session_speaker_clusters
-                            SET matched_profile_id=?, matched_name=?, match_score=?, match_margin=?, updated_at=?
-                            WHERE source_id=? AND cluster_key=? AND locked_by_user=0
-                            """,
-                            (pid, pname, round(cosine(ent["vec"], centroid), 4), None, now, ent["source_id"], ent["cluster_key"]),
+                        c_cnt, _ = self._apply_cluster_profile_match_in_txn(
+                            source_id=ent["source_id"],
+                            cluster_key=ent["cluster_key"],
+                            profile_id=pid,
+                            score=round(cosine(ent["vec"], centroid), 4),
+                            margin=None,
+                            span_ids=ent["span_ids"],
+                            override_reason="Voiceprint semantic auto-claim",
+                            now=now,
+                            require_unmatched=True,
                         )
-                        for spid in ent["span_ids"]:
-                            self.db.execute(
-                                """
-                                INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at)
-                                VALUES(?,?,?,?,?,?)
-                                ON CONFLICT(source_id, span_id) DO UPDATE SET
-                                    speaker=excluded.speaker, is_owner=excluded.is_owner,
-                                    reason=excluded.reason, updated_at=excluded.updated_at
-                                """,
-                                (ent["source_id"], spid, pname, 0, "Cross-recording semantic + acoustic auto-claim", now),
-                            )
+                        if c_cnt <= 0:
+                            continue
+                        window_claimed_profiles.setdefault(ent["window_key"], set()).add(pid)
                         touched_sources.add(ent["source_id"])
+                        applied_sources.add(ent["source_id"])
 
                         if enrolled < 3 and not any(cosine(ent["vec"], prev) >= 0.96 for prev in enrolled_vecs):
                             sample_id = str(uuid.uuid4())
@@ -2952,32 +4010,36 @@ class VoiceprintStore:
                             enrolled += 1
 
                     # Mark consensus proposals as auto_applied so chat never redundantly asks the user.
-                    auto_result = json.dumps(
-                        {
-                            "success": True,
-                            "changed": True,
-                            "state": "auto_applied",
-                            "profile_id": pid,
-                            "target_speaker": pname,
-                            "enrolled_samples": enrolled,
-                        },
-                        ensure_ascii=False,
-                    )
-                    for prop_id in sorted(proposal_ids_applied):
-                        self.db.execute(
-                            "UPDATE speaker_proposals SET state='auto_applied', result=? WHERE id=? AND state='pending'",
-                            (auto_result, prop_id),
+                    if applied_sources:
+                        proposal_ids_applied = {e["proposal_id"] for e in entries if e["source_id"] in applied_sources}
+                        auto_result = json.dumps(
+                            {
+                                "success": True,
+                                "changed": True,
+                                "state": "auto_applied",
+                                "profile_id": pid,
+                                "target_speaker": pname,
+                                "enrolled_samples": enrolled,
+                            },
+                            ensure_ascii=False,
                         )
-                    self.db.execute("UPDATE voice_profiles SET updated_at=? WHERE id=?", (now, pid))
-                    self.store.advance()
+                        for prop_id in sorted(proposal_ids_applied):
+                            self.db.execute(
+                                "UPDATE speaker_proposals SET state='auto_applied', result=? WHERE id=? AND state='pending'",
+                                (auto_result, prop_id),
+                            )
+                        self.db.execute("UPDATE voice_profiles SET updated_at=? WHERE id=?", (now, pid))
+                        self.store.advance()
 
+                if not applied_sources:
+                    continue
                 self._try_link_profile_memory_file(pname)
                 rematch_profile_ids.add(pid)
                 semantic_claimed_people.append(
                     {
                         "profile_id": pid,
                         "name": pname,
-                        "sources": sorted({e["source_id"] for e in clique_ok}),
+                        "sources": sorted(applied_sources),
                         "enrolled_samples": enrolled,
                     }
                 )

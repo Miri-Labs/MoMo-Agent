@@ -1623,12 +1623,14 @@ class MacAudioPipeline:
                 speaker_embeddings.append({"speaker_tag": tag, "embedding": None, "clean_seconds": 0.0, "snr_db": 0.0})
                 emb_tags.add(tag)
 
+        retroactive_rescues: list[Any] = []
         resolved_speakers = self.voiceprints.resolve_window_speakers(
             source_id=source_id,
             window_id=window_id,
             speaker_embeddings=speaker_embeddings,
             threshold=float(settings.get("speaker_lock_threshold", 0.56)),
             margin=float(settings.get("speaker_lock_margin", 0.08)),
+            retroactive_out=retroactive_rescues,
         )
 
         # Build authoritative transcript spans
@@ -1698,6 +1700,7 @@ class MacAudioPipeline:
                 auto_claim_enabled=bool(settings.get("auto_claim_guests", True)),
                 lock_threshold=float(settings.get("speaker_lock_threshold", 0.56)),
                 lock_margin=float(settings.get("speaker_lock_margin", 0.08)),
+                retroactive_rescues=retroactive_rescues,
             )
         except Exception as exc:
             logging.error("Failed committing transcribed window %s for %s: %s", window_id, source_id, exc)
@@ -1781,6 +1784,7 @@ class MacAudioPipeline:
         auto_claim_enabled: bool = True,
         lock_threshold: float = 0.56,
         lock_margin: float = 0.08,
+        retroactive_rescues: list[Any] | None = None,
     ) -> dict[str, Any]:
         # Load existing source payload and merge new spans in chronological order
         row = self.db.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
@@ -1909,8 +1913,15 @@ class MacAudioPipeline:
         now = time.time()
         vp = self.voiceprints
         window_acoustic_json = json.dumps(window_acoustic, ensure_ascii=False) if window_acoustic else None
+        prior_rescued = 0
+        profile_drifted = False
+        refreshed_sources = 0
         with self.store.write():
-            vp.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
+            profile_drifted = vp.record_window_clusters(source_id, window_id, resolved_speakers, tag_span_ids)
+            if retroactive_rescues:
+                prior_rescued, _, _ = vp.apply_track_rescues_in_txn(retroactive_rescues, now=now)
+            if prior_rescued > 0 or profile_drifted:
+                refreshed_sources = self.store.refresh_mac_source_speakers({source_id})
             vp.maybe_auto_adapt_from_window(
                 source_id,
                 resolved_speakers,
@@ -1933,14 +1944,24 @@ class MacAudioPipeline:
                 f"UPDATE audio_chunks SET transcription_status='done', retry_at=0, error=NULL, updated_at=? WHERE chunk_id IN ({placeholders})",
                 (now, *chunk_ids),
             )
+            if (prior_rescued > 0 or profile_drifted) and refreshed_sources == 0:
+                self.store.advance()
+        if prior_rescued > 0 or profile_drifted:
+            fresh = self.db.execute("SELECT revision FROM sources WHERE id=?", (source_id,)).fetchone()
+            if fresh and fresh["revision"]:
+                sync_res = dict(sync_res, source_revision=fresh["revision"], revision=self.store.revision)
         if auto_claim_enabled:
             try:
-                vp.auto_claim_recurring_voices(
+                ac_res = vp.auto_claim_recurring_voices(
                     threshold=lock_threshold,
                     margin=lock_margin,
                     auto_adapt_enabled=auto_adapt_enabled,
                     auto_claim_enabled=True,
                 )
+                if source_id in (ac_res.get("touched_sources") or ()):
+                    fresh = self.db.execute("SELECT revision FROM sources WHERE id=?", (source_id,)).fetchone()
+                    if fresh and fresh["revision"]:
+                        sync_res = dict(sync_res, source_revision=fresh["revision"], revision=self.store.revision)
             except Exception as exc:
                 logging.debug("Auto-claim recurring voices skipped after window %s: %s", window_id[:8], exc)
         return sync_res
