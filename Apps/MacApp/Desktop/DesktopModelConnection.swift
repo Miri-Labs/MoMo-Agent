@@ -9,10 +9,24 @@ struct DesktopModelLogin: Identifiable {
     let id = UUID()
     let provider: DesktopModelProvider
     let flow: DesktopModelLoginFlow
+    let force: Bool
+    let applyAfterLogin: Bool
     var authorizationURL: URL?
     var code: String?
     var expiresAt = Date.now.addingTimeInterval(300)
     var failure: String?
+
+    init(
+        provider: DesktopModelProvider,
+        flow: DesktopModelLoginFlow,
+        force: Bool = false,
+        applyAfterLogin: Bool = false
+    ) {
+        self.provider = provider
+        self.flow = flow
+        self.force = force
+        self.applyAfterLogin = applyAfterLogin
+    }
 }
 
 private struct ModelAuthorization: Decodable {
@@ -72,6 +86,36 @@ enum DesktopModelProvider: String, CaseIterable, Identifiable, Sendable {
         case .api: String(localized: "填写兼容 OpenAI 的 API 地址、模型和密钥。")
         }
     }
+
+    init(configProvider raw: String?) {
+        let normalized = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "openai-codex", "codex": self = .codex
+        case "anthropic", "claude": self = .claude
+        case "agy", "antigravity": self = .agy
+        default: self = .api
+        }
+    }
+
+    func matches(noticeProvider: String) -> Bool {
+        let normalized = noticeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch self {
+        case .codex: return normalized == "openai-codex" || normalized == "codex"
+        case .claude: return normalized == "anthropic" || normalized == "claude"
+        case .agy: return normalized == "agy" || normalized == "antigravity"
+        case .api: return normalized == "custom" || normalized == "api"
+        }
+    }
+
+    static func subscriptionProvider(forNotice noticeProvider: String) -> DesktopModelProvider? {
+        allCases.first { $0 != .api && $0.matches(noticeProvider: noticeProvider) }
+    }
+}
+
+struct DesktopSavedModelSelection: Equatable, Sendable {
+    let provider: DesktopModelProvider
+    let modelName: String
+    let baseURL: String
 }
 
 struct DesktopModelAccount: Decodable, Sendable {
@@ -85,9 +129,28 @@ struct DesktopModelAccount: Decodable, Sendable {
 
 extension DesktopModelProvider: Decodable {}
 
+extension ProviderServiceNotice {
+    var isAuthIssue: Bool { kind == "auth" }
+}
+
 extension DesktopModel {
     var subscriptionConnected: Bool { modelAccount?.provider == modelProvider && modelAccount?.connected == true }
-    var modelActionLabel: String { modelProvider == .api || subscriptionConnected ? String(localized: "验证并继续") : String(localized: "登录 \(modelProvider.name)") }
+    var subscriptionNeedsReauth: Bool {
+        guard let notice = taskStore?.providerNotice,
+              reauthenticatedNoticeID != notice.id,
+              subscriptionReloginTarget(for: notice) == modelProvider
+        else { return false }
+        return true
+    }
+
+    func subscriptionReloginTarget(for notice: ProviderServiceNotice) -> DesktopModelProvider? {
+        guard notice.isAuthIssue else { return nil }
+        if let provider = DesktopModelProvider.subscriptionProvider(forNotice: notice.provider) {
+            return provider
+        }
+        guard notice.provider == "unknown", let active = activeModelProvider, active != .api else { return nil }
+        return active
+    }
 
     func refreshModelAccount(force: Bool = false) async {
         guard isPrepared, modelProvider != .api, busy == nil, modelLogin == nil else { return }
@@ -122,25 +185,54 @@ extension DesktopModel {
         await task.value
     }
 
-    func beginModelLogin(flow: DesktopModelLoginFlow = .device) {
+    func beginModelLogin(
+        flow: DesktopModelLoginFlow = .device,
+        force: Bool = false,
+        applyAfterLogin: Bool = false
+    ) {
         guard busy == nil, modelProvider != .api else { return }
         cancelModelConnection()
         modelConnectionCancelled = false
         failure = nil
-        let login = DesktopModelLogin(provider: modelProvider, flow: flow)
+        let login = DesktopModelLogin(
+            provider: modelProvider,
+            flow: flow,
+            force: force,
+            applyAfterLogin: applyAfterLogin
+        )
         modelLogin = login
         modelLoginTask = Task {
             defer { if modelLogin?.id == login.id { modelLoginTask = nil } }
             do {
-                var account = try await modelCommand("status", provider: login.provider)
-                guard modelLogin?.id == login.id else { return }
-                if !account.connected {
+                var account: DesktopModelAccount
+                var ranInteractiveLogin = false
+                if login.force {
+                    ranInteractiveLogin = true
                     account = try await modelCommand("login", provider: login.provider, timeout: max(0.1, login.expiresAt.timeIntervalSinceNow))
+                } else {
+                    account = try await modelCommand("status", provider: login.provider)
+                    guard modelLogin?.id == login.id else { return }
+                    if !account.connected {
+                        ranInteractiveLogin = true
+                        account = try await modelCommand("login", provider: login.provider, timeout: max(0.1, login.expiresAt.timeIntervalSinceNow))
+                    }
                 }
                 guard modelLogin?.id == login.id, !Task.isCancelled else { return }
-                applyModelAccount(account)
-                if account.connected { modelLoginTask = nil; modelLogin = nil }
-                else { modelLogin?.failure = String(localized: "登录尚未完成，请重试。") }
+                applyModelAccount(account, updateSelection: !login.force)
+                if account.connected {
+                    if ranInteractiveLogin {
+                        reauthenticatedNoticeID = taskStore?.providerNotice?.id
+                    }
+                    modelLoginTask = nil
+                    modelLogin = nil
+                    if login.applyAfterLogin, !modelName.isEmpty {
+                        await startAgent()
+                    } else if login.provider == activeModelProvider, account.quota == nil {
+                        Task { [weak self] in await self?.refreshModelQuota(force: true) }
+                    }
+                } else {
+                    modelLogin?.failure = String(localized: "登录尚未完成，请重试。")
+                }
             } catch is CancellationError { }
             catch { if modelLogin?.id == login.id { modelLogin?.failure = error.localizedDescription } }
         }
@@ -148,8 +240,8 @@ extension DesktopModel {
 
     func connectModel(continueSetup: Bool) async {
         guard busy == nil, !loadingModelAccount, modelLogin == nil else { return }
-        if modelProvider != .api, !subscriptionConnected {
-            beginModelLogin()
+        if modelProvider != .api, !subscriptionConnected || subscriptionNeedsReauth {
+            beginModelLogin(force: subscriptionNeedsReauth, applyAfterLogin: !continueSetup && !modelName.isEmpty)
         } else if continueSetup { await startAndContinue() }
         else { await startAgent() }
     }
@@ -167,15 +259,17 @@ extension DesktopModel {
 
     func applyModelAccount(_ account: DesktopModelAccount, updateSelection: Bool = true) {
         modelAccount = account
-        if let quota = account.quota {
-            modelQuota = quota
-            modelQuotaError = nil
-            modelQuotaCheckedAt = .now
-        }
-        if account.provider != .codex || !account.connected {
-            lifeIllustrations.invalidateSupport()
-        } else {
-            Task { [weak self] in await self?.lifeIllustrations.refresh() }
+        if account.provider == activeModelProvider {
+            if let quota = account.quota {
+                modelQuota = quota
+                modelQuotaError = nil
+                modelQuotaCheckedAt = .now
+            }
+            if account.provider != .codex || !account.connected {
+                lifeIllustrations.invalidateSupport()
+            } else {
+                Task { [weak self] in await self?.lifeIllustrations.refresh() }
+            }
         }
         modelAccountCheckedAt = .now
         if modelName.isEmpty || updateSelection && !account.models.contains(modelName) {
@@ -190,11 +284,11 @@ extension DesktopModel {
         loadingModelQuota = false
     }
 
-    /// Loads the active or selected model provider's quota/balance snapshot.
-    /// Uses the local Mac gateway when online and matching the active config, falling back
-    /// to `model_setup.py quota` when the agent is stopped or inspecting another provider.
+    /// Loads the committed active model provider's quota/balance snapshot.
+    /// Always anchored to `activeModel` (never unsaved Settings draft edits), using the
+    /// local Mac gateway when online and falling back to `model_setup.py quota` when offline.
     func refreshModelQuota(force: Bool = false) async {
-        guard isPrepared, busy == nil, modelLogin == nil else { return }
+        guard isPrepared, busy == nil, let active = activeModel else { return }
         if !force, let existing = modelQuotaRefreshTask {
             await existing.value
             return
@@ -205,7 +299,6 @@ extension DesktopModel {
         if force {
             cancelModelQuotaRefresh()
         }
-        let provider = modelProvider
         let refreshID = UUID()
         modelQuotaRefreshID = refreshID
         loadingModelQuota = true
@@ -222,24 +315,23 @@ extension DesktopModel {
             }
             do {
                 let snapshot: ModelQuotaSnapshot
-                if let store = taskStore, status?.agentOnline == true || isAgentOnline,
-                   await matchesSavedModelProvider(provider) {
+                if let store = taskStore, status?.agentOnline == true || isAgentOnline {
                     do {
                         snapshot = try await store.fetchModelQuota(refresh: force)
                     } catch {
                         if error is CancellationError { throw error }
-                        snapshot = try await modelQuotaCommand(provider: provider)
+                        snapshot = try await modelQuotaCommand(for: active)
                     }
                 } else {
-                    snapshot = try await modelQuotaCommand(provider: provider)
+                    snapshot = try await modelQuotaCommand(for: active)
                 }
-                guard provider == modelProvider, modelQuotaRefreshID == refreshID else { return }
+                guard activeModel == active, modelQuotaRefreshID == refreshID else { return }
                 modelQuota = snapshot
                 modelQuotaError = nil
                 modelQuotaCheckedAt = .now
             } catch is CancellationError {
             } catch {
-                if provider == modelProvider, modelQuotaRefreshID == refreshID {
+                if activeModel == active, modelQuotaRefreshID == refreshID {
                     modelQuotaError = error.localizedDescription
                 }
             }
@@ -248,7 +340,7 @@ extension DesktopModel {
         await task.value
     }
 
-    private func modelQuotaCommand(provider: DesktopModelProvider) async throws -> ModelQuotaSnapshot {
+    private func modelQuotaCommand(for selection: DesktopSavedModelSelection) async throws -> ModelQuotaSnapshot {
         try Task.checkCancellation()
         let process = Process()
         process.executableURL = runtimePython
@@ -256,9 +348,9 @@ extension DesktopModel {
         var arguments = isolation + [
             "-X", "pycache_prefix=" + dataDirectory.appendingPathComponent("runtime/bytecode").path,
             repository.appendingPathComponent("Apps/MacApp/Runtime/model_setup.py").path,
-            "quota", "--provider", provider.rawValue, "--data-dir", dataDirectory.path
+            "quota", "--provider", selection.provider.rawValue, "--data-dir", dataDirectory.path
         ]
-        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = selection.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedModel.isEmpty {
             arguments += ["--model", trimmedModel]
         }

@@ -131,7 +131,12 @@ TODO_PRIOR_AUTO_CANDIDATE_DAYS = 2
 _EPHEMERAL_DUE_RE = re.compile(r"^(?:今天|今日|今晚)(?:[\s·,，:：\-]*.*)?$")
 
 
-def logical_today_day(data_dir: Path | str, *, now: float | None = None) -> str:
+def logical_today_day(
+    data_dir: Path | str,
+    *,
+    now: float | None = None,
+    tz: _dt.tzinfo | None = None,
+) -> str:
     """Return the active Today edition date honoring the user's configured day_start_hour.
 
     Before day_start_hour (e.g. 01:30 when day_start_hour=8), the active Today day stays
@@ -139,7 +144,7 @@ def logical_today_day(data_dir: Path | str, *, now: float | None = None) -> str:
     todos into tomorrow or label them '昨日'.
     """
     ts = time.time() if now is None else float(now)
-    dt = _dt.datetime.fromtimestamp(ts)
+    dt = _dt.datetime.fromtimestamp(ts, tz) if tz is not None else _dt.datetime.fromtimestamp(ts)
     day_hour = 8
     with contextlib.suppress(Exception):
         from context_store import read_day_start_hour
@@ -3380,6 +3385,10 @@ def _run_llm_curator_loop(
 # ── End-to-End Orchestrator ────────────────────────────────────────────────────
 
 
+class InterestReadingSearchError(RuntimeError):
+    """Raised when every host web-search call fails during curation so the day is retried instead of locked empty."""
+
+
 def generate_interest_reading(
     data_dir: Path | str,
     *,
@@ -3409,17 +3418,33 @@ def generate_interest_reading(
 
     system_prompt, user_prompt = build_interest_reading_prompt(ctx)
     discovered_urls: set[str] = set()
+    search_stats = {"calls": 0, "succeeded": 0, "last_error": ""}
+    search_stats_lock = threading.Lock()
 
     if llm_runner is not None:
         raw_output = llm_runner(system_prompt, user_prompt, discovered_urls)
     else:
         resolved_search = search_fn or (lambda q, lim: _default_web_search(base, q, lim))
         resolved_extract = extract_fn or (lambda urls, clim: _default_web_extract(base, urls, clim))
+
+        def _tracked_search(q: str, lim: int) -> dict[str, Any]:
+            res = resolved_search(q, lim)
+            web_items = (res.get("data") or {}).get("web") if isinstance(res, dict) else None
+            ok = isinstance(web_items, list) and bool(web_items) and (res.get("success") is not False)
+            err = str(res.get("error") or "").strip() if isinstance(res, dict) else ""
+            with search_stats_lock:
+                search_stats["calls"] += 1
+                if ok:
+                    search_stats["succeeded"] += 1
+                elif err:
+                    search_stats["last_error"] = err[:300]
+            return res
+
         raw_output = _run_llm_curator_loop(
             base,
             system_prompt,
             user_prompt,
-            search_fn=resolved_search,
+            search_fn=_tracked_search,
             extract_fn=resolved_extract,
             discovered_urls=discovered_urls,
             stop=stop,
@@ -3449,6 +3474,12 @@ def generate_interest_reading(
         image_downloader=image_downloader,
         stop=stop,
     )
+
+    if not verified and search_stats["calls"] > 0 and search_stats["succeeded"] == 0:
+        detail = search_stats["last_error"] or "all searches returned no results"
+        raise InterestReadingSearchError(
+            f"All {search_stats['calls']} web search calls failed during curation: {detail}"
+        )
 
     # Persist text + live og:image cards immediately so clients show the new edition within seconds.
     saved = store.save_edition(

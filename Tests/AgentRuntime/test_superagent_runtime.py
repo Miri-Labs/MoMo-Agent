@@ -571,11 +571,11 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
 
     def test_third_party_openai_compatible_endpoints_disable_store_compat(self) -> None:
         endpoints = [
-            ("https://api.deepseek.com/v1", "deepseek-chat"),
-            ("https://openrouter.ai/api/v1", "google/gemini-2.5-pro"),
-            ("http://127.0.0.1:11434/v1", "qwen3:32b"),
+            ("https://api.deepseek.com/v1", "deepseek-chat", 128_000),
+            ("https://openrouter.ai/api/v1", "google/gemini-2.5-pro", 1_048_576),
+            ("http://127.0.0.1:11434/v1", "qwen3:32b", None),
         ]
-        for base_url, model_id in endpoints:
+        for base_url, model_id, expected_ctx in endpoints:
             with self.subTest(base_url=base_url), tempfile.TemporaryDirectory() as tmp:
                 data = self._init_profile(
                     tmp,
@@ -584,11 +584,159 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
                 llm = resolve_superagent_llm(data)
                 self.assertEqual(llm["dsh_provider"], "momo-custom")
                 self.assertEqual(llm["base_url"], base_url)
+                self.assertEqual(llm["wire_api"], "openai-completions")
                 provider_cfg = llm["providers_config"]["momo-custom"]
                 self.assertEqual(provider_cfg["api"], "openai-completions")
                 self.assertEqual(provider_cfg["baseURL"], base_url)
                 self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
-                self.assertEqual(provider_cfg["models"], [{"id": model_id, "input": ["text", "image"]}])
+                self.assertEqual(provider_cfg["streamIdleTimeoutMs"], 120_000)
+                expected_model = {"id": model_id, "input": ["text", "image"]}
+                if expected_ctx is not None:
+                    expected_model["contextWindow"] = expected_ctx
+                self.assertEqual(provider_cfg["models"], [expected_model])
+
+    def test_catalog_backed_model_adaptation_and_legacy_128k_upgrade(self) -> None:
+        from backends.direct_http.oneshot import run_direct_http_oneshot
+        from backends.protocols import OneshotRequest
+        from model_catalog import resolve_custom_model_profile
+
+        # 1. Legacy DesktopModel stamp `context_length: 128000` on MiniMax-M3.1-Flash auto-upgrades to 1,000,000.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["wire_api"], "openai-completions")
+            self.assertEqual(llm["context_window"], 1_000_000)
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
+            self.assertGreaterEqual(provider_cfg["defaultMaxTokens"], 131_072)
+
+        # 2. Explicit `context_length_explicit: True` honors 128000 without upgrading.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "context_length": 128000,
+                    "context_length_explicit": True,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 128_000)
+
+        # 3. Custom `/anthropic` endpoints detect `anthropic-messages`, strip trailing `/v1`, and route direct_http via Anthropic SDK.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/anthropic/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["wire_api"], "anthropic-messages")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/anthropic")
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["api"], "anthropic-messages")
+            self.assertEqual(provider_cfg["baseURL"], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
+
+            fake_resp = Mock(content=[Mock(text="OK")], usage=Mock(input_tokens=10, output_tokens=2, cache_read_input_tokens=0, cache_creation_input_tokens=0))
+            fake_client = Mock()
+            fake_client.__enter__ = Mock(return_value=fake_client)
+            fake_client.__exit__ = Mock(return_value=False)
+            fake_client.messages.create.return_value = fake_resp
+            with patch("agent.anthropic_adapter.build_anthropic_client", return_value=fake_client) as mock_client, \
+                 patch("agent.anthropic_adapter.build_anthropic_kwargs", return_value={"model": "MiniMax-M3.1-Flash", "messages": [], "max_tokens": 256}):
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256))
+            self.assertEqual(res.text, "OK")
+            mock_client.assert_called_once()
+            self.assertEqual(mock_client.call_args.args[1], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(mock_client.call_args.kwargs["timeout"], 90.0)
+
+        # 4. Bundled pi-ai catalog lookup inherits offered compat fields and strips withheld DSH fields.
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_dir = Path(tmp) / "providers_data"
+            cat_dir.mkdir()
+            (cat_dir / "zai-coding-cn.json").write_text(json.dumps({
+                "openai-completions": {
+                    "chat:glm-5.3": {
+                        "id": "glm-5.3",
+                        "api": "openai-completions",
+                        "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 131_072,
+                        "type": "chat",
+                        "compat": {
+                            "supportsStore": False,
+                            "maxTokensField": "max_tokens",
+                            "thinkingFormat": "zai",
+                            "supportsStrictMode": True,
+                            "zaiToolStream": True,
+                            "sendSessionAffinityHeaders": True,
+                        },
+                    }
+                }
+            }), encoding="utf-8")
+            resolved = resolve_custom_model_profile(
+                "glm-5.3",
+                base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+                model_cfg={"provider": "custom", "default": "glm-5.3", "context_length": 128000},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(resolved.context_window, 1_000_000)
+            self.assertEqual(resolved.default_max_tokens, 131_072)
+            self.assertEqual(resolved.compat, {
+                "supportsStore": False,
+                "maxTokensField": "max_tokens",
+                "thinkingFormat": "zai",
+                "supportsStrictMode": True,
+            })
+            # Same model behind a generic relay inherits contextWindow/maxTokens, NOT vendor-specific compat.
+            relayed = resolve_custom_model_profile(
+                "z-ai/glm-5.3",
+                base_url="https://my-relay.example/v1",
+                model_cfg={"provider": "custom", "default": "z-ai/glm-5.3"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(relayed.context_window, 1_000_000)
+            self.assertEqual(relayed.compat, {"supportsStore": False})
+
+    def test_superagent_runtime_loads_standalone_via_spec_from_file_location(self) -> None:
+        # Mirrors Scripts/bundle-mac-runtime.py loading superagent_runtime.py in an isolated
+        # interpreter without Apps/MacApp/Runtime pre-added to sys.path.
+        probe = (
+            "import importlib.util, pathlib, sys; "
+            "repo = pathlib.Path(sys.argv[1]); "
+            "bundle_spec = importlib.util.spec_from_file_location('bundle_mac_runtime', repo / 'Scripts/bundle-mac-runtime.py'); "
+            "bundle_mod = importlib.util.module_from_spec(bundle_spec); "
+            "bundle_spec.loader.exec_module(bundle_mod); "
+            "sa = bundle_mod.load_module('bundle_superagent_runtime', repo / 'Apps/MacApp/Runtime/superagent_runtime.py'); "
+            "assert callable(sa.resolve_superagent_llm); "
+            "assert sa.model_context_window({'default': 'MiniMax-M3.1-Flash', 'context_length': 128000}) == 1_000_000"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe, str(REPOSITORY)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Standalone load failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
 
     def test_official_openai_custom_api_keeps_openai_responses_without_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4927,6 +5075,83 @@ class BenchmarkContributeSkillContractTests(unittest.TestCase):
         self.assertIn("benchmark-contribute", momo_skill)
         self.assertIn("benchmark-contribute", orch_ov)
         self.assertIn("momo-choices", orch_ov)
+
+
+class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_auth_error_triggers_bounded_refresh_and_dsh_restart(self) -> None:
+        import hashlib
+        import os
+        from unittest.mock import Mock, patch
+        import momo_agent as runtime
+        import provider_notice as pn
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            connection = runtime.initialize(data, 8793)
+            gateway = sg.SuperAgentGateway(
+                data,
+                connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=True,
+            )
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.close)
+
+            gateway.dsh_provider = "openai-codex"
+            gateway.dsh_ready = True
+            gateway._dsh_codex_token_digest = hashlib.sha256(b"stale-plus-token").hexdigest()[:16]
+            stop_mock = Mock()
+            gateway._stop_dsh_process = stop_mock  # type: ignore[method-assign]
+
+            # 1. Recording an expired Codex auth issue flags a refresh attempt.
+            notice = gateway._record_provider_issue(
+                "Provided authentication token is expired. Please try signing in again.",
+                provider="openai-codex",
+                status_code=401,
+            )
+            self.assertIsNotNone(notice)
+            self.assertEqual(notice["kind"], "auth")
+            self.assertTrue(gateway._codex_auth_refresh_needed)
+            self.assertIsNotNone(pn.read_provider_notice(data))
+
+            # 2. Failed refresh preserves the auth notice and 24h background hold, without restarting dsh.
+            with patch.object(sg, "refresh_codex_runtime_token", side_effect=RuntimeError("revoked")):
+                refreshed = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 3. Cooldown prevents immediate retry storm.
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token") as refresh_fn:
+                refreshed_during_cooldown = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_during_cooldown)
+            refresh_fn.assert_not_called()
+
+            # 4. Unchanged token also preserves the auth notice and background hold, without restarting dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="stale-plus-token"):
+                refreshed_same = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_same)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 5. A fresh token clears both notice and 24h background hold, invalidates quota cache, and restarts dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token"), \
+                    patch.object(gateway._quota_cache, "invalidate") as invalidate_quota:
+                refreshed_ok = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertTrue(refreshed_ok)
+            self.assertFalse(gateway.dsh_ready)
+            stop_mock.assert_called_once()
+            invalidate_quota.assert_called_once()
+            self.assertIsNone(pn.read_provider_notice(data))
+            self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
 
 
 if __name__ == "__main__":

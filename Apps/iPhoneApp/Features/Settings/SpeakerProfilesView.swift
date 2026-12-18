@@ -286,7 +286,7 @@ struct SpeakerProfilesView: View {
         }
         .buttonStyle(.automatic)
         .phoneSoftTopEdge()
-        .navigationTitle("人物与声纹")
+        .navigationTitle("人物声纹")
         .navigationBarTitleDisplayMode(.inline)
         .tint(MoMoPalette.ink)
         .toolbar {

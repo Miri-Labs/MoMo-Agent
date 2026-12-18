@@ -1,6 +1,7 @@
 """DeepSeek SuperAgent (dsh-superagent) lifecycle, credential bridge, and Personal Agent seeding."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -80,7 +81,7 @@ DEFAULT_PROACTIVE_RULES = [
             "今日与近几小时录音动态、近期对话脉络、关联记忆活页、PROACTIVE_PREFERENCES.md 中的偏好、近期主动推送真实互动反馈（`proactive_feedback`）、"
             "新鲜睡眠恢复/运动消耗、出行位置与设备状态，主动发现跨信号的真实冲突、临门一脚的会前准备或贴心提醒。"
             "重点把握以下高价值时机："
-            "（1）**跨源冲突与一键同步**：如飞书/邮件里的会议改期、漏发会邀或口径变化与 Apple 日历/提醒不一致——核实冲突后直接推送简短提醒，并附 `momo-choices` 选择卡片让主人一键确认是否同步改日历/建提醒；"
+            "（1）**跨源冲突与一键同步**：如飞书/邮件里的会议改期、漏发会邀或口径变化与 Apple 日历/提醒不一致——核实冲突后直接推送简短提醒，并附 `momo-choices` 卡片（单事项用 `kind: \"decision\"` 并附 1 项兼容 `options` 的「推进 / 不推进」卡片，多方案用 `options` 选择卡）让主人一键确认是否同步改日历/建提醒；"
             "（2）**临近行动窗口的会前准备**：当用户距离重要日程已临近（通常数小时内或当晚备次日一早）且新增录音/飞书推进了关键结论或分歧点时，结合最新进展提炼真正用得上的要点（无需为了凑数重发旧文档；非紧急梳理优先静默 `[deposited]` 入记忆活页）；"
             "（3）**实时处境与风险守护**：临近重要安排仍在途中、真实新鲜睡眠数据显示明显透支需协助取舍、敏感信息误发风险、或长录音/外出前关键设备电量偏低；"
             "（4）**个人待办与待回复私聊**：从新增上下文发现用户明确接下的事项查重落地至 MoMo 今日待办（需要到点闹钟提醒时一并记进 Apple 提醒事项）；若同事或外部伙伴在 **1v1 飞书私聊**直接向主人提出具体工作咨询、求助或交办（含未设截止日期、标注 `[待回复]` 或持续数小时未回复的来信；不含纯寒暄、已回复会话或无关多人群聊），先核实飞书原会话与现有今日待办/提醒确认主人确未回复且无对应待办，再推简短提醒并附 `momo-choices` 选择卡片请主人确认（加入今日待办或帮忙起草要点）。"
@@ -116,11 +117,16 @@ MOMO_PROMPT_CONFIG = {
         "- **行动知会原则（Action Disclosure · 通用行为契约）**：\n"
         "  - 仅在内部 `memories/` 活页静默沉淀长期背景、且未改变任何用户可见状态或外部对象时，安静收口（`[deposited]`）不打扰；\n"
         "  - **但只要 MoMo 替用户实际执行了任何会改变用户可见状态或外部对象的真实操作**（无论是建/改/删提醒事项、日历日程、备忘录，新建本地分支或修改工作区/代码文件，调整连接器策略，还是其他真实改动），**绝不允许静默吞掉，也绝不允许只在结尾用“已处理/已记进提醒”一笔带过**：必须用自然清晰的人话知会用户「**具体替你做了哪项操作 + 对象完整标题/名称 + 关键要素（如日期时间、所属清单/文件夹、分支名与校验结果）**」。\n"
-        "- **交互式选择卡片（替用户省去打字 · 对话与主动确认通用）**：无论是显式对话还是后台主动汇报（`purpose='result'`），只要你已经查实前提、希望用户一键确认或勾选下一步（例如：是否把飞书群改期同步写入 Apple 日历、要不要在本地隔离 worktree 跑一遍代码复现/检查、确认要把哪几条候选待办记进提醒事项、或选择某个具体执行方向），直接在回复末尾附一个 ` ```momo-choices ` JSON 代码块——客户端会渲染成原生单选/多选卡片，用户点一下提交即可自动发回指令，点「先不用」即可无负担跳过（**上面的 40–100 字 / 90 词精炼约束只算卡片外的自然语言正文，不计算 JSON 代码块长度**）：\n"
+        "- **交互式推进 / 选择卡片（替用户省去打字 · 双形态通用）**：无论是显式对话还是后台主动汇报（`purpose='result'`），只要你已经查实前提、希望用户一键拍板推进或勾选方案，直接在回复末尾附一个 ` ```momo-choices ` JSON 代码块——客户端会渲染成原生交互卡片，并持久化记录用户「推进 / 不推进」的选择（**上面的 40–100 字 / 90 词精炼约束只算卡片外的自然语言正文，不计算 JSON 代码块长度**）：\n"
+        "  - **单事项推进建议（`\"kind\":\"decision\"`，无冗余单选框，按钮为「推进」/「不推进」）**：适合只需主人确认“办还是不办”的单一事项（如同步一条改期日历、开一个排查分支、记一条候选待办），补上语义 `topic`，同时附 1 项兼容 `options: [{\"id\":\"proceed\",\"label\":\"推进\",\"reply\":\"...\"}]`（新客户端自动按 `kind:\"decision\"` 渲染为简洁「推进 / 不推进」卡，旧客户端也能无缝渲染为可点卡片）：\n"
         "  ```momo-choices\n"
-        "  {\"title\":\"要顺手办哪一项？\",\"multi\":false,\"options\":[{\"label\":\"同步改到明天 17:00 日历\",\"detail\":\"已核对明天 17:00 空闲 · 客户 POC\",\"reply\":\"把明天 17:00 的客户 POC 评审加进 Apple 日历\"},{\"label\":\"同时设为会前 30 分钟提醒\",\"detail\":\"16:30 提醒准备验收要点\",\"reply\":\"把明天 17:00 的客户 POC 评审加进日历，并设 16:30 提醒\"}],\"submit_label\":\"确认执行\",\"dismiss_label\":\"先不用\"}\n"
+        "  {\"kind\":\"decision\",\"topic\":\"calendar_sync\",\"title\":\"把明天 17:00 的客户 POC 评审同步进 Apple 日历？\",\"detail\":\"已核对明天 17:00 空闲\",\"reply\":\"把明天 17:00 的客户 POC 评审加进 Apple 日历\",\"options\":[{\"id\":\"proceed\",\"label\":\"推进\",\"reply\":\"把明天 17:00 的客户 POC 评审加进 Apple 日历\"}],\"submit_label\":\"推进\",\"dismiss_label\":\"不推进\"}\n"
         "  ```\n"
-        "  （默认优先用单选 `\"multi\":false` 让主人点一下直达执行——若两个动作常一起做，直接提供一个整合选项如「加入待办并整理回复要点」；仅当需要从清单里逐项勾选多个独立条目如批量静音/清理噪音源时才用 `\"multi\":true`。每个 `reply` 写成清晰完整、点完就能直接执行的自然中文指令，仅在确实有值得主人一键确认或选择的动作时附带，日常纯寒暄不滥用。）\n"
+        "  - **多方案选择 / 批量勾选（沿用 `options`，按钮为「确认执行」/「先不用」）**：适合存在 2 个及以上可选方向，或需要从清单里勾选多项时使用：\n"
+        "  ```momo-choices\n"
+        "  {\"kind\":\"choice\",\"topic\":\"calendar_sync\",\"title\":\"要顺手办哪一项？\",\"multi\":false,\"options\":[{\"id\":\"sync_cal\",\"label\":\"同步改到明天 17:00 日历\",\"detail\":\"已核对明天 17:00 空闲 · 客户 POC\",\"reply\":\"把明天 17:00 的客户 POC 评审加进 Apple 日历\"},{\"id\":\"sync_and_remind\",\"label\":\"同时设为会前 30 分钟提醒\",\"detail\":\"16:30 提醒准备验收要点\",\"reply\":\"把明天 17:00 的客户 POC 评审加进日历，并设 16:30 提醒\"}],\"submit_label\":\"确认执行\",\"dismiss_label\":\"先不用\"}\n"
+        "  ```\n"
+        "  （单事项优先用 `\"kind\":\"decision\"` 避免多余单选框；多方案优先用单选 `\"multi\":false` 让主人点一下直达执行——若两个动作常一起做，直接提供一个整合选项；仅当需要从清单里逐项勾选多个独立条目如批量静音/清理噪音源时才用 `\"multi\":true`。每个 `reply` 写成清晰完整、点完就能直接执行的自然中文指令，仅在确实有值得主人一键确认或选择的动作时附带，日常纯寒暄不滥用。）\n"
         "- **绝不许空头支票（No Ghost Follow-ups）**：除非真实的提醒事项、日历闹钟或后台巡检机制确实已落盘生效，否则不要口头承诺“到时我叫你 / 有消息第一时间通知你”。"
     ),
     "scope": (
@@ -157,7 +163,7 @@ MOMO_PROMPT_CONFIG = {
             "- 核实时间、位置、日程或状态时遵循优先级：**用户在当前对话刚确认的事实 > 本轮工具读取的新鲜快照（留意 `age_seconds` / `stale` 标记与时区） > `USER.md` / `MEMORY.md` 中的常驻背景**。切勿把已陈旧的缓存称作“刚刚/实时”，涉及星期几或跨日换算时以真实日历计算为准，不凭空猜测。\n"
             "- 工具返回空列表或权限缺失本身就是真实结果，如实采信或说明，绝不编造单号、人名、链接或状态填补空白。\n\n"
             "## 内置工具与 CLI 入口\n"
-            "- **维护 MoMo 今日待办（今日页工作/生活 Todo List，零系统权限门槛、iPhone/Mac 即时同步）**：内置工具 `list_today_todos`、`create_today_todo`、`update_today_todo`、`complete_today_todo`、`dismiss_today_todo`、`renew_today_todo`、`refresh_today_todos`（主控与脚本亦可用 `\"$DSH_SUPERAGENT_MOMO_CLI\" today-todos list|add|update|complete|dismiss|renew|refresh`）。\n"
+            "- **维护 MoMo 今日待办（今日页工作/生活 Todo List，零系统权限门槛、iPhone/Mac 即时同步）**：内置工具 `list_today_todos`、`create_today_todo`、`update_today_todo`、`complete_today_todo`、`dismiss_today_todo`、`renew_today_todo`、`refresh_today_todos`（主控与脚本亦可用 `\"$DSH_SUPERAGENT_MOMO_CLI\" today-todos list|add|update|complete|confirm|delegate|dismiss|renew|refresh`）。\n"
             "  - **先查后改**：新增、修改、勾选完成、拉回今日或删除前，先调用 `list_today_todos`（后台主动新增时传 `include_dismissed=true` 避免复生用户刚删掉的条目）查重并定位精确 `todo_id`。\n"
             "  - **分类与字段**：严格区分 `category='work'`（工作）与 `category='life'`（生活）；`title` 动词开头简明扼要，`due` 仅填明确时间锚点（如 `今天`、`今天 15:00`、`本周五`），`detail` 写清关键上下文或交付口径。\n"
             "  - **推进与闭环**：当用户从今日页点「交给 MoMo」发起 `帮我推进这项待办：「...」` 或在聊天中直接要求维护今日清单时，按结果用 `update_today_todo` 补充进展、用 `complete_today_todo` 勾掉已明确办妥的事项、用 `dismiss_today_todo` 移除取消项、用 `renew_today_todo` 将顺延事项的时间标签重置为今日；若仅从后台录音/飞书侧推断用户可能已在线下完成某条待办，只用 `update_today_todo(todo_id=..., completion_hint=...)` 挂温和提示，不越权直接勾掉。\n"
@@ -187,6 +193,10 @@ MOMO_PROMPT_CONFIG = {
             "  - 仅当用户在显式聊天中主动要求把某个对话、录音或场景脱敏并向 MoMo Personal Agent Benchmark（`Miri-Labs/MoMo-Personal-Agent-Benchmark`）提 PR / 补充评测用例时，才读取内置 `benchmark-contribute` skill（日常排障、同步录音与生活态势脉搏中绝不主动触发或顺手建议）；严格完成脱敏门禁并向用户展示完整预览获得明确确认后再提交 PR。\n"
             "- 读取全维生活态势快照（当前时间、Mac/手机/手表电量与活跃状态、实时运动与地点停留、睡眠/运动/心率/HRV/步数、未来 12 小时日程与待办）：`\"$DSH_SUPERAGENT_MOMO_CLI\" situation`\n"
             "- 读取或调整主动守护（Life Pulse）巡检频率与勿扰时段：`\"$DSH_SUPERAGENT_MOMO_CLI\" pulse-config`（修改时传 `--interval-minutes 30|60|90|120|180`、`--quiet-enabled true|false`、`--quiet-start 23:00`、`--quiet-end 08:00`）；守护提示词规则本身以纯 Markdown 存放在 `PROACTIVE_PREFERENCES.md`，用 `read_memory_notebook` / `write_memory_notebook(path='PROACTIVE_PREFERENCES.md', ...)` 直接演进，无需改代码。\n"
+            "- **管理用户自定义定时任务（到点自动由完整 MoMo Agent 调用全套工具执行并推送）**：AGY 优先使用原生 MCP 工具 `momo_list_scheduled_tasks` / `momo_manage_scheduled_task`；CLI 入口为 `\"$DSH_SUPERAGENT_MOMO_CLI\" scheduled-tasks list|create|update|toggle|delete|run`。\n"
+            "  - 客户端不提供手动表单，用户会直接在聊天里用自然语言提出新建、修改、暂停或删除定时任务（例如「每天 22:00 结合今天录音整理我答应别人的事和值得继续思考的问题」「每晚 23:00 用今天记忆给我写一封信」「把晚间复盘改成 22:30」）。\n"
+            "  - 只要时间与任务内容已清楚，**直接调用工具落盘生效**（修改/暂停/删除/试跑前先 `list` 查清 `task_id`），绝不反问让用户填表；并在回复里用自然人话清楚确认**任务名称与触发时间**（已同步显示在聊天右上角「任务 → 定时任务」中）。若用户的需求中尚未指定时间或关键内容，只简短追问一次缺失项即可。\n"
+            "  - 参数极简：`--title`、`--prompt`（把主人关于记忆范围、是否归档笔记、是否记入待办、无新内容是否静默等要求全部自然写进 prompt 即可）、`--schedule-kind daily|weekdays|weekly|once`、`--time HH:MM`，周任务传 `--weekdays 0,2,4`（0=周一..6=周日），单次任务传 `--once-date YYYY-MM-DD`。\n"
             "- 生成、查看或调整每周互动周记（Weekly Wrapped HTML Story，默认每周日 20:30 独立后台线程生成并推送到聊天，支持防重复账本、真实水彩贴纸与原音切片）：当用户要看本周/某周的周记或调整推送时间时，使用 `\"$DSH_SUPERAGENT_MOMO_CLI\" weekly-wrapped --generate`（可选 `--start YYYY-MM-DD --end YYYY-MM-DD`，默认异步后台执行，返回 `status: started` 后即可自然告知用户正在整理、画完会直接发到聊天里）、`weekly-wrapped` 查看历史归档与当前计划，或传 `--enabled true|false` / `--weekday 0..6` / `--hour 0..23` / `--minute 0..59` 修改每周推送时间。\n"
             "- 读取手机端日历/提醒/到访/运动姿态同步快照：`\"$DSH_SUPERAGENT_MOMO_CLI\" phone-context --kind all`（支持 `--kind calendar|reminders|visits|motion|all`）\n"
             "- 读取 HealthKit 全维健康与运动快照：`\"$DSH_SUPERAGENT_MOMO_CLI\" health --category all`（支持 `--category all|overview|sleep|workouts|activity|vitals|audio`，含睡眠阶段、运动记录、活动圆环、步数、心率、静息心率、HRV、血氧、呼吸率、腕温、最大摄氧量、环境/耳机音量）\n"
@@ -194,7 +204,7 @@ MOMO_PROMPT_CONFIG = {
             "- 查看与维护长期记忆活页、主动偏好与自进化学习日志：`list_memory_notebooks` / `read_memory_notebook(path=...)` / `write_memory_notebook(path=..., content=...)` / `move_memory_notebook(from_path=..., to_path=...)`，或 `\"$DSH_SUPERAGENT_MOMO_CLI\" remember --target memory \"跨会话锚点\"` 与 `\"$DSH_SUPERAGENT_MOMO_CLI\" notebook list|read|write --path \"...\"`（主动提醒分寸偏好保存在 `PROACTIVE_PREFERENCES.md`；用户显式纠偏、工具踩坑或可复用的重复流程及时记录到 `LEARNINGS.md` 供 Dream 定期晋升至 `USER.md` 或个人 Skill 草案）。\n"
             "- 用户排除某人但真实身份未定时使用 exclude_recording_speaker；传 speaker、source_id 和精确 span_ids。用户明确限定某时点以后的所有录音时，改传 speaker 和含时区的 recorded_from。仅在知道真实身份时使用 relabel_recording_speakers。\n"
             "- 根据对话语义修正录音中的匿名/误判说话人标签并同步至手机声纹库：内置工具 `relabel_recording_speakers(source_id=..., to_speaker=\"真实姓名\", from_speaker=\"说话人 1\", reason=\"对话中直接称呼确认\")`，或 `\"$DSH_SUPERAGENT_MOMO_CLI\" relabel-speakers <source_id> \"真实姓名\" --from-speaker \"说话人 1\" --reason \"对话中直接称呼确认\"`\n"
-            "- 查看近期聊天上下文：`\"$DSH_SUPERAGENT_MOMO_CLI\" conversation --limit 20`\n"
+            "- 查看近期聊天上下文与系统状态：`\"$DSH_SUPERAGENT_MOMO_CLI\" conversation --limit 20`（支持 `--query` / `--since` / `--until` 检索）；运行与健康排查可用 `status`、`quota`、`proactive`、`works`、`diagnostics summary|export`；查看今日杂志、兴趣阅读、录音摘要与人物声纹可用 `briefing --edition`、`reading`、`summaries`、`people`。\n"
             "- 落盘用户可见产物（需要文件时使用，纯待办/日程操作无需落盘文档）：在 `\"$DSH_SUPERAGENT_MOMO_WORKSPACE/$DSH_SUPERAGENT_NAME/\"` 下生成结构化 `.md` 报告或自包含单文件 `.html`。\n"
             "- 若当前工单来自同步录音（`$DSH_SUPERAGENT_MOMO_SOURCE_ID` 非空），第一步先用 `recording <source_id>` 读取完整上下文与说话人语义；若来自生活态势脉搏（`momo:pulse:*` / `life_signals`），先运行 `situation` 并结合 `conversation`、`PROACTIVE_PREFERENCES.md`、待办/日历与长期记忆核实最新实况，不凭摘要断章取义。"
         ),
@@ -658,68 +668,86 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
-_MIN_CUSTOM_CONTEXT_WINDOW = 4_096
-_MAX_CUSTOM_CONTEXT_WINDOW = 10_000_000
-_DEFAULT_DEEPSEEK_CONTEXT_WINDOW = 128_000
+import sys as _sys
 
+_RUNTIME_DIR = str(Path(__file__).resolve().parent)
+if _RUNTIME_DIR not in _sys.path:
+    _sys.path.insert(0, _RUNTIME_DIR)
 
-def _parse_custom_context_window(raw: object) -> int | None:
-    """Validate optional model.context_length as a bounded positive integer for dsh-llm-pi-ai."""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int):
-        value = raw
-    elif isinstance(raw, str):
-        text = raw.strip()
-        if not text or not text.isascii() or not text.isdigit():
-            return None
-        value = int(text)
-    else:
-        return None
-    if _MIN_CUSTOM_CONTEXT_WINDOW <= value <= _MAX_CUSTOM_CONTEXT_WINDOW:
-        return value
-    return None
+from model_catalog import (
+    DEFAULT_DEEPSEEK_CONTEXT_WINDOW as _DEFAULT_DEEPSEEK_CONTEXT_WINDOW,
+    MAX_CUSTOM_CONTEXT_WINDOW as _MAX_CUSTOM_CONTEXT_WINDOW,
+    MIN_CUSTOM_CONTEXT_WINDOW as _MIN_CUSTOM_CONTEXT_WINDOW,
+    lookup_model_spec as _lookup_model_spec,
+    normalize_google_gemini_base_url as _normalize_google_gemini_base_url,
+    parse_custom_context_window as _parse_custom_context_window,
+    resolve_custom_model_profile,
+    resolve_effective_context_window as _resolve_effective_context_window,
+)
 
 
 def model_context_window(model_cfg: dict) -> int | None:
-    window = _parse_custom_context_window(model_cfg.get("context_length"))
-    if window is None and model_cfg.get("provider") == "deepseek":
-        return _DEFAULT_DEEPSEEK_CONTEXT_WINDOW
+    if not isinstance(model_cfg, dict):
+        return None
+    model_id = str(model_cfg.get("default") or "").strip()
+    base_url = str(model_cfg.get("base_url") or "").strip()
+    provider = str(model_cfg.get("provider") or "").strip().lower()
+    spec = _lookup_model_spec(model_id, base_url=base_url) if model_id else None
+    window, _ = _resolve_effective_context_window(model_cfg, spec=spec, provider=provider)
     return window
 
 
-def _normalize_google_gemini_base_url(base_url: str) -> str:
-    """Normalize a Google Gemini OpenAI-compat URL (e.g. .../v1beta/openai) to its native Gemini base URL."""
-    parsed = urlsplit(base_url)
-    path = parsed.path.rstrip("/")
-    if path.lower().endswith("/openai"):
-        path = path[: -len("/openai")].rstrip("/")
-    if not path:
-        path = "/v1beta"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+_HERMES_HOME_LOCK = threading.RLock()
+
+
+@contextmanager
+def hermes_home_scope(data: Path):
+    """Serialize process-global HERMES_HOME & sys.path scoping across concurrent runtime threads."""
+    with _HERMES_HOME_LOCK:
+        if str(REPOSITORY / "Vendor/HermesAgent") not in sys.path:
+            sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
+        if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
+            sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
+        from momo_agent import credentials_directory
+
+        old_profile = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(credentials_directory(data))
+        try:
+            yield
+        finally:
+            if old_profile is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_profile
+
+
+def refresh_codex_runtime_token(data: Path) -> str | None:
+    """Force-refresh MoMo's Codex OAuth token in-place and return the new access token, if any."""
+    with hermes_home_scope(data):
+        from hermes_cli.auth import get_codex_auth_status
+        from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+
+        if not get_codex_auth_status().get("logged_in"):
+            return None
+        creds = resolve_codex_runtime_credentials(force_refresh=True)
+        token = str((creds or {}).get("api_key") or "").strip()
+        return token or None
 
 
 def resolve_superagent_llm(data: Path) -> dict:
     """Bridge MoMo's configured model & subscription/API credentials into dsh-llm-pi-ai config."""
-    import sys as _sys
-    if str(REPOSITORY / "Vendor/HermesAgent") not in _sys.path:
-        _sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
-    if str(REPOSITORY / "Apps/MacApp/Runtime") not in _sys.path:
-        _sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
-    from momo_agent import credentials_directory, profile_directory
-    from model_setup import load_config, resolve_credentials
+    with hermes_home_scope(data):
+        from momo_agent import profile_directory
+        from model_setup import load_config, resolve_credentials
 
-    config = load_config(data)
-    model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
-    provider = str(model_cfg.get("provider") or "").strip()
-    model_id = str(model_cfg.get("default") or "").strip()
-    if not provider or not model_id:
-        raise ValueError("Configure an explicit model and provider in model settings before serving")
+        config = load_config(data)
+        model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
+        provider = str(model_cfg.get("provider") or "").strip()
+        model_id = str(model_cfg.get("default") or "").strip()
+        if not provider or not model_id:
+            raise ValueError("Configure an explicit model and provider in model settings before serving")
 
-    dotenv = _parse_dotenv(profile_directory(data) / ".env")
-    old_profile = os.environ.get("HERMES_HOME")
-    os.environ["HERMES_HOME"] = str(credentials_directory(data))
-    try:
+        dotenv = _parse_dotenv(profile_directory(data) / ".env")
         if provider == "openai-codex":
             creds = resolve_credentials("codex", model_id)
             api_key = str(creds.get("api_key") or "").strip()
@@ -730,6 +758,7 @@ def resolve_superagent_llm(data: Path) -> dict:
                 "dsh_provider": "openai-codex",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "openai-codex-responses",
                 "env": {"MOMO_LLM_API_KEY": api_key},
                 "providers_config": {
                     "openai-codex": {
@@ -767,6 +796,7 @@ def resolve_superagent_llm(data: Path) -> dict:
                 "dsh_provider": "anthropic",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "anthropic-messages",
                 "env": env_vars,
                 "providers_config": {"anthropic": provider_entry},
             }
@@ -775,28 +805,59 @@ def resolve_superagent_llm(data: Path) -> dict:
         base_url = custom_base_url(provider, model_cfg, dotenv)
         if not base_url:
             raise ValueError("A custom provider requires model.base_url")
-        api_key = (
-            dotenv.get("OPENAI_API_KEY")
-            or dotenv.get("DEEPSEEK_API_KEY")
-            or dotenv.get("CUSTOM_API_KEY")
-            or dotenv.get("GEMINI_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("DEEPSEEK_API_KEY")
-            or "momo-local-key"
-        ).strip()
+        catalog_dirs: list[Path] = []
+        for candidate in (
+            active_superagent_runner_dir(data) / "node_modules/@earendil-works/pi-ai/dist/providers/data",
+            REPOSITORY / "Vendor/SuperAgent/node_modules/@earendil-works/pi-ai/dist/providers/data",
+        ):
+            if candidate.is_dir() and candidate not in catalog_dirs:
+                catalog_dirs.append(candidate)
+
+        profile = resolve_custom_model_profile(
+            model_id,
+            base_url=base_url,
+            model_cfg=model_cfg,
+            provider=provider,
+            catalog_dirs=catalog_dirs,
+        )
         host = (urlsplit(base_url).hostname or "").lower()
-        if host == "generativelanguage.googleapis.com":
+        api_key_candidates = (
+            (
+                dotenv.get("OPENAI_API_KEY"),
+                dotenv.get("ANTHROPIC_API_KEY"),
+                dotenv.get("CUSTOM_API_KEY"),
+                dotenv.get("DEEPSEEK_API_KEY"),
+                dotenv.get("GEMINI_API_KEY"),
+                os.environ.get("OPENAI_API_KEY"),
+                os.environ.get("ANTHROPIC_API_KEY"),
+            )
+            if profile.wire_api == "anthropic-messages"
+            else (
+                dotenv.get("OPENAI_API_KEY"),
+                dotenv.get("DEEPSEEK_API_KEY"),
+                dotenv.get("CUSTOM_API_KEY"),
+                dotenv.get("GEMINI_API_KEY"),
+                dotenv.get("ANTHROPIC_API_KEY"),
+                os.environ.get("OPENAI_API_KEY"),
+                os.environ.get("DEEPSEEK_API_KEY"),
+            )
+        )
+        api_key = (next((val for val in api_key_candidates if val), None) or "momo-local-key").strip()
+        if host == "generativelanguage.googleapis.com" and profile.wire_api == "google-generative-ai":
             # Route Google Gemini through native google-generative-ai so pi-ai omits OpenAI-only
             # fields (`store`) and preserves multi-turn tool-call thoughtSignature replay.
             return {
                 "dsh_provider": "google",
                 "model_id": model_id,
                 "base_url": base_url,
+                "wire_api": "google-generative-ai",
+                "context_window": profile.context_window,
+                "catalog_source": profile.catalog_source,
                 "env": {"MOMO_LLM_API_KEY": api_key},
                 "providers_config": {
                     "google": {
                         "api": "google-generative-ai",
-                        "baseURL": _normalize_google_gemini_base_url(base_url),
+                        "baseURL": profile.dsh_base_url,
                         "apiKeyEnv": "MOMO_LLM_API_KEY",
                         "defaultMaxTokens": 65536,
                         "models": [
@@ -810,32 +871,31 @@ def resolve_superagent_llm(data: Path) -> dict:
                 },
             }
 
-        custom_api = "openai-responses" if host == "api.openai.com" else "openai-completions"
         model_entry: dict = {"id": model_id, "input": ["text", "image"]}
-        context_window = model_context_window(model_cfg)
-        if context_window is not None:
-            model_entry["contextWindow"] = context_window
+        if profile.context_window is not None:
+            model_entry["contextWindow"] = profile.context_window
         provider_entry = {
-            "api": custom_api,
-            "baseURL": base_url,
+            "api": profile.wire_api,
+            "baseURL": profile.dsh_base_url,
             "apiKeyEnv": "MOMO_LLM_API_KEY",
+            "streamIdleTimeoutMs": profile.stream_idle_timeout_ms,
             "models": [model_entry],
         }
-        if custom_api == "openai-completions":
-            # Omit OpenAI-only `store: false` on third-party endpoints that reject unknown fields.
-            provider_entry["compat"] = {"supportsStore": False}
+        if profile.default_max_tokens is not None:
+            provider_entry["defaultMaxTokens"] = profile.default_max_tokens
+        if profile.compat:
+            provider_entry["compat"] = profile.compat
+        effective_base_url = profile.dsh_base_url if profile.wire_api == "anthropic-messages" else base_url
         return {
             "dsh_provider": "momo-custom",
             "model_id": model_id,
-            "base_url": base_url,
+            "base_url": effective_base_url,
+            "wire_api": profile.wire_api,
+            "context_window": profile.context_window,
+            "catalog_source": profile.catalog_source,
             "env": {"MOMO_LLM_API_KEY": api_key},
             "providers_config": {"momo-custom": provider_entry},
         }
-    finally:
-        if old_profile is None:
-            os.environ.pop("HERMES_HOME", None)
-        else:
-            os.environ["HERMES_HOME"] = old_profile
 
 
 def prepare_dsh_instance(
@@ -945,6 +1005,9 @@ def prepare_dsh_instance(
         "model_id": llm["model_id"],
         "llm_env": llm["env"],
         "base_url": llm["base_url"],
+        "wire_api": llm.get("wire_api"),
+        "context_window": llm.get("context_window"),
+        "catalog_source": llm.get("catalog_source"),
     }
 
 

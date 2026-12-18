@@ -8332,6 +8332,7 @@ const COMPACTION_MODEL_FALLBACK_CODES = /* @__PURE__ */ new Set([
 	"ACCOUNT_TOKEN_INVALID"
 ]);
 const MAX_COMPACTION_OVERFLOW_TRIMS = 3;
+const MIN_COMPACTION_RETRY_MAX_TOKENS = 16384;
 const COMPACTION_OMISSION_NOTE = "[Earlier conversation messages were omitted to fit the compaction model context window.]";
 const MIN_TRUNCATED_BLOCK_CHARS = 512;
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
@@ -8530,9 +8531,10 @@ function trimCompactionMessagesForOverflow(messages) {
 	] : null;
 }
 /**
-* Guards `purpose === 'compaction'` LLM stream calls against stale/removed previous models during model switches
-* and against context-window overflow when switching from a wider-window model to a narrower one.
-* Only intervenes when an attempt fails before emitting any output chunks.
+* Guards `purpose === 'compaction'` LLM stream calls against stale/removed previous models during model switches,
+* context-window overflow when switching from a wider-window model to a narrower one, and reasoning-model
+* `max-tokens` / no-text exhaustion where thinking tokens consume the summary budget before emitting text.
+* Buffers each attempt's stream chunks so failed or truncated attempts can be discarded and retried cleanly.
 */
 function installCompactionModelFallback(ctx, resolveFallback) {
 	const internalCalls = /* @__PURE__ */ new WeakSet();
@@ -8543,29 +8545,26 @@ function installCompactionModelFallback(ctx, resolveFallback) {
 			let currentStream = next();
 			let switchedModel = false;
 			let overflowTrims = 0;
+			let relaxedBudgetOnce = false;
 			while (true) {
-				let emittedOutput = false;
-				let failedChunk;
-				let failureCode = "";
+				const buffered = [];
+				let hasText = false;
+				let finishChunk;
 				for await (const chunk of currentStream) {
-					if (chunk.type === "finish") {
-						if (!emittedOutput && chunk.reason.kind === "error") {
-							failedChunk = chunk;
-							failureCode = String(chunk.reason.failure.code || "").trim().toUpperCase();
-							break;
-						}
-						yield chunk;
-						return;
-					}
-					emittedOutput = true;
-					yield chunk;
+					buffered.push(chunk);
+					if (chunk.type === "text-delta" && chunk.text.trim().length > 0) hasText = true;
+					else if (chunk.type === "finish") finishChunk = chunk;
 				}
-				if (!failedChunk) return;
-				if (currentOptions.signal?.aborted) {
-					yield failedChunk;
+				if (currentOptions.signal?.aborted || !finishChunk) {
+					for (const chunk of buffered) yield chunk;
 					return;
 				}
-				if (!switchedModel && COMPACTION_MODEL_FALLBACK_CODES.has(failureCode)) {
+				if (finishChunk.reason.kind === "stop" && hasText) {
+					for (const chunk of buffered) yield chunk;
+					return;
+				}
+				const failureCode = finishChunk.reason.kind === "error" ? String(finishChunk.reason.failure.code || "").trim().toUpperCase() : "";
+				if (!switchedModel && finishChunk.reason.kind === "error" && COMPACTION_MODEL_FALLBACK_CODES.has(failureCode)) {
 					const fallback = resolveFallback(currentOptions.sessionId);
 					if (fallback && (fallback.provider !== currentOptions.provider || fallback.model !== currentOptions.model)) {
 						switchedModel = true;
@@ -8582,14 +8581,23 @@ function installCompactionModelFallback(ctx, resolveFallback) {
 						continue;
 					}
 				}
-				if (failureCode === "CONTEXT_WINDOW_EXCEEDED" && overflowTrims < MAX_COMPACTION_OVERFLOW_TRIMS) {
+				const isTruncationOrEmpty = finishChunk.reason.kind === "max-tokens" || failureCode === "MAX_TOKENS" || finishChunk.reason.kind === "stop" && !hasText;
+				const isOverflow = failureCode === "CONTEXT_WINDOW_EXCEEDED";
+				if ((isOverflow || isTruncationOrEmpty) && overflowTrims < MAX_COMPACTION_OVERFLOW_TRIMS) {
 					const trimmed = trimCompactionMessagesForOverflow(currentOptions.messages);
-					if (trimmed) {
-						overflowTrims += 1;
-						ctx.logger.warn("dsh-superagent compaction input exceeded context window for %s/%s; trimming oldest messages (%d -> %d, pass %d)", currentOptions.provider, currentOptions.model, currentOptions.messages.length, trimmed.length, overflowTrims);
+					const currentMaxTokens = typeof currentOptions.maxTokens === "number" && Number.isFinite(currentOptions.maxTokens) ? currentOptions.maxTokens : void 0;
+					const bumpedMaxTokens = isTruncationOrEmpty && (currentMaxTokens === void 0 || currentMaxTokens < MIN_COMPACTION_RETRY_MAX_TOKENS) ? MIN_COMPACTION_RETRY_MAX_TOKENS : currentMaxTokens;
+					const canRelaxWithoutTrim = !trimmed && isTruncationOrEmpty && !relaxedBudgetOnce && (currentOptions.reasoningEffort !== void 0 || bumpedMaxTokens !== currentMaxTokens);
+					if (trimmed || canRelaxWithoutTrim) {
+						if (trimmed) overflowTrims += 1;
+						else relaxedBudgetOnce = true;
+						const cause = isOverflow ? "context window exceeded" : finishChunk.reason.kind === "max-tokens" || failureCode === "MAX_TOKENS" ? "max-tokens truncation" : "empty summary text";
+						ctx.logger.warn("dsh-superagent compaction for %s/%s hit %s; retrying (%d -> %d messages, pass %d)", currentOptions.provider, currentOptions.model, cause, currentOptions.messages.length, trimmed ? trimmed.length : currentOptions.messages.length, overflowTrims);
+						const { reasoningEffort: _dropEffort, ...rest } = currentOptions;
 						const nextOptions = {
-							...currentOptions,
-							messages: trimmed
+							...rest,
+							messages: trimmed ?? currentOptions.messages,
+							...bumpedMaxTokens !== void 0 ? { maxTokens: bumpedMaxTokens } : {}
 						};
 						internalCalls.add(nextOptions);
 						currentOptions = nextOptions;
@@ -8597,7 +8605,7 @@ function installCompactionModelFallback(ctx, resolveFallback) {
 						continue;
 					}
 				}
-				yield failedChunk;
+				for (const chunk of buffered) yield chunk;
 				return;
 			}
 		})();
@@ -9507,6 +9515,7 @@ function setupView(runtime) {
 function stateView(runtime) {
 	const settings = runtime.store.settings();
 	const orchestratorError = runtime.sessions.turnError(runtime.masterId) ?? null;
+	const masterSession = runtime.masterSession?.() ?? null;
 	return {
 		setup: setupView(runtime),
 		load: {
@@ -9516,7 +9525,8 @@ function stateView(runtime) {
 		masterId: runtime.masterId,
 		paused: settings.paused,
 		health: runtime.health,
-		orchestratorError
+		orchestratorError,
+		masterSession
 	};
 }
 const views = (runtime) => ({
@@ -10745,7 +10755,17 @@ var RetryHealth = class {
 			state.turnError = void 0;
 			state.turnClaimedMessage = false;
 			state.turnTriggers = [];
+			state.consecutiveMaxTokensTurns = 0;
 		}
+	}
+	/** Returns detached summary of the latest terminal turn reason and consecutive `max-tokens` truncation streak. */
+	turnSummary(sessionId) {
+		const state = this.sessions.get(sessionId);
+		if (!state) return { consecutiveMaxTokensTurns: 0 };
+		return {
+			...state.lastTurnEndReason ? { lastTurnEndReason: state.lastTurnEndReason } : {},
+			consecutiveMaxTokensTurns: state.consecutiveMaxTokensTurns
+		};
 	}
 	get(sessionId) {
 		const status = this.sessions.get(sessionId)?.active?.status;
@@ -10773,7 +10793,8 @@ var RetryHealth = class {
 				ended: false,
 				settled: false,
 				turnClaimedMessage: false,
-				turnTriggers: []
+				turnTriggers: [],
+				consecutiveMaxTokensTurns: 0
 			};
 			this.sessions.set(sessionId, state);
 		}
@@ -10813,8 +10834,15 @@ var RetryHealth = class {
 				state.active = void 0;
 				state.ended = true;
 				const reason = record(data.reason);
-				if (reason?.kind === "error") {
-					const parsed = extractTurnError(reason.error);
+				const reasonKind = typeof reason?.kind === "string" ? reason.kind.trim().slice(0, 40) : void 0;
+				if (reasonKind) state.lastTurnEndReason = reasonKind;
+				if (reasonKind === "error" || reasonKind === "max-tokens") {
+					const parsed = reasonKind === "error" ? extractTurnError(reason?.error) : {
+						code: "MAX_TOKENS",
+						message: "Model output was truncated at the token limit before completing the turn"
+					};
+					if (reasonKind === "max-tokens") state.consecutiveMaxTokensTurns += 1;
+					else state.consecutiveMaxTokensTurns = 0;
 					const priorTriggers = state.turnError?.triggerIds;
 					let triggerIds;
 					if (state.turnClaimedMessage || priorTriggers !== void 0) {
@@ -10830,7 +10858,10 @@ var RetryHealth = class {
 						...state.provider ? { provider: state.provider } : {},
 						...triggerIds !== void 0 ? { triggerIds } : {}
 					};
-				} else state.turnError = void 0;
+				} else {
+					state.turnError = void 0;
+					state.consecutiveMaxTokensTurns = 0;
+				}
 				state.turnClaimedMessage = false;
 				state.turnTriggers = [];
 			}
@@ -11028,6 +11059,52 @@ function orchestratorContextCap(contextWindow, env = process.env) {
 		retainTokens
 	};
 }
+const TELEMETRY_SAFE_EVENT_TYPES = /* @__PURE__ */ new Set([
+	"turn/start",
+	"turn/end",
+	"llm/retry",
+	"compaction/start",
+	"compaction/end",
+	"assistant/message",
+	"model/selection"
+]);
+function sanitizeTelemetryEvent(event) {
+	const raw = event;
+	const type = typeof raw.type === "string" ? raw.type : "";
+	if (!TELEMETRY_SAFE_EVENT_TYPES.has(type)) return void 0;
+	const seq = typeof raw.seq === "number" && Number.isSafeInteger(raw.seq) ? raw.seq : -1;
+	const at = typeof raw.time === "number" && Number.isFinite(raw.time) ? new Date(raw.time).toISOString() : void 0;
+	const data = raw.data && typeof raw.data === "object" ? raw.data : {};
+	const header = {
+		seq,
+		...at ? { at } : {},
+		type
+	};
+	if (type === "turn/end") {
+		const reason = data.reason && typeof data.reason === "object" ? data.reason : void 0;
+		if (typeof reason?.kind === "string") header.kind = reason.kind.slice(0, 40);
+		const err = reason?.error && typeof reason.error === "object" ? reason.error : void 0;
+		if (typeof err?.code === "string") header.code = err.code.slice(0, 64);
+		if (typeof err?.status === "number" && Number.isInteger(err.status)) header.status = err.status;
+	} else if (type === "llm/retry") {
+		if (typeof data.provider === "string") header.provider = data.provider.slice(0, 64);
+		if (typeof data.retry === "number" && Number.isInteger(data.retry)) header.retry = data.retry;
+		const failure = data.failure && typeof data.failure === "object" ? data.failure : void 0;
+		if (typeof failure?.code === "string") header.code = failure.code.slice(0, 64);
+		if (typeof failure?.status === "number" && Number.isInteger(failure.status)) header.status = failure.status;
+	} else if (type === "compaction/end") {
+		if (typeof data.status === "string") header.kind = data.status.slice(0, 40);
+	} else if (type === "assistant/message") {
+		const usage = data.usage && typeof data.usage === "object" ? data.usage : void 0;
+		if (typeof usage?.input === "number" && Number.isFinite(usage.input)) header.inputTokens = Math.round(usage.input);
+		if (typeof usage?.output === "number" && Number.isFinite(usage.output)) header.outputTokens = Math.round(usage.output);
+		const msg = data.message && typeof data.message === "object" ? data.message : void 0;
+		if (Array.isArray(msg?.content)) header.toolCalls = msg.content.filter((b) => b && typeof b === "object" && b.type === "tool-call").length;
+	} else if (type === "model/selection") {
+		if (typeof data.provider === "string") header.provider = data.provider.slice(0, 64);
+	}
+	return header;
+}
 function clampDensityScale(scale) {
 	if (!Number.isFinite(scale)) return MIN_COMPACTION_DENSITY_SCALE;
 	return Math.min(MAX_COMPACTION_DENSITY_SCALE, Math.max(MIN_COMPACTION_DENSITY_SCALE, scale));
@@ -11156,9 +11233,29 @@ const MOMO_MEMORY_STATIC_GUIDANCE = [
 function momoMemoryGuidanceBlock() {
 	return process.env.MOMO_DATA_DIR?.trim() ? MOMO_MEMORY_STATIC_GUIDANCE : "";
 }
+const LEARNINGS_HOT_STOP_HEADINGS = [
+	"## 历史归档",
+	"## 观察池",
+	"## Archive",
+	"## Archived",
+	"## Observing"
+];
+function extractHotLearnings(raw, maxChars = 1200) {
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+	const kept = [];
+	for (const line of trimmed.split("\n")) {
+		const s = line.trim();
+		if (LEARNINGS_HOT_STOP_HEADINGS.some((h) => s.startsWith(h))) break;
+		kept.push(line);
+	}
+	const active = kept.join("\n").trim();
+	if (!active) return "";
+	return active.length <= maxChars ? active : `${active.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
 /**
 * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
-* Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, optional worker `BRIEFING.md`) and
+* Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, `LEARNINGS.md` active section, optional worker `BRIEFING.md`) and
 * the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
 * `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
 * note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
@@ -11166,7 +11263,7 @@ function momoMemoryGuidanceBlock() {
 function momoMemoryPromptBlock(options = {}) {
 	const dataDir = process.env.MOMO_DATA_DIR?.trim();
 	if (!dataDir) return "";
-	const memDir = existsSync(join(dataDir, "memories")) ? join(dataDir, "memories") : join(dataDir, "hermes/memories");
+	const memDir = existsSync(join(dataDir, "memories")) ? join(dataDir, "memories") : existsSync(join(dataDir, "profile/memories")) ? join(dataDir, "profile/memories") : join(dataDir, "hermes/memories");
 	if (!existsSync(memDir)) return "";
 	const readMd = (rel, maxChars = 3600) => {
 		try {
@@ -11181,8 +11278,10 @@ function momoMemoryPromptBlock(options = {}) {
 	if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`);
 	const memMd = readMd("MEMORY.md", 4e3);
 	if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`);
-	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 1800);
+	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 5e3);
 	if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`);
+	const learningsMd = extractHotLearnings(readMd("LEARNINGS.md", 8e3), 1200);
+	if (learningsMd) sections.push(`### LEARNINGS.md (已验证的偏好、纠偏与高频工作流规则)\n${learningsMd}`);
 	if (options.includeBriefing) {
 		const briefingMd = readMd("BRIEFING.md", 2400);
 		if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`);
@@ -11202,7 +11301,8 @@ function momoMemoryPromptBlock(options = {}) {
 						"MEMORY.MD",
 						"USER.MD",
 						"BRIEFING.MD",
-						"PROACTIVE_PREFERENCES.MD"
+						"PROACTIVE_PREFERENCES.MD",
+						"LEARNINGS.MD"
 					].includes(entry.name.toUpperCase())) continue;
 					let mtimeMs = 0;
 					try {
@@ -11250,6 +11350,7 @@ var Sessions = class {
 	ctx;
 	pendingMasterId;
 	masterDeliveries = 0;
+	masterCompactionFailures = 0;
 	/** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
 	constructor(host) {
 		this.host = host;
@@ -11277,6 +11378,11 @@ var Sessions = class {
 			if (!agent || !binding || binding.subagent) return;
 			this.retryHealth.observe(agent.id, event);
 			this.updateModelHealth();
+			if (agent.id === this.host.masterId && event.type === "turn/end") {
+				const reason = event.data?.reason;
+				const kind = typeof reason?.kind === "string" ? reason.kind.trim() : "";
+				if (kind) this.host.onMasterTurnEnd?.(agent.id, kind);
+			}
 		});
 		ctx.on("agent/created", async ({ agent }) => {
 			await this.decorate(agent);
@@ -11536,6 +11642,85 @@ var Sessions = class {
 	turnError(sessionId) {
 		return sessionId ? this.retryHealth.turnError(sessionId) : void 0;
 	}
+	/** Returns `sessionId`'s latest terminal turn reason and consecutive `max-tokens` streak. */
+	turnSummary(sessionId) {
+		return sessionId ? this.retryHealth.turnSummary(sessionId) : { consecutiveMaxTokensTurns: 0 };
+	}
+	/** Resets tracked master-session compaction failure counters after a rotation. */
+	resetMasterHealth() {
+		this.masterCompactionFailures = 0;
+	}
+	/** Returns privacy-safe runtime telemetry for the main Orchestrator session (zero message contents). */
+	masterTelemetry(sessionId, stat) {
+		const agent = this.ctx.agents.get(sessionId);
+		const inbox = agent?.inbox;
+		const inboxPending = (inbox?.nextTurn?.length ?? 0) + (inbox?.nextStep?.length ?? 0);
+		const summary = this.retryHealth.turnSummary(sessionId);
+		let eventCount = stat?.eventCount ?? null;
+		let estimatedTokens = null;
+		let contextWindow = null;
+		let recentEvents = [];
+		if (agent) {
+			const events = agent.session.snapshotEvents();
+			eventCount = Math.max(eventCount ?? 0, events.length);
+			recentEvents = events.map(sanitizeTelemetryEvent).filter((item) => item !== void 0).slice(-12);
+			const requestContext = agent.session.requestContext?.();
+			if (typeof requestContext?.contextWindow === "number" && Number.isFinite(requestContext.contextWindow)) contextWindow = requestContext.contextWindow;
+			const meter = this.ctx.get("tokenMeter");
+			if (meter) try {
+				const measured = meter.measure(agent.session, agent.session.requestHeader());
+				if (typeof measured.totalTokens === "number" && Number.isFinite(measured.totalTokens)) estimatedTokens = Math.round(measured.totalTokens);
+			} catch {}
+		}
+		return {
+			sessionId,
+			status: agent ? agent.status === "running" ? "running" : "idle" : "unloaded",
+			inboxPending,
+			eventCount,
+			sizeBytes: stat?.sizeBytes ?? null,
+			estimatedTokens,
+			contextWindow,
+			lastTurnEndReason: summary.lastTurnEndReason ?? null,
+			consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
+			compactionFailures: this.masterCompactionFailures,
+			recentEvents
+		};
+	}
+	/** Evaluates whether the loaded main Session is already saturated or left in a `max-tokens` loop on startup. */
+	async checkMasterContextHealth(sessionId) {
+		const summary = this.retryHealth.turnSummary(sessionId);
+		const agent = this.ctx.agents.get(sessionId);
+		if (!agent) return {
+			saturated: false,
+			...summary.lastTurnEndReason ? { lastTurnEndReason: summary.lastTurnEndReason } : {},
+			consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns
+		};
+		const header = agent.session.requestHeader();
+		const selection = activeRoleSelection(agent);
+		const provider = selection?.provider ?? header?.config?.provider;
+		const model = selection?.model ?? header?.config?.model;
+		const requestContext = agent.session.requestContext?.();
+		let contextWindow = provider && model && requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
+		if (contextWindow === void 0 && provider && model) {
+			const llm = this.ctx.get("llm");
+			try {
+				contextWindow = (await llm?.resolveModelInfo?.(provider, model))?.context?.contextWindow;
+			} catch {}
+		}
+		let estimatedTokens;
+		const meter = this.ctx.get("tokenMeter");
+		if (meter) try {
+			const measured = meter.measure(agent.session, header);
+			if (typeof measured.totalTokens === "number" && Number.isFinite(measured.totalTokens)) estimatedTokens = Math.round(measured.totalTokens);
+		} catch {}
+		return {
+			saturated: Boolean(typeof contextWindow === "number" && contextWindow > 0 && typeof estimatedTokens === "number" && estimatedTokens >= Math.floor(contextWindow * .85)),
+			...summary.lastTurnEndReason ? { lastTurnEndReason: summary.lastTurnEndReason } : {},
+			consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
+			...estimatedTokens !== void 0 ? { estimatedTokens } : {},
+			...contextWindow !== void 0 ? { contextWindow } : {}
+		};
+	}
 	updateModelHealth() {
 		const retries = this.retryHealth.list();
 		this.host.health.set(retries.length ? {
@@ -11727,9 +11912,12 @@ var Sessions = class {
 			} catch (error) {
 				if (!signal.aborted) {
 					state.consecutiveFailures += 1;
+					this.masterCompactionFailures = state.consecutiveFailures;
+					const nearWindowLimit = Boolean(state.lastContextWindow && state.lastTokens !== void 0 && state.lastTokens >= Math.floor(state.lastContextWindow * .8));
 					const backoffSteps = Math.min(12, ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures);
 					state.backoffUntilStep = state.seenSteps + backoffSteps;
 					this.ctx.logger.warn("dsh-superagent orchestrator context-cap compaction failed: %s; backing off for %d steps", String(error), backoffSteps);
+					this.host.onMasterCompactionFailure?.(state.consecutiveFailures, nearWindowLimit);
 				}
 			}
 			return decision;
@@ -11744,15 +11932,18 @@ var Sessions = class {
 		if (!services) return;
 		const { meter, compaction } = services;
 		const requestContext = agent.session.requestContext?.();
-		let contextWindow = requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
+		let contextWindow = provider && model && requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
 		if (contextWindow === void 0) contextWindow = (await this.ctx.get("llm")?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow;
 		const limits = orchestratorContextCap(contextWindow);
 		if (!limits) return;
 		const { cap, retainTokens } = limits;
 		const measurement = meter.measure(agent.session, header);
+		state.lastContextWindow = contextWindow;
+		state.lastTokens = measurement.totalTokens;
 		if (measurement.totalTokens < cap) {
 			state.retryAtTokens = null;
 			state.consecutiveFailures = 0;
+			this.masterCompactionFailures = 0;
 			state.backoffUntilStep = 0;
 			return;
 		}
@@ -11760,9 +11951,11 @@ var Sessions = class {
 		const sessionView = agent.session;
 		const densityScale = calibrateCompactionDensityScale(sessionView, measurement, estTools);
 		const currentTokens = measurement.baseline?.kind === "usage" && typeof measurement.surfaceDeltaTokens === "number" && Number.isFinite(measurement.surfaceDeltaTokens) && measurement.surfaceDeltaTokens < 0 ? estimateScaledRealTokens(measurement, densityScale, estTools) : measurement.totalTokens;
+		state.lastTokens = currentTokens;
 		if (currentTokens < cap) {
 			state.retryAtTokens = null;
 			state.consecutiveFailures = 0;
+			this.masterCompactionFailures = 0;
 			state.backoffUntilStep = 0;
 			return;
 		}
@@ -11779,6 +11972,7 @@ var Sessions = class {
 		else if (estimatedAfterRealTokens >= cap) state.retryAtTokens = estimatedAfterRealTokens + retainTokens;
 		else state.retryAtTokens = null;
 		state.consecutiveFailures = 0;
+		this.masterCompactionFailures = 0;
 		state.backoffUntilStep = 0;
 	}
 	/**
@@ -11954,9 +12148,16 @@ const DEFAULT_ROTATE_BYTES = 25165824;
 const DEFAULT_ROTATE_EVENTS = 2e4;
 const MIN_ROTATE_BYTES = 2097152;
 const MIN_ROTATE_EVENTS = 500;
+const DEFAULT_AUTO_RECOVERY_COOLDOWN_MS = 6e5;
 const BOARD_MAX_OPEN = 20;
 const BOARD_MAX_RECENT_ENDED = 5;
 const RECENT_ENDED_WINDOW_MS = 864e5;
+function autoRecoveryCooldownMs(env = process.env) {
+	const raw = env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS?.trim();
+	if (!raw || !/^\d+$/.test(raw)) return DEFAULT_AUTO_RECOVERY_COOLDOWN_MS;
+	const value = Number(raw);
+	return Number.isSafeInteger(value) && value >= 0 ? value : DEFAULT_AUTO_RECOVERY_COOLDOWN_MS;
+}
 function rotationThresholds(env = process.env) {
 	const parsePositive = (raw, fallback, floor) => {
 		const trimmed = raw?.trim();
@@ -12057,6 +12258,10 @@ var SessionManager = class {
 	pendingRotation;
 	rotating;
 	rotationCounter = 0;
+	consecutiveMaxTokensTurns = 0;
+	consecutiveCompactionFailures = 0;
+	consecutiveEvalTimeouts = 0;
+	lastAutoRecoveryAt = 0;
 	constructor(host) {
 		this.host = host;
 	}
@@ -12111,6 +12316,73 @@ var SessionManager = class {
 		if (!isOversized(stat, thresholds)) return false;
 		const detail = stat.sizeBytes !== void 0 && stat.sizeBytes >= thresholds.maxBytes ? `startup size ${(stat.sizeBytes / 1048576).toFixed(1)} MiB >= ${(thresholds.maxBytes / 1048576).toFixed(1)} MiB` : `startup events ${stat.eventCount} >= ${thresholds.maxEvents}`;
 		return (await this.rotateMainNow(`automatic startup rotation (${detail})`)).rotated;
+	}
+	/**
+	* Called during Runtime.initialize() AFTER loading the persisted main Session so a session left saturated or
+	* stuck in a `max-tokens` truncation loop on disk self-heals via compaction or rotation before serving new traffic.
+	*/
+	async recoverMainOnStartup() {
+		if (!this.host.checkMasterContextHealth) return false;
+		const currentId = this.host.masterId();
+		let health = await this.host.checkMasterContextHealth(currentId);
+		const truncated = health.lastTurnEndReason === "max-tokens" || health.consecutiveMaxTokensTurns >= 1;
+		if (!truncated && !health.saturated) return false;
+		if (health.saturated && !truncated) try {
+			if ((await this.host.compactMain()).compacted) {
+				health = await this.host.checkMasterContextHealth(currentId);
+				if (!health.saturated) return false;
+			}
+		} catch (error) {
+			this.host.context.logger.warn("dsh-superagent startup main compaction failed: %s", String(error));
+		}
+		const detail = truncated ? `startup last turn ended with max-tokens (streak=${health.consecutiveMaxTokensTurns})` : `startup context saturated (${health.estimatedTokens ?? "?"}/${health.contextWindow ?? "?"} tokens)`;
+		return (await this.rotateMainNow(`automatic recovery: ${detail}`)).rotated;
+	}
+	/** Tracks terminal main-Session turn outcomes to auto-recover from repeated `max-tokens` truncation deadlocks. */
+	observeMasterTurnEnd(sessionId, reasonKind) {
+		if (sessionId !== this.host.masterId() || this.host.closing()) return;
+		if (reasonKind === "max-tokens") {
+			this.consecutiveMaxTokensTurns += 1;
+			if (this.consecutiveMaxTokensTurns >= 2 || this.consecutiveMaxTokensTurns >= 1 && this.consecutiveCompactionFailures >= 2) this.scheduleAutoRecoveryRotation(`repeated max-tokens truncation (streak=${this.consecutiveMaxTokensTurns})`);
+			return;
+		}
+		if (reasonKind === "completed") {
+			this.consecutiveMaxTokensTurns = 0;
+			this.consecutiveEvalTimeouts = 0;
+		}
+	}
+	/** Tracks orchestrator context-cap compaction failures and schedules recovery rotation when pinned near window limits. */
+	observeMasterCompactionFailure(consecutiveFailures, nearWindowLimit) {
+		this.consecutiveCompactionFailures = consecutiveFailures;
+		if (this.host.closing()) return;
+		if (consecutiveFailures >= 3 && nearWindowLimit) this.scheduleAutoRecoveryRotation(`repeated compaction failures near context window (failures=${consecutiveFailures})`);
+	}
+	/** Tracks Engine evaluation decisions so consecutive timeout storms trigger automatic main-Session recovery rotation. */
+	observeDecision(kind, reasonCodes) {
+		if (this.host.closing()) return;
+		if (kind === "unavailable" && reasonCodes.includes("timeout")) {
+			this.consecutiveEvalTimeouts += 1;
+			if (this.consecutiveEvalTimeouts >= 2) this.scheduleAutoRecoveryRotation(`consecutive evaluation timeouts (streak=${this.consecutiveEvalTimeouts})`);
+			return;
+		}
+		if (kind !== "unavailable") this.consecutiveEvalTimeouts = 0;
+	}
+	/** Returns privacy-safe runtime telemetry for the current main Orchestrator session, when supported by the host. */
+	masterTelemetry() {
+		return this.host.masterTelemetry ? this.host.masterTelemetry(this.host.masterId(), this.lastMainStat) : null;
+	}
+	scheduleAutoRecoveryRotation(cause) {
+		const cooldown = autoRecoveryCooldownMs();
+		if (this.lastAutoRecoveryAt > 0 && cooldown > 0 && Date.now() - this.lastAutoRecoveryAt < cooldown) return;
+		const reason = `automatic recovery: ${cause}`;
+		if (!this.pendingRotation) this.host.context.logger.warn("dsh-superagent scheduling main session rotation (%s)", reason);
+		this.pendingRotation = {
+			reason,
+			requestedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			autoRecovery: true
+		};
+		const masterAgent = this.host.context.agents.get(this.host.masterId());
+		if (masterAgent && !isAgentBusy(masterAgent) && !this.host.hasInFlightMasterDelivery()) this.onMainIdle(masterAgent);
 	}
 	async onMainIdle(agent) {
 		const currentId = this.host.masterId();
@@ -12381,7 +12653,14 @@ var SessionManager = class {
 			this.host.setMasterId(nextId);
 			if (oldAgent) this.host.releaseAgent(oldAgent);
 			this.lastMainStat = await this.statSession(nextId);
+			const wasAutoRecovery = Boolean(this.pendingRotation?.autoRecovery || reason.startsWith("automatic recovery:"));
 			this.pendingRotation = void 0;
+			this.consecutiveMaxTokensTurns = 0;
+			this.consecutiveCompactionFailures = 0;
+			this.consecutiveEvalTimeouts = 0;
+			if (wasAutoRecovery) this.lastAutoRecoveryAt = Date.now();
+			this.host.resetMasterHealth?.();
+			this.host.onRotated?.(previousId, nextId, reason);
 			return {
 				rotated: true,
 				previous_session_id: previousId,
@@ -13317,6 +13596,7 @@ var Runtime = class extends Service {
 	disposers = [];
 	releaseLock;
 	closingFlag = false;
+	initializedFlag = false;
 	stopping;
 	sourceDeps;
 	toolHost;
@@ -13408,6 +13688,12 @@ var Runtime = class extends Service {
 				lifetime: this.lifetime,
 				closing: () => this.closing(),
 				sessionBoard: () => this.sessionManager.sessionBoardPrompt(),
+				onMasterTurnEnd: (sessionId, reasonKind) => {
+					this.sessionManager.observeMasterTurnEnd(sessionId, reasonKind);
+				},
+				onMasterCompactionFailure: (failures, nearLimit) => {
+					this.sessionManager.observeMasterCompactionFailure(failures, nearLimit);
+				},
 				environment,
 				tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent)
 			});
@@ -13429,7 +13715,15 @@ var Runtime = class extends Service {
 				releaseAgent: (agent) => sessions.releaseAgent(agent),
 				compactMain: (signal) => sessions.compactMain(signal),
 				modelRetry: (sessionId) => sessions.modelRetry(sessionId),
-				turnError: (sessionId) => sessions.turnError(sessionId)
+				turnError: (sessionId) => sessions.turnError(sessionId),
+				masterTelemetry: (sessionId, stat) => sessions.masterTelemetry(sessionId, stat),
+				checkMasterContextHealth: (sessionId) => sessions.checkMasterContextHealth(sessionId),
+				resetMasterHealth: () => sessions.resetMasterHealth(),
+				onRotated: () => {
+					if (!runtime.initializedFlag || runtime.closing()) return;
+					runtime.engine.requeueInFlightEvals();
+					runtime.passes.request();
+				}
 			});
 			const policyChanged = (from, to, effects) => {
 				this.engine.policyChanged(from, to, effects);
@@ -13509,6 +13803,11 @@ var Runtime = class extends Service {
 					if (ended && setup.configured() && setup.deployment.repository) {
 						const request = store.triggers.get(ended.origin.triggerId)?.text ?? "";
 						for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message);
+					}
+					if (event.type === "decision.recorded") {
+						const decision = store.decisions.get(event.data.decisionId);
+						const codes = decision ? decision.reason.flatMap((item) => "code" in item && typeof item.code === "string" ? [item.code] : []) : [];
+						this.sessionManager.observeDecision(event.data.kind, codes);
 					}
 				}
 			});
@@ -13668,8 +13967,14 @@ var Runtime = class extends Service {
 		this.sessions.install();
 		this.sessionManager.install();
 		this.executor.install();
-		if (await this.sessionManager.rotateMainIfOversizedOnStartup()) this.engine.requeueInFlightEvals();
-		else await this.sessions.ensure(this.masterId, this.machine.stateDir, "dsh-superagent orchestrator", "orchestrator");
+		let rotated = await this.sessionManager.rotateMainIfOversizedOnStartup();
+		if (rotated) this.engine.requeueInFlightEvals();
+		else {
+			await this.sessions.ensure(this.masterId, this.machine.stateDir, "dsh-superagent orchestrator", "orchestrator");
+			rotated = await this.sessionManager.recoverMainOnStartup();
+			if (rotated) this.engine.requeueInFlightEvals();
+		}
+		this.initializedFlag = true;
 		for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => {});
 		if (this.closing()) return;
 		this.executor.resume();
@@ -13708,6 +14013,7 @@ var Runtime = class extends Service {
 			get feishuProblem() {
 				return setup.feishuProblem;
 			},
+			masterSession: () => runtime.sessionManager.masterTelemetry(),
 			configured: () => setup.configured(),
 			links: () => runtime.links(),
 			ticketEnvironment: (ticket) => runtime.ticketEnvironment(ticket),

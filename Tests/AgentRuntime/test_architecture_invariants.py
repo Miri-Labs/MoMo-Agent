@@ -79,6 +79,77 @@ final class Bridge {
         self.assertTrue(INV._has_swift_call_site(invoked, "acquireAudioSessionLease"))
         self.assertFalse(INV._has_swift_call_site(invoked, "releaseAudioSessionLease"))
 
+    def test_agent_runtime_test_runner_guard_is_falsifiable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "Tests/Support").mkdir(parents=True)
+            (root / "Tests/AgentRuntime").mkdir(parents=True)
+            (root / "Tests/AgentRuntime/test_download_progress.py").write_text("", encoding="utf-8")
+            (root / "Tests/AgentRuntime/test_superagent_runtime.py").write_text("", encoding="utf-8")
+
+            good_ci = (
+                "steps:\n"
+                "  - run: python3 -m pip install --quiet aiohttp mcp==2.3.0 psutil\n"
+                "  - run: python3 -B Tests/Support/run-agent-runtime-tests.py\n"
+                "  - run: pnpm --dir Vendor/SuperAgent test\n"
+            )
+            good_runner = (
+                "from pathlib import Path\n"
+                "NON_CI_TEST_FILES = {'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}\n"
+                "REQUIRED_TEST_MODULES = ('aiohttp', 'mcp', 'psutil')\n"
+                "def discover_core_test_files(root):\n"
+                "    return tuple(sorted(p.name for p in (root / 'Tests/AgentRuntime').glob('test_*.py')))\n"
+                "CORE_TEST_FILES = discover_core_test_files(Path('.'))\n"
+            )
+            (root / ".github/workflows/ci.yml").write_text(good_ci, encoding="utf-8")
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(good_runner, encoding="utf-8")
+            # Positive control: compliant auto-discovery runner passes cleanly
+            self.assertEqual(INV._find_agent_runtime_test_runner_violations(root), [])
+
+            # Mutation 1: hardcoded manual CORE_TEST_FILES tuple must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner.replace(
+                    "CORE_TEST_FILES = discover_core_test_files(Path('.'))",
+                    "CORE_TEST_FILES = ('Tests/AgentRuntime/test_superagent_runtime.py',)",
+                ),
+                encoding="utf-8",
+            )
+            v1 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("hardcoded list" in msg for msg in v1), v1)
+
+            # Mutation 2: stale NON_CI_TEST_FILES entry & empty justification must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner.replace(
+                    "{'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}",
+                    "{'Tests/AgentRuntime/test_deleted_ghost.py': ''}",
+                ),
+                encoding="utf-8",
+            )
+            v2 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("stale NON_CI_TEST_FILES" in msg for msg in v2), v2)
+            self.assertTrue(any("non-empty justification" in msg for msg in v2), v2)
+
+            # Mutation 3: excluding a critical suite must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner.replace(
+                    "{'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}",
+                    "{'Tests/AgentRuntime/test_superagent_runtime.py': 'too slow'}",
+                ),
+                encoding="utf-8",
+            )
+            v3 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("critical suite" in msg for msg in v3), v3)
+
+            # Mutation 4: CI missing a declared REQUIRED_TEST_MODULES dependency must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(good_runner, encoding="utf-8")
+            (root / ".github/workflows/ci.yml").write_text(
+                good_ci.replace("mcp==2.3.0 ", ""),
+                encoding="utf-8",
+            )
+            v4 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("missing required AgentRuntime test module 'mcp'" in msg for msg in v4), v4)
+
     def test_uncached_per_request_sqlite_ddl_sweep_catches_direct_and_delegated_ddl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             macapp = Path(tmp)
@@ -237,6 +308,74 @@ def build(self, workspace):
 """
         self.assertTrue(INV._find_unsafe_add_dir_violations(buggy, "backends/agy/x.py"))
         self.assertEqual(INV._find_unsafe_add_dir_violations(clean, "backends/agy/x.py"), [])
+
+    def test_chat_feedback_ast_and_js_invariants_are_falsifiable(self) -> None:
+        # 1. Hot-injected Python assignment check rejects comments and requires actual literal membership.
+        comment_only = '# hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\nhot_injected = {"USER.md"}\n'
+        self.assertEqual(INV._ast_extract_assigned_string_set(comment_only, "hot_injected"), {"USER.md"})
+        valid_py = 'hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}\n'
+        self.assertEqual(
+            INV._ast_extract_assigned_string_set(valid_py, "hot_injected"),
+            {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"},
+        )
+
+        # 2. JS/TS momoMemoryPromptBlock check handles TS object params and rejects commented-out readMd calls.
+        buggy_js = """
+        // readMd('LEARNINGS.md', 8000)
+        export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {}): string {
+            const a = readMd('USER.md', 2400);
+            // const b = readMd('LEARNINGS.md', 8000);
+            if (['USER.MD'].includes(entry.name.toUpperCase())) return '';
+        }
+        """
+        r_bug, e_bug = INV._extract_js_momo_memory_hot_files(buggy_js)
+        self.assertEqual(r_bug, {"USER.md"})
+        self.assertEqual(e_bug, {"USER.MD"})
+
+        # 3. list_learned_preferences AST check survives reordering/length growth and rejects writes.
+        reordered_ok = (
+            "def list_learned_preferences(data_dir):\n"
+            + ("    _pad = 1\n" * 120)
+            + "    conn = _open_conversation_db(data_dir, readonly=True)\n"
+            + "    return conn.execute('SELECT * FROM feedback_learned_rules').fetchall()\n"
+        )
+        self.assertEqual(
+            INV._find_list_learned_preferences_read_only_violations(
+                reordered_ok,
+                "# comment mentioning mark_feedback_distilled is fine\ndef synth(): return 1\n",
+                "from chat_feedback_store import list_learned_preferences\n",
+            ),
+            [],
+        )
+        buggy_rw = (
+            "def list_learned_preferences(data_dir):\n"
+            "    conn = _open_conversation_db(data_dir, readonly=False)\n"
+            "    sync_user_markdown_deletions(data_dir)\n"
+            "    return []\n"
+        )
+        rw_violations = INV._find_list_learned_preferences_read_only_violations(
+            buggy_rw,
+            "def synth(): mark_feedback_distilled('/tmp')\n",
+            "pass\n",
+        )
+        self.assertGreaterEqual(len(rw_violations), 4, rw_violations)
+
+        # 4. android-bridge.js IGNORED_EVENTS parser rejects comment-only mentions.
+        buggy_bridge = """
+        // 'bubbleRegions', 'pressedBubble', 'syncEntryScroll'
+        const IGNORED_EVENTS = new Set(['pressedBubble']);
+        """
+        ev_bug, plat_bug = INV._extract_js_ignored_events(buggy_bridge)
+        self.assertEqual(ev_bug, {"pressedBubble"})
+        self.assertFalse(plat_bug)
+
+        ok_bridge = """
+        document.documentElement.dataset.platform = 'android';
+        const IGNORED_EVENTS = new Set(['bubbleRegions', 'pressedBubble', 'syncEntryScroll']);
+        """
+        ev_ok, plat_ok = INV._extract_js_ignored_events(ok_bridge)
+        self.assertEqual(ev_ok, {"bubbleRegions", "pressedBubble", "syncEntryScroll"})
+        self.assertTrue(plat_ok)
 
     def test_playback_dsp_safety_guard_is_falsifiable_across_mutations(self) -> None:
         good_renderer = """
@@ -730,6 +869,237 @@ jobs:
         )
         self.assertEqual(len(v_bash_fallback), 1, v_bash_fallback)
         self.assertIn("bash -n", v_bash_fallback[0])
+
+    def test_agy_chat_router_isolation_guard_is_falsifiable(self) -> None:
+        gw_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/gateway.py").read_text(encoding="utf-8")
+        pol_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/policies.py").read_text(encoding="utf-8")
+        mcp_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py").read_text(encoding="utf-8")
+
+        # Real codebase passes cleanly.
+        self.assertEqual(INV._find_agy_chat_router_isolation_violations(gw_src, pol_src, mcp_src), [])
+
+        # Mutation 1: launching Chat Router with dangerously_skip_permissions=True fails.
+        m1 = gw_src.replace(
+            "self._make_client(router_dir, dangerously_skip_permissions=False)",
+            "self._make_client(router_dir, dangerously_skip_permissions=True)",
+            1,
+        )
+        v1 = INV._find_agy_chat_router_isolation_violations(m1, pol_src, mcp_src)
+        self.assertTrue(any("dangerously_skip_permissions=False" in v for v in v1), v1)
+
+        # Mutation 2: using AllowAllPolicy() inside _dispatch_chat_trigger fails.
+        m2 = gw_src.replace("policy=router_policy,", "policy=AllowAllPolicy(),", 1)
+        v2 = INV._find_agy_chat_router_isolation_violations(m2, pol_src, mcp_src)
+        self.assertTrue(any("AllowAllPolicy" in v for v in v2), v2)
+
+        # Mutation 3: leaking a write or read/network tool into CHAT_ROUTER_MCP_TOOLS fails.
+        m3 = pol_src.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_write_notebook",\n})',
+            1,
+        )
+        v3 = INV._find_agy_chat_router_isolation_violations(gw_src, m3, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3), v3)
+
+        m3b = pol_src.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_web_search",\n})',
+            1,
+        )
+        v3b = INV._find_agy_chat_router_isolation_violations(gw_src, m3b, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3b), v3b)
+
+        # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker or _mcp_attach_chat_worker fails.
+        m4 = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",', 1)
+        v4 = INV._find_agy_chat_router_isolation_violations(m4, pol_src, mcp_src)
+        self.assertTrue(any("_mcp_dispatch_chat_worker" in v and "acknowledgement" in v for v in v4), v4)
+
+        m4b = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",')
+        v4b = INV._find_agy_chat_router_isolation_violations(m4b, pol_src, mcp_src)
+        self.assertTrue(any("_mcp_attach_chat_worker" in v and "acknowledgement" in v for v in v4b), v4b)
+
+        # Mutation 5: passing delivery_cwd inside _run_chat_worker breaks worktree scoping and fails.
+        m5 = gw_src.replace(
+            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        direct_run_id=target_run_id,',
+            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
+            1,
+        )
+        v5 = INV._find_agy_chat_router_isolation_violations(m5, pol_src, mcp_src)
+        self.assertTrue(any("delivery_cwd" in v for v in v5), v5)
+
+        # Mutation 6: removing `if router_only:` conditional scoping in handle_mcp_jsonrpc fails.
+        m6 = mcp_src.replace(
+            "if router_only:\n        allowed_tools = CHAT_ROUTER_MCP_TOOLS",
+            "if False:\n        allowed_tools = CHAT_ROUTER_MCP_TOOLS",
+            1,
+        )
+        v6 = INV._find_agy_chat_router_isolation_violations(gw_src, pol_src, m6)
+        self.assertTrue(any("if router_only:" in v for v in v6), v6)
+
+    def test_proactive_preferences_budget_parity_guard_is_falsifiable(self) -> None:
+        base_sources = """
+LEARNINGS_HOT_MAX_CHARS = 1200
+PROACTIVE_PREFERENCES_HOT_MAX_CHARS = 5000
+"""
+        base_store = """
+from chat_feedback_sources import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+def _upsert_rule_in_markdown_detailed(data_dir):
+    if target == "LEARNINGS.md":
+        _enforce_hot_section_budget(body, max_chars=LEARNINGS_HOT_MAX_CHARS, allow_archive=True)
+    else:
+        _enforce_hot_section_budget(body, max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS, allow_archive=False)
+"""
+        base_agy = """
+class AgyGateway:
+    def _read_memory_snapshot_parts(self):
+        from chat_feedback import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+        core_specs = (
+            ("USER.md", 4000, False),
+            ("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False),
+            ("LEARNINGS.md", LEARNINGS_HOT_MAX_CHARS, True),
+        )
+        return core_specs
+"""
+        base_sa_ts = """
+const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 5000)
+"""
+        base_sa_js = """
+const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 5e3);
+"""
+        base_life_pulse = """
+from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+def _read_proactive_preferences(data_dir):
+    return text[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]
+"""
+        base_memory_review = """
+from chat_feedback_sources import LEARNINGS_HOT_MAX_CHARS, PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+DREAM_INSTRUCTION = f"`LEARNINGS.md` 活跃段控在 {LEARNINGS_HOT_MAX_CHARS} 字内、`PROACTIVE_PREFERENCES.md` 控在 {PROACTIVE_PREFERENCES_HOT_MAX_CHARS} 字内。"
+"""
+        base_morning_briefing = """
+from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS
+
+def load_brief(prefs_file):
+    proactive_prefs = prefs_file.read_text(encoding="utf-8").strip()[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]
+    return proactive_prefs
+"""
+        self.assertEqual(
+            INV._find_proactive_preferences_budget_violations(
+                base_sources,
+                base_store,
+                base_agy,
+                sa_sessions_ts=base_sa_ts,
+                sa_index_js=base_sa_js,
+                life_pulse_py=base_life_pulse,
+                memory_review_py=base_memory_review,
+                morning_briefing_py=base_morning_briefing,
+            ),
+            [],
+        )
+
+        # Mutation 1: constant drifts back to 1800
+        v_const = INV._find_proactive_preferences_budget_violations(
+            base_sources.replace("5000", "1800"),
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertGreaterEqual(len(v_const), 1, v_const)
+        self.assertIn("5000", v_const[0])
+
+        # Mutation 2: store hardcodes max_chars=1800 instead of shared constant
+        v_store = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store.replace("max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS", "max_chars=1800"),
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertGreaterEqual(len(v_store), 1, v_store)
+
+        # Mutation 3: gateway hardcodes literal 5000 instead of shared constant
+        v_agy = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy.replace(
+                '("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False)',
+                '("PROACTIVE_PREFERENCES.md", 5000, False)',
+            ),
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertEqual(len(v_agy), 1, v_agy)
+        self.assertIn("PROACTIVE_PREFERENCES_HOT_MAX_CHARS", v_agy[0])
+
+        # Mutation 4: SuperAgent sessions.ts / lib/index.js drifts back to 1800
+        v_sa = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts.replace("5000", "1800"),
+            sa_index_js=base_sa_js.replace("5e3", "1800"),
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertEqual(len(v_sa), 2, v_sa)
+
+        # Mutation 5: life_pulse.py regresses to hardcoded text[:3000]
+        v_lp = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse.replace("PROACTIVE_PREFERENCES_HOT_MAX_CHARS", "3000").replace(
+                "from chat_feedback_sources import 3000",
+                "from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS",
+            ),
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertGreaterEqual(len(v_lp), 1, v_lp)
+        self.assertIn("life_pulse.py", v_lp[0])
+
+        # Mutation 6: memory_review.py DREAM_INSTRUCTION drifts back to 1800 字内
+        v_mr = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py='DREAM_INSTRUCTION = "`PROACTIVE_PREFERENCES.md` 控在 1800 字内。"\n',
+            morning_briefing_py=base_morning_briefing,
+        )
+        self.assertEqual(len(v_mr), 1, v_mr)
+        self.assertIn("memory_review.py", v_mr[0])
+
+        # Mutation 7: morning_briefing.py regresses to hardcoded [:1200]
+        v_mb = INV._find_proactive_preferences_budget_violations(
+            base_sources,
+            base_store,
+            base_agy,
+            sa_sessions_ts=base_sa_ts,
+            sa_index_js=base_sa_js,
+            life_pulse_py=base_life_pulse,
+            memory_review_py=base_memory_review,
+            morning_briefing_py=base_morning_briefing.replace("[:PROACTIVE_PREFERENCES_HOT_MAX_CHARS]", "[:1200]"),
+        )
+        self.assertEqual(len(v_mb), 1, v_mb)
+        self.assertIn("morning_briefing.py", v_mb[0])
 
 
 if __name__ == "__main__":

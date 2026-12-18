@@ -39,6 +39,7 @@
 		167F0ADBDB800D7F45028741 /* TimelineDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E936551795FF2C6637C957E7 /* TimelineDetailView.swift */; };
 		181BFC91122F1F96BB137220 /* TailnetLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B789574C95F3264A4D2D8F8 /* TailnetLogin.swift */; };
 		186A99D0A58132FE892345AC /* ChatRendererView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7842E2DCC6348BA6F7CE499D /* ChatRendererView.swift */; };
+		F1A2B3C4D5E6000100000002 /* LearnedPreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C4D5E6000100000001 /* LearnedPreferencesView.swift */; };
 		18A83DB2BB9B768000532AD9 /* MoMoAgentWatchWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 2EFA9B6C55AC7D5D08FF37D7 /* MoMoAgentWatchWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		198218B450AC0A0B0C6A307C /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 3CF5692F6F27404160A370B6 /* InfoPlist.xcstrings */; };
 		1AF8BAFB389907E17A3264A4 /* RecordingDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC5309D44377EF2C454DE66 /* RecordingDetailView.swift */; };
@@ -54,6 +55,7 @@
 		21467AC560A64BE482BCE400 /* DesktopCompanionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BB43E74E5348DF5339AFA00 /* DesktopCompanionController.swift */; };
 		21948208EA0608217B6F1DB1 /* PlaybackPCMReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEDF461E79AB3941C2618DB8 /* PlaybackPCMReader.swift */; };
 		228312BAD974998C731712AA /* ChatRendererView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7842E2DCC6348BA6F7CE499D /* ChatRendererView.swift */; };
+		F1A2B3C4D5E6000100000003 /* LearnedPreferencesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C4D5E6000100000001 /* LearnedPreferencesView.swift */; };
 		24FC81F957815916537BFC90 /* AgentDesktopDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 322FE2C94C3FEDFC361A7254 /* AgentDesktopDriver.swift */; };
 		25662632574A03E89E5F7EFF /* ControlInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4F0CD832C0F480FDDB640BE /* ControlInbox.swift */; };
 		25B1E10AA34770B4129F3C5F /* TimelineModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 036F26E1E1B622C98210E99B /* TimelineModel.swift */; };
@@ -296,6 +298,7 @@
 		EABF5F671545F1CEDE86B91F /* LICENSE in CopyFiles */ = {isa = PBXBuildFile; fileRef = 3F92B010B8A72EB272D48CA7 /* LICENSE */; };
 		EADBEE75AF400D9BDB48E699 /* LICENSE in CopyFiles */ = {isa = PBXBuildFile; fileRef = 3F92B010B8A72EB272D48CA7 /* LICENSE */; };
 		EC6AEE1FDEC4F6AD9F71472C /* StorageVerification.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C35A8591646EB7905F0D45B /* StorageVerification.swift */; };
+		ED024AE3F29268D31DB1C2B6 /* WatchFaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4DF38885A8189E67965756C /* WatchFaceView.swift */; };
 		ED2E6553AFA0A4C2AD9AD1E8 /* WatchContinuitySession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B1629728B70CE1229167BB1 /* WatchContinuitySession.swift */; };
 		EE7D0BDF5CEEEDF9780C3928 /* MoMoAgentClient in Frameworks */ = {isa = PBXBuildFile; productRef = B3FA4D4B6905AEA78046725A /* MoMoAgentClient */; };
 		EFE294DB5A5E488B6EA19AEA /* DesktopConnectors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D8D1BE3694C5AC5EA7E233D /* DesktopConnectors.swift */; };
@@ -572,6 +575,7 @@
 		752CB1F8A3916ECB4DAD1034 /* PhoneRemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRemoteView.swift; sourceTree = "<group>"; };
 		75420E43C0116B3E258CFD9F /* SelectedWatchStatusIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelectedWatchStatusIntegrationTests.swift; sourceTree = "<group>"; };
 		7842E2DCC6348BA6F7CE499D /* ChatRendererView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatRendererView.swift; sourceTree = "<group>"; };
+		F1A2B3C4D5E6000100000001 /* LearnedPreferencesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LearnedPreferencesView.swift; sourceTree = "<group>"; };
 		793058DF09CB0BFB46FE92CD /* WatchWidgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchWidgetStore.swift; sourceTree = "<group>"; };
 		79F1A26531D461B52602AC31 /* ModelQuotaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelQuotaView.swift; sourceTree = "<group>"; };
 		79FDAB5C178766B6F42F74BC /* MarkdownReadingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownReadingView.swift; sourceTree = "<group>"; };
@@ -654,6 +658,7 @@
 		C298B358D159E5FA8BBDF040 /* AlarmKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AlarmKit.framework; path = System/Library/Frameworks/AlarmKit.framework; sourceTree = SDKROOT; };
 		C344DF43B4B8063BA06BE00D /* GmailSetup */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GmailSetup; path = Apps/iPhoneApp/Resources/GmailSetup; sourceTree = SOURCE_ROOT; };
 		C3EC6738F46C706323D53A34 /* DesktopCompanionMenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCompanionMenuBar.swift; sourceTree = "<group>"; };
+		C4DF38885A8189E67965756C /* WatchFaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchFaceView.swift; sourceTree = "<group>"; };
 		C5E97442DC75D4E234496564 /* MoMoAgentWeb */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MoMoAgentWeb; path = Packages/MoMoAgentWeb; sourceTree = SOURCE_ROOT; };
 		C6D23E9F50104FDD271C4F7D /* TimelineShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineShareView.swift; sourceTree = "<group>"; };
 		C98B51AE7FD3BD1350A07D85 /* ChatVoiceInputView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatVoiceInputView.swift; sourceTree = "<group>"; };
@@ -933,6 +938,7 @@
 				6749DF51A905689DB16C0F7B /* ComposerSurface.swift */,
 				8A6915C7CB4BEA7DADB21178 /* DiagnosticsUploadView.swift */,
 				6518E8581723EEA1C342129C /* InterestReadingViews.swift */,
+				F1A2B3C4D5E6000100000001 /* LearnedPreferencesView.swift */,
 				EE7FFAC058F21C32ED98BE66 /* LifeIllustrationJourney.swift */,
 				D338BBBB6CB4B72817BAAF1B /* LifeIllustrationJourneyMapView.swift */,
 				5E26E68F699B59FCBE358499 /* LifeIllustrationMapSurface.swift */,
@@ -1262,6 +1268,7 @@
 			isa = PBXGroup;
 			children = (
 				6939B27AD0C7DC123856DBFE /* CaptureView.swift */,
+				C4DF38885A8189E67965756C /* WatchFaceView.swift */,
 			);
 			path = Capture;
 			sourceTree = "<group>";
@@ -1951,6 +1958,7 @@
 				6C6692B834EAB1C2F88C17ED /* ChatReadingPosition.swift in Sources */,
 				4B0754CE27FB3B4251BBFE37 /* ChatRenderSnapshot.swift in Sources */,
 				186A99D0A58132FE892345AC /* ChatRendererView.swift in Sources */,
+				F1A2B3C4D5E6000100000002 /* LearnedPreferencesView.swift in Sources */,
 				1474DD59E810250724FAE18C /* ChatVoiceInput.swift in Sources */,
 				34C0F6D2834C486AA75C65FA /* ChatVoiceInputView.swift in Sources */,
 				76CB49B79C6B785D6B6BF426 /* ClientControls.swift in Sources */,
@@ -2058,6 +2066,7 @@
 				465FF4CD2001C163A94C8B77 /* ChatReadingPosition.swift in Sources */,
 				482E3E5B6B45A611D61141FC /* ChatRenderSnapshot.swift in Sources */,
 				228312BAD974998C731712AA /* ChatRendererView.swift in Sources */,
+				F1A2B3C4D5E6000100000003 /* LearnedPreferencesView.swift in Sources */,
 				FF2CB1AB48BA4ED07B471D1F /* ClientControls.swift in Sources */,
 				32065BE6BDDF041BBF8EFBFF /* ClientPageSurface.swift in Sources */,
 				A55BCAD92B5F30A71E79B4C5 /* ClientTypography.swift in Sources */,
@@ -2138,6 +2147,7 @@
 				26F79964C84F3DCC60CAA22D /* WatchAudioSession.swift in Sources */,
 				AAD6B05332753D37413A9E14 /* WatchComposition.swift in Sources */,
 				ED2E6553AFA0A4C2AD9AD1E8 /* WatchContinuitySession.swift in Sources */,
+				ED024AE3F29268D31DB1C2B6 /* WatchFaceView.swift in Sources */,
 				F48982030358E2E9EB242F0D /* WatchRuntime.swift in Sources */,
 				99EE5FBAE30FD5EA75BA0C38 /* WatchWidgetPublisher.swift in Sources */,
 				05FCF249AD64E76B1CB2AAA1 /* WatchWidgetStore.swift in Sources */,

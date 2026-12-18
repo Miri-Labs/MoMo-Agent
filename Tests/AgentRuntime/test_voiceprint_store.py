@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / "Apps/MacApp/Access"))
 
 from context_server import ContextService
 from context_store import ContextStore
-from mac_audio_pipeline import MacAudioPipeline
+from audio_pipeline import AudioPipeline as MacAudioPipeline
 from rtc_transport import permitted_route
 import speaker_proposals
 from voiceprint_store import (

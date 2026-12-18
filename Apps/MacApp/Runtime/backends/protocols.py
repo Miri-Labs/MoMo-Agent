@@ -11,6 +11,10 @@ from typing import Any, Protocol, runtime_checkable
 class ModelSetupError(Exception):
     """Actionable user-facing error raised during subscription model setup, login, or probe."""
 
+    def __init__(self, message: str, *, issue_kind: str | None = None) -> None:
+        super().__init__(message)
+        self.issue_kind = issue_kind
+
 
 @dataclass(frozen=True)
 class BackendCapabilities:

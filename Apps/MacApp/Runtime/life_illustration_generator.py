@@ -21,7 +21,7 @@ for _candidate in (
 
 from momo_agent import credentials_directory, profile_directory
 from provider_notice import background_provider_request, check_stream_failure, require_background_provider
-from superagent_runtime import resolve_superagent_llm
+from superagent_runtime import hermes_home_scope, resolve_superagent_llm
 
 SCENE_POLICY = '''为 MoMo Agent 的生活插画提炼真实场景，只输出两行中文内容，不输出 Markdown 或指令。
 SUMMARY: 20–54 字纪实小记，结合可靠停留地点与此时段转录，直接说清做了什么，保留讨论、尝试、计划和未完成的区别。
@@ -239,9 +239,7 @@ class CodexIllustrationGenerator:
             from model_setup import catalog, load_config, resolve_credentials
             config = load_config(self.data)
             model_cfg = (config.get('model') or {}) if isinstance(config, dict) else {}
-            old_profile = os.environ.get('HERMES_HOME')
-            os.environ['HERMES_HOME'] = str(credentials_directory(self.data))
-            try:
+            with hermes_home_scope(self.data):
                 model_id = str(model_cfg.get('default') or '').strip()
                 creds = resolve_credentials('codex', model_id or 'gpt-5.4')
                 api_key = str(creds.get('api_key') or '').strip()
@@ -257,11 +255,6 @@ class CodexIllustrationGenerator:
                     'base_url': base_url,
                     'env': {'MOMO_LLM_API_KEY': api_key},
                 }
-            finally:
-                if old_profile is None:
-                    os.environ.pop('HERMES_HOME', None)
-                else:
-                    os.environ['HERMES_HOME'] = old_profile
 
     def client(self, llm):
         from openai import OpenAI

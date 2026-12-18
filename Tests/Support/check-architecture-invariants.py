@@ -1088,6 +1088,521 @@ def _find_runtime_momo_choices_flat_regex_violations(runtime_root: Path) -> list
     return violations
 
 
+def _strip_js_comments(source: str) -> str:
+    """Strip JS/TS `//` and `/* ... */` comments outside string literals while preserving strings."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                if source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ast_extract_assigned_string_set(
+    source: str,
+    var_name: str,
+    *,
+    func_name: str | None = None,
+) -> set[str]:
+    """Extract string literals assigned to `var_name` (supports sets/lists/tuples and tuple-of-tuples)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    scopes: list[ast.AST] = []
+    if func_name is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+                scopes.append(node)
+    else:
+        scopes.append(tree)
+
+    def _collect(expr: ast.AST) -> set[str]:
+        found: set[str] = set()
+        if isinstance(expr, (ast.Set, ast.List, ast.Tuple)):
+            for elt in expr.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    found.add(elt.value)
+                elif isinstance(elt, ast.Tuple) and elt.elts:
+                    first = elt.elts[0]
+                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                        found.add(first.value)
+        elif isinstance(expr, ast.Call):
+            _, cname = _ast_call_name(expr)
+            if cname in ("set", "frozenset", "tuple", "list") and expr.args:
+                found.update(_collect(expr.args[0]))
+        return found
+
+    result: set[str] = set()
+    for scope in scopes:
+        for node in ast.walk(scope):
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+                    result.update(_collect(node.value))
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == var_name and node.value is not None:
+                    result.update(_collect(node.value))
+    return result
+
+
+def _extract_js_momo_memory_hot_files(source: str) -> tuple[set[str], set[str]]:
+    """Extract `(read_md_files, vault_excluded_upper)` from `momoMemoryPromptBlock` ignoring comments."""
+    m_fn = re.search(r"\bfunction\s+momoMemoryPromptBlock\s*\(", source)
+    if not m_fn:
+        return set(), set()
+    # Skip balanced parameter list `(options: { ... } = {})` so TypeScript object types don't fool `{` matching.
+    i = m_fn.end() - 1
+    n = len(source)
+    depth = 0
+    while i < n:
+        ch = source[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                i += 1
+                break
+        i += 1
+    brace_idx = source.find("{", i)
+    if brace_idx == -1:
+        return set(), set()
+    extracted = _extract_brace_block(source, brace_idx)
+    if not extracted:
+        return set(), set()
+    body = _strip_js_comments(extracted[0])
+    read_files = {
+        m.group(2)
+        for m in re.finditer(r"""\breadMd\s*\(\s*(['"])([^'"]+\.md)\1""", body)
+    }
+    excluded_upper: set[str] = set()
+    m_excl = re.search(
+        r"""\[([^\]]+)\]\s*\.\s*includes\s*\(\s*entry\.name\.toUpperCase\s*\(\s*\)\s*\)""",
+        body,
+        re.DOTALL,
+    )
+    if m_excl:
+        excluded_upper.update(
+            m.group(2).upper()
+            for m in re.finditer(r"""(['"])([^'"]+\.md)\1""", m_excl.group(1), re.IGNORECASE)
+        )
+    return read_files, excluded_upper
+
+
+def _find_list_learned_preferences_read_only_violations(
+    store_source: str,
+    daily_review_source: str,
+    facade_source: str | None = None,
+) -> list[str]:
+    """AST-verify `list_learned_preferences` is strictly read-only and Dream never calls `mark_feedback_distilled`."""
+    violations: list[str] = []
+    forbidden_calls = frozenset({
+        "sync_user_markdown_deletions",
+        "archive_stale_rules",
+        "run_idle_maintenance",
+        "mark_feedback_distilled",
+        "_upsert_rule_in_markdown",
+        "_upsert_rule_in_markdown_detailed",
+        "_remove_rule_from_markdown",
+        "executescript",
+    })
+    write_sql_re = re.compile(r"^\s*(?:INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|REPLACE)\b", re.IGNORECASE)
+
+    try:
+        store_tree = ast.parse(store_source)
+    except SyntaxError as exc:
+        return [f"chat_feedback_store.py syntax error: {exc}"]
+
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for node in ast.walk(store_tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "list_learned_preferences":
+            fn_node = node
+            break
+    if fn_node is None:
+        violations.append("Missing def list_learned_preferences(...) in chat_feedback_store.py")
+    else:
+        saw_open_db = False
+        for sub in ast.walk(fn_node):
+            if not isinstance(sub, ast.Call):
+                continue
+            _, cname = _ast_call_name(sub)
+            if cname in forbidden_calls:
+                violations.append(f"list_learned_preferences() must not call write helper {cname}()")
+            if cname == "_open_conversation_db":
+                saw_open_db = True
+                ro_kw = next((kw for kw in sub.keywords if kw.arg == "readonly"), None)
+                if ro_kw is None or not (isinstance(ro_kw.value, ast.Constant) and ro_kw.value.value is True):
+                    violations.append("list_learned_preferences() must open conversation DB strictly with readonly=True")
+            if cname == "execute" and sub.args:
+                arg0 = sub.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and write_sql_re.match(arg0.value):
+                    violations.append("list_learned_preferences() must not execute write SQL statements")
+        if not saw_open_db:
+            violations.append("list_learned_preferences() must open conversation DB via _open_conversation_db(..., readonly=True)")
+
+    try:
+        daily_tree = ast.parse(daily_review_source)
+        for sub in ast.walk(daily_tree):
+            if isinstance(sub, ast.Call):
+                _, cname = _ast_call_name(sub)
+                if cname == "mark_feedback_distilled":
+                    violations.append("daily_review.py must not call mark_feedback_distilled() (single-writer FeedbackConsolidator)")
+                    break
+    except SyntaxError as exc:
+        violations.append(f"daily_review.py syntax error: {exc}")
+
+    if facade_source is not None:
+        try:
+            facade_tree = ast.parse(facade_source)
+            reexported = False
+            for node in ast.walk(facade_tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "chat_feedback_store":
+                    if any(alias.name == "list_learned_preferences" for alias in node.names):
+                        reexported = True
+                        break
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "list_learned_preferences":
+                    reexported = True
+                    break
+            if not reexported:
+                violations.append("chat_feedback.py must re-export list_learned_preferences from chat_feedback_store")
+        except SyntaxError as exc:
+            violations.append(f"chat_feedback.py syntax error: {exc}")
+    return violations
+
+
+def _parse_js_int_literal(raw: str) -> int | None:
+    token = raw.strip().replace("_", "")
+    if not token:
+        return None
+    if not re.fullmatch(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", token):
+        return None
+    try:
+        val = float(token)
+    except ValueError:
+        return None
+    if not val.is_integer():
+        return None
+    return int(val)
+
+
+def _find_proactive_preferences_budget_violations(
+    sources_py: str,
+    store_py: str,
+    agy_gw_py: str,
+    sa_sessions_ts: str | None = None,
+    sa_index_js: str | None = None,
+    life_pulse_py: str | None = None,
+    memory_review_py: str | None = None,
+    morning_briefing_py: str | None = None,
+) -> list[str]:
+    """AST/code-verify PROACTIVE_PREFERENCES.md read/write/prompt hot budgets align on PROACTIVE_PREFERENCES_HOT_MAX_CHARS == 5000."""
+    expected_budget = 5000
+    violations: list[str] = []
+
+    try:
+        src_tree = ast.parse(sources_py, filename="chat_feedback_sources.py")
+    except SyntaxError as exc:
+        return [f"chat_feedback_sources.py syntax error: {exc}"]
+    budget_val: int | None = None
+    for node in src_tree.body:
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for t in node.targets):
+                budget_val = _eval_int_ast(node.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS"
+            and node.value is not None
+        ):
+            budget_val = _eval_int_ast(node.value)
+    if budget_val != expected_budget:
+        violations.append(
+            f"chat_feedback_sources.py: PROACTIVE_PREFERENCES_HOT_MAX_CHARS must be {expected_budget}, got {budget_val!r}"
+        )
+
+    try:
+        store_tree = ast.parse(store_py, filename="chat_feedback_store.py")
+    except SyntaxError as exc:
+        violations.append(f"chat_feedback_store.py syntax error: {exc}")
+        store_tree = None
+    if store_tree is not None:
+        imported_const = any(
+            isinstance(n, ast.ImportFrom)
+            and n.module == "chat_feedback_sources"
+            and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+            for n in ast.walk(store_tree)
+        )
+        if not imported_const:
+            violations.append(
+                "chat_feedback_store.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback_sources"
+            )
+        upsert_fn = _find_func_ast(store_tree, "_upsert_rule_in_markdown_detailed")
+        if upsert_fn is None:
+            violations.append("chat_feedback_store.py: missing _upsert_rule_in_markdown_detailed")
+        else:
+            uses_shared_const = False
+            for sub in ast.walk(upsert_fn):
+                if not isinstance(sub, ast.Call):
+                    continue
+                _, cname = _ast_call_name(sub)
+                if cname != "_enforce_hot_section_budget":
+                    continue
+                max_kw = next((kw.value for kw in sub.keywords if kw.arg == "max_chars"), None)
+                if isinstance(max_kw, ast.Name) and max_kw.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS":
+                    uses_shared_const = True
+                elif max_kw is not None and _eval_int_ast(max_kw) is not None:
+                    violations.append(
+                        f"chat_feedback_store.py: _enforce_hot_section_budget must not hardcode integer max_chars={_eval_int_ast(max_kw)}"
+                    )
+            if not uses_shared_const:
+                violations.append(
+                    "chat_feedback_store.py: _upsert_rule_in_markdown_detailed must pass max_chars=PROACTIVE_PREFERENCES_HOT_MAX_CHARS to _enforce_hot_section_budget"
+                )
+
+    try:
+        agy_tree = ast.parse(agy_gw_py, filename="backends/agy/gateway.py")
+    except SyntaxError as exc:
+        violations.append(f"backends/agy/gateway.py syntax error: {exc}")
+        agy_tree = None
+    if agy_tree is not None:
+        snap_fn = None
+        for node in ast.walk(agy_tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_read_memory_snapshot_parts":
+                snap_fn = node
+                break
+        if snap_fn is None:
+            violations.append("backends/agy/gateway.py: missing _read_memory_snapshot_parts")
+        else:
+            agy_imported = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module in ("chat_feedback", "chat_feedback_sources")
+                and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+                for n in ast.walk(agy_tree)
+            )
+            if not agy_imported:
+                violations.append(
+                    "backends/agy/gateway.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback"
+                )
+            matched_pref_spec = False
+            for sub in ast.walk(snap_fn):
+                if isinstance(sub, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "core_specs" for t in sub.targets
+                ):
+                    if isinstance(sub.value, (ast.Tuple, ast.List)):
+                        for elt in sub.value.elts:
+                            if (
+                                isinstance(elt, ast.Tuple)
+                                and len(elt.elts) >= 2
+                                and isinstance(elt.elts[0], ast.Constant)
+                                and elt.elts[0].value == "PROACTIVE_PREFERENCES.md"
+                            ):
+                                matched_pref_spec = True
+                                budget_expr = elt.elts[1]
+                                if not (
+                                    isinstance(budget_expr, ast.Name)
+                                    and budget_expr.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS"
+                                ):
+                                    violations.append(
+                                        "backends/agy/gateway.py: core_specs PROACTIVE_PREFERENCES.md budget must reference PROACTIVE_PREFERENCES_HOT_MAX_CHARS (5000), not a separate literal"
+                                    )
+            if not matched_pref_spec:
+                violations.append(
+                    "backends/agy/gateway.py: core_specs missing PROACTIVE_PREFERENCES.md entry in _read_memory_snapshot_parts"
+                )
+
+    for label, js_src in (
+        ("Vendor/SuperAgent/src/app/sessions.ts", sa_sessions_ts),
+        ("Vendor/SuperAgent/lib/index.js", sa_index_js),
+    ):
+        if js_src is None:
+            continue
+        cleaned = _strip_js_comments(js_src)
+        matches = list(
+            re.finditer(
+                r"""\breadMd\s*\(\s*['"]PROACTIVE_PREFERENCES\.md['"]\s*,\s*([^)]+)\)""",
+                cleaned,
+            )
+        )
+        if not matches:
+            violations.append(
+                f"{label}: missing readMd('PROACTIVE_PREFERENCES.md', {expected_budget}) call"
+            )
+        else:
+            for m in matches:
+                parsed_num = _parse_js_int_literal(m.group(1))
+                if parsed_num != expected_budget:
+                    violations.append(
+                        f"{label}: readMd('PROACTIVE_PREFERENCES.md', ...) budget must be {expected_budget}, got {m.group(1).strip()!r}"
+                    )
+
+    if life_pulse_py is not None:
+        try:
+            lp_tree = ast.parse(life_pulse_py, filename="life_pulse.py")
+        except SyntaxError as exc:
+            violations.append(f"life_pulse.py syntax error: {exc}")
+            lp_tree = None
+        if lp_tree is not None:
+            lp_imported = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module in ("chat_feedback", "chat_feedback_sources")
+                and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+                for n in ast.walk(lp_tree)
+            )
+            if not lp_imported:
+                violations.append(
+                    "life_pulse.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback_sources"
+                )
+            read_fn = _find_func_ast(lp_tree, "_read_proactive_preferences")
+            if read_fn is None:
+                violations.append("life_pulse.py: missing _read_proactive_preferences")
+            else:
+                uses_shared_slice = False
+                for sub in ast.walk(read_fn):
+                    if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Slice):
+                        upper = sub.slice.upper
+                        if isinstance(upper, ast.Name) and upper.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS":
+                            uses_shared_slice = True
+                        elif upper is not None and _eval_int_ast(upper) is not None:
+                            violations.append(
+                                f"life_pulse.py: _read_proactive_preferences must not hardcode slice [: {_eval_int_ast(upper)}]"
+                            )
+                if not uses_shared_slice:
+                    violations.append(
+                        "life_pulse.py: _read_proactive_preferences must slice using PROACTIVE_PREFERENCES_HOT_MAX_CHARS (5000)"
+                    )
+
+    if memory_review_py is not None:
+        try:
+            mr_tree = ast.parse(memory_review_py, filename="memory_review.py")
+        except SyntaxError as exc:
+            violations.append(f"memory_review.py syntax error: {exc}")
+            mr_tree = None
+        if mr_tree is not None:
+            dream_val: ast.AST | None = None
+            for node in mr_tree.body:
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "DREAM_INSTRUCTION" for t in node.targets
+                ):
+                    dream_val = node.value
+                elif (
+                    isinstance(node, ast.AnnAssign)
+                    and isinstance(node.target, ast.Name)
+                    and node.target.id == "DREAM_INSTRUCTION"
+                    and node.value is not None
+                ):
+                    dream_val = node.value
+            if dream_val is None:
+                violations.append("memory_review.py: missing DREAM_INSTRUCTION")
+            else:
+                rendered = ""
+                if isinstance(dream_val, ast.Constant) and isinstance(dream_val.value, str):
+                    rendered = dream_val.value
+                elif isinstance(dream_val, ast.JoinedStr):
+                    parts: list[str] = []
+                    for part in dream_val.values:
+                        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                            parts.append(part.value)
+                        elif isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name):
+                            if part.value.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS":
+                                parts.append(str(expected_budget if budget_val is None else budget_val))
+                            elif part.value.id == "LEARNINGS_HOT_MAX_CHARS":
+                                parts.append("1200")
+                            else:
+                                parts.append(f"{{{part.value.id}}}")
+                    rendered = "".join(parts)
+                m_dream = re.search(r"PROACTIVE_PREFERENCES\.md[^。\n]{0,16}?(\d+)\s*字内", rendered)
+                if m_dream is None:
+                    violations.append(
+                        f"memory_review.py: DREAM_INSTRUCTION must state PROACTIVE_PREFERENCES.md {expected_budget} 字内 budget"
+                    )
+                elif int(m_dream.group(1)) != expected_budget:
+                    violations.append(
+                        f"memory_review.py: DREAM_INSTRUCTION PROACTIVE_PREFERENCES.md budget must be {expected_budget}, got {m_dream.group(1)}"
+                    )
+
+    if morning_briefing_py is not None:
+        try:
+            mb_tree = ast.parse(morning_briefing_py, filename="morning_briefing.py")
+        except SyntaxError as exc:
+            violations.append(f"morning_briefing.py syntax error: {exc}")
+            mb_tree = None
+        if mb_tree is not None:
+            mb_imported = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module in ("chat_feedback", "chat_feedback_sources")
+                and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+                for n in ast.walk(mb_tree)
+            )
+            if not mb_imported:
+                violations.append(
+                    "morning_briefing.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback_sources"
+                )
+            matched_assign = False
+            for sub in ast.walk(mb_tree):
+                if isinstance(sub, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "proactive_prefs" for t in sub.targets
+                ):
+                    if isinstance(sub.value, ast.Subscript) and isinstance(sub.value.slice, ast.Slice):
+                        matched_assign = True
+                        upper = sub.value.slice.upper
+                        if not (isinstance(upper, ast.Name) and upper.id == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS"):
+                            violations.append(
+                                "morning_briefing.py: proactive_prefs slice must use PROACTIVE_PREFERENCES_HOT_MAX_CHARS (5000), not a hardcoded literal"
+                            )
+            if not matched_assign:
+                violations.append(
+                    "morning_briefing.py: missing proactive_prefs slice referencing PROACTIVE_PREFERENCES_HOT_MAX_CHARS"
+                )
+
+    return violations
+
+
+def _extract_js_ignored_events(source: str) -> tuple[set[str], bool]:
+    """Parse `IGNORED_EVENTS = new Set([...])` members and android platform marker from `android-bridge.js`."""
+    cleaned = _strip_js_comments(source)
+    m_set = re.search(
+        r"\bIGNORED_EVENTS\s*=\s*new\s+Set\s*\(\s*\[([^\]]*)\]\s*\)",
+        cleaned,
+        re.DOTALL,
+    )
+    events: set[str] = set()
+    if m_set:
+        events = {
+            m.group(2)
+            for m in re.finditer(r"""(['"])([^'"]+)\1""", m_set.group(1))
+        }
+    has_platform = re.search(
+        r"""dataset\.platform\s*=\s*(['"])android\1""",
+        cleaned,
+    ) is not None
+    return events, has_platform
+
+
 def check(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
@@ -1133,6 +1648,150 @@ def _walk_without_nested_stmts(node: ast.AST):
         if isinstance(child, ast.stmt):
             continue
         yield from _walk_without_nested_stmts(child)
+
+
+def _find_agy_chat_router_isolation_violations(
+    gateway_src: str,
+    policies_src: str,
+    mcp_bridge_src: str,
+) -> list[str]:
+    """AST-based check enforcing AGY's two-tier Chat Router + concurrent Chat Worker isolation."""
+    violations: list[str] = []
+    try:
+        gw_ast = ast.parse(gateway_src, filename="gateway.py")
+        pol_ast = ast.parse(policies_src, filename="policies.py")
+        mcp_ast = ast.parse(mcp_bridge_src, filename="mcp_bridge.py")
+    except SyntaxError as exc:
+        return [f"AGY chat router isolation syntax error: {exc}"]
+
+    # 1. policies.py: CHAT_ROUTER_MCP_TOOLS must exist and stay strictly disjoint from all execution/read/write/Dream tools.
+    router_tools_val: set[str] | None = None
+    non_router_tools_val: set[str] = set()
+    _non_router_sets = {
+        "MOMO_MCP_WRITE_TOOLS",
+        "MOMO_MCP_READONLY_TOOLS",
+        "MOMO_MCP_NETWORK_READ_TOOLS",
+        "DREAM_MCP_READ_TOOLS",
+    }
+    for node in pol_ast.body:
+        target_name = None
+        value_node = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        if target_name in ({"CHAT_ROUTER_MCP_TOOLS"} | _non_router_sets) and isinstance(value_node, ast.Call):
+            extracted: set[str] = set()
+            for arg in value_node.args:
+                if isinstance(arg, (ast.Set, ast.List, ast.Tuple)):
+                    for elt in arg.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            extracted.add(elt.value)
+            if target_name == "CHAT_ROUTER_MCP_TOOLS":
+                router_tools_val = extracted
+            else:
+                non_router_tools_val |= extracted
+    if not router_tools_val or not {"momo_dispatch_worker", "momo_attach_worker", "momo_manage_worker"}.issubset(router_tools_val):
+        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must declare momo_dispatch_worker, momo_attach_worker, and momo_manage_worker")
+    elif router_tools_val & non_router_tools_val:
+        violations.append("backends/agy/policies.py: CHAT_ROUTER_MCP_TOOLS must remain strictly disjoint from read/write/network/Dream tools")
+
+    # 2. gateway.py: warm Chat Router client must disable --dangerously-skip-permissions.
+    fn_warm_chat = _find_func_ast(gw_ast, "_ensure_warm_chat_client", class_name="AgyGateway")
+    if fn_warm_chat is None or not _ast_has_call(
+        fn_warm_chat,
+        "_make_client",
+        required_keywords={"dangerously_skip_permissions": False},
+        attr_only=True,
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _ensure_warm_chat_client must launch Chat Router with dangerously_skip_permissions=False"
+        )
+
+    # 3. gateway.py: _dispatch_chat_trigger must enforce McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS) and router_only MCP scope (never AllowAllPolicy).
+    fn_dispatch_chat = _find_func_ast(gw_ast, "_dispatch_chat_trigger", class_name="AgyGateway")
+    if (
+        fn_dispatch_chat is None
+        or not _ast_has_call(fn_dispatch_chat, "McpOnlyPolicy")
+        or not _ast_references_ident(fn_dispatch_chat, "CHAT_ROUTER_MCP_TOOLS")
+        or not _ast_has_call(fn_dispatch_chat, "_mcp_servers", required_keywords={"router_only": True}, attr_only=True)
+        or _ast_has_call(fn_dispatch_chat, "AllowAllPolicy")
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _dispatch_chat_trigger must scope Chat Router with McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS) and _mcp_servers(router_only=True), never AllowAllPolicy()"
+        )
+
+    # 4. gateway.py: both _mcp_dispatch_chat_worker and _mcp_attach_chat_worker must emit immediate 'acknowledgement'.
+    def _has_ack_deliver_call(fn_node: ast.AST | None) -> bool:
+        if fn_node is None:
+            return False
+        for node in ast.walk(fn_node):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "_deliver_outbound"
+                and node.args
+                and isinstance(node.args[0], ast.Dict)
+            ):
+                for k, v in zip(node.args[0].keys, node.args[0].values):
+                    if (
+                        isinstance(k, ast.Constant)
+                        and k.value == "kind"
+                        and isinstance(v, ast.Constant)
+                        and v.value == "acknowledgement"
+                    ):
+                        return True
+        return False
+
+    fn_mcp_dispatch = _find_func_ast(gw_ast, "_mcp_dispatch_chat_worker", class_name="AgyGateway")
+    fn_mcp_attach = _find_func_ast(gw_ast, "_mcp_attach_chat_worker", class_name="AgyGateway")
+    if (
+        fn_mcp_dispatch is None
+        or not _has_ack_deliver_call(fn_mcp_dispatch)
+        or not _ast_has_call(fn_mcp_dispatch, "_run_chat_worker", attr_only=True)
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _mcp_dispatch_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound and spawn _run_chat_worker"
+        )
+    if fn_mcp_attach is None or not _has_ack_deliver_call(fn_mcp_attach):
+        violations.append(
+            "backends/agy/gateway.py: _mcp_attach_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound"
+        )
+
+    # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem and worktree-scoped deliverable resolution.
+    fn_chat_worker = _find_func_ast(gw_ast, "_run_chat_worker", class_name="AgyGateway")
+    if (
+        fn_chat_worker is None
+        or not _ast_references_ident(fn_chat_worker, "_chat_worker_sem")
+        or not _ast_has_call(fn_chat_worker, "_deliver_outbound", attr_only=True)
+        or _ast_has_call(fn_chat_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
+    ):
+        violations.append(
+            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound without delivery_cwd (preserving isolated worktree scoping)"
+        )
+
+    # 6. mcp_bridge.py: handle_mcp_jsonrpc must conditionally gate CHAT_ROUTER_MCP_TOOLS and router dispatch behind `if router_only:`.
+    fn_handle_mcp = _find_func_ast(mcp_ast, "handle_mcp_jsonrpc")
+    has_router_scope_branch = False
+    has_router_dispatch_branch = False
+    if fn_handle_mcp is not None:
+        for node in ast.walk(fn_handle_mcp):
+            if isinstance(node, ast.If) and _ast_references_ident(node.test, "router_only"):
+                body_block = ast.Module(body=node.body, type_ignores=[])
+                if _ast_references_ident(body_block, "CHAT_ROUTER_MCP_TOOLS") and _ast_references_ident(
+                    body_block, "CHAT_ROUTER_MCP_TOOL_SPECS"
+                ):
+                    has_router_scope_branch = True
+                if _ast_has_call(body_block, "_execute_router_mcp_tool", attr_only=True):
+                    has_router_dispatch_branch = True
+    if not has_router_scope_branch or not has_router_dispatch_branch:
+        violations.append(
+            "backends/agy/mcp_bridge.py: handle_mcp_jsonrpc must conditionally scope CHAT_ROUTER_MCP_TOOLS and _execute_router_mcp_tool behind `if router_only:`"
+        )
+
+    return violations
 
 
 def _find_unsafe_add_dir_violations(source: str, rel: str) -> list[str]:
@@ -1372,6 +2031,56 @@ def _ast_references_ident(node: ast.AST, ident: str) -> bool:
         or (isinstance(sub, ast.Attribute) and sub.attr == ident)
         for sub in ast.walk(node)
     )
+
+
+def _ast_mapping_has_true_flag(node: ast.AST, key: str) -> bool:
+    """Return True if AST node is a dict literal or dict(...) call assigning key=True."""
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if (
+                isinstance(k, ast.Constant)
+                and k.value == key
+                and isinstance(v, ast.Constant)
+                and v.value is True
+            ):
+                return True
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        for kw in node.keywords:
+            if kw.arg == key and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                return True
+    return False
+
+
+def _ast_module_var_has_true_flag(tree: ast.Module, var_name: str, key: str) -> bool:
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == var_name:
+                    if _ast_mapping_has_true_flag(node.value, key):
+                        return True
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == var_name and node.value is not None:
+            if _ast_mapping_has_true_flag(node.value, key):
+                return True
+    return False
+
+
+def _ast_method_features_has_true_flag(tree: ast.Module, class_name: str, method_name: str, key: str) -> bool:
+    for node in tree.body:
+        if not (isinstance(node, ast.ClassDef) and node.name == class_name):
+            continue
+        for item in node.body:
+            if not (isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name):
+                continue
+            for sub in ast.walk(item):
+                if isinstance(sub, ast.Assign):
+                    if any(isinstance(t, ast.Name) and t.id == "features" for t in sub.targets):
+                        if _ast_mapping_has_true_flag(sub.value, key):
+                            return True
+                elif isinstance(sub, ast.Dict):
+                    for k, v in zip(sub.keys, sub.values):
+                        if isinstance(k, ast.Constant) and k.value == "features" and _ast_mapping_has_true_flag(v, key):
+                            return True
+    return False
 
 
 def _find_core_memory_mcp_schema_violations(source: str) -> list[str]:
@@ -1765,6 +2474,127 @@ def _find_lossy_float_timestamp_cursor_violations(source: str, rel_path: str) ->
     return violations
 
 
+def _find_agent_runtime_test_runner_violations(root: Path) -> list[str]:
+    """Ensure AgentRuntime tests stay auto-discovered in CI with justified, live opt-outs."""
+    violations: list[str] = []
+    runner_rel = "Tests/Support/run-agent-runtime-tests.py"
+    ci_rel = ".github/workflows/ci.yml"
+    runner_path = root / runner_rel
+    ci_path = root / ci_rel
+    if not runner_path.is_file():
+        return [f"{runner_rel}: missing AgentRuntime test runner"]
+    if not ci_path.is_file():
+        return [f"{ci_rel}: missing CI workflow"]
+
+    runner_src = runner_path.read_text(encoding="utf-8", errors="ignore")
+    ci_yml = ci_path.read_text(encoding="utf-8", errors="ignore")
+    if runner_rel not in ci_yml:
+        violations.append(f"{ci_rel}: must invoke {runner_rel}")
+    if "pnpm --dir Vendor/SuperAgent test" not in ci_yml:
+        violations.append(f"{ci_rel}: must run pnpm --dir Vendor/SuperAgent test")
+
+    try:
+        tree = ast.parse(runner_src, filename=runner_rel)
+    except SyntaxError as exc:
+        return [f"{runner_rel}: syntax error ({exc})"]
+
+    discover_fn: ast.FunctionDef | None = None
+    core_assign_node: ast.AST | None = None
+    non_ci_node: ast.AST | None = None
+    required_mods_node: ast.AST | None = None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "discover_core_test_files":
+            discover_fn = stmt
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.target.id == "CORE_TEST_FILES":
+                core_assign_node = stmt.value
+            elif stmt.target.id == "NON_CI_TEST_FILES":
+                non_ci_node = stmt.value
+            elif stmt.target.id == "REQUIRED_TEST_MODULES":
+                required_mods_node = stmt.value
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    if target.id == "CORE_TEST_FILES":
+                        core_assign_node = stmt.value
+                    elif target.id == "NON_CI_TEST_FILES":
+                        non_ci_node = stmt.value
+                    elif target.id == "REQUIRED_TEST_MODULES":
+                        required_mods_node = stmt.value
+
+    has_glob_discovery = False
+    if discover_fn is not None:
+        for node in ast.walk(discover_fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "glob"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "test_*.py"
+            ):
+                has_glob_discovery = True
+                break
+    if not has_glob_discovery:
+        violations.append(
+            f"{runner_rel}: discover_core_test_files() must auto-discover Tests/AgentRuntime/test_*.py via .glob('test_*.py')"
+        )
+    if isinstance(core_assign_node, (ast.Tuple, ast.List)):
+        violations.append(
+            f"{runner_rel}: CORE_TEST_FILES must use discover_core_test_files(), not a manual hardcoded list"
+        )
+
+    excluded_keys: set[str] = set()
+    if not isinstance(non_ci_node, ast.Dict):
+        violations.append(f"{runner_rel}: NON_CI_TEST_FILES must be a dict mapping repo-relative test path -> justification")
+    else:
+        for key_node, val_node in zip(non_ci_node.keys, non_ci_node.values):
+            if not isinstance(key_node, ast.Constant) or not isinstance(key_node.value, str):
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES keys must be string paths")
+                continue
+            rel = key_node.value
+            excluded_keys.add(rel)
+            if not rel.startswith("Tests/AgentRuntime/test_") or not rel.endswith(".py"):
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{rel}' must match Tests/AgentRuntime/test_*.py")
+            elif not (root / rel).is_file():
+                violations.append(f"{runner_rel}: stale NON_CI_TEST_FILES entry '{rel}' does not exist on disk")
+            if not isinstance(val_node, ast.Constant) or not isinstance(val_node.value, str) or not val_node.value.strip():
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{rel}' must include a non-empty justification")
+
+    for required_suite in (
+        "Tests/AgentRuntime/test_superagent_runtime.py",
+        "Tests/AgentRuntime/test_architecture_invariants.py",
+        "Tests/AgentRuntime/test_situational_context.py",
+        "Tests/AgentRuntime/test_runtime.py",
+    ):
+        if required_suite in excluded_keys:
+            violations.append(f"{runner_rel}: critical suite '{required_suite}' must not be excluded in NON_CI_TEST_FILES")
+
+    if isinstance(required_mods_node, (ast.Tuple, ast.List)):
+        required_mods = [
+            elt.value for elt in required_mods_node.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+        ]
+        pip_pkgs: set[str] = set()
+        for line in ci_yml.splitlines():
+            if "pip install" in line:
+                after = line.split("pip install", 1)[1]
+                for token in after.split():
+                    if token.startswith("-"):
+                        continue
+                    base = re.split(r"[<>=!~\[]", token, maxsplit=1)[0].strip().lower()
+                    if base:
+                        pip_pkgs.add(base)
+        for mod in required_mods:
+            if mod.lower() not in pip_pkgs:
+                violations.append(
+                    f"{ci_rel}: pip install step is missing required AgentRuntime test module '{mod}' declared in {runner_rel}"
+                )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -1795,15 +2625,15 @@ def main() -> int:
           "voiceprint_store.py: init_voiceprint_schema must cache schema-ready DB paths")
 
     # 3. No per-chunk os.fsync inside normal batch/single ingestion hot path
-    pipe = read("Apps/MacApp/Context/mac_audio_pipeline.py")
+    pipe = read("Apps/MacApp/Context/audio_pipeline.py")
     for fn_name in ("def ingest_audio_chunk(", "def ingest_audio_chunks_batch("):
         idx = pipe.find(fn_name)
-        check(idx != -1, f"mac_audio_pipeline.py: missing {fn_name}")
+        check(idx != -1, f"audio_pipeline.py: missing {fn_name}")
         if idx != -1:
             next_def = pipe.find("\n    def ", idx + len(fn_name))
             body = pipe[idx : next_def if next_def != -1 else len(pipe)]
             check("os.fsync(" not in body,
-                  f"mac_audio_pipeline.py: {fn_name} must not call os.fsync() on normal ingestion hot path")
+                  f"audio_pipeline.py: {fn_name} must not call os.fsync() on normal ingestion hot path")
 
     # 4. Idempotency-Key on idempotent audio/speech POST endpoints + bounded status timeouts
     speech_client = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SpeechBackendClient.swift")
@@ -2208,6 +3038,82 @@ def main() -> int:
     page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
     check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
           "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
+    viewport_start = page_surface.find("struct PhoneHeaderViewport")
+    viewport_src = page_surface[viewport_start:] if viewport_start != -1 else ""
+    drawing_idx = viewport_src.find("drawingMinY = value")
+    ignores_idx = viewport_src.find(".ignoresSafeArea(.container, edges: .top)")
+    check(drawing_idx != -1 and ignores_idx != -1 and drawing_idx < ignores_idx,
+          "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE .ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0")
+
+    provider_quota = read("Apps/MacApp/Runtime/provider_quota.py")
+    codex_reader_src = _extract_python_function(provider_quota, "_read_codex_oauth_credentials") or ""
+    codex_reader_tree = ast.parse(codex_reader_src) if codex_reader_src else None
+    codex_reader_literals = (
+        {
+            node.value
+            for node in ast.walk(codex_reader_tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and not (
+                isinstance(codex_reader_tree.body[0], ast.FunctionDef)
+                and codex_reader_tree.body[0].body
+                and isinstance(codex_reader_tree.body[0].body[0], ast.Expr)
+                and codex_reader_tree.body[0].body[0].value is node
+            )
+        }
+        if codex_reader_tree is not None and codex_reader_tree.body
+        else set()
+    )
+    codex_reader_names = (
+        {
+            node.id for node in ast.walk(codex_reader_tree) if isinstance(node, ast.Name)
+        } | {
+            node.attr for node in ast.walk(codex_reader_tree) if isinstance(node, ast.Attribute)
+        }
+        if codex_reader_tree is not None
+        else set()
+    )
+    check(
+        bool(codex_reader_src)
+        and "CODEX_HOME" not in codex_reader_literals
+        and ".codex" not in codex_reader_literals
+        and "get_codex_auth_status" not in codex_reader_names
+        and "suppress" not in codex_reader_names
+        and "auth.json" in codex_reader_literals,
+        "provider_quota.py: _read_codex_oauth_credentials must read MoMo's auth.json strictly read-only without CODEX_HOME/.codex fallback, disk-mutating get_codex_auth_status, or blanket suppress",
+    )
+
+    desktop_model = read("Apps/MacApp/Desktop/DesktopModel.swift")
+    desktop_conn = read("Apps/MacApp/Desktop/DesktopModelConnection.swift")
+    desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
+    desktop_conn_funcs = {name: body for name, _, body in _extract_swift_functions(desktop_conn)}
+    refresh_quota_body = desktop_conn_funcs.get("refreshModelQuota", "")
+    apply_account_body = desktop_conn_funcs.get("applyModelAccount", "")
+    provider_didset_match = re.search(
+        r"var\s+modelProvider\s*=\s*DesktopModelProvider\.codex\s*\{([\s\S]*?)\n    \}",
+        _strip_swift_comments_and_strings(desktop_model),
+    )
+    provider_didset_body = provider_didset_match.group(1) if provider_didset_match else ""
+    check(
+        "private(set) var activeModel: DesktopSavedModelSelection?" in desktop_model
+        and bool(provider_didset_body)
+        and "modelQuota" not in provider_didset_body
+        and "lifeIllustrations" not in provider_didset_body,
+        "DesktopModel.swift: committed activeModel must stay decoupled from draft modelProvider (modelProvider.didSet must never wipe modelQuota or lifeIllustrations)",
+    )
+    check(
+        bool(refresh_quota_body)
+        and "activeModel" in refresh_quota_body
+        and "modelProvider" not in refresh_quota_body
+        and "activeModelProvider" in apply_account_body,
+        "DesktopModelConnection.swift: refreshModelQuota and applyModelAccount global quota/illustration updates must anchor strictly to activeModel, never unsaved draft modelProvider",
+    )
+    desktop_views_clean = _strip_swift_comments_and_strings(desktop_views)
+    check(
+        "model.activeModel != nil" in desktop_views_clean
+        and "model.activeModelProvider == .agy" in desktop_views_clean
+        and "model.modelProvider == .agy" not in desktop_views_clean,
+        "DesktopViews.swift: Settings quota card and Antigravity capability sections must read committed activeModel/activeModelProvider instead of draft modelProvider",
+    )
 
     # 18. Context-pack per-section budgeting & full-window connector retention
     ir_py = read("Apps/MacApp/Context/interest_reading.py")
@@ -2235,12 +3141,8 @@ def main() -> int:
           and "def _is_non_retryable_orchestrator_error(" in gateway_py
           and "_orchestrator_error_matches_run(" in gateway_py,
           "superagent_gateway.py: must fast-fail active chat_runs on matching non-retryable orchestratorError instead of 240s idle retry")
-    ci_yml = read(".github/workflows/ci.yml")
-    runner_py = read("Tests/Support/run-agent-runtime-tests.py")
-    check("Tests/Support/run-agent-runtime-tests.py" in ci_yml
-          and "test_superagent_runtime.py" in runner_py
-          and "pnpm --dir Vendor/SuperAgent test" in ci_yml,
-          "ci.yml & run-agent-runtime-tests.py: CI must run unified AgentRuntime tests (including superagent_runtime) and Vendor/SuperAgent checks")
+    for violation in _find_agent_runtime_test_runner_violations(ROOT):
+        FAILURES.append(f"AgentRuntime CI runner hygiene: {violation}")
 
     # 20. Cross-source Today visible pulse contract & general Action Disclosure contract
     mb_py = read("Apps/MacApp/Context/morning_briefing.py")
@@ -3123,6 +4025,7 @@ def main() -> int:
         tr_worker_run = _find_func_ast(tr_ast, "run_task", class_name="AgyWorkerRunner")
         os_resolve_model = _find_func_ast(os_ast, "_resolve_model", class_name="AgyOneshotRunner")
         gw_mem_snap = _find_func_ast(gw_ast, "_read_memory_snapshot", class_name="AgyGateway")
+        gw_mem_snap_parts = _find_func_ast(gw_ast, "_read_memory_snapshot_parts", class_name="AgyGateway")
         gw_proactive_ctx = _find_func_ast(gw_ast, "_build_proactive_context_pack_sync", class_name="AgyGateway")
         gw_run_worker = _find_func_ast(gw_ast, "_run_proactive_worker", class_name="AgyGateway")
         gw_get_proactive = _find_func_ast(gw_ast, "handle_get_proactive", class_name="AgyGateway")
@@ -3140,7 +4043,14 @@ def main() -> int:
                 and os_resolve_model is not None
                 and _ast_references_ident(os_resolve_model, "DEFAULT_ONESHOT_MODEL")
                 and gw_mem_snap is not None
-                and _ast_contains_non_docstring_str(gw_mem_snap, "PROACTIVE_PREFERENCES.md")
+                and (
+                    _ast_contains_non_docstring_str(gw_mem_snap, "PROACTIVE_PREFERENCES.md")
+                    or (
+                        _ast_has_call(gw_mem_snap, "_read_memory_snapshot_parts", attr_only=True)
+                        and gw_mem_snap_parts is not None
+                        and _ast_contains_non_docstring_str(gw_mem_snap_parts, "PROACTIVE_PREFERENCES.md")
+                    )
+                )
                 and gw_proactive_ctx is not None
                 and _ast_has_call(gw_proactive_ctx, "_recent_proactive_ticket_summaries", attr_only=True)
                 and _ast_has_call(gw_proactive_ctx, "compute_proactive_engagement_feedback")
@@ -3154,6 +4064,14 @@ def main() -> int:
                 and "_worker_sem" in agy_gateway_src
             ),
             "backends/agy/{triage,gateway,oneshot}.py: AGY must maintain Codex-parity proactive orchestration (DEFAULT_PROACTIVE_RULES, PROACTIVE_PREFERENCES.md, stateful _proactive_session_id, recent_tickets/proactive_feedback/life_context, concurrent _worker_sem, worker ticket worktree deliverable resolution & DSH_SUPERAGENT_MOMO_SOURCE_ID, and fast DEFAULT_ONESHOT_MODEL default)",
+        )
+        agy_mcp_bridge_for_router = read("Apps/MacApp/Runtime/backends/agy/mcp_bridge.py")
+        FAILURES.extend(
+            _find_agy_chat_router_isolation_violations(
+                agy_gateway_src,
+                agy_policies,
+                agy_mcp_bridge_for_router,
+            )
         )
     except SyntaxError as exc:
         FAILURES.append(f"backends/agy/policies.py or acp_client.py: syntax error during AST invariant check: {exc}")
@@ -3829,6 +4747,83 @@ def main() -> int:
         and "Task.detached(priority: .userInitiated)" in speech_host_swift,
         "MoMoMacSpeech / MacSpeechHost: CoreMLBundleManager must split stateLock from per-model load locks, MOSSTranscriber/ReDimNetVoiceEncoder acceleratorMask must be immutable lock-free `let` properties, and MacSpeechHost must refresh status off @MainActor",
     )
+
+    # 52. Chat feedback & preference learning invariants (falsifiable AST & structured checks, §6)
+    chat_feedback_py = read("Apps/MacApp/Context/chat_feedback.py")
+    chat_feedback_sources_py = read("Apps/MacApp/Context/chat_feedback_sources.py")
+    chat_feedback_store_py = read("Apps/MacApp/Context/chat_feedback_store.py")
+    daily_review_py = read("Apps/MacApp/Context/daily_review.py")
+    life_context_py = read("Apps/MacApp/Context/life_context.py")
+    agy_gw_py = read("Apps/MacApp/Runtime/backends/agy/gateway.py")
+    sa_sessions_ts = read("Vendor/SuperAgent/src/app/sessions.ts")
+    sa_index_js = read("Vendor/SuperAgent/lib/index.js")
+    android_conv_store = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt")
+    android_bridge_js = read("Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js")
+
+    hot_files = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}
+    hot_files_upper = {f.upper() for f in hot_files}
+    life_hot = _ast_extract_assigned_string_set(life_context_py, "hot_injected")
+    agy_core_specs = _ast_extract_assigned_string_set(agy_gw_py, "core_specs", func_name="_read_memory_snapshot_parts")
+    agy_ordered_names = _ast_extract_assigned_string_set(agy_gw_py, "ordered_names", func_name="_read_memory_snapshot_parts")
+    sa_ts_read, sa_ts_excl = _extract_js_momo_memory_hot_files(sa_sessions_ts)
+    sa_js_read, sa_js_excl = _extract_js_momo_memory_hot_files(sa_index_js)
+    check(
+        hot_files.issubset(life_hot)
+        and hot_files.issubset(agy_core_specs)
+        and hot_files.issubset(agy_ordered_names)
+        and hot_files.issubset(sa_ts_read)
+        and hot_files_upper.issubset(sa_ts_excl)
+        and hot_files.issubset(sa_js_read)
+        and hot_files_upper.issubset(sa_js_excl),
+        "Hot-injected core memory file list (USER.md, MEMORY.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md) must remain aligned in AST/code across life_context.py, agy/gateway.py, and Vendor/SuperAgent/{src/app/sessions.ts,lib/index.js}",
+    )
+    for violation in _find_list_learned_preferences_read_only_violations(
+        chat_feedback_store_py,
+        daily_review_py,
+        chat_feedback_py,
+    ):
+        FAILURES.append(f"Learned preferences read-only / single-writer invariant: {violation}")
+    life_pulse_py = read("Apps/MacApp/Context/life_pulse.py")
+    memory_review_py = read("Apps/MacApp/Context/memory_review.py")
+    morning_briefing_py = read("Apps/MacApp/Context/morning_briefing.py")
+    for violation in _find_proactive_preferences_budget_violations(
+        chat_feedback_sources_py,
+        chat_feedback_store_py,
+        agy_gw_py,
+        sa_sessions_ts=sa_sessions_ts,
+        sa_index_js=sa_index_js,
+        life_pulse_py=life_pulse_py,
+        memory_review_py=memory_review_py,
+        morning_briefing_py=morning_briefing_py,
+    ):
+        FAILURES.append(f"PROACTIVE_PREFERENCES.md budget parity: {violation}")
+
+    ignored_bridge_events, has_android_platform = _extract_js_ignored_events(android_bridge_js)
+    check(
+        "coerceInputValues = true" in android_agent_api
+        and "coerceInputValues = true" in android_conv_store
+        and has_android_platform
+        and {"bubbleRegions", "pressedBubble", "syncEntryScroll"}.issubset(ignored_bridge_events),
+        "Android client: AgentApi/ConversationStore Json must enable coerceInputValues = true and android-bridge.js must mark data-platform='android' and filter iOS-only bridge events in IGNORED_EVENTS",
+    )
+    for asset_name in ("chat-core.js", "chat.js", "chat.css", "chat-localization.js"):
+        ios_asset = read(f"Apps/iPhoneApp/Features/Assistant/Rendering/Web/{asset_name}")
+        android_asset = read(f"Apps/AndroidApp/app/src/main/assets/chat/{asset_name}")
+        check(
+            ios_asset == android_asset,
+            f"WebView chat asset parity violated: Apps/AndroidApp/app/src/main/assets/chat/{asset_name} drifted from iOS Web/{asset_name}",
+        )
+    try:
+        sa_gw_ast = ast.parse(gateway_py, filename="superagent_gateway.py")
+        agy_gw_ast = ast.parse(agy_gw_py, filename="backends/agy/gateway.py")
+        check(
+            _ast_module_var_has_true_flag(sa_gw_ast, "CAPABILITIES", "chat_feedback")
+            and _ast_method_features_has_true_flag(sa_gw_ast, "SuperAgentGateway", "handle_capabilities", "chat_feedback")
+            and _ast_method_features_has_true_flag(agy_gw_ast, "AgyGateway", "handle_capabilities", "chat_feedback"),
+            "superagent_gateway.py & backends/agy/gateway.py: CAPABILITIES, SuperAgentGateway.handle_capabilities, and AgyGateway.handle_capabilities must all declare chat_feedback=True",
+        )
+    except SyntaxError as exc:
+        FAILURES.append(f"gateway capabilities AST invariant check failed with syntax error: {exc}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

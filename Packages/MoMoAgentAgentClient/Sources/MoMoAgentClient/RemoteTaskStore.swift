@@ -61,6 +61,9 @@ public final class RemoteTaskStore {
     /// supplement restore, voice append, or disk load) so iOS `NativeComposerTextView` never
     /// triggers SwiftUI `updateUIView` loops while the user is typing.
     public private(set) var draftExternalRevision: UInt64 = 0
+    /// Incremented by `prefillDraftAndFocus(_:)` so any active composer host focuses once without
+    /// duplicating view-local focus tokens or `Task.sleep` hacks.
+    public private(set) var composerFocusRevision: UInt64 = 0
     private enum FailureSource { case storage, control, delivery, adoption, discovery, synchronization }
     private var failures: [FailureSource: String] = [:] {
         didSet { syncInteractionFailure() }
@@ -81,6 +84,9 @@ public final class RemoteTaskStore {
     }
     public enum ConnectionState: String, Sendable { case ready, retrying, authenticationRequired, unavailable }
     public private(set) var connectionState: ConnectionState = .ready
+    /// Incremented whenever the live connection transitions into a confirmed ready state
+    /// (including foreground reconnects where `connectionState` stayed `.ready`).
+    public private(set) var connectionReadyRevision: UInt64 = 0
     public private(set) var nextConnectionAttempt: Date?
     @ObservationIgnored public var onAuthenticationRequired: (() -> Void)?
     @ObservationIgnored public var onRunSettled: (() -> Void)?
@@ -121,8 +127,25 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var cachedDisplayMessages: (revision: UInt64, items: [ConversationMessage])?
     @ObservationIgnored private var cachedTaskActivity: (tasksRev: UInt64, displayRev: UInt64, workRev: UInt64, waitingForReply: Bool, hasActiveTask: Bool)?
     public private(set) var sharedRunReplies: [String: RemoteReply] = [:]
+    public private(set) var messageFeedback: [String: String] = [:]
+    public private(set) var choiceStates: [String: ChatChoiceState] = [:]
+    public private(set) var feedbackSyncEpoch: Int = 0
+    @ObservationIgnored public private(set) var feedbackServerTs: Double? = nil
+    public var supportsChatFeedback: Bool {
+        conversation?.capabilities.chatFeedback == true
+    }
+    @ObservationIgnored private var chatFeedbackCapabilityProbed = false
+    @ObservationIgnored private var feedbackRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var feedbackRefreshPending = false
+    @ObservationIgnored private var feedbackMutationCounter: UInt64 = 0
+    @ObservationIgnored private var pendingFeedbackMutations: [String: UInt64] = [:]
+    @ObservationIgnored private var pendingChoiceMutations: [String: UInt64] = [:]
+    @ObservationIgnored private var cachedLearnedPreferences: (value: LearnedPreferencesResponse, fetchedAt: Date)?
+    @ObservationIgnored private var learnedPreferencesGeneration: UInt64 = 0
     public private(set) var backgroundWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
     public private(set) var workOverview: ConversationWorkOverview?
+    public private(set) var scheduledTasks: [ScheduledTask] = []
+    public private(set) var scheduledTasksLoaded = false
     public private(set) var providerNotice: ProviderServiceNotice?
     private var dismissedProviderNoticeIDs: [String] = UserDefaults.standard.stringArray(forKey: "MoMoDismissedProviderNoticeIDs") ?? []
     public var activeProviderNotice: ProviderServiceNotice? {
@@ -803,6 +826,9 @@ public final class RemoteTaskStore {
         var pendingCancellations: [String: Cancellation]? = nil
         var pendingReports: [String: UUID]? = nil
         var recoveredSupplements: Set<String>? = nil
+        var messageFeedback: [String: String]? = nil
+        var choiceStates: [String: ChatChoiceState]? = nil
+        var feedbackServerTs: Double? = nil
     }
 
     public init(file: URL, connection: AgentConnection, client: AgentClient, now: @escaping () -> Date = Date.init) throws {
@@ -973,6 +999,9 @@ public final class RemoteTaskStore {
             snapshotRunsBefore = saved.snapshotRunsBefore
             sharedRuns = resolvedSharedRuns; backgroundWork = resolvedBackgroundWork
             workOverview = saved.workOverview
+            messageFeedback = saved.messageFeedback ?? [:]
+            choiceStates = saved.choiceStates ?? [:]
+            feedbackServerTs = saved.feedbackServerTs
             guard eventCursor.map({ $0 >= 0 }) ?? true else { throw StoreError.invalidJournal }
             if migratedLegacyPrefix { try persist(tasks: tasks, draft: draft) }
             else if compactedOnInit { scheduleCheckpointSave() }
@@ -1168,6 +1197,13 @@ public final class RemoteTaskStore {
         }
         draftSaveWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: workItem)
+    }
+
+    /// Prefill the chat composer draft from another UI surface (e.g. scheduled tasks or Today todos)
+    /// and request composer focus through the single store-owned revision seam.
+    public func prefillDraftAndFocus(_ text: String) {
+        setDraft(text, fromUserTyping: false)
+        composerFocusRevision &+= 1
     }
 
     private func persistDraftInBackground() {
@@ -1399,7 +1435,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil)
+            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil || (self?.chatFeedbackCapabilityProbed == false && self?.conversation?.capabilities.chatFeedback == nil))
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -1674,6 +1710,7 @@ public final class RemoteTaskStore {
                         let previous = messages
                         do { try mergeConversationMessages(page.data, fromHistory: true) }
                         catch { messages = previous; messageCursor = after; throw error }
+                        mergeEmbeddedFeedback(from: page)
                         let saved = persistInBackground()
                         outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, saved)
                         clearPendingNotificationIfSatisfied()
@@ -1739,6 +1776,8 @@ public final class RemoteTaskStore {
         notificationCatchUp?.cancel(); notificationCatchUp = nil; notificationCatchUpID = nil
         retryNotificationAfterRead = false
         snapshotRunHistory?.cancel(); snapshotRunHistory = nil
+        feedbackRefreshTask?.cancel(); feedbackRefreshTask = nil
+        feedbackRefreshPending = false
         isLoadingOlderMessages = false
         warming?.cancel(); warming = nil
         lifetime = UUID()
@@ -1956,6 +1995,7 @@ public final class RemoteTaskStore {
             // Older journals without a server receipt have no reliable unread boundary.
             lastSeenMessageSequence = max(lastSeenMessageSequence ?? found.readThrough ?? messageCursor, visibleReadSeq)
             conversation = found
+            chatFeedbackCapabilityProbed = true
             do { try persist(tasks: tasks, draft: draft) } catch { conversation = nil }
         } catch {
             // Legacy journals remain readable and reconcile their original run identities.
@@ -2000,6 +2040,7 @@ public final class RemoteTaskStore {
                 let known = Set(messages.map(\.id))
                 messages += page.data.filter { !known.contains($0.id) }
                 messages.sort { $0.seq < $1.seq }; messageCursor = page.nextCursor
+                mergeEmbeddedFeedback(from: page)
                 do { try persist(tasks: tasks, draft: draft) }
                 catch { messages = oldMessages; messageCursor = oldCursor; return }
                 if !page.hasMore { initialMessagesSynced = true; break }
@@ -2118,6 +2159,419 @@ public final class RemoteTaskStore {
         let detail = try await client.workDetail(id: id)
         for item in detail.attachments { cachedWorkAttachments[item.id] = item }
         return detail
+    }
+
+    @discardableResult
+    public func setMessageFeedback(messageID: String, reaction: String?, operationID: UUID = UUID()) async -> Bool {
+        let trimmedID = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return false }
+        if conversation != nil && !supportsChatFeedback {
+            feedbackSyncEpoch &+= 1
+            return false
+        }
+        let trimmedReaction = reaction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalized: String?
+        if trimmedReaction.isEmpty {
+            normalized = nil
+        } else if let valid = ChatMessageReaction.normalize(trimmedReaction) {
+            normalized = valid
+        } else {
+            feedbackSyncEpoch &+= 1
+            return false
+        }
+        let previous = messageFeedback[trimmedID]
+        feedbackMutationCounter &+= 1
+        let token = feedbackMutationCounter
+        pendingFeedbackMutations[trimmedID] = token
+        if let normalized {
+            messageFeedback[trimmedID] = normalized
+        } else {
+            messageFeedback.removeValue(forKey: trimmedID)
+        }
+        do {
+            let response = try await request(source: "messageFeedback") {
+                try await client.setMessageFeedback(messageID: trimmedID, reaction: normalized, operationID: operationID)
+            }
+            if pendingFeedbackMutations[trimmedID] == token {
+                pendingFeedbackMutations.removeValue(forKey: trimmedID)
+                if let confirmed = response.reaction, !confirmed.isEmpty {
+                    messageFeedback[trimmedID] = confirmed
+                } else {
+                    messageFeedback.removeValue(forKey: trimmedID)
+                }
+                feedbackSyncEpoch &+= 1
+                scheduleCheckpointSave()
+            }
+            return true
+        } catch {
+            if pendingFeedbackMutations[trimmedID] == token {
+                pendingFeedbackMutations.removeValue(forKey: trimmedID)
+                if let previous {
+                    messageFeedback[trimmedID] = previous
+                } else {
+                    messageFeedback.removeValue(forKey: trimmedID)
+                }
+                feedbackSyncEpoch &+= 1
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public func respondToChoice(
+        _ decision: ChatChoiceDecisionRequest,
+        operationID: UUID = UUID()
+    ) async -> ChoiceRespondResponse? {
+        guard !decision.messageID.isEmpty, !decision.cardKey.isEmpty else { return nil }
+        let stateKey = "\(decision.messageID):\(decision.cardKey)"
+        let previous = choiceStates[stateKey]
+        let optimisticStatus = decision.disposition == "proceed" ? "submitted" : "declined"
+        let optimistic = ChatChoiceState(
+            messageID: decision.messageID,
+            cardKey: decision.cardKey,
+            cardID: decision.cardID.isEmpty ? (previous?.cardID ?? "") : decision.cardID,
+            cardKind: decision.cardKind.isEmpty ? (previous?.cardKind ?? "choice") : decision.cardKind,
+            cardTopic: decision.cardTopic.isEmpty ? (previous?.cardTopic ?? "") : decision.cardTopic,
+            cardTitle: decision.cardTitle.isEmpty ? (previous?.cardTitle ?? "") : decision.cardTitle,
+            disposition: decision.updateReason ? (previous?.disposition ?? decision.disposition) : decision.disposition,
+            status: decision.updateReason ? (previous?.status ?? optimisticStatus) : optimisticStatus,
+            selectedOptionIDs: decision.updateReason ? (previous?.selectedOptionIDs ?? decision.selectedOptionIDs) : decision.selectedOptionIDs,
+            selectedLabels: decision.updateReason ? (previous?.selectedLabels ?? decision.selectedLabels) : decision.selectedLabels,
+            unselectedLabels: decision.updateReason ? (previous?.unselectedLabels ?? decision.unselectedLabels) : decision.unselectedLabels,
+            reason: decision.updateReason ? decision.reason : (decision.disposition == "proceed" ? "" : decision.reason),
+            replyMessageID: previous?.replyMessageID,
+            operationID: operationID.uuidString.lowercased(),
+            updatedAt: now().timeIntervalSince1970
+        )
+
+        // Seamless downgrade when connected to an older Mac server without `capabilities.chat_feedback`.
+        if conversation != nil && !supportsChatFeedback {
+            let reply = decision.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if decision.disposition == "proceed", decision.sendReply, !reply.isEmpty {
+                do {
+                    try enqueueIndependentMessage(reply)
+                    choiceStates[stateKey] = optimistic
+                    feedbackSyncEpoch &+= 1
+                    scheduleCheckpointSave()
+                    if conversation == nil {
+                        await discoverConversation()
+                    }
+                    await deliverPending(userInitiated: true)
+                    return ChoiceRespondResponse(
+                        ok: true,
+                        idempotent: false,
+                        changed: true,
+                        alreadyDecided: false,
+                        choiceState: optimistic,
+                        run: nil
+                    )
+                } catch {
+                    feedbackSyncEpoch &+= 1
+                    return nil
+                }
+            }
+            if !decision.updateReason {
+                choiceStates[stateKey] = optimistic
+                scheduleCheckpointSave()
+            }
+            feedbackSyncEpoch &+= 1
+            return nil
+        }
+
+        feedbackMutationCounter &+= 1
+        let token = feedbackMutationCounter
+        pendingChoiceMutations[stateKey] = token
+        choiceStates[stateKey] = optimistic
+        do {
+            let response = try await request(source: "choiceRespond") {
+                try await client.respondToChoice(decision, operationID: operationID)
+            }
+            if pendingChoiceMutations[stateKey] == token {
+                pendingChoiceMutations.removeValue(forKey: stateKey)
+                if let authoritative = response.choiceState {
+                    choiceStates[stateKey] = authoritative
+                }
+                feedbackSyncEpoch &+= 1
+            }
+            if let run = response.run, !run.runID.isEmpty {
+                _ = try? applyLiveRun(run)
+                if subscription == nil {
+                    await receiveSharedMessages()
+                }
+            }
+            scheduleCheckpointSave()
+            return response
+        } catch {
+            // Only fall back to quickReply on an unstructured legacy route-missing 404 before
+            // server chat_feedback support is confirmed. A structured `not_found` (e.g. missing
+            // message ID) on a capable server is a domain error, not a missing route.
+            if case AgentClientError.http(status: 404, let code, _, _) = error,
+               !supportsChatFeedback,
+               code != "not_found",
+               decision.disposition == "proceed", decision.sendReply {
+                let reply = decision.replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reply.isEmpty, (try? enqueueIndependentMessage(reply)) != nil {
+                    if pendingChoiceMutations[stateKey] == token {
+                        pendingChoiceMutations.removeValue(forKey: stateKey)
+                        choiceStates[stateKey] = optimistic
+                        feedbackSyncEpoch &+= 1
+                    }
+                    scheduleCheckpointSave()
+                    if conversation == nil {
+                        await discoverConversation()
+                    }
+                    await deliverPending(userInitiated: true)
+                    return ChoiceRespondResponse(
+                        ok: true,
+                        idempotent: false,
+                        changed: true,
+                        alreadyDecided: false,
+                        choiceState: optimistic,
+                        run: nil
+                    )
+                }
+            }
+            if pendingChoiceMutations[stateKey] == token {
+                pendingChoiceMutations.removeValue(forKey: stateKey)
+                if let previous {
+                    choiceStates[stateKey] = previous
+                } else {
+                    choiceStates.removeValue(forKey: stateKey)
+                }
+                feedbackSyncEpoch &+= 1
+            }
+            return nil
+        }
+    }
+
+    public func refreshConversationFeedbackIncremental() async {
+        guard canContactServer, !serverIsThrottling else { return }
+        let generation = lifetime
+        var changed = false
+        let initialTs = feedbackServerTs
+        do {
+            for _ in 0..<10 {
+                let cursorBefore = feedbackServerTs
+                let snap = try await request(source: "feedbackSync", bestEffort: true) {
+                    try await client.fetchConversationFeedback(afterTs: cursorBefore)
+                }
+                guard generation == lifetime else { return }
+                for (mid, reaction) in snap.messageFeedback where pendingFeedbackMutations[mid] == nil {
+                    if messageFeedback[mid] != reaction {
+                        messageFeedback[mid] = reaction
+                        changed = true
+                    }
+                }
+                for clearedID in snap.clearedMessageIDs where pendingFeedbackMutations[clearedID] == nil {
+                    if messageFeedback.removeValue(forKey: clearedID) != nil {
+                        changed = true
+                    }
+                }
+                for (key, state) in snap.choiceStates where pendingChoiceMutations[key] == nil {
+                    if choiceStates[key] != state {
+                        choiceStates[key] = state
+                        changed = true
+                    }
+                }
+                if let ts = snap.serverTs {
+                    feedbackServerTs = max(feedbackServerTs ?? 0, ts)
+                }
+                guard snap.hasMore,
+                      let nextTs = snap.serverTs,
+                      nextTs > (cursorBefore ?? -1) else {
+                    break
+                }
+            }
+            if changed || feedbackServerTs != initialTs {
+                scheduleCheckpointSave()
+            }
+        } catch {
+            // Best-effort sync; next snapshot or invalidation reconciles cleanly.
+        }
+    }
+
+    private func scheduleIncrementalFeedbackRefresh() {
+        if feedbackRefreshTask != nil {
+            feedbackRefreshPending = true
+            return
+        }
+        let generation = lifetime
+        feedbackRefreshTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.lifetime == generation {
+                    self.feedbackRefreshTask = nil
+                    self.feedbackRefreshPending = false
+                }
+            }
+            guard let self else { return }
+            repeat {
+                self.feedbackRefreshPending = false
+                await self.refreshConversationFeedbackIncremental()
+            } while self.feedbackRefreshPending && !Task.isCancelled && self.lifetime == generation
+        }
+    }
+
+    private func mergeEmbeddedFeedback(from page: ConversationPage) {
+        if let incomingFeedback = page.messageFeedback {
+            for (mid, reaction) in incomingFeedback where pendingFeedbackMutations[mid] == nil {
+                if messageFeedback[mid] != reaction {
+                    messageFeedback[mid] = reaction
+                }
+            }
+        }
+        if let incomingChoices = page.choiceStates {
+            for (key, state) in incomingChoices where pendingChoiceMutations[key] == nil {
+                if choiceStates[key] != state {
+                    choiceStates[key] = state
+                }
+            }
+        }
+    }
+
+    private func applySnapshotFeedback(
+        messageFeedback incomingFeedback: [String: String]?,
+        choiceStates incomingChoices: [String: ChatChoiceState]?,
+        pageMessageIDs: Set<String>
+    ) {
+        if let incomingFeedback {
+            var nextFeedback = messageFeedback
+            for id in pageMessageIDs where pendingFeedbackMutations[id] == nil {
+                if let reaction = incomingFeedback[id] {
+                    nextFeedback[id] = reaction
+                } else {
+                    nextFeedback.removeValue(forKey: id)
+                }
+            }
+            for (id, reaction) in incomingFeedback where pendingFeedbackMutations[id] == nil {
+                nextFeedback[id] = reaction
+            }
+            if nextFeedback != messageFeedback {
+                messageFeedback = nextFeedback
+            }
+        }
+        if let incomingChoices {
+            var nextChoices = choiceStates
+            for (key, state) in incomingChoices where pendingChoiceMutations[key] == nil {
+                nextChoices[key] = state
+            }
+            if nextChoices != choiceStates {
+                choiceStates = nextChoices
+            }
+        }
+    }
+
+    public func invalidateLearnedPreferencesCache() {
+        learnedPreferencesGeneration &+= 1
+        cachedLearnedPreferences = nil
+    }
+
+    public func fetchLearnedPreferences(minimumInterval: TimeInterval = 0) async throws -> LearnedPreferencesResponse {
+        if minimumInterval > 0,
+           let cached = cachedLearnedPreferences,
+           now().timeIntervalSince(cached.fetchedAt) < minimumInterval {
+            return cached.value
+        }
+        let generation = learnedPreferencesGeneration
+        let fetched = try await request(source: "learnedPreferences") {
+            try await client.fetchLearnedPreferences()
+        }
+        if learnedPreferencesGeneration == generation {
+            cachedLearnedPreferences = (fetched, now())
+        }
+        return fetched
+    }
+
+    public func decideLearnedPreferenceProposal(
+        proposalID: String,
+        action: String,
+        operationID: UUID = UUID()
+    ) async throws -> LearnedPreferenceDecideResponse {
+        let response = try await request(source: "learnedPreferencesDecide") {
+            try await client.decideLearnedPreferenceProposal(proposalID: proposalID, action: action, operationID: operationID)
+        }
+        invalidateLearnedPreferencesCache()
+        return response
+    }
+
+    public func editLearnedPreference(
+        ruleID: String,
+        ruleText: String,
+        operationID: UUID = UUID()
+    ) async throws -> LearnedPreferenceEditResponse {
+        let response = try await request(source: "learnedPreferencesEdit") {
+            try await client.editLearnedPreference(ruleID: ruleID, ruleText: ruleText, operationID: operationID)
+        }
+        invalidateLearnedPreferencesCache()
+        return response
+    }
+
+    public func revokeLearnedPreference(
+        ruleID: String,
+        restore: Bool = false,
+        operationID: UUID = UUID()
+    ) async throws -> LearnedPreferenceRevokeResponse {
+        let response = try await request(source: "learnedPreferencesRevoke") {
+            try await client.revokeLearnedPreference(ruleID: ruleID, restore: restore, operationID: operationID)
+        }
+        invalidateLearnedPreferencesCache()
+        return response
+    }
+
+    public func refreshScheduledTasks() async throws {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        let fetched = try await client.scheduledTasks()
+        try Task.checkCancellation()
+        guard generation == lifetime else { throw CancellationError() }
+        scheduledTasks = fetched
+        scheduledTasksLoaded = true
+    }
+
+    public func toggleScheduledTask(_ task: ScheduledTask, enabled: Bool) async throws {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        let previousEnabled = scheduledTasks.first(where: { $0.id == task.id })?.enabled ?? task.enabled
+        if let idx = scheduledTasks.firstIndex(where: { $0.id == task.id }) {
+            scheduledTasks[idx].enabled = enabled
+        }
+        do {
+            let updated = try await client.toggleScheduledTask(id: task.id, enabled: enabled)
+            guard generation == lifetime else { throw CancellationError() }
+            if let idx = scheduledTasks.firstIndex(where: { $0.id == updated.id }) {
+                scheduledTasks[idx] = updated
+            } else {
+                scheduledTasks.append(updated)
+            }
+        } catch {
+            if generation == lifetime, let idx = scheduledTasks.firstIndex(where: { $0.id == task.id }) {
+                scheduledTasks[idx].enabled = previousEnabled
+            }
+            throw error
+        }
+    }
+
+    public func deleteScheduledTask(id: String) async throws {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        try await client.deleteScheduledTask(id: id)
+        guard generation == lifetime else { throw CancellationError() }
+        scheduledTasks.removeAll { $0.id == id }
+    }
+
+    public func runScheduledTaskNow(id: String) async throws -> ScheduledTaskRunReceipt {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        let receipt = try await client.runScheduledTask(id: id)
+        guard generation == lifetime else { throw CancellationError() }
+        if let idx = scheduledTasks.firstIndex(where: { $0.id == id }) {
+            scheduledTasks[idx].lastRunStatus = ScheduledTask.RunStatus.running.rawValue
+        }
+        Task { @MainActor [weak self] in
+            guard let self, self.lifetime == generation else { return }
+            _ = try? await self.refreshWorkOverview()
+            _ = try? await self.refreshScheduledTasks()
+        }
+        return receipt
     }
     private func cancel(id: String, generation: Int, targetRunID: String? = nil) async {
         if pendingCancellations[id] == nil { pendingCancellations[id] = Cancellation(operationID: UUID(), generation: generation, targetRunID: targetRunID) }
@@ -2663,7 +3117,10 @@ public final class RemoteTaskStore {
         }
         confirmedInCurrentForeground = true
         connectionState = .ready; connectionFailures = 0; nextConnectionAttempt = nil
-        if restored { onConnectionRestored?() }
+        if restored {
+            connectionReadyRevision &+= 1
+            onConnectionRestored?()
+        }
     }
 
     private func liveConnectionConfirmed() {
@@ -2682,6 +3139,8 @@ public final class RemoteTaskStore {
         let oldReplies = sharedRunReplies, oldRecovered = recoveredSupplements
         let oldCursor = eventCursor, oldMessageCursor = messageCursor, oldBefore = olderMessagesBefore
         let oldRunsBefore = snapshotRunsBefore
+        let oldMessageFeedback = messageFeedback, oldChoiceStates = choiceStates, oldFeedbackServerTs = feedbackServerTs
+        var needsRetainedFeedbackDelta = false
         do {
             let snapshotMin = value.messages.data.map(\.seq).min()
             let localBridgesSnapshot = !oldMessages.isEmpty && snapshotMin != nil && oldMessageCursor >= snapshotMin! - 1
@@ -2772,6 +3231,24 @@ public final class RemoteTaskStore {
                 pruneSharedRunReplies()
             }
             tasks = stripConfirmedAttachmentPayloads(tasks)
+            let snapshotFeedback = value.messageFeedback ?? value.messages.messageFeedback
+            let snapshotChoices = value.choiceStates ?? value.messages.choiceStates
+            let snapshotPageIDs = Set(value.messages.data.map(\.id))
+            applySnapshotFeedback(
+                messageFeedback: snapshotFeedback,
+                choiceStates: snapshotChoices,
+                pageMessageIDs: snapshotPageIDs
+            )
+            // Keep persisted watermark when retained local messages extend past the snapshot window
+            // so an incremental delta sync can replay remote clears/updates on those older messages.
+            let hasRetainedOutsideSnapshot = messages.contains { !snapshotPageIDs.contains($0.id) }
+            if let ts = value.feedbackServerTs {
+                if let priorTs = oldFeedbackServerTs, priorTs >= 0, hasRetainedOutsideSnapshot, ts > priorTs {
+                    needsRetainedFeedbackDelta = true
+                } else {
+                    feedbackServerTs = max(feedbackServerTs ?? 0, ts)
+                }
+            }
             if !preservingReplay { eventCursor = value.cursor }
             snapshotRunsBefore = value.runsBefore
             if persistImmediately {
@@ -2787,12 +3264,16 @@ public final class RemoteTaskStore {
             sharedRunReplies = oldReplies; recoveredSupplements = oldRecovered
             eventCursor = oldCursor; messageCursor = oldMessageCursor; olderMessagesBefore = oldBefore
             snapshotRunsBefore = oldRunsBefore
+            messageFeedback = oldMessageFeedback; choiceStates = oldChoiceStates; feedbackServerTs = oldFeedbackServerTs
             throw error
         }
         finishConfirmedPost()
         if !preservingReplay { initialMessagesSynced = true }
         clearPendingNotificationIfSatisfied()
         liveConnectionConfirmed()
+        if needsRetainedFeedbackDelta {
+            scheduleIncrementalFeedbackRefresh()
+        }
         snapshotRunHistory?.cancel(); snapshotRunHistory = nil
         if subscription?.isConnected == true { loadSnapshotRunHistory() }
     }
@@ -2851,6 +3332,15 @@ public final class RemoteTaskStore {
         if value.kind == "resource.changed" {
             liveConnectionConfirmed()
             if let raw = value.resource, let resource = ConversationDomainResource(rawValue: raw) {
+                if resource == .chatFeedback {
+                    scheduleIncrementalFeedbackRefresh()
+                } else if resource == .memories {
+                    invalidateLearnedPreferencesCache()
+                } else if resource == .scheduledTasks, canContactServer {
+                    Task { @MainActor [weak self] in
+                        _ = try? await self?.refreshScheduledTasks()
+                    }
+                }
                 onResourceInvalidated?(resource)
             }
             return
@@ -3000,6 +3490,7 @@ public final class RemoteTaskStore {
                     throw StoreError.invalidResponse
                 }
                 try self.mergeConversationMessages(page.data, fromHistory: true)
+                self.mergeEmbeddedFeedback(from: page)
                 self.olderMessagesBefore = page.hasMore ? page.nextCursor : nil
                 self.olderMessagesError = nil
                 return page.data.isEmpty ? .reachedBeginning : .loaded
@@ -3181,6 +3672,9 @@ public final class RemoteTaskStore {
                 pendingCancellations: pendingCancellations
             )
             : sharedRuns
+        let persistedMessageIDs = Set(persistedMessages.map(\.id))
+        let persistedFeedback = messageFeedback.filter { persistedMessageIDs.contains($0.key) }
+        let persistedChoices = choiceStates.filter { persistedMessageIDs.contains($0.value.messageID) }
         let doc = Document(
             connection: connection,
             sessionID: sessionID,
@@ -3202,7 +3696,10 @@ public final class RemoteTaskStore {
             steeringTarget: effectiveSteering,
             pendingCancellations: pendingCancellations,
             pendingReports: pendingReports,
-            recoveredSupplements: persistedRecoveredSupplements
+            recoveredSupplements: persistedRecoveredSupplements,
+            messageFeedback: persistedFeedback.isEmpty ? nil : persistedFeedback,
+            choiceStates: persistedChoices.isEmpty ? nil : persistedChoices,
+            feedbackServerTs: feedbackServerTs
         )
         return (doc, sanitizedTasks, gen, docDraftRev, docOutboxRev)
     }

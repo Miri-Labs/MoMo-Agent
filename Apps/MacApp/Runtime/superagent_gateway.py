@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 from urllib.parse import quote, unquote
 import urllib.error
 import urllib.request
@@ -44,7 +46,7 @@ from momo_agent import profile_directory
 from memory_review import InvalidReviewReceipt, STALLED_REVIEW, outcome as verify_review_receipt
 from apple_pim import ApplePIM
 from context_store import Conflict as ContextConflict, ContextStore, logical_local_date, read_day_start_hour
-from conversation_store import ProductStore, collect_deliverable_attachments, strip_delivery_directives
+from conversation_store import ConversationConflictError, ProductStore, collect_deliverable_attachments, strip_delivery_directives
 from confirmation import active_attention, confirmation_message, ticket_strength
 from provider_notice import (
     canonical_provider,
@@ -57,12 +59,14 @@ from provider_notice import (
     check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
+    clear_verified_provider,
     looks_like_provider_issue_line,
     provider_display_label,
     read_provider_notice,
     record_provider_issue,
 )
 from provider_quota import QuotaCache
+import scheduled_tasks as scheduled_tasks_mod
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
 from recording_triage import (
@@ -90,6 +94,7 @@ from superagent_runtime import (
     prepare_dsh_instance,
     prepare_superagent,
     prepared_dsh_binary,
+    refresh_codex_runtime_token,
     resolve_superagent_llm,
     seed_superagent_orchestrator,
     superagent_fingerprint,
@@ -108,10 +113,11 @@ CAPABILITIES = dict(
     domain_events=True,
     recording_references=True,
     proactive_agent=True,
+    chat_feedback=True,
 )
 
 ALLOWED_INVALIDATION_RESOURCES = frozenset(
-    {"illustrations", "memories", "summaries", "transcripts", "today", "voiceprints"}
+    {"chat_feedback", "illustrations", "memories", "scheduled_tasks", "summaries", "transcripts", "today", "voiceprints"}
 )
 
 # Outer gateway hang ceilings for Today's Interest Reading curation and cover backfill.
@@ -689,11 +695,16 @@ class SuperAgentGateway:
         self.bridge_secret = ""
         self.model_name = ""
         self.dsh_provider = ""
+        self.dsh_wire_api = ""
+        self.dsh_context_window: int | None = None
         self.dsh_ready = False
         self.dsh_error: str | None = None
         self.dsh_proc: subprocess.Popen | None = None
         self.dsh_reaper_proc: subprocess.Popen | None = None
         self._dsh_consecutive_failures = 0
+        self._dsh_codex_token_digest: str = ""
+        self._last_codex_refresh_attempt: float | None = None
+        self._codex_auth_refresh_needed: bool = False
         self.dsh_work_dir = self.data / "superagent/work"
         self._trigger_wakeup = asyncio.Event()
         # AGY runs its own isolated triage. The DSH source otherwise wakes the full router.
@@ -734,6 +745,7 @@ class SuperAgentGateway:
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
         self._quota_cache = QuotaCache()
+        self.scheduled_tasks = scheduled_tasks_mod.ScheduledTaskStore(self.data)
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
 
@@ -769,6 +781,16 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/weekly-wrapped/generate", self.handle_generate_weekly_wrapped)
         app.router.add_get("/momo/v1/weekly-wrapped/config", self.handle_get_weekly_wrapped_config)
         app.router.add_post("/momo/v1/weekly-wrapped/config", self.handle_post_weekly_wrapped_config)
+        app.router.add_get("/momo/v1/memories/learned-preferences", self.handle_get_learned_preferences)
+        app.router.add_post("/momo/v1/memories/learned-preferences/decide", self.handle_decide_learned_preference)
+        app.router.add_post("/momo/v1/memories/learned-preferences/edit", self.handle_edit_learned_preference)
+        app.router.add_post("/momo/v1/memories/learned-preferences/revoke", self.handle_revoke_learned_preference)
+        app.router.add_get("/momo/v1/scheduled-tasks", self.handle_list_scheduled_tasks)
+        app.router.add_post("/momo/v1/scheduled-tasks", self.handle_create_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/toggle", self.handle_toggle_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/update", self.handle_update_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/delete", self.handle_delete_scheduled_task)
+        app.router.add_post("/momo/v1/scheduled-tasks/{task_id}/run", self.handle_run_scheduled_task)
         app.router.add_route("*", "/momo/v1/conversation{tail:.*}", self.handle_conversation)
         app.router.add_get("/momo/internal/superagent/triggers", self.handle_internal_triggers)
         app.router.add_get("/momo/internal/superagent/context", self.handle_internal_context)
@@ -836,6 +858,7 @@ class SuperAgentGateway:
         self.ingest_context_sources(force_flush=True)  # Recover committed sources once after downtime.
         self._tasks.append(asyncio.create_task(self._transcript_buffer_flush_loop()))
         self._tasks.append(asyncio.create_task(self._morning_briefings()))
+        self._tasks.append(asyncio.create_task(self._scheduled_tasks_loop()))
         self._deliver_pending_chat_failure_replies()
         if self.manage_dsh:
             self._tasks.append(asyncio.create_task(self.recording_triage.run(self._background_hold)))
@@ -1094,8 +1117,13 @@ class SuperAgentGateway:
         self.bridge_secret = instance["bridge_secret"]
         self.model_name = instance["model_id"]
         self.dsh_provider = instance["dsh_provider"]
+        self.dsh_wire_api = str(instance.get("wire_api") or "")
+        self.dsh_context_window = instance.get("context_window")
         self.dsh_provider_scope = provider_scope(self.data, self.dsh_provider, base_url=instance.get("base_url"))
         self.dsh_work_dir = instance["work_dir"]
+        codex_token = str(instance["llm_env"].get("MOMO_LLM_API_KEY") or "").strip() if self.dsh_provider == "openai-codex" else ""
+        self._dsh_codex_token_digest = hashlib.sha256(codex_token.encode("utf-8")).hexdigest()[:16] if codex_token else ""
+        self._codex_auth_refresh_needed = False
         workspace_dir = self.data / "workspace"
         workspace_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         env = dict(self.base_env)
@@ -1135,12 +1163,14 @@ class SuperAgentGateway:
         finally:
             os.close(log_fd)
         log.info(
-            "dsh.started pid=%d port=%d provider=%s model=%s host=%s rotated=%s",
+            "dsh.started pid=%d port=%d provider=%s model=%s host=%s wire_api=%s ctx=%s rotated=%s",
             proc.pid,
             self.dsh_port,
             self.dsh_provider,
             self.model_name,
             safe_endpoint_host(instance.get("base_url")) or "-",
+            self.dsh_wire_api or "-",
+            self.dsh_context_window if self.dsh_context_window is not None else "-",
             rotated,
         )
         self.dsh_proc = proc
@@ -1267,7 +1297,11 @@ class SuperAgentGateway:
                     expired = await self._recover_interrupted_tickets(fetched[0], [t for t in fetched[1] if t.get("id") not in cancelled])
                     projected_tickets = [t for t in fetched[1] if t.get("id") not in expired] if expired else fetched[1]
                     self._apply_dsh_projections(fetched[0], projected_tickets, fetched[2])
-                    await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
+                    if self._codex_auth_refresh_needed:
+                        self._codex_auth_refresh_needed = False
+                        await self._try_refresh_codex_dsh_credentials()
+                    if self.dsh_ready:
+                        await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
                     self.publish_live_state()
                 except Exception as exc:
                     self._dsh_consecutive_failures += 1
@@ -1692,7 +1726,44 @@ class SuperAgentGateway:
                 notice.get("kind") or "unknown",
                 status_code if status_code is not None else "-",
             )
+            if (
+                notice.get("kind") == "auth"
+                and canonical_provider(str(notice.get("provider") or resolved_provider)) == "openai-codex"
+                and self.dsh_provider == "openai-codex"
+                and self.dsh_ready
+            ):
+                self._codex_auth_refresh_needed = True
         return notice
+
+    async def _try_refresh_codex_dsh_credentials(self) -> bool:
+        """Attempt one bounded Codex OAuth refresh when a running dsh process hits an auth error."""
+        if self._stopping or not self.manage_dsh or not self.dsh_ready or self.dsh_provider != "openai-codex":
+            return False
+        now = time.monotonic()
+        if self._last_codex_refresh_attempt is not None and (now - self._last_codex_refresh_attempt) < 300.0:
+            return False
+        self._last_codex_refresh_attempt = now
+        refresh_started = time.time()
+        try:
+            new_token = await asyncio.to_thread(refresh_codex_runtime_token, self.data)
+        except Exception as exc:
+            log.warning("dsh.codex_token_refresh_failed error_type=%s", type(exc).__name__)
+            return False
+        if self._stopping or not self.dsh_ready or self.dsh_provider != "openai-codex":
+            return False
+        new_digest = hashlib.sha256(new_token.encode("utf-8")).hexdigest()[:16] if new_token else ""
+        if not new_digest or new_digest == self._dsh_codex_token_digest:
+            log.warning("dsh.codex_token_refresh_unchanged; keeping auth notice for manual re-login")
+            return False
+        log.info("dsh.codex_token_refreshed; restarting dsh with fresh OAuth token")
+        clear_verified_provider(self.data, "openai-codex", probe_started=refresh_started)
+        with suppress(Exception):
+            self._quota_cache.invalidate()
+        self.dsh_ready = False
+        await asyncio.to_thread(self._stop_dsh_process)
+        with suppress(Exception):
+            self.publish_live_state()
+        return True
 
     def _clear_provider_notice_if_recovered(self, provider: str = "") -> None:
         resolved_provider = provider or self._active_provider_hint()
@@ -1950,6 +2021,8 @@ class SuperAgentGateway:
         suffix = f"（{detail}）" if detail else ""
         if code == "MODEL_SWITCH_COMPACTION_FAILED":
             return f"切换模型后压缩历史上下文失败，请重试或新开对话{suffix}。"
+        if code == "MAX_TOKENS":
+            return "当前会话上下文已接近模型上限导致回复被截断，系统正在自动整理会话，请稍后重试。"
         if code == "CONTEXT_WINDOW_EXCEEDED" or self._CONTEXT_OVERFLOW_DETAIL_RE.search(detail):
             return f"当前上下文超出模型长度限制，请新开对话或精简内容后重试{suffix}。"
         if (
@@ -2531,10 +2604,12 @@ class SuperAgentGateway:
                             (failure_reply, trig_id, row["run_id"], f"chat:{row['work_id']}"),
                         )
                 if new_status == "failed":
+                    master_sess = state.get("masterSession") if isinstance(state, dict) and isinstance(state.get("masterSession"), dict) else {}
                     log.warning(
                         "chat_run.failed run_id=%s branch=%s gen=%d intent=%s ticket_id=%s trigger_id=%s "
                         "polled_age_s=%s updated_age_s=%.1f orch_idle=%s dsh_ready=%s dec_kind=%s "
-                        "notice_kind=%s orch_status=%s orch_code=%s reply=%s",
+                        "notice_kind=%s orch_status=%s orch_code=%s master_status=%s master_tokens=%s "
+                        "master_ctx=%s last_turn=%s reply=%s",
                         row["run_id"],
                         failure_branch or "unknown",
                         int(row["execution_generation"] or 1),
@@ -2549,6 +2624,10 @@ class SuperAgentGateway:
                         (failure_notice.get("kind") if isinstance(failure_notice, dict) else None) or "-",
                         (failure_orch_error.get("status") if isinstance(failure_orch_error, dict) else None) or "-",
                         (failure_orch_error.get("code") if isinstance(failure_orch_error, dict) else None) or "-",
+                        master_sess.get("status") or "-",
+                        master_sess.get("estimatedTokens") if master_sess.get("estimatedTokens") is not None else "-",
+                        master_sess.get("contextWindow") if master_sess.get("contextWindow") is not None else "-",
+                        master_sess.get("lastTurnEndReason") or "-",
                         (failure_reply or err or "")[:120],
                     )
                 elif new_status in ("completed", "cancelled"):
@@ -3245,6 +3324,150 @@ class SuperAgentGateway:
             status=202,
         )
 
+    # ── User-Defined Scheduled Tasks (/momo/v1/scheduled-tasks*) ────────────────
+
+    def _notify_scheduled_tasks_changed(self) -> None:
+        store = getattr(self, "store", None)
+        events = getattr(store, "events", None)
+        if events is not None:
+            events.publish_ephemeral("resource.changed", {"resource": "scheduled_tasks"})
+
+    async def _scheduled_tasks_loop(self) -> None:
+        while not self._stopping:
+            try:
+                if not self._background_hold():
+                    due = await asyncio.to_thread(self.scheduled_tasks.claim_due_tasks)
+                    for task, slot_key, work_id in due:
+                        if self._stopping:
+                            break
+                        self._dispatch_scheduled_task(
+                            task,
+                            slot_key=slot_key,
+                            work_id=work_id,
+                            trigger_kind="scheduled",
+                        )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log.warning("Scheduled tasks dispatch tick failed: %s", type(exc).__name__)
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                return
+
+    def _dispatch_scheduled_task(
+        self,
+        task: dict,
+        *,
+        slot_key: str,
+        work_id: str,
+        trigger_kind: str,
+    ) -> None:
+        """Dispatch a scheduled task into MoMo's real Agent runtime (DSH explicit trigger; overridden by AgyGateway)."""
+        prompt_text = scheduled_tasks_mod.build_scheduled_trigger_prompt(task, trigger_kind=trigger_kind)
+        thread_id = f"scheduled:{task['id']}:{slot_key}"
+        self.bridge.enqueue_trigger(
+            trigger_id=f"momo:sched:{work_id}",
+            kind="scheduled_task",
+            thread_id=thread_id,
+            message_id=f"sched-{work_id}",
+            actor_id="owner",
+            actor_name="User",
+            addressed=True,
+            human=True,
+            observed=False,
+            text=prompt_text,
+            title=task["title"],
+        )
+        self._notify_scheduled_tasks_changed()
+        self.publish_live_state()
+
+    async def handle_list_scheduled_tasks(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        tasks = await asyncio.to_thread(self.scheduled_tasks.list_tasks)
+        return web.json_response({"tasks": tasks})
+
+    async def handle_create_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            created = await asyncio.to_thread(
+                self.scheduled_tasks.create_task,
+                title=body.get("title", ""),
+                prompt=body.get("prompt", ""),
+                schedule_kind=body.get("schedule_kind", "daily"),
+                time_hhmm=body.get("time", "22:00"),
+                weekdays=body.get("weekdays"),
+                once_date=body.get("once_date"),
+                enabled=bool(body.get("enabled", True)),
+            )
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": created}, status=201)
+
+    async def handle_toggle_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        enabled_arg: bool | None = None
+        if request.can_read_body:
+            with suppress(Exception):
+                parsed = await request.json()
+                if isinstance(parsed, dict) and "enabled" in parsed and parsed["enabled"] is not None:
+                    enabled_arg = bool(parsed["enabled"])
+        try:
+            updated = await asyncio.to_thread(self.scheduled_tasks.toggle_task, task_id, enabled_arg)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": updated})
+
+    async def handle_update_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            updated = await asyncio.to_thread(self.scheduled_tasks.update_task, task_id, body)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"task": updated})
+
+    async def handle_delete_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            await asyncio.to_thread(self.scheduled_tasks.delete_task, task_id)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._notify_scheduled_tasks_changed()
+        return web.json_response({"ok": True, "deleted": task_id})
+
+    async def handle_run_scheduled_task(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        task_id = str(request.match_info.get("task_id") or "").strip()
+        try:
+            task, slot_key, work_id = await asyncio.to_thread(self.scheduled_tasks.claim_manual_run, task_id)
+        except scheduled_tasks_mod.TaskNotFoundError:
+            return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        self._dispatch_scheduled_task(task, slot_key=slot_key, work_id=work_id, trigger_kind="manual")
+        return web.json_response(
+            {"ok": True, "run": {"run_id": work_id, "task_id": task_id, "state": "running", "started_at": time.time()}},
+            status=202,
+        )
+
     # ── Morning Briefing 'Related to Your Interests' Discovery ──────────────────
 
     def _notify_today_changed(self) -> None:
@@ -3446,7 +3669,8 @@ class SuperAgentGateway:
                         _maybe_schedule_covers(ed)
                 return None
             except Exception as exc:
-                self._record_provider_issue(exc)
+                if not isinstance(exc, interest_reading.InterestReadingSearchError):
+                    self._record_provider_issue(exc)
                 log.warning("Interest reading generation failed for %s: %s", day, exc)
                 return None
 
@@ -4404,6 +4628,7 @@ class SuperAgentGateway:
             "run_stop": True,
             "run_steer": True,
             "proactive_agent": True,
+            "chat_feedback": True,
         }
         return web.json_response(
             {
@@ -4455,11 +4680,15 @@ class SuperAgentGateway:
             "engine": engine_name,
             "provider": str(getattr(self, "dsh_provider", "") or ""),
             "model": str(getattr(self, "model_name", "") or ""),
+            "wire_api": getattr(self, "dsh_wire_api", "") or None,
+            "context_window": getattr(self, "dsh_context_window", None),
             "dsh_ready": bool(getattr(self, "dsh_ready", False)),
             "dsh_error": getattr(self, "dsh_error", None),
             "uptime_s": round(max(0.0, time.time() - float(getattr(self, "_started_at", time.time()))), 1),
             "health": state.get("health") if isinstance(state, dict) else None,
             "paused": state.get("paused") if isinstance(state, dict) else None,
+            "orchestratorError": state.get("orchestratorError") if isinstance(state, dict) else None,
+            "masterSession": state.get("masterSession") if isinstance(state, dict) else None,
             "tickets": tickets,
             "decisions": decisions,
         }
@@ -5994,7 +6223,14 @@ class SuperAgentGateway:
             or basis_scope.get("stream") == "life_signals"
             or any(th.removeprefix("momo:").startswith(("signal:", "pulse:")) for th in threads)
         )
-        if is_transcript:
+        is_scheduled = (
+            (trig_row is not None and trig_row["kind"] == "scheduled_task")
+            or basis_scope.get("stream") == "scheduled_task"
+            or any(th.removeprefix("momo:").startswith("scheduled:") for th in threads)
+        )
+        if is_scheduled:
+            origin_kind, origin_label = "scheduled", "定时任务"
+        elif is_transcript:
             origin_kind, origin_label = "proactive_transcript", "录音主动派发"
         elif is_signal:
             origin_kind, origin_label = "proactive_signal", "生活信号派发"
@@ -6430,7 +6666,13 @@ class SuperAgentGateway:
             ticket_id = ident.removeprefix("proactive-")
 
         run_row = self.bridge.db.execute(
-            "SELECT * FROM chat_runs WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?) ORDER BY seq DESC LIMIT 1",
+            """SELECT * FROM chat_runs
+               WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?)
+               ORDER BY CASE
+                   WHEN status IN ('queued','started','waiting_for_input') THEN 0
+                   WHEN ticket_id IS NOT NULL THEN 1
+                   ELSE 2
+               END, seq DESC LIMIT 1""",
             (ident, ident, ticket_id or ident),
         ).fetchone()
         if run_row and run_row["ticket_id"]:
@@ -6693,7 +6935,11 @@ class SuperAgentGateway:
         # this anchor are replayed even if auxiliary run pages are read in between.
         initial = runs_before is None
         top = self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0] if initial else 0
-        messages = self.store.page(before=top + 1, limit=50) if initial else {"data": [], "next_cursor": 0, "has_more": False}
+        messages = (
+            self.store.page(before=top + 1, limit=50)
+            if initial
+            else {"data": [], "next_cursor": 0, "has_more": False, "message_feedback": {}, "choice_states": {}}
+        )
         snapshot = {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
@@ -6701,6 +6947,9 @@ class SuperAgentGateway:
             "runs": [],
             "background_work": self.background_work() if initial else [],
             "message_states": {r["id"]: r["delivery_state"] for r in messages["data"] if "delivery_state" in r},
+            "message_feedback": dict(messages.get("message_feedback") or {}),
+            "choice_states": dict(messages.get("choice_states") or {}),
+            "feedback_server_ts": self.store.feedback_watermark() if initial else None,
             "provider_notice": self.current_provider_notice() if initial else None,
         }
         limit = 8 * 1024 * 1024  # buffered Swift and RTC response ceiling
@@ -6827,6 +7076,26 @@ class SuperAgentGateway:
                 return await self.store.events.subscribe(request, lambda: self._check_bearer(request) is None)
             if request.method == "POST" and suffix == "/messages":
                 return await self._handle_post_message(request)
+            if request.method == "GET" and suffix == "/feedback":
+                if set(request.query) - {"after_ts", "limit"}:
+                    raise ValueError("Invalid feedback query")
+                after_raw = request.query.get("after_ts")
+                after_ts = None
+                if after_raw is not None and after_raw != "":
+                    after_ts = float(after_raw)
+                    if not math.isfinite(after_ts) or after_ts < 0:
+                        raise ValueError("Invalid after_ts")
+                limit_raw = request.query.get("limit")
+                limit_val = 500
+                if limit_raw is not None and limit_raw != "":
+                    limit_val = int(limit_raw)
+                    if not 1 <= limit_val <= 1000:
+                        raise ValueError("Invalid limit")
+                return web.json_response(self.store.feedback_since(after_ts, limit=limit_val), dumps=self.store.wire_json)
+            if request.method == "POST" and suffix == "/feedback":
+                return await self._handle_post_feedback(request)
+            if request.method == "POST" and suffix == "/choices/respond":
+                return await self._handle_choice_respond(request)
             if request.method == "GET" and suffix == "/works":
                 if set(request.query) - {"limit"}:
                     raise ValueError("Invalid works query")
@@ -6893,8 +7162,279 @@ class SuperAgentGateway:
                 self.push.read(device, seq)
                 return web.json_response({"through_seq": seq})
             raise web.HTTPNotFound()
+        except ConversationConflictError as exc:
+            _conflict(exc.code)
+        except LookupError as exc:
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+    @staticmethod
+    def _resolve_operation_id(request: web.Request, body: dict) -> str:
+        header_op = str(request.headers.get("Idempotency-Key") or "").strip()
+        body_op = str(body.get("operation_id") or "").strip()
+        if header_op and body_op and header_op != body_op:
+            raise ValueError("operation_id does not match Idempotency-Key")
+        op = body_op or header_op
+        if not op:
+            raise ValueError("Missing operation_id")
+        return op
+
+    async def _handle_post_feedback(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Expected JSON object")
+        allowed = {"operation_id", "message_id", "reaction", "note"}
+        if set(body) - allowed:
+            raise ValueError("Invalid feedback fields")
+        operation_id = self._resolve_operation_id(request, body)
+        device_id = request.headers.get("X-MoMo-Device", "local")
+        result = self.store.record_message_feedback(
+            operation_id=operation_id,
+            message_id=body.get("message_id"),
+            reaction=body.get("reaction"),
+            device_id=device_id,
+            note=body.get("note") or "",
+        )
+        if result.get("changed"):
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+        return web.json_response(result, dumps=self.store.wire_json)
+
+    async def _handle_choice_respond(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Expected JSON object")
+        allowed = {
+            "operation_id",
+            "message_id",
+            "card_key",
+            "card_id",
+            "card_kind",
+            "card_topic",
+            "card_title",
+            "disposition",
+            "selected_option_ids",
+            "selected_labels",
+            "unselected_labels",
+            "reply_text",
+            "reason",
+            "send_reply",
+            "update_reason",
+        }
+        if set(body) - allowed:
+            raise ValueError("Invalid choice response fields")
+        operation_id = self._resolve_operation_id(request, body)
+        device_id = request.headers.get("X-MoMo-Device", "local")
+        update_reason = body.get("update_reason", False)
+        if type(update_reason) is not bool:
+            raise ValueError("update_reason must be boolean")
+
+        selected_option_ids = body.get("selected_option_ids") or []
+        selected_labels = body.get("selected_labels") or []
+        unselected_labels = body.get("unselected_labels") or []
+        if not (
+            isinstance(selected_option_ids, list)
+            and isinstance(selected_labels, list)
+            and isinstance(unselected_labels, list)
+        ):
+            raise ValueError("selected_option_ids, selected_labels, and unselected_labels must be arrays")
+
+        raw_disp = body.get("disposition")
+        norm_disp = str(raw_disp or "").strip().lower()
+        raw_send_reply = body.get("send_reply")
+        if raw_send_reply is not None and type(raw_send_reply) is not bool:
+            raise ValueError("send_reply must be boolean")
+
+        if update_reason:
+            if raw_send_reply is True:
+                raise ValueError("update_reason cannot send a chat reply")
+            result = self.store.record_choice_decision(
+                operation_id=operation_id,
+                message_id=body.get("message_id"),
+                card_key=body.get("card_key"),
+                disposition=norm_disp or None,
+                card_id=body.get("card_id"),
+                card_kind=body.get("card_kind") or "choice",
+                card_topic=body.get("card_topic") or "",
+                card_title=body.get("card_title") or "",
+                selected_option_ids=selected_option_ids,
+                selected_labels=selected_labels,
+                unselected_labels=unselected_labels,
+                reason=body.get("reason") or "",
+                update_reason=True,
+                device_id=device_id,
+            )
+            if result.get("changed"):
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+            result.pop("_recovery_reply", None)
+            return web.json_response({**result, "run": None}, dumps=self.store.wire_json)
+
+        if norm_disp not in ("proceed", "decline", "defer"):
+            raise ValueError("disposition must be proceed, decline, or defer")
+
+        send_reply = (raw_send_reply is not False) if norm_disp == "proceed" else False
+        reply_text = str(body.get("reply_text") or "")
+        if send_reply and not reply_text.strip():
+            fallback_reply = "\n".join(str(x).strip() for x in selected_labels if str(x).strip())
+            reply_text = fallback_reply
+        if send_reply:
+            if not reply_text.strip() or len(reply_text.encode("utf-8")) > 16384:
+                raise ValueError("reply_text is required and must be <= 16384 bytes when send_reply=true")
+            reply_op = str(uuid.uuid5(uuid.NAMESPACE_URL, f"choice-reply:{operation_id}"))
+            reply_msg_id = "user-" + reply_op
+        else:
+            reply_op = None
+            reply_msg_id = None
+
+        result = self.store.record_choice_decision(
+            operation_id=operation_id,
+            message_id=body.get("message_id"),
+            card_key=body.get("card_key"),
+            disposition=norm_disp,
+            card_id=body.get("card_id"),
+            card_kind=body.get("card_kind") or "choice",
+            card_topic=body.get("card_topic") or "",
+            card_title=body.get("card_title") or "",
+            selected_option_ids=selected_option_ids,
+            selected_labels=selected_labels,
+            unselected_labels=unselected_labels,
+            reason=body.get("reason") or "",
+            reply_message_id=reply_msg_id,
+            reply_op=reply_op,
+            reply_text=reply_text,
+            send_reply=send_reply,
+            update_reason=False,
+            device_id=device_id,
+        )
+        recovery_reply = result.pop("_recovery_reply", None)
+
+        run_receipt = None
+        if recovery_reply:
+            rec_op = recovery_reply["reply_op"]
+            rec_text = recovery_reply["reply_text"]
+            if result.get("already_decided"):
+                # Crash-recovery path: if choice_state was committed as submitted with send_reply=True,
+                # verify whether the deterministic reply_op actually entered inputs + chat_runs; recover if missing.
+                inp_row = self.store.db.execute(
+                    "SELECT run_id FROM inputs WHERE operation_id=?", (rec_op,)
+                ).fetchone()
+                has_run = bool(
+                    inp_row
+                    and self.bridge.db.execute(
+                        "SELECT 1 FROM chat_runs WHERE run_id=?", (inp_row["run_id"],)
+                    ).fetchone()
+                )
+                if not has_run:
+                    run_receipt = self._admit_user_message(
+                        {
+                            "operation_id": rec_op,
+                            "content": rec_text,
+                            "intent": "new",
+                        }
+                    )
+            else:
+                # Fresh submit or same-operation_id idempotent replay: _admit_user_message is idempotent by rec_op.
+                run_receipt = self._admit_user_message(
+                    {
+                        "operation_id": rec_op,
+                        "content": rec_text,
+                        "intent": "new",
+                    }
+                )
+        if result.get("changed"):
+            self.store.events.publish_ephemeral("resource.changed", {"resource": "chat_feedback"})
+        return web.json_response({**result, "run": run_receipt}, dumps=self.store.wire_json)
+
+    # ── Phase 3: Learned Preferences API ───────────────────────────────────────
+
+    async def handle_get_learned_preferences(self, request: web.Request) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import chat_feedback
+
+        data = await asyncio.to_thread(chat_feedback.list_learned_preferences, self.data)
+        return web.json_response(data, dumps=self.store.wire_json)
+
+    async def _run_learned_preference_mutation(
+        self,
+        request: web.Request,
+        *,
+        allowed_fields: set[str],
+        invalid_fields_message: str,
+        fn: Callable[[dict[str, Any]], Any],
+    ) -> web.Response:
+        if (refused := self._check_bearer(request)) is not None:
+            return refused
+        import chat_feedback
+
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) - allowed_fields:
+                raise ValueError(invalid_fields_message)
+            res = await asyncio.to_thread(fn, body)
+            if res.get("changed"):
+                # Learned-preference mutations invalidate `memories` only (never `chat_feedback`,
+                # which is scoped strictly to per-message reactions and choice-card states).
+                self.store.events.publish_ephemeral("resource.changed", {"resource": "memories"})
+            return web.json_response(res, dumps=self.store.wire_json)
+        except chat_feedback.PreferencePersistenceError as exc:
+            return web.json_response(
+                {"error": {"code": "persistence_failed", "message": str(exc)}},
+                status=500,
+                dumps=self.store.wire_json,
+            )
+        except LookupError as exc:
+            return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
+        except (ValueError, KeyError, TypeError) as exc:
+            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
+
+    async def handle_decide_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"proposal_id", "action"},
+            invalid_fields_message="Invalid proposal decision fields",
+            fn=lambda body: chat_feedback.decide_preference_proposal(
+                self.data,
+                body.get("proposal_id"),
+                body.get("action"),
+            ),
+        )
+
+    async def handle_edit_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "rule_text"},
+            invalid_fields_message="Invalid preference edit fields",
+            fn=lambda body: chat_feedback.edit_learned_preference(
+                self.data,
+                body.get("rule_id"),
+                body.get("rule_text"),
+            ),
+        )
+
+    async def handle_revoke_learned_preference(self, request: web.Request) -> web.Response:
+        import chat_feedback
+
+        def _invoke(body: dict[str, Any]) -> dict[str, Any]:
+            restore = body.get("restore", False)
+            if type(restore) is not bool:
+                raise ValueError("restore must be boolean")
+            return chat_feedback.revoke_learned_preference(
+                self.data,
+                body.get("rule_id"),
+                restore=restore,
+            )
+
+        return await self._run_learned_preference_mutation(
+            request,
+            allowed_fields={"rule_id", "restore"},
+            invalid_fields_message="Invalid preference revoke fields",
+            fn=_invoke,
+        )
 
     def _format_recording_reference_prompt(self, operation_id: str) -> str:
         return (
@@ -6903,8 +7443,9 @@ class SuperAgentGateway:
             "引用时使用片段的 citation_url。如果引用已失效，请告知用户重新选择。"
         )
 
-    async def _handle_post_message(self, request: web.Request) -> web.Response | web.StreamResponse:
-        value = await request.json()
+    def _admit_user_message(self, value: dict) -> dict:
+        if not isinstance(value, dict):
+            raise ValueError("Invalid message payload")
         allowed = {"operation_id", "content", "intent", "target_run_id", "execution_generation", "work_id", "attachments"}
         if set(value) - allowed:
             raise ValueError("Invalid message fields")
@@ -7062,6 +7603,11 @@ class SuperAgentGateway:
             "disposition": "steering" if target else "queued",
         }
         self.store.events.changed("run:" + run_id, "run.updated", {"run": receipt})
+        return receipt
+
+    async def _handle_post_message(self, request: web.Request) -> web.Response | web.StreamResponse:
+        value = await request.json()
+        receipt = self._admit_user_message(value)
         if request.headers.get("Accept") == "text/event-stream":
             return await self._stream_run_sse(request, receipt)
         return web.json_response(receipt)
@@ -7812,16 +8358,9 @@ class SuperAgentGateway:
         """
         if not text or not deliverables:
             return text
-        from life_pulse import _CHOICE_BLOCK_RE
+        from momo_choices_parser import stash_momo_choices_blocks
 
-        saved_blocks: list[str] = []
-
-        def _stash(match: re.Match[str]) -> str:
-            idx = len(saved_blocks)
-            saved_blocks.append(match.group(0))
-            return f"__MOMO_CHOICE_BLOCK_{idx}__"
-
-        cleaned = _CHOICE_BLOCK_RE.sub(_stash, text)
+        cleaned, saved_blocks = stash_momo_choices_blocks(text)
         roots: list[str] = ["$DSH_SUPERAGENT_MOMO_WORKSPACE"]
         for root in (self.data / "workspace", self.dsh_work_dir):
             for candidate in (str(root), str(root.expanduser())):
@@ -8019,7 +8558,7 @@ class SuperAgentGateway:
                 )
             return web.json_response({"status": "sent"})
 
-        if kind == "reply":
+        if kind == "reply" and result_outcome != "failed":
             self._clear_provider_notice_if_recovered(self._active_provider_hint())
         if linked_run:
             run_id = linked_run["run_id"]
@@ -8123,6 +8662,18 @@ class SuperAgentGateway:
         self._emit_run_stream(run_id, event)
         if not is_ack and not is_question and not intermediate:
             self._finish_run_stream(run_id, terminal_status)
+            clean_channel = channel_id.removeprefix("momo:")
+            if clean_channel.startswith("scheduled:"):
+                parts = clean_channel.split(":")
+                if len(parts) >= 2 and parts[1]:
+                    with suppress(Exception):
+                        self.scheduled_tasks.record_outcome(
+                            parts[1],
+                            status=terminal_status,
+                            summary=text[:200],
+                            now_ts=now,
+                        )
+                        self._notify_scheduled_tasks_changed()
         self.publish_live_state()
         return web.json_response({"status": "sent", "message_id": msg_id})
 
