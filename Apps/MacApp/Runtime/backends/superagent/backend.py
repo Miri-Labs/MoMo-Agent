@@ -113,7 +113,7 @@ class CodexAuthProvider:
         from codex_auth import get_codex_auth_status, resolve_codex_runtime_credentials
 
         if not get_codex_auth_status(auth_dir=auth_dir).get("logged_in"):
-            raise ModelSetupError("请先登录 Codex。")
+            raise ModelSetupError("请先登录 Codex。", issue_kind="auth")
         return resolve_codex_runtime_credentials(auth_dir=auth_dir)
 
     def _probe_once(self, model: str, credentials: dict[str, Any]) -> None:
@@ -273,9 +273,12 @@ class ClaudeAuthProvider:
             reporter.join(timeout=1)
 
     def resolve_credentials(self, model: str) -> dict[str, Any]:
-        from anthropic_transport import resolve_anthropic_credentials
+        from anthropic_transport import AnthropicAuthError, resolve_anthropic_credentials
 
-        return resolve_anthropic_credentials(model=model)
+        try:
+            return resolve_anthropic_credentials(model=model)
+        except AnthropicAuthError as exc:
+            raise ModelSetupError(str(exc), issue_kind="auth") from exc
 
     def probe(self, model: str, credentials: dict[str, Any]) -> None:
         from anthropic_transport import build_anthropic_client, build_anthropic_kwargs, is_oauth_token

@@ -292,11 +292,11 @@ def bundle(app: Path, python_home: Path, node_home: Path, identity: str) -> None
     # Verify relocation with no user site, no developer PATH, and no downloads.
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/var/empty', 'PYTHONDONTWRITEBYTECODE': '1', 'UV_OFFLINE': '1'}
     run(target / 'python/bin/python3.14', '-I', '-B', '-c',
-        'import sys, ssl, sqlite3, aiohttp, aiortc, cryptography, openai, anthropic, mcp, requests; '
+        'import sys, ssl, sqlite3, aiohttp, aiortc, cryptography, httpx, openai, anthropic, mcp, requests; '
         'sys.path.insert(0, sys.argv[1]); '
-        'import web_search; '
+        'import web_search, codex_auth, codex_transport, anthropic_transport; '
         'assert web_search.KEYLESS_VENDORS == ("parallel", "exa", "keenable"), web_search.KEYLESS_VENDORS; '
-        'print("Bundled Python + standalone web_search imports passed")',
+        'print("Bundled Python + standalone web_search + native provider imports passed")',
         str(target / 'Apps/MacApp/Runtime'), env=env)
     run(target / 'superagent/node_modules/.bin/dsh', '--version', env=env)
     run(target / 'node/bin/node', '-e',

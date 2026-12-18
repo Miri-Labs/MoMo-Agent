@@ -1,12 +1,15 @@
 """Native MoMo OpenAI Codex wire headers, env-only keepalive HTTP client, and Responses adapter.
 
 Provides:
+- `normalize_proxy_env_vars`: sanitizes bracketed IPv6 `NO_PROXY` entries (`[::1]`) and proxy
+  schemes (`socks://`, scheme-less `host:port`) so `httpx 0.28+` never crashes with `InvalidURL`.
 - `apply_required_codex_headers`: ChatGPT-Account-ID, data residency, and originator headers.
-- `build_keepalive_http_client`: env-only proxy + NO_PROXY handling (bypassing macOS _scproxy),
-  process-shared keepalive transports, and optional Python 3.14 stdlib zstd request compression.
+- `build_keepalive_http_client`: env-only proxy + NO_PROXY handling (bypassing macOS _scproxy
+  while keeping SSL_CERT_FILE/SSL_CERT_DIR support), process-shared keepalive transports, and
+  optional Python 3.14 stdlib zstd request compression.
 - `CodexCompletionsAdapter`: translates OpenAI `chat.completions.create()` calls (messages +
   function tools) onto `client.responses.create(..., store=False, stream=True)` for the ChatGPT
-  Codex backend.
+  Codex backend, preserving structured failure metadata for `provider_notice`.
 """
 from __future__ import annotations
 
@@ -25,6 +28,51 @@ CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 _SHARED_TRANSPORTS_LOCK = threading.Lock()
 _SHARED_TRANSPORTS: dict[tuple[Any, ...], Any] = {}
 _SHARED_TRANSPORTS_MAX = 16
+
+
+def normalize_proxy_url(raw: str) -> str:
+    """Normalize proxy env URLs so httpx accepts `socks://` and scheme-less `host:port` values."""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    if value.lower().startswith("socks://"):
+        return "socks5://" + value[len("socks://") :]
+    if "://" not in value:
+        return "http://" + value
+    return value
+
+
+def _sanitize_no_proxy_entry(raw_entry: str) -> str:
+    entry = raw_entry.strip()
+    if not entry:
+        return ""
+    # httpx 0.28 raises InvalidURL on bracketed IPv6 in NO_PROXY (e.g. `[::1]` or `[::1]/128`
+    # injected by Clash Verge / mihomo). Unwrap brackets when there is no explicit `:port`.
+    if entry.startswith("[") and "]" in entry:
+        end = entry.find("]")
+        inner = entry[1:end]
+        rest = entry[end + 1 :]
+        if not rest or rest.startswith("/"):
+            return inner + rest
+    return entry
+
+
+def normalize_proxy_env_vars() -> None:
+    """Sanitize process proxy/NO_PROXY env vars in place before constructing trust_env httpx clients."""
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(key)
+        if not raw or "[" not in raw:
+            continue
+        cleaned = ",".join(part for item in raw.split(",") if (part := _sanitize_no_proxy_entry(item)))
+        if cleaned != raw:
+            os.environ[key] = cleaned
+    for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        raw = os.environ.get(key)
+        if not raw:
+            continue
+        fixed = normalize_proxy_url(raw)
+        if fixed != raw:
+            os.environ[key] = fixed
 
 
 def is_official_codex_base_url(base_url: str) -> bool:
@@ -92,7 +140,7 @@ def _host_matches_no_proxy(hostname: str, port: int | None, no_proxy: str) -> bo
     with suppress(ValueError):
         host_ip = ipaddress.ip_address(host)
     for raw_entry in no_proxy.split(","):
-        entry = raw_entry.strip().lower()
+        entry = _sanitize_no_proxy_entry(raw_entry).lower()
         if not entry:
             continue
         if entry == "*":
@@ -125,7 +173,7 @@ def _host_matches_no_proxy(hostname: str, port: int | None, no_proxy: str) -> bo
     return False
 
 
-def _get_proxy_for_base_url(base_url: str) -> str | None:
+def get_proxy_for_base_url(base_url: str) -> str | None:
     parsed = urlparse(str(base_url or "https://chatgpt.com"))
     scheme = (parsed.scheme or "https").lower()
     hostname = parsed.hostname or ""
@@ -138,10 +186,13 @@ def _get_proxy_for_base_url(base_url: str) -> str | None:
     else:
         keys = ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
     for key in keys:
-        value = os.environ.get(key, "").strip()
+        value = normalize_proxy_url(os.environ.get(key, ""))
         if value:
             return value
     return None
+
+
+_get_proxy_for_base_url = get_proxy_for_base_url
 
 
 def _codex_request_compression_hooks(base_url: str, *, async_mode: bool = False) -> dict[str, list[Any]] | None:
@@ -207,44 +258,61 @@ atexit.register(close_shared_transports)
 
 def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False, verify: Any = True) -> Any:
     """Create an httpx client with env-only proxy routing, keepalive pooling, and Codex zstd compression."""
-    import httpx
+    try:
+        import httpx
 
-    proxy = _get_proxy_for_base_url(base_url)
-    limits = httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0)
-    timeout = httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0)
-    hooks = _codex_request_compression_hooks(base_url, async_mode=async_mode) or {}
+        normalize_proxy_env_vars()
+        proxy = _get_proxy_for_base_url(base_url)
+        limits = httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0)
+        timeout = httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0)
+        hooks = _codex_request_compression_hooks(base_url, async_mode=async_mode) or {}
 
-    if proxy is not None:
-        client_cls = httpx.AsyncClient if async_mode else httpx.Client
-        return client_cls(limits=limits, timeout=timeout, proxy=proxy, verify=verify, event_hooks=hooks)
+        if proxy is not None:
+            client_cls = httpx.AsyncClient if async_mode else httpx.Client
+            return client_cls(limits=limits, timeout=timeout, proxy=proxy, verify=verify, event_hooks=hooks)
 
-    if async_mode:
-        mounts = {
-            "http://": httpx.AsyncHTTPTransport(verify=verify, limits=limits),
-            "https://": httpx.AsyncHTTPTransport(verify=verify, limits=limits),
-        }
-        return httpx.AsyncClient(limits=limits, timeout=timeout, mounts=mounts, verify=verify, event_hooks=hooks)
+        if async_mode:
+            mounts = {
+                "http://": httpx.AsyncHTTPTransport(verify=verify, limits=limits),
+                "https://": httpx.AsyncHTTPTransport(verify=verify, limits=limits),
+            }
+            # Passing explicit `transport=` suppresses httpx's trust_env proxy lookup (_scproxy)
+            # while keeping `trust_env=True` for SSL_CERT_FILE/SSL_CERT_DIR.
+            return httpx.AsyncClient(
+                limits=limits,
+                timeout=timeout,
+                transport=mounts["https://"],
+                mounts=mounts,
+                verify=verify,
+                event_hooks=hooks,
+            )
 
-    verify_key: Any = verify if isinstance(verify, (bool, str)) else ("id", id(verify))
-    view_cls = _shared_transport_view_cls()
-    direct_limits = httpx.Limits(max_keepalive_connections=50, max_connections=1000, keepalive_expiry=20.0)
-    mounts: dict[str, Any] = {}
-    for scheme in ("http", "https"):
-        key = (scheme, verify_key)
-        with _SHARED_TRANSPORTS_LOCK:
-            shared = _SHARED_TRANSPORTS.get(key)
-            if shared is None:
-                shared = httpx.HTTPTransport(verify=verify, limits=direct_limits)
-                if len(_SHARED_TRANSPORTS) < _SHARED_TRANSPORTS_MAX:
-                    _SHARED_TRANSPORTS[key] = shared
-        mounts[f"{scheme}://"] = view_cls(shared)
-    return httpx.Client(
-        limits=limits,
-        timeout=timeout,
-        transport=mounts["https://"],
-        mounts=mounts,
-        event_hooks=hooks,
-    )
+        verify_key: Any = verify if isinstance(verify, (bool, str)) else ("id", id(verify))
+        view_cls = _shared_transport_view_cls()
+        direct_limits = httpx.Limits(max_keepalive_connections=50, max_connections=1000, keepalive_expiry=20.0)
+        mounts: dict[str, Any] = {}
+        for scheme in ("http", "https"):
+            key = (scheme, verify_key)
+            cached = True
+            with _SHARED_TRANSPORTS_LOCK:
+                shared = _SHARED_TRANSPORTS.get(key)
+                if shared is None:
+                    shared = httpx.HTTPTransport(verify=verify, limits=direct_limits)
+                    if len(_SHARED_TRANSPORTS) < _SHARED_TRANSPORTS_MAX:
+                        _SHARED_TRANSPORTS[key] = shared
+                    else:
+                        cached = False
+            # Wrap only pool-owned transports with no-op close; uncached transports close with their client.
+            mounts[f"{scheme}://"] = view_cls(shared) if cached else shared
+        return httpx.Client(
+            limits=limits,
+            timeout=timeout,
+            transport=mounts["https://"],
+            mounts=mounts,
+            event_hooks=hooks,
+        )
+    except Exception:
+        return None
 
 
 def _typed_message_item(role: str, content: Any) -> dict[str, Any]:
@@ -267,8 +335,20 @@ def _typed_message_item(role: str, content: Any) -> dict[str, Any]:
                 parts.append({"type": part_type, "text": item})
         if not parts:
             parts = [{"type": part_type, "text": ""}]
-        return {"role": role, "content": parts}
-    return {"role": role, "content": [{"type": part_type, "text": str(content or "")}]}
+        return {"type": "message", "role": role, "content": parts}
+    return {"type": "message", "role": role, "content": [{"type": part_type, "text": str(content or "")}]}
+
+
+def _extract_system_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            str(item.get("text") or "") if isinstance(item, dict) else str(item or "")
+            for item in content
+        ]
+        return "\n".join(p for p in parts if p.strip()).strip()
+    return str(content or "").strip()
 
 
 def _chat_messages_to_responses_input(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
@@ -280,10 +360,9 @@ def _chat_messages_to_responses_input(messages: list[dict[str, Any]]) -> tuple[s
         role = str(msg.get("role") or "user")
         content = msg.get("content")
         if role == "system":
-            if isinstance(content, str) and content.strip():
-                instructions_parts.append(content)
-            elif content:
-                instructions_parts.append(str(content))
+            sys_text = _extract_system_text(content)
+            if sys_text:
+                instructions_parts.append(sys_text)
             continue
         if role == "tool":
             call_id = str(msg.get("tool_call_id") or "").strip() or "call_0"
@@ -352,15 +431,30 @@ def _extract_usage(resp: Any) -> Any:
     return SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
 
 
+def _extract_message_text(item: Any) -> list[str]:
+    parts: list[str] = []
+    for block in _field(item, "content") or []:
+        if _field(block, "type") in ("output_text", "text"):
+            txt = _field(block, "text")
+            if isinstance(txt, str) and txt:
+                parts.append(txt)
+    return parts
+
+
 def _consume_responses_stream(event_stream: Any) -> tuple[list[str], list[Any], Any, str]:
-    text_parts: list[str] = []
-    # Map output_index/item_id -> {"id": call_id, "name": ..., "arguments": ...}
+    from provider_notice import check_stream_failure
+
+    delta_text_parts: list[str] = []
+    done_text_parts: list[str] = []
+    completed_text_parts: list[str] = []
+    fallback_output_text = ""
     pending_calls: dict[str, dict[str, str]] = {}
     ordered_call_keys: list[str] = []
     completed_calls: list[Any] = []
     seen_call_ids: set[str] = set()
     usage: Any = None
-    status: str = "completed"
+    status = ""
+    saw_terminal = False
 
     def _record_tool_call(call_id: str, name: str, arguments: str) -> None:
         cid = call_id or f"call_{len(completed_calls)}"
@@ -375,12 +469,22 @@ def _consume_responses_stream(event_stream: Any) -> tuple[list[str], list[Any], 
             )
         )
 
+    def _pending_args_for(item_id: str, call_id: str) -> str:
+        for lookup in (item_id, call_id):
+            if lookup and lookup in pending_calls and pending_calls[lookup]["arguments"]:
+                return pending_calls[lookup]["arguments"]
+        for entry in pending_calls.values():
+            if call_id and entry["call_id"] == call_id and entry["arguments"]:
+                return entry["arguments"]
+        return ""
+
     for event in event_stream:
+        check_stream_failure(event)
         etype = str(_field(event, "type") or "")
         if etype == "response.output_text.delta":
             delta = _field(event, "delta")
-            if isinstance(delta, str):
-                text_parts.append(delta)
+            if isinstance(delta, str) and delta:
+                delta_text_parts.append(delta)
         elif etype == "response.output_item.added":
             item = _field(event, "item")
             if _field(item, "type") == "function_call":
@@ -400,49 +504,49 @@ def _consume_responses_stream(event_stream: Any) -> tuple[list[str], list[Any], 
         elif etype == "response.function_call_arguments.done":
             key = str(_field(event, "item_id") or _field(event, "output_index", ""))
             args = _field(event, "arguments")
-            if key in pending_calls and isinstance(args, str):
+            if key in pending_calls and isinstance(args, str) and args:
                 pending_calls[key]["arguments"] = args
         elif etype == "response.output_item.done":
             item = _field(event, "item")
             itype = _field(item, "type")
             if itype == "function_call":
-                call_id = str(_field(item, "call_id") or _field(item, "id") or "")
+                item_id = str(_field(item, "id") or "")
+                call_id = str(_field(item, "call_id") or item_id)
                 name = str(_field(item, "name") or "")
-                args = str(_field(item, "arguments") or "{}")
+                raw_args = str(_field(item, "arguments") or "")
+                args = raw_args or _pending_args_for(item_id, call_id) or "{}"
                 _record_tool_call(call_id, name, args)
-            elif itype == "message" and not text_parts:
-                for block in _field(item, "content") or []:
-                    if _field(block, "type") in ("output_text", "text"):
-                        txt = _field(block, "text")
-                        if isinstance(txt, str) and txt:
-                            text_parts.append(txt)
+            elif itype == "message":
+                done_text_parts.extend(_extract_message_text(item))
         elif etype in ("response.completed", "response.incomplete"):
+            saw_terminal = True
             resp = _field(event, "response")
             usage = _extract_usage(resp) or usage
             status = str(_field(resp, "status") or ("incomplete" if etype == "response.incomplete" else "completed"))
+            output_text = _field(resp, "output_text")
+            if isinstance(output_text, str) and output_text:
+                fallback_output_text = output_text
             for item in _field(resp, "output") or []:
                 itype = _field(item, "type")
                 if itype == "function_call":
-                    _record_tool_call(
-                        str(_field(item, "call_id") or _field(item, "id") or ""),
-                        str(_field(item, "name") or ""),
-                        str(_field(item, "arguments") or "{}"),
-                    )
-                elif itype == "message" and not text_parts:
-                    for block in _field(item, "content") or []:
-                        if _field(block, "type") in ("output_text", "text"):
-                            txt = _field(block, "text")
-                            if isinstance(txt, str) and txt:
-                                text_parts.append(txt)
-        elif etype in ("response.failed", "error"):
-            err = _field(event, "error") or _field(_field(event, "response"), "error")
-            msg = str(_field(err, "message") or err or "Codex Responses stream failed")
-            raise RuntimeError(msg)
+                    item_id = str(_field(item, "id") or "")
+                    call_id = str(_field(item, "call_id") or item_id)
+                    raw_args = str(_field(item, "arguments") or "")
+                    args = raw_args or _pending_args_for(item_id, call_id) or "{}"
+                    _record_tool_call(call_id, str(_field(item, "name") or ""), args)
+                elif itype == "message":
+                    completed_text_parts.extend(_extract_message_text(item))
+
+    if not saw_terminal:
+        raise RuntimeError("Codex Responses stream ended before response.completed.")
 
     for key in ordered_call_keys:
         entry = pending_calls[key]
         _record_tool_call(entry["call_id"], entry["name"], entry["arguments"])
 
+    text_parts = delta_text_parts or done_text_parts or completed_text_parts or (
+        [fallback_output_text] if fallback_output_text else []
+    )
     if completed_calls:
         finish_reason = "tool_calls"
     elif status == "incomplete":
@@ -509,6 +613,8 @@ class CodexCompletionsAdapter:
             finally:
                 with suppress(Exception):
                     event_stream.close()
+            if timed_out.is_set():
+                raise TimeoutError(f"Codex Responses request timed out after {timeout}s")
         except Exception as exc:
             if timed_out.is_set():
                 raise TimeoutError(f"Codex Responses request timed out after {timeout}s") from exc

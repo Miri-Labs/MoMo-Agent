@@ -27,7 +27,7 @@ import webbrowser
 
 import httpx
 
-from codex_transport import codex_account_headers
+from codex_transport import codex_account_headers, get_proxy_for_base_url, normalize_proxy_env_vars
 
 CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_OAUTH_ISSUER = "https://auth.openai.com"
@@ -59,12 +59,11 @@ DEFAULT_CODEX_MODELS: tuple[str, ...] = (
 
 _LOCK_GUARD = threading.Lock()
 _LOCK_DEPTH: dict[Path, int] = {}
-_LOCK_FDS: dict[Path, int] = {}
 _LOCK_OWNERS: dict[Path, int] = {}
 
 
 class CodexAuthError(RuntimeError):
-    """Structured Codex OAuth error carrying error code and relogin classification."""
+    """Structured Codex OAuth error carrying error code, HTTP status, and relogin classification."""
 
     def __init__(
         self,
@@ -75,6 +74,7 @@ class CodexAuthError(RuntimeError):
         relogin_required: bool = False,
         retry_after: int | None = None,
         retryable: bool = False,
+        status_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.provider = provider
@@ -82,6 +82,7 @@ class CodexAuthError(RuntimeError):
         self.relogin_required = relogin_required
         self.retry_after = retry_after
         self.retryable = retryable
+        self.status_code = status_code
 
 
 def _utc_now_z() -> str:
@@ -155,7 +156,6 @@ def _auth_store_lock(auth_path: Path, timeout_seconds: float = AUTH_LOCK_TIMEOUT
                 time.sleep(0.05)
         with _LOCK_GUARD:
             _LOCK_OWNERS[lock_path] = tid
-            _LOCK_FDS[lock_path] = fd
             _LOCK_DEPTH[lock_path] = 1
         yield
     finally:
@@ -163,7 +163,6 @@ def _auth_store_lock(auth_path: Path, timeout_seconds: float = AUTH_LOCK_TIMEOUT
             with _LOCK_GUARD:
                 _LOCK_DEPTH.pop(lock_path, None)
                 _LOCK_OWNERS.pop(lock_path, None)
-                _LOCK_FDS.pop(lock_path, None)
             with suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
         with suppress(OSError):
@@ -191,13 +190,23 @@ def _load_auth_store(auth_path: Path, *, backup_corrupt: bool = False) -> dict[s
     if not auth_path.is_file():
         return {"version": 1, "providers": {}}
     try:
-        raw = json.loads(auth_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+        text = auth_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        if backup_corrupt:
+            # Never rename or wipe a valid auth.json on transient filesystem/FD errors during writes.
+            raise
+        return {"version": 1, "providers": {}}
+    try:
+        raw = json.loads(text)
+    except ValueError:
         if backup_corrupt:
             with suppress(OSError):
                 os.replace(auth_path, auth_path.with_name(auth_path.name + ".corrupt"))
         return {"version": 1, "providers": {}}
     if not isinstance(raw, dict):
+        if backup_corrupt:
+            with suppress(OSError):
+                os.replace(auth_path, auth_path.with_name(auth_path.name + ".corrupt"))
         return {"version": 1, "providers": {}}
     if not isinstance(raw.get("providers"), dict):
         raw["providers"] = {}
@@ -229,6 +238,8 @@ def _read_pool_token(store: dict[str, Any]) -> tuple[str, str]:
         if not isinstance(entry, dict):
             continue
         if str(entry.get("auth_type") or "").strip().lower() == "api_key":
+            continue
+        if str(entry.get("last_status") or "").strip().lower() == "dead":
             continue
         token = str(entry.get("access_token") or "").strip()
         if not token or token.startswith("sk-"):
@@ -317,7 +328,6 @@ def save_codex_tokens(
             "last_refresh": stamp,
             "tokens": {"access_token": access, "refresh_token": refresh},
         }
-        # Mirror into singleton-seeded legacy pool entries if present so old stores stay consistent.
         pool = store.get("credential_pool")
         entries = pool.get("openai-codex") if isinstance(pool, dict) else None
         if isinstance(entries, list):
@@ -336,12 +346,22 @@ def _cap_response_body(response: httpx.Response) -> None:
     content_length = response.headers.get("content-length")
     if content_length and content_length.isdigit() and int(content_length) > MAX_OAUTH_RESPONSE_BYTES:
         raise CodexAuthError("Codex OAuth response exceeded size limit.", code="codex_response_too_large")
-    body = response.read()
-    if len(body) > MAX_OAUTH_RESPONSE_BYTES:
-        raise CodexAuthError("Codex OAuth response exceeded size limit.", code="codex_response_too_large")
+    buf = bytearray()
+    for chunk in response.iter_bytes():
+        buf.extend(chunk)
+        if len(buf) > MAX_OAUTH_RESPONSE_BYTES:
+            response.close()
+            raise CodexAuthError("Codex OAuth response exceeded size limit.", code="codex_response_too_large")
+    response._content = bytes(buf)
 
 
-def _oauth_http_client(**kwargs: Any) -> httpx.Client:
+def _oauth_http_client(*, base_url: str = CODEX_OAUTH_ISSUER, **kwargs: Any) -> httpx.Client:
+    normalize_proxy_env_vars()
+    proxy = get_proxy_for_base_url(base_url)
+    if proxy is not None:
+        kwargs.setdefault("proxy", proxy)
+    else:
+        kwargs.setdefault("transport", httpx.HTTPTransport())
     return httpx.Client(event_hooks={"response": [_cap_response_body]}, **kwargs)
 
 
@@ -363,6 +383,7 @@ def _rate_limited_error(response: httpx.Response, *, during: str = "") -> CodexA
         relogin_required=False,
         retry_after=retry_after,
         retryable=True,
+        status_code=429,
     )
 
 
@@ -389,7 +410,7 @@ def _post_with_transient_retries(
 
 def _decode_refresh_error(response: httpx.Response) -> CodexAuthError:
     code = "codex_refresh_failed"
-    message = f"Codex token refresh failed with status {response.status_code}."
+    message = f"Codex token refresh failed (HTTP {response.status_code})."
     try:
         err = response.json()
     except ValueError:
@@ -402,17 +423,17 @@ def _decode_refresh_error(response: httpx.Response) -> CodexAuthError:
                 code = nested_code
             nested_msg = str(err_obj.get("message") or "").strip()
             if nested_msg:
-                message = f"Codex token refresh failed: {nested_msg}"
+                message = f"Codex token refresh failed ({code}): {nested_msg}"
         elif isinstance(err_obj, str) and err_obj.strip():
             code = err_obj.strip()
             desc = str(err.get("error_description") or err.get("message") or "").strip()
             if desc:
-                message = f"Codex token refresh failed: {desc}"
+                message = f"Codex token refresh failed ({code}): {desc}"
     relogin = (
         code in {"invalid_grant", "invalid_token", "invalid_request", "refresh_token_reused"}
         or response.status_code in {401, 403}
     )
-    return CodexAuthError(message, code=code, relogin_required=relogin)
+    return CodexAuthError(message, code=code, relogin_required=relogin, status_code=int(response.status_code))
 
 
 def refresh_codex_oauth_pure(refresh_token: str, *, timeout_seconds: float = 20.0) -> dict[str, str]:
@@ -477,31 +498,35 @@ def resolve_codex_runtime_credentials(
 
     access = str(tokens["access_token"]).strip()
     refresh = str(tokens["refresh_token"]).strip()
+    should_refresh = (not read_only) and (
+        bool(force_refresh)
+        or (refresh_if_expiring and _access_token_is_expiring(access, refresh_skew_seconds))
+    )
 
-    def _needs_refresh(candidate_access: str) -> bool:
-        if read_only:
-            return False
-        return bool(force_refresh) or (
-            refresh_if_expiring and _access_token_is_expiring(candidate_access, refresh_skew_seconds)
-        )
-
-    if _needs_refresh(access):
+    if should_refresh:
         timeout_seconds = 20.0
         lock_timeout = max(AUTH_LOCK_TIMEOUT_SECONDS, timeout_seconds + 5.0)
         with _auth_store_lock(auth_path, timeout_seconds=lock_timeout):
             latest_store = _load_auth_store(auth_path, backup_corrupt=False)
             latest_tokens, latest_stamp = _read_singleton_tokens(latest_store)
-            if latest_tokens is not None:
-                stored_access = str(latest_tokens["access_token"]).strip()
-                stored_refresh = str(latest_tokens["refresh_token"]).strip()
-                # Another MoMo process already rotated the single-use refresh token: adopt it.
-                if stored_refresh != refresh and (not _needs_refresh(stored_access) or not force_refresh):
-                    access, last_refresh = stored_access, latest_stamp
-                else:
-                    refreshed = refresh_codex_oauth_pure(stored_refresh, timeout_seconds=timeout_seconds)
-                    save_codex_tokens(refreshed, last_refresh=refreshed["last_refresh"], auth_dir=auth_path.parent)
-                    access = refreshed["access_token"]
-                    last_refresh = refreshed["last_refresh"]
+            if latest_tokens is None:
+                raise CodexAuthError(
+                    "MoMo Codex OAuth credentials were removed before refresh completed.",
+                    code="codex_auth_missing",
+                    relogin_required=True,
+                )
+            stored_access = str(latest_tokens["access_token"]).strip()
+            stored_refresh = str(latest_tokens["refresh_token"]).strip()
+            # Adopt peer-rotated tokens (even under force_refresh) as long as the peer produced
+            # a newer non-expiring access_token, avoiding double-spending single-use refresh tokens.
+            peer_rotated = stored_refresh != refresh or stored_access != access
+            if peer_rotated and not _access_token_is_expiring(stored_access, refresh_skew_seconds):
+                access, last_refresh = stored_access, latest_stamp
+            else:
+                refreshed = refresh_codex_oauth_pure(stored_refresh, timeout_seconds=timeout_seconds)
+                save_codex_tokens(refreshed, last_refresh=refreshed["last_refresh"], auth_dir=auth_path.parent)
+                access = refreshed["access_token"]
+                last_refresh = refreshed["last_refresh"]
 
     return {
         "provider": "openai-codex",
@@ -536,7 +561,7 @@ def request_device_code(issuer: str = CODEX_OAUTH_ISSUER, client_id: str = CODEX
     if resp.status_code != 200:
         raise CodexAuthError(f"Device code request returned status {resp.status_code}.", code="device_code_request_error")
     data = resp.json()
-    data["interval"] = max(3, int(data.get("interval", 5)))
+    data["interval"] = max(3, int(data.get("interval") or 5))
     if not data.get("user_code") or not data.get("device_auth_id"):
         raise CodexAuthError("Device code response missing required fields.", code="device_code_incomplete")
     return data
@@ -657,6 +682,9 @@ def codex_browser_login(
     received = threading.Event()
 
     class _CallbackHandler(BaseHTTPRequestHandler):
+        # Bound per-connection socket reads so speculative browser preconnects cannot wedge shutdown.
+        timeout = 5.0
+
         def do_GET(self) -> None:
             parsed = urlsplit(self.path)
             if parsed.path != CODEX_BROWSER_CALLBACK_PATH:
@@ -664,18 +692,25 @@ def codex_browser_login(
                 self.end_headers()
                 return
             params = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+            if not (params.get("code") or params.get("error")):
+                # Ignore stray prefetches / favicon probes without aborting the real OAuth redirect.
+                self.send_response(400)
+                self.end_headers()
+                return
             callback_result.update(params)
-            received.set()
-            body = (
-                "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;text-align:center'>"
-                "<h2>Authorization received</h2><p>You may return to MoMo Agent and close this tab.</p>"
-                "</body></html>"
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                body = (
+                    "<!doctype html><html><body style='font-family:-apple-system,sans-serif;padding:40px;text-align:center'>"
+                    "<h2>Authorization received</h2><p>You may return to MoMo Agent and close this tab.</p>"
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            finally:
+                received.set()
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -701,19 +736,30 @@ def codex_browser_login(
         "state": state,
     })
 
-    if on_authorize is not None:
-        on_authorize(auth_url)
-    if open_browser:
-        with suppress(Exception):
-            webbrowser.open(auth_url)
+    stop_serving = threading.Event()
 
-    wait = float(timeout_seconds or CODEX_BROWSER_CALLBACK_TIMEOUT_SECONDS)
-    deadline = time.monotonic() + wait
+    def _serve_loop() -> None:
+        while not received.is_set() and not stop_serving.is_set():
+            with suppress(OSError):
+                server.handle_request()
+
+    worker: threading.Thread | None = None
     try:
-        while not received.is_set() and time.monotonic() < deadline:
-            server.handle_request()
+        if on_authorize is not None:
+            on_authorize(auth_url)
+        if open_browser:
+            with suppress(Exception):
+                webbrowser.open(auth_url)
+        wait = float(timeout_seconds or CODEX_BROWSER_CALLBACK_TIMEOUT_SECONDS)
+        worker = threading.Thread(target=_serve_loop, daemon=True)
+        worker.start()
+        received.wait(timeout=wait)
     finally:
-        server.server_close()
+        stop_serving.set()
+        with suppress(OSError):
+            server.server_close()
+        if worker is not None:
+            worker.join(timeout=0.5)
 
     if not received.is_set():
         raise CodexAuthError("Browser login timed out waiting for callback.", code="codex_browser_callback_timeout")
@@ -750,9 +796,9 @@ def _fetch_live_codex_models(access_token: str, base_url: str) -> list[str]:
     base = base_url.rstrip("/")
     for version in ("99.0.0", "0.0.0"):
         try:
-            with _oauth_http_client(timeout=httpx.Timeout(10.0)) as client:
+            with _oauth_http_client(base_url=base, timeout=httpx.Timeout(10.0)) as client:
                 resp = client.get(f"{base}/models", params={"client_version": version}, headers=headers)
-        except (httpx.TransportError, OSError):
+        except (httpx.HTTPError, OSError, CodexAuthError):
             return []
         if resp.status_code != 200:
             continue

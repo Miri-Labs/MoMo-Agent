@@ -178,7 +178,7 @@ def main() -> int:
             message = str(error)
         elif (classified := classify_provider_issue(error, provider=args.provider, status_code=status)) is not None:
             message = classified["short_error"]
-        elif status in {401, 403}:
+        elif getattr(error, "relogin_required", False) is True or status in {401, 403}:
             message = "登录已失效或订阅不可用，请重新登录。"
         elif status == 429:
             message = "当前订阅额度暂时不可用，请稍后重试。"

@@ -170,9 +170,9 @@ def prepared_python(data: Path) -> Path:
 
 
 def dependency_identity(record: dict) -> dict:
-    # The vendored provider helpers are loaded from this release, so their
-    # location may change without invalidating the pinned environment.
-    return {key: value for key, value in record.items() if key != "source"}
+    # Release path (`source`) and the retired Hermes `upstream_commit` field do not
+    # change the locked Python packages installed in an existing source venv.
+    return {key: value for key, value in record.items() if key not in {"source", "upstream_commit"}}
 
 
 def prepare(data: Path, progress: Callable[[str], None] = lambda phase: None) -> None:

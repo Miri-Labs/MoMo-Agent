@@ -5,8 +5,9 @@ Owns:
   OAuth refresh across `~/.claude/.credentials.json` and macOS Keychain (`Claude Code-credentials`).
 - Anthropic Messages SDK client construction (`build_anthropic_client`) with OAuth Claude Code
   identity headers, Kimi/MiniMax/Azure endpoint handling, and `sdk.Omit()` dual-auth guards.
-- OpenAI-style messages/tools conversion (`build_anthropic_kwargs`) and streaming message helper
-  (`create_anthropic_message`) with MiniMax `usage: null` normalization.
+- OpenAI-style messages/tools conversion (`build_anthropic_kwargs`) with orphaned tool_use/tool_result
+  stripping, third-party base_url OAuth guard, and streaming message helper (`create_anthropic_message`)
+  with MiniMax `usage: null` normalization.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from contextlib import contextmanager, suppress
 import errno
 import fcntl
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +29,8 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from codex_transport import get_proxy_for_base_url, normalize_proxy_env_vars
 
 CLAUDE_MODELS: tuple[str, ...] = (
     "claude-fable-5.1",
@@ -94,7 +98,6 @@ _LEGACY_MANUAL_THINKING_CLAUDE = (
     "claude-haiku-4-5",
     "claude-haiku-4.5",
 )
-_NO_XHIGH_CLAUDE = ("claude-opus-4-6", "claude-opus-4.6", "claude-sonnet-4-6", "claude-sonnet-4.6")
 _MANDATORY_THINKING_CLAUDE = ("claude-fable", "claude-opus-5-5", "claude-opus-5.5")
 _BETWEEN_TOOLS_OFF_CLAUDE = ("claude-sonnet-5-5", "claude-sonnet-5.5")
 _OUTPUT_LIMITS = {
@@ -128,6 +131,8 @@ _DEAD_REFRESH_LOCK = threading.Lock()
 class AnthropicAuthError(RuntimeError):
     """Structured Claude / Anthropic OAuth error."""
 
+    relogin_required = True
+
 
 def is_oauth_token(key: str) -> bool:
     """True for Anthropic OAuth/setup tokens (`sk-ant-oat*`, `eyJ*`, `cc-*`); False for Console API keys."""
@@ -136,7 +141,6 @@ def is_oauth_token(key: str) -> bool:
     return key.startswith(("sk-ant-", "eyJ", "cc-"))
 
 
-# Backwards-compatible alias for internal callers.
 _is_oauth_token = is_oauth_token
 
 
@@ -270,9 +274,20 @@ def _find_keychain_item() -> tuple[str, dict[str, Any]] | None:
     return (account, payload) if isinstance(payload, dict) else None
 
 
+def _coerce_expires_ms(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    if isinstance(raw, str):
+        with suppress(ValueError):
+            return int(float(raw.strip()))
+    return 0
+
+
 def is_claude_code_token_valid(creds: dict[str, Any]) -> bool:
-    expires_at = creds.get("expiresAt", 0) or 0
-    return int(time.time() * 1000) < (int(expires_at) - 60_000) if expires_at else bool(creds.get("accessToken"))
+    expires_at = _coerce_expires_ms(creds.get("expiresAt", 0))
+    return int(time.time() * 1000) < (expires_at - 60_000) if expires_at > 0 else bool(creds.get("accessToken"))
 
 
 def read_claude_code_credentials() -> dict[str, Any] | None:
@@ -295,7 +310,7 @@ def read_claude_code_credentials() -> dict[str, Any] | None:
     file_valid = is_claude_code_token_valid(file_creds)
     if kc_valid != file_valid:
         return kc_creds if kc_valid else file_creds
-    return kc_creds if (kc_creds.get("expiresAt", 0) or 0) >= (file_creds.get("expiresAt", 0) or 0) else file_creds
+    return kc_creds if _coerce_expires_ms(kc_creds.get("expiresAt", 0)) >= _coerce_expires_ms(file_creds.get("expiresAt", 0)) else file_creds
 
 
 @contextmanager
@@ -338,17 +353,18 @@ def _atomic_write_credentials_file(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _mirror_to_keychain(access_token: str, refresh_token: str, expires_at_ms: int, *, spent_refresh_token: str) -> None:
+def _mirror_to_keychain(access_token: str, refresh_token: str, expires_at_ms: int, *, spent_refresh_token: str) -> bool:
+    """Update Claude Code's macOS Keychain item if it held the spent refresh token; return True if updated."""
     if platform.system() != "Darwin" or not spent_refresh_token:
-        return
-    with suppress(OSError, subprocess.SubprocessError, ValueError):
+        return False
+    try:
         item = _find_keychain_item()
         if item is None:
-            return
+            return False
         account, existing = item
         oauth = existing.get("claudeAiOauth")
         if not isinstance(oauth, dict) or oauth.get("refreshToken") != spent_refresh_token:
-            return
+            return False
         merged = dict(existing)
         merged_oauth = dict(oauth)
         merged_oauth.update({"accessToken": access_token, "refreshToken": refresh_token, "expiresAt": expires_at_ms})
@@ -357,7 +373,7 @@ def _mirror_to_keychain(access_token: str, refresh_token: str, expires_at_ms: in
         quoted_svc = '"' + _CLAUDE_CODE_KEYCHAIN_SERVICE.replace("\\", "\\\\").replace('"', '\\"') + '"'
         encoded = json.dumps(merged, separators=(",", ":"), ensure_ascii=True).encode("utf-8").hex()
         line = f"add-generic-password -U -a {quoted_acct} -s {quoted_svc} -X {encoded}\n"
-        subprocess.run(
+        res = subprocess.run(
             ["security", "-i"],
             input=line,
             capture_output=True,
@@ -367,6 +383,9 @@ def _mirror_to_keychain(access_token: str, refresh_token: str, expires_at_ms: in
             timeout=10,
             check=False,
         )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 def _refresh_claude_code_token(creds: dict[str, Any]) -> str | None:
@@ -378,7 +397,7 @@ def _refresh_claude_code_token(creds: dict[str, Any]) -> str | None:
             if (
                 current_token
                 and current_token != creds.get("accessToken", "")
-                and (current.get("expiresAt", 0) or 0) > 0
+                and _coerce_expires_ms(current.get("expiresAt", 0)) > 0
                 and is_claude_code_token_valid(current)
             ):
                 return current_token
@@ -417,7 +436,8 @@ def _refresh_claude_code_token(creds: dict[str, Any]) -> str | None:
                     err_code = ""
                     with suppress(OSError, ValueError):
                         err_body = json.loads(exc.read().decode("utf-8") or "{}")
-                        err_code = str(err_body.get("error") or "")
+                        if isinstance(err_body, dict):
+                            err_code = str(err_body.get("error") or "")
                     if exc.code in (400, 401) and err_code in {"invalid_grant", "invalid_token", "refresh_token_reused"}:
                         with _DEAD_REFRESH_LOCK:
                             _DEAD_REFRESH_FINGERPRINTS.add(fp)
@@ -432,20 +452,44 @@ def _refresh_claude_code_token(creds: dict[str, Any]) -> str | None:
             expires_in = int(result.get("expires_in") or 3600)
             expires_at_ms = int(time.time() * 1000) + expires_in * 1000
 
-            existing = json.loads(cred_path.read_text(encoding="utf-8-sig")) if cred_path.is_file() else {}
-            if not isinstance(existing, dict):
-                existing = {}
-            oauth_data: dict[str, Any] = {
-                "accessToken": new_access,
-                "refreshToken": new_refresh,
-                "expiresAt": expires_at_ms,
-            }
-            prev_oauth = existing.get("claudeAiOauth")
-            if isinstance(prev_oauth, dict) and "scopes" in prev_oauth:
-                oauth_data["scopes"] = prev_oauth["scopes"]
-            existing["claudeAiOauth"] = oauth_data
-            _atomic_write_credentials_file(cred_path, existing)
-            _mirror_to_keychain(new_access, new_refresh, expires_at_ms, spent_refresh_token=refresh_token)
+            # Mirror to macOS Keychain regardless of `.credentials.json` health so single-use
+            # rotations from Keychain-backed Claude Code >=2.1.114 are never lost on file errors.
+            kc_existing = _read_keychain_payload()
+            kc_mirrored = _mirror_to_keychain(
+                new_access,
+                new_refresh,
+                expires_at_ms,
+                spent_refresh_token=refresh_token,
+            )
+
+            file_committed = False
+            try:
+                existing: dict[str, Any] = {}
+                if cred_path.is_file():
+                    parsed_file = json.loads(cred_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(parsed_file, dict):
+                        existing = parsed_file
+                elif isinstance(kc_existing, dict):
+                    existing = dict(kc_existing)
+                prev_oauth = existing.get("claudeAiOauth")
+                oauth_data = dict(prev_oauth) if isinstance(prev_oauth, dict) else {}
+                oauth_data.update({
+                    "accessToken": new_access,
+                    "refreshToken": new_refresh,
+                    "expiresAt": expires_at_ms,
+                })
+                existing["claudeAiOauth"] = oauth_data
+                _atomic_write_credentials_file(cred_path, existing)
+                file_committed = True
+            except (OSError, ValueError):
+                file_committed = False
+
+            if not (file_committed or kc_mirrored):
+                # Refresh POST spent the single-use token, but neither store persisted the replacement:
+                # fail closed and mark the spent token dead so callers never replay it.
+                with _DEAD_REFRESH_LOCK:
+                    _DEAD_REFRESH_FINGERPRINTS.add(fp)
+                return None
             return new_access
     except (OSError, ValueError):
         return None
@@ -492,6 +536,17 @@ def resolve_anthropic_credentials(
     raise AnthropicAuthError("请先通过 Claude Code 登录 Claude 订阅账号。")
 
 
+def _parsed_hostname(base_url: str | None) -> str:
+    text = str(base_url or "").strip()
+    if not text:
+        return ""
+    return (urllib.parse.urlparse(text).hostname or "").lower()
+
+
+def _host_matches_domain(hostname: str, domain: str) -> bool:
+    return bool(hostname) and (hostname == domain or hostname.endswith("." + domain))
+
+
 def _normalized_url(base_url: str | None) -> str:
     return str(base_url or "").strip().rstrip("/").lower()
 
@@ -505,12 +560,12 @@ def _is_minimax(base_url: str | None) -> bool:
 
 
 def _is_azure(base_url: str | None) -> bool:
-    return "azure.com" in _normalized_url(base_url)
+    return _host_matches_domain(_parsed_hostname(base_url), "azure.com")
 
 
 def _is_third_party(base_url: str | None) -> bool:
-    norm = _normalized_url(base_url)
-    return bool(norm) and "anthropic.com" not in norm
+    host = _parsed_hostname(base_url)
+    return bool(host) and not _host_matches_domain(host, "anthropic.com")
 
 
 def _requires_bearer(base_url: str | None) -> bool:
@@ -529,18 +584,30 @@ def _common_betas(base_url: str | None) -> list[str]:
 def build_anthropic_client(api_key: str, base_url: str | None = None, timeout: float | None = None) -> Any:
     """Create an `anthropic.Anthropic` client sending exactly one auth header (never dual-auth)."""
     import anthropic as sdk
-    import httpx
 
+    normalize_proxy_env_vars()
     read_timeout = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else 900.0
+    timeout_arg: Any = (
+        sdk.Timeout(timeout=read_timeout, connect=10.0) if hasattr(sdk, "Timeout") else read_timeout
+    )
     kwargs: dict[str, Any] = {
-        "timeout": httpx.Timeout(timeout=read_timeout, connect=10.0),
+        "timeout": timeout_arg,
         "max_retries": 0,
     }
     normalized_base = re.sub(r"/v1/?$", "", str(base_url or "").strip().rstrip("/"))
+    target_url = normalized_base or "https://api.anthropic.com"
     if normalized_base:
         kwargs["base_url"] = normalized_base
         if _is_azure(normalized_base) and "api-version" not in normalized_base:
             kwargs["default_query"] = {"api-version": "2025-04-15"}
+    if hasattr(sdk, "DefaultHttpxClient"):
+        proxy = get_proxy_for_base_url(target_url)
+        http_mod_name = sdk.DefaultHttpxClient.__mro__[1].__module__.split(".")[0]
+        http_mod = importlib.import_module(http_mod_name)
+        transport_cls = getattr(http_mod, "HTTPTransport", None)
+        if transport_cls is not None:
+            transport = transport_cls(proxy=proxy) if proxy is not None else transport_cls()
+            kwargs["http_client"] = sdk.DefaultHttpxClient(transport=transport, timeout=timeout_arg)
 
     betas = _common_betas(normalized_base)
     if _is_kimi_coding(base_url):
@@ -660,6 +727,46 @@ def _convert_content_part(part: Any) -> dict[str, Any] | None:
     return dict(part)
 
 
+def _strip_orphaned_tool_blocks(result: list[dict[str, Any]]) -> None:
+    """Ensure every `tool_use` has a matching `tool_result` in the immediately following `user` message."""
+    for i, msg in enumerate(result):
+        if msg.get("role") != "assistant" or not isinstance(msg.get("content"), list):
+            continue
+        tool_use_ids = {b.get("id") for b in msg["content"] if isinstance(b, dict) and b.get("type") == "tool_use"}
+        if not tool_use_ids:
+            continue
+        next_result_ids: set[Any] = set()
+        if i + 1 < len(result):
+            nxt = result[i + 1]
+            if nxt.get("role") == "user" and isinstance(nxt.get("content"), list):
+                next_result_ids = {
+                    b.get("tool_use_id")
+                    for b in nxt["content"]
+                    if isinstance(b, dict) and b.get("type") == "tool_result"
+                }
+        orphaned = tool_use_ids - next_result_ids
+        if orphaned:
+            kept = [b for b in msg["content"] if not (isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") in orphaned)]
+            msg["content"] = kept or [{"type": "text", "text": "(tool call removed)"}]
+
+    surviving_ids: set[Any] = set()
+    for msg in result:
+        if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
+            surviving_ids |= {
+                b.get("id") for b in msg["content"] if isinstance(b, dict) and b.get("type") == "tool_use"
+            }
+    for msg in result:
+        if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
+            continue
+        kept = [
+            b
+            for b in msg["content"]
+            if not (isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") not in surviving_ids)
+        ]
+        if len(kept) != len(msg["content"]):
+            msg["content"] = kept or [{"type": "text", "text": "(tool result removed)"}]
+
+
 def _convert_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     system_blocks: list[dict[str, Any]] = []
     converted: list[dict[str, Any]] = []
@@ -740,6 +847,7 @@ def _convert_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
 
     if not merged or merged[0]["role"] != "user":
         merged.insert(0, {"role": "user", "content": "(empty message)"})
+    _strip_orphaned_tool_blocks(merged)
     return system_blocks, merged
 
 
@@ -780,13 +888,15 @@ def build_anthropic_kwargs(
     base_url: str | None = None,
 ) -> dict[str, Any]:
     """Build Anthropic Messages API kwargs from OpenAI-shaped messages and tools."""
-    del base_url
     system_blocks, anthropic_messages = _convert_messages(messages)
     anthropic_tools = _convert_tools(tools)
     normalized_model = _normalize_model_name(model)
     effective_max_tokens = _max_output_tokens(max_tokens, normalized_model)
+    # Never apply Claude Code OAuth identity or `mcp__` tool renaming on third-party relays
+    # (e.g. MiniMax Coding Plan JWTs starting with `eyJ...`).
+    effective_oauth = bool(is_oauth and not _is_third_party(base_url))
 
-    if is_oauth:
+    if effective_oauth:
         system_blocks = [{"type": "text", "text": _CLAUDE_CODE_SYSTEM_PREFIX}, *system_blocks]
         for tool in anthropic_tools:
             tool["name"] = _wire_tool_name(tool["name"])
@@ -812,7 +922,7 @@ def build_anthropic_kwargs(
         else:
             kwargs["tool_choice"] = {
                 "type": "tool",
-                "name": _wire_tool_name(tool_choice) if is_oauth else tool_choice,
+                "name": _wire_tool_name(tool_choice) if effective_oauth else tool_choice,
             }
     if isinstance(reasoning_config, dict):
         kwargs.update(_thinking_kwargs(reasoning_config, normalized_model))

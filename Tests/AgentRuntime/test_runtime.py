@@ -238,17 +238,17 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(0o600, marker.stat().st_mode & 0o777)
         self.assertEqual(preserved, {p: p.read_bytes() for p in preserved})
 
-    def test_legacy_prepared_marker_with_upstream_commit_upgrades_in_place(self):
+    def test_legacy_prepared_marker_with_upstream_commit_reuses_venv_without_reinstall(self):
         executable, marker, record = self.prepared_fixture()
         legacy = dict(record, upstream_commit='legacy-hermes-sha')
         marker.write_text(json.dumps(legacy))
-        with self.assertRaises(ValueError):
-            runtime.prepared_python(self.data)
+        # Source builds upgrading past Hermes removal keep working immediately with the existing venv.
+        self.assertEqual(executable, runtime.prepared_python(self.data))
         phases = []
         with patch.object(runtime, 'prepare_python_packages') as install:
             runtime._prepare_base_python(self.data, progress=phases.append)
-            install.assert_called_once_with(self.data, executable=executable)
-        self.assertEqual(['connection', 'ready'], phases)
+            install.assert_not_called()
+        self.assertEqual(['ready'], phases)
         self.assertEqual(runtime.fingerprint(), json.loads(marker.read_text()))
 
     def test_runtime_lock_upgrade_in_place_keeps_failure_retryable(self):

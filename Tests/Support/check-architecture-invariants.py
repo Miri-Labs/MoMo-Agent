@@ -2474,6 +2474,47 @@ def _find_lossy_float_timestamp_cursor_violations(source: str, rel_path: str) ->
     return violations
 
 
+_RETIRED_HERMES_IMPORT_ROOTS = frozenset({
+    "hermes_cli",
+    "hermes_constants",
+    "hermes_state",
+    "hermes_state_runtime",
+    "agent",
+    "gateway",
+    "tools",
+    "pm",
+})
+_RETIRED_HERMES_SKIP_DIRS = frozenset({".venv", "node_modules", ".build", ".gradle", "__pycache__", ".git"})
+
+
+def _find_retired_hermes_import_violations(root: Path) -> list[str]:
+    """Ensure zero Python modules in Apps/Scripts/Services/Tests import retired Vendor/HermesAgent packages."""
+    violations: list[str] = []
+    for scan_root in ("Apps", "Scripts", "Services", "Tests"):
+        base = root / scan_root
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            if any(part in _RETIRED_HERMES_SKIP_DIRS for part in py_file.parts):
+                continue
+            rel = py_file.relative_to(root).as_posix()
+            try:
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+            except (OSError, SyntaxError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top in _RETIRED_HERMES_IMPORT_ROOTS:
+                            violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top in _RETIRED_HERMES_IMPORT_ROOTS:
+                        violations.append(f"{rel}:{node.lineno} imports from {node.module}")
+    return violations
+
+
 def _find_agent_runtime_test_runner_violations(root: Path) -> list[str]:
     """Ensure AgentRuntime tests stay auto-discovered in CI with justified, live opt-outs."""
     violations: list[str] = []
@@ -3121,28 +3162,10 @@ def main() -> int:
         and not (ROOT / "Apps/MacApp/Desktop/MemoryWeb").exists(),
         "Vendor/HermesAgent, HermesAgent.UPSTREAM.json, and dead Hermes StarMap UI (MemoryUI/MemoryWeb) must remain removed",
     )
-    hermes_import_violations: list[str] = []
-    banned_hermes_roots = frozenset({"hermes_cli", "hermes_constants", "hermes_state", "hermes_state_runtime", "agent"})
-    for scan_root in ("Apps", "Scripts", "Tests"):
-        for py_file in sorted((ROOT / scan_root).rglob("*.py")):
-            rel = py_file.relative_to(ROOT).as_posix()
-            try:
-                tree = ast.parse(py_file.read_text(encoding="utf-8"))
-            except (OSError, SyntaxError):
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top = alias.name.split(".", 1)[0]
-                        if top in banned_hermes_roots:
-                            hermes_import_violations.append(f"{rel}:{node.lineno} imports {alias.name}")
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    top = node.module.split(".", 1)[0]
-                    if top in banned_hermes_roots:
-                        hermes_import_violations.append(f"{rel}:{node.lineno} imports from {node.module}")
+    hermes_import_violations = _find_retired_hermes_import_violations(ROOT)
     check(
         not hermes_import_violations,
-        "Zero Python modules may import retired Vendor/HermesAgent packages (hermes_cli/hermes_constants/hermes_state/agent.*): "
+        "Zero Python modules may import retired Vendor/HermesAgent packages (hermes_cli/hermes_constants/hermes_state/agent/gateway/tools/pm): "
         + "; ".join(hermes_import_violations[:5]),
     )
 
