@@ -161,8 +161,12 @@ final class DesktopModel {
     var dayStartHour = TranscriptReadingBoundary.defaultHour
     var lifePulseConfig = DesktopLifePulseConfig.default
     var proactiveSnapshot: DesktopProactiveSnapshot?
+    var learnedPreferencesRefreshToken = 0
     var taskStore: RemoteTaskStore? {
         didSet {
+            if taskStore != nil, taskStore !== oldValue {
+                learnedPreferencesRefreshToken &+= 1
+            }
             taskStore?.onRunSettled = { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -184,6 +188,26 @@ final class DesktopModel {
                         await self.interestReading.refresh(minimumInterval: 0)
                     } else {
                         await self.interestReading.refreshLatestTodos(minimumInterval: 0)
+                    }
+                }
+            }
+            taskStore?.onResourceInvalidated = { [weak self] domain in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch domain {
+                    case .memories:
+                        self.learnedPreferencesRefreshToken &+= 1
+                        await self.loadContext(silent: true)
+                    case .chatFeedback:
+                        // Reaction/choice sync is handled incrementally inside RemoteTaskStore.
+                        break
+                    case .today:
+                        self.interestReading.markStale()
+                        if self.selection == "today" {
+                            await self.interestReading.refresh(minimumInterval: 0)
+                        }
+                    default:
+                        break
                     }
                 }
             }

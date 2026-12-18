@@ -2190,6 +2190,15 @@ private struct DesktopChatTranscriptStage: View {
                     onError(error.localizedDescription)
                 }
             },
+            onMessageFeedback: { messageID, reaction in
+                Task { await store.setMessageFeedback(messageID: messageID, reaction: reaction) }
+            },
+            onChoiceDecision: { decision in
+                if decision.disposition == "proceed" {
+                    composerScroll.requestLatest()
+                }
+                Task { _ = await store.respondToChoice(decision) }
+            },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             }

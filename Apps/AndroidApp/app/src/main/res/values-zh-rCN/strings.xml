@@ -252,4 +252,20 @@
     <string name="desktop_scroll_hint">拖动可滚动 Mac 画面</string>
     <string name="desktop_screen_permission">在 Mac 的「隐私与安全性」中允许 MoMo Agent 录制屏幕。</string>
     <string name="desktop_input_permission">在 Mac 的「隐私与安全性」中允许 MoMo Agent 使用辅助功能，即可接管。</string>
+    <string name="learned_preferences_title">学到的偏好</string>
+    <string name="learned_pref_remember">记住</string>
+    <string name="learned_pref_ignore">忽略</string>
+    <string name="learned_pref_filter_all">全部</string>
+    <string name="learned_pref_filter_decision">推进边界</string>
+    <string name="learned_pref_filter_thumb">回复风格</string>
+    <string name="learned_pref_filter_observing">观察中</string>
+    <string name="learned_pref_source">来源</string>
+    <string name="learned_pref_edit">编辑</string>
+    <string name="learned_pref_forget">忘记</string>
+    <string name="learned_pref_undo">撤销</string>
+    <string name="learned_pref_save">保存</string>
+    <string name="learned_pref_reload">重新加载</string>
+    <string name="learned_pref_empty">还没有学到的偏好</string>
+    <string name="learned_pref_filter_empty">该分类下暂无偏好</string>
+    <string name="learned_pref_action_failed">操作未完成，请重试</string>
 </resources>

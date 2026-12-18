@@ -172,6 +172,11 @@
       "file": "cordis.patch.yml, src/app/{http,retry-health,role-models,runtime,session-management,sessions}.ts, tests/{bundle-patch,http,retry-health,role-models,session-management}.spec.ts, tests/fixtures/panel-server.ts, lib/index.js",
       "reason": "Eliminate reasoning-model compaction exhaustion and silent max-tokens main-session zombie deadlocks: raise compaction-basic maxTokens from 4096 to 16384 in router and worker presets; buffer compaction streams in installCompactionModelFallback so reasoning-only max-tokens truncations, MAX_TOKENS errors, and empty-text stops trim oldest turns, drop reasoningEffort, and raise maxTokens to 16384; surface terminal turn/end max-tokens as MAX_TOKENS in RetryHealth with consecutive streak tracking; add cooldown-guarded automatic main-session self-healing rotation on repeated max-tokens truncations, repeated compaction failures near context window limits, consecutive eval timeouts, and saturated/max-tokens startup sessions; expose privacy-safe masterSession runtime telemetry on GET /orchestrator/api/state.",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check (tsc --noEmit, 63/63 active test files / 1270 passed / 1 opt-in skipped, and tsdown build), Tests/Support/check-architecture-invariants.py PASS, Tests/Support/run-mac-desktop-checks.py PASS, and Tests/Support/run-agent-runtime-tests.py."
+    },
+    {
+      "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/index.js",
+      "reason": "Hot-inject LEARNINGS.md active rules (<=1200 chars, excluding cold archive/observing sections) inside tail systemPrompt.context('momo-memory') without touching surface-0 prefix cache, align PROACTIVE_PREFERENCES.md read budget to 5000 chars, exclude LEARNINGS.md from Top-80 vault index duplication, and fix memories directory fallback order to prefer memories -> profile/memories -> hermes/memories.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1270 passed / 1 opt-in skipped, and tsdown build updating lib/index.js)."
     }
   ]
 }

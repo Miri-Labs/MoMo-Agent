@@ -252,4 +252,20 @@
     <string name="desktop_scroll_hint">Drag to scroll the Mac screen</string>
     <string name="desktop_screen_permission">Allow Screen Recording for MoMo Agent in the privacy settings on your Mac.</string>
     <string name="desktop_input_permission">Allow Accessibility for MoMo Agent in the privacy settings on your Mac to take control.</string>
+    <string name="learned_preferences_title">Learned Preferences</string>
+    <string name="learned_pref_remember">Remember</string>
+    <string name="learned_pref_ignore">Ignore</string>
+    <string name="learned_pref_filter_all">All</string>
+    <string name="learned_pref_filter_decision">Action Boundaries</string>
+    <string name="learned_pref_filter_thumb">Reply Style</string>
+    <string name="learned_pref_filter_observing">Observing</string>
+    <string name="learned_pref_source">Source</string>
+    <string name="learned_pref_edit">Edit</string>
+    <string name="learned_pref_forget">Forget</string>
+    <string name="learned_pref_undo">Undo</string>
+    <string name="learned_pref_save">Save</string>
+    <string name="learned_pref_reload">Reload</string>
+    <string name="learned_pref_empty">No learned preferences yet</string>
+    <string name="learned_pref_filter_empty">No preferences in this category</string>
+    <string name="learned_pref_action_failed">Action could not be completed</string>
 </resources>
