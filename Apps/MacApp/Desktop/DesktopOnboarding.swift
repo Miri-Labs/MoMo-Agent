@@ -172,7 +172,12 @@ struct ModelConnectionFields: View {
                 page = nil
             }
         }
-        .onDisappear { if model.modelLogin != nil { model.cancelModelConnection() } }
+        .onDisappear {
+            if model.modelLogin != nil { model.cancelModelConnection() }
+            if !continueSetup, model.busy == nil {
+                model.restoreSavedModelSelection()
+            }
+        }
         .task {
             guard !continueSetup, !model.modelName.isEmpty, model.modelProvider != .api else { return }
             await model.refreshModelAccount()
@@ -211,6 +216,7 @@ struct ModelConnectionFields: View {
                 }
                 page = .choices
                 model.failure = nil
+                model.restoreSavedModelSelection()
             }
             .buttonStyle(DesktopSetupButton(minimumHeight: 32, fontSize: 13))
             .disabled(model.busy != nil || model.loadingModelAccount)

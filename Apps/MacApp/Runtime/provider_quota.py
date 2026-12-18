@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any
@@ -206,27 +207,24 @@ def _extract_codex_jwt_account_id(access_token: str) -> str:
 
 
 def _read_codex_oauth_credentials() -> tuple[str, str] | None:
-    """Read Codex OAuth (access_token, account_id) strictly read-only."""
+    """Read Codex OAuth (access_token, account_id) strictly read-only from MoMo's Hermes store.
+
+    Never fall back to `~/.codex/auth.json`: `CodexAuthProvider.status()` and runtime
+    execution strictly require MoMo's own Hermes OAuth session so refresh-token rotation
+    cannot invalidate the user's Codex CLI session. Quota reads must follow that same
+    login source of truth instead of showing quota for an unconnected Codex CLI account.
+    """
     with contextlib.suppress(Exception):
+        from hermes_cli.auth import get_codex_auth_status
         from hermes_cli.auth_codex import resolve_codex_runtime_credentials
 
+        if not get_codex_auth_status().get("logged_in"):
+            return None
         creds = resolve_codex_runtime_credentials(read_only=True)
         token = str((creds or {}).get("api_key") or "").strip()
         if token and not token.startswith("sk-"):
             acct = str((creds or {}).get("account_id") or "").strip() or _extract_codex_jwt_account_id(token)
             return token, acct
-    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    auth_file = codex_home / "auth.json"
-    if auth_file.is_file():
-        with contextlib.suppress(OSError, ValueError):
-            raw = json.loads(auth_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and not raw.get("OPENAI_API_KEY"):
-                tokens = raw.get("tokens")
-                if isinstance(tokens, dict):
-                    token = str(tokens.get("access_token") or "").strip()
-                    if token:
-                        acct = str(tokens.get("account_id") or "").strip() or _extract_codex_jwt_account_id(token)
-                        return token, acct
     return None
 
 
@@ -316,12 +314,31 @@ def parse_codex_usage_payload(payload: dict[str, Any], *, fetched_at: float | No
 
 def fetch_codex_quota(
     *,
+    data_dir: Path | None = None,
     requester: QuotaRequester = _default_requester,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     now: float | None = None,
 ) -> QuotaSnapshot:
     ref_now = float(now if now is not None else time.time())
-    creds = _read_codex_oauth_credentials()
+    if data_dir is not None:
+        from momo_agent import SOURCE, profile_directory
+        from superagent_runtime import _HERMES_HOME_LOCK
+
+        with _HERMES_HOME_LOCK:
+            hermes_src = str(SOURCE)
+            if hermes_src not in sys.path:
+                sys.path.insert(0, hermes_src)
+            old_hermes_home = os.environ.get("HERMES_HOME")
+            os.environ["HERMES_HOME"] = str(profile_directory(Path(data_dir)))
+            try:
+                creds = _read_codex_oauth_credentials()
+            finally:
+                if old_hermes_home is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = old_hermes_home
+    else:
+        creds = _read_codex_oauth_credentials()
     if creds is None:
         return _error_snapshot("openai-codex", "Codex", error="尚未登录 Codex 订阅账号。", status="unavailable", now=ref_now)
     access_token, account_id = creds
@@ -972,7 +989,7 @@ def fetch_active_model_quota(
     model_id = str(model_override or model_cfg.get("default") or "").strip()
 
     if raw_provider in ("codex", "openai-codex"):
-        return fetch_codex_quota(requester=requester, timeout=timeout, now=ref_now)
+        return fetch_codex_quota(data_dir=Path(data_dir), requester=requester, timeout=timeout, now=ref_now)
     if raw_provider in ("claude", "anthropic"):
         return fetch_claude_quota(requester=requester, timeout=timeout, now=ref_now)
     if raw_provider in ("agy", "antigravity"):
@@ -1030,7 +1047,7 @@ class QuotaCache:
     def __init__(self, ttl_seconds: float = QUOTA_CACHE_TTL_SECONDS) -> None:
         self._ttl = float(ttl_seconds)
         self._lock = threading.Lock()
-        self._cached_key: tuple[str, str, str, int] | None = None
+        self._cached_key: tuple[str, str, str, int, int] | None = None
         self._cached_at: float = 0.0
         self._cached_snap: QuotaSnapshot | None = None
 
@@ -1054,15 +1071,21 @@ class QuotaCache:
 
         cfg = load_config(Path(data_dir))
         model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
-        env_path = profile_directory(Path(data_dir)) / ".env"
+        profile_dir = profile_directory(Path(data_dir))
+        env_path = profile_dir / ".env"
+        auth_path = profile_dir / "auth.json"
         env_mtime = 0
+        auth_mtime = 0
         with contextlib.suppress(OSError):
             env_mtime = env_path.stat().st_mtime_ns
+        with contextlib.suppress(OSError):
+            auth_mtime = auth_path.stat().st_mtime_ns
         key = (
             str(model_cfg.get("provider") or "").strip().lower(),
             str(model_cfg.get("base_url") or "").strip(),
             str(model_cfg.get("default") or "").strip(),
             env_mtime,
+            auth_mtime,
         )
         with self._lock:
             if (

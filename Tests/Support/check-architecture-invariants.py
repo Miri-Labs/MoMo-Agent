@@ -3043,6 +3043,16 @@ def main() -> int:
     check(drawing_idx != -1 and ignores_idx != -1 and drawing_idx < ignores_idx,
           "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE .ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0")
 
+    provider_quota = read("Apps/MacApp/Runtime/provider_quota.py")
+    desktop_onboarding = read("Apps/MacApp/Desktop/DesktopOnboarding.swift")
+    desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
+    check("get_codex_auth_status().get(\"logged_in\")" in provider_quota
+          and "os.environ.get(\"CODEX_HOME\")" not in provider_quota,
+          "provider_quota.py: Codex quota must follow MoMo's Hermes login truth (get_codex_auth_status) and never fall back to local ~/.codex/auth.json")
+    check("model.restoreSavedModelSelection()" in desktop_onboarding
+          and "model.isPrepared && model.modelLogin == nil" in desktop_views,
+          "DesktopOnboarding/DesktopViews: cancelling or leaving an unsaved provider switch must restore saved modelProvider and hide quota while logging in")
+
     # 18. Context-pack per-section budgeting & full-window connector retention
     ir_py = read("Apps/MacApp/Context/interest_reading.py")
     check("pack_json[:" not in ir_py and "_serialize_budgeted_context_pack(" in ir_py,

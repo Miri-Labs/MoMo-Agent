@@ -618,16 +618,7 @@ final class DesktopModel {
             prepareDesktop()
         }
         loadDayBoundaryConfiguration()
-        if let model = Self.readModelConfiguration(from: profileDirectory.appendingPathComponent("config.yaml")),
-           let name = model["default"], !name.isEmpty {
-            modelProvider = switch model["provider"] {
-            case "openai-codex", "codex": .codex
-            case "anthropic", "claude": .claude
-            case "agy": .agy
-            default: .api
-            }
-            providerURL = model["base_url"] ?? ""; modelName = name
-        }
+        restoreSavedModelSelection()
         // Restore the local journal before checking network availability.
         if taskStore == nil, let connection {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -767,6 +758,27 @@ final class DesktopModel {
                 failure = error.localizedDescription
             }
         }
+    }
+
+    @discardableResult
+    func restoreSavedModelSelection() -> Bool {
+        guard let saved = Self.readModelConfiguration(from: profileDirectory.appendingPathComponent("config.yaml")),
+              let name = saved["default"], !name.isEmpty else {
+            return false
+        }
+        let savedProvider: DesktopModelProvider = switch saved["provider"] {
+        case "openai-codex", "codex": .codex
+        case "anthropic", "claude": .claude
+        case "agy": .agy
+        default: .api
+        }
+        let savedURL = saved["base_url"] ?? ""
+        if modelProvider != savedProvider {
+            modelProvider = savedProvider
+        }
+        providerURL = savedURL
+        modelName = name
+        return true
     }
 
     func matchesSavedModelProvider(_ provider: DesktopModelProvider) async -> Bool {

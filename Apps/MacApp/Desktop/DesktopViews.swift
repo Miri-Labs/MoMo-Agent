@@ -2694,7 +2694,7 @@ struct DesktopSettings: View {
                 }
                 .accessibilityIdentifier("settings.providerNotice")
             }
-            if model.isPrepared {
+            if model.isPrepared && model.modelLogin == nil {
                 Section("额度与用量") {
                     ModelQuotaCardView(
                         snapshot: model.modelQuota,
@@ -2722,7 +2722,8 @@ struct DesktopSettings: View {
             if let failure = model.failure { Text(failure).font(.callout).foregroundStyle(MoMoPalette.failure).textSelection(.enabled) }
         }
         .formStyle(.grouped)
-        .task(id: model.modelProvider) {
+        .task(id: "\(model.modelProvider.rawValue):\(model.modelLogin == nil):\(model.subscriptionConnected)") {
+            guard model.modelLogin == nil else { return }
             await model.refreshModelQuota()
         }
     }
