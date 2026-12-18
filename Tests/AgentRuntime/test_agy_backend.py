@@ -463,6 +463,11 @@ def handle_prompt(rid, params):
     elif "Chat Orchestrator" in sys_prompt and "前台主会话禁止直接调用本地命令行" in raw_text:
         if sess.get("pending_raw_reply"):
             reply = sess.pop("pending_raw_reply")
+        elif sess.get("double_deny"):
+            sess.pop("double_deny", None)
+            request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "whoami"}})
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+            return
         else:
             call_mcp(
                 sid,
@@ -476,6 +481,11 @@ def handle_prompt(rid, params):
                 },
             )
             reply = "已派发。"
+    elif "Chat Orchestrator" in sys_prompt and "ROUTER_DOUBLE_DENY" in text:
+        sess["double_deny"] = True
+        request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "whoami"}})
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+        return
     elif "Chat Orchestrator" in sys_prompt and "ROUTER_SELF_HEAL_DISPATCH" in text:
         request_permission(sid, {"name": "run_command", "kind": "execute", "args": {"CommandLine": "ls -la"}})
         emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
@@ -1725,11 +1735,15 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         )
         now = time.time()
         with gw.bridge.db:
-            for rid, st in (("orphan-started", "started"), ("orphan-queued", "queued")):
+            for rid, st, intent_v, deliv_v in (
+                ("orphan-started", "started", "new", None),
+                ("orphan-queued", "queued", "new", None),
+                ("orphan-steer", "started", "steer", "pending"),
+            ):
                 gw.bridge.db.execute(
-                    """INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, created_at, updated_at)
-                       VALUES(?,?,?,?,?,?,?,?)""",
-                    (rid, str(uuid.uuid4()), gw.store.identity["root"], f"work-{rid}", "Old", st, now - 60, now - 60),
+                    """INSERT INTO chat_runs(run_id, operation_id, session_id, work_id, title, status, intent, delivery_state, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (rid, str(uuid.uuid4()), gw.store.identity["root"], f"work-{rid}", "Old", st, intent_v, deliv_v, now - 60, now - 60),
                 )
 
         server = TestServer(gw.create_app())
@@ -1738,12 +1752,14 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         # Bind gateway's configured MCP port to the live TestServer port so ACP processes hit /momo/internal/agy/mcp directly!
         gw.connection["port"] = server.port
         try:
-            # 0. Verify startup reconciled orphaned runs AND watermarked historical triggers (zero replay!).
-            for rid in ("orphan-started", "orphan-queued"):
-                row = gw.bridge.db.execute("SELECT status, error, cancellable FROM chat_runs WHERE run_id=?", (rid,)).fetchone()
+            # 0. Verify startup reconciled orphaned runs (including settling steer delivery_state='not_applied') AND watermarked historical triggers!
+            for rid in ("orphan-started", "orphan-queued", "orphan-steer"):
+                row = gw.bridge.db.execute("SELECT status, error, cancellable, delivery_state FROM chat_runs WHERE run_id=?", (rid,)).fetchone()
                 self.assertEqual(row["status"], "failed")
                 self.assertEqual(row["error"], "gateway_restarted")
                 self.assertEqual(row["cancellable"], 0)
+                if rid == "orphan-steer":
+                    self.assertEqual(row["delivery_state"], "not_applied")
             hist_row = gw.bridge.db.execute("SELECT polled_at FROM triggers WHERE id='momo:transcript:historical-old:1'").fetchone()
             self.assertIsNotNone(hist_row["polled_at"])
             await asyncio.sleep(0.15)
@@ -4285,7 +4301,9 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 )
                 fail_row = gw.bridge.db.execute("SELECT status, error FROM chat_runs WHERE run_id=?", (fail_run_id,)).fetchone()
                 self.assertEqual(fail_row["status"], "failed")
-                self.assertTrue(str(fail_row["error"] or "").strip())
+                # Keep chat_runs.error=NULL when assistant failure bubble already carries the explanation
+                # so RemoteTaskStore.swift does NOT render a duplicate system failure banner underneath!
+                self.assertIsNone(fail_row["error"])
                 self.assertTrue(
                     any("抱歉，刚才交办的任务执行中断了" in r["content"] for r in _assistant_rows()),
                     "Post-ack worker crash must deliver an honest failure message to the user",
@@ -4403,12 +4421,43 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(crash_row["delivery_state"], "not_applied")
                 self.assertEqual(gw._main_chat_session_id, "")
 
-                # Stop ZETA via /momo/v1/proactive (sibling sweep!) -> cancels attached chat_runs cleanly!
-                pro_stop = await client.post("/momo/v1/proactive", headers=headers, json={"stop_ticket_id": zeta_tid})
-                self.assertEqual(pro_stop.status, 200)
+                # While ZETA is STILL running after a direct-replied steer on the SAME work_id:
+                # GET /work/{W1} must STILL project ZETA's active worker (not the direct-replied steer),
+                # AND POST /work/{W1}/cancel (without target_run_id) must cancel ZETA instead of 409!
+                zeta_work_id = gw.bridge.db.execute("SELECT work_id FROM chat_runs WHERE run_id=?", (zeta_run_id,)).fetchone()["work_id"]
+                work_detail_live = await (await client.get(f"/momo/v1/conversation/work/{zeta_work_id}", headers=headers)).json()
+                self.assertEqual(work_detail_live["status"], "running")
+                self.assertEqual(work_detail_live["ticket_id"], zeta_tid)
+
+                # Stop ZETA via /work/{W1}/cancel without target_run_id -> must cancel ZETA (not 409 on direct steer)!
+                cancel_zeta = await client.post(
+                    f"/momo/v1/conversation/work/{zeta_work_id}/cancel",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "execution_generation": 1},
+                )
+                self.assertEqual(cancel_zeta.status, 200)
                 await _wait_until(
                     lambda: gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (zeta_run_id,)).fetchone()["status"] == "cancelled",
-                    label="ZETA cancelled via /momo/v1/proactive stop_ticket_id",
+                    label="ZETA cancelled via /work/{W1}/cancel after direct steer",
+                )
+
+                # Also verify /momo/v1/proactive stop_ticket_id sibling sweep cancels a live Chat Worker's chat_runs!
+                r_eta = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:1.2:ETA"},
+                )
+                eta_run_id = (await r_eta.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == eta_run_id for w in gw._active_workers.values()),
+                    label="ETA active worker",
+                )
+                eta_tid = gw.bridge.db.execute("SELECT ticket_id FROM chat_runs WHERE run_id=?", (eta_run_id,)).fetchone()["ticket_id"]
+                pro_stop = await client.post("/momo/v1/proactive", headers=headers, json={"stop_ticket_id": eta_tid})
+                self.assertEqual(pro_stop.status, 200)
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (eta_run_id,)).fetchone()["status"] == "cancelled",
+                    label="ETA cancelled via /momo/v1/proactive stop_ticket_id",
                 )
 
                 # Next turn recovers cleanly with a brand-new Router session.
@@ -4422,11 +4471,10 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(gw._main_chat_session_id)
                 self.assertNotEqual(gw._main_chat_session_id, pre_crash_sid)
 
-                # 13. Racing cancel/stop MUST NOT clobber an already-completed run or ticket (returns 409 on /cancel)!
+                # 13. Racing cancel/stop MUST NOT clobber an already-completed run or ticket (both return 409)!
                 alpha_row_done = gw.bridge.db.execute("SELECT work_id, ticket_id, execution_generation FROM chat_runs WHERE run_id=?", (alpha_run_id,)).fetchone()
                 stop_done = await client.post(f"/v1/runs/{alpha_run_id}/stop", headers=headers)
-                self.assertEqual(stop_done.status, 200)
-                self.assertEqual((await stop_done.json())["status"], "completed")
+                self.assertEqual(stop_done.status, 409)
                 cancel_done = await client.post(
                     f"/momo/v1/conversation/work/{alpha_row_done['work_id']}/cancel",
                     headers=headers,
@@ -4444,15 +4492,91 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 alpha_ticket = next(t for t in gw._cached_tickets if t.get("id") == alpha_row_done["ticket_id"])
                 self.assertEqual((alpha_ticket.get("ended") or {}).get("outcome"), "completed")
 
-                # 14. Inactive _parse_worker_session normalizes stuck 'running' activities to 'completed',
-                #     and _active_work_turns has zero leaked entries once workers settle.
-                stuck_trace = WorkerTrace(ticket_id="stuck-act-check", worktree_path=str(self.data))
-                stuck_trace.activities.append({"id": "a1", "title": "step", "status": "running"})
-                gw._record_worker_trace("stuck-act-check", stuck_trace)
-                _, _, _, _, active_acts = gw._parse_worker_session("stuck-act-check", is_active=True)
-                _, _, _, _, ended_acts = gw._parse_worker_session("stuck-act-check", is_active=False)
-                self.assertEqual(active_acts[0]["status"], "running")
-                self.assertEqual(ended_acts[0]["status"], "completed")
+                # 14. Steering a cross-work_id attached follow-up (`W2`) MUST find & preserve Worker `T1` (NOT kill it)!
+                r_theta_1 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_SLOW:0.80:THETA"},
+                )
+                theta_r1 = (await r_theta_1.json())["run_id"]
+                await _wait_until(
+                    lambda: any(w.get("run_id") == theta_r1 for w in gw._active_workers.values()),
+                    label="THETA active worker",
+                )
+                r_theta_2 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "CHAT_WORKER_ATTACH_NOW CHAT_ATTACH_MARKER"},
+                )
+                theta_r2 = (await r_theta_2.json())["run_id"]
+                await _wait_until(
+                    lambda: gw.bridge.db.execute("SELECT ticket_id FROM chat_runs WHERE run_id=?", (theta_r2,)).fetchone()["ticket_id"] is not None,
+                    label="THETA R2 attached",
+                )
+                # Steer R2 (work_id=W2) with inspect -> must NOT kill T1!
+                sse_steer_r2 = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={
+                        "operation_id": str(uuid.uuid4()),
+                        "intent": "steer",
+                        "target_run_id": theta_r2,
+                        "execution_generation": 1,
+                        "content": "CHAT_WORKER_INSPECT_NOW",
+                    },
+                )
+                self.assertIn("INSPECT_JSON=", await sse_steer_r2.text())
+                await _wait_until(
+                    lambda: (
+                        gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (theta_r1,)).fetchone()["status"] == "completed"
+                        and gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (theta_r2,)).fetchone()["status"] == "completed"
+                    ),
+                    label="THETA R1+R2 completed cleanly after steering R2",
+                )
+
+                # 15. Double policy denial after nudge auto-dispatches a background Worker instead of silently cancelling!
+                sse_double_deny = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**headers, "Accept": "text/event-stream"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "ROUTER_DOUBLE_DENY"},
+                )
+                dd_wire = await sse_double_deny.text()
+                self.assertIn("好嘞，我这就帮你去查实处理", dd_wire)
+                self.assertIn("event: run.completed", dd_wire)
+
+                # 16. Prompt summarization preserves trailing recording/image blocks, _clip_with_choices_tail preserves
+                #     trailing momo-choices JSON, and WorkerTrace caps activities to 40 + normalizes inactive running steps!
+                long_with_media = (
+                    "请结合这些资料帮我分析\n\n[附件文件: report.txt]\n"
+                    + ("X" * 2600)
+                    + "\n\n[用户选中的录音转录：rec-99]\n[用户附带图片: /tmp/shot.png]"
+                )
+                summarized = gw._summarize_prompt_for_router(long_with_media)
+                self.assertIn("[用户选中的录音转录：rec-99]", summarized)
+                self.assertIn("[用户附带图片: /tmp/shot.png]", summarized)
+                self.assertLess(len(summarized), 1800)
+
+                long_choices_reply = ("详细分析正文。" * 300) + '\n\n```momo-choices\n{"title":"选一个","multi":false,"options":[{"label":"方案二","reply":"按方案二办"}]}\n```'
+                clipped_choices = gw._clip_with_choices_tail(long_choices_reply, 600)
+                self.assertIn("```momo-choices", clipped_choices)
+                self.assertIn("按方案二办", clipped_choices)
+                self.assertLessEqual(len(clipped_choices), 610)
+
+                bounded_trace = WorkerTrace(ticket_id="bounded-act-check", worktree_path=str(self.data))
+                self.assertFalse(bounded_trace.record_acp_update({"sessionUpdate": "agent_message_chunk"}))
+                for i in range(55):
+                    self.assertTrue(
+                        bounded_trace.record_acp_update(
+                            {"sessionUpdate": "tool_call", "toolCallId": f"tc-{i}", "title": f"step-{i}", "status": "in_progress"}
+                        )
+                    )
+                gw._record_worker_trace("bounded-act-check", bounded_trace)
+                _, steps_n, _, _, active_acts = gw._parse_worker_session("bounded-act-check", is_active=True)
+                _, _, _, _, ended_acts = gw._parse_worker_session("bounded-act-check", is_active=False)
+                self.assertEqual(steps_n, 55)
+                self.assertEqual(len(active_acts), 40)
+                self.assertEqual(active_acts[-1]["status"], "running")
+                self.assertEqual(ended_acts[-1]["status"], "completed")
                 await _wait_until(lambda: not gw._active_workers, label="all workers settled")
                 self.assertEqual(gw._active_work_turns, {})
             finally:

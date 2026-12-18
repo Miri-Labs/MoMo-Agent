@@ -91,9 +91,39 @@ class TriageDecision:
     choices: dict[str, Any] | None = None
 
 
+MAX_TRACE_ACTIVITIES = 40
+
+
+def _clip_preserving_trailing_markers(text: str, max_chars: int) -> str:
+    """Clip long follow-up text to `max_chars` while keeping recording/image reference blocks intact."""
+    if len(text) <= max_chars:
+        return text
+    preserved: list[str] = []
+    body = text
+    for marker in ("[用户选中的录音转录：", "[用户附带图片:"):
+        start = 0
+        while True:
+            idx = body.find(marker, start)
+            if idx < 0:
+                break
+            end = body.find("\n\n[", idx + len(marker))
+            block = body[idx:] if end < 0 else body[idx:end]
+            preserved.append(block.strip())
+            body = (body[:idx] + ("\n\n" if end >= 0 else "") + (body[end + 2 :] if end >= 0 else "")).strip()
+            start = idx
+    if not preserved:
+        return text[:max_chars]
+    tail = "\n\n".join(preserved)
+    if len(tail) >= max_chars:
+        return tail[:max_chars]
+    head_budget = max(0, max_chars - len(tail) - 16)
+    head = body[:head_budget].rstrip()
+    return f"{head}\n…\n\n{tail}" if head else tail
+
+
 @dataclass
 class WorkerTrace:
-    """Live activity trace surfaced to `/momo/v1/conversation/work/{id}` (WorkDetail)."""
+    """Thread-safe, bounded live activity trace surfaced to `/momo/v1/conversation/work/{id}`."""
 
     ticket_id: str
     worktree_path: str
@@ -102,12 +132,38 @@ class WorkerTrace:
     todos: list[dict[str, Any]] = field(default_factory=list)
     activities: list[dict[str, Any]] = field(default_factory=list)
     _activity_index: dict[str, int] = field(default_factory=dict, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def record_acp_update(self, update: dict[str, Any], *, cli_path: str = "") -> None:
+    def bump_turn(self, count: int | None = None) -> None:
+        with self._lock:
+            self.turn_count = (self.turn_count + 1) if count is None else int(count)
+
+    def snapshot(self, *, is_active: bool = True) -> tuple[int, int, str, list[dict[str, Any]], list[dict[str, Any]]]:
+        with self._lock:
+            acts = [dict(a) for a in self.activities[-MAX_TRACE_ACTIVITIES:]]
+            if not is_active:
+                for act in acts:
+                    if act.get("status") in ("running", "in_progress"):
+                        act["status"] = "completed"
+            return (
+                self.turn_count,
+                self.step_count,
+                self.worktree_path,
+                [dict(t) for t in self.todos],
+                acts,
+            )
+
+    def recent_activities(self, limit: int = 4) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(a) for a in self.activities[-max(1, int(limit)) :]]
+
+    def record_acp_update(self, update: dict[str, Any], *, cli_path: str = "") -> bool:
         utype = str(update.get("sessionUpdate") or "")
+        if utype not in ("tool_call", "tool_call_update"):
+            return False
         now = time.time()
-        if utype in ("tool_call", "tool_call_update"):
-            call_id = str(update.get("toolCallId") or f"call-{len(self.activities)}")
+        with self._lock:
+            call_id = str(update.get("toolCallId") or f"call-{self.step_count}-{len(self.activities)}")
             name = str(update.get("name") or update.get("title") or "tool")
             raw_status = str(update.get("status") or "in_progress").lower()
             status = (
@@ -161,6 +217,10 @@ class WorkerTrace:
                 self.step_count += 1
                 self._activity_index[call_id] = len(self.activities)
                 self.activities.append(entry)
+                if len(self.activities) > MAX_TRACE_ACTIVITIES:
+                    self.activities = self.activities[-MAX_TRACE_ACTIVITIES:]
+                    self._activity_index = {str(a.get("id") or ""): i for i, a in enumerate(self.activities)}
+            return True
 
 
 @dataclass
@@ -734,13 +794,12 @@ class AgyWorkerRunner:
         deadline = (time.monotonic() + float(self._timeout)) if self._timeout is not None else None
         try:
             policy = AllowAllPolicy()
-            trace.turn_count = 1
+            trace.bump_turn(1)
             if on_trace is not None:
                 on_trace(trace)
 
             def _on_update(su: dict[str, Any]) -> None:
-                trace.record_acp_update(su, cli_path=cli_str)
-                if on_trace is not None:
+                if trace.record_acp_update(su, cli_path=cli_str) and on_trace is not None:
                     on_trace(trace)
 
             try:
@@ -781,10 +840,10 @@ class AgyWorkerRunner:
                     if not chunks:
                         break
                     followup_turns += 1
-                    trace.turn_count += 1
+                    trace.bump_turn()
                     if on_trace is not None:
                         on_trace(trace)
-                    merged_chunks = "\n\n---\n\n".join(chunks)[:8000]
+                    merged_chunks = _clip_preserving_trailing_markers("\n\n---\n\n".join(chunks), 8000)
                     if is_explicit_chat:
                         followup_prompt = (
                             "[主人刚刚补充/纠偏的新消息]\n"

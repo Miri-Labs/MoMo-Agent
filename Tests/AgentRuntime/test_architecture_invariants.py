@@ -841,15 +841,19 @@ jobs:
         v3b = INV._find_agy_chat_router_isolation_violations(gw_src, m3b, mcp_src)
         self.assertTrue(any("strictly disjoint" in v for v in v3b), v3b)
 
-        # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker fails.
+        # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker or _mcp_attach_chat_worker fails.
         m4 = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",', 1)
         v4 = INV._find_agy_chat_router_isolation_violations(m4, pol_src, mcp_src)
-        self.assertTrue(any("acknowledgement" in v for v in v4), v4)
+        self.assertTrue(any("_mcp_dispatch_chat_worker" in v and "acknowledgement" in v for v in v4), v4)
+
+        m4b = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",')
+        v4b = INV._find_agy_chat_router_isolation_violations(m4b, pol_src, mcp_src)
+        self.assertTrue(any("_mcp_attach_chat_worker" in v and "acknowledgement" in v for v in v4b), v4b)
 
         # Mutation 5: passing delivery_cwd inside _run_chat_worker breaks worktree scoping and fails.
         m5 = gw_src.replace(
-            "direct_run_id=target_run_id,\n                        legacy_since_ns=worker_started_ns,",
-            "delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,\n                        legacy_since_ns=worker_started_ns,",
+            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        direct_run_id=target_run_id,',
+            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
             1,
         )
         v5 = INV._find_agy_chat_router_isolation_violations(m5, pol_src, mcp_src)

@@ -1208,11 +1208,11 @@ def _find_agy_chat_router_isolation_violations(
             "backends/agy/gateway.py: _dispatch_chat_trigger must scope Chat Router with McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS) and _mcp_servers(router_only=True), never AllowAllPolicy()"
         )
 
-    # 4. gateway.py: _mcp_dispatch_chat_worker must emit immediate 'acknowledgement' and spawn _run_chat_worker.
-    fn_mcp_dispatch = _find_func_ast(gw_ast, "_mcp_dispatch_chat_worker", class_name="AgyGateway")
-    has_ack_deliver = False
-    if fn_mcp_dispatch is not None:
-        for node in ast.walk(fn_mcp_dispatch):
+    # 4. gateway.py: both _mcp_dispatch_chat_worker and _mcp_attach_chat_worker must emit immediate 'acknowledgement'.
+    def _has_ack_deliver_call(fn_node: ast.AST | None) -> bool:
+        if fn_node is None:
+            return False
+        for node in ast.walk(fn_node):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
@@ -1227,17 +1227,22 @@ def _find_agy_chat_router_isolation_violations(
                         and isinstance(v, ast.Constant)
                         and v.value == "acknowledgement"
                     ):
-                        has_ack_deliver = True
-                        break
-            if has_ack_deliver:
-                break
+                        return True
+        return False
+
+    fn_mcp_dispatch = _find_func_ast(gw_ast, "_mcp_dispatch_chat_worker", class_name="AgyGateway")
+    fn_mcp_attach = _find_func_ast(gw_ast, "_mcp_attach_chat_worker", class_name="AgyGateway")
     if (
         fn_mcp_dispatch is None
-        or not has_ack_deliver
+        or not _has_ack_deliver_call(fn_mcp_dispatch)
         or not _ast_has_call(fn_mcp_dispatch, "_run_chat_worker", attr_only=True)
     ):
         violations.append(
             "backends/agy/gateway.py: _mcp_dispatch_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound and spawn _run_chat_worker"
+        )
+    if fn_mcp_attach is None or not _has_ack_deliver_call(fn_mcp_attach):
+        violations.append(
+            "backends/agy/gateway.py: _mcp_attach_chat_worker must immediately deliver 'acknowledgement' via _deliver_outbound"
         )
 
     # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem and worktree-scoped deliverable resolution.

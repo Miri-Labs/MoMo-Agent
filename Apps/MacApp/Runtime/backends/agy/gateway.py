@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import suppress
 import hashlib
@@ -242,7 +243,8 @@ class AgyGateway(SuperAgentGateway):
         self._active_worker_queues: dict[str, queue.Queue[tuple[int | None, str]]] = {}
         self._worker_attach_locks: dict[str, threading.Lock] = {}
         self._worker_closing: set[str] = set()
-        self._worker_traces: dict[str, WorkerTrace] = {}
+        self._worker_traces: OrderedDict[str, WorkerTrace] = OrderedDict()
+        self._worker_traces_lock = threading.Lock()
         self._proactive_retry_counts: dict[str, int] = {}
         self._proactive_retry_not_before: dict[str, float] = {}
         self._attach_miss_requeued: dict[str, int] = {}
@@ -630,15 +632,15 @@ class AgyGateway(SuperAgentGateway):
         await super().on_startup(app)
         now = time.time()
 
-        # 1. Reconcile orphaned in-flight chat runs left behind by a prior restart.
+        # 1. Reconcile orphaned in-flight chat runs left behind by a prior restart (and settle pending steers).
         orphans = self.bridge.db.execute(
-            "SELECT run_id, trigger_id FROM chat_runs WHERE status IN ('queued', 'started')"
+            "SELECT * FROM chat_runs WHERE status IN ('queued', 'started', 'waiting_for_input')"
         ).fetchall()
         if orphans:
             with self.bridge.db:
                 for row in orphans:
                     self.bridge.db.execute(
-                        "UPDATE chat_runs SET status='failed', error='gateway_restarted', cancellable=0, updated_at=? WHERE run_id=?",
+                        "UPDATE chat_runs SET status='failed', error='gateway_restarted', wait_reason=NULL, cancellable=0, updated_at=? WHERE run_id=?",
                         (now, row["run_id"]),
                     )
                     if row["trigger_id"]:
@@ -646,6 +648,8 @@ class AgyGateway(SuperAgentGateway):
                             "UPDATE triggers SET polled_at=COALESCE(polled_at, ?) WHERE id=?",
                             (now, row["trigger_id"]),
                         )
+            for row in orphans:
+                self._settle_steer(row, "not_applied")
 
         # 2. First-time AGY activation: watermark pre-existing triggers so switching from Codex never replays history.
         init_row = self.bridge.db.execute("SELECT value FROM meta WHERE key='agy_trigger_initialized'").fetchone()
@@ -983,27 +987,24 @@ class AgyGateway(SuperAgentGateway):
         return stopped_any
 
     async def handle_stop_run(self, request: web.Request) -> web.Response:
+        from superagent_gateway import _conflict
+
         if refused := self._check_bearer(request):
             return refused
         run_id = request.match_info["run_id"]
         chat_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-        if chat_row is not None and chat_row["status"] not in ("queued", "started", "waiting_for_input"):
-            return web.json_response({"run_id": run_id, "status": str(chat_row["status"])})
-        if ev := self._active_stops.get(run_id):
-            ev.set()
-        linked_tid = str(chat_row["ticket_id"] or "").strip() if chat_row else ""
-        if linked_tid:
-            self._stop_active_worker_on_loop(linked_tid, reason="已停止")
-        with self.bridge.db:
-            changed = self.bridge.db.execute(
-                """UPDATE chat_runs
-                   SET status='cancelled', cancellable=0, cancel_requested=1, updated_at=?
-                   WHERE run_id=? AND status IN ('queued','started','waiting_for_input')""",
-                (time.time(), run_id),
-            ).rowcount
-        if changed and chat_row is not None:
-            self._settle_steer(chat_row, "not_applied")
-        self._finish_run_stream(run_id, "cancelled")
+        if chat_row:
+            if not self._persist_chat_cancellation(chat_row):
+                _conflict("run_not_cancellable")
+            if ev := self._active_stops.get(run_id):
+                ev.set()
+            linked_tid = str(chat_row["ticket_id"] or "").strip()
+            if linked_tid:
+                self._stop_active_worker_on_loop(linked_tid, reason="已停止")
+        else:
+            if ev := self._active_stops.get(run_id):
+                ev.set()
+            self._finish_run_stream(run_id, "cancelled")
         self.publish_live_state()
         return web.json_response({"run_id": run_id, "status": "cancelled"})
 
@@ -1020,7 +1021,11 @@ class AgyGateway(SuperAgentGateway):
             ticket_id = ident.removeprefix("proactive-")
         run_row = self.bridge.db.execute(
             """SELECT * FROM chat_runs WHERE (work_id=? OR (ticket_id IS NOT NULL AND ticket_id=?))
-               AND (? IS NULL OR run_id=?) ORDER BY seq DESC LIMIT 1""",
+               AND (? IS NULL OR run_id=?)
+               ORDER BY CASE
+                   WHEN status IN ('queued','started','waiting_for_input') THEN 0
+                   ELSE 1
+               END, seq DESC LIMIT 1""",
             (ident, ticket_id, body.get("target_run_id"), body.get("target_run_id")),
         ).fetchone()
         if run_row:
@@ -1047,11 +1052,15 @@ class AgyGateway(SuperAgentGateway):
         return web.json_response({"id": ident, "cancel_requested": True, "state": "cancelled"}, status=200)
 
     def _record_worker_trace(self, ticket_id: str, trace: WorkerTrace) -> None:
-        self._worker_traces.pop(ticket_id, None)
-        self._worker_traces[ticket_id] = trace
-        while len(self._worker_traces) > 100:
-            oldest = next(iter(self._worker_traces))
-            self._worker_traces.pop(oldest, None)
+        with self._worker_traces_lock:
+            self._worker_traces[ticket_id] = trace
+            self._worker_traces.move_to_end(ticket_id)
+            while len(self._worker_traces) > 100:
+                self._worker_traces.popitem(last=False)
+
+    def _get_worker_trace(self, ticket_id: str) -> WorkerTrace | None:
+        with self._worker_traces_lock:
+            return self._worker_traces.get(ticket_id)
 
     def _parse_worker_session(
         self,
@@ -1059,21 +1068,10 @@ class AgyGateway(SuperAgentGateway):
         *,
         is_active: bool = False,
     ) -> tuple[int, int, str | None, list[dict], list[dict]]:
-        trace = self._worker_traces.get(ticket_id)
+        trace = self._get_worker_trace(ticket_id)
         if trace is None:
             return 0, 0, None, [], []
-        activities = [dict(act) for act in trace.activities]
-        if not is_active:
-            for act in activities:
-                if act.get("status") in ("running", "in_progress"):
-                    act["status"] = "completed"
-        return (
-            trace.turn_count,
-            trace.step_count,
-            trace.worktree_path,
-            list(trace.todos),
-            activities,
-        )
+        return trace.snapshot(is_active=is_active)
 
     def _upsert_ticket(self, ticket: dict[str, Any]) -> None:
         tid = str(ticket.get("id") or "")
@@ -1148,11 +1146,14 @@ class AgyGateway(SuperAgentGateway):
         wid = str(work_id or "").strip()
         if not wid:
             return None
-        for ticket_id, info in self._active_workers.items():
-            if info.get("kind") != "chat":
+        for ticket_id, info in list(self._active_workers.items()):
+            if info.get("kind") != "chat" or not self._is_worker_live(ticket_id):
                 continue
-            if str(info.get("work_id") or "").strip() == wid and self._is_worker_live(ticket_id):
+            if str(info.get("work_id") or "").strip() == wid:
                 return ticket_id
+            for entry in info.get("attached_runs") or ():
+                if str(entry.get("work_id") or "").strip() == wid:
+                    return ticket_id
         return None
 
     def _record_chat_worker_outcome(
@@ -1187,6 +1188,22 @@ class AgyGateway(SuperAgentGateway):
         if len(self._recent_chat_worker_outcomes) > 8:
             self._recent_chat_worker_outcomes = self._recent_chat_worker_outcomes[:8]
 
+    @staticmethod
+    def _clip_with_choices_tail(text: str, max_chars: int) -> str:
+        """Clip long assistant replies while preserving any trailing `momo-choices` card intact."""
+        if len(text) <= max_chars:
+            return text
+        m_start = text.rfind("```momo-choices")
+        if m_start >= 0:
+            m_end = text.find("```", m_start + len("```momo-choices"))
+            if m_end >= 0:
+                choices_block = text[m_start : m_end + 3].strip()
+                if len(choices_block) < max_chars - 32:
+                    head_budget = max(0, max_chars - len(choices_block) - 8)
+                    head = text[:m_start].strip()[:head_budget].rstrip()
+                    return f"{head}…\n\n{choices_block}" if head else choices_block
+        return text[:max_chars]
+
     def _recent_conversation_excerpt(self, *, limit: int = 6, exclude_run_id: str = "") -> str:
         """Return a compact recent chat transcript tail for worker continuity or fresh router sessions."""
         try:
@@ -1206,7 +1223,8 @@ class AgyGateway(SuperAgentGateway):
             if not body:
                 continue
             speaker = "主人" if row["role"] == "user" else "Momo"
-            lines.append(f"[{speaker}] {body[:360]}")
+            clipped = self._clip_with_choices_tail(body, 600 if row["role"] == "assistant" else 360)
+            lines.append(f"[{speaker}] {clipped}")
         if len(lines) > limit:
             lines = lines[-limit:]
         return "\n".join(lines)
@@ -1239,7 +1257,7 @@ class AgyGateway(SuperAgentGateway):
             body = str(row["content"] or "").strip()
             if not body:
                 continue
-            clipped = body[:1100]
+            clipped = self._clip_with_choices_tail(body, 1400)
             if len(clipped) > budget and lines:
                 break
             lines.append(f"[Momo 后台/主动回复] {clipped}")
@@ -1261,7 +1279,8 @@ class AgyGateway(SuperAgentGateway):
         now_mono: float,
         include_activities: int = 0,
     ) -> dict[str, Any]:
-        trace = self._worker_traces.get(tid)
+        trace = self._get_worker_trace(tid)
+        turns, steps, _, _, acts = trace.snapshot(is_active=True) if trace is not None else (0, 0, None, [], [])
         started_mono = info.get("started_mono")
         elapsed_s = int(max(0.0, now_mono - float(started_mono))) if isinstance(started_mono, (int, float)) else None
         doc: dict[str, Any] = {
@@ -1269,15 +1288,15 @@ class AgyGateway(SuperAgentGateway):
             "kind": str(info.get("kind") or "proactive"),
             "title": str(info.get("title") or "")[:80],
             "scope": str(info.get("scope") or "")[:160],
-            "steps": trace.step_count if trace is not None else 0,
-            "turns": trace.turn_count if trace is not None else 0,
+            "steps": steps,
+            "turns": turns,
         }
         if elapsed_s is not None:
             doc["elapsed_s"] = elapsed_s
         if include_activities > 0:
-            doc["recent_activities"] = list(trace.activities[-include_activities:]) if trace is not None else []
-        elif trace is not None and trace.activities:
-            last_a = trace.activities[-1]
+            doc["recent_activities"] = acts[-include_activities:]
+        elif acts:
+            last_a = acts[-1]
             doc["latest_activity"] = f"{last_a.get('title', '')} ({last_a.get('status', '')})"[:120]
         if info.get("work_id"):
             doc["work_id"] = str(info["work_id"])
@@ -1322,21 +1341,45 @@ class AgyGateway(SuperAgentGateway):
 
     @staticmethod
     def _summarize_prompt_for_router(raw_prompt: str) -> str:
-        """Keep the Router's persistent context compact when the user attaches large document payloads."""
+        """Keep the Router's context compact for large payloads while NEVER dropping recording/image markers."""
         if len(raw_prompt) <= 2200:
             return raw_prompt
-        marker_idx = raw_prompt.find("\n\n[附件文件:")
+        preserved_blocks: list[str] = []
+        body = raw_prompt
+        for marker in ("[用户选中的录音转录：", "[用户附带图片:"):
+            start = 0
+            while True:
+                idx = body.find(marker, start)
+                if idx < 0:
+                    break
+                end = body.find("\n\n[", idx + len(marker))
+                block = (body[idx:] if end < 0 else body[idx:end]).strip()
+                preserved_blocks.append(block[:600])
+                body = (body[:idx] + ("\n\n" if end >= 0 else "") + (body[end + 2 :] if end >= 0 else "")).strip()
+                start = idx
+
+        parts: list[str] = []
+        marker_idx = body.find("[附件文件:")
         if marker_idx >= 0:
-            head = raw_prompt[:marker_idx].strip()
-            tail = raw_prompt[marker_idx:].strip()
+            head = body[:marker_idx].strip()
+            tail = body[marker_idx:].strip()
+            if head:
+                parts.append(head[:1400] + ("…" if len(head) > 1400 else ""))
             names = re.findall(r"\[附件文件:\s*([^\]]+)\]", tail)
             label = "、".join(names[:4]) if names else "文档附件"
-            return (
-                f"{head}\n\n"
+            parts.append(
                 f"[附带文档：{label}，共 {len(tail)} 字符；预览：{tail[:450]}…]\n"
                 "[系统提示：调用 momo_dispatch_worker 时，宿主会自动把完整附件全文原样转交给后台 Worker。]"
             )
-        return raw_prompt[:2000] + f"\n…（其余 {len(raw_prompt) - 2000} 字符将在派发 Worker 时由宿主完整转交）"
+        else:
+            if len(body) > 1800:
+                parts.append(body[:1800] + f"\n…（其余 {len(body) - 1800} 字符将在派发 Worker 时由宿主完整转交）")
+            elif body:
+                parts.append(body)
+
+        if preserved_blocks:
+            parts.extend(preserved_blocks)
+        return "\n\n".join(parts)
 
     async def _resolve_agy_error_message(self, exc: Exception, *, run_id: str) -> str:
         """Map an AGY runtime exception to a clean user-facing error message (recording notices/quota)."""
@@ -1667,7 +1710,8 @@ class AgyGateway(SuperAgentGateway):
             now_mono = time.monotonic()
             if ticket_id:
                 info = self._active_workers.get(ticket_id) if self._is_worker_live(ticket_id) else None
-                trace = self._worker_traces.get(ticket_id)
+                trace = self._get_worker_trace(ticket_id)
+                turns, steps, _, _, acts = trace.snapshot(is_active=info is not None) if trace is not None else (0, 0, None, [], [])
                 cached = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
                 if info is None and cached is None:
                     return {"ok": False, "error": f"Worker '{ticket_id}' not found."}
@@ -1679,9 +1723,9 @@ class AgyGateway(SuperAgentGateway):
                     "title": (info or cached or {}).get("title", ""),
                     "state": "running" if info is not None else str((cached or {}).get("state") or "ended"),
                     "elapsed_s": int(max(0.0, now_mono - float(started_mono))) if isinstance(started_mono, (int, float)) else None,
-                    "turns": trace.turn_count if trace is not None else 0,
-                    "steps": trace.step_count if trace is not None else 0,
-                    "recent_activities": list(trace.activities[-8:]) if trace is not None else [],
+                    "turns": turns,
+                    "steps": steps,
+                    "recent_activities": acts[-8:],
                     "summary": str((cached or {}).get("summary") or "")[:400],
                 }
             active_list = [
@@ -1876,17 +1920,18 @@ class AgyGateway(SuperAgentGateway):
             if existing_ticket is not None and existing_ticket.get("state") != "ended":
                 self._upsert_ticket_state(ticket_id, state="ended", outcome="stopped", summary="已停止")
         with self.bridge.db:
-            self.bridge.db.execute(
+            changed = self.bridge.db.execute(
                 """UPDATE chat_runs
                    SET status='cancelled', cancellable=0, cancel_requested=1, updated_at=?
                    WHERE run_id=? AND status IN ('queued', 'started', 'waiting_for_input')""",
                 (time.time(), run_id),
-            )
-        cancelled_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-        if cancelled_row:
-            self._settle_steer(cancelled_row, "not_applied")
-        self._finish_run_stream(run_id, "cancelled")
-        self.publish_live_state()
+            ).rowcount
+        if changed:
+            cancelled_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+            if cancelled_row:
+                self._settle_steer(cancelled_row, "not_applied")
+            self._finish_run_stream(run_id, "cancelled")
+            self.publish_live_state()
 
     async def _dispatch_chat_trigger(
         self,
@@ -2127,6 +2172,28 @@ class AgyGateway(SuperAgentGateway):
                         )
                         return
 
+                    # Second policy denial after nudge (model still tried forbidden tools instead of MCP):
+                    # NEVER silently cancel the user's run; drop poisoned router session & auto-dispatch Worker!
+                    if denied_tools and not stop_ev.is_set() and (stop_reason == "cancelled" or not reply_text):
+                        log.warning(
+                            "agy.chat_router_fallback_dispatch run_id=%s denied_tools=%s",
+                            run_id,
+                            ",".join(denied_tools[:3]),
+                        )
+                        await asyncio.to_thread(self._reset_warm_chat_client, drop_session=True)
+                        self._persist_chat_sessions_on_loop()
+                        fallback_title = str(run_info.get("title") or raw_prompt.splitlines()[0] or "对话任务").strip()[:40]
+                        fallback_res = self._mcp_dispatch_chat_worker(
+                            {
+                                "title": fallback_title,
+                                "scope": raw_prompt[:1200] or fallback_title,
+                                "acknowledgement": "好嘞，我这就帮你去查实处理，有结果马上告诉你～",
+                            }
+                        )
+                        if fallback_res.get("ok"):
+                            dispatched = True
+                            return
+
                     if stop_reason == "cancelled" or stop_ev.is_set():
                         log.info("agy.chat_cancelled run_id=%s elapsed_ms=%d", run_id, elapsed_ms)
                         self._mark_chat_run_cancelled(run_id)
@@ -2242,7 +2309,6 @@ class AgyGateway(SuperAgentGateway):
         """Execute an explicit foreground-dispatched chat task in an isolated worktree Worker."""
         loop = asyncio.get_running_loop()
         last_trace_publish = [0.0]
-        worker_started_ns = time.time_ns()
 
         def _get_attached_runs() -> list[dict[str, str]]:
             with attach_lock:
@@ -2393,7 +2459,6 @@ class AgyGateway(SuperAgentGateway):
                             },
                         },
                         direct_run_id=target_run_id,
-                        legacy_since_ns=worker_started_ns,
                     )
                     _settle_other_runs(target_run_id, "completed")
                 self.publish_live_state()
@@ -2428,7 +2493,8 @@ class AgyGateway(SuperAgentGateway):
             target = self._select_active_attached_run(attached)
             if target is not None:
                 target_run_id = str(target["run_id"])
-                # Deliver an honest failure message with atomic `error` persistence before SSE `run.failed`!
+                # Deliver an honest failure assistant bubble and keep chat_runs.error=NULL so
+                # RemoteTaskStore.swift does NOT render a duplicate system failure banner underneath!
                 self._deliver_outbound(
                     {
                         "id": f"agy-fail-{target_run_id}",
@@ -2436,7 +2502,6 @@ class AgyGateway(SuperAgentGateway):
                         "text": f"抱歉，刚才交办的任务执行中断了：{err_msg}",
                         "ticket_id": ticket_id,
                         "result_outcome": "failed",
-                        "error": err_msg,
                         "channel": {
                             "id": str(target["thread_id"]),
                             "address": {"messageId": str(target["message_id"])},
@@ -2444,7 +2509,7 @@ class AgyGateway(SuperAgentGateway):
                     },
                     direct_run_id=target_run_id,
                 )
-                _settle_other_runs(target_run_id, "failed", error=err_msg)
+                _settle_other_runs(target_run_id, "failed", error=None)
             else:
                 _settle_other_runs("", "failed", error=err_msg)
             self.publish_live_state()
