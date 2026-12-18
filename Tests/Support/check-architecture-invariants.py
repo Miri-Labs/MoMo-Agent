@@ -3036,6 +3036,12 @@ def main() -> int:
     page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
     check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
           "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
+    viewport_start = page_surface.find("struct PhoneHeaderViewport")
+    viewport_src = page_surface[viewport_start:] if viewport_start != -1 else ""
+    drawing_idx = viewport_src.find("drawingMinY = value")
+    ignores_idx = viewport_src.find(".ignoresSafeArea(.container, edges: .top)")
+    check(drawing_idx != -1 and ignores_idx != -1 and drawing_idx < ignores_idx,
+          "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE .ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0")
 
     # 18. Context-pack per-section budgeting & full-window connector retention
     ir_py = read("Apps/MacApp/Context/interest_reading.py")
