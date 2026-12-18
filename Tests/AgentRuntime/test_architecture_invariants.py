@@ -1124,6 +1124,217 @@ def load_brief(prefs_file):
         self.assertNotIn("ignored.py", joined)
         self.assertNotIn("clean.py", joined)
 
+    def test_phone_background_delivery_guard_is_falsifiable(self) -> None:
+        real_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8")
+        self.assertEqual(INV._find_phone_background_delivery_violations(real_src), [])
+
+        base = """
+final class PhoneRemoteAgent {
+    lazy var contextDelivery = PhoneContextDelivery(
+        needsDelivery: { [weak self] in
+            guard let self, self.store?.canContactServer != false else { return false }
+            return self.hasPendingAudioUpload?() == true
+                || self.hasPendingDiagnosticsUpload
+        }, deliver: { [weak self] in
+            guard let self else { throw CancellationError() }
+            await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)
+        })
+
+    func flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: Bool = false) async {
+        let allowed = allowBackgroundDelivery
+            ? connectionManager.permitsBackgroundDelivery
+            : connectionManager.permitsForegroundTransfers
+        guard allowed else { return }
+    }
+
+    func leavingForeground() {
+        let wasOffline = connectionManager.isOffline
+        if wasOffline {
+            let pending = hasPendingAudioUpload?() == true
+                || hasPendingDiagnosticsUpload
+            if pending {
+                PhoneContextDeliveryScheduler.schedule(pending: true, minimumDelay: 5 * 60)
+            }
+        }
+    }
+}
+"""
+        # Positive control 1: explicit allowBackgroundDelivery: true + matching wasOffline clause
+        self.assertEqual(INV._find_phone_background_delivery_violations(base), [])
+
+        # Positive control 2: leavingForeground delegates directly to contextDelivery.needsDelivery
+        delegated = base.replace(
+            "let pending = hasPendingAudioUpload?() == true\n                || hasPendingDiagnosticsUpload",
+            "let pending = contextDelivery.needsDelivery()",
+        )
+        self.assertEqual(INV._find_phone_background_delivery_violations(delegated), [])
+
+        # Mutation 1 (PR #407 B1a): helper called from deliver checks connectionManager.state == .ready without background path
+        mut_dead_ready = base.replace(
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)",
+            "await self.flushPendingDiagnosticsUploadIfNeeded()",
+        ).replace(
+            "let allowed = allowBackgroundDelivery\n"
+            "            ? connectionManager.permitsBackgroundDelivery\n"
+            "            : connectionManager.permitsForegroundTransfers\n"
+            "        guard allowed else { return }",
+            "guard connectionManager.state == .ready else { return }",
+        )
+        v_ready = INV._find_phone_background_delivery_violations(mut_dead_ready)
+        self.assertEqual(len(v_ready), 1, v_ready)
+        self.assertIn("flushPendingDiagnosticsUploadIfNeeded", v_ready[0])
+
+        # Mutation 2: helper supports allowBackgroundDelivery = false, but deliver omits the argument
+        mut_default_false = base.replace(
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)",
+            "await self.flushPendingDiagnosticsUploadIfNeeded()",
+        )
+        v_default = INV._find_phone_background_delivery_violations(mut_default_false)
+        self.assertEqual(len(v_default), 1, v_default)
+        self.assertIn("default arguments", v_default[0])
+
+        # Mutation 3 (PR #407 B1b): leavingForeground `if wasOffline` omits `hasPendingDiagnosticsUpload`
+        mut_missing_offline = base.replace(
+            "let pending = hasPendingAudioUpload?() == true\n                || hasPendingDiagnosticsUpload",
+            "let pending = hasPendingAudioUpload?() == true",
+        )
+        v_offline = INV._find_phone_background_delivery_violations(mut_missing_offline)
+        self.assertEqual(len(v_offline), 1, v_offline)
+        self.assertIn("hasPendingDiagnosticsUpload", v_offline[0])
+
+        # Mutation 4: direct foreground-only guard inside `deliver` closure
+        mut_direct_deliver = base.replace(
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)",
+            "guard self.connectionManager.state == .ready else { return }",
+        )
+        v_direct = INV._find_phone_background_delivery_violations(mut_direct_deliver)
+        self.assertEqual(len(v_direct), 1, v_direct)
+        self.assertIn("contextDelivery.deliver", v_direct[0])
+
+    def test_transient_transport_error_misuse_guard_is_falsifiable(self) -> None:
+        # Positive controls: proper predicate access + comment/string ignored
+        clean_swift = """
+// Example: never write `error is any TransientTransportError`
+let note = "if error is any TransientTransportError"
+func check(_ error: Error) -> Bool {
+    if let transient = error as? any TransientTransportError {
+        return transient.isTransientTransportFailure
+    }
+    return (error as? any TransientTransportError)?.isTransientTransportFailure == true
+}
+"""
+        self.assertEqual(INV._find_transient_transport_error_misuse_violations(clean_swift, "Clean.swift"), [])
+
+        # Mutation 1 (PR #407 B4): `is any TransientTransportError` ignores `.isTransientTransportFailure`
+        bad_is = """
+func check(_ error: Error) -> Bool {
+    if error is any TransientTransportError { return true }
+    return false
+}
+"""
+        v_is = INV._find_transient_transport_error_misuse_violations(bad_is, "Bad.swift")
+        self.assertEqual(len(v_is), 1, v_is)
+        self.assertIn("Bad.swift:3", v_is[0])
+
+        # Mutation 2: `as? any TransientTransportError != nil`
+        bad_nil = """
+func check(_ error: Error) -> Bool {
+    return (error as? any TransientTransportError) != nil
+}
+"""
+        v_nil = INV._find_transient_transport_error_misuse_violations(bad_nil, "BadNil.swift")
+        self.assertEqual(len(v_nil), 1, v_nil)
+
+        # Mutation 3: discarded binding `if let _ = error as? TransientTransportError`
+        bad_discard = """
+func check(_ error: Error) -> Bool {
+    if let _ = error as? TransientTransportError { return true }
+    return false
+}
+"""
+        v_discard = INV._find_transient_transport_error_misuse_violations(bad_discard, "BadDiscard.swift")
+        self.assertEqual(len(v_discard), 1, v_discard)
+
+    def test_unscoped_access_denied_guard_is_falsifiable(self) -> None:
+        # Positive controls: Swift single-line, multi-line, nested `case 503:`, pattern tuple, Kotlin `when`, comments
+        clean_swift = """
+// access_server.py emits "access_denied" for 401/404/413/503
+func format(_ error: AgentClientError) -> String {
+    switch error {
+    case .http(503, "access_denied", _, _):
+        return "disabled"
+    case .http(let status, let code, _, _):
+        if status == 503 && code == "access_denied" {
+            return "disabled"
+        }
+        if status == 503,
+           code == "access_denied" {
+            return "disabled"
+        }
+        switch status {
+        case 503:
+            if code == "access_denied" { return "disabled" }
+        default:
+            break
+        }
+        return "other"
+    }
+}
+"""
+        self.assertEqual(INV._find_unscoped_access_denied_violations(clean_swift, "Clean.swift"), [])
+
+        clean_kotlin = """
+fun format(status: Int, code: String?): String = when (status) {
+    503 -> if (code == "access_denied") "disabled" else "unavailable"
+    else -> "other"
+}
+"""
+        self.assertEqual(INV._find_unscoped_access_denied_violations(clean_kotlin, "Clean.kt"), [])
+
+        # Mutation 1 (PR #407 B3): checking code == "access_denied" without status == 503
+        bad_swift = """
+func format(_ error: AgentClientError) -> String {
+    switch error {
+    case .http(let status, let code, _, _):
+        if code == "access_denied" {
+            return "Mac 端已关闭远程访问"
+        }
+        switch status {
+        case 401, 403: return "auth"
+        default: return "other"
+        }
+    }
+}
+"""
+        v_swift = INV._find_unscoped_access_denied_violations(bad_swift, "DiagnosticsModels.swift")
+        self.assertEqual(len(v_swift), 1, v_swift)
+        self.assertIn("DiagnosticsModels.swift:5", v_swift[0])
+
+        # Mutation 2: sibling `case 503:` earlier in switch must NOT satisfy a later `case .http` branch
+        bad_sibling_case = """
+func format(_ status: Int, _ code: String?) -> String {
+    switch status {
+    case 503:
+        return "service unavailable"
+    default:
+        if code == "access_denied" { return "disabled" }
+        return "other"
+    }
+}
+"""
+        v_sibling = INV._find_unscoped_access_denied_violations(bad_sibling_case, "Sibling.swift")
+        self.assertEqual(len(v_sibling), 1, v_sibling)
+
+        # Mutation 3: unscoped Kotlin check (including sibling `503 ->` before `else ->`)
+        bad_kotlin = """
+fun format(status: Int, code: String?): String = when (status) {
+    503 -> "unavailable"
+    else -> if (code == "access_denied") "disabled" else "other"
+}
+"""
+        v_kt = INV._find_unscoped_access_denied_violations(bad_kotlin, "Bad.kt")
+        self.assertEqual(len(v_kt), 1, v_kt)
+
 
 if __name__ == "__main__":
     unittest.main()
