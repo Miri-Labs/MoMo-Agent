@@ -6617,7 +6617,13 @@ class SuperAgentGateway:
             ticket_id = ident.removeprefix("proactive-")
 
         run_row = self.bridge.db.execute(
-            "SELECT * FROM chat_runs WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?) ORDER BY seq DESC LIMIT 1",
+            """SELECT * FROM chat_runs
+               WHERE work_id=? OR run_id=? OR (ticket_id IS NOT NULL AND ticket_id=?)
+               ORDER BY CASE
+                   WHEN status IN ('queued','started','waiting_for_input') THEN 0
+                   WHEN ticket_id IS NOT NULL THEN 1
+                   ELSE 2
+               END, seq DESC LIMIT 1""",
             (ident, ident, ticket_id or ident),
         ).fetchone()
         if run_row and run_row["ticket_id"]:
@@ -8503,7 +8509,7 @@ class SuperAgentGateway:
                 )
             return web.json_response({"status": "sent"})
 
-        if kind == "reply":
+        if kind == "reply" and result_outcome != "failed":
             self._clear_provider_notice_if_recovered(self._active_provider_hint())
         if linked_run:
             run_id = linked_run["run_id"]

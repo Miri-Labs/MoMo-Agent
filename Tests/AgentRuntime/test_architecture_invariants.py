@@ -870,6 +870,72 @@ jobs:
         self.assertEqual(len(v_bash_fallback), 1, v_bash_fallback)
         self.assertIn("bash -n", v_bash_fallback[0])
 
+    def test_agy_chat_router_isolation_guard_is_falsifiable(self) -> None:
+        gw_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/gateway.py").read_text(encoding="utf-8")
+        pol_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/policies.py").read_text(encoding="utf-8")
+        mcp_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py").read_text(encoding="utf-8")
+
+        # Real codebase passes cleanly.
+        self.assertEqual(INV._find_agy_chat_router_isolation_violations(gw_src, pol_src, mcp_src), [])
+
+        # Mutation 1: launching Chat Router with dangerously_skip_permissions=True fails.
+        m1 = gw_src.replace(
+            "self._make_client(router_dir, dangerously_skip_permissions=False)",
+            "self._make_client(router_dir, dangerously_skip_permissions=True)",
+            1,
+        )
+        v1 = INV._find_agy_chat_router_isolation_violations(m1, pol_src, mcp_src)
+        self.assertTrue(any("dangerously_skip_permissions=False" in v for v in v1), v1)
+
+        # Mutation 2: using AllowAllPolicy() inside _dispatch_chat_trigger fails.
+        m2 = gw_src.replace("policy=router_policy,", "policy=AllowAllPolicy(),", 1)
+        v2 = INV._find_agy_chat_router_isolation_violations(m2, pol_src, mcp_src)
+        self.assertTrue(any("AllowAllPolicy" in v for v in v2), v2)
+
+        # Mutation 3: leaking a write or read/network tool into CHAT_ROUTER_MCP_TOOLS fails.
+        m3 = pol_src.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_write_notebook",\n})',
+            1,
+        )
+        v3 = INV._find_agy_chat_router_isolation_violations(gw_src, m3, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3), v3)
+
+        m3b = pol_src.replace(
+            '"momo_manage_worker",\n})',
+            '"momo_manage_worker",\n    "momo_web_search",\n})',
+            1,
+        )
+        v3b = INV._find_agy_chat_router_isolation_violations(gw_src, m3b, mcp_src)
+        self.assertTrue(any("strictly disjoint" in v for v in v3b), v3b)
+
+        # Mutation 4: dropping immediate acknowledgement delivery from _mcp_dispatch_chat_worker or _mcp_attach_chat_worker fails.
+        m4 = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",', 1)
+        v4 = INV._find_agy_chat_router_isolation_violations(m4, pol_src, mcp_src)
+        self.assertTrue(any("_mcp_dispatch_chat_worker" in v and "acknowledgement" in v for v in v4), v4)
+
+        m4b = gw_src.replace('"kind": "acknowledgement",', '"kind": "reply",')
+        v4b = INV._find_agy_chat_router_isolation_violations(m4b, pol_src, mcp_src)
+        self.assertTrue(any("_mcp_attach_chat_worker" in v and "acknowledgement" in v for v in v4b), v4b)
+
+        # Mutation 5: passing delivery_cwd inside _run_chat_worker breaks worktree scoping and fails.
+        m5 = gw_src.replace(
+            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        direct_run_id=target_run_id,',
+            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
+            1,
+        )
+        v5 = INV._find_agy_chat_router_isolation_violations(m5, pol_src, mcp_src)
+        self.assertTrue(any("delivery_cwd" in v for v in v5), v5)
+
+        # Mutation 6: removing `if router_only:` conditional scoping in handle_mcp_jsonrpc fails.
+        m6 = mcp_src.replace(
+            "if router_only:\n        allowed_tools = CHAT_ROUTER_MCP_TOOLS",
+            "if False:\n        allowed_tools = CHAT_ROUTER_MCP_TOOLS",
+            1,
+        )
+        v6 = INV._find_agy_chat_router_isolation_violations(gw_src, pol_src, m6)
+        self.assertTrue(any("if router_only:" in v for v in v6), v6)
+
     def test_proactive_preferences_budget_parity_guard_is_falsifiable(self) -> None:
         base_sources = """
 LEARNINGS_HOT_MAX_CHARS = 1200

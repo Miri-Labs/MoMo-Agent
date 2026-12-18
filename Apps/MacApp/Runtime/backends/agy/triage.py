@@ -91,9 +91,39 @@ class TriageDecision:
     choices: dict[str, Any] | None = None
 
 
+MAX_TRACE_ACTIVITIES = 40
+
+
+def _clip_preserving_trailing_markers(text: str, max_chars: int) -> str:
+    """Clip long follow-up text to `max_chars` while keeping recording/image reference blocks intact."""
+    if len(text) <= max_chars:
+        return text
+    preserved: list[str] = []
+    body = text
+    for marker in ("[用户选中的录音转录：", "[用户附带图片:"):
+        start = 0
+        while True:
+            idx = body.find(marker, start)
+            if idx < 0:
+                break
+            end = body.find("\n\n[", idx + len(marker))
+            block = body[idx:] if end < 0 else body[idx:end]
+            preserved.append(block.strip())
+            body = (body[:idx] + ("\n\n" if end >= 0 else "") + (body[end + 2 :] if end >= 0 else "")).strip()
+            start = idx
+    if not preserved:
+        return text[:max_chars]
+    tail = "\n\n".join(preserved)
+    if len(tail) >= max_chars:
+        return tail[:max_chars]
+    head_budget = max(0, max_chars - len(tail) - 16)
+    head = body[:head_budget].rstrip()
+    return f"{head}\n…\n\n{tail}" if head else tail
+
+
 @dataclass
 class WorkerTrace:
-    """Live activity trace surfaced to `/momo/v1/conversation/work/{id}` (WorkDetail)."""
+    """Thread-safe, bounded live activity trace surfaced to `/momo/v1/conversation/work/{id}`."""
 
     ticket_id: str
     worktree_path: str
@@ -102,12 +132,38 @@ class WorkerTrace:
     todos: list[dict[str, Any]] = field(default_factory=list)
     activities: list[dict[str, Any]] = field(default_factory=list)
     _activity_index: dict[str, int] = field(default_factory=dict, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def record_acp_update(self, update: dict[str, Any], *, cli_path: str = "") -> None:
+    def bump_turn(self, count: int | None = None) -> None:
+        with self._lock:
+            self.turn_count = (self.turn_count + 1) if count is None else int(count)
+
+    def snapshot(self, *, is_active: bool = True) -> tuple[int, int, str, list[dict[str, Any]], list[dict[str, Any]]]:
+        with self._lock:
+            acts = [dict(a) for a in self.activities[-MAX_TRACE_ACTIVITIES:]]
+            if not is_active:
+                for act in acts:
+                    if act.get("status") in ("running", "in_progress"):
+                        act["status"] = "completed"
+            return (
+                self.turn_count,
+                self.step_count,
+                self.worktree_path,
+                [dict(t) for t in self.todos],
+                acts,
+            )
+
+    def recent_activities(self, limit: int = 4) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(a) for a in self.activities[-max(1, int(limit)) :]]
+
+    def record_acp_update(self, update: dict[str, Any], *, cli_path: str = "") -> bool:
         utype = str(update.get("sessionUpdate") or "")
+        if utype not in ("tool_call", "tool_call_update"):
+            return False
         now = time.time()
-        if utype in ("tool_call", "tool_call_update"):
-            call_id = str(update.get("toolCallId") or f"call-{len(self.activities)}")
+        with self._lock:
+            call_id = str(update.get("toolCallId") or f"call-{self.step_count}-{len(self.activities)}")
             name = str(update.get("name") or update.get("title") or "tool")
             raw_status = str(update.get("status") or "in_progress").lower()
             status = (
@@ -161,6 +217,10 @@ class WorkerTrace:
                 self.step_count += 1
                 self._activity_index[call_id] = len(self.activities)
                 self.activities.append(entry)
+                if len(self.activities) > MAX_TRACE_ACTIVITIES:
+                    self.activities = self.activities[-MAX_TRACE_ACTIVITIES:]
+                    self._activity_index = {str(a.get("id") or ""): i for i, a in enumerate(self.activities)}
+            return True
 
 
 @dataclass
@@ -571,9 +631,13 @@ class AgyWorkerRunner:
         context_text: str = "",
         source_id: str | None = None,
         memory_snapshot: str = "",
+        is_explicit_chat: bool = False,
+        chat_mode: str = "standard",
         stop: threading.Event | None = None,
         on_trace: Callable[[WorkerTrace], None] | None = None,
         followup_queue: queue.Queue[tuple[int | None, str]] | None = None,
+        seal_followup: Callable[[], list[str]] | None = None,
+        on_closing: Callable[[], None] | None = None,
         max_followup_turns: int = 3,
     ) -> WorkerResult:
         from superagent_runtime import MOMO_PROMPT_CONFIG
@@ -592,19 +656,29 @@ class AgyWorkerRunner:
                 "`momo_read_notebook`、`momo_write_notebook`、`momo_move_notebook`、`momo_remove_notebook`、"
                 "`momo_update_core_memory`、`momo_relabel_speakers`、`momo_list_connector_activity`、"
                 "`momo_list_people_roster`、`momo_session_search`、`momo_phone_context`、`momo_recording_reference`、"
-                "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_pim_read`、`momo_pim_write`、"
-                "`momo_web_search`、`momo_web_extract`），以及完整的本机命令行能力（`gh`、`lark-cli`、`git`、"
+                "`momo_list_today_todos`、`momo_manage_today_todo`、`momo_list_scheduled_tasks`、`momo_manage_scheduled_task`、"
+                "`momo_pim_read`、`momo_pim_write`、`momo_web_search`、`momo_web_extract`），以及完整的本机命令行能力（`gh`、`lark-cli`、`git`、"
                 f"`python3`、`pytest`、`rg`、`{cli_str or 'momo-cli'}` 等）。\n"
             )
         else:
             tool_note = f"可通过 MoMo CLI：`{cli_str or 'momo-cli'}`（环境变量 `$DSH_SUPERAGENT_MOMO_CLI`，含 `pim` 子命令）与本机命令行操作。\n"
 
-        sys_parts = [
-            MOMO_PROMPT_CONFIG["communication"],
-            MOMO_PROMPT_CONFIG["scope"],
-            MOMO_PROMPT_CONFIG["delivery"],
-            MOMO_PROMPT_CONFIG["skills"]["momo"],
-            (
+        if is_explicit_chat:
+            role_section = (
+                f"# 角色：MoMo 后台执行 Worker（显式对话任务）· 当前隔离工作区：`{worktree_root}`\n"
+                f"{tool_note}"
+                "- 这是主人刚刚在对话里明确交办的任务，前台主会话已经先给主人发过一句受理回执，现在由你独立把查证、操作与产物彻底做扎实，然后给出清晰、温暖、真实的最终回复。\n"
+                "- 读写个人录音、录音引用（`momo_recording_reference`）、记忆活页、今日待办、定时任务与 Apple 日历/提醒/备忘录时优先直接调用上述原生 MCP 工具；"
+                "本地查询、读文件、检索仓库、查 PR（`gh`）、查飞书日历/消息（`lark-cli`）与运行本地测试/分析脚本请直接动手执行，不必先请示。\n"
+                "- 多个互不依赖的只读查证尽量在同一轮并行发起多个工具调用，减少不必要的串行往返。\n"
+                "- 更新 `memories/` 活页前先用 `momo_read_notebook` 读取现有内容再精准合并，避免覆盖旧细节。\n"
+                "- **行动知会硬规则**：凡本轮替主人实际执行了任何可见状态变更（建/改/删今日待办、Apple 提醒/日历/备忘录、定时任务、本地分支/代码改动或记忆规则变更），最终回复必须清清楚楚列出每一项动作的「具体操作 + 对象完整标题/名称 + 关键参数（日期时间/清单/分支名与校验结果）」，绝不笼统略过。\n"
+                "- 仅当涉及真正不可逆或对外产生外部影响的操作（如替主人发送飞书/邮件、`git push`、修改生产配置或删除重要数据）前，先核实前提，再用 ```momo-choices 卡片或在回复中征得主人确认。\n"
+                "- 需要随聊天交付文件（如 `.html` 原型、`.md` 报告、`.pdf`）时，只交付当前工作区内已核实的文件；每个附件单独一行，使用工作区相对路径，例如 `附件：[下载 PDF](<报告.pdf>)`。无法交付时直接说明，不要只贴本机绝对路径。\n"
+                "- **严禁静默丢单**：这是主人显式发起的对话请求，禁止输出 `[deposited]` 或 `[dropped]` 静默跳过，务必给出诚实、有用的最终回复。"
+            )
+        else:
+            role_section = (
                 f"# 当前隔离任务工作区（worktree）：`{worktree_root}`\n"
                 f"{tool_note}"
                 "- 你拥有本机只读查证、沙盒/隔离副本测试验证、编写可交互单文件 `.html` 原型、落地今日待办/Apple 提醒与记忆沉淀的完整能力，请直接动手把查证做实、拿真证据。\n"
@@ -613,8 +687,22 @@ class AgyWorkerRunner:
                 "- 严禁擅自执行对外发消息/发邮件、`git push`、改生产配置或直接修改用户主仓库分支；此类需要主人拍板的下一步，先查清前提，再用 ```momo-choices 卡片请主人一键确认。\n"
                 "- 需要随主动消息交付交互 `.html` 原型或深度报告文件时，直接将文件写到当前 worktree 目录下，并在回复中单独一行用工作区相对路径附上链接，例如：`附件：[打开标注台](<欧莱雅标注台.html>)`。\n"
                 "- 仅当本轮未执行任何用户可见状态变更、且查实后确认无需打扰主人时：若静默更新了 `memories/` 活页则在回复开头标注 `[deposited]`，若确认已解决/无实质增量则在回复开头标注 `[dropped]` 安静结案。"
-            ),
+            )
+
+        sys_parts = [
+            MOMO_PROMPT_CONFIG["communication"],
+            MOMO_PROMPT_CONFIG["scope"],
+            MOMO_PROMPT_CONFIG["delivery"],
+            MOMO_PROMPT_CONFIG["skills"]["momo"],
+            role_section,
         ]
+        if is_explicit_chat and str(chat_mode or "").strip().lower() == "creator":
+            sys_parts.append(
+                "# Creator 模式指引\n"
+                "当前处于 Creator 模式：你可以帮助主人持续改进 MoMo 在后续会话中的表现。"
+                "当主人反馈暴露出重复缺口时，定位根因并在授权范围内落地持久化改进（如更新 `PROACTIVE_PREFERENCES.md`、"
+                "记忆规则或工作区交付物），并清楚说明下次行为会如何变化。"
+            )
         if memory_snapshot.strip():
             sys_parts.append("# 当前个人长期记忆与主动偏好快照\n\n" + memory_snapshot.strip())
         sys_prompt = "\n\n".join(sys_parts)
@@ -706,13 +794,12 @@ class AgyWorkerRunner:
         deadline = (time.monotonic() + float(self._timeout)) if self._timeout is not None else None
         try:
             policy = AllowAllPolicy()
-            trace.turn_count = 1
+            trace.bump_turn(1)
             if on_trace is not None:
                 on_trace(trace)
 
             def _on_update(su: dict[str, Any]) -> None:
-                trace.record_acp_update(su, cli_path=cli_str)
-                if on_trace is not None:
+                if trace.record_acp_update(su, cli_path=cli_str) and on_trace is not None:
                     on_trace(trace)
 
             try:
@@ -727,37 +814,49 @@ class AgyWorkerRunner:
                 )
                 followup_turns = 0
                 while (
-                    followup_queue is not None
+                    (followup_queue is not None or seal_followup is not None)
                     and followup_turns < max(0, int(max_followup_turns))
                     and turn.stop_reason != "cancelled"
                     and (stop is None or not stop.is_set())
                 ):
-                    chunks: list[str] = []
-                    while True:
-                        try:
-                            _, chunk_text = followup_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        if chunk_text and chunk_text.strip():
-                            chunks.append(chunk_text.strip())
-                    if not chunks:
-                        break
                     remaining: float | None = None
                     if deadline is not None:
                         remaining = deadline - time.monotonic()
                         if remaining < 20.0:
                             break
+                    chunks: list[str] = []
+                    if followup_queue is not None:
+                        while True:
+                            try:
+                                _, chunk_text = followup_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if chunk_text and chunk_text.strip():
+                                chunks.append(chunk_text.strip())
+                    if not chunks and seal_followup is not None:
+                        # Atomically check & seal under the gateway's attach lock so no follow-up
+                        # can slip in between an empty queue poll and closing the ACP session.
+                        chunks = [c.strip() for c in (seal_followup() or []) if c and c.strip()]
+                    if not chunks:
+                        break
                     followup_turns += 1
-                    trace.turn_count += 1
+                    trace.bump_turn()
                     if on_trace is not None:
                         on_trace(trace)
-                    merged_chunks = "\n\n---\n\n".join(chunks)[:8000]
-                    followup_prompt = (
-                        "[新到达的关联补充上下文]\n"
-                        f"{merged_chunks}\n\n"
-                        "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
-                        "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
-                    )
+                    merged_chunks = _clip_preserving_trailing_markers("\n\n---\n\n".join(chunks), 8000)
+                    if is_explicit_chat:
+                        followup_prompt = (
+                            "[主人刚刚补充/纠偏的新消息]\n"
+                            f"{merged_chunks}\n\n"
+                            "请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，输出更新后的完整 Momo 管家答复。"
+                        )
+                    else:
+                        followup_prompt = (
+                            "[新到达的关联补充上下文]\n"
+                            f"{merged_chunks}\n\n"
+                            "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
+                            "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
+                        )
                     followup_turn = client.prompt(
                         sid,
                         followup_prompt,
@@ -773,6 +872,9 @@ class AgyWorkerRunner:
                     if followup_turn.text.strip():
                         turn = followup_turn
             finally:
+                if on_closing is not None:
+                    with contextlib.suppress(Exception):
+                        on_closing()
                 with contextlib.suppress(Exception):
                     client.close_session(sid, timeout=3.0)
 
@@ -788,7 +890,10 @@ class AgyWorkerRunner:
 
             reply = turn.text.strip()
             lower_reply = reply.lower()
-            is_silent_drop = "[deposited]" in lower_reply or lower_reply.startswith("[dropped]")
+            is_silent_drop = (
+                not is_explicit_chat
+                and ("[deposited]" in lower_reply or lower_reply.startswith("[dropped]"))
+            )
             status = "dropped" if is_silent_drop else "completed"
             return WorkerResult(
                 ticket_id=tid,
