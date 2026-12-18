@@ -89,6 +89,10 @@ final class EarphoneCaptureRuntime {
         route.onHint = { [weak self] in self?.evaluate(trigger: "hint") }
     }
 
+    func readLogTailOffMain(maxBytes: Int = 32 * 1024) async -> String? {
+        await log.readTailOffMain(maxBytes: maxBytes)
+    }
+
     // MARK: Lifecycle
 
     /// iOS only lets an app start recording in the foreground, so automatic start happens here.

@@ -102,7 +102,7 @@ struct SettingsView: View {
             }
             Section {
                 settingsLink("问题诊断", symbol: "doc.text.magnifyingglass", id: "settings.diagnostics") {
-                    PhoneDiagnosticsView(remoteAgent: remoteAgent)
+                    PhoneDiagnosticsView(remoteAgent: remoteAgent, uploader: uploader, earphone: earphone)
                 }
                 settingsLink("储存空间", symbol: "internaldrive", id: "settings.storage") {
                     StorageUsageView(archive: archive)
@@ -324,94 +324,112 @@ private struct DayStartSettingsView: View {
 
 private struct PhoneDiagnosticsView: View {
     let remoteAgent: PhoneRemoteAgent
+    let uploader: AudioUploadCoordinator?
+    let earphone: EarphoneCaptureRuntime?
 
-    private var macUnavailableNotice: String? {
-        if remoteAgent.connection == nil {
-            return String(localized: "尚未配对 Mac，当前将直接从手机上传脱敏连接与状态日志；配对后可一并打包 Mac 端日志。")
-        }
+    private var macConnectionNotice: String? {
+        guard remoteAgent.connection != nil else { return nil }
         if remoteAgent.store == nil || remoteAgent.connectionManager.state != .ready {
-            return String(localized: "当前与 Mac 的连接尚未就绪，上传时会先尝试自动重连；若仍连不上，将自动改为直接上传手机端诊断日志。")
+            return String(localized: "当前与 Mac 的连接尚未就绪。点击上传会先保存本次手机端快照并尝试自动重连 Mac；若暂时连不上，将在连上 Mac 后自动合并上传双端日志。")
         }
         return nil
     }
 
     var body: some View {
         Form {
-            Section("一键上传诊断日志") {
+            Section("一键上传双端诊断日志") {
                 DiagnosticsUploadSection(
-                    canUpload: true,
-                    unavailableHint: nil,
-                    onUpload: { note in
-                        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-                        let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-                        var clientDiag: [String: String] = [
-                            "ios_version": UIDevice.current.systemVersion,
-                            "device_model": UIDevice.current.model,
-                            "connection_state": remoteAgent.connectionManager.state.label,
-                            "network_mode": remoteAgent.connection?.network ?? "unpaired",
-                            "tailnet_state": remoteAgent.tailnet.state,
-                        ]
-                        if let warning = remoteAgent.tailnet.controlPlaneWarning, !warning.isEmpty {
-                            clientDiag["tailnet_warning"] = String(warning.prefix(160))
-                        }
-                        let payload = DiagnosticsUploadPayload(
-                            note: note,
-                            platform: "iOS",
-                            clientVersion: appVersion,
-                            clientBuild: appBuild,
-                            clientDiagnostics: clientDiag
-                        )
-
-                        let operationID = UUID()
-                        var macFailure: Error?
-                        if let store = remoteAgent.store {
-                            do {
-                                return try await store.uploadDiagnostics(payload, operationID: operationID)
-                            } catch is CancellationError {
-                                throw CancellationError()
-                            } catch {
-                                guard DiagnosticsUploadErrorFormatting.shouldFallbackToDirectUpload(after: error) else {
-                                    throw error
-                                }
-                                macFailure = error
-                                if AgentTransportFailure.isSocketOrLinkFailure(error) {
-                                    // Trigger a single on-demand reconnect / route failover (e.g. Tailscale -> Backup Relay)
-                                    // and retry with the same Idempotency-Key before falling back to direct iOS upload.
-                                    await remoteAgent.reconnect()
-                                    if let recoveredStore = remoteAgent.store, remoteAgent.connectionManager.state == .ready {
-                                        do {
-                                            return try await recoveredStore.uploadDiagnostics(payload, operationID: operationID)
-                                        } catch is CancellationError {
-                                            throw CancellationError()
-                                        } catch {
-                                            guard DiagnosticsUploadErrorFormatting.shouldFallbackToDirectUpload(after: error) else {
-                                                throw error
-                                            }
-                                            macFailure = error
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Mac is unpaired or unreachable (e.g. NSURLErrorDomain -1005): fall back to
-                        // uploading privacy-safe phone diagnostics directly so users can still get a bundle ID.
-                        let timingJSON = await remoteAgent.tailnet.diagnostics.snapshotJSONData()
-                        return try await DirectDiagnosticsUploader.upload(
-                            payload: payload,
-                            networkTimingJSON: timingJSON,
-                            macFailure: macFailure
-                        )
+                    canUpload: remoteAgent.connection != nil,
+                    unavailableHint: String(localized: "尚未配对 Mac。排查问题需要同时打包手机端与 Mac 端日志，请先完成 Mac 配对后再上传。"),
+                    descriptionText: String(localized: "遇到转录异常、响应超时或无法连接时，可一键合并上传手机端与 Mac 端脱敏诊断日志，并将返回的诊断码发给开发者排查。"),
+                    pendingUpload: remoteAgent.pendingDiagnosticsUpload,
+                    externalResult: remoteAgent.lastCompletedDiagnosticsUpload,
+                    onSubmit: { note in
+                        let payload = await buildPhoneDiagnosticsPayload(note: note)
+                        return try await remoteAgent.submitDualDiagnosticsUpload(payload: payload)
+                    },
+                    onRetryPending: {
+                        try await remoteAgent.retryPendingDiagnosticsUpload()
+                    },
+                    onCancelPending: {
+                        remoteAgent.cancelPendingDiagnosticsUpload()
                     }
                 )
-                if let notice = macUnavailableNotice {
+                if let notice = macConnectionNotice {
                     Text(notice)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .navigationTitle("问题诊断")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func buildPhoneDiagnosticsPayload(note: String) async -> DiagnosticsUploadPayload {
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        var clientDiag: [String: String] = [
+            "ios_version": UIDevice.current.systemVersion,
+            "device_model": PhoneRemoteAgent.hardwareModelIdentifier(),
+            "connection_state": remoteAgent.connectionManager.state.label,
+            "network_mode": remoteAgent.connection?.network ?? "unpaired",
+            "tailnet_state": remoteAgent.tailnet.state,
+            "captured_at": iso.string(from: Date()),
+        ]
+        if let warning = remoteAgent.tailnet.controlPlaneWarning, !warning.isEmpty {
+            clientDiag["tailnet_warning"] = String(warning.prefix(160))
+        }
+        if let uploader {
+            clientDiag["audio_pending_count"] = String(uploader.pendingCount)
+            clientDiag["audio_uploaded_count"] = String(uploader.uploadedCount)
+            clientDiag["audio_failed_count"] = String(uploader.failedCount)
+            clientDiag["audio_permanent_failed_count"] = String(uploader.permanentFailedCount)
+            clientDiag["audio_is_uploading"] = uploader.isUploading ? "true" : "false"
+            if let lastUp = uploader.lastUploadedAt {
+                clientDiag["audio_last_uploaded_at"] = iso.string(from: lastUp)
+            }
+            if let lastSync = uploader.lastSyncedTranscriptsAt {
+                clientDiag["audio_last_synced_transcripts_at"] = iso.string(from: lastSync)
+            }
+            if let err = uploader.lastError, !err.isEmpty {
+                clientDiag["audio_last_error"] = String(err.prefix(160))
+            }
+            if let macStatus = uploader.macStatus {
+                clientDiag["mac_speech_paused"] = macStatus.settings.paused ? "true" : "false"
+            }
+        }
+        if let earphone {
+            clientDiag["capture_device"] = earphone.settings.device.rawValue
+            clientDiag["earphone_stopped_by_user"] = earphone.settings.earphoneStoppedByUser ? "true" : "false"
+        }
+
+        var clientLogs: [String: String] = [:]
+        if let timingData = await remoteAgent.tailnet.diagnostics.snapshotJSONData(maxBytes: 128 * 1024),
+           let timingText = String(data: timingData, encoding: .utf8),
+           !timingText.isEmpty {
+            clientLogs["ios-network-timing.json"] = timingText
+        }
+        if let earphoneTail = await earphone?.readLogTailOffMain(maxBytes: 32 * 1024),
+           !earphoneTail.isEmpty {
+            clientLogs["ios-earphone-capture.jsonl"] = earphoneTail
+        }
+        if let keyboardTail = await KeyboardDiagnosticsLog.readTailOffMain(maxBytes: 32 * 1024),
+           !keyboardTail.text.isEmpty {
+            clientLogs["ios-keyboard-diag.log"] = keyboardTail.text
+        }
+
+        return DiagnosticsUploadPayload(
+            note: note,
+            platform: "iOS",
+            clientVersion: appVersion,
+            clientBuild: appBuild,
+            clientDiagnostics: clientDiag,
+            clientLogs: clientLogs.isEmpty ? nil : clientLogs
+        )
     }
 }

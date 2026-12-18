@@ -98,6 +98,14 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var lastKeyboardDiagUploadAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastKeyboardDiagSignature: String?
     @ObservationIgnored private var keyboardDiagUploadTask: Task<Void, Never>?
+    private(set) var pendingDiagnosticsUpload: PendingDiagnosticsUpload?
+    private(set) var lastCompletedDiagnosticsUpload: DiagnosticsUploadResult?
+    @ObservationIgnored private let diagnosticsUploadStore: PendingDiagnosticsUploadStore
+    @ObservationIgnored private var isFlushingPendingDiagnostics = false
+    var hasPendingDiagnosticsUpload: Bool {
+        guard let pending = pendingDiagnosticsUpload else { return false }
+        return !pending.isExpired()
+    }
     @ObservationIgnored private(set) lazy var connectionManager: PhoneMacConnectionManager = PhoneMacConnectionManager(
         canProbe: { [weak self] manual in
             guard let self, let store = self.store, self.desktopClient != nil, !self.pairingInProgress else { return false }
@@ -135,6 +143,7 @@ final class PhoneRemoteAgent {
                 || self.context?.needsDelivery == true
                 || self.context?.needsIllustrationRefresh == true
                 || self.interestReading.hasPendingMutations
+                || self.hasPendingDiagnosticsUpload
         }, deliver: { [weak self] in
             guard let self, let context = self.context else { throw CancellationError() }
             if self.connection?.network == "tailscale" {
@@ -167,6 +176,7 @@ final class PhoneRemoteAgent {
                 throw error
             }
             await self.piggybackSituationalContextAfterDelivery()
+            await self.flushPendingDiagnosticsUploadIfNeeded()
         }, prepare: { [weak self] in
             guard let self else { return }
             if self.connection?.network == "tailscale" {
@@ -187,6 +197,7 @@ final class PhoneRemoteAgent {
                 || self.context?.hasUnfinishedIllustrationDownload == true
                 || self.lifeIllustrations.settings.pendingCount > 0
                 || self.interestReading.hasPendingMutations
+                || self.hasPendingDiagnosticsUpload
             PhoneContextDeliveryScheduler.schedule(pending: pending, minimumDelay: urgent ? 5 * 60 : 15 * 60)
         })
     @ObservationIgnored private lazy var replyContinuation = PhoneReplyContinuation(
@@ -200,6 +211,7 @@ final class PhoneRemoteAgent {
     init(directory: URL, archive: ArchiveStore, deviceID: UUID) throws {
         self.archive = archive; self.deviceID = deviceID
         self.directory = directory
+        self.diagnosticsUploadStore = PendingDiagnosticsUploadStore(directory: directory)
         lifeIllustrations = LifeIllustrationStore(directory: directory.appendingPathComponent("life-illustrations"))
         interestReading = InterestReadingStore(directory: directory.appendingPathComponent("interest-reading"))
         tailnet = EmbeddedTailnet(directory: directory.appendingPathComponent("tailscale"), device: "phone")
@@ -207,6 +219,8 @@ final class PhoneRemoteAgent {
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: protection)
         try? FileManager.default.setAttributes(protection, ofItemAtPath: directory.path)
+        pendingDiagnosticsUpload = diagnosticsUploadStore.loadPending()
+        lastCompletedDiagnosticsUpload = diagnosticsUploadStore.loadLastCompleted()
         let vpCacheURL = directory.appendingPathComponent("voiceprints-cache.json")
         if let rawCache = try? Data(contentsOf: vpCacheURL),
            let decoded = try? JSONDecoder().decode([VoiceprintProfile].self, from: rawCache) {
@@ -1039,6 +1053,11 @@ final class PhoneRemoteAgent {
         }
         refreshAncillaryConnectedContent()
         uploadKeyboardDiagnosticsIfNeeded()
+        if hasPendingDiagnosticsUpload {
+            Task { @MainActor [weak self] in
+                await self?.flushPendingDiagnosticsUploadIfNeeded()
+            }
+        }
         // Pre-warm the compact voiceprint roster silently in the background so opening the
         // speaker picker renders immediately with zero blank loading spinner.
         Task { [weak self] in
@@ -1139,6 +1158,11 @@ final class PhoneRemoteAgent {
         refreshChatContent()
         refreshAncillaryConnectedContent()
         uploadKeyboardDiagnosticsIfNeeded()
+        if hasPendingDiagnosticsUpload {
+            Task { @MainActor [weak self] in
+                await self?.flushPendingDiagnosticsUploadIfNeeded()
+            }
+        }
     }
 
     private func hasBackgroundBudget(minimumSeconds: TimeInterval) -> Bool {
@@ -1306,7 +1330,142 @@ final class PhoneRemoteAgent {
         }
     }
 
-    private nonisolated static func hardwareModelIdentifier() -> String {
+    func submitDualDiagnosticsUpload(
+        payload: DiagnosticsUploadPayload,
+        operationID: UUID = UUID(),
+        preservingCreatedAt existingCreatedAt: Date? = nil,
+        priorAttempts: Int = 0
+    ) async throws -> DualDiagnosticsUploadOutcome {
+        let now = Date()
+        let outcome = try await DualDiagnosticsUploadExecutor.execute(
+            payload: payload,
+            operationID: operationID,
+            now: now,
+            isReady: { @MainActor [weak self] in
+                self?.store != nil && self?.connectionManager.state == .ready
+            },
+            reconnect: { @MainActor [weak self] in
+                await self?.reconnect()
+            },
+            upload: { @MainActor [weak self] uploadPayload, opID in
+                guard let store = self?.store else {
+                    throw URLError(.cannotConnectToHost)
+                }
+                return try await store.uploadDiagnostics(uploadPayload, operationID: opID)
+            }
+        )
+        switch outcome {
+        case .uploaded(let result):
+            pendingDiagnosticsUpload = nil
+            diagnosticsUploadStore.clearPending()
+            lastCompletedDiagnosticsUpload = result
+            diagnosticsUploadStore.saveLastCompleted(result)
+            return .uploaded(result)
+        case .queuedWaitingForMac(let queued):
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            let queuedCreatedAt = existingCreatedAt ?? queued.createdAt
+            let stampedPayload: DiagnosticsUploadPayload
+            if queued.payload.clientDiagnostics?["queued_at"] == nil {
+                stampedPayload = queued.payload.withMergedContext(extraDiagnostics: [
+                    "queued_at": iso.string(from: queuedCreatedAt),
+                ])
+            } else {
+                stampedPayload = queued.payload
+            }
+            let persisted = PendingDiagnosticsUpload(
+                operationID: queued.operationID,
+                createdAt: queuedCreatedAt,
+                payload: stampedPayload,
+                lastFailureMessage: queued.lastFailureMessage,
+                attemptCount: priorAttempts + queued.attemptCount
+            )
+            pendingDiagnosticsUpload = persisted
+            diagnosticsUploadStore.savePending(persisted)
+            contextDelivery.request()
+            return .queuedWaitingForMac(persisted)
+        }
+    }
+
+    func retryPendingDiagnosticsUpload() async throws -> DualDiagnosticsUploadOutcome? {
+        guard let pending = pendingDiagnosticsUpload else { return nil }
+        if pending.isExpired() {
+            cancelPendingDiagnosticsUpload()
+            return nil
+        }
+        let refreshedPayload = await refreshPayloadForRetry(pending.payload, flushedAutomatically: false)
+        return try await submitDualDiagnosticsUpload(
+            payload: refreshedPayload,
+            operationID: pending.operationID,
+            preservingCreatedAt: pending.createdAt,
+            priorAttempts: pending.attemptCount
+        )
+    }
+
+    func cancelPendingDiagnosticsUpload() {
+        pendingDiagnosticsUpload = nil
+        diagnosticsUploadStore.clearPending()
+    }
+
+    func flushPendingDiagnosticsUploadIfNeeded() async {
+        guard !isFlushingPendingDiagnostics,
+              let pending = pendingDiagnosticsUpload else { return }
+        if pending.isExpired() {
+            cancelPendingDiagnosticsUpload()
+            return
+        }
+        guard let store, connectionManager.state == .ready else { return }
+        isFlushingPendingDiagnostics = true
+        defer { isFlushingPendingDiagnostics = false }
+
+        let refreshedPayload = await refreshPayloadForRetry(pending.payload, flushedAutomatically: true)
+        do {
+            let result = try await store.uploadDiagnostics(refreshedPayload, operationID: pending.operationID)
+            guard pendingDiagnosticsUpload?.operationID == pending.operationID else { return }
+            pendingDiagnosticsUpload = nil
+            diagnosticsUploadStore.clearPending()
+            lastCompletedDiagnosticsUpload = result
+            diagnosticsUploadStore.saveLastCompleted(result)
+        } catch {
+            guard pendingDiagnosticsUpload?.operationID == pending.operationID else { return }
+            let updated = PendingDiagnosticsUpload(
+                operationID: pending.operationID,
+                createdAt: pending.createdAt,
+                payload: pending.payload,
+                lastFailureMessage: DiagnosticsUploadErrorFormatting.message(for: error),
+                attemptCount: pending.attemptCount + 1
+            )
+            pendingDiagnosticsUpload = updated
+            diagnosticsUploadStore.savePending(updated)
+        }
+    }
+
+    private func refreshPayloadForRetry(
+        _ original: DiagnosticsUploadPayload,
+        flushedAutomatically: Bool
+    ) async -> DiagnosticsUploadPayload {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        var extraDiag: [String: String] = [
+            "connection_state": connectionManager.state.label,
+            "network_mode": connection?.network ?? "unpaired",
+            "tailnet_state": tailnet.state,
+            "reconnected_at": iso.string(from: Date()),
+            "flushed_on_reconnect": flushedAutomatically ? "true" : "false",
+        ]
+        if let warning = tailnet.controlPlaneWarning, !warning.isEmpty {
+            extraDiag["tailnet_warning"] = String(warning.prefix(160))
+        }
+        var extraLogs: [String: String] = [:]
+        if let timingData = await tailnet.diagnostics.snapshotJSONData(maxBytes: 128 * 1024),
+           let timingText = String(data: timingData, encoding: .utf8),
+           !timingText.isEmpty {
+            extraLogs["ios-network-timing.json"] = timingText
+        }
+        return original.withMergedContext(extraDiagnostics: extraDiag, extraLogs: extraLogs)
+    }
+
+    nonisolated static func hardwareModelIdentifier() -> String {
         var systemInfo = utsname()
         uname(&systemInfo)
         return withUnsafePointer(to: &systemInfo.machine) {

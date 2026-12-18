@@ -505,8 +505,8 @@ final class TailnetDiagnostics: @unchecked Sendable {
     }
 
     /// Returns a bounded, privacy-safe JSON snapshot of recent route/link/request timing evidence
-    /// for direct client diagnostic uploads when the paired Mac is unreachable.
-    func snapshotJSONData(maxBytes: Int = 256 * 1024) async -> Data? {
+    /// to bundle with Mac logs during dual-side diagnostics uploads.
+    func snapshotJSONData(maxBytes: Int = 128 * 1024) async -> Data? {
         await withCheckedContinuation { continuation in
             queue.async {
                 if self.needsRestore { self.restore() }

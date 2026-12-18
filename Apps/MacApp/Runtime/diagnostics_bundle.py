@@ -19,6 +19,7 @@ import logging
 import os
 from pathlib import Path
 import platform
+import re
 import sqlite3
 import sys
 import time
@@ -43,6 +44,10 @@ MAX_UPLOAD_BUNDLE_BYTES = 3_500_000  # 3.5 MiB hard ceiling (< 4 MiB Worker cap)
 MAX_LOCAL_EXPORTS_RETAINED = 5
 MAX_NOTE_CHARS = 280
 MAX_CLIENT_DIAG_BYTES = 128 * 1024
+MAX_CLIENT_LOG_FILES = 8
+MAX_SINGLE_CLIENT_LOG_BYTES = 160 * 1024
+MAX_TOTAL_CLIENT_LOGS_BYTES = 320 * 1024
+_SAFE_CLIENT_LOG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\.(?:log|json|jsonl|txt)$")
 
 # (relative_to_data_dir, archive_name, max_tail_bytes, optional_for_trim)
 _LOG_SPECS: tuple[tuple[str, str, int, bool], ...] = (
@@ -54,6 +59,7 @@ _LOG_SPECS: tuple[tuple[str, str, int, bool], ...] = (
     ("runtime/desktop-access_server.log.1", "logs/desktop-access_server.log.1", 128 * 1024, True),
     ("access/phone-link.log", "logs/phone-link.log", 256 * 1024, False),
     ("access/phone-link.log.1", "logs/phone-link.log.1", 128 * 1024, True),
+    ("access/phone-keyboard-diag.log", "logs/phone-keyboard-diag.log", 128 * 1024, True),
 )
 
 
@@ -523,6 +529,62 @@ def _sanitize_client_context(raw: dict[str, Any] | None) -> dict[str, str]:
     return out
 
 
+def _compute_included_sides(
+    clean_client: dict[str, str],
+    *,
+    has_client_diag: bool,
+    has_client_logs: bool,
+) -> tuple[list[str], str]:
+    platform_lower = clean_client.get("platform", "").lower()
+    if platform_lower.startswith("ios"):
+        return ["ios", "mac"], "ios+mac"
+    if platform_lower.startswith("android"):
+        return ["android", "mac"], "android+mac"
+    if (has_client_diag or has_client_logs) and platform_lower and not platform_lower.startswith("mac"):
+        return [platform_lower[:24], "mac"], f"{platform_lower[:24]}+mac"
+    return ["mac"], "mac"
+
+
+def _sanitize_client_logs(raw: dict[str, Any] | None) -> list[tuple[str, bytes]]:
+    """Validate and redact bounded client-side log attachments (e.g., iOS timing & capture logs)."""
+    if not isinstance(raw, dict):
+        return []
+    out: list[tuple[str, bytes]] = []
+    remaining_budget = MAX_TOTAL_CLIENT_LOGS_BYTES
+    for key in sorted(raw.keys()):
+        if len(out) >= MAX_CLIENT_LOG_FILES or remaining_budget <= 0:
+            break
+        if not isinstance(key, str):
+            continue
+        name = key.strip().lower()
+        if not _SAFE_CLIENT_LOG_NAME_RE.fullmatch(name) or ".." in name:
+            continue
+        val = raw.get(key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        raw_bytes = val.encode("utf-8", errors="replace")
+        cap = min(MAX_SINGLE_CLIENT_LOG_BYTES, remaining_budget)
+        if len(raw_bytes) > cap:
+            # Preserve the newest tail when a line-oriented log exceeds the cap.
+            raw_bytes = raw_bytes[-cap:]
+            text = raw_bytes.decode("utf-8", errors="replace")
+            if not name.endswith(".json"):
+                text = "[... truncated earlier client log bytes ...]\n" + text
+        else:
+            text = raw_bytes.decode("utf-8", errors="replace")
+        redacted = redact_paths(redact_text(text))
+        if not redacted.endswith("\n"):
+            redacted += "\n"
+        encoded = redacted.encode("utf-8")
+        if len(encoded) > remaining_budget:
+            encoded = encoded[-remaining_budget:]
+        if not encoded:
+            continue
+        out.append((f"logs/client/{name}", encoded))
+        remaining_budget -= len(encoded)
+    return out
+
+
 def build_diagnostics_summary(
     data: Path,
     *,
@@ -588,6 +650,7 @@ def build_diagnostics_zip_bytes(
     gateway_state: dict[str, Any] | None = None,
     client_context: dict[str, Any] | None = None,
     client_diagnostics: dict[str, Any] | None = None,
+    client_logs: dict[str, Any] | None = None,
     repo_root: Path | None = None,
     max_zip_bytes: int = MAX_UPLOAD_BUNDLE_BYTES,
 ) -> tuple[bytes, dict[str, Any]]:
@@ -619,10 +682,24 @@ def build_diagnostics_zip_bytes(
             True,
         ))
 
-    if isinstance(client_diagnostics, dict) and client_diagnostics:
+    has_client_diag = isinstance(client_diagnostics, dict) and bool(client_diagnostics)
+    if has_client_diag:
         raw_client = json.dumps(client_diagnostics, ensure_ascii=False, indent=2)
         redacted_client = redact_paths(redact_text(raw_client, max_len=MAX_CLIENT_DIAG_BYTES))
         artifacts.append(("logs/client-diagnostics.json", (redacted_client + "\n").encode("utf-8"), False))
+
+    sanitized_client_logs = _sanitize_client_logs(client_logs)
+    for arc_name, payload_bytes in sanitized_client_logs:
+        artifacts.append((arc_name, payload_bytes, False))
+
+    clean_client = summary.get("client_context") if isinstance(summary.get("client_context"), dict) else {}
+    included_sides, upload_scope = _compute_included_sides(
+        clean_client,
+        has_client_diag=has_client_diag,
+        has_client_logs=bool(sanitized_client_logs),
+    )
+    summary["included_sides"] = included_sides
+    summary["upload_scope"] = upload_scope
 
     def _pack(items: list[tuple[str, bytes, bool]]) -> tuple[bytes, list[str]]:
         included = ["summary.json", *[name for name, _, _ in items]]
@@ -660,6 +737,7 @@ def build_diagnostics_zip_bytes(
         "size_bytes": len(zip_bytes),
         "sha256": sha256,
         "included_files": included_files,
+        "included_sides": included_sides,
         "summary": summary,
     }
     return zip_bytes, meta
@@ -672,6 +750,7 @@ def export_diagnostics_zip(
     gateway_state: dict[str, Any] | None = None,
     client_context: dict[str, Any] | None = None,
     client_diagnostics: dict[str, Any] | None = None,
+    client_logs: dict[str, Any] | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Write a redacted diagnostic `.zip` to disk (0600) and prune older exports."""
@@ -681,6 +760,7 @@ def export_diagnostics_zip(
         gateway_state=gateway_state,
         client_context=client_context,
         client_diagnostics=client_diagnostics,
+        client_logs=client_logs,
         repo_root=repo_root,
     )
     if destination is None:
@@ -723,6 +803,7 @@ def export_diagnostics_zip(
         "size_bytes": meta["size_bytes"],
         "sha256": meta["sha256"],
         "included_files": meta["included_files"],
+        "included_sides": meta["included_sides"],
     }
 
 
@@ -733,6 +814,7 @@ def upload_diagnostics_zip(
     gateway_state: dict[str, Any] | None = None,
     client_context: dict[str, Any] | None = None,
     client_diagnostics: dict[str, Any] | None = None,
+    client_logs: dict[str, Any] | None = None,
     repo_root: Path | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
@@ -744,6 +826,7 @@ def upload_diagnostics_zip(
         gateway_state=gateway_state,
         client_context=client_context,
         client_diagnostics=client_diagnostics,
+        client_logs=client_logs,
         repo_root=repo_root,
     )
     if len(zip_bytes) > MAX_UPLOAD_BUNDLE_BYTES:
@@ -819,5 +902,6 @@ def upload_diagnostics_zip(
         "size_bytes": meta["size_bytes"],
         "sha256": str(payload.get("sha256") or meta["sha256"]),
         "included_files": meta["included_files"],
+        "included_sides": meta["included_sides"],
         "gateway": base_url,
     }

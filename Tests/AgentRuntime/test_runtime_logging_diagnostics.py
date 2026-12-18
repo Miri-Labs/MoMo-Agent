@@ -216,13 +216,24 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     "note": "发消息超时 Bearer sk-note-secret-12345678901234",
                 },
                 client_diagnostics={"ios_version": "18.5", "tailnet_state": "running"},
+                client_logs={
+                    "ios-network-timing.json": '{"schema":3,"token":"sk-client-log-secret-12345678901234","routes":[]}',
+                    "ios-earphone-capture.jsonl": '{"event":"route","path":"/Users/secretalice/audio.m4a"}\n',
+                    "../evil-traversal.log": "MUST_NOT_BE_INCLUDED",
+                    "nested/bad.log": "MUST_NOT_BE_INCLUDED",
+                    "bad.exe": "MUST_NOT_BE_INCLUDED",
+                },
                 repo_root=ROOT,
             )
             self.assertGreater(meta["size_bytes"], 100)
+            self.assertEqual(meta["included_sides"], ["ios", "mac"])
             self.assertIn("summary.json", meta["included_files"])
             self.assertIn("logs/desktop-momo_agent.log", meta["included_files"])
             self.assertIn("logs/dsh.log", meta["included_files"])
             self.assertIn("logs/client-diagnostics.json", meta["included_files"])
+            self.assertIn("logs/client/ios-network-timing.json", meta["included_files"])
+            self.assertIn("logs/client/ios-earphone-capture.jsonl", meta["included_files"])
+            self.assertFalse(any("evil-traversal" in name or "bad.exe" in name or "nested" in name for name in meta["included_files"]))
 
             with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
                 combined = "\n".join(zf.read(name).decode("utf-8", errors="replace") for name in zf.namelist())
@@ -231,6 +242,8 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     "oauth-secret-never-export",
                     "sk-leaked-in-log",
                     "sk-note-secret",
+                    "sk-client-log-secret",
+                    "MUST_NOT_BE_INCLUDED",
                     "sig1234567890",
                     "secretalice",
                     "AliceSecretName",
@@ -241,6 +254,8 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     self.assertNotIn(forbidden, combined, f"Forbidden private/secret data leaked: {forbidden}")
 
                 summary = json.loads(zf.read("summary.json").decode("utf-8"))
+                self.assertEqual(summary["included_sides"], ["ios", "mac"])
+                self.assertEqual(summary["upload_scope"], "ios+mac")
                 self.assertEqual(summary["runtime"]["provider"], "custom")
                 self.assertEqual(summary["runtime"]["model"], "gpt-5.4")
                 self.assertEqual(summary["runtime"]["endpoint_host"], "api.example.com")
@@ -528,13 +543,14 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     base_env=dict(os.environ),
                     manage_dsh=False,
                 )
-                calls: list[str] = []
+                calls: list[tuple[str, dict | None]] = []
                 original_upload = superagent_gateway.upload_diagnostics_zip
                 fail_first = {"flag": True}
 
                 def fake_upload(*args, **kwargs):
                     note = (kwargs.get("client_context") or {}).get("note", "")
-                    calls.append(note)
+                    client_logs = kwargs.get("client_logs")
+                    calls.append((note, client_logs))
                     if fail_first["flag"]:
                         fail_first["flag"] = False
                         raise diagnostics_bundle.DiagnosticsUploadError("temporary", code="network_error", status=503)
@@ -546,7 +562,8 @@ class DiagnosticsBundleTests(unittest.TestCase):
                         "expires_at": "2027-01-01T13:30:00Z",
                         "size_bytes": 123,
                         "sha256": "abc",
-                        "included_files": ["summary.json"],
+                        "included_files": ["summary.json", "logs/desktop-momo_agent.log", "logs/client/ios-network-timing.json"],
+                        "included_sides": ["ios", "mac"],
                         "gateway": "https://diag.momoagent.im",
                     }
 
@@ -555,24 +572,32 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     app = gw.create_app()
                     async with TestClient(TestServer(app)) as client:
                         headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": "diag-op-1"}
+                        dual_body = {
+                            "platform": "iOS",
+                            "note": "retry-1",
+                            "client_diagnostics": {"audio_pending_count": "2"},
+                            "client_logs": {"ios-network-timing.json": '{"schema":3}'},
+                        }
                         # Failed first attempt must NOT be cached.
-                        r0 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"})
+                        r0 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body)
                         self.assertEqual(r0.status, 503)
                         self.assertEqual(len(calls), 1)
+                        self.assertEqual(calls[0][1], {"ios-network-timing.json": '{"schema":3}'})
 
                         # Concurrent retries with the same Idempotency-Key coalesce into a single upload.
                         r1, r2 = await asyncio.gather(
-                            client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"}),
-                            client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"}),
+                            client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body),
+                            client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body),
                         )
                         self.assertEqual(r1.status, 200)
                         self.assertEqual(r2.status, 200)
                         b1, b2 = await r1.json(), await r2.json()
                         self.assertEqual(b1["bundle_id"], b2["bundle_id"])
+                        self.assertEqual(b1["included_sides"], ["ios", "mac"])
                         self.assertEqual(len(calls), 2)
 
                         # Subsequent retry with the same key returns cached result without re-uploading.
-                        r3 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"})
+                        r3 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body)
                         self.assertEqual(r3.status, 200)
                         self.assertEqual((await r3.json())["bundle_id"], b1["bundle_id"])
                         self.assertEqual(len(calls), 2)
@@ -581,7 +606,7 @@ class DiagnosticsBundleTests(unittest.TestCase):
                         r4 = await client.post(
                             "/momo/v1/diagnostics/upload",
                             headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "diag-op-2"},
-                            json={"note": "fresh"},
+                            json={"platform": "iOS", "note": "fresh"},
                         )
                         self.assertEqual(r4.status, 200)
                         self.assertNotEqual((await r4.json())["bundle_id"], b1["bundle_id"])

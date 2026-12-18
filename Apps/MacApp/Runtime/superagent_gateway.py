@@ -4708,13 +4708,14 @@ class SuperAgentGateway:
         if refused := self._check_bearer(request):
             return refused
         try:
-            body = await self._read_optional_json_body(request)
+            body = await self._read_optional_json_body(request, max_bytes=512 * 1024)
         except (ValueError, UnicodeDecodeError) as exc:
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
         client_context = {
             k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
         }
         client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        client_logs = body.get("client_logs") if isinstance(body.get("client_logs"), dict) else None
         gw_state = self._diagnostics_gateway_state()
         try:
             result = await asyncio.to_thread(
@@ -4723,6 +4724,7 @@ class SuperAgentGateway:
                 gateway_state=gw_state,
                 client_context=client_context,
                 client_diagnostics=client_diag,
+                client_logs=client_logs,
                 repo_root=REPOSITORY,
             )
             return web.json_response(result)
@@ -4752,7 +4754,7 @@ class SuperAgentGateway:
         if refused := self._check_bearer(request):
             return refused
         try:
-            body = await self._read_optional_json_body(request)
+            body = await self._read_optional_json_body(request, max_bytes=512 * 1024)
         except (ValueError, UnicodeDecodeError) as exc:
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
         raw_idem = (request.headers.get("Idempotency-Key") or "").strip()
@@ -4767,6 +4769,7 @@ class SuperAgentGateway:
             k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
         }
         client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        client_logs = body.get("client_logs") if isinstance(body.get("client_logs"), dict) else None
         gw_state = self._diagnostics_gateway_state()
 
         async def _run_upload() -> dict:
@@ -4776,6 +4779,7 @@ class SuperAgentGateway:
                 gateway_state=gw_state,
                 client_context=client_context,
                 client_diagnostics=client_diag,
+                client_logs=client_logs,
                 repo_root=REPOSITORY,
             )
             if idem_key:
