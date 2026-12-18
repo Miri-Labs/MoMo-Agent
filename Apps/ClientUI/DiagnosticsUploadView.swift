@@ -46,21 +46,7 @@ struct DiagnosticsUploadSection: View {
                 .accessibilityIdentifier("diagnostics.note")
 
             HStack(spacing: 10) {
-                Button {
-                    Task { await triggerUpload() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if uploading {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "icloud.and.arrow.up")
-                        }
-                        Text(uploading ? "正在打包上传…" : "一键上传诊断日志")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canUpload || uploading || exporting)
-                .accessibilityIdentifier("diagnostics.upload")
+                uploadButton
 
                 if onExport != nil {
                     Button {
@@ -114,6 +100,44 @@ struct DiagnosticsUploadSection: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var uploadButton: some View {
+        #if os(iOS)
+        // iOS inherits `.tint(MoMoPalette.ink)` and `.foregroundStyle(MoMoPalette.ink)` from
+        // `.phonePageSurface()`, which makes `.borderedProminent` draw ink-on-ink in both Light
+        // and Dark Mode. Use `ClientPrimaryButton` so fill, label, and spinner stay high-contrast.
+        Button {
+            Task { await triggerUpload() }
+        } label: {
+            HStack(spacing: 6) {
+                if !uploading {
+                    Image(systemName: "icloud.and.arrow.up")
+                }
+                Text(uploading ? "正在打包上传…" : "一键上传诊断日志")
+            }
+        }
+        .buttonStyle(ClientPrimaryButton(isLoading: uploading, fillsWidth: onExport == nil))
+        .disabled(!canUpload || uploading || exporting)
+        .accessibilityIdentifier("diagnostics.upload")
+        #else
+        Button {
+            Task { await triggerUpload() }
+        } label: {
+            HStack(spacing: 6) {
+                if uploading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "icloud.and.arrow.up")
+                }
+                Text(uploading ? "正在打包上传…" : "一键上传诊断日志")
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!canUpload || uploading || exporting)
+        .accessibilityIdentifier("diagnostics.upload")
+        #endif
     }
 
     @ViewBuilder
