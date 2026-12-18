@@ -57,6 +57,7 @@ from provider_notice import (
     check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
+    clear_verified_provider,
     looks_like_provider_issue_line,
     provider_display_label,
     read_provider_notice,
@@ -1292,7 +1293,8 @@ class SuperAgentGateway:
                     if self._codex_auth_refresh_needed:
                         self._codex_auth_refresh_needed = False
                         await self._try_refresh_codex_dsh_credentials()
-                    await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
+                    if self.dsh_ready:
+                        await asyncio.to_thread(self._unsubscribe_ended_transcript_threads, fetched[1])
                     self.publish_live_state()
                 except Exception as exc:
                     self._dsh_consecutive_failures += 1
@@ -1728,27 +1730,32 @@ class SuperAgentGateway:
 
     async def _try_refresh_codex_dsh_credentials(self) -> bool:
         """Attempt one bounded Codex OAuth refresh when a running dsh process hits an auth error."""
-        if not self.manage_dsh or not self.dsh_ready or self.dsh_provider != "openai-codex":
+        if self._stopping or not self.manage_dsh or not self.dsh_ready or self.dsh_provider != "openai-codex":
             return False
         now = time.monotonic()
         if self._last_codex_refresh_attempt is not None and (now - self._last_codex_refresh_attempt) < 300.0:
             return False
         self._last_codex_refresh_attempt = now
+        refresh_started = time.time()
         try:
             new_token = await asyncio.to_thread(refresh_codex_runtime_token, self.data)
         except Exception as exc:
             log.warning("dsh.codex_token_refresh_failed error_type=%s", type(exc).__name__)
+            return False
+        if self._stopping or not self.dsh_ready or self.dsh_provider != "openai-codex":
             return False
         new_digest = hashlib.sha256(new_token.encode("utf-8")).hexdigest()[:16] if new_token else ""
         if not new_digest or new_digest == self._dsh_codex_token_digest:
             log.warning("dsh.codex_token_refresh_unchanged; keeping auth notice for manual re-login")
             return False
         log.info("dsh.codex_token_refreshed; restarting dsh with fresh OAuth token")
-        self._clear_provider_notice_if_recovered("openai-codex")
+        clear_verified_provider(self.data, "openai-codex", probe_started=refresh_started)
         with suppress(Exception):
             self._quota_cache.invalidate()
         self.dsh_ready = False
         await asyncio.to_thread(self._stop_dsh_process)
+        with suppress(Exception):
+            self.publish_live_state()
         return True
 
     def _clear_provider_notice_if_recovered(self, provider: str = "") -> None:

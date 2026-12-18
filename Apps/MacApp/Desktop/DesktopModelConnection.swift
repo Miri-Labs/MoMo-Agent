@@ -113,24 +113,27 @@ struct DesktopModelAccount: Decodable, Sendable {
 
 extension DesktopModelProvider: Decodable {}
 
+extension ProviderServiceNotice {
+    var isAuthIssue: Bool { kind == "auth" }
+}
+
 extension DesktopModel {
     var subscriptionConnected: Bool { modelAccount?.provider == modelProvider && modelAccount?.connected == true }
-    var activeAuthNoticeForSelectedProvider: ProviderServiceNotice? {
+    var subscriptionNeedsReauth: Bool {
         guard let notice = taskStore?.providerNotice,
+              reauthenticatedNoticeID != notice.id,
               subscriptionReloginTarget(for: notice) == modelProvider
-        else { return nil }
-        return notice
+        else { return false }
+        return true
     }
-    var subscriptionNeedsReauth: Bool { activeAuthNoticeForSelectedProvider != nil }
 
     func subscriptionReloginTarget(for notice: ProviderServiceNotice) -> DesktopModelProvider? {
-        guard notice.kind == "auth" else { return nil }
+        guard notice.isAuthIssue else { return nil }
         if let provider = DesktopModelProvider.subscriptionProvider(forNotice: notice.provider) {
             return provider
         }
         return notice.provider == "unknown" && modelProvider != .api ? modelProvider : nil
     }
-    var modelActionLabel: String { modelProvider == .api || (subscriptionConnected && !subscriptionNeedsReauth) ? String(localized: "验证并继续") : String(localized: "登录 \(modelProvider.name)") }
 
     func refreshModelAccount(force: Bool = false) async {
         guard isPrepared, modelProvider != .api, busy == nil, modelLogin == nil else { return }
@@ -185,18 +188,24 @@ extension DesktopModel {
             defer { if modelLogin?.id == login.id { modelLoginTask = nil } }
             do {
                 var account: DesktopModelAccount
+                var ranInteractiveLogin = false
                 if login.force {
+                    ranInteractiveLogin = true
                     account = try await modelCommand("login", provider: login.provider, timeout: max(0.1, login.expiresAt.timeIntervalSinceNow))
                 } else {
                     account = try await modelCommand("status", provider: login.provider)
                     guard modelLogin?.id == login.id else { return }
                     if !account.connected {
+                        ranInteractiveLogin = true
                         account = try await modelCommand("login", provider: login.provider, timeout: max(0.1, login.expiresAt.timeIntervalSinceNow))
                     }
                 }
                 guard modelLogin?.id == login.id, !Task.isCancelled else { return }
                 applyModelAccount(account, updateSelection: !login.force)
                 if account.connected {
+                    if ranInteractiveLogin {
+                        reauthenticatedNoticeID = taskStore?.providerNotice?.id
+                    }
                     modelLoginTask = nil
                     modelLogin = nil
                     if login.applyAfterLogin, !modelName.isEmpty {

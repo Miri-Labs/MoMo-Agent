@@ -2658,9 +2658,9 @@ struct DesktopSettings: View {
         Form {
             if let notice = model.taskStore?.providerNotice {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: notice.kind == "auth" ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    Image(systemName: notice.isAuthIssue ? "exclamationmark.triangle.fill" : "info.circle.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(notice.kind == "auth" ? MoMoPalette.failure : .secondary)
+                        .foregroundStyle(notice.isAuthIssue ? MoMoPalette.failure : .secondary)
                         .padding(.top, 1)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {

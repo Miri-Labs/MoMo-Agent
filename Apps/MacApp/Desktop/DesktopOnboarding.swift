@@ -160,6 +160,18 @@ struct ModelConnectionFields: View {
             browserFailed = false
             if currentPage == .login, let url { openLoginPage(url) }
         }
+        .onChange(of: model.modelLogin?.id) { _, loginID in
+            // If re-login started externally (banner/alert) while browsing .api or .choices,
+            // ensure completing login lands on .subscription instead of snapping back.
+            if loginID != nil, page == .api || page == .choices {
+                page = .login
+            }
+        }
+        .onChange(of: model.modelProvider) { _, provider in
+            if provider != .api, page == .api {
+                page = nil
+            }
+        }
         .onDisappear { if model.modelLogin != nil { model.cancelModelConnection() } }
         .task {
             guard !continueSetup, !model.modelName.isEmpty, model.modelProvider != .api else { return }
@@ -172,7 +184,13 @@ struct ModelConnectionFields: View {
             Button("返回") {
                 choosingModel = false
                 let origin = currentPage
-                if origin == .login { model.cancelModelConnection() }
+                if origin == .login {
+                    model.cancelModelConnection()
+                    if page == .subscription {
+                        model.failure = nil
+                        return
+                    }
+                }
                 if origin == .choices { model.advanceSetup(model.hasBundledRuntime ? .welcome : .prepare) }
                 else { page = .choices; model.failure = nil }
             }
@@ -185,7 +203,7 @@ struct ModelConnectionFields: View {
                 let origin = currentPage
                 if origin == .login {
                     model.cancelModelConnection()
-                    if page != .login, !model.modelName.isEmpty {
+                    if page == .subscription || (page == nil && !model.modelName.isEmpty) {
                         page = .subscription
                         model.failure = nil
                         return
@@ -294,6 +312,7 @@ struct ModelConnectionFields: View {
 
     @ViewBuilder private func reloginButton(prominent: Bool) -> some View {
         let action = {
+            page = .subscription
             model.beginModelLogin(
                 force: true,
                 applyAfterLogin: !continueSetup && !model.modelName.isEmpty
@@ -436,7 +455,11 @@ struct ModelConnectionFields: View {
         model.failure = nil
         if provider == .api { page = .api; return }
         page = .login
-        model.beginModelLogin(force: model.subscriptionNeedsReauth)
+        let needsReauth = model.subscriptionNeedsReauth
+        model.beginModelLogin(
+            force: needsReauth,
+            applyAfterLogin: !continueSetup && needsReauth && !model.modelName.isEmpty
+        )
     }
 }
 

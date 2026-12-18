@@ -277,6 +277,37 @@ class ModelSetupTests(unittest.TestCase):
                 setup.probe('codex', 'gpt-5.3-codex', {'api_key': 'stale-plus-token', 'base_url': 'https://chatgpt.com/backend-api/codex'})
         quota_refresh.assert_not_called()
 
+    def test_refresh_codex_runtime_token_scopes_hermes_home_and_guards_logged_out(self):
+        from superagent_runtime import refresh_codex_runtime_token
+
+        seen_homes = []
+        original_home = os.environ.get('HERMES_HOME')
+
+        def fake_resolve(*, force_refresh=False):
+            self.assertTrue(force_refresh)
+            seen_homes.append(os.environ.get('HERMES_HOME'))
+            return {'api_key': 'fresh-pro-token'}
+
+        (self.data / 'profile/auth.json').write_text('{}', encoding='utf-8')
+        with patch.dict(os.environ, {'HERMES_HOME': '/sentinel/hermes'}, clear=False), modules(**{
+            'hermes_cli.auth': {'get_codex_auth_status': lambda: {'logged_in': True}},
+            'hermes_cli.auth_codex': {'resolve_codex_runtime_credentials': fake_resolve},
+        }):
+            token = refresh_codex_runtime_token(self.data)
+            self.assertEqual(os.environ.get('HERMES_HOME'), '/sentinel/hermes')
+        self.assertEqual(token, 'fresh-pro-token')
+        self.assertEqual(seen_homes, [str(self.data / 'profile')])
+        self.assertEqual(os.environ.get('HERMES_HOME'), original_home)
+
+        # Logged-out status must not invoke resolve_codex_runtime_credentials.
+        skipped = Mock()
+        with modules(**{
+            'hermes_cli.auth': {'get_codex_auth_status': lambda: {'logged_in': False}},
+            'hermes_cli.auth_codex': {'resolve_codex_runtime_credentials': skipped},
+        }):
+            self.assertIsNone(refresh_codex_runtime_token(self.data))
+        skipped.assert_not_called()
+
     def test_claude_probe_uses_hermes_oauth_adapter_without_tools(self):
         client = MagicMock()
         client.__enter__.return_value = client

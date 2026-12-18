@@ -62016,6 +62016,18 @@
             "value": "Sign In Again"
           }
         },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再ログイン"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다시 로그인"
+          }
+        },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",

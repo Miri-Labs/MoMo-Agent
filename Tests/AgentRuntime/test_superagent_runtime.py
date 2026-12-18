@@ -5116,13 +5116,14 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(gateway._codex_auth_refresh_needed)
             self.assertIsNotNone(pn.read_provider_notice(data))
 
-            # 2. Failed refresh preserves the auth notice and does not restart dsh.
+            # 2. Failed refresh preserves the auth notice and 24h background hold, without restarting dsh.
             with patch.object(sg, "refresh_codex_runtime_token", side_effect=RuntimeError("revoked")):
                 refreshed = await gateway._try_refresh_codex_dsh_credentials()
             self.assertFalse(refreshed)
             self.assertTrue(gateway.dsh_ready)
             stop_mock.assert_not_called()
             self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
 
             # 3. Cooldown prevents immediate retry storm.
             with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token") as refresh_fn:
@@ -5130,7 +5131,17 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(refreshed_during_cooldown)
             refresh_fn.assert_not_called()
 
-            # 4. After cooldown, a fresh token clears the notice, invalidates quota cache, and restarts dsh.
+            # 4. Unchanged token also preserves the auth notice and background hold, without restarting dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="stale-plus-token"):
+                refreshed_same = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_same)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 5. A fresh token clears both notice and 24h background hold, invalidates quota cache, and restarts dsh.
             gateway._last_codex_refresh_attempt = None
             with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token"), \
                     patch.object(gateway._quota_cache, "invalidate") as invalidate_quota:
@@ -5140,6 +5151,7 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             stop_mock.assert_called_once()
             invalidate_quota.assert_called_once()
             self.assertIsNone(pn.read_provider_notice(data))
+            self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
 
 
 if __name__ == "__main__":

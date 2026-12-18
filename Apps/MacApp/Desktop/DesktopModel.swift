@@ -131,6 +131,7 @@ final class DesktopModel {
             modelName = modelDrafts[modelProvider] ?? ""
             modelAccount = nil
             modelAccountCheckedAt = nil
+            reauthenticatedNoticeID = nil
             cancelModelQuotaRefresh()
             modelQuota = nil
             modelQuotaError = nil
@@ -153,6 +154,7 @@ final class DesktopModel {
     @ObservationIgnored var modelQuotaRefreshID: UUID?
     var modelConnectionCancelled = false
     var modelLogin: DesktopModelLogin?
+    var reauthenticatedNoticeID: String?
     @ObservationIgnored var modelLoginTask: Task<Void, Never>?
     @ObservationIgnored var modelProcess: Process?
     @ObservationIgnored private var modelDrafts: [DesktopModelProvider: String] = [:]
@@ -717,6 +719,7 @@ final class DesktopModel {
             }
             if let cleared = verified.clearedNoticeID, taskStore?.providerNotice?.id == cleared {
                 taskStore?.clearProviderNotice()
+                reauthenticatedNoticeID = nil
             }
             if agentProcess?.isRunning == true || status?.agentOnline == true {
                 stopAgent()
@@ -734,7 +737,12 @@ final class DesktopModel {
             await refresh()
             modelQuotaCheckedAt = nil
             Task { [weak self] in await self?.refreshModelQuota(force: true) }
-        } catch { if !modelConnectionCancelled { failure = error.localizedDescription } }
+        } catch {
+            if !modelConnectionCancelled {
+                reauthenticatedNoticeID = nil
+                failure = error.localizedDescription
+            }
+        }
     }
 
     func matchesSavedModelProvider(_ provider: DesktopModelProvider) async -> Bool {
@@ -742,13 +750,7 @@ final class DesktopModel {
         let config = await readProfileConfiguration(from: file)
         let savedRaw = ((config["model"] as? [String: Any])?["provider"] as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        switch provider {
-        case .codex: return savedRaw == "openai-codex" || savedRaw == "codex"
-        case .claude: return savedRaw == "anthropic" || savedRaw == "claude"
-        case .agy: return savedRaw == "agy" || savedRaw == "antigravity"
-        case .api: return savedRaw == "custom" || savedRaw == "api" || savedRaw.isEmpty
-        }
+        return provider.matches(noticeProvider: savedRaw.isEmpty ? "api" : savedRaw)
     }
 
     private static func isAnthropicCompatibleURL(_ url: URL) -> Bool {

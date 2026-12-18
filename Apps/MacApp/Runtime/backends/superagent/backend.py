@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -152,9 +153,7 @@ class CodexAuthProvider:
                             provider="codex",
                         )
                         if notice is not None:
-                            err = ModelSetupError(notice["short_error"])
-                            setattr(err, "_momo_issue_kind", notice["kind"])
-                            raise err
+                            raise ModelSetupError(notice["short_error"], issue_kind=notice["kind"])
                         raise ModelSetupError("Codex 连接验证失败，请检查订阅状态或更换模型。")
                 if not text.strip() or not completed:
                     raise ModelSetupError("Codex 没有完成连接验证，请重试。")
@@ -163,7 +162,7 @@ class CodexAuthProvider:
         try:
             self._probe_once(model, credentials)
         except Exception as exc:
-            issue_kind = getattr(exc, "_momo_issue_kind", None)
+            issue_kind = exc.issue_kind if isinstance(exc, ModelSetupError) else None
             status = getattr(exc, "status_code", None)
             if issue_kind is None and not isinstance(exc, ModelSetupError):
                 classified = classify_provider_issue(exc, provider="codex", status_code=status)
@@ -176,12 +175,17 @@ class CodexAuthProvider:
             # Plan upgrades (e.g. Plus -> Pro) or server-side rotation can invalidate an access_token
             # before its local JWT exp; try one forced refresh before failing verification.
             refreshed: dict[str, Any] | None = None
-            with contextlib.suppress(Exception):
+            try:
                 from hermes_cli.auth import get_codex_auth_status
                 from hermes_cli.auth_codex import resolve_codex_runtime_credentials
 
                 if get_codex_auth_status().get("logged_in"):
                     refreshed = resolve_codex_runtime_credentials(force_refresh=True)
+            except Exception as refresh_exc:
+                print(
+                    f"codex probe forced refresh failed: {type(refresh_exc).__name__}",
+                    file=sys.stderr,
+                )
             new_key = str((refreshed or {}).get("api_key") or "").strip()
             if not new_key or new_key == str(credentials.get("api_key") or "").strip():
                 raise

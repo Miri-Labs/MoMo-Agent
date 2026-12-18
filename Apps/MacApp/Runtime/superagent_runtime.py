@@ -1,6 +1,7 @@
 """DeepSeek SuperAgent (dsh-superagent) lifecycle, credential bridge, and Personal Agent seeding."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -691,54 +692,57 @@ def model_context_window(model_cfg: dict) -> int | None:
     return window
 
 
+_HERMES_HOME_LOCK = threading.RLock()
+
+
+@contextmanager
+def hermes_home_scope(data: Path):
+    """Serialize process-global HERMES_HOME & sys.path scoping across concurrent runtime threads."""
+    with _HERMES_HOME_LOCK:
+        if str(REPOSITORY / "Vendor/HermesAgent") not in sys.path:
+            sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
+        if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
+            sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
+        from momo_agent import credentials_directory
+
+        old_profile = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(credentials_directory(data))
+        try:
+            yield
+        finally:
+            if old_profile is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_profile
+
+
 def refresh_codex_runtime_token(data: Path) -> str | None:
     """Force-refresh MoMo's Codex OAuth token in-place and return the new access token, if any."""
-    import sys as _sys
+    with hermes_home_scope(data):
+        from hermes_cli.auth import get_codex_auth_status
+        from hermes_cli.auth_codex import resolve_codex_runtime_credentials
 
-    if str(REPOSITORY / "Vendor/HermesAgent") not in _sys.path:
-        _sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
-    if str(REPOSITORY / "Apps/MacApp/Runtime") not in _sys.path:
-        _sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
-    from momo_agent import credentials_directory
-    from hermes_cli.auth import get_codex_auth_status
-    from hermes_cli.auth_codex import resolve_codex_runtime_credentials
-
-    old_profile = os.environ.get("HERMES_HOME")
-    os.environ["HERMES_HOME"] = str(credentials_directory(data))
-    try:
         if not get_codex_auth_status().get("logged_in"):
             return None
         creds = resolve_codex_runtime_credentials(force_refresh=True)
         token = str((creds or {}).get("api_key") or "").strip()
         return token or None
-    finally:
-        if old_profile is None:
-            os.environ.pop("HERMES_HOME", None)
-        else:
-            os.environ["HERMES_HOME"] = old_profile
 
 
 def resolve_superagent_llm(data: Path) -> dict:
     """Bridge MoMo's configured model & subscription/API credentials into dsh-llm-pi-ai config."""
-    import sys as _sys
-    if str(REPOSITORY / "Vendor/HermesAgent") not in _sys.path:
-        _sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
-    if str(REPOSITORY / "Apps/MacApp/Runtime") not in _sys.path:
-        _sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
-    from momo_agent import credentials_directory, profile_directory
-    from model_setup import load_config, resolve_credentials
+    with hermes_home_scope(data):
+        from momo_agent import profile_directory
+        from model_setup import load_config, resolve_credentials
 
-    config = load_config(data)
-    model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
-    provider = str(model_cfg.get("provider") or "").strip()
-    model_id = str(model_cfg.get("default") or "").strip()
-    if not provider or not model_id:
-        raise ValueError("Configure an explicit model and provider in model settings before serving")
+        config = load_config(data)
+        model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
+        provider = str(model_cfg.get("provider") or "").strip()
+        model_id = str(model_cfg.get("default") or "").strip()
+        if not provider or not model_id:
+            raise ValueError("Configure an explicit model and provider in model settings before serving")
 
-    dotenv = _parse_dotenv(profile_directory(data) / ".env")
-    old_profile = os.environ.get("HERMES_HOME")
-    os.environ["HERMES_HOME"] = str(credentials_directory(data))
-    try:
+        dotenv = _parse_dotenv(profile_directory(data) / ".env")
         if provider == "openai-codex":
             creds = resolve_credentials("codex", model_id)
             api_key = str(creds.get("api_key") or "").strip()
@@ -887,11 +891,6 @@ def resolve_superagent_llm(data: Path) -> dict:
             "env": {"MOMO_LLM_API_KEY": api_key},
             "providers_config": {"momo-custom": provider_entry},
         }
-    finally:
-        if old_profile is None:
-            os.environ.pop("HERMES_HOME", None)
-        else:
-            os.environ["HERMES_HOME"] = old_profile
 
 
 def prepare_dsh_instance(
