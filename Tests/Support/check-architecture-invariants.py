@@ -2330,6 +2330,127 @@ def _find_lossy_float_timestamp_cursor_violations(source: str, rel_path: str) ->
     return violations
 
 
+def _find_agent_runtime_test_runner_violations(root: Path) -> list[str]:
+    """Ensure AgentRuntime tests stay auto-discovered in CI with justified, live opt-outs."""
+    violations: list[str] = []
+    runner_rel = "Tests/Support/run-agent-runtime-tests.py"
+    ci_rel = ".github/workflows/ci.yml"
+    runner_path = root / runner_rel
+    ci_path = root / ci_rel
+    if not runner_path.is_file():
+        return [f"{runner_rel}: missing AgentRuntime test runner"]
+    if not ci_path.is_file():
+        return [f"{ci_rel}: missing CI workflow"]
+
+    runner_src = runner_path.read_text(encoding="utf-8", errors="ignore")
+    ci_yml = ci_path.read_text(encoding="utf-8", errors="ignore")
+    if runner_rel not in ci_yml:
+        violations.append(f"{ci_rel}: must invoke {runner_rel}")
+    if "pnpm --dir Vendor/SuperAgent test" not in ci_yml:
+        violations.append(f"{ci_rel}: must run pnpm --dir Vendor/SuperAgent test")
+
+    try:
+        tree = ast.parse(runner_src, filename=runner_rel)
+    except SyntaxError as exc:
+        return [f"{runner_rel}: syntax error ({exc})"]
+
+    discover_fn: ast.FunctionDef | None = None
+    core_assign_node: ast.AST | None = None
+    non_ci_node: ast.AST | None = None
+    required_mods_node: ast.AST | None = None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "discover_core_test_files":
+            discover_fn = stmt
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.target.id == "CORE_TEST_FILES":
+                core_assign_node = stmt.value
+            elif stmt.target.id == "NON_CI_TEST_FILES":
+                non_ci_node = stmt.value
+            elif stmt.target.id == "REQUIRED_TEST_MODULES":
+                required_mods_node = stmt.value
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    if target.id == "CORE_TEST_FILES":
+                        core_assign_node = stmt.value
+                    elif target.id == "NON_CI_TEST_FILES":
+                        non_ci_node = stmt.value
+                    elif target.id == "REQUIRED_TEST_MODULES":
+                        required_mods_node = stmt.value
+
+    has_glob_discovery = False
+    if discover_fn is not None:
+        for node in ast.walk(discover_fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "glob"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "test_*.py"
+            ):
+                has_glob_discovery = True
+                break
+    if not has_glob_discovery:
+        violations.append(
+            f"{runner_rel}: discover_core_test_files() must auto-discover Tests/AgentRuntime/test_*.py via .glob('test_*.py')"
+        )
+    if isinstance(core_assign_node, (ast.Tuple, ast.List)):
+        violations.append(
+            f"{runner_rel}: CORE_TEST_FILES must use discover_core_test_files(), not a manual hardcoded list"
+        )
+
+    excluded_keys: set[str] = set()
+    if not isinstance(non_ci_node, ast.Dict):
+        violations.append(f"{runner_rel}: NON_CI_TEST_FILES must be a dict mapping repo-relative test path -> justification")
+    else:
+        for key_node, val_node in zip(non_ci_node.keys, non_ci_node.values):
+            if not isinstance(key_node, ast.Constant) or not isinstance(key_node.value, str):
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES keys must be string paths")
+                continue
+            rel = key_node.value
+            excluded_keys.add(rel)
+            if not rel.startswith("Tests/AgentRuntime/test_") or not rel.endswith(".py"):
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{rel}' must match Tests/AgentRuntime/test_*.py")
+            elif not (root / rel).is_file():
+                violations.append(f"{runner_rel}: stale NON_CI_TEST_FILES entry '{rel}' does not exist on disk")
+            if not isinstance(val_node, ast.Constant) or not isinstance(val_node.value, str) or not val_node.value.strip():
+                violations.append(f"{runner_rel}: NON_CI_TEST_FILES entry '{rel}' must include a non-empty justification")
+
+    for required_suite in (
+        "Tests/AgentRuntime/test_superagent_runtime.py",
+        "Tests/AgentRuntime/test_architecture_invariants.py",
+        "Tests/AgentRuntime/test_situational_context.py",
+        "Tests/AgentRuntime/test_runtime.py",
+    ):
+        if required_suite in excluded_keys:
+            violations.append(f"{runner_rel}: critical suite '{required_suite}' must not be excluded in NON_CI_TEST_FILES")
+
+    if isinstance(required_mods_node, (ast.Tuple, ast.List)):
+        required_mods = [
+            elt.value for elt in required_mods_node.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+        ]
+        pip_pkgs: set[str] = set()
+        for line in ci_yml.splitlines():
+            if "pip install" in line:
+                after = line.split("pip install", 1)[1]
+                for token in after.split():
+                    if token.startswith("-"):
+                        continue
+                    base = re.split(r"[<>=!~\[]", token, maxsplit=1)[0].strip().lower()
+                    if base:
+                        pip_pkgs.add(base)
+        for mod in required_mods:
+            if mod.lower() not in pip_pkgs:
+                violations.append(
+                    f"{ci_rel}: pip install step is missing required AgentRuntime test module '{mod}' declared in {runner_rel}"
+                )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -2360,15 +2481,15 @@ def main() -> int:
           "voiceprint_store.py: init_voiceprint_schema must cache schema-ready DB paths")
 
     # 3. No per-chunk os.fsync inside normal batch/single ingestion hot path
-    pipe = read("Apps/MacApp/Context/mac_audio_pipeline.py")
+    pipe = read("Apps/MacApp/Context/audio_pipeline.py")
     for fn_name in ("def ingest_audio_chunk(", "def ingest_audio_chunks_batch("):
         idx = pipe.find(fn_name)
-        check(idx != -1, f"mac_audio_pipeline.py: missing {fn_name}")
+        check(idx != -1, f"audio_pipeline.py: missing {fn_name}")
         if idx != -1:
             next_def = pipe.find("\n    def ", idx + len(fn_name))
             body = pipe[idx : next_def if next_def != -1 else len(pipe)]
             check("os.fsync(" not in body,
-                  f"mac_audio_pipeline.py: {fn_name} must not call os.fsync() on normal ingestion hot path")
+                  f"audio_pipeline.py: {fn_name} must not call os.fsync() on normal ingestion hot path")
 
     # 4. Idempotency-Key on idempotent audio/speech POST endpoints + bounded status timeouts
     speech_client = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SpeechBackendClient.swift")
@@ -2798,12 +2919,8 @@ def main() -> int:
           and "def _is_non_retryable_orchestrator_error(" in gateway_py
           and "_orchestrator_error_matches_run(" in gateway_py,
           "superagent_gateway.py: must fast-fail active chat_runs on matching non-retryable orchestratorError instead of 240s idle retry")
-    ci_yml = read(".github/workflows/ci.yml")
-    runner_py = read("Tests/Support/run-agent-runtime-tests.py")
-    check("Tests/Support/run-agent-runtime-tests.py" in ci_yml
-          and "test_superagent_runtime.py" in runner_py
-          and "pnpm --dir Vendor/SuperAgent test" in ci_yml,
-          "ci.yml & run-agent-runtime-tests.py: CI must run unified AgentRuntime tests (including superagent_runtime) and Vendor/SuperAgent checks")
+    for violation in _find_agent_runtime_test_runner_violations(ROOT):
+        FAILURES.append(f"AgentRuntime CI runner hygiene: {violation}")
 
     # 20. Cross-source Today visible pulse contract & general Action Disclosure contract
     mb_py = read("Apps/MacApp/Context/morning_briefing.py")

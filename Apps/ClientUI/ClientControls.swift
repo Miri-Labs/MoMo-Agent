@@ -103,7 +103,7 @@ struct ClientComposer: View {
     var body: some View {
         #if os(macOS)
         composerBody
-            .onChange(of: focusRequestToken) { _, token in
+            .onChange(of: focusRequestToken, initial: true) { _, token in
                 if token > 0 {
                     focused = true
                 }

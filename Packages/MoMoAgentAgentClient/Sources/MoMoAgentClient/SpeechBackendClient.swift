@@ -128,7 +128,7 @@ public struct MacSpeechSettings: Codable, Sendable, Equatable {
         vadThreshold: Double = 0.45,
         speakerLockThreshold: Double = 0.56,
         speakerLockMargin: Double = 0.08,
-        windowMaxSeconds: Int = 180,
+        windowMaxSeconds: Int = 60,
         windowFlushSilenceSeconds: Int = 12,
         languageHint: String = "auto",
         customHotwords: [String] = [],

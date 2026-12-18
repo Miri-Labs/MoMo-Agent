@@ -14,7 +14,6 @@ struct DesktopRoot: View {
     @State private var inspectorWidth: CGFloat = ProcessInfo.processInfo.environment["MOMO_UI_PREVIEW"] == "1"
         && ProcessInfo.processInfo.environment["MOMO_PREVIEW_OPEN_DETAIL"] == "1" ? 560 : 360
     @State private var sourcesResetToken: UInt64 = 0
-    @State private var composerFocusToken: UInt64 = 0
     @State private var recordingCitation: RecordingCitation?
     @State private var chatNoteID: String?
     @State private var notebookTarget: String?
@@ -145,7 +144,7 @@ struct DesktopRoot: View {
                                 DesktopChat(
                                     model: model,
                                     isActive: active,
-                                    composerFocusToken: composerFocusToken,
+                                    composerFocusToken: model.composerFocusToken,
                                     noteID: $chatNoteID,
                                     openNotebook: { id in notebookTarget = id; model.selection = "memory" },
                                     onOpenSettings: { openWindow(id: MoMoAgentMacApp.settingsID) },
@@ -190,13 +189,7 @@ struct DesktopRoot: View {
                                         }
                                     },
                                     onDispatchTodo: { todo in
-                                        guard let store = model.taskStore else { return }
-                                        store.setDraft(TodayTodoPromptBuilder.draft(for: todo))
-                                        model.selection = "chat"
-                                        Task { @MainActor in
-                                            try? await Task.sleep(for: .milliseconds(60))
-                                            composerFocusToken &+= 1
-                                        }
+                                        model.dispatchTodoToChat(todo)
                                     },
                                     onOpenMemoryURL: { url in
                                         if let matched = DreamMemoryLinkResolver.resolve(url: url, in: model.vaultSnapshot.activeMemories) {
@@ -1988,7 +1981,13 @@ struct DesktopChat: View {
                             Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
                         }
 
-                        AgentActiveTasksSheet(store: model.taskStore, isPopover: true)
+                        AgentActiveTasksSheet(
+                            store: model.taskStore,
+                            isPopover: true,
+                            onPrefillChat: { prompt in
+                                model.taskStore?.prefillDraftAndFocus(prompt)
+                            }
+                        )
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -2341,7 +2340,7 @@ private struct DesktopComposerHost: View {
             inputID: "desktop.message",
             sendID: "desktop.send",
             prompt: String(localized: "发消息给 MoMo"),
-            focusRequestToken: focusRequestToken,
+            focusRequestToken: focusRequestToken &+ store.composerFocusRevision,
             onPreviewAttachment: onPreviewAttachment,
             onError: onError
         ) {

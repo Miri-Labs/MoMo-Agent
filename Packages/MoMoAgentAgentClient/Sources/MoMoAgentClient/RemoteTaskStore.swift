@@ -61,6 +61,9 @@ public final class RemoteTaskStore {
     /// supplement restore, voice append, or disk load) so iOS `NativeComposerTextView` never
     /// triggers SwiftUI `updateUIView` loops while the user is typing.
     public private(set) var draftExternalRevision: UInt64 = 0
+    /// Incremented by `prefillDraftAndFocus(_:)` so any active composer host focuses once without
+    /// duplicating view-local focus tokens or `Task.sleep` hacks.
+    public private(set) var composerFocusRevision: UInt64 = 0
     private enum FailureSource { case storage, control, delivery, adoption, discovery, synchronization }
     private var failures: [FailureSource: String] = [:] {
         didSet { syncInteractionFailure() }
@@ -81,6 +84,9 @@ public final class RemoteTaskStore {
     }
     public enum ConnectionState: String, Sendable { case ready, retrying, authenticationRequired, unavailable }
     public private(set) var connectionState: ConnectionState = .ready
+    /// Incremented whenever the live connection transitions into a confirmed ready state
+    /// (including foreground reconnects where `connectionState` stayed `.ready`).
+    public private(set) var connectionReadyRevision: UInt64 = 0
     public private(set) var nextConnectionAttempt: Date?
     @ObservationIgnored public var onAuthenticationRequired: (() -> Void)?
     @ObservationIgnored public var onRunSettled: (() -> Void)?
@@ -138,6 +144,8 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var learnedPreferencesGeneration: UInt64 = 0
     public private(set) var backgroundWork: [ConversationWork] = [] { didSet { backgroundWorkRevision &+= 1 } }
     public private(set) var workOverview: ConversationWorkOverview?
+    public private(set) var scheduledTasks: [ScheduledTask] = []
+    public private(set) var scheduledTasksLoaded = false
     public private(set) var providerNotice: ProviderServiceNotice?
     private var dismissedProviderNoticeIDs: [String] = UserDefaults.standard.stringArray(forKey: "MoMoDismissedProviderNoticeIDs") ?? []
     public var activeProviderNotice: ProviderServiceNotice? {
@@ -1189,6 +1197,13 @@ public final class RemoteTaskStore {
         }
         draftSaveWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: workItem)
+    }
+
+    /// Prefill the chat composer draft from another UI surface (e.g. scheduled tasks or Today todos)
+    /// and request composer focus through the single store-owned revision seam.
+    public func prefillDraftAndFocus(_ text: String) {
+        setDraft(text, fromUserTyping: false)
+        composerFocusRevision &+= 1
     }
 
     private func persistDraftInBackground() {
@@ -2501,6 +2516,63 @@ public final class RemoteTaskStore {
         invalidateLearnedPreferencesCache()
         return response
     }
+
+    public func refreshScheduledTasks() async throws {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        let fetched = try await client.scheduledTasks()
+        try Task.checkCancellation()
+        guard generation == lifetime else { throw CancellationError() }
+        scheduledTasks = fetched
+        scheduledTasksLoaded = true
+    }
+
+    public func toggleScheduledTask(_ task: ScheduledTask, enabled: Bool) async throws {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        let previousEnabled = scheduledTasks.first(where: { $0.id == task.id })?.enabled ?? task.enabled
+        if let idx = scheduledTasks.firstIndex(where: { $0.id == task.id }) {
+            scheduledTasks[idx].enabled = enabled
+        }
+        do {
+            let updated = try await client.toggleScheduledTask(id: task.id, enabled: enabled)
+            guard generation == lifetime else { throw CancellationError() }
+            if let idx = scheduledTasks.firstIndex(where: { $0.id == updated.id }) {
+                scheduledTasks[idx] = updated
+            } else {
+                scheduledTasks.append(updated)
+            }
+        } catch {
+            if generation == lifetime, let idx = scheduledTasks.firstIndex(where: { $0.id == task.id }) {
+                scheduledTasks[idx].enabled = previousEnabled
+            }
+            throw error
+        }
+    }
+
+    public func deleteScheduledTask(id: String) async throws {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        try await client.deleteScheduledTask(id: id)
+        guard generation == lifetime else { throw CancellationError() }
+        scheduledTasks.removeAll { $0.id == id }
+    }
+
+    public func runScheduledTaskNow(id: String) async throws -> ScheduledTaskRunReceipt {
+        guard canContactServer else { throw CancellationError() }
+        let generation = lifetime
+        let receipt = try await client.runScheduledTask(id: id)
+        guard generation == lifetime else { throw CancellationError() }
+        if let idx = scheduledTasks.firstIndex(where: { $0.id == id }) {
+            scheduledTasks[idx].lastRunStatus = ScheduledTask.RunStatus.running.rawValue
+        }
+        Task { @MainActor [weak self] in
+            guard let self, self.lifetime == generation else { return }
+            _ = try? await self.refreshWorkOverview()
+            _ = try? await self.refreshScheduledTasks()
+        }
+        return receipt
+    }
     private func cancel(id: String, generation: Int, targetRunID: String? = nil) async {
         if pendingCancellations[id] == nil { pendingCancellations[id] = Cancellation(operationID: UUID(), generation: generation, targetRunID: targetRunID) }
         do { try persist(tasks: tasks, draft: draft); try await sendCancellation(id); await receiveSharedMessages() }
@@ -3045,7 +3117,10 @@ public final class RemoteTaskStore {
         }
         confirmedInCurrentForeground = true
         connectionState = .ready; connectionFailures = 0; nextConnectionAttempt = nil
-        if restored { onConnectionRestored?() }
+        if restored {
+            connectionReadyRevision &+= 1
+            onConnectionRestored?()
+        }
     }
 
     private func liveConnectionConfirmed() {
@@ -3261,6 +3336,10 @@ public final class RemoteTaskStore {
                     scheduleIncrementalFeedbackRefresh()
                 } else if resource == .memories {
                     invalidateLearnedPreferencesCache()
+                } else if resource == .scheduledTasks, canContactServer {
+                    Task { @MainActor [weak self] in
+                        _ = try? await self?.refreshScheduledTasks()
+                    }
                 }
                 onResourceInvalidated?(resource)
             }

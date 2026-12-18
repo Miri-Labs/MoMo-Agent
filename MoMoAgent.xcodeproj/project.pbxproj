@@ -298,6 +298,7 @@
 		EABF5F671545F1CEDE86B91F /* LICENSE in CopyFiles */ = {isa = PBXBuildFile; fileRef = 3F92B010B8A72EB272D48CA7 /* LICENSE */; };
 		EADBEE75AF400D9BDB48E699 /* LICENSE in CopyFiles */ = {isa = PBXBuildFile; fileRef = 3F92B010B8A72EB272D48CA7 /* LICENSE */; };
 		EC6AEE1FDEC4F6AD9F71472C /* StorageVerification.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C35A8591646EB7905F0D45B /* StorageVerification.swift */; };
+		ED024AE3F29268D31DB1C2B6 /* WatchFaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4DF38885A8189E67965756C /* WatchFaceView.swift */; };
 		ED2E6553AFA0A4C2AD9AD1E8 /* WatchContinuitySession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B1629728B70CE1229167BB1 /* WatchContinuitySession.swift */; };
 		EE7D0BDF5CEEEDF9780C3928 /* MoMoAgentClient in Frameworks */ = {isa = PBXBuildFile; productRef = B3FA4D4B6905AEA78046725A /* MoMoAgentClient */; };
 		EFE294DB5A5E488B6EA19AEA /* DesktopConnectors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D8D1BE3694C5AC5EA7E233D /* DesktopConnectors.swift */; };
@@ -657,6 +658,7 @@
 		C298B358D159E5FA8BBDF040 /* AlarmKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AlarmKit.framework; path = System/Library/Frameworks/AlarmKit.framework; sourceTree = SDKROOT; };
 		C344DF43B4B8063BA06BE00D /* GmailSetup */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GmailSetup; path = Apps/iPhoneApp/Resources/GmailSetup; sourceTree = SOURCE_ROOT; };
 		C3EC6738F46C706323D53A34 /* DesktopCompanionMenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCompanionMenuBar.swift; sourceTree = "<group>"; };
+		C4DF38885A8189E67965756C /* WatchFaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchFaceView.swift; sourceTree = "<group>"; };
 		C5E97442DC75D4E234496564 /* MoMoAgentWeb */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MoMoAgentWeb; path = Packages/MoMoAgentWeb; sourceTree = SOURCE_ROOT; };
 		C6D23E9F50104FDD271C4F7D /* TimelineShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineShareView.swift; sourceTree = "<group>"; };
 		C98B51AE7FD3BD1350A07D85 /* ChatVoiceInputView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatVoiceInputView.swift; sourceTree = "<group>"; };
@@ -1266,6 +1268,7 @@
 			isa = PBXGroup;
 			children = (
 				6939B27AD0C7DC123856DBFE /* CaptureView.swift */,
+				C4DF38885A8189E67965756C /* WatchFaceView.swift */,
 			);
 			path = Capture;
 			sourceTree = "<group>";
@@ -2144,6 +2147,7 @@
 				26F79964C84F3DCC60CAA22D /* WatchAudioSession.swift in Sources */,
 				AAD6B05332753D37413A9E14 /* WatchComposition.swift in Sources */,
 				ED2E6553AFA0A4C2AD9AD1E8 /* WatchContinuitySession.swift in Sources */,
+				ED024AE3F29268D31DB1C2B6 /* WatchFaceView.swift in Sources */,
 				F48982030358E2E9EB242F0D /* WatchRuntime.swift in Sources */,
 				99EE5FBAE30FD5EA75BA0C38 /* WatchWidgetPublisher.swift in Sources */,
 				05FCF249AD64E76B1CB2AAA1 /* WatchWidgetStore.swift in Sources */,

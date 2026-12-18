@@ -966,6 +966,8 @@ final class PhoneRemoteAgent {
             // Per-message reaction/choice sync is handled inside RemoteTaskStore via incremental
             // /conversation/feedback without amplifying /memories/learned-preferences over DERP (§5).
             break
+        case .scheduledTasks:
+            break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
         case .today:
@@ -1041,6 +1043,13 @@ final class PhoneRemoteAgent {
         // speaker picker renders immediately with zero blank loading spinner.
         Task { [weak self] in
             _ = try? await self?.refreshVoiceprintProfiles(compact: true, timeout: 15)
+        }
+        // Pre-warm user-defined scheduled tasks once the link is settled so opening the
+        // Tasks sheet renders immediately without waiting on a cold fetch.
+        if let taskStore = store, !taskStore.scheduledTasksLoaded, taskStore.canContactServer {
+            Task { @MainActor [weak taskStore] in
+                _ = try? await taskStore?.refreshScheduledTasks()
+            }
         }
     }
 

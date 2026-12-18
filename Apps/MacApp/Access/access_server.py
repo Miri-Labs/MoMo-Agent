@@ -241,6 +241,7 @@ class AccessService:
                 path in {
                     '/momo/v1/conversation/snapshot',
                     '/momo/v1/conversation/works',
+                    '/momo/v1/scheduled-tasks',
                     '/momo/v1/conversation/messages',
                     '/momo/v1/conversation/feedback',
                     '/momo/v1/memories/learned-preferences',
@@ -453,6 +454,7 @@ def public_application(service):
               '/momo/v1/memories/learned-preferences/decide',
               '/momo/v1/memories/learned-preferences/edit',
               '/momo/v1/memories/learned-preferences/revoke',
+              '/momo/v1/scheduled-tasks',
               '/momo/v1/briefing/reading',
               '/momo/v1/briefing/editions',
               '/momo/v1/briefing/edition',
@@ -475,7 +477,11 @@ def public_application(service):
     @web.middleware
     async def record_arrival(request, handler):
         attempt = request.headers.get('X-MoMo-Connection-Attempt', '')
-        logged_route = request.path in routes or request.path.startswith('/momo/v1/briefing/reading/image/')
+        logged_route = (
+            request.path in routes
+            or request.path.startswith('/momo/v1/briefing/reading/image/')
+            or request.path.startswith('/momo/v1/scheduled-tasks/')
+        )
         if logged_route and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key] = attempt
             log.info('%.3f %s received %s', time.time(), attempt, request.path)

@@ -243,7 +243,10 @@ def run_direct_http_curator_loop(
                                 "url": u,
                                 "snippet": str(item.get("description") or item.get("snippet") or "")[:500],
                             })
-                return json.dumps({"success": bool(compact), "results": compact}, ensure_ascii=False)
+                payload: dict[str, Any] = {"success": bool(compact), "results": compact}
+                if not compact and isinstance(res, dict) and res.get("error"):
+                    payload["error"] = str(res["error"])[:300]
+                return json.dumps(payload, ensure_ascii=False)
 
             if clean_name == "web_extract":
                 urls = args.get("urls") or []

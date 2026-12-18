@@ -8,13 +8,10 @@ Apple PIM, model quota, proactive status, works, chat, and redacted diagnostics.
 from __future__ import annotations
 
 import argparse
-import asyncio
 from collections.abc import Sequence
 import contextlib
-from html import unescape
-from html.parser import HTMLParser
-import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -22,10 +19,9 @@ import re
 import socket
 import sqlite3
 import sys
-import threading
 import time
 import urllib.error
-from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlparse
+from urllib.parse import quote, urlencode
 import urllib.request
 import uuid
 
@@ -38,6 +34,7 @@ sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
 from superagent_runtime import classify_transcript_span
 
 _HOST_GRANT_TOKEN_RE = re.compile(r"\[#[0-9a-f]{12}\]")
+log = logging.getLogger("momo.cli")
 
 
 def _redact_host_grant_tokens(value):
@@ -889,159 +886,7 @@ def _cmd_conversation(data: Path, args: argparse.Namespace) -> dict:
         conn.close()
 
 
-class _ReadableHTMLParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
-        self._in_title = False
-        self.title_parts: list[str] = []
-        self.chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        lower = tag.lower()
-        if lower in ("script", "style", "noscript", "svg", "template"):
-            self._skip_depth += 1
-        elif lower == "title":
-            self._in_title = True
-        elif self._skip_depth == 0 and lower in ("p", "div", "section", "article", "li", "h1", "h2", "h3", "h4", "br", "tr"):
-            self.chunks.append("\n")
-
-    def handle_endtag(self, tag: str) -> None:
-        lower = tag.lower()
-        if lower in ("script", "style", "noscript", "svg", "template") and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif lower == "title":
-            self._in_title = False
-        elif self._skip_depth == 0 and lower in ("p", "div", "section", "article", "li", "h1", "h2", "h3", "h4", "tr"):
-            self.chunks.append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if self._in_title:
-            self.title_parts.append(data)
-        if self._skip_depth == 0:
-            self.chunks.append(data)
-
-
-_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
-
-
-def _is_public_http_url(url: str) -> bool:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False
-    host = parsed.hostname.strip().lower()
-    if host in ("localhost", "ip6-localhost") or host.endswith((".local", ".internal", ".localhost")):
-        return False
-    is_literal_ip = False
-    try:
-        lit = ipaddress.ip_address(host.strip("[]"))
-        is_literal_ip = True
-        if lit.is_private or lit.is_loopback or lit.is_link_local or lit.is_multicast or lit.is_reserved or lit.is_unspecified:
-            return False
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except OSError:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        addr = info[4][0]
-        try:
-            ip = ipaddress.ip_address(addr)
-        except ValueError:
-            return False
-        if not is_literal_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
-            continue
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            return False
-    return True
-
-
-def _stdlib_duckduckgo_search(query: str, limit: int) -> dict:
-    url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        html = resp.read(512_000).decode("utf-8", errors="replace")
-    items: list[dict] = []
-    pattern = re.compile(
-        r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    snippet_pattern = re.compile(
-        r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>',
-        re.IGNORECASE | re.DOTALL,
-    )
-    snippets = [
-        unescape(re.sub(r"<[^>]+>", "", m.group(1) or m.group(2) or "")).strip()
-        for m in snippet_pattern.finditer(html)
-    ]
-    for idx, match in enumerate(pattern.finditer(html)):
-        raw_href, raw_title = match.group(1), match.group(2)
-        href = unescape(raw_href).strip()
-        if "uddg=" in href:
-            qs = parse_qs(urlparse(href).query)
-            if qs.get("uddg"):
-                href = unquote(qs["uddg"][0])
-        title = unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
-        if not href.startswith(("http://", "https://")) or not title:
-            continue
-        items.append(
-            {
-                "position": len(items) + 1,
-                "title": title,
-                "url": href,
-                "description": snippets[idx] if idx < len(snippets) else "",
-            }
-        )
-        if len(items) >= limit:
-            break
-    return {"success": bool(items), "data": {"web": items}, **({} if items else {"error": "No web results returned"})}
-
-
-def _stdlib_fetch_extract(urls: list[str], char_limit: int) -> dict:
-    results: list[dict] = []
-    for url in urls:
-        clean_url = str(url or "").strip()
-        if not _is_public_http_url(clean_url):
-            results.append({"url": clean_url, "title": "", "content": "", "error": "Blocked or invalid URL"})
-            continue
-        try:
-            req = urllib.request.Request(
-                clean_url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-                    "Accept": "text/html,application/xhtml+xml,text/plain,text/markdown;q=0.9,*/*;q=0.5",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                raw = resp.read(1_500_000).decode("utf-8", errors="replace")
-            if "html" in ctype or "<html" in raw[:1000].lower():
-                parser = _ReadableHTMLParser()
-                parser.feed(raw)
-                title = " ".join("".join(parser.title_parts).split()).strip()
-                lines = [" ".join(line.split()) for line in "".join(parser.chunks).splitlines()]
-                content = "\n".join(line for line in lines if line).strip()
-            else:
-                title = ""
-                content = raw.strip()
-            if char_limit > 0 and len(content) > char_limit:
-                content = content[:char_limit] + "\n...[truncated]"
-            results.append({"url": clean_url, "title": title, "content": content, "error": None if content else "Empty page content"})
-        except Exception as exc:
-            results.append({"url": clean_url, "title": "", "content": "", "error": str(exc)})
-    return {"results": results}
-
-
-_WEB_PLUGINS_INIT_LOCK = threading.Lock()
+_WEB_SEARCH_ENV_KEYS = ("TAVILY_API_KEY", "TAVILY_BASE_URL", "BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY")
 
 
 def _configure_provider_env(data: Path) -> None:
@@ -1049,138 +894,49 @@ def _configure_provider_env(data: Path) -> None:
     os.environ.setdefault("HERMES_HOME", str(credentials_directory(data)))
 
 
-def run_host_web_search(data_dir: Path, query: str, limit: int = 6) -> dict:
-    """Thread-safe host web search without mutating sys.stdout, os.environ, or web_tools globals."""
-    _ = data_dir
-    clean_limit = max(1, min(int(limit), 20))
-    clean_query = str(query or "").strip()
-    if not clean_query:
-        return {"success": False, "error": "Query is required"}
-    parsed: dict | None = None
-    try:
-        from agent.web_search_registry import get_active_search_provider, get_provider as _wsp_get_provider
-        from tools import web_tools
-
-        with _WEB_PLUGINS_INIT_LOCK:
-            web_tools._ensure_web_plugins_loaded()
-        backend = web_tools._get_search_backend()
-        # openai-native is a server-side Responses API tool and cannot execute standalone here.
-        if backend == "openai-native":
-            backend = (
-                web_tools._keyless_backend()
-                or ("ddgs" if web_tools._ddgs_package_importable() else "")
-            )
-        provider = _wsp_get_provider(backend) if backend else None
-        if provider is None or not provider.supports_search():
-            if provider is None and backend and web_tools.selection_exists("web"):
-                parsed = {"success": False, "error": web_tools._strict_selection_error("search", backend)}
-            else:
-                provider = get_active_search_provider()
-        if provider is not None and provider.supports_search():
-            response_data = web_tools._memoized_search(provider, clean_query, clean_limit)
-            if isinstance(response_data, dict):
-                parsed = response_data
-                if parsed.get("success") and (parsed.get("data") or {}).get("web"):
-                    return parsed
-    except Exception:
-        parsed = None
-
+def _read_web_search_env(data_dir: Path | None) -> dict[str, str]:
+    """Read optional search provider keys from os.environ or profile/.env without mutating os.environ."""
+    env = {k: v for k in _WEB_SEARCH_ENV_KEYS if (v := os.environ.get(k, "").strip())}
+    if data_dir is None or len(env) == len(_WEB_SEARCH_ENV_KEYS):
+        return env
     with contextlib.suppress(Exception):
-        fallback = _stdlib_duckduckgo_search(clean_query, clean_limit)
-        if fallback.get("success"):
-            return fallback
-    return parsed if isinstance(parsed, dict) else {"success": False, "error": "Web search unavailable"}
+        from momo_agent import profile_directory
+
+        dotenv = profile_directory(Path(data_dir)) / ".env"
+        if dotenv.is_file():
+            for raw in dotenv.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                if key in _WEB_SEARCH_ENV_KEYS and key not in env:
+                    cleaned = val.strip().strip('"').strip("'")
+                    if cleaned:
+                        env[key] = cleaned
+    return env
+
+
+def run_host_web_search(data_dir: Path, query: str, limit: int = 6) -> dict:
+    """Thread-safe host web search backed by MoMo's standalone `web_search` module."""
+    import web_search
+
+    return web_search.host_web_search(
+        query,
+        limit=int(limit),
+        env=_read_web_search_env(data_dir),
+    )
 
 
 def run_host_web_extract(data_dir: Path, urls: Sequence[str], char_limit: int = 6000) -> dict:
-    """Thread-safe host web extraction without mutating sys.stdout, os.environ, or web_tools globals."""
-    _ = data_dir
-    clean_urls = [str(u).strip() for u in (urls or ()) if str(u).strip()][:8]
-    clean_char_limit = max(500, min(int(char_limit), 60_000))
-    if not clean_urls:
-        return {"results": [], "error": "No URLs supplied"}
-    parsed: dict | None = None
-    try:
-        from agent.web_search_registry import get_provider as _wsp_get_provider
-        from tools import web_tools
-        from tools.url_safety import async_is_safe_url
-        from tools.web_tools_extract import (
-            _extract_safe_urls,
-            _merge_in_order,
-            _resolve_extract_provider,
-            _result_entry,
-            _validate_extract_urls,
-        )
-        from tools.web_tools_truncate import (
-            _effective_char_limit,
-            _trim_results,
-            _truncate_results,
-            convert_base64_images_to_links,
-        )
+    """Thread-safe host web extraction backed by MoMo's standalone `web_search` module."""
+    import web_search
 
-        with _WEB_PLUGINS_INIT_LOCK:
-            web_tools._ensure_web_plugins_loaded()
-        pin = web_tools._configured_backend("extract_backend") or web_tools._configured_backend("backend")
-        backend = pin or web_tools._get_extract_backend()
-        if not pin:
-            prov = _wsp_get_provider(backend) if backend else None
-            if prov is None or not prov.supports_extract():
-                keyless = web_tools._keyless_backend()
-                if keyless:
-                    backend = keyless
-
-        async def _extract_with_backend() -> dict | None:
-            normalized_urls, normalized_indices, invalid_urls, blocked = _validate_extract_urls(clean_urls)
-            if blocked is not None:
-                return json.loads(blocked)
-            safe_urls: list[str] = []
-            safe_indices: list[int] = []
-            ssrf_blocked: dict[int, dict] = {}
-            for index, url in zip(normalized_indices, normalized_urls):
-                if await async_is_safe_url(url):
-                    safe_urls.append(url)
-                    safe_indices.append(index)
-                else:
-                    ssrf_blocked[index] = _result_entry(
-                        url, "Blocked: URL targets a private or internal network address"
-                    )
-            results: list[dict] = []
-            if safe_urls:
-                provider, error_json = _resolve_extract_provider(backend)
-                if error_json is not None:
-                    return json.loads(error_json)
-                results = await _extract_safe_urls(provider, safe_urls, None)
-            if invalid_urls or ssrf_blocked:
-                fixed = {**ssrf_blocked, **invalid_urls}
-                results = _merge_in_order(len(clean_urls), fixed, safe_indices, safe_urls, results)
-            _truncate_results(
-                results,
-                _effective_char_limit(clean_char_limit),
-                {"processing_applied": [], "truncation_metrics": []},
-            )
-            trimmed = _trim_results(results)
-            if not trimmed:
-                return {"success": False, "error": "Content was inaccessible or not found"}
-            cleaned = convert_base64_images_to_links(json.dumps({"results": trimmed}, ensure_ascii=False))
-            return json.loads(cleaned)
-
-        loaded = asyncio.run(_extract_with_backend())
-        if isinstance(loaded, dict):
-            parsed = loaded
-            entries = loaded.get("results")
-            if isinstance(entries, list) and entries and any(bool(e.get("content")) and not e.get("error") for e in entries if isinstance(e, dict)):
-                return loaded
-    except Exception:
-        parsed = None
-
-    if isinstance(parsed, dict) and parsed.get("success") is False and "Blocked:" in str(parsed.get("error") or ""):
-        return parsed
-
-    with contextlib.suppress(Exception):
-        fallback = _stdlib_fetch_extract(clean_urls, clean_char_limit)
-        if any(bool(e.get("content")) for e in fallback.get("results", ())):
-            return fallback
-    return parsed if isinstance(parsed, dict) else {"success": False, "error": "Web extract unavailable"}
+    return web_search.host_web_extract(
+        urls,
+        char_limit=int(char_limit),
+        env=_read_web_search_env(data_dir),
+    )
 
 
 def _cmd_web_search(data: Path, args: argparse.Namespace) -> dict:
@@ -1285,6 +1041,53 @@ def _cmd_pulse_config(data: Path, args: argparse.Namespace) -> dict:
         "config": cfg,
         "preferences_path": str(pref_path),
     }
+
+
+def _cmd_scheduled_tasks(data: Path, args: argparse.Namespace) -> dict:
+    act = str(args.action or "").strip().lower()
+    if act == "list":
+        res = _local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="GET", timeout=20.0) or {}
+        return {"ok": True, **res}
+    if act == "create":
+        body: dict = {
+            "title": getattr(args, "title", "") or "",
+            "prompt": getattr(args, "prompt", "") or "",
+            "schedule_kind": getattr(args, "schedule_kind", None) or "daily",
+            "time": getattr(args, "time", None) or "22:00",
+        }
+        if getattr(args, "weekdays", None) is not None:
+            body["weekdays"] = args.weekdays
+        if getattr(args, "once_date", None) is not None:
+            body["once_date"] = args.once_date
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        res = _local_api_request(data, "/momo/v1/scheduled-tasks", service="gateway", method="POST", body=body, timeout=20.0) or {}
+        return {"ok": True, **res}
+    task_id = str(getattr(args, "task_id", None) or "").strip()
+    if not task_id:
+        raise ValueError(f"--task-id is required for action={act}")
+    encoded_id = quote(task_id, safe="")
+    if act == "update":
+        body = {}
+        for attr in ("title", "prompt", "schedule_kind", "time", "weekdays", "once_date"):
+            val = getattr(args, attr, None)
+            if val is not None:
+                body[attr] = val
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        res = _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/update", service="gateway", method="POST", body=body, timeout=20.0) or {}
+        return {"ok": True, **res}
+    if act == "toggle":
+        body = {}
+        if getattr(args, "enabled", None) is not None:
+            body["enabled"] = _parse_bool_flag(args.enabled)
+        res = _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/toggle", service="gateway", method="POST", body=body, timeout=20.0) or {}
+        return {"ok": True, **res}
+    if act == "delete":
+        return _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/delete", service="gateway", method="POST", body={}, timeout=20.0) or {}
+    if act == "run":
+        return _local_api_request(data, f"/momo/v1/scheduled-tasks/{encoded_id}/run", service="gateway", method="POST", body={}, timeout=20.0) or {}
+    raise ValueError(f"Unknown scheduled-tasks action: {act}")
 
 
 def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
@@ -2112,6 +1915,17 @@ def _build_parser() -> argparse.ArgumentParser:
     weekly_cmd.add_argument("--hour", type=int, default=None, help="Auto-delivery local hour (0..23)")
     weekly_cmd.add_argument("--minute", type=int, default=None, help="Auto-delivery local minute (0..59)")
 
+    sched_cmd = sub.add_parser("scheduled-tasks", help="List, create, update, toggle, delete, or trigger user-defined scheduled MoMo tasks", allow_abbrev=False)
+    sched_cmd.add_argument("action", choices=("list", "create", "update", "toggle", "delete", "run"))
+    sched_cmd.add_argument("--task-id", default=None, help="Task ID for update/toggle/delete/run")
+    sched_cmd.add_argument("--title", default=None, help="Short descriptive task title")
+    sched_cmd.add_argument("--prompt", default=None, help="Natural-language task instructions for MoMo")
+    sched_cmd.add_argument("--schedule-kind", choices=("daily", "weekdays", "weekly", "once"), default=None, help="Schedule recurrence kind")
+    sched_cmd.add_argument("--time", default=None, help="Trigger time in local HH:MM (e.g. 22:00)")
+    sched_cmd.add_argument("--weekdays", default=None, help="Comma-separated weekdays for weekly tasks (0=Mon .. 6=Sun, e.g. 0,2,4)")
+    sched_cmd.add_argument("--once-date", default=None, help="Trigger date YYYY-MM-DD for once tasks")
+    sched_cmd.add_argument("--enabled", default=None, help="Enable or disable task (true|false)")
+
     diag_cmd = sub.add_parser("diagnostics", help="Inspect redacted runtime diagnostics or export/upload a support ZIP", allow_abbrev=False)
     diag_cmd.add_argument("action", nargs="?", choices=("summary", "export", "upload"), default="summary")
     diag_cmd.add_argument("--note", default="", help="Optional short diagnostic note")
@@ -2165,6 +1979,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "proactive": _cmd_proactive,
         "pulse-config": _cmd_pulse_config,
         "weekly-wrapped": _cmd_weekly_wrapped,
+        "scheduled-tasks": _cmd_scheduled_tasks,
         "diagnostics": _cmd_diagnostics,
     }
     try:

@@ -79,6 +79,77 @@ final class Bridge {
         self.assertTrue(INV._has_swift_call_site(invoked, "acquireAudioSessionLease"))
         self.assertFalse(INV._has_swift_call_site(invoked, "releaseAudioSessionLease"))
 
+    def test_agent_runtime_test_runner_guard_is_falsifiable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "Tests/Support").mkdir(parents=True)
+            (root / "Tests/AgentRuntime").mkdir(parents=True)
+            (root / "Tests/AgentRuntime/test_download_progress.py").write_text("", encoding="utf-8")
+            (root / "Tests/AgentRuntime/test_superagent_runtime.py").write_text("", encoding="utf-8")
+
+            good_ci = (
+                "steps:\n"
+                "  - run: python3 -m pip install --quiet aiohttp mcp==2.3.0 psutil\n"
+                "  - run: python3 -B Tests/Support/run-agent-runtime-tests.py\n"
+                "  - run: pnpm --dir Vendor/SuperAgent test\n"
+            )
+            good_runner = (
+                "from pathlib import Path\n"
+                "NON_CI_TEST_FILES = {'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}\n"
+                "REQUIRED_TEST_MODULES = ('aiohttp', 'mcp', 'psutil')\n"
+                "def discover_core_test_files(root):\n"
+                "    return tuple(sorted(p.name for p in (root / 'Tests/AgentRuntime').glob('test_*.py')))\n"
+                "CORE_TEST_FILES = discover_core_test_files(Path('.'))\n"
+            )
+            (root / ".github/workflows/ci.yml").write_text(good_ci, encoding="utf-8")
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(good_runner, encoding="utf-8")
+            # Positive control: compliant auto-discovery runner passes cleanly
+            self.assertEqual(INV._find_agent_runtime_test_runner_violations(root), [])
+
+            # Mutation 1: hardcoded manual CORE_TEST_FILES tuple must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner.replace(
+                    "CORE_TEST_FILES = discover_core_test_files(Path('.'))",
+                    "CORE_TEST_FILES = ('Tests/AgentRuntime/test_superagent_runtime.py',)",
+                ),
+                encoding="utf-8",
+            )
+            v1 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("hardcoded list" in msg for msg in v1), v1)
+
+            # Mutation 2: stale NON_CI_TEST_FILES entry & empty justification must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner.replace(
+                    "{'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}",
+                    "{'Tests/AgentRuntime/test_deleted_ghost.py': ''}",
+                ),
+                encoding="utf-8",
+            )
+            v2 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("stale NON_CI_TEST_FILES" in msg for msg in v2), v2)
+            self.assertTrue(any("non-empty justification" in msg for msg in v2), v2)
+
+            # Mutation 3: excluding a critical suite must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(
+                good_runner.replace(
+                    "{'Tests/AgentRuntime/test_download_progress.py': 'requires uv'}",
+                    "{'Tests/AgentRuntime/test_superagent_runtime.py': 'too slow'}",
+                ),
+                encoding="utf-8",
+            )
+            v3 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("critical suite" in msg for msg in v3), v3)
+
+            # Mutation 4: CI missing a declared REQUIRED_TEST_MODULES dependency must fail
+            (root / "Tests/Support/run-agent-runtime-tests.py").write_text(good_runner, encoding="utf-8")
+            (root / ".github/workflows/ci.yml").write_text(
+                good_ci.replace("mcp==2.3.0 ", ""),
+                encoding="utf-8",
+            )
+            v4 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("missing required AgentRuntime test module 'mcp'" in msg for msg in v4), v4)
+
     def test_uncached_per_request_sqlite_ddl_sweep_catches_direct_and_delegated_ddl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             macapp = Path(tmp)
