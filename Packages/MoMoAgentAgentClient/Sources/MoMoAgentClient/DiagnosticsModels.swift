@@ -40,6 +40,9 @@ public struct DiagnosticsUploadResult: Codable, Equatable, Sendable {
     public let sha256: String
     public let includedFiles: [String]
     public let gateway: String
+    /// Optional human-readable notice when only a partial scope was uploaded
+    /// (for example, direct iPhone-only fallback when the paired Mac was unreachable).
+    public let partialNotice: String?
 
     public init(
         ok: Bool,
@@ -49,7 +52,8 @@ public struct DiagnosticsUploadResult: Codable, Equatable, Sendable {
         sizeBytes: Int,
         sha256: String,
         includedFiles: [String],
-        gateway: String
+        gateway: String,
+        partialNotice: String? = nil
     ) {
         self.ok = ok
         self.bundleID = bundleID
@@ -59,6 +63,7 @@ public struct DiagnosticsUploadResult: Codable, Equatable, Sendable {
         self.sha256 = sha256
         self.includedFiles = includedFiles
         self.gateway = gateway
+        self.partialNotice = partialNotice
     }
 
     enum CodingKeys: String, CodingKey {
@@ -70,10 +75,64 @@ public struct DiagnosticsUploadResult: Codable, Equatable, Sendable {
         case sha256
         case includedFiles = "included_files"
         case gateway
+        case partialNotice = "partial_notice"
     }
 
     public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: Int64(max(0, sizeBytes)), countStyle: .file)
+    }
+}
+
+public enum DiagnosticsUploadErrorFormatting {
+    /// Returns true when a failure from the Mac upload endpoint indicates that the Mac
+    /// could not be reached (as opposed to the remote diagnostics gateway rejecting the upload),
+    /// so iOS may retry after reconnecting or fall back to uploading phone diagnostics directly.
+    public static func shouldFallbackToDirectUpload(after error: Error) -> Bool {
+        if AgentTransportFailure.isCancelled(error) { return false }
+        if AgentTransportFailure.isSocketOrLinkFailure(error) { return true }
+        if AgentTransportFailure.isConfigurationFailure(error) { return true }
+        if error is any TransientTransportError { return true }
+        if case let AgentClientError.http(status, code, _, _) = error {
+            if status == 503 && (code == "unavailable" || code == nil) { return true }
+            if status == 408 && code == "request_timeout" { return true }
+            if status == 502 && code == "unavailable" { return true }
+            return false
+        }
+        return false
+    }
+
+    /// Formats transport and HTTP errors into clear, actionable user-facing copy instead of raw
+    /// CFNetwork / `NSURLErrorDomain` codes such as `-1005`.
+    public static func message(for error: Error) -> String {
+        if case let AgentClientError.http(_, _, message, _) = error, let message, !message.isEmpty {
+            return message
+        }
+        if let relayError = error as? RelayError {
+            return relayError.localizedDescription
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch URLError.Code(rawValue: nsError.code) {
+            case .networkConnectionLost:
+                return String(localized: "网络连接中断，未能完成上传。请确认网络通畅后重试，或直接在 Mac「设置 → 高级与诊断」上传。")
+            case .timedOut:
+                return String(localized: "上传诊断日志超时，请稍后重试，或直接在 Mac「设置 → 高级与诊断」上传。")
+            case .notConnectedToInternet, .dataNotAllowed:
+                return String(localized: "当前网络不可用，请检查 Wi-Fi 或蜂窝网络后重试。")
+            case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return String(localized: "暂时无法连接诊断服务，请检查网络或代理设置后重试。")
+            case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+                 .appTransportSecurityRequiresSecureConnection:
+                return String(localized: "安全连接校验失败，请检查代理或 VPN 设置后重试。")
+            default:
+                return String(localized: "网络异常（错误码 \(nsError.code)），未能完成上传，请稍后重试。")
+            }
+        }
+        if let localized = error as? LocalizedError, let description = localized.errorDescription, !description.isEmpty {
+            return description
+        }
+        return String(localized: "上传诊断日志失败，请稍后重试。")
     }
 }
 

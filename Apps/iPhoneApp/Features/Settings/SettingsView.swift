@@ -325,16 +325,12 @@ private struct DayStartSettingsView: View {
 private struct PhoneDiagnosticsView: View {
     let remoteAgent: PhoneRemoteAgent
 
-    private var canUpload: Bool {
-        remoteAgent.connection != nil && remoteAgent.store != nil
-    }
-
-    private var unavailableHint: String? {
+    private var macUnavailableNotice: String? {
         if remoteAgent.connection == nil {
-            return String(localized: "尚未配对 Mac。配对后可从手机一键触发 Mac 打包上传诊断日志，也可直接在 Mac「设置 → 高级与诊断」上传。")
+            return String(localized: "尚未配对 Mac，当前将直接从手机上传脱敏连接与状态日志；配对后可一并打包 Mac 端日志。")
         }
-        if remoteAgent.store == nil {
-            return String(localized: "正在建立与 Mac 的连接，请稍后再试。")
+        if remoteAgent.store == nil || remoteAgent.connectionManager.state != .ready {
+            return String(localized: "当前与 Mac 的连接尚未就绪，上传时会先尝试自动重连；若仍连不上，将自动改为直接上传手机端诊断日志。")
         }
         return nil
     }
@@ -343,24 +339,16 @@ private struct PhoneDiagnosticsView: View {
         Form {
             Section("一键上传诊断日志") {
                 DiagnosticsUploadSection(
-                    canUpload: canUpload,
-                    unavailableHint: unavailableHint,
+                    canUpload: true,
+                    unavailableHint: nil,
                     onUpload: { note in
-                        guard let store = remoteAgent.store else {
-                            throw AgentClientError.http(
-                                status: 503,
-                                code: "unavailable",
-                                message: String(localized: "尚未连接到 Mac，请确认 Mac 端 MoMo 正在运行后重试。"),
-                                retryAfter: nil
-                            )
-                        }
                         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
                         let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
                         var clientDiag: [String: String] = [
                             "ios_version": UIDevice.current.systemVersion,
                             "device_model": UIDevice.current.model,
                             "connection_state": remoteAgent.connectionManager.state.label,
-                            "network_mode": remoteAgent.connection?.network ?? "direct",
+                            "network_mode": remoteAgent.connection?.network ?? "unpaired",
                             "tailnet_state": remoteAgent.tailnet.state,
                         ]
                         if let warning = remoteAgent.tailnet.controlPlaneWarning, !warning.isEmpty {
@@ -373,9 +361,54 @@ private struct PhoneDiagnosticsView: View {
                             clientBuild: appBuild,
                             clientDiagnostics: clientDiag
                         )
-                        return try await store.uploadDiagnostics(payload)
+
+                        let operationID = UUID()
+                        var macFailure: Error?
+                        if let store = remoteAgent.store {
+                            do {
+                                return try await store.uploadDiagnostics(payload, operationID: operationID)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                guard DiagnosticsUploadErrorFormatting.shouldFallbackToDirectUpload(after: error) else {
+                                    throw error
+                                }
+                                macFailure = error
+                                if AgentTransportFailure.isSocketOrLinkFailure(error) {
+                                    // Trigger a single on-demand reconnect / route failover (e.g. Tailscale -> Backup Relay)
+                                    // and retry with the same Idempotency-Key before falling back to direct iOS upload.
+                                    await remoteAgent.reconnect()
+                                    if let recoveredStore = remoteAgent.store, remoteAgent.connectionManager.state == .ready {
+                                        do {
+                                            return try await recoveredStore.uploadDiagnostics(payload, operationID: operationID)
+                                        } catch is CancellationError {
+                                            throw CancellationError()
+                                        } catch {
+                                            guard DiagnosticsUploadErrorFormatting.shouldFallbackToDirectUpload(after: error) else {
+                                                throw error
+                                            }
+                                            macFailure = error
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Mac is unpaired or unreachable (e.g. NSURLErrorDomain -1005): fall back to
+                        // uploading privacy-safe phone diagnostics directly so users can still get a bundle ID.
+                        let timingJSON = await remoteAgent.tailnet.diagnostics.snapshotJSONData()
+                        return try await DirectDiagnosticsUploader.upload(
+                            payload: payload,
+                            networkTimingJSON: timingJSON,
+                            macFailure: macFailure
+                        )
                     }
                 )
+                if let notice = macUnavailableNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .navigationTitle("问题诊断")

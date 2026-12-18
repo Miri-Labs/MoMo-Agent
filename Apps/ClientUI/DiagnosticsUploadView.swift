@@ -162,9 +162,10 @@ struct DiagnosticsUploadSection: View {
                 .accessibilityIdentifier("diagnostics.copyID")
             }
 
-            Text("已上传 \(result.formattedSize)（\(result.includedFiles.count) 个脱敏文件），请将上方诊断码发给开发者排查。")
+            Text(result.partialNotice ?? "已上传 \(result.formattedSize)（\(result.includedFiles.count) 个脱敏文件），请将上方诊断码发给开发者排查。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -216,9 +217,6 @@ struct DiagnosticsUploadSection: View {
     }
 
     private static func readableError(_ error: Error) -> String {
-        if case let AgentClientError.http(_, _, message, _) = error, let message, !message.isEmpty {
-            return message
-        }
-        return error.localizedDescription
+        DiagnosticsUploadErrorFormatting.message(for: error)
     }
 }

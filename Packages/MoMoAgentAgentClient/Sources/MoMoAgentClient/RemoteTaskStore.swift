@@ -2130,8 +2130,11 @@ public final class RemoteTaskStore {
     }
 
     /// Triggers the paired Mac gateway to build and upload a redacted diagnostics `.zip` bundle.
-    public func uploadDiagnostics(_ payload: DiagnosticsUploadPayload) async throws -> DiagnosticsUploadResult {
-        try await client.uploadDiagnostics(payload)
+    public func uploadDiagnostics(
+        _ payload: DiagnosticsUploadPayload,
+        operationID: UUID = UUID()
+    ) async throws -> DiagnosticsUploadResult {
+        try await client.uploadDiagnostics(payload, operationID: operationID)
     }
 
     /// Triggers the Mac gateway to export a redacted diagnostics `.zip` locally.

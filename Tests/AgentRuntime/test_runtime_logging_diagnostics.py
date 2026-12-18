@@ -515,6 +515,85 @@ class DiagnosticsBundleTests(unittest.TestCase):
             self.assertEqual(live["master_session"]["estimatedTokens"], 124_000)
             self.assertEqual(live["master_session"]["recent_events"][0]["outputTokens"], 1)
 
+    def test_gateway_diagnostics_upload_deduplicates_idempotency_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def run() -> None:
+                data = _seed_fake_data_dir(Path(tmp))
+                connection = momo_agent.read_connection(data)
+                token = (data / "api-key").read_text(encoding="utf-8").strip()
+                gw = superagent_gateway.SuperAgentGateway(
+                    data,
+                    connection,
+                    python_executable=Path(sys.executable),
+                    base_env=dict(os.environ),
+                    manage_dsh=False,
+                )
+                calls: list[str] = []
+                original_upload = superagent_gateway.upload_diagnostics_zip
+                fail_first = {"flag": True}
+
+                def fake_upload(*args, **kwargs):
+                    note = (kwargs.get("client_context") or {}).get("note", "")
+                    calls.append(note)
+                    if fail_first["flag"]:
+                        fail_first["flag"] = False
+                        raise diagnostics_bundle.DiagnosticsUploadError("temporary", code="network_error", status=503)
+                    time.sleep(0.05)
+                    return {
+                        "ok": True,
+                        "bundle_id": f"MOMO-TEST-{len(calls):04d}",
+                        "uploaded_at": "2026-12-18T13:30:00Z",
+                        "expires_at": "2027-01-01T13:30:00Z",
+                        "size_bytes": 123,
+                        "sha256": "abc",
+                        "included_files": ["summary.json"],
+                        "gateway": "https://diag.momoagent.im",
+                    }
+
+                superagent_gateway.upload_diagnostics_zip = fake_upload
+                try:
+                    app = gw.create_app()
+                    async with TestClient(TestServer(app)) as client:
+                        headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": "diag-op-1"}
+                        # Failed first attempt must NOT be cached.
+                        r0 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"})
+                        self.assertEqual(r0.status, 503)
+                        self.assertEqual(len(calls), 1)
+
+                        # Concurrent retries with the same Idempotency-Key coalesce into a single upload.
+                        r1, r2 = await asyncio.gather(
+                            client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"}),
+                            client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"}),
+                        )
+                        self.assertEqual(r1.status, 200)
+                        self.assertEqual(r2.status, 200)
+                        b1, b2 = await r1.json(), await r2.json()
+                        self.assertEqual(b1["bundle_id"], b2["bundle_id"])
+                        self.assertEqual(len(calls), 2)
+
+                        # Subsequent retry with the same key returns cached result without re-uploading.
+                        r3 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json={"note": "retry-1"})
+                        self.assertEqual(r3.status, 200)
+                        self.assertEqual((await r3.json())["bundle_id"], b1["bundle_id"])
+                        self.assertEqual(len(calls), 2)
+
+                        # New Idempotency-Key triggers a fresh upload.
+                        r4 = await client.post(
+                            "/momo/v1/diagnostics/upload",
+                            headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "diag-op-2"},
+                            json={"note": "fresh"},
+                        )
+                        self.assertEqual(r4.status, 200)
+                        self.assertNotEqual((await r4.json())["bundle_id"], b1["bundle_id"])
+                        self.assertEqual(len(calls), 3)
+                finally:
+                    superagent_gateway.upload_diagnostics_zip = original_upload
+                    gw.bridge.db.close()
+                    gw.store.db.close()
+                    gw.push.db.close()
+
+            asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
