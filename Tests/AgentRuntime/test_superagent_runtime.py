@@ -23,7 +23,6 @@ for extra in (
     REPOSITORY / "Apps/MacApp/Runtime",
     REPOSITORY / "Apps/MacApp/Context",
     REPOSITORY / "Apps/MacApp/Access",
-    REPOSITORY / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
@@ -661,8 +660,8 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             fake_client.__enter__ = Mock(return_value=fake_client)
             fake_client.__exit__ = Mock(return_value=False)
             fake_client.messages.create.return_value = fake_resp
-            with patch("agent.anthropic_adapter.build_anthropic_client", return_value=fake_client) as mock_client, \
-                 patch("agent.anthropic_adapter.build_anthropic_kwargs", return_value={"model": "MiniMax-M3.1-Flash", "messages": [], "max_tokens": 256}):
+            with patch("anthropic_transport.build_anthropic_client", return_value=fake_client) as mock_client, \
+                 patch("anthropic_transport.build_anthropic_kwargs", return_value={"model": "MiniMax-M3.1-Flash", "messages": [], "max_tokens": 256}):
                 res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256))
             self.assertEqual(res.text, "OK")
             mock_client.assert_called_once()

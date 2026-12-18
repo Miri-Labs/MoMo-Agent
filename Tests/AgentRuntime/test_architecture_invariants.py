@@ -1101,6 +1101,29 @@ def load_brief(prefs_file):
         self.assertEqual(len(v_mb), 1, v_mb)
         self.assertIn("morning_briefing.py", v_mb[0])
 
+    def test_retired_hermes_import_guard_is_falsifiable(self) -> None:
+        self.assertEqual(INV._find_retired_hermes_import_violations(ROOT), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            for rel, body in (
+                ("Apps/MacApp/Runtime/clean.py", "import codex_auth\nfrom anthropic_transport import CLAUDE_MODELS\n"),
+                ("Apps/MacApp/Runtime/.venv/ignored.py", "import hermes_cli\nfrom gateway.run import main\n"),
+                ("Apps/MacApp/Runtime/bad_hermes.py", "from hermes_cli.auth import resolve_codex_runtime_credentials\n"),
+                ("Services/Worker/bad_gateway.py", "import gateway.status\n"),
+                ("Scripts/bad_agent.py", "from agent.anthropic_adapter import build_anthropic_client\n"),
+            ):
+                p = fake_root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+            violations = INV._find_retired_hermes_import_violations(fake_root)
+        self.assertEqual(len(violations), 3, violations)
+        joined = "\n".join(violations)
+        self.assertIn("bad_hermes.py", joined)
+        self.assertIn("bad_gateway.py", joined)
+        self.assertIn("bad_agent.py", joined)
+        self.assertNotIn("ignored.py", joined)
+        self.assertNotIn("clean.py", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

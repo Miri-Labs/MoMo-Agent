@@ -16,7 +16,6 @@ for extra in (
     ROOT / "Apps/MacApp/Runtime",
     ROOT / "Apps/MacApp/Context",
     ROOT / "Apps/MacApp/Access",
-    ROOT / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
@@ -328,7 +327,7 @@ class HolisticLifeContextTests(unittest.TestCase):
         }
         with patch.object(gen, "resolve", return_value=fake_llm), patch.object(
             gen, "client", return_value=_FakeClient()
-        ), patch("agent.auxiliary_client._CodexCompletionsAdapter", _FakeAdapter):
+        ), patch("codex_transport.CodexCompletionsAdapter", _FakeAdapter):
             out = gen.prepare(evidence)
 
         self.assertIn("猫咪“皮皮”", out)

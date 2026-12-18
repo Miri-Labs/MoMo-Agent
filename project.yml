@@ -38,12 +38,9 @@ targets:
     platform: macOS
     sources:
       - path: Apps/MacApp/Desktop
-        excludes: [MemoryWeb, MacAppIcon.icon]
+        excludes: [MacAppIcon.icon]
       - path: Apps/MacApp/Desktop/MacAppIcon.icon
         type: file
-        buildPhase: resources
-      - path: Apps/MacApp/Desktop/MemoryWeb
-        type: folder
         buildPhase: resources
       - Apps/ClientUI
       - path: Vendor/TailscaleKit/LICENSE

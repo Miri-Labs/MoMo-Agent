@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from momo_agent import SOURCE, profile_directory, atomic_private, child_environment, read_connection
+from momo_agent import profile_directory, atomic_private, child_environment, read_connection
 from provider_notice import classify_provider_issue, clear_verified_provider
 from backends import AutoBackend, ModelSetupError
 
@@ -46,8 +46,11 @@ def login(provider: str, authorize=lambda **fields: None, flow: str = "device") 
     return account(provider)
 
 
-def resolve_credentials(provider: str, model: str) -> dict:
-    return AutoBackend.auth_provider(provider).resolve_credentials(model)
+def resolve_credentials(provider: str, model: str, *, auth_dir: Path | None = None) -> dict:
+    auth_provider = AutoBackend.auth_provider(provider)
+    if auth_dir is not None and provider == "codex":
+        return auth_provider.resolve_credentials(model, auth_dir=auth_dir)
+    return auth_provider.resolve_credentials(model)
 
 
 def probe(provider: str, model: str, credentials: dict) -> None:
@@ -131,7 +134,6 @@ def main() -> int:
     environment["PATH"] = str(Path.home() / ".local/bin") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     environment.update(preserved)
     os.environ.clear(); os.environ.update(environment)
-    sys.path.insert(0, str(SOURCE))
     try:
         protocol = sys.stdout
         expires_at = time.time() + 300
@@ -176,7 +178,7 @@ def main() -> int:
             message = str(error)
         elif (classified := classify_provider_issue(error, provider=args.provider, status_code=status)) is not None:
             message = classified["short_error"]
-        elif status in {401, 403}:
+        elif getattr(error, "relogin_required", False) is True or status in {401, 403}:
             message = "登录已失效或订阅不可用，请重新登录。"
         elif status == 429:
             message = "当前订阅额度暂时不可用，请稍后重试。"

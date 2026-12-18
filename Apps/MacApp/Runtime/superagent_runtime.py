@@ -697,205 +697,184 @@ def model_context_window(model_cfg: dict) -> int | None:
     return window
 
 
-_HERMES_HOME_LOCK = threading.RLock()
-
-
-@contextmanager
-def hermes_home_scope(data: Path):
-    """Serialize process-global HERMES_HOME & sys.path scoping across concurrent runtime threads."""
-    with _HERMES_HOME_LOCK:
-        if str(REPOSITORY / "Vendor/HermesAgent") not in sys.path:
-            sys.path.insert(0, str(REPOSITORY / "Vendor/HermesAgent"))
-        if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
-            sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
-        from momo_agent import credentials_directory
-
-        old_profile = os.environ.get("HERMES_HOME")
-        os.environ["HERMES_HOME"] = str(credentials_directory(data))
-        try:
-            yield
-        finally:
-            if old_profile is None:
-                os.environ.pop("HERMES_HOME", None)
-            else:
-                os.environ["HERMES_HOME"] = old_profile
-
-
 def refresh_codex_runtime_token(data: Path) -> str | None:
     """Force-refresh MoMo's Codex OAuth token in-place and return the new access token, if any."""
-    with hermes_home_scope(data):
-        from hermes_cli.auth import get_codex_auth_status
-        from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+    if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
+        sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
+    from codex_auth import get_codex_auth_status, resolve_codex_runtime_credentials
+    from momo_agent import credentials_directory
 
-        if not get_codex_auth_status().get("logged_in"):
-            return None
-        creds = resolve_codex_runtime_credentials(force_refresh=True)
-        token = str((creds or {}).get("api_key") or "").strip()
-        return token or None
+    auth_dir = credentials_directory(data)
+    if not get_codex_auth_status(auth_dir=auth_dir).get("logged_in"):
+        return None
+    creds = resolve_codex_runtime_credentials(auth_dir=auth_dir, force_refresh=True)
+    token = str((creds or {}).get("api_key") or "").strip()
+    return token or None
 
 
 def resolve_superagent_llm(data: Path) -> dict:
     """Bridge MoMo's configured model & subscription/API credentials into dsh-llm-pi-ai config."""
-    with hermes_home_scope(data):
-        from momo_agent import profile_directory
-        from model_setup import load_config, resolve_credentials
+    if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
+        sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Runtime"))
+    from momo_agent import credentials_directory, profile_directory
+    from model_setup import load_config, resolve_credentials
 
-        config = load_config(data)
-        model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
-        provider = str(model_cfg.get("provider") or "").strip()
-        model_id = str(model_cfg.get("default") or "").strip()
-        if not provider or not model_id:
-            raise ValueError("Configure an explicit model and provider in model settings before serving")
+    config = load_config(data)
+    model_cfg = config.get("model", {}) if isinstance(config, dict) else {}
+    provider = str(model_cfg.get("provider") or "").strip()
+    model_id = str(model_cfg.get("default") or "").strip()
+    if not provider or not model_id:
+        raise ValueError("Configure an explicit model and provider in model settings before serving")
 
-        dotenv = _parse_dotenv(profile_directory(data) / ".env")
-        if provider == "openai-codex":
-            creds = resolve_credentials("codex", model_id)
-            api_key = str(creds.get("api_key") or "").strip()
-            base_url = str(creds.get("base_url") or "https://chatgpt.com/backend-api").strip()
-            if not api_key:
-                raise ValueError("Missing Codex runtime credentials; sign in to Codex first")
-            return {
-                "dsh_provider": "openai-codex",
-                "model_id": model_id,
-                "base_url": base_url,
-                "wire_api": "openai-codex-responses",
-                "env": {"MOMO_LLM_API_KEY": api_key},
-                "providers_config": {
-                    "openai-codex": {
-                        "baseURL": base_url,
-                        "apiKeyEnv": "MOMO_LLM_API_KEY",
-                        "models": [{"id": model_id, "input": ["text", "image"]}],
-                    }
-                },
-            }
-
-        if provider in {"agy", "antigravity", "google-antigravity"}:
-            raise ValueError(
-                "Antigravity uses the pluggable AGY ACP backend (provider='agy') rather than DeepSeek Harness/SuperAgent; "
-                "select Antigravity in Settings or switch to Codex, Claude, or Custom API"
-            )
-
-        if provider == "anthropic":
-            creds = resolve_credentials("claude", model_id)
-            token = str(creds.get("api_key") or dotenv.get("ANTHROPIC_API_KEY") or "").strip()
-            base_url = str(creds.get("base_url") or model_cfg.get("base_url") or "https://api.anthropic.com").strip()
-            if not token:
-                raise ValueError("Missing Claude credentials; sign in to Claude first")
-            is_oauth = token.startswith("sk-ant-oat")
-            provider_entry: dict = {
-                "baseURL": base_url,
-                "models": [{"id": model_id, "input": ["text", "image"]}],
-            }
-            env_vars: dict[str, str] = {}
-            if is_oauth:
-                env_vars["ANTHROPIC_OAUTH_TOKEN"] = token
-            else:
-                provider_entry["apiKeyEnv"] = "MOMO_LLM_API_KEY"
-                env_vars["MOMO_LLM_API_KEY"] = token
-            return {
-                "dsh_provider": "anthropic",
-                "model_id": model_id,
-                "base_url": base_url,
-                "wire_api": "anthropic-messages",
-                "env": env_vars,
-                "providers_config": {"anthropic": provider_entry},
-            }
-
-        from provider_notice import custom_base_url
-        base_url = custom_base_url(provider, model_cfg, dotenv)
-        if not base_url:
-            raise ValueError("A custom provider requires model.base_url")
-        catalog_dirs: list[Path] = []
-        for candidate in (
-            active_superagent_runner_dir(data) / "node_modules/@earendil-works/pi-ai/dist/providers/data",
-            REPOSITORY / "Vendor/SuperAgent/node_modules/@earendil-works/pi-ai/dist/providers/data",
-        ):
-            if candidate.is_dir() and candidate not in catalog_dirs:
-                catalog_dirs.append(candidate)
-
-        profile = resolve_custom_model_profile(
-            model_id,
-            base_url=base_url,
-            model_cfg=model_cfg,
-            provider=provider,
-            catalog_dirs=catalog_dirs,
-        )
-        host = (urlsplit(base_url).hostname or "").lower()
-        api_key_candidates = (
-            (
-                dotenv.get("OPENAI_API_KEY"),
-                dotenv.get("ANTHROPIC_API_KEY"),
-                dotenv.get("CUSTOM_API_KEY"),
-                dotenv.get("DEEPSEEK_API_KEY"),
-                dotenv.get("GEMINI_API_KEY"),
-                os.environ.get("OPENAI_API_KEY"),
-                os.environ.get("ANTHROPIC_API_KEY"),
-            )
-            if profile.wire_api == "anthropic-messages"
-            else (
-                dotenv.get("OPENAI_API_KEY"),
-                dotenv.get("DEEPSEEK_API_KEY"),
-                dotenv.get("CUSTOM_API_KEY"),
-                dotenv.get("GEMINI_API_KEY"),
-                dotenv.get("ANTHROPIC_API_KEY"),
-                os.environ.get("OPENAI_API_KEY"),
-                os.environ.get("DEEPSEEK_API_KEY"),
-            )
-        )
-        api_key = (next((val for val in api_key_candidates if val), None) or "momo-local-key").strip()
-        if host == "generativelanguage.googleapis.com" and profile.wire_api == "google-generative-ai":
-            # Route Google Gemini through native google-generative-ai so pi-ai omits OpenAI-only
-            # fields (`store`) and preserves multi-turn tool-call thoughtSignature replay.
-            return {
-                "dsh_provider": "google",
-                "model_id": model_id,
-                "base_url": base_url,
-                "wire_api": "google-generative-ai",
-                "context_window": profile.context_window,
-                "catalog_source": profile.catalog_source,
-                "env": {"MOMO_LLM_API_KEY": api_key},
-                "providers_config": {
-                    "google": {
-                        "api": "google-generative-ai",
-                        "baseURL": profile.dsh_base_url,
-                        "apiKeyEnv": "MOMO_LLM_API_KEY",
-                        "defaultMaxTokens": 65536,
-                        "models": [
-                            {
-                                "id": model_id,
-                                "input": ["text", "image"],
-                                "reasoningEfforts": False,
-                            }
-                        ],
-                    }
-                },
-            }
-
-        model_entry: dict = {"id": model_id, "input": ["text", "image"]}
-        if profile.context_window is not None:
-            model_entry["contextWindow"] = profile.context_window
-        provider_entry = {
-            "api": profile.wire_api,
-            "baseURL": profile.dsh_base_url,
-            "apiKeyEnv": "MOMO_LLM_API_KEY",
-            "streamIdleTimeoutMs": profile.stream_idle_timeout_ms,
-            "models": [model_entry],
-        }
-        if profile.default_max_tokens is not None:
-            provider_entry["defaultMaxTokens"] = profile.default_max_tokens
-        if profile.compat:
-            provider_entry["compat"] = profile.compat
-        effective_base_url = profile.dsh_base_url if profile.wire_api == "anthropic-messages" else base_url
+    dotenv = _parse_dotenv(profile_directory(data) / ".env")
+    if provider == "openai-codex":
+        creds = resolve_credentials("codex", model_id, auth_dir=credentials_directory(data))
+        api_key = str(creds.get("api_key") or "").strip()
+        base_url = str(creds.get("base_url") or "https://chatgpt.com/backend-api").strip()
+        if not api_key:
+            raise ValueError("Missing Codex runtime credentials; sign in to Codex first")
         return {
-            "dsh_provider": "momo-custom",
+            "dsh_provider": "openai-codex",
             "model_id": model_id,
-            "base_url": effective_base_url,
-            "wire_api": profile.wire_api,
+            "base_url": base_url,
+            "wire_api": "openai-codex-responses",
+            "env": {"MOMO_LLM_API_KEY": api_key},
+            "providers_config": {
+                "openai-codex": {
+                    "baseURL": base_url,
+                    "apiKeyEnv": "MOMO_LLM_API_KEY",
+                    "models": [{"id": model_id, "input": ["text", "image"]}],
+                }
+            },
+        }
+
+    if provider in {"agy", "antigravity", "google-antigravity"}:
+        raise ValueError(
+            "Antigravity uses the pluggable AGY ACP backend (provider='agy') rather than DeepSeek Harness/SuperAgent; "
+            "select Antigravity in Settings or switch to Codex, Claude, or Custom API"
+        )
+
+    if provider == "anthropic":
+        creds = resolve_credentials("claude", model_id)
+        token = str(creds.get("api_key") or dotenv.get("ANTHROPIC_API_KEY") or "").strip()
+        base_url = str(creds.get("base_url") or model_cfg.get("base_url") or "https://api.anthropic.com").strip()
+        if not token:
+            raise ValueError("Missing Claude credentials; sign in to Claude first")
+        is_oauth = token.startswith("sk-ant-oat")
+        provider_entry: dict = {
+            "baseURL": base_url,
+            "models": [{"id": model_id, "input": ["text", "image"]}],
+        }
+        env_vars: dict[str, str] = {}
+        if is_oauth:
+            env_vars["ANTHROPIC_OAUTH_TOKEN"] = token
+        else:
+            provider_entry["apiKeyEnv"] = "MOMO_LLM_API_KEY"
+            env_vars["MOMO_LLM_API_KEY"] = token
+        return {
+            "dsh_provider": "anthropic",
+            "model_id": model_id,
+            "base_url": base_url,
+            "wire_api": "anthropic-messages",
+            "env": env_vars,
+            "providers_config": {"anthropic": provider_entry},
+        }
+
+    from provider_notice import custom_base_url
+    base_url = custom_base_url(provider, model_cfg, dotenv)
+    if not base_url:
+        raise ValueError("A custom provider requires model.base_url")
+    catalog_dirs: list[Path] = []
+    for candidate in (
+        active_superagent_runner_dir(data) / "node_modules/@earendil-works/pi-ai/dist/providers/data",
+        REPOSITORY / "Vendor/SuperAgent/node_modules/@earendil-works/pi-ai/dist/providers/data",
+    ):
+        if candidate.is_dir() and candidate not in catalog_dirs:
+            catalog_dirs.append(candidate)
+
+    profile = resolve_custom_model_profile(
+        model_id,
+        base_url=base_url,
+        model_cfg=model_cfg,
+        provider=provider,
+        catalog_dirs=catalog_dirs,
+    )
+    host = (urlsplit(base_url).hostname or "").lower()
+    api_key_candidates = (
+        (
+            dotenv.get("OPENAI_API_KEY"),
+            dotenv.get("ANTHROPIC_API_KEY"),
+            dotenv.get("CUSTOM_API_KEY"),
+            dotenv.get("DEEPSEEK_API_KEY"),
+            dotenv.get("GEMINI_API_KEY"),
+            os.environ.get("OPENAI_API_KEY"),
+            os.environ.get("ANTHROPIC_API_KEY"),
+        )
+        if profile.wire_api == "anthropic-messages"
+        else (
+            dotenv.get("OPENAI_API_KEY"),
+            dotenv.get("DEEPSEEK_API_KEY"),
+            dotenv.get("CUSTOM_API_KEY"),
+            dotenv.get("GEMINI_API_KEY"),
+            dotenv.get("ANTHROPIC_API_KEY"),
+            os.environ.get("OPENAI_API_KEY"),
+            os.environ.get("DEEPSEEK_API_KEY"),
+        )
+    )
+    api_key = (next((val for val in api_key_candidates if val), None) or "momo-local-key").strip()
+    if host == "generativelanguage.googleapis.com" and profile.wire_api == "google-generative-ai":
+        # Route Google Gemini through native google-generative-ai so pi-ai omits OpenAI-only
+        # fields (`store`) and preserves multi-turn tool-call thoughtSignature replay.
+        return {
+            "dsh_provider": "google",
+            "model_id": model_id,
+            "base_url": base_url,
+            "wire_api": "google-generative-ai",
             "context_window": profile.context_window,
             "catalog_source": profile.catalog_source,
             "env": {"MOMO_LLM_API_KEY": api_key},
-            "providers_config": {"momo-custom": provider_entry},
+            "providers_config": {
+                "google": {
+                    "api": "google-generative-ai",
+                    "baseURL": profile.dsh_base_url,
+                    "apiKeyEnv": "MOMO_LLM_API_KEY",
+                    "defaultMaxTokens": 65536,
+                    "models": [
+                        {
+                            "id": model_id,
+                            "input": ["text", "image"],
+                            "reasoningEfforts": False,
+                        }
+                    ],
+                }
+            },
         }
+
+    model_entry: dict = {"id": model_id, "input": ["text", "image"]}
+    if profile.context_window is not None:
+        model_entry["contextWindow"] = profile.context_window
+    provider_entry = {
+        "api": profile.wire_api,
+        "baseURL": profile.dsh_base_url,
+        "apiKeyEnv": "MOMO_LLM_API_KEY",
+        "streamIdleTimeoutMs": profile.stream_idle_timeout_ms,
+        "models": [model_entry],
+    }
+    if profile.default_max_tokens is not None:
+        provider_entry["defaultMaxTokens"] = profile.default_max_tokens
+    if profile.compat:
+        provider_entry["compat"] = profile.compat
+    effective_base_url = profile.dsh_base_url if profile.wire_api == "anthropic-messages" else base_url
+    return {
+        "dsh_provider": "momo-custom",
+        "model_id": model_id,
+        "base_url": effective_base_url,
+        "wire_api": profile.wire_api,
+        "context_window": profile.context_window,
+        "catalog_source": profile.catalog_source,
+        "env": {"MOMO_LLM_API_KEY": api_key},
+        "providers_config": {"momo-custom": provider_entry},
+    }
 
 
 def prepare_dsh_instance(

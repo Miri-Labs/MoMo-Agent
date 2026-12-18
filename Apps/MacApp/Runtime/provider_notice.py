@@ -124,7 +124,7 @@ _AUTH_PATTERNS = (
     r"\b(?:401\s+)?unauthorized\b",
     r"\b403\s+forbidden\b",
     r"\btoken(?:[_\s-]+(?:is|has))?[_\s-]*expired\b",
-    r"\brefresh[_\s-]*token[_\s-]*(?:expired|invalid|revoked)\b",
+    r"\brefresh[_\s-]*token[_\s-]*(?:expired|invalid|revoked|reused)\b",
     r"\binvalid[_\s-]*grant\b",
     r"\bnot\s+logged\s+in\b",
     r"\bplease\s+(?:log\s*in|sign\s*in)\b",
@@ -136,7 +136,7 @@ _AUTH_PATTERNS = (
     r"\binvalid[_\s-]*credential\b",
     r"\bmissing[_\s-]*credential\b",
     r"\b(?:error\s+code|code)\s*[:=]\s*auth\b",
-    r"请先(?:登录|使用.*登录)",
+    r"请先(?:登录|(?:使用|通过).*登录)",
     r"登录(?:已失效|已过期|状态失效)",
 )
 
@@ -356,9 +356,14 @@ def classify_provider_issue(
         return build_provider_notice("quota", provider=canon, now=now)
 
     # 2. Authentication / login expiration
-    if status in (401, 403) or any(re.search(pat, text, re.IGNORECASE) for pat in _AUTH_PATTERNS):
+    relogin_required = getattr(raw_error, "relogin_required", False) is True
+    if status in (401, 403) or relogin_required or any(re.search(pat, text, re.IGNORECASE) for pat in _AUTH_PATTERNS):
         # Guard against local OS/tool "Permission denied" unrelated to API auth when status is absent.
-        if status not in (401, 403) and re.search(r"\berrno\s+13\b|\beacces\b|\boperation not permitted\b", text, re.IGNORECASE):
+        if (
+            status not in (401, 403)
+            and not relogin_required
+            and re.search(r"\berrno\s+13\b|\beacces\b|\boperation not permitted\b", text, re.IGNORECASE)
+        ):
             return None
         return build_provider_notice("auth", provider=canon, now=now)
 

@@ -24,11 +24,10 @@ ROOT = Path(__file__).resolve().parents[2]
 # never silently rot outside CI and concurrent PRs never collide on an append-only list.
 # Exclude ONLY host-toolchain or live-network suites that cannot run on headless Linux CI.
 NON_CI_TEST_FILES: dict[str, str] = {
-    "Tests/AgentRuntime/test_download_progress.py": "requires real uv binary and throttled network PTY download",
     "Tests/AgentRuntime/test_relay_server_e2e.py": "requires Go toolchain (go build on Deploy/relay)",
 }
 
-REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "mcp", "psutil")
+REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "mcp", "anthropic", "httpx")
 
 
 def discover_core_test_files(root: Path = ROOT) -> tuple[str, ...]:
@@ -101,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     if python_bin is None:
         print(
             "ERROR: No Python interpreter with runtime test dependencies found.\n"
-            "Install test dependencies (aiohttp aiortc cryptography pillow openai rich pyyaml ruamel.yaml mcp==2.3.0 psutil)\n"
+            "Install test dependencies (aiohttp aiortc cryptography pillow httpx openai anthropic pyyaml ruamel.yaml mcp==2.3.0)\n"
             "or point MOMO_TEST_PYTHON to a runtime venv.",
             file=sys.stderr,
         )

@@ -46,7 +46,7 @@ class CodexAuthProvider:
     config_provider = "openai-codex"
 
     def catalog(self, credentials: dict[str, Any] | None = None) -> list[str]:
-        from hermes_cli.codex_models import get_codex_model_ids
+        from codex_auth import get_codex_model_ids
 
         return list(
             get_codex_model_ids(
@@ -56,7 +56,7 @@ class CodexAuthProvider:
         )
 
     def status(self) -> AuthStatus:
-        from hermes_cli.auth import get_codex_auth_status
+        from codex_auth import get_codex_auth_status
 
         connected = bool(get_codex_auth_status().get("logged_in"))
         return AuthStatus(
@@ -78,49 +78,47 @@ class CodexAuthProvider:
         flow: str = "device",
     ) -> None:
         if flow == "browser":
-            from hermes_cli.auth_codex_browser import _codex_browser_login
-            from hermes_cli.auth_codex import _save_codex_tokens
+            from codex_auth import codex_browser_login, save_codex_tokens
 
-            credentials = _codex_browser_login(
+            credentials = codex_browser_login(
                 open_browser=False,
                 timeout_seconds=300,
                 on_authorize=lambda url: authorize(url=url, expiresAt=time.time() + 300),
             )
-            _save_codex_tokens(credentials["tokens"], last_refresh=credentials.get("last_refresh"))
+            save_codex_tokens(credentials["tokens"], last_refresh=credentials.get("last_refresh"))
             return
 
-        from hermes_cli.auth_constants import CODEX_OAUTH_CLIENT_ID
-        from hermes_cli.auth_codex import (
-            _codex_exchange_authorization_code,
-            _codex_poll_authorization_code,
-            _codex_request_device_code,
-            _save_codex_tokens,
+        from codex_auth import (
+            CODEX_OAUTH_CLIENT_ID,
+            exchange_authorization_code,
+            poll_authorization_code,
+            request_device_code,
+            save_codex_tokens,
         )
 
         issuer = "https://auth.openai.com"
-        device = _codex_request_device_code(issuer, CODEX_OAUTH_CLIENT_ID)
+        device = request_device_code(issuer, CODEX_OAUTH_CLIENT_ID)
         authorize(url=issuer + "/codex/device", code=device["user_code"], expiresAt=time.time() + 300)
-        response = _codex_poll_authorization_code(
+        response = poll_authorization_code(
             issuer,
             device_auth_id=device["device_auth_id"],
             user_code=device["user_code"],
             poll_interval=device["interval"],
         )
-        tokens = _codex_exchange_authorization_code(issuer, CODEX_OAUTH_CLIENT_ID, response)
-        _save_codex_tokens(tokens)
+        tokens = exchange_authorization_code(issuer, CODEX_OAUTH_CLIENT_ID, response)
+        save_codex_tokens(tokens)
 
-    def resolve_credentials(self, model: str) -> dict[str, Any]:
-        from hermes_cli.auth import get_codex_auth_status
-        from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+    def resolve_credentials(self, model: str, *, auth_dir: Path | None = None) -> dict[str, Any]:
+        del model
+        from codex_auth import get_codex_auth_status, resolve_codex_runtime_credentials
 
-        if not get_codex_auth_status().get("logged_in"):
-            raise ModelSetupError("请先登录 Codex。")
-        return resolve_codex_runtime_credentials()
+        if not get_codex_auth_status(auth_dir=auth_dir).get("logged_in"):
+            raise ModelSetupError("请先登录 Codex。", issue_kind="auth")
+        return resolve_codex_runtime_credentials(auth_dir=auth_dir)
 
     def _probe_once(self, model: str, credentials: dict[str, Any]) -> None:
         from openai import OpenAI
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
+        from codex_transport import apply_required_codex_headers, build_keepalive_http_client
 
         kwargs: dict[str, Any] = dict(
             api_key=credentials["api_key"],
@@ -176,8 +174,7 @@ class CodexAuthProvider:
             # before its local JWT exp; try one forced refresh before failing verification.
             refreshed: dict[str, Any] | None = None
             try:
-                from hermes_cli.auth import get_codex_auth_status
-                from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+                from codex_auth import get_codex_auth_status, resolve_codex_runtime_credentials
 
                 if get_codex_auth_status().get("logged_in"):
                     refreshed = resolve_codex_runtime_credentials(force_refresh=True)
@@ -207,13 +204,12 @@ class ClaudeAuthProvider:
     config_provider = "anthropic"
 
     def catalog(self, credentials: dict[str, Any] | None = None) -> list[str]:
-        from hermes_cli.models import _PROVIDER_MODELS
+        from anthropic_transport import CLAUDE_MODELS
 
-        return list(_PROVIDER_MODELS["anthropic"])
+        return list(CLAUDE_MODELS)
 
     def status(self) -> AuthStatus:
-        from agent.anthropic_adapter import find_claude_code_cli
-        from agent.anthropic_credentials import is_claude_code_token_valid, read_claude_code_credentials
+        from anthropic_transport import find_claude_code_cli, is_claude_code_token_valid, read_claude_code_credentials
 
         credentials = read_claude_code_credentials()
         connected = bool(credentials and (is_claude_code_token_valid(credentials) or credentials.get("refreshToken")))
@@ -236,7 +232,7 @@ class ClaudeAuthProvider:
         authorize: Callable[..., None] = lambda **fields: None,
         flow: str = "device",
     ) -> None:
-        from agent.anthropic_adapter import find_claude_code_cli
+        from anthropic_transport import find_claude_code_cli
 
         cli = find_claude_code_cli("claude")
         if not cli:
@@ -277,16 +273,18 @@ class ClaudeAuthProvider:
             reporter.join(timeout=1)
 
     def resolve_credentials(self, model: str) -> dict[str, Any]:
-        from hermes_cli.runtime_provider import resolve_runtime_provider
+        from anthropic_transport import AnthropicAuthError, resolve_anthropic_credentials
 
-        return resolve_runtime_provider(requested="anthropic", target_model=model)
+        try:
+            return resolve_anthropic_credentials(model=model)
+        except AnthropicAuthError as exc:
+            raise ModelSetupError(str(exc), issue_kind="auth") from exc
 
     def probe(self, model: str, credentials: dict[str, Any]) -> None:
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
-        from agent.anthropic_credentials import _is_oauth_token
+        from anthropic_transport import build_anthropic_client, build_anthropic_kwargs, is_oauth_token
 
         token = credentials["api_key"]
-        if not _is_oauth_token(token):
+        if not is_oauth_token(token):
             raise ModelSetupError("当前是 Claude API 凭据，请使用 Claude Code 登录订阅账号。")
         kwargs = build_anthropic_kwargs(
             model=model,

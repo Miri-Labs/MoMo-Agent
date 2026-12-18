@@ -105,8 +105,7 @@ def _execute_direct_http_oneshot(
 
     if provider == "openai-codex":
         from openai import OpenAI
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
+        from codex_transport import apply_required_codex_headers, build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
         kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=timeout, max_retries=0)
@@ -139,8 +138,7 @@ def _execute_direct_http_oneshot(
 
     wire_api = str(llm.get("wire_api") or "").strip().lower()
     if provider == "anthropic" or wire_api == "anthropic-messages":
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs
-        from agent.anthropic_credentials import _is_oauth_token
+        from anthropic_transport import build_anthropic_client, build_anthropic_kwargs, is_oauth_token
         from model_catalog import normalize_anthropic_base_url
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
@@ -155,7 +153,7 @@ def _execute_direct_http_oneshot(
             tools=None,
             max_tokens=int(request.max_tokens or 4096),
             reasoning_config={"enabled": False},
-            is_oauth=_is_oauth_token(token),
+            is_oauth=is_oauth_token(token),
             base_url=anthropic_base,
         )
         with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=timeout) as client:
@@ -298,13 +296,17 @@ def run_direct_http_curator_loop(
 
     wire_api = str(llm.get("wire_api") or "").strip().lower()
     if provider == "anthropic" or wire_api == "anthropic-messages":
-        from agent.anthropic_adapter import build_anthropic_client, build_anthropic_kwargs, create_anthropic_message
-        from agent.anthropic_credentials import _is_oauth_token
+        from anthropic_transport import (
+            build_anthropic_client,
+            build_anthropic_kwargs,
+            create_anthropic_message,
+            is_oauth_token,
+        )
         from model_catalog import normalize_anthropic_base_url
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
         anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
-        is_oauth = _is_oauth_token(token)
+        is_oauth = is_oauth_token(token)
         with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=90) as client:
             for round_idx in range(max_rounds):
                 check_stop()
@@ -351,8 +353,7 @@ def run_direct_http_curator_loop(
     from openai import OpenAI
 
     if provider == "openai-codex":
-        from agent.codex_headers import apply_required_codex_headers
-        from agent.process_bootstrap import build_keepalive_http_client
+        from codex_transport import apply_required_codex_headers, build_keepalive_http_client
 
         token = llm["env"]["MOMO_LLM_API_KEY"]
         client_kwargs: dict[str, Any] = dict(api_key=token, base_url=llm["base_url"], timeout=90, max_retries=0)
@@ -370,9 +371,9 @@ def run_direct_http_curator_loop(
     )
     with background_provider_request(data, scope), client_ctx as client:
         if use_responses_api:
-            from agent.auxiliary_client import _CodexCompletionsAdapter
+            from codex_transport import CodexCompletionsAdapter
 
-            completions = _CodexCompletionsAdapter(client, model_id)
+            completions = CodexCompletionsAdapter(client, model_id)
         else:
             completions = client.chat.completions
 
