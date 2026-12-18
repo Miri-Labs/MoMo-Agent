@@ -27,7 +27,7 @@ NON_CI_TEST_FILES: dict[str, str] = {
     "Tests/AgentRuntime/test_relay_server_e2e.py": "requires Go toolchain (go build on Deploy/relay)",
 }
 
-REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "mcp")
+REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "mcp", "anthropic")
 
 
 def discover_core_test_files(root: Path = ROOT) -> tuple[str, ...]:

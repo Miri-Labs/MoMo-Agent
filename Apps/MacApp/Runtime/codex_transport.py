@@ -58,7 +58,11 @@ def _sanitize_no_proxy_entry(raw_entry: str) -> str:
 
 
 def normalize_proxy_env_vars() -> None:
-    """Sanitize process proxy/NO_PROXY env vars in place before constructing trust_env httpx clients."""
+    """Sanitize bracketed IPv6 `NO_PROXY` entries and proxy URL schemes in process env vars.
+
+    Note: `httpx 0.28.1` still rejects IPv6 CIDRs/ports inside `NO_PROXY` when reading env vars
+    automatically; native clients pass explicit `proxy=` or `transport=` via `get_proxy_for_base_url`.
+    """
     for key in ("NO_PROXY", "no_proxy"):
         raw = os.environ.get(key)
         if not raw or "[" not in raw:
@@ -605,8 +609,13 @@ class CodexCompletionsAdapter:
                 raise TimeoutError(f"Codex Responses request timed out after {timeout}s")
             try:
                 if hasattr(event_stream, "output"):
+                    synthetic_type = (
+                        "response.failed"
+                        if (_field(event_stream, "status") == "failed" or _field(event_stream, "error"))
+                        else "response.completed"
+                    )
                     text_parts, tool_calls, usage, finish_reason = _consume_responses_stream(
-                        [SimpleNamespace(type="response.completed", response=event_stream)]
+                        [SimpleNamespace(type=synthetic_type, response=event_stream)]
                     )
                 else:
                     text_parts, tool_calls, usage, finish_reason = _consume_responses_stream(event_stream)

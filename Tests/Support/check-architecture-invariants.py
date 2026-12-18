@@ -2495,9 +2495,10 @@ def _find_retired_hermes_import_violations(root: Path) -> list[str]:
         if not base.is_dir():
             continue
         for py_file in sorted(base.rglob("*.py")):
-            if any(part in _RETIRED_HERMES_SKIP_DIRS for part in py_file.parts):
+            rel_path = py_file.relative_to(root)
+            if any(part in _RETIRED_HERMES_SKIP_DIRS for part in rel_path.parts):
                 continue
-            rel = py_file.relative_to(root).as_posix()
+            rel = rel_path.as_posix()
             try:
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
             except (OSError, SyntaxError):

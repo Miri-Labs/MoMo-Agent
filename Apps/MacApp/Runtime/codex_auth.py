@@ -399,7 +399,7 @@ def _post_with_transient_retries(
     last_exc: Exception | None = None
     for attempt in range(3):
         try:
-            with _oauth_http_client(timeout=httpx.Timeout(timeout)) as client:
+            with _oauth_http_client(base_url=url, timeout=httpx.Timeout(timeout)) as client:
                 return client.post(url, json=json_body, data=data, headers=headers)
         except (httpx.TransportError, OSError) as exc:
             last_exc = exc
@@ -559,7 +559,11 @@ def request_device_code(issuer: str = CODEX_OAUTH_ISSUER, client_id: str = CODEX
     if resp.status_code == 429:
         raise _rate_limited_error(resp)
     if resp.status_code != 200:
-        raise CodexAuthError(f"Device code request returned status {resp.status_code}.", code="device_code_request_error")
+        raise CodexAuthError(
+            f"Device code request returned status {resp.status_code}.",
+            code="device_code_request_error",
+            status_code=int(resp.status_code),
+        )
     data = resp.json()
     data["interval"] = max(3, int(data.get("interval") or 5))
     if not data.get("user_code") or not data.get("device_auth_id"):
@@ -578,12 +582,13 @@ def poll_authorization_code(
     """Step 2 of Codex device-code login: poll until approved (403/404 = still pending)."""
     deadline = time.monotonic() + max_wait
     consecutive_blips = 0
-    with _oauth_http_client(timeout=httpx.Timeout(15.0)) as client:
+    poll_url = f"{issuer}/api/accounts/deviceauth/token"
+    with _oauth_http_client(base_url=poll_url, timeout=httpx.Timeout(15.0)) as client:
         while time.monotonic() < deadline:
             time.sleep(poll_interval)
             try:
                 resp = client.post(
-                    f"{issuer}/api/accounts/deviceauth/token",
+                    poll_url,
                     json={"device_auth_id": device_auth_id, "user_code": user_code},
                     headers={"Content-Type": "application/json"},
                 )
@@ -596,7 +601,11 @@ def poll_authorization_code(
             if resp.status_code == 200:
                 return resp.json()
             if resp.status_code not in {403, 404}:
-                raise CodexAuthError(f"Device auth polling returned status {resp.status_code}.", code="device_code_poll_error")
+                raise CodexAuthError(
+                    f"Device auth polling returned status {resp.status_code}.",
+                    code="device_code_poll_error",
+                    status_code=int(resp.status_code),
+                )
     raise CodexAuthError("Login timed out.", code="device_code_timeout")
 
 
@@ -626,7 +635,11 @@ def exchange_authorization_code(
     if resp.status_code == 429:
         raise _rate_limited_error(resp, during=" during token exchange")
     if resp.status_code != 200:
-        raise CodexAuthError(f"Token exchange returned status {resp.status_code}.", code="token_exchange_error")
+        raise CodexAuthError(
+            f"Token exchange returned status {resp.status_code}.",
+            code="token_exchange_error",
+            status_code=int(resp.status_code),
+        )
     tokens = resp.json()
     if not tokens.get("access_token"):
         raise CodexAuthError("Token exchange did not return an access_token.", code="token_exchange_no_access_token")
@@ -662,7 +675,11 @@ def _codex_browser_exchange_code(code: str, *, redirect_uri: str, code_verifier:
     if resp.status_code == 429:
         raise _rate_limited_error(resp, during=" during token exchange")
     if resp.status_code != 200:
-        raise CodexAuthError(f"Token exchange returned status {resp.status_code}.", code="token_exchange_error")
+        raise CodexAuthError(
+            f"Token exchange returned status {resp.status_code}.",
+            code="token_exchange_error",
+            status_code=int(resp.status_code),
+        )
     tokens = resp.json()
     if not tokens.get("access_token"):
         raise CodexAuthError("Token exchange did not return an access_token.", code="token_exchange_no_access_token")
@@ -740,7 +757,7 @@ def codex_browser_login(
 
     def _serve_loop() -> None:
         while not received.is_set() and not stop_serving.is_set():
-            with suppress(OSError):
+            with suppress(OSError, ValueError):
                 server.handle_request()
 
     worker: threading.Thread | None = None
@@ -756,10 +773,10 @@ def codex_browser_login(
         received.wait(timeout=wait)
     finally:
         stop_serving.set()
-        with suppress(OSError):
-            server.server_close()
         if worker is not None:
             worker.join(timeout=0.5)
+        with suppress(OSError):
+            server.server_close()
 
     if not received.is_set():
         raise CodexAuthError("Browser login timed out waiting for callback.", code="codex_browser_callback_timeout")

@@ -17,6 +17,7 @@ import fcntl
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -277,11 +278,14 @@ def _find_keychain_item() -> tuple[str, dict[str, Any]] | None:
 def _coerce_expires_ms(raw: Any) -> int:
     if isinstance(raw, bool):
         return 0
-    if isinstance(raw, (int, float)):
-        return int(raw)
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if math.isfinite(raw) else 0
     if isinstance(raw, str):
         with suppress(ValueError):
-            return int(float(raw.strip()))
+            parsed = float(raw.strip())
+            return int(parsed) if math.isfinite(parsed) else 0
     return 0
 
 
@@ -749,19 +753,20 @@ def _strip_orphaned_tool_blocks(result: list[dict[str, Any]]) -> None:
             kept = [b for b in msg["content"] if not (isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") in orphaned)]
             msg["content"] = kept or [{"type": "text", "text": "(tool call removed)"}]
 
-    surviving_ids: set[Any] = set()
-    for msg in result:
-        if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
-            surviving_ids |= {
-                b.get("id") for b in msg["content"] if isinstance(b, dict) and b.get("type") == "tool_use"
-            }
-    for msg in result:
+    for i, msg in enumerate(result):
         if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
             continue
+        prev_ids: set[Any] = set()
+        if i > 0:
+            prev = result[i - 1]
+            if prev.get("role") == "assistant" and isinstance(prev.get("content"), list):
+                prev_ids = {
+                    b.get("id") for b in prev["content"] if isinstance(b, dict) and b.get("type") == "tool_use"
+                }
         kept = [
             b
             for b in msg["content"]
-            if not (isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") not in surviving_ids)
+            if not (isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") not in prev_ids)
         ]
         if len(kept) != len(msg["content"]):
             msg["content"] = kept or [{"type": "text", "text": "(tool result removed)"}]
