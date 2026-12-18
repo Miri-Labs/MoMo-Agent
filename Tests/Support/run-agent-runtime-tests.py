@@ -27,7 +27,7 @@ NON_CI_TEST_FILES: dict[str, str] = {
     "Tests/AgentRuntime/test_relay_server_e2e.py": "requires Go toolchain (go build on Deploy/relay)",
 }
 
-REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "mcp", "anthropic")
+REQUIRED_TEST_MODULES: tuple[str, ...] = ("aiohttp", "mcp", "anthropic", "httpx")
 
 
 def discover_core_test_files(root: Path = ROOT) -> tuple[str, ...]:
@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     if python_bin is None:
         print(
             "ERROR: No Python interpreter with runtime test dependencies found.\n"
-            "Install test dependencies (aiohttp aiortc cryptography pillow openai anthropic pyyaml ruamel.yaml mcp==2.3.0)\n"
+            "Install test dependencies (aiohttp aiortc cryptography pillow httpx openai anthropic pyyaml ruamel.yaml mcp==2.3.0)\n"
             "or point MOMO_TEST_PYTHON to a runtime venv.",
             file=sys.stderr,
         )
