@@ -91,6 +91,23 @@ def _phone_notifications_open_restores_final_target(source: str) -> bool:
     return "restoreTarget()" in final_branch or "restoreTarget()" in after_if_else
 
 
+def _find_notification_focus_unguarded_violations(source: str, rel_path: str) -> list[str]:
+    """Require `focusNotification` in chat.js to pass `guardEntry = true` to `showMessage(...)`."""
+    match = re.search(r"\bfunction\s+focusNotification\s*\([^)]*\)\s*\{", source)
+    if not match:
+        return [f"{rel_path}: missing focusNotification(...) function"]
+    extracted = _extract_brace_block(source, match.end() - 1)
+    if not extracted:
+        return [f"{rel_path}: unterminated focusNotification(...) body"]
+    body, _ = extracted
+    if not re.search(r"\bshowMessage\s*\([^,\n)]+,\s*true\s*\)", body):
+        return [
+            f"{rel_path}: focusNotification must call showMessage(target.messageID, true) "
+            "so cold/late WebKit layout and native syncEntryScroll never clamp notification targets off-screen"
+        ]
+    return []
+
+
 def _find_android_cleartext_guard_violations(network_security_xml: str, agent_api_kt: str) -> list[str]:
     """Require network-level cleartext guard + disabled redirects if Release XML allows cleartext."""
     try:
@@ -5207,20 +5224,33 @@ def main() -> int:
         FAILURES.append(f"Timestamp cursor precision: {violation}")
 
     # 49. iPhone notification-tap fast catch-up: Pass-1 breakDERP/stale-Relay wake hygiene,
-    #     superseding hung pre-wake snapshots on verified recovery, Relay probe-failure reset,
-    #     forced SSE resync after transport resets, and silent-socket foreground watchdog:
+    #     superseding hung pre-wake snapshots on verified recovery without aborting post-recovery
+    #     snapshots or killing fresh SSE #1, bounded self-healing notification retry, non-final
+    #     notification snapshot catch-up, and warm-foreground silent-socket watchdog:
     check(
         "prepareForNotificationOpen()" in phone_notifications
         and "armNotificationSilentSocketWatchdog()" in phone_notifications
+        and "requestNotificationSnapshotCatchUp" in phone_notifications
         and "supersedeInFlight: true" in phone_remote
+        and "markCurrentSubscriptionStale()" in phone_remote
+        and "noteTransportRecovery()" in phone_remote
+        and "onProbeConfirmed:" in phone_remote
+        and "permitsSilentSocketCheck" in conn_mgr
+        and "onProbeConfirmed" in conn_mgr
         and "func prepareForNotificationWake(" in embedded_tailnet
         and "activeProxyCheckWakeLevel" in embedded_tailnet
+        and "lastBreakDERPCompletedAt" in embedded_tailnet
+        and "pathSnapshotStaleFromSuspension" in embedded_tailnet
         and "inNotificationSnapshotConfirmation" in remote_store
         and "onNotificationCatchUpLinkFailure" in remote_store
         and "supersedeInFlight: Bool = false" in remote_store
+        and "func noteTransportRecovery()" in remote_store
+        and "func markCurrentSubscriptionStale()" in remote_store
+        and "func requestNotificationSnapshotCatchUp(" in remote_store
+        and "schedulePendingNotificationRetry(" in remote_store
         and "await relayTransport?.resetConnection()" in phone_remote
         and "breakDERP: true" in phone_remote.split("func refreshInboxInBackground()", 1)[1].split("private func suspendTransportIfIdle()", 1)[0],
-        "Notification-tap chat delivery: must arm Pass-1 breakDERP/stale-Relay wake, supersede hung pre-wake snapshots on recovery with self-confirmation guard, reset Relay on probe failures, and arm silent-socket watchdog",
+        "Notification-tap chat delivery: must arm Pass-1 breakDERP/stale-Relay wake, coalesce post-suspension breakDERP without racing lane resets, protect fresh post-recovery SSE/snapshots while superseding pre-recovery hangs, auto-retry transient failures, use snapshots for non-final pushes, and cover warm-resume silent sockets",
     )
 
     # 50. General multi-provider quota/plan-limit classification & honest app-owned chat failure receipts
@@ -5358,6 +5388,14 @@ def main() -> int:
                     FAILURES.append(f"TransientTransportError misuse: {violation}")
             for violation in _find_unscoped_access_denied_violations(text, rel_path):
                 FAILURES.append(f"Cross-runtime access_denied status guard: {violation}")
+
+    # 55. Cross-platform chat.js notification focus must use guarded entry scroll (`guardEntry = true`)
+    for rel_chat_js in (
+        "Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js",
+        "Apps/AndroidApp/app/src/main/assets/chat/chat.js",
+    ):
+        for violation in _find_notification_focus_unguarded_violations(read(rel_chat_js), rel_chat_js):
+            FAILURES.append(f"Notification focus entry guard: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

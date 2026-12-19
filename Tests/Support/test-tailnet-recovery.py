@@ -995,7 +995,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         // Verify checkProxyIfNeeded drains escalated breakDERP wake arriving while a soft wake is in flight (CONN-06).
         Probe.resetWakes()
         Probe.setWakeDelay(.milliseconds(60))
-        let softWake = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        let softWake = Task { _ = await directNet.ensureForegroundReady(peer: "100.118.16.18") }
         try await Task.sleep(for: .milliseconds(15))
         directNet.prepareForSystemWake()
         await softWake.value
@@ -1029,14 +1029,16 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         directNet.prepareForSystemWake()
         try await Task.sleep(for: .milliseconds(20))
         let cancelStart = ContinuousClock.now
-        let cancelledCaller = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        let cancelledCaller = Task { _ = await directNet.ensureForegroundReady(peer: "100.118.16.18") }
         try await Task.sleep(for: .milliseconds(25))
         cancelledCaller.cancel()
         await cancelledCaller.value
         let cancelElapsed = cancelStart.duration(to: .now)
         precondition(cancelElapsed < .milliseconds(200), "Cancelled caller must return promptly from checkProxyIfNeeded; took \(cancelElapsed)")
         Probe.setWakeDelay(nil)
-        // Verify long foreground suspension recovery breaks half-open DERP and resets Go h2c lanes on attempt #1.
+        // Verify long foreground suspension recovery breaks half-open DERP (which resets all Go h2c lanes
+        // atomically via bridge.resetUpstream()) without arming a redundant racing resetLane=true on the dial,
+        // while a short (breakDERP: false) wake after suspendSessions still carries one-shot resetLane=true.
         Probe.resetWakes()
         Probe.resetDirectStats(failNext: 0)
         directNet.suspendSessions()
@@ -1044,8 +1046,17 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(Probe.wakes.contains(true), "Long suspension ensureForegroundReady(breakDERP: true) must break half-open DERP")
         let afterLongSuspendStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
         afterLongSuspendStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == false,
+                     "node.wake(breakDERP: true) already resets Go h2c lanes atomically; dial must not pass racing resetLane=true")
+        Probe.resetWakes()
+        Probe.resetDirectStats(failNext: 0)
+        directNet.suspendSessions()
+        await directNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: false)
+        precondition(Probe.wakes == [false], "Short suspension ensureForegroundReady(breakDERP: false) must rebind+restun without breaking DERP")
+        let afterShortSuspendStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        afterShortSuspendStream.cancel()
         precondition(Probe.directOpens.last?.resetLane == true,
-                     "First direct dial after suspendSessions/longForeground must reset stale Go h2c lane")
+                     "First direct dial after suspendSessions + breakDERP=false must reset stale Go h2c lane")
         // Verify uncancelled internal CancellationError from Go FFI remaps to networkConnectionLost and resets lane.
         Probe.resetDirectStats(failNext: 1, error: CancellationError())
         do {
@@ -1333,21 +1344,59 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let snapTask = Task { try await notifNet.openDirectByteStream(snapReq, lane: .interactive) }
         try await Task.sleep(for: .milliseconds(25))
         // Simulate scenePhase == .active arriving while Pass 1 (breakDERP: true) is in flight.
-        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        let coalescedInFlight = await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
         let snapStream = try await snapTask.value
         snapStream.cancel()
+        precondition(!coalescedInFlight, "Coalesced ensureForegroundReady must report it did not arm a fresh breakDERP wake")
         precondition(Probe.wakes == [true], "Notification wake + concurrent foreground check must coalesce into a single breakDERP=true wake; got \(Probe.wakes)")
-        precondition(Probe.directOpens.count == 1 && Probe.directOpens[0].resetLane == true,
-                     "Notification snapshot must open with resetLane=true after notification wake; got \(Probe.directOpens)")
-        // Immediate follow-up ensureForegroundReady within the 1s coalescing window must also avoid a duplicate breakDERP.
-        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
-        precondition(Probe.wakes == [true], "Immediate follow-up ensureForegroundReady must reuse the just-completed breakDERP wake; got \(Probe.wakes)")
+        precondition(Probe.directOpens.count == 1 && Probe.directOpens[0].resetLane == false,
+                     "node.wake(breakDERP: true) already resets Go upstream lanes via bridge.resetUpstream(), so follow-up direct open must not pass redundant resetLane=true; got \(Probe.directOpens)")
+        // Immediate follow-up ensureForegroundReady within the 3s coalescing window must also avoid a duplicate breakDERP.
+        let coalescedRecent = await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(!coalescedRecent && Probe.wakes == [true], "Immediate follow-up ensureForegroundReady must reuse the just-completed breakDERP wake; got \(Probe.wakes)")
         // Explicit manual reconnect (`forceWake: true`) must still run a fresh breakDERP wake.
-        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true, forceWake: true)
-        precondition(Probe.wakes == [true, true], "Manual forceWake must still execute a fresh breakDERP wake; got \(Probe.wakes)")
+        let manualArmed = await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true, forceWake: true)
+        precondition(manualArmed && Probe.wakes == [true, true], "Manual forceWake must still execute a fresh breakDERP wake; got \(Probe.wakes)")
         Probe.setWakeDelay(nil)
         await notifNet.close()
         print("PASS: Notification-tap Tailnet wake coalescing and Pass-1 breakDERP verified")
+
+        // 8. Verify notification-tap concurrent .interactive dials (/snapshot + /capabilities) do NOT race
+        //    on Go lane.reset() after node.wake(breakDERP: true) already called bridge.resetUpstream(),
+        //    do NOT run duplicate statusJSON() calls, and coalesce ensureForegroundReady(breakDERP: true)
+        //    across Lock Screen / FaceID delays (>1s, within 3s window).
+        let raceDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: raceDir) }
+        try FileManager.default.createDirectory(at: raceDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"], health: [])
+        let raceNet = EmbeddedTailnet(directory: raceDir, device: "notif-race")
+        try await raceNet.start()
+        raceNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.resetStatusCalls()
+        Probe.setWakeDelay(.milliseconds(80))
+        raceNet.prepareForNotificationWake(peer: "100.118.16.18")
+        let reqSnap = URLRequest(url: URL(string: "http://100.118.16.18:8767/momo/v1/conversation/snapshot")!)
+        let reqCap = URLRequest(url: URL(string: "http://100.118.16.18:8767/v1/capabilities")!)
+        async let s1 = raceNet.openDirectByteStream(reqSnap, lane: .interactive)
+        async let s2 = raceNet.openDirectByteStream(reqCap, lane: .interactive)
+        let (opened1, opened2) = try await (s1, s2)
+        opened1.cancel()
+        opened2.cancel()
+        precondition(Probe.wakes == [true], "Concurrent notification wake dials must share one breakDERP wake; got \(Probe.wakes)")
+        precondition(Probe.directOpens.count == 2 && Probe.directOpens.allSatisfy { !$0.resetLane },
+                     "After node.wake(breakDERP: true) resets Go upstream lanes atomically, concurrent .interactive dials must not pass resetLane=true and kill each other; got \(Probe.directOpens)")
+        precondition(Probe.statusCalls <= 1,
+                     "start() must not execute a redundant second synchronous statusJSON() immediately after checkProxyIfNeeded(); got \(Probe.statusCalls)")
+        // Simulate Lock Screen / FaceID notification tap where scenePhase == .active arrives 1.2s after Pass-1 wake.
+        try await Task.sleep(for: .milliseconds(1_200))
+        await raceNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(Probe.wakes == [true],
+                     "Lock-screen ensureForegroundReady(breakDERP: true) within 3s of Pass-1 wake must coalesce instead of breaking the freshly connecting DERP socket; got \(Probe.wakes)")
+        Probe.setWakeDelay(nil)
+        await raceNet.close()
+        print("PASS: Notification-tap concurrent lane reset race, duplicate statusJSON, and 3s breakDERP coalescing verified")
     }
 }
 

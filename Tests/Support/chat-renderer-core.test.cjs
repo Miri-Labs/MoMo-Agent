@@ -737,4 +737,59 @@ test('NB2: multi-message assistant turns preserve per-part messageID, messageSta
   assert.ok(chatCSS.includes('.assistant-bubble-wrap.has-pill-composer {'));
   assert.ok(chatCSS.includes('.assistant .prose.has-pill-composer { width: 100%; }'));
 });
+
+test('focusNotification arms guarded message entry scroll on iOS and Android chat.js', () => {
+  const vm = require('node:vm');
+  function extractFunction(src, name) {
+    const start = src.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `missing function ${name}`);
+    let i = src.indexOf('{', start);
+    assert.ok(i >= 0, `missing body for ${name}`);
+    let depth = 0;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    throw new Error(`unterminated function ${name}`);
+  }
+  const files = [
+    path.join(web, 'chat.js'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js')
+  ];
+  for (const filePath of files) {
+    const src = fs.readFileSync(filePath, 'utf8');
+    const guardedCalls = [];
+    const immediateScrolls = [];
+    const harness = vm.createContext({
+      focusedRequest: null,
+      openingChat: true,
+      pin: { pinned: true, top: 0 },
+      scrollY: 0,
+      messageAnchor: id => (id === 'msg-1778' ? { getBoundingClientRect: () => ({ top: 1200 }) } : null),
+      cancelScrollIntent: () => {},
+      armEntryGuard: (kind, id) => { guardedCalls.push({ kind, id }); },
+      internalScrollTo: top => { immediateScrolls.push(top); },
+      maximumScrollTop: () => 2000,
+      headerInset: () => 60,
+      scheduleReadingPosition: () => {}
+    });
+    const snippet = [
+      extractFunction(src, 'showMessage'),
+      extractFunction(src, 'focusNotification'),
+      '({ focusNotification, getState: () => ({ focusedRequest, openingChat }) })'
+    ].join('\n');
+    const api = vm.runInContext(snippet, harness, { filename: path.basename(filePath) });
+    api.focusNotification({ requestID: 'req-1778', messageID: 'msg-1778' });
+    assert.equal(api.getState().focusedRequest, 'req-1778', `${filePath}: focusedRequest must record handled requestID`);
+    assert.equal(api.getState().openingChat, false, `${filePath}: focusNotification must clear openingChat`);
+    assert.deepEqual(guardedCalls, [{ kind: 'message', id: 'msg-1778' }],
+      `${filePath}: focusNotification must use guardEntry=true (armEntryGuard) so cold/late WebKit layout and native scrollView sync never clamp the new message off-screen`);
+    assert.equal(immediateScrolls.length, 0,
+      `${filePath}: focusNotification must delegate scroll placement to armEntryGuard instead of one-shot unguarded internalScrollTo`);
+  }
+});
 console.log(`${passed} renderer core tests passed`);
