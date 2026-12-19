@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -1366,6 +1367,68 @@ public final class RemoteTaskStore {
             if let item = message.attachments?.first(where: { $0.id == id }) { return item }
         }
         return cachedWorkAttachments[id]
+    }
+
+    public func resolveAttachment(_ attachment: AgentAttachment) async throws -> AgentAttachment {
+        guard attachment.needsRemotePayload, let digest = attachment.assetSHA256 else {
+            return attachment
+        }
+        guard digest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw AgentClientError.invalidInput
+        }
+        if let cached = await Self.readCachedAttachment(sha256: digest) {
+            return attachment.withResolvedPayload(cached)
+        }
+        let client = self.client
+        let fetched = try await request {
+            try await client.conversationAttachment(sha256: digest)
+        }
+        guard Self.sha256Hex(fetched) == digest else {
+            throw AgentClientError.invalidResponse
+        }
+        await Self.writeCachedAttachment(fetched, sha256: digest)
+        return attachment.withResolvedPayload(fetched)
+    }
+
+    private nonisolated static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func attachmentCacheDirectory() -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return caches
+            .appendingPathComponent("MoMoAgent", isDirectory: true)
+            .appendingPathComponent("conversation-attachments-v1", isDirectory: true)
+    }
+
+    private nonisolated static func readCachedAttachment(sha256: String) async -> Data? {
+        await Task.detached(priority: .utility) {
+            guard let dir = attachmentCacheDirectory() else { return nil }
+            let file = dir.appendingPathComponent(sha256, isDirectory: false)
+            guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                  !data.isEmpty,
+                  data.count <= AgentClient.maxAttachmentDownloadBytes,
+                  sha256Hex(data) == sha256 else {
+                try? FileManager.default.removeItem(at: file)
+                return nil
+            }
+            return data
+        }.value
+    }
+
+    private nonisolated static func writeCachedAttachment(_ data: Data, sha256: String) async {
+        await Task.detached(priority: .utility) {
+            guard let dir = attachmentCacheDirectory() else { return }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var mutableDir = dir
+            try? mutableDir.setResourceValues(values)
+            let file = dir.appendingPathComponent(sha256, isDirectory: false)
+            try? data.write(to: file, options: .atomic)
+        }.value
     }
 
     @discardableResult public func enqueue() throws -> UUID {

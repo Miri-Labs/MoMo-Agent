@@ -1484,7 +1484,10 @@ private struct AgentTaskDetailView: View {
             }
         }
         .phonePageSurface()
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .clientAttachmentPreviewPresenter($previewAttachment) { item in
+            guard let store else { return item }
+            return try await store.resolveAttachment(item)
+        }
         .task(id: initialWork.id) {
             await fetchDetail()
             while !Task.isCancelled {

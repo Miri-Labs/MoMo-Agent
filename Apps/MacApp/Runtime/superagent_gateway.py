@@ -668,6 +668,7 @@ class SuperAgentGateway:
         self.manage_dsh = manage_dsh
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self._conversation_db_path = self.data / "runtime/conversation.sqlite"
+        self.attachment_assets = self.data / "runtime/conversation-assets"
         self.store = ProductStore(self._conversation_db_path, connection)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
         default_push_url = None
@@ -5982,6 +5983,7 @@ class SuperAgentGateway:
             raise ValueError("Invalid attachments")
         seen = set()
         total_text = 0
+        total_image = 0
         result = []
         for item in raw:
             if not isinstance(item, dict):
@@ -6028,7 +6030,8 @@ class SuperAgentGateway:
                 if media_type not in ("image/jpeg", "image/png") or not isinstance(data, str) or item.get("text") is not None:
                     raise ValueError("Invalid image attachment")
                 decoded = base64.b64decode(data, validate=True)
-                if not decoded or len(decoded) > 1_048_576:
+                total_image += len(decoded)
+                if not decoded or len(decoded) > 4 * 1_048_576 or total_image > 5 * 1_048_576:
                     raise ValueError("Image attachment too large")
                 normalized["data"] = data
             else:
@@ -7045,6 +7048,29 @@ class SuperAgentGateway:
                         },
                         "latest_seq": self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0],
                     }
+                )
+            if request.method == "GET" and suffix.startswith("/attachments/"):
+                if request.query:
+                    raise ValueError("Invalid attachment query")
+                digest = suffix[len("/attachments/") :]
+                if not re.fullmatch(r"[a-f0-9]{64}", digest):
+                    raise ValueError("Invalid attachment digest")
+                assets_root = self.attachment_assets.resolve()
+                candidate = self.attachment_assets / digest
+                if not candidate.exists() or candidate.is_symlink():
+                    raise web.HTTPNotFound()
+                resolved = candidate.resolve()
+                if resolved.parent != assets_root or not resolved.is_file():
+                    raise web.HTTPNotFound()
+                if resolved.stat().st_size > 20 * 1024 * 1024:
+                    raise web.HTTPNotFound()
+                return web.FileResponse(
+                    resolved,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "X-Content-Type-Options": "nosniff",
+                        "Cache-Control": "private, max-age=31536000, immutable",
+                    },
                 )
             if request.method == "GET" and suffix in ("/messages", "/events"):
                 if set(request.query) - {"after", "before", "limit"} or ("after" in request.query and "before" in request.query):
@@ -8306,6 +8332,7 @@ class SuperAgentGateway:
         if delivery_cwd is not None:
             return collect_deliverable_attachments(
                 text, allowed_roots=[workspace_root], source_key=source_key,
+                asset_directory=self.attachment_assets,
                 delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
             )
         allowed_roots = [workspace_root, work_root]
@@ -8349,6 +8376,7 @@ class SuperAgentGateway:
             allowed_roots=allowed_roots,
             extra_dirs=extra_dirs,
             source_key=source_key,
+            asset_directory=self.attachment_assets,
             delivery_errors=delivery_errors,
         )
 

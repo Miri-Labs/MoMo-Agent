@@ -269,6 +269,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         default:
             if path.hasPrefix("/momo/v1/scheduled-tasks/") { return "scheduled-tasks-action" }
             if path.hasPrefix("/momo/v1/briefing/reading/image/") { return "interest-reading-image" }
+            if path.hasPrefix("/momo/v1/conversation/attachments/") { return "conversation-attachment" }
             if path.hasPrefix("/desktop/") {
                 return ["frame", "frames", "status"].contains(url?.lastPathComponent ?? "") ? "desktop-" + (url?.lastPathComponent ?? "") : "desktop-control"
             }

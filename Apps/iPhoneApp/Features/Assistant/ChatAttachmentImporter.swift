@@ -108,7 +108,7 @@ enum ChatAttachmentImporter {
     }
 
     nonisolated private static func attachment(_ encoded: Data, previewSource: CGImageSource, name: String) throws -> AgentAttachment {
-        guard encoded.count <= 1_048_576 else { throw ChatAttachmentImportError.imageTooLarge }
+        guard encoded.count <= AgentAttachment.maxUploadImageBytes else { throw ChatAttachmentImportError.imageTooLarge }
         return AgentAttachment(name: name, kind: .image, mediaType: "image/jpeg", byteCount: encoded.count,
             data: encoded, preview: try jpeg(previewSource, maximumPixels: 160, quality: 0.6))
     }

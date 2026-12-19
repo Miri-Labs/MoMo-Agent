@@ -222,6 +222,67 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         catch AgentClientError.responseTooLarge { }
     }
 
+    func testConversationAttachmentDownloadSupportsUpTo20MiBAndValidatesDigest() async throws {
+        let digest = String(repeating: "a", count: 64)
+        let tenMiB = Data(repeating: 0x42, count: 10 * 1024 * 1024)
+        let okTransport = ByteStub(status: 200, chunks: [tenMiB], contentType: "application/octet-stream")
+        let fetched = try await client(transport: okTransport).conversationAttachment(sha256: digest)
+        XCTAssertEqual(fetched.count, tenMiB.count)
+        let recorded = await okTransport.request
+        XCTAssertEqual(recorded?.url?.path, "/momo/v1/conversation/attachments/\(digest)")
+
+        let oversizeTransport = ByteStub(status: 200, chunks: [Data(repeating: 0x42, count: 20 * 1024 * 1024 + 1)],
+                                         contentType: "application/octet-stream")
+        do {
+            _ = try await client(transport: oversizeTransport).conversationAttachment(sha256: digest)
+            XCTFail("Expected 20 MiB download limit")
+        } catch AgentClientError.responseTooLarge { }
+
+        do {
+            _ = try await client(transport: okTransport).conversationAttachment(sha256: "../etc/passwd")
+            XCTFail("Expected invalid digest rejection")
+        } catch AgentClientError.invalidInput { }
+    }
+
+    func testAgentAttachmentValidationAndRemotePayloadResolution() throws {
+        let twoMiB = Data(repeating: 1, count: 2 * 1024 * 1024)
+        let fourMiB = Data(repeating: 2, count: 4 * 1024 * 1024)
+        let threeMiB = Data(repeating: 3, count: 3 * 1024 * 1024)
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "dream.png", kind: .image, mediaType: "image/png", byteCount: twoMiB.count, data: twoMiB)
+        ]))
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "max.png", kind: .image, mediaType: "image/png", byteCount: fourMiB.count, data: fourMiB)
+        ]))
+        XCTAssertThrowsError(try AgentAttachment.validate([
+            AgentAttachment(name: "oversize.png", kind: .image, mediaType: "image/png",
+                            byteCount: 4 * 1024 * 1024 + 1, data: Data(repeating: 4, count: 4 * 1024 * 1024 + 1))
+        ]))
+        XCTAssertThrowsError(try AgentAttachment.validate([
+            AgentAttachment(name: "a.png", kind: .image, mediaType: "image/png", byteCount: threeMiB.count, data: threeMiB),
+            AgentAttachment(name: "b.png", kind: .image, mediaType: "image/png", byteCount: threeMiB.count, data: threeMiB),
+        ]))
+
+        let digest = String(repeating: "f", count: 64)
+        let json = """
+        {"id":"11111111-1111-1111-1111-111111111111","name":"dream.png","kind":"image","media_type":"image/png","byte_count":5242880,"asset_sha256":"\(digest)"}
+        """
+        let decoded = try JSONDecoder().decode(AgentAttachment.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.assetSHA256, digest)
+        XCTAssertTrue(decoded.needsRemotePayload)
+        let resolvedImage = decoded.withResolvedPayload(Data([0x89, 0x50, 0x4E, 0x47]))
+        XCTAssertFalse(resolvedImage.needsRemotePayload)
+        XCTAssertEqual(resolvedImage.data, Data([0x89, 0x50, 0x4E, 0x47]))
+
+        let htmlMeta = AgentAttachment(name: "report.html", kind: .document, mediaType: "text/html",
+                                       byteCount: 24, assetSHA256: digest)
+        XCTAssertTrue(htmlMeta.needsRemotePayload)
+        let resolvedHTML = htmlMeta.withResolvedPayload(Data("<html><body>ok</body></html>".utf8))
+        XCTAssertFalse(resolvedHTML.needsRemotePayload)
+        XCTAssertEqual(resolvedHTML.text, "<html><body>ok</body></html>")
+        XCTAssertNil(resolvedHTML.data)
+    }
+
     func testPrivateTransportNeverFallsBackForTasksSyncOrSSE() async throws {
         APIStub.state.reset(status: 200, body: "{}")
         let configuration = URLSessionConfiguration.ephemeral

@@ -185,8 +185,8 @@ private actor RelaySessionPool {
         var idleDeadline: Task<Void, Never>?
 
         init() {
-            // 256 * 32 KiB = 8 MiB matches AgentClient's response cap.
-            (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
+            // 768 * 32 KiB = 24 MiB covers 20 MiB raw attachment downloads with headroom above 8 MiB RPCs.
+            (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(768))
         }
     }
 

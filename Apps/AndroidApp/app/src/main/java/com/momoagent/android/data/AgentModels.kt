@@ -50,6 +50,7 @@ data class AgentAttachment(
     val text: String? = null,
     val preview: String? = null,
     val recording: RecordingReference? = null,
+    @SerialName("asset_sha256") val assetSha256: String? = null,
 )
 
 @Serializable

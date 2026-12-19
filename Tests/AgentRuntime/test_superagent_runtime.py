@@ -3287,7 +3287,11 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", latest_assistant["attachments"][0]["text"])
                 self.assertEqual(latest_assistant["attachments"][1]["media_type"], "text/markdown")
 
-                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (3 * 1024 * 1024 + 1))
+                dream_png = b"\x89PNG\r\n\x1a\n" + (b"d" * (1_800_000 - 8))
+                poster_png = b"\x89PNG\r\n\x1a\n" + (b"p" * (5 * 1024 * 1024 - 8))
+                (deliverable_dir / "dream.png").write_bytes(dream_png)
+                (deliverable_dir / "poster.png").write_bytes(poster_png)
+                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (20 * 1024 * 1024 + 1))
                 (deliverable_dir / "notes.pdf").write_bytes(b"%PDF-1.7")
                 async with client.post(
                     "/momo/internal/superagent/outbound",
@@ -3297,16 +3301,54 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         "kind": "reply",
                         "channel": {"source": "momo", "id": seg_poll_1["events"][0]["thread_id"]},
                         "ticket_id": "tkt_startup123456",
-                        "text": "附件：[下载](notes.pdf)\n附件：[下载](clip.mp4)",
+                        "text": "附件：[下载](notes.pdf)\n附件：[下载](dream.png)\n附件：[下载](poster.png)\n附件：[下载](clip.mp4)",
                     },
                 ) as reply:
                     self.assertEqual(reply.status, 200)
                 messages = await (await client.get("/momo/v1/conversation/messages", headers=auth)).json()
                 delivery = messages['data'][-1]
-                self.assertIn('单文件超过 3 MiB', delivery['content'])
+                self.assertIn('单文件超过 20 MiB', delivery['content'])
                 self.assertIn('clip.mp4', delivery['content'])
                 self.assertNotIn('附件：[下载]', delivery['content'])
-                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf'])
+                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf', 'dream.png', 'poster.png'])
+                self.assertIn('data', delivery['attachments'][1])
+                poster_att = delivery['attachments'][2]
+                self.assertNotIn('data', poster_att)
+                poster_sha = poster_att['asset_sha256']
+                async with client.get(f"/momo/v1/conversation/attachments/{poster_sha}", headers=auth) as raw_resp:
+                    self.assertEqual(raw_resp.status, 200)
+                    self.assertEqual(raw_resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(await raw_resp.read(), poster_png)
+                async with client.get("/momo/v1/conversation/attachments/not-a-digest", headers=auth) as bad_resp:
+                    self.assertEqual(bad_resp.status, 400)
+                async with client.get(f"/momo/v1/conversation/attachments/{'0' * 64}", headers=auth) as miss_resp:
+                    self.assertEqual(miss_resp.status, 404)
+                from rtc_transport import permitted_route
+                self.assertIsNotNone(permitted_route("GET", f"/momo/v1/conversation/attachments/{poster_sha}"))
+                self.assertIsNone(permitted_route("GET", "/momo/v1/conversation/attachments/../etc/passwd"))
+
+                # User-uploaded image validation allows up to 4 MiB single image and 5 MiB total.
+                import base64 as _b64
+                ok_img = _b64.b64encode(b"i" * (2 * 1024 * 1024)).decode("ascii")
+                validated = gateway._validate_attachments([
+                    {"id": "11111111-1111-1111-1111-111111111111", "name": "photo.png", "kind": "image",
+                     "media_type": "image/png", "byte_count": 2 * 1024 * 1024, "data": ok_img}
+                ])
+                self.assertEqual(len(validated), 1)
+                too_large_img = _b64.b64encode(b"j" * (4 * 1024 * 1024 + 1)).decode("ascii")
+                with self.assertRaises(ValueError):
+                    gateway._validate_attachments([
+                        {"id": "22222222-2222-2222-2222-222222222222", "name": "huge.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 4 * 1024 * 1024 + 1, "data": too_large_img}
+                    ])
+                three_mib = _b64.b64encode(b"k" * (3 * 1024 * 1024)).decode("ascii")
+                with self.assertRaises(ValueError):
+                    gateway._validate_attachments([
+                        {"id": "33333333-3333-3333-3333-333333333333", "name": "a.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 3 * 1024 * 1024, "data": three_mib},
+                        {"id": "44444444-4444-4444-4444-444444444444", "name": "b.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 3 * 1024 * 1024, "data": three_mib},
+                    ])
 
                 (deliverable_dir / "notes.pdf").write_bytes(b'%PDF-1.7 replaced')
                 startup_detail = await (

@@ -2009,7 +2009,10 @@ struct DesktopChat: View {
                 await model.loadContextIfStale(maxAge: 15)
             }
         }
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .clientAttachmentPreviewPresenter($previewAttachment) { item in
+            guard let store = model.taskStore else { return item }
+            return try await store.resolveAttachment(item)
+        }
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }

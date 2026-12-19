@@ -1038,8 +1038,8 @@ private fun Banner(
 @Composable
 private fun AttachmentPreviewDialog(item: AgentAttachment, onClose: () -> Unit) {
     val palette = LocalMoMoPalette.current
-    val image = remember(item.preview) {
-        item.preview?.let { value ->
+    val image = remember(item.data, item.preview) {
+        (item.data ?: item.preview)?.let { value ->
             runCatching {
                 val bytes = Base64.decode(value, Base64.NO_WRAP)
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -1086,7 +1086,7 @@ private fun imageAttachment(context: Context, uri: Uri): AgentAttachment {
     if (mime !in setOf("image/jpeg", "image/png")) throw IllegalArgumentException("unsupported image")
     val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
         ?: throw IllegalArgumentException("cannot read image")
-    if (bytes.isEmpty() || bytes.size > 1_048_576) throw IllegalArgumentException("image too large")
+    if (bytes.isEmpty() || bytes.size > 4 * 1_048_576) throw IllegalArgumentException("image too large")
     val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         ?: throw IllegalArgumentException("cannot decode image")
     val preview = previewJpeg(bitmap) ?: throw IllegalArgumentException("cannot preview image")

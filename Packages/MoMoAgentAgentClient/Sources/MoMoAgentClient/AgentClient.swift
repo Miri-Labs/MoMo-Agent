@@ -191,9 +191,23 @@ public struct AgentClient: Sendable {
         _ = try await request(path: ["v1", "runs", runID, "stop"], method: "POST", body: Data("{}".utf8))
     }
 
+    public static let maxAttachmentDownloadBytes = 20 * 1024 * 1024
+
+    public func conversationAttachment(sha256: String, timeout: TimeInterval = 90) async throws -> Data {
+        guard sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw AgentClientError.invalidInput
+        }
+        return try await request(
+            path: ["momo", "v1", "conversation", "attachments", sha256],
+            timeout: timeout,
+            maxResponseBytes: Self.maxAttachmentDownloadBytes
+        )
+    }
+
     func request(
         path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
-        query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:]
+        query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:],
+        maxResponseBytes: Int = 8 * 1024 * 1024
     ) async throws -> Data {
         let activeRoute = endpoint.route
         var request = try makeRequest(baseURL: activeRoute.baseURL, path: path, method: method, body: body, operationID: operationID, query: query)
@@ -208,7 +222,7 @@ public struct AgentClient: Sendable {
             var received = Data()
             for try await chunk in stream.chunks {
                 try Task.checkCancellation()
-                guard received.count + chunk.count <= 8 * 1024 * 1024 else { throw AgentClientError.responseTooLarge }
+                guard received.count + chunk.count <= maxResponseBytes else { throw AgentClientError.responseTooLarge }
                 received.append(chunk)
             }
             data = received; status = stream.status; retryAfter = stream.retryAfter
@@ -217,6 +231,7 @@ public struct AgentClient: Sendable {
             defer { _ = managedSession }
             let result = try await session.data(for: request, delegate: NoRedirects.shared)
             guard let response = result.1 as? HTTPURLResponse else { throw AgentClientError.invalidResponse }
+            guard result.0.count <= maxResponseBytes else { throw AgentClientError.responseTooLarge }
             data = result.0; status = response.statusCode; retryAfter = response.value(forHTTPHeaderField: "Retry-After")
         }
         guard (200..<300).contains(status) else {

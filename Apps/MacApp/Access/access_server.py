@@ -232,7 +232,7 @@ class AccessService:
             if has_body:
                 request[UPLOAD_STAGE] = 'mac-response'
             resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
-            for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At'):
+            for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At', 'X-Content-Type-Options'):
                 if fwd in response.headers:
                     resp_headers[fwd] = response.headers[fwd]
             outgoing = web.Response(status=response.status, body=data, content_type=response.content_type,
@@ -485,6 +485,7 @@ def public_application(service):
             request.path in routes
             or request.path.startswith('/momo/v1/briefing/reading/image/')
             or request.path.startswith('/momo/v1/scheduled-tasks/')
+            or request.path.startswith('/momo/v1/conversation/attachments/')
         )
         if logged_route and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key] = attempt
