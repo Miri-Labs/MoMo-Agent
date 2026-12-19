@@ -359,4 +359,70 @@ class ContextTests(unittest.TestCase):
         self.assertIn('citation_url', full['spans'][0])
         self.assertNotIn('citation_url', compact['spans'][0])
 
+    def test_list_sources_replaces_stale_skeleton_cache_and_handles_summary_extract(self):
+        import context_store
+
+        lib_id = str(uuid.uuid4())
+        sess_id = str(uuid.uuid4())
+        base_payload = dict(
+            library_id=lib_id,
+            session_id=sess_id,
+            device_id=str(uuid.uuid4()),
+            generation=0,
+            version=1,
+            deleted=False,
+            recorded_at=1796000000,
+            spans=[dict(id=str(uuid.uuid4()), recorded_at=1796000000, text='初始录音文本' * 20, timezone_offset=28800)],
+        )
+        base_payload['text_sha256'] = digest(base_payload['spans'][0]['text'])
+        self.store.sync_source(base_payload)
+
+        # Insert one valid done summary and one malformed-JSON done summary to verify SQLite extraction safety.
+        good_id = str(uuid.uuid4())
+        bad_id = str(uuid.uuid4())
+        good_fp = digest('summary-good')
+        bad_fp = digest('summary-bad')
+        self.store.db.execute(
+            "INSERT INTO recording_summaries(id,fingerprint,input,state,parts,result,finished) VALUES(?,?,?,'done','[]',?,?)",
+            (good_id, good_fp, json.dumps({'library_id': lib_id, 'window_id': '1796000000-28800', 'text': 'X' * 4000}), '整理好的摘要', 1796000100.0),
+        )
+        self.store.db.execute(
+            "INSERT INTO recording_summaries(id,fingerprint,input,state,parts,result,finished) VALUES(?,?,?,'done','[]',?,?)",
+            (bad_id, bad_fp, '{not-valid-json', '损坏输入摘要', 1796000101.0),
+        )
+        self.store.db.commit()
+
+        self.store.list_sources(limit=50)
+        db_id = self.store._db_id
+        self.assertIsNotNone(db_id)
+
+        def _count_db_skeletons():
+            return sum(1 for k in context_store._SOURCE_SKELETON_CACHE if k[:3] == db_id)
+
+        initial_count = _count_db_skeletons()
+        self.assertEqual(2, initial_count)
+
+        # Repeatedly update the same live recording source; cache must replace in-place rather than grow unboundedly.
+        for version in range(2, 12):
+            updated = copy.deepcopy(base_payload)
+            updated['version'] = version
+            updated['spans'].append(
+                dict(id=str(uuid.uuid4()), recorded_at=1796000000 + version * 10, text=f'第{version}句新增转写', timezone_offset=28800)
+            )
+            updated['text_sha256'] = digest('\n'.join(s['text'] for s in updated['spans']))
+            self.store.sync_source(updated)
+            listing = self.store.list_sources(limit=50)
+            self.assertEqual(2, len(listing['items']))
+
+        self.assertEqual(
+            initial_count,
+            _count_db_skeletons(),
+            "Expected _SOURCE_SKELETON_CACHE to overwrite stale revisions per source instead of leaking old keys",
+        )
+
+        done_by_fp, done_by_window, _ = self.store._load_summary_index()
+        self.assertEqual('整理好的摘要', done_by_fp.get(good_fp))
+        self.assertEqual('损坏输入摘要', done_by_fp.get(bad_fp))
+        self.assertIn((1796000000, '整理好的摘要'), done_by_window.get(lib_id, []))
+
 if __name__=='__main__': unittest.main()

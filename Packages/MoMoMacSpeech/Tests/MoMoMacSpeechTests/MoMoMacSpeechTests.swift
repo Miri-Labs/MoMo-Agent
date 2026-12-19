@@ -337,6 +337,80 @@ final class MoMoMacSpeechTests: XCTestCase {
         XCTAssertEqual(loadCalls.withLock { $0 }, 2)
     }
 
+    func testUnloadAndIdleQuiescenceTriggerMallocPressureReliefAfterDroppingHandles() throws {
+        final class LockedState: @unchecked Sendable {
+            private let lock = NSLock()
+            var reliefCount = 0
+            var weakRunnerWasNilOnRelief: [Bool] = []
+            weak var trackedRunner: SileroVADRunner?
+
+            func track(_ runner: SileroVADRunner) {
+                lock.lock()
+                trackedRunner = runner
+                lock.unlock()
+            }
+
+            func recordRelief() {
+                lock.lock()
+                reliefCount += 1
+                weakRunnerWasNilOnRelief.append(trackedRunner == nil)
+                lock.unlock()
+            }
+
+            func snapshot() -> (count: Int, runnerNilFlags: [Bool]) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (reliefCount, weakRunnerWasNilOnRelief)
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-bundle-relief-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = LockedState()
+        let mgr = CoreMLBundleManager(
+            modelsRoot: tmpDir,
+            idleEvictionSeconds: 1800,
+            pressureReliefIdleSeconds: 60,
+            vadLoader: { url in SileroVADRunner(modelURL: url) },
+            memoryPressureReleaser: { state.recordRelief() }
+        )
+
+        // Unloading when nothing is loaded must not spuriously invoke pressure relief.
+        mgr.unloadHeavyModels()
+        mgr.invalidateMOSS()
+        mgr.unloadAll()
+        XCTAssertEqual(state.snapshot().count, 0)
+
+        // Load a VAD handle inside an inner scope so only `mgr` holds a strong reference.
+        do {
+            let runner = mgr.getVAD()
+            state.track(runner)
+        }
+        // Unloading must drop the handle BEFORE running `memoryPressureReleaser`.
+        mgr.unloadAll()
+        let afterUnload = state.snapshot()
+        XCTAssertEqual(afterUnload.count, 1)
+        XCTAssertEqual(afterUnload.runnerNilFlags, [true], "Evicted model handle must be released before malloc pressure relief runs")
+
+        // Repeated unload with nothing loaded is a no-op.
+        mgr.unloadAll()
+        XCTAssertEqual(state.snapshot().count, 1)
+
+        // Fresh usage followed by quiescent tick (> pressureReliefIdleSeconds) runs pressure relief once per burst.
+        _ = mgr.getVAD()
+        let now = Date()
+        mgr.evictIfIdle(now: now.addingTimeInterval(30))
+        XCTAssertEqual(state.snapshot().count, 1)
+        mgr.evictIfIdle(now: now.addingTimeInterval(65))
+        XCTAssertEqual(state.snapshot().count, 2)
+        // Subsequent idle ticks for the same burst must not repeat pressure relief.
+        mgr.evictIfIdle(now: now.addingTimeInterval(120))
+        XCTAssertEqual(state.snapshot().count, 2)
+    }
+
     private final class LockedLog: @unchecked Sendable {
         private let lock = NSLock()
         private var items: [String] = []
