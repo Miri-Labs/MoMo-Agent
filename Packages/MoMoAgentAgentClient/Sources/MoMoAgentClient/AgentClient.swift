@@ -105,13 +105,17 @@ public struct AgentClient: Sendable {
         return try JSONDecoder().decode(ModelQuotaSnapshot.self, from: data)
     }
 
-    public func uploadDiagnostics(_ payload: DiagnosticsUploadPayload) async throws -> DiagnosticsUploadResult {
+    public func uploadDiagnostics(
+        _ payload: DiagnosticsUploadPayload,
+        operationID: UUID = UUID()
+    ) async throws -> DiagnosticsUploadResult {
         let body = try JSONEncoder().encode(payload)
         let data = try await request(
             path: ["momo", "v1", "diagnostics", "upload"],
             method: "POST",
             body: body,
-            timeout: 45
+            operationID: operationID,
+            timeout: 60
         )
         return try JSONDecoder().decode(DiagnosticsUploadResult.self, from: data)
     }

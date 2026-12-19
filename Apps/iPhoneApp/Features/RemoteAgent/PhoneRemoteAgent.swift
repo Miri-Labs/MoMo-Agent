@@ -98,6 +98,63 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var lastKeyboardDiagUploadAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastKeyboardDiagSignature: String?
     @ObservationIgnored private var keyboardDiagUploadTask: Task<Void, Never>?
+    private(set) var pendingDiagnosticsUpload: PendingDiagnosticsUpload?
+    private(set) var lastCompletedDiagnosticsUpload: DiagnosticsUploadResult?
+    @ObservationIgnored private let diagnosticsUploadStore: PendingDiagnosticsUploadStore
+    @ObservationIgnored private lazy var diagnosticsUploadCoordinator: DualDiagnosticsUploadCoordinator = DualDiagnosticsUploadCoordinator(
+        store: diagnosticsUploadStore,
+        dependencies: .init(
+            canContactServer: { [weak self] in
+                self?.store?.canContactServer == true
+            },
+            isAuthenticationRequired: { [weak self] in
+                guard let self else { return false }
+                return self.connectionManager.state == .authenticationRequired || self.store?.canContactServer == false
+            },
+            permitsForegroundTransfers: { [weak self] in
+                guard let self else { return false }
+                return self.store != nil && self.connectionManager.permitsForegroundTransfers
+            },
+            permitsBackgroundDelivery: { [weak self] in
+                guard let self else { return false }
+                return self.store != nil && self.connectionManager.permitsBackgroundDelivery
+            },
+            hasBackgroundBudget: { [weak self] minimumSeconds in
+                self?.hasBackgroundBudget(minimumSeconds: minimumSeconds) ?? false
+            },
+            reconnect: { [weak self] in
+                await self?.reconnect()
+            },
+            refreshPayloadForRetry: { [weak self] original, flushedAutomatically in
+                guard let self else { return original }
+                return await self.refreshPayloadForRetry(original, flushedAutomatically: flushedAutomatically)
+            },
+            upload: { [weak self] uploadPayload, opID in
+                guard let store = self?.store else {
+                    throw URLError(.cannotConnectToHost)
+                }
+                return try await store.uploadDiagnostics(uploadPayload, operationID: opID)
+            },
+            onAuthenticationFailure: { [weak self] error in
+                self?.store?.recordConnectionFailure(error)
+            },
+            onQueuedForBackgroundDelivery: { [weak self] in
+                self?.contextDelivery.request()
+            },
+            onStateChanged: { [weak self] pending, lastCompleted in
+                guard let self else { return }
+                self.pendingDiagnosticsUpload = pending
+                self.lastCompletedDiagnosticsUpload = lastCompleted
+            }
+        )
+    )
+    var activePendingDiagnosticsUpload: PendingDiagnosticsUpload? {
+        guard let pending = pendingDiagnosticsUpload, !pending.isExpired() else { return nil }
+        return pending
+    }
+    var hasPendingDiagnosticsUpload: Bool {
+        activePendingDiagnosticsUpload != nil
+    }
     @ObservationIgnored private(set) lazy var connectionManager: PhoneMacConnectionManager = PhoneMacConnectionManager(
         canProbe: { [weak self] manual in
             guard let self, let store = self.store, self.desktopClient != nil, !self.pairingInProgress else { return false }
@@ -135,6 +192,7 @@ final class PhoneRemoteAgent {
                 || self.context?.needsDelivery == true
                 || self.context?.needsIllustrationRefresh == true
                 || self.interestReading.hasPendingMutations
+                || self.hasPendingDiagnosticsUpload
         }, deliver: { [weak self] in
             guard let self, let context = self.context else { throw CancellationError() }
             if self.connection?.network == "tailscale" {
@@ -167,6 +225,7 @@ final class PhoneRemoteAgent {
                 throw error
             }
             await self.piggybackSituationalContextAfterDelivery()
+            await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)
         }, prepare: { [weak self] in
             guard let self else { return }
             if self.connection?.network == "tailscale" {
@@ -178,6 +237,7 @@ final class PhoneRemoteAgent {
             self.onAudioRelayCancel?()
             self.context?.cancelSynchronization()
             self.lifeIllustrations.cancelSynchronization()
+            self.diagnosticsUploadCoordinator.cancelBackgroundFlush()
         },
         schedule: { [weak self] pending in
             guard let self else { return }
@@ -187,6 +247,7 @@ final class PhoneRemoteAgent {
                 || self.context?.hasUnfinishedIllustrationDownload == true
                 || self.lifeIllustrations.settings.pendingCount > 0
                 || self.interestReading.hasPendingMutations
+                || self.hasPendingDiagnosticsUpload
             PhoneContextDeliveryScheduler.schedule(pending: pending, minimumDelay: urgent ? 5 * 60 : 15 * 60)
         })
     @ObservationIgnored private lazy var replyContinuation = PhoneReplyContinuation(
@@ -200,6 +261,7 @@ final class PhoneRemoteAgent {
     init(directory: URL, archive: ArchiveStore, deviceID: UUID) throws {
         self.archive = archive; self.deviceID = deviceID
         self.directory = directory
+        self.diagnosticsUploadStore = PendingDiagnosticsUploadStore(directory: directory)
         lifeIllustrations = LifeIllustrationStore(directory: directory.appendingPathComponent("life-illustrations"))
         interestReading = InterestReadingStore(directory: directory.appendingPathComponent("interest-reading"))
         tailnet = EmbeddedTailnet(directory: directory.appendingPathComponent("tailscale"), device: "phone")
@@ -207,6 +269,8 @@ final class PhoneRemoteAgent {
         let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: protection)
         try? FileManager.default.setAttributes(protection, ofItemAtPath: directory.path)
+        pendingDiagnosticsUpload = diagnosticsUploadStore.loadPending()
+        lastCompletedDiagnosticsUpload = diagnosticsUploadStore.loadLastCompleted()
         let vpCacheURL = directory.appendingPathComponent("voiceprints-cache.json")
         if let rawCache = try? Data(contentsOf: vpCacheURL),
            let decoded = try? JSONDecoder().decode([VoiceprintProfile].self, from: rawCache) {
@@ -1039,6 +1103,11 @@ final class PhoneRemoteAgent {
         }
         refreshAncillaryConnectedContent()
         uploadKeyboardDiagnosticsIfNeeded()
+        if hasPendingDiagnosticsUpload {
+            Task { @MainActor [weak self] in
+                await self?.flushPendingDiagnosticsUploadIfNeeded()
+            }
+        }
         // Pre-warm the compact voiceprint roster silently in the background so opening the
         // speaker picker renders immediately with zero blank loading spinner.
         Task { [weak self] in
@@ -1139,6 +1208,11 @@ final class PhoneRemoteAgent {
         refreshChatContent()
         refreshAncillaryConnectedContent()
         uploadKeyboardDiagnosticsIfNeeded()
+        if hasPendingDiagnosticsUpload {
+            Task { @MainActor [weak self] in
+                await self?.flushPendingDiagnosticsUploadIfNeeded()
+            }
+        }
     }
 
     private func hasBackgroundBudget(minimumSeconds: TimeInterval) -> Bool {
@@ -1306,7 +1380,68 @@ final class PhoneRemoteAgent {
         }
     }
 
-    private nonisolated static func hardwareModelIdentifier() -> String {
+    var diagnosticsNetworkMode: String {
+        guard let connection else { return "unpaired" }
+        return connection.network ?? "direct"
+    }
+
+    func diagnosticsLinkMetadata() -> [String: String] {
+        var meta: [String: String] = [
+            "connection_state": connectionManager.state.label,
+            "network_mode": diagnosticsNetworkMode,
+            "tailnet_state": tailnet.state,
+        ]
+        if let warning = tailnet.controlPlaneWarning, !warning.isEmpty {
+            meta["tailnet_warning"] = String(warning.prefix(160))
+        }
+        return meta
+    }
+
+    func submitDualDiagnosticsUpload(
+        payload: DiagnosticsUploadPayload,
+        operationID: UUID = UUID(),
+        preservingCreatedAt existingCreatedAt: Date? = nil,
+        priorAttempts: Int = 0
+    ) async throws -> DualDiagnosticsUploadOutcome {
+        try await diagnosticsUploadCoordinator.submit(
+            payload: payload,
+            operationID: operationID,
+            preservingCreatedAt: existingCreatedAt,
+            priorAttempts: priorAttempts
+        )
+    }
+
+    func retryPendingDiagnosticsUpload() async throws -> DualDiagnosticsUploadOutcome? {
+        try await diagnosticsUploadCoordinator.retryPending()
+    }
+
+    func cancelPendingDiagnosticsUpload() {
+        diagnosticsUploadCoordinator.cancelPending()
+    }
+
+    func flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: Bool = false) async {
+        await diagnosticsUploadCoordinator.flushPendingIfNeeded(allowBackgroundDelivery: allowBackgroundDelivery)
+    }
+
+    private func refreshPayloadForRetry(
+        _ original: DiagnosticsUploadPayload,
+        flushedAutomatically: Bool
+    ) async -> DiagnosticsUploadPayload {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        var extraDiag = diagnosticsLinkMetadata()
+        extraDiag["reconnected_at"] = iso.string(from: Date())
+        extraDiag["flushed_on_reconnect"] = flushedAutomatically ? "true" : "false"
+        var extraLogs: [String: String] = [:]
+        if let timingData = await tailnet.diagnostics.snapshotJSONData(maxBytes: 128 * 1024),
+           let timingText = String(data: timingData, encoding: .utf8),
+           !timingText.isEmpty {
+            extraLogs["ios-network-timing.json"] = timingText
+        }
+        return original.withMergedContext(extraDiagnostics: extraDiag, extraLogs: extraLogs)
+    }
+
+    nonisolated static func hardwareModelIdentifier() -> String {
         var systemInfo = utsname()
         uname(&systemInfo)
         return withUnsafePointer(to: &systemInfo.machine) {
@@ -1372,6 +1507,7 @@ final class PhoneRemoteAgent {
                 || context?.needsDelivery == true
                 || context?.needsIllustrationRefresh == true
                 || interestReading.hasPendingMutations
+                || hasPendingDiagnosticsUpload
             if pending {
                 PhoneContextDeliveryScheduler.schedule(pending: true, minimumDelay: 5 * 60)
             }

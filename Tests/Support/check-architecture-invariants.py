@@ -5358,6 +5358,17 @@ def main() -> int:
             for violation in _find_unscoped_access_denied_violations(text, rel_path):
                 FAILURES.append(f"Cross-runtime access_denied status guard: {violation}")
 
+    # 55. Diagnostics upload lane isolation & direct network_mode honesty (PR #407)
+    phone_settings_swift = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
+    tailnet_transport_swift = read("Apps/ClientUI/Network/EmbeddedTailnetTransport.swift")
+    check(
+        'path == "/momo/v1/diagnostics/upload"' in tailnet_transport_swift
+        and '(path == "/momo/v1/conversation/messages" || path == "/momo/v1/diagnostics/upload")' not in tailnet_transport_swift
+        and 'connection?.network ?? "unpaired"' not in phone_remote
+        and 'connection?.network ?? "unpaired"' not in phone_settings_swift,
+        "Diagnostics upload invariants: route /momo/v1/diagnostics/upload unconditionally to .attachments and never report paired direct connections as 'unpaired'",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

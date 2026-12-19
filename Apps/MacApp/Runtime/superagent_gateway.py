@@ -743,6 +743,8 @@ class SuperAgentGateway:
         self._pending_transcript_event = asyncio.Event()
         self._stopping = False
         self._quota_cache = QuotaCache()
+        self._diagnostics_upload_cache: dict[str, tuple[float, dict]] = {}
+        self._diagnostics_upload_inflight: dict[str, asyncio.Task] = {}
         self.scheduled_tasks = scheduled_tasks_mod.ScheduledTaskStore(self.data)
         self.computer = SuperAgentComputer(self.data, self._computer_ticket)
         self.pim = ApplePIM(self.data)
@@ -4691,12 +4693,15 @@ class SuperAgentGateway:
             "decisions": decisions,
         }
 
+    class _RequestPayloadTooLargeError(ValueError):
+        pass
+
     async def _read_optional_json_body(self, request: web.Request, *, max_bytes: int = 262_144) -> dict:
         raw = await request.read()
         if not raw:
             return {}
         if len(raw) > max_bytes:
-            raise ValueError("Payload too large")
+            raise self._RequestPayloadTooLargeError("Payload too large")
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError("JSON object required")
@@ -4706,13 +4711,22 @@ class SuperAgentGateway:
         if refused := self._check_bearer(request):
             return refused
         try:
-            body = await self._read_optional_json_body(request)
-        except (ValueError, UnicodeDecodeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            body = await self._read_optional_json_body(request, max_bytes=512 * 1024)
+        except self._RequestPayloadTooLargeError:
+            return web.json_response(
+                {"error": {"code": "payload_too_large", "message": "诊断日志请求体过大，请稍后重试。"}},
+                status=413,
+            )
+        except (ValueError, UnicodeDecodeError):
+            return web.json_response(
+                {"error": {"code": "invalid_request", "message": "诊断请求格式无效，请稍后重试。"}},
+                status=400,
+            )
         client_context = {
             k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
         }
         client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        client_logs = body.get("client_logs") if isinstance(body.get("client_logs"), dict) else None
         gw_state = self._diagnostics_gateway_state()
         try:
             result = await asyncio.to_thread(
@@ -4721,6 +4735,7 @@ class SuperAgentGateway:
                 gateway_state=gw_state,
                 client_context=client_context,
                 client_diagnostics=client_diag,
+                client_logs=client_logs,
                 repo_root=REPOSITORY,
             )
             return web.json_response(result)
@@ -4731,42 +4746,106 @@ class SuperAgentGateway:
                 status=500,
             )
 
+    _DIAGNOSTICS_IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+    _DIAGNOSTICS_IDEMPOTENCY_TTL_S = 300.0
+    _DIAGNOSTICS_IDEMPOTENCY_MAX_ENTRIES = 16
+
+    def _prune_diagnostics_upload_cache(self, now: float) -> None:
+        expired = [
+            k for k, (ts, _) in self._diagnostics_upload_cache.items()
+            if (now - ts) > self._DIAGNOSTICS_IDEMPOTENCY_TTL_S
+        ]
+        for k in expired:
+            self._diagnostics_upload_cache.pop(k, None)
+        while len(self._diagnostics_upload_cache) > self._DIAGNOSTICS_IDEMPOTENCY_MAX_ENTRIES:
+            oldest_key = min(self._diagnostics_upload_cache, key=lambda k: self._diagnostics_upload_cache[k][0])
+            self._diagnostics_upload_cache.pop(oldest_key, None)
+
     async def handle_diagnostics_upload(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
         try:
-            body = await self._read_optional_json_body(request)
-        except (ValueError, UnicodeDecodeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+            body = await self._read_optional_json_body(request, max_bytes=512 * 1024)
+        except self._RequestPayloadTooLargeError:
+            return web.json_response(
+                {"error": {"code": "payload_too_large", "message": "诊断日志请求体过大，请稍后重试。"}},
+                status=413,
+            )
+        except (ValueError, UnicodeDecodeError):
+            return web.json_response(
+                {"error": {"code": "invalid_request", "message": "诊断请求格式无效，请稍后重试。"}},
+                status=400,
+            )
+        raw_idem = (request.headers.get("Idempotency-Key") or "").strip()
+        idem_key = raw_idem if self._DIAGNOSTICS_IDEMPOTENCY_RE.fullmatch(raw_idem) else None
+        now = time.monotonic()
+        self._prune_diagnostics_upload_cache(now)
+        if idem_key and idem_key in self._diagnostics_upload_cache:
+            _, cached = self._diagnostics_upload_cache[idem_key]
+            return web.json_response(cached)
+
         client_context = {
             k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
         }
         client_diag = body.get("client_diagnostics") if isinstance(body.get("client_diagnostics"), dict) else None
+        client_logs = body.get("client_logs") if isinstance(body.get("client_logs"), dict) else None
         gw_state = self._diagnostics_gateway_state()
-        try:
+
+        async def _run_upload() -> dict:
             result = await asyncio.to_thread(
                 upload_diagnostics_zip,
                 self.data,
                 gateway_state=gw_state,
                 client_context=client_context,
                 client_diagnostics=client_diag,
+                client_logs=client_logs,
                 repo_root=REPOSITORY,
             )
+            if idem_key:
+                ts = time.monotonic()
+                self._diagnostics_upload_cache[idem_key] = (ts, result)
+                self._prune_diagnostics_upload_cache(ts)
+            return result
+
+        try:
+            if idem_key:
+                task = self._diagnostics_upload_inflight.get(idem_key)
+                if task is None or task.done():
+                    task = asyncio.create_task(_run_upload())
+                    self._diagnostics_upload_inflight[idem_key] = task
+
+                    def _cleanup_inflight(done_task: asyncio.Task, key: str = idem_key) -> None:
+                        if self._diagnostics_upload_inflight.get(key) is done_task:
+                            self._diagnostics_upload_inflight.pop(key, None)
+                        if not done_task.cancelled():
+                            with suppress(Exception):
+                                done_task.exception()
+
+                    task.add_done_callback(_cleanup_inflight)
+                result = await asyncio.shield(task)
+            else:
+                result = await _run_upload()
             return web.json_response(result)
         except DiagnosticsUploadError as exc:
             return web.json_response(
                 {"error": {"code": exc.code, "message": str(exc)}},
                 status=exc.status,
             )
-        except ValueError as exc:
+        except ValueError:
             return web.json_response(
-                {"error": {"code": "invalid_config", "message": str(exc)}},
+                {"error": {"code": "invalid_config", "message": "Mac 端诊断上传配置无效，请检查设置后重试。"}},
                 status=400,
             )
         except Exception as exc:
             log.warning("diagnostics.upload_unexpected error_type=%s detail=%s", type(exc).__name__, exc)
+            platform_label = str(client_context.get("platform") or "macOS").lower()
+            fallback_msg = (
+                "上传诊断日志失败，请稍后重试或先导出本地 ZIP。"
+                if platform_label.startswith("mac")
+                else "上传诊断日志失败，请稍后重试。"
+            )
             return web.json_response(
-                {"error": {"code": "upload_failed", "message": "上传诊断日志失败，请稍后重试或先导出本地 ZIP。"}},
+                {"error": {"code": "upload_failed", "message": fallback_msg}},
                 status=500,
             )
 

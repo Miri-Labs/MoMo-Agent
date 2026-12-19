@@ -216,13 +216,24 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     "note": "发消息超时 Bearer sk-note-secret-12345678901234",
                 },
                 client_diagnostics={"ios_version": "18.5", "tailnet_state": "running"},
+                client_logs={
+                    "ios-network-timing.json": '{"schema":3,"token":"sk-client-log-secret-12345678901234","routes":[]}',
+                    "ios-earphone-capture.jsonl": '{"event":"route","path":"/Users/secretalice/audio.m4a"}\n',
+                    "../evil-traversal.log": "MUST_NOT_BE_INCLUDED",
+                    "nested/bad.log": "MUST_NOT_BE_INCLUDED",
+                    "bad.exe": "MUST_NOT_BE_INCLUDED",
+                },
                 repo_root=ROOT,
             )
             self.assertGreater(meta["size_bytes"], 100)
+            self.assertEqual(meta["included_sides"], ["ios", "mac"])
             self.assertIn("summary.json", meta["included_files"])
             self.assertIn("logs/desktop-momo_agent.log", meta["included_files"])
             self.assertIn("logs/dsh.log", meta["included_files"])
             self.assertIn("logs/client-diagnostics.json", meta["included_files"])
+            self.assertIn("logs/client/ios-network-timing.json", meta["included_files"])
+            self.assertIn("logs/client/ios-earphone-capture.jsonl", meta["included_files"])
+            self.assertFalse(any("evil-traversal" in name or "bad.exe" in name or "nested" in name for name in meta["included_files"]))
 
             with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
                 combined = "\n".join(zf.read(name).decode("utf-8", errors="replace") for name in zf.namelist())
@@ -231,6 +242,8 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     "oauth-secret-never-export",
                     "sk-leaked-in-log",
                     "sk-note-secret",
+                    "sk-client-log-secret",
+                    "MUST_NOT_BE_INCLUDED",
                     "sig1234567890",
                     "secretalice",
                     "AliceSecretName",
@@ -241,6 +254,8 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     self.assertNotIn(forbidden, combined, f"Forbidden private/secret data leaked: {forbidden}")
 
                 summary = json.loads(zf.read("summary.json").decode("utf-8"))
+                self.assertEqual(summary["included_sides"], ["ios", "mac"])
+                self.assertEqual(summary["upload_scope"], "ios+mac")
                 self.assertEqual(summary["runtime"]["provider"], "custom")
                 self.assertEqual(summary["runtime"]["model"], "gpt-5.4")
                 self.assertEqual(summary["runtime"]["endpoint_host"], "api.example.com")
@@ -514,6 +529,239 @@ class DiagnosticsBundleTests(unittest.TestCase):
             self.assertEqual(live["master_session"]["lastTurnEndReason"], "max-tokens")
             self.assertEqual(live["master_session"]["estimatedTokens"], 124_000)
             self.assertEqual(live["master_session"]["recent_events"][0]["outputTokens"], 1)
+
+    def test_gateway_diagnostics_upload_deduplicates_idempotency_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def run() -> None:
+                data = _seed_fake_data_dir(Path(tmp))
+                connection = momo_agent.read_connection(data)
+                token = (data / "api-key").read_text(encoding="utf-8").strip()
+                gw = superagent_gateway.SuperAgentGateway(
+                    data,
+                    connection,
+                    python_executable=Path(sys.executable),
+                    base_env=dict(os.environ),
+                    manage_dsh=False,
+                )
+                calls: list[tuple[str, dict | None]] = []
+                original_upload = superagent_gateway.upload_diagnostics_zip
+                fail_first = {"flag": True}
+
+                def fake_upload(*args, **kwargs):
+                    note = (kwargs.get("client_context") or {}).get("note", "")
+                    client_logs = kwargs.get("client_logs")
+                    calls.append((note, client_logs))
+                    if fail_first["flag"]:
+                        fail_first["flag"] = False
+                        raise diagnostics_bundle.DiagnosticsUploadError("temporary", code="network_error", status=503)
+                    time.sleep(0.05)
+                    return {
+                        "ok": True,
+                        "bundle_id": f"MOMO-TEST-{len(calls):04d}",
+                        "uploaded_at": "2026-12-18T13:30:00Z",
+                        "expires_at": "2027-01-01T13:30:00Z",
+                        "size_bytes": 123,
+                        "sha256": "abc",
+                        "included_files": ["summary.json", "logs/desktop-momo_agent.log", "logs/client/ios-network-timing.json"],
+                        "included_sides": ["ios", "mac"],
+                        "gateway": "https://diag.momoagent.im",
+                    }
+
+                superagent_gateway.upload_diagnostics_zip = fake_upload
+                try:
+                    app = gw.create_app()
+                    async with TestClient(TestServer(app)) as client:
+                        headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": "diag-op-1"}
+                        dual_body = {
+                            "platform": "iOS",
+                            "note": "retry-1",
+                            "client_diagnostics": {"audio_pending_count": "2"},
+                            "client_logs": {"ios-network-timing.json": '{"schema":3}'},
+                        }
+                        # Failed first attempt must NOT be cached.
+                        r0 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body)
+                        self.assertEqual(r0.status, 503)
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual(calls[0][1], {"ios-network-timing.json": '{"schema":3}'})
+
+                        # Concurrent retries with the same Idempotency-Key coalesce into a single upload.
+                        r1, r2 = await asyncio.gather(
+                            client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body),
+                            client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body),
+                        )
+                        self.assertEqual(r1.status, 200)
+                        self.assertEqual(r2.status, 200)
+                        b1, b2 = await r1.json(), await r2.json()
+                        self.assertEqual(b1["bundle_id"], b2["bundle_id"])
+                        self.assertEqual(b1["included_sides"], ["ios", "mac"])
+                        self.assertEqual(len(calls), 2)
+
+                        # Subsequent retry with the same key returns cached result without re-uploading.
+                        r3 = await client.post("/momo/v1/diagnostics/upload", headers=headers, json=dual_body)
+                        self.assertEqual(r3.status, 200)
+                        self.assertEqual((await r3.json())["bundle_id"], b1["bundle_id"])
+                        self.assertEqual(len(calls), 2)
+
+                        # New Idempotency-Key triggers a fresh upload.
+                        r4 = await client.post(
+                            "/momo/v1/diagnostics/upload",
+                            headers={"Authorization": f"Bearer {token}", "Idempotency-Key": "diag-op-2"},
+                            json={"platform": "iOS", "note": "fresh"},
+                        )
+                        self.assertEqual(r4.status, 200)
+                        self.assertNotEqual((await r4.json())["bundle_id"], b1["bundle_id"])
+                        self.assertEqual(len(calls), 3)
+
+                        # Oversized (> 512 KiB) payload returns HTTP 413 payload_too_large (not 400).
+                        oversized_body = {"platform": "iOS", "client_logs": {"ios-big.log": "A" * (600 * 1024)}}
+                        r5 = await client.post(
+                            "/momo/v1/diagnostics/upload",
+                            headers={"Authorization": f"Bearer {token}"},
+                            json=oversized_body,
+                        )
+                        self.assertEqual(r5.status, 413)
+                        err5 = (await r5.json())["error"]
+                        self.assertEqual(err5["code"], "payload_too_large")
+                        self.assertNotIn("Payload too large", err5["message"])
+
+                        r5_export = await client.post(
+                            "/momo/v1/diagnostics/export",
+                            headers={"Authorization": f"Bearer {token}"},
+                            json=oversized_body,
+                        )
+                        self.assertEqual(r5_export.status, 413)
+                        self.assertEqual((await r5_export.json())["error"]["code"], "payload_too_large")
+
+                        # Malformed JSON returns 400 invalid_request with localized message.
+                        r6 = await client.post(
+                            "/momo/v1/diagnostics/upload",
+                            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                            data=b"[1,2,3]",
+                        )
+                        self.assertEqual(r6.status, 400)
+                        err6 = (await r6.json())["error"]
+                        self.assertEqual(err6["code"], "invalid_request")
+                        self.assertNotIn("JSON object required", err6["message"])
+                finally:
+                    superagent_gateway.upload_diagnostics_zip = original_upload
+                    gw.bridge.db.close()
+                    gw.store.db.close()
+                    gw.push.db.close()
+
+            asyncio.run(run())
+
+    def test_client_log_zip_dedup_utf8_json_truncation_and_included_sides_honesty(self) -> None:
+        import warnings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+
+            # 1. Platform "iOS" with NO client_diagnostics and NO client_logs must report ["mac"], not ["ios", "mac"].
+            _, mac_only_meta = diagnostics_bundle.build_diagnostics_zip_bytes(
+                data,
+                client_context={"platform": "iOS", "note": "no phone logs attached"},
+                client_diagnostics=None,
+                client_logs=None,
+                repo_root=ROOT,
+            )
+            self.assertEqual(mac_only_meta["included_sides"], ["mac"])
+            self.assertEqual(mac_only_meta["summary"]["upload_scope"], "mac")
+
+            # 2. Case/whitespace collisions must not emit duplicate ZIP entries or UserWarning;
+            #    oversized .json and .log client logs must stay valid UTF-8 and valid parseable JSON.
+            big_chinese_json = json.dumps(
+                {
+                    "schema": 3,
+                    "entries": [
+                        {"msg": f"中文日志条目-{idx}-Bearer sk-oversized-secret-12345678901234"}
+                        for idx in range(3500)
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            self.assertGreater(len(big_chinese_json.encode("utf-8")), diagnostics_bundle.MAX_SINGLE_CLIENT_LOG_BYTES)
+            big_chinese_log = ("中文网络日志行 0123456789\n" * 10000)
+            self.assertGreater(len(big_chinese_log.encode("utf-8")), diagnostics_bundle.MAX_SINGLE_CLIENT_LOG_BYTES)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                zip_bytes, meta = diagnostics_bundle.build_diagnostics_zip_bytes(
+                    data,
+                    client_context={"platform": "iOS"},
+                    client_logs={
+                        "ios-network-timing.json": big_chinese_json,
+                        " IOS-Network-Timing.json ": '{"duplicate": true}',
+                        "ios-capture.log": big_chinese_log,
+                        "IOS-Capture.log": "duplicate line\n",
+                    },
+                    repo_root=ROOT,
+                )
+            dup_warnings = [w for w in caught if "Duplicate name" in str(w.message)]
+            self.assertEqual(dup_warnings, [], f"Unexpected duplicate ZIP warnings: {dup_warnings}")
+            self.assertEqual(meta["included_sides"], ["ios", "mac"])
+
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                names = zf.namelist()
+                self.assertEqual(len(names), len(set(names)), f"Duplicate ZIP entries found: {names}")
+                self.assertIn("logs/client/ios-network-timing.json", names)
+                self.assertIn("logs/client/ios-capture.log", names)
+
+                json_raw = zf.read("logs/client/ios-network-timing.json")
+                self.assertLessEqual(len(json_raw), diagnostics_bundle.MAX_SINGLE_CLIENT_LOG_BYTES)
+                json_text = json_raw.decode("utf-8", errors="strict")
+                self.assertNotIn("\ufffd", json_text)
+                self.assertNotIn("sk-oversized-secret", json_text)
+                parsed = json.loads(json_text)
+                self.assertTrue(parsed["truncated"])
+                self.assertGreater(parsed["original_bytes"], diagnostics_bundle.MAX_SINGLE_CLIENT_LOG_BYTES)
+
+                log_raw = zf.read("logs/client/ios-capture.log")
+                self.assertLessEqual(len(log_raw), diagnostics_bundle.MAX_SINGLE_CLIENT_LOG_BYTES)
+                log_text = log_raw.decode("utf-8", errors="strict")
+                self.assertNotIn("\ufffd", log_text)
+                self.assertIn("truncated earlier client log bytes", log_text)
+
+    def test_upload_error_messages_omit_local_zip_hint_on_ios(self) -> None:
+        class RateLimitHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(429)
+                self.end_headers()
+                self.wfile.write(b'{"error":"rate_limited"}')
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RateLimitHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                data = _seed_fake_data_dir(Path(tmp))
+                with self.assertRaises(diagnostics_bundle.DiagnosticsUploadError) as ios_ctx:
+                    diagnostics_bundle.upload_diagnostics_zip(
+                        data,
+                        upload_url=f"http://127.0.0.1:{port}",
+                        client_context={"platform": "iOS"},
+                        repo_root=ROOT,
+                    )
+                self.assertEqual(ios_ctx.exception.status, 429)
+                self.assertNotIn("导出到本地 ZIP", str(ios_ctx.exception))
+
+                with self.assertRaises(diagnostics_bundle.DiagnosticsUploadError) as mac_ctx:
+                    diagnostics_bundle.upload_diagnostics_zip(
+                        data,
+                        upload_url=f"http://127.0.0.1:{port}",
+                        client_context={"platform": "macOS"},
+                        repo_root=ROOT,
+                    )
+                self.assertEqual(mac_ctx.exception.status, 429)
+                self.assertIn("导出到本地 ZIP", str(mac_ctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

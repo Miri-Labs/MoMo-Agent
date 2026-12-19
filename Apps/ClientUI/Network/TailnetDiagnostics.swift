@@ -504,6 +504,39 @@ final class TailnetDiagnostics: @unchecked Sendable {
         }
     }
 
+    /// Returns a bounded, privacy-safe JSON snapshot of recent route/link/request timing evidence
+    /// to bundle with Mac logs during dual-side diagnostics uploads.
+    func snapshotJSONData(maxBytes: Int = 128 * 1024) async -> Data? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                if self.needsRestore { self.restore() }
+                let payload: [String: Any] = [
+                    "schema": 3,
+                    "updatedAt": Date().timeIntervalSince1970,
+                    "routes": self.routes,
+                    "requests": self.requests,
+                    "chat": self.chat,
+                    "link": self.link,
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+                   data.count <= maxBytes {
+                    continuation.resume(returning: data)
+                    return
+                }
+                let compact: [String: Any] = [
+                    "schema": 3,
+                    "updatedAt": Date().timeIntervalSince1970,
+                    "routes": Array(self.routes.suffix(16)),
+                    "requests": Array(self.requests.suffix(32)),
+                    "chat": Array(self.chat.suffix(32)),
+                    "link": Array(self.link.suffix(48)),
+                ]
+                let data = try? JSONSerialization.data(withJSONObject: compact, options: [.sortedKeys])
+                continuation.resume(returning: (data?.count ?? Int.max) <= maxBytes ? data : nil)
+            }
+        }
+    }
+
     private func write() {
         restore()
         guard !needsRestore else { return }

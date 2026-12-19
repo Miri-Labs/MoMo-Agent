@@ -12,10 +12,11 @@ enum TailnetLane: String, CaseIterable {
             self = ["frame", "frames"].contains(url.lastPathComponent) ? .desktopMedia : .desktopControl
         } else if path == "/momo/v1/conversation/subscribe" || (path.hasPrefix("/v1/runs/") && path.hasSuffix("/events")) {
             self = .events
-        } else if path == "/momo/v1/conversation/messages", (request.httpBody?.count ?? 0) > 32 * 1024 {
-            // Isolate large photo/file chat uploads onto their own h2c lane so they neither head-of-line
-            // block lightweight interactive RPCs/probes nor get killed when `.interactive` probes reset
-            // or stall behind multi-MB `.bulk` audio chunk uploads over DERP.
+        } else if path == "/momo/v1/diagnostics/upload"
+                    || (path == "/momo/v1/conversation/messages" && (request.httpBody?.count ?? 0) > 32 * 1024) {
+            // Isolate diagnostics uploads (which block on Mac ZIP bundling + Worker upload regardless
+            // of body size) and large photo/file chat uploads onto their own h2c lane so they neither
+            // head-of-line block lightweight interactive RPCs/probes nor stall behind `.bulk` audio.
             self = .attachments
         } else if path.hasPrefix("/context/v1/life-illustrations/")
                     || path.hasPrefix("/momo/v1/briefing/reading/image/")
