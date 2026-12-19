@@ -262,4 +262,24 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                         ) as big_json:
                             self.assertEqual(big_json.status, 413)
 
+                    # 4) Unreachable upstream during attachment upload returns 503 unavailable (never 408 request_timeout).
+                    import socket
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.bind(('127.0.0.1', 0))
+                        dead_port = probe.getsockname()[1]
+                    service.connection = {
+                        'assistant_id': 'a1',
+                        'base_url': f'http://127.0.0.1:{dead_port}',
+                        'data_url': f'http://127.0.0.1:{dead_port}',
+                    }
+                    async with TestClient(TestServer(public_application(service))) as dead_client:
+                        async with dead_client.post(
+                            '/momo/v1/conversation/attachments',
+                            headers={**auth, 'Content-Type': 'image/png', 'Idempotency-Key': 'op-dead'},
+                            data=b'\x89PNG\r\n\x1a\n',
+                        ) as resp:
+                            self.assertEqual(resp.status, 503)
+                            payload = await resp.json()
+                            self.assertEqual(payload['error']['code'], 'unavailable')
+
 if __name__ == '__main__': unittest.main()

@@ -527,10 +527,14 @@ class ConversationStoreAttachmentTest {
         }
     }
 
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+
     @Test
     fun uploadsImageViaBinaryEndpointAndSendsAssetSha256Reference() = runBlocking {
         val rawBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
-        val digest = "a".repeat(64)
+        val digest = sha256Hex(rawBytes)
         val uploadedBodies = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
         val messageBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
         val server = MockWebServer()
@@ -584,6 +588,95 @@ class ConversationStoreAttachmentTest {
             dispatcher.close()
             server.shutdown()
         }
+    }
+
+    @Test
+    fun attachmentUploadAndDownloadVerifySha256AndByteCountIntegrity() {
+        val rawBytes = "hello-momo-attachment-integrity".toByteArray()
+        val validDigest = sha256Hex(rawBytes)
+        val wrongDigest = "f".repeat(64)
+        val server = MockWebServer()
+        server.start()
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val connection = AgentConnection("w", "a", "i", base, base)
+            val api = AgentApi()
+
+            // 1) Upload rejects mismatched SHA-256 digest
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"asset_sha256":"$wrongDigest","byte_count":${rawBytes.size},"media_type":"image/png"}""",
+                ),
+            )
+            var uploadDigestFailed = false
+            try {
+                api.uploadConversationAttachment(connection, "token", rawBytes, "image/png", "a.png", "op-1")
+            } catch (_: java.io.IOException) {
+                uploadDigestFailed = true
+            }
+            assertTrue("Upload must reject mismatched SHA-256", uploadDigestFailed)
+
+            // 2) Upload rejects mismatched byte_count
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"asset_sha256":"$validDigest","byte_count":${rawBytes.size + 1},"media_type":"image/png"}""",
+                ),
+            )
+            var uploadSizeFailed = false
+            try {
+                api.uploadConversationAttachment(connection, "token", rawBytes, "image/png", "a.png", "op-2")
+            } catch (_: java.io.IOException) {
+                uploadSizeFailed = true
+            }
+            assertTrue("Upload must reject mismatched byte_count", uploadSizeFailed)
+
+            // 3) Download succeeds when SHA-256 matches
+            server.enqueue(MockResponse().setBody(okio.Buffer().write(rawBytes)))
+            val downloaded = api.downloadConversationAttachment(connection, "token", validDigest)
+            assertTrue(downloaded.contentEquals(rawBytes))
+
+            // 4) Download rejects corrupted payload whose SHA-256 differs from requested digest
+            server.enqueue(MockResponse().setBody(okio.Buffer().write("corrupted-bytes".toByteArray())))
+            var downloadIntegrityFailed = false
+            try {
+                api.downloadConversationAttachment(connection, "token", validDigest)
+            } catch (_: java.io.IOException) {
+                downloadIntegrityFailed = true
+            }
+            assertTrue("Download must reject SHA-256 mismatch", downloadIntegrityFailed)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun readBoundedBytesRejectsOversizeStreamEarly() {
+        val exact = ByteArray(128) { 7 }
+        val read = com.momoagent.android.ui.readBoundedBytes(java.io.ByteArrayInputStream(exact), maxBytes = 128)
+        assertTrue(read.contentEquals(exact))
+
+        var bytesProduced = 0L
+        val endlessStream = object : java.io.InputStream() {
+            override fun read(): Int {
+                bytesProduced += 1
+                return 0x42
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val n = minOf(len, 16 * 1024)
+                java.util.Arrays.fill(b, off, off + n, 0x42.toByte())
+                bytesProduced += n
+                return n
+            }
+        }
+        var rejected = false
+        try {
+            com.momoagent.android.ui.readBoundedBytes(endlessStream, maxBytes = 32 * 1024)
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue("Oversize stream must be rejected", rejected)
+        assertTrue("Bounded reader must stop shortly after maxBytes", bytesProduced <= 64 * 1024L)
     }
 
     @Test

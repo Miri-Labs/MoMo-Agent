@@ -2856,7 +2856,6 @@ public final class RemoteTaskStore {
                 }
                 if supportsBinary {
                     var resolvedList = pendingAttachments
-                    var changed = false
                     for index in resolvedList.indices {
                         let item = resolvedList[index]
                         guard let raw = item.data, item.assetSHA256 == nil else { continue }
@@ -2873,11 +2872,17 @@ public final class RemoteTaskStore {
                             throw StoreError.invalidResponse
                         }
                         await Self.writeCachedAttachment(raw, sha256: receipt.assetSHA256)
-                        resolvedList[index] = item.withUploadedAsset(sha256: receipt.assetSHA256)
-                        changed = true
-                    }
-                    if changed {
-                        try update(id) { $0.attachments = resolvedList }
+                        let updated = item.withUploadedAsset(sha256: receipt.assetSHA256)
+                        resolvedList[index] = updated
+                        try update(id) { task in
+                            if var current = task.attachments,
+                               let matchIndex = current.firstIndex(where: { $0.id == item.id }) {
+                                current[matchIndex] = updated
+                                task.attachments = current
+                            } else {
+                                task.attachments = resolvedList
+                            }
+                        }
                         submissionAttachments = resolvedList
                     }
                 }

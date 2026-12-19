@@ -144,11 +144,13 @@ enum ClientAttachmentImporter {
         let payload: Data
         let mediaType: String
         let defaultExt: String
+        let transcoded: Bool
         if let passthrough = passthroughFormat(for: source) {
             // Preserve the original image bytes untouched (no forced downscale or lossy re-encode).
             payload = data
             mediaType = passthrough.mediaType
             defaultExt = passthrough.ext
+            transcoded = false
         } else {
             // Exotic format (e.g. TIFF/BMP/RAW): convert at full native resolution without downscaling.
             let converted = try fullResolutionFallback(from: source)
@@ -158,12 +160,16 @@ enum ClientAttachmentImporter {
             payload = converted.data
             mediaType = converted.mediaType
             defaultExt = converted.ext
+            transcoded = true
         }
         let finalName: String
         if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if (trimmed as NSString).pathExtension.isEmpty {
                 finalName = "\(trimmed).\(defaultExt)"
+            } else if transcoded {
+                let stem = (trimmed as NSString).deletingPathExtension
+                finalName = stem.isEmpty ? "\(String(localized: "照片")).\(defaultExt)" : "\(stem).\(defaultExt)"
             } else {
                 finalName = trimmed
             }

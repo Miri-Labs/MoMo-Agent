@@ -225,21 +225,42 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     func testConversationAttachmentDownloadSupportsUpTo50MiBAndValidatesDigest() async throws {
         let digest = String(repeating: "a", count: 64)
         let thirtyMiB = Data(repeating: 0x42, count: 30 * 1024 * 1024)
-        let okTransport = ByteStub(status: 200, chunks: [thirtyMiB], contentType: "application/octet-stream")
-        let fetched = try await client(transport: okTransport).conversationAttachment(sha256: digest)
+        // Exclusive transports (EmbeddedTailnet / Relay) continue to serve binary downloads up to 50 MiB.
+        let exclusiveTransport = ByteStub(
+            status: 200,
+            chunks: [thirtyMiB],
+            contentType: "application/octet-stream",
+            requiresExclusiveRouting: true
+        )
+        let fetched = try await client(transport: exclusiveTransport).conversationAttachment(sha256: digest)
         XCTAssertEqual(fetched.count, thirtyMiB.count)
-        let recorded = await okTransport.request
+        let recorded = await exclusiveTransport.request
         XCTAssertEqual(recorded?.url?.path, "/momo/v1/conversation/attachments/\(digest)")
 
-        let oversizeTransport = ByteStub(status: 200, chunks: [Data(repeating: 0x42, count: 50 * 1024 * 1024 + 1)],
-                                         contentType: "application/octet-stream")
+        let oversizeTransport = ByteStub(
+            status: 200,
+            chunks: [Data(repeating: 0x42, count: 50 * 1024 * 1024 + 1)],
+            contentType: "application/octet-stream",
+            requiresExclusiveRouting: true
+        )
         do {
             _ = try await client(transport: oversizeTransport).conversationAttachment(sha256: digest)
             XCTFail("Expected 50 MiB download limit")
         } catch AgentClientError.responseTooLarge { }
 
+        // Non-exclusive transport (e.g. WebRTC DataChannel) must be bypassed in favor of HTTPS so large
+        // downloads cannot overflow the bounded control DataChannel or head-of-line block chat RPCs.
+        let httpPayload = "binary-payload-via-https"
+        APIStub.state.reset(status: 200, body: httpPayload)
+        let rtcStub = ByteStub(status: 500, chunks: [], contentType: "application/octet-stream", requiresExclusiveRouting: false)
+        let viaHTTPS = try await client(transport: rtcStub).conversationAttachment(sha256: digest)
+        XCTAssertEqual(viaHTTPS, Data(httpPayload.utf8))
+        let rtcRecorded = await rtcStub.request
+        XCTAssertNil(rtcRecorded)
+        XCTAssertEqual(APIStub.state.requests().last?.url?.path, "/momo/v1/conversation/attachments/\(digest)")
+
         do {
-            _ = try await client(transport: okTransport).conversationAttachment(sha256: "../etc/passwd")
+            _ = try await client(transport: exclusiveTransport).conversationAttachment(sha256: "../etc/passwd")
             XCTFail("Expected invalid digest rejection")
         } catch AgentClientError.invalidInput { }
     }
