@@ -67,7 +67,7 @@
     <string name="chat_dismiss">关闭</string>
     <string name="chat_retry">重试</string>
     <string name="chat_notice_ok">知道了</string>
-    <string name="chat_attachment_invalid">只支持不超过 1 MB 的 JPEG/PNG 图片，以及不超过 256 KB 的纯文本文件。</string>
+    <string name="chat_attachment_invalid">只支持单张不超过 50 MB（单条合计不超过 100 MB）的图片，以及不超过 256 KB 的纯文本文件。</string>
     <string name="chat_attachment_limit">最多添加 4 个附件。</string>
     <string name="chat_desktop">电脑桌面</string>
     <string name="desktop_close">关闭电脑桌面</string>

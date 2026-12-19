@@ -15,6 +15,7 @@ PROTOCOL = 'momo-rpc-v1'
 MAX_FRAME = 32_768
 CHUNK_BYTES = 12_000
 MAX_RESPONSE = 8 * 1024 * 1024
+MAX_ATTACHMENT_RESPONSE = 50 * 1024 * 1024
 
 
 def rtc_backend():
@@ -118,6 +119,8 @@ def permitted_route(method, path):
         return None
     if not context and target.startswith('/momo/v1/conversation'):
         suffix = target[len('/momo/v1/conversation'):]
+        if method == 'GET' and re.fullmatch(r'/attachments/[a-f0-9]{64}', suffix) and not parts.query: return path, False, False
+        if method == 'POST' and suffix == '/attachments' and not parts.query: return path, False, False
         if method == 'POST' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry)', suffix) and '..' not in suffix and not parts.query: return path, False, False
         if method == 'GET' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suffix) and '..' not in suffix and not parts.query: return path, False, False
         query = parse_qs(parts.query, keep_blank_values=True)
@@ -397,10 +400,15 @@ class Peer:
                                 and headers.get('Accept') == 'text/event-stream')
             async with await self.owner.service.upstream(method, target, body if method in ('POST', 'PATCH', 'PUT', 'DELETE') else None, context, headers, streaming=stream) as response:
                 await self.send(dict(kind='head', id=ident, status=response.status, content_type=response.content_type,retry_after=response.headers.get('Retry-After')))
+                response_limit = (
+                    MAX_ATTACHMENT_RESPONSE
+                    if target.startswith('/momo/v1/conversation/attachments/')
+                    else MAX_RESPONSE
+                )
                 total = 0
                 async for chunk in response.content.iter_chunked(CHUNK_BYTES):
                     total += len(chunk)
-                    if not stream and total > MAX_RESPONSE: raise ValueError('Response exceeds data channel limit; use pagination')
+                    if not stream and total > response_limit: raise ValueError('Response exceeds data channel limit; use pagination')
                     await self.send(dict(kind='chunk', id=ident, body=base64.b64encode(chunk).decode('ascii')))
                 await self.send(dict(kind='end', id=ident))
         except asyncio.CancelledError:

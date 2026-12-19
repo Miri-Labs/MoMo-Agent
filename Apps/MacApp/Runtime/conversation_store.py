@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -75,7 +76,13 @@ _EXPLICIT_ONLY = _DELIVERABLE_EXTENSIONS - _AUTO_SCAN_PRIORITY.keys() - {'.json'
 # Leave room below the client's 8 MiB ceiling for JSON and snapshot metadata.
 _MESSAGE_PAGE_BYTES = 6 * 1024 * 1024
 _DELIVERABLE_WIRE_BYTES = _MESSAGE_PAGE_BYTES - 256 * 1024
-_BINARY_FILE_BYTES = 3 * 1024 * 1024
+# Raw binaries up to 4 MiB (~5.33 MiB base64) stay inline for 0-RTT & older-client compatibility;
+# larger deliverables up to 50 MiB (100 MiB total per message) offload to content-addressed
+# /momo/v1/conversation/attachments/<sha256>.
+_INLINE_FILE_BYTES = 4 * 1024 * 1024
+_BINARY_FILE_BYTES = 50 * 1024 * 1024
+_IMAGE_FILE_BYTES = _BINARY_FILE_BYTES
+_MESSAGE_TOTAL_ATTACHMENT_BYTES = 100 * 1024 * 1024
 _IGNORED_FILENAMES = frozenset({
     'memory.md', 'user.md', 'package.json', 'pnpm-lock.yaml', 'package-lock.json',
     'tsconfig.json', 'cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml',
@@ -400,16 +407,40 @@ def _strip_path_punctuation(raw: str) -> str:
     return raw.strip().rstrip(".,;:!?)>]}\"'`，。；：！？）》】")
 
 
+def _store_deliverable_asset(asset_directory: Path, payload: bytes) -> str:
+    digest = hashlib.sha256(payload).hexdigest()
+    asset_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = asset_directory / digest
+    if target.is_file() and not target.is_symlink():
+        return digest
+    fd, tmp_name = tempfile.mkstemp(prefix=".asset-", dir=asset_directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return digest
+
+
 def collect_deliverable_attachments(
     text: str | None,
     *,
     allowed_roots: list[Path] | tuple[Path, ...],
     extra_dirs: list[Path] | tuple[Path, ...] = (),
     source_key: str = "",
+    asset_directory: Path | None = None,
     max_items: int = 4,
     max_text_bytes: int = 512_000,
-    max_image_bytes: int = 1_048_576,
-    max_binary_bytes: int = _BINARY_FILE_BYTES,
+    max_inline_bytes: int = _INLINE_FILE_BYTES,
+    max_image_bytes: int | None = None,
+    max_binary_bytes: int | None = None,
+    max_total_bytes: int = _MESSAGE_TOTAL_ATTACHMENT_BYTES,
     delivery_errors: list[str] | None = None,
     delivery_cwd: Path | None = None,
     legacy_since_ns: int | None = None,
@@ -599,6 +630,7 @@ def collect_deliverable_attachments(
 
     attachments: list[dict] = []
     total_text_bytes = 0
+    total_attachment_bytes = 0
     wire_bytes = 2  # []
     wire_limit = min(_DELIVERABLE_WIRE_BYTES, _MESSAGE_PAGE_BYTES - 64 * 1024 - len(json.dumps(text)))
 
@@ -637,10 +669,27 @@ def collect_deliverable_attachments(
         )
         is_text = ext in _DELIVERABLE_DOC_TYPES
         image_type = _DELIVERABLE_IMAGE_TYPES.get(ext)
-        limit = max_text_bytes if is_text else (max_image_bytes if image_type else max_binary_bytes)
-        too_large = "文本附件超过大小上限。" if is_text else f"单文件超过 {limit / 1048576:g} MiB 上限。"
-        if st.st_size > limit or (is_text and total_text_bytes + st.st_size > max_text_bytes * 2):
+        effective_binary_limit = (
+            max_binary_bytes
+            if max_binary_bytes is not None
+            else (_BINARY_FILE_BYTES if asset_directory is not None else max_inline_bytes)
+        )
+        effective_image_limit = (
+            max_image_bytes
+            if max_image_bytes is not None
+            else (_IMAGE_FILE_BYTES if asset_directory is not None else max_inline_bytes)
+        )
+        if is_text:
+            limit = max(max_text_bytes, effective_binary_limit) if asset_directory is not None else max_text_bytes
+            too_large = "文本附件超过大小上限。" if asset_directory is None else f"单文件超过 {limit / 1048576:g} MiB 上限。"
+        else:
+            limit = effective_image_limit if image_type else effective_binary_limit
+            too_large = f"单文件超过 {limit / 1048576:g} MiB 上限。"
+        if st.st_size > limit or (is_text and asset_directory is None and total_text_bytes + st.st_size > max_text_bytes * 2):
             _file_failure(rp, too_large)
+            continue
+        if asset_directory is not None and total_attachment_bytes + st.st_size > max_total_bytes:
+            _file_failure(rp, f"本条消息的附件总量超过 {max_total_bytes / 1048576:g} MiB 上限，请拆开发送。")
             continue
         try:
             with rp.open('rb') as stream:
@@ -650,6 +699,9 @@ def collect_deliverable_attachments(
             continue
         if not raw_bytes or len(raw_bytes) > limit:
             _file_failure(rp, too_large if raw_bytes else "文件为空。")
+            continue
+        if asset_directory is not None and total_attachment_bytes + len(raw_bytes) > max_total_bytes:
+            _file_failure(rp, f"本条消息的附件总量超过 {max_total_bytes / 1048576:g} MiB 上限，请拆开发送。")
             continue
         if is_text:
             try:
@@ -661,35 +713,87 @@ def collect_deliverable_attachments(
                 _file_failure(rp, "文件为空。")
                 continue
             encoded_bytes = len(raw_bytes)
-            if total_text_bytes + encoded_bytes > max_text_bytes * 2:
+            can_inline_text = encoded_bytes <= max_text_bytes and total_text_bytes + encoded_bytes <= max_text_bytes * 2
+            if can_inline_text:
+                item = {
+                    "id": att_id,
+                    "name": rp.name,
+                    "kind": "document",
+                    "media_type": _DELIVERABLE_DOC_TYPES[ext],
+                    "byte_count": encoded_bytes,
+                    "text": decoded,
+                }
+                if _append(item):
+                    total_text_bytes += encoded_bytes
+                    total_attachment_bytes += encoded_bytes
+                    continue
+            if asset_directory is not None:
+                try:
+                    digest = _store_deliverable_asset(asset_directory, raw_bytes)
+                except OSError:
+                    _file_failure(rp, "附件暂存失败。")
+                    continue
+                item = {
+                    "id": att_id,
+                    "name": rp.name,
+                    "kind": "document",
+                    "media_type": _DELIVERABLE_DOC_TYPES[ext],
+                    "byte_count": encoded_bytes,
+                    "asset_sha256": digest,
+                }
+                if _append(item):
+                    total_attachment_bytes += encoded_bytes
+                else:
+                    _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
+            elif not can_inline_text:
                 _file_failure(rp, too_large)
-                continue
-            item = {
-                "id": att_id,
-                "name": rp.name,
-                "kind": "document",
-                "media_type": _DELIVERABLE_DOC_TYPES[ext],
-                "byte_count": encoded_bytes,
-                "text": decoded,
-            }
-            if _append(item):
-                total_text_bytes += encoded_bytes
             else:
                 _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
         else:
-            b64 = base64.b64encode(raw_bytes).decode("ascii")
-            item = {
-                "id": att_id,
-                "name": rp.name,
-                "kind": "image" if image_type else "document",
-                "media_type": image_type or _DELIVERABLE_BINARY_TYPES[ext],
-                "byte_count": len(raw_bytes),
-                "data": b64,
-            }
+            media_type = image_type or _DELIVERABLE_BINARY_TYPES[ext]
+            kind = "image" if image_type else "document"
+            preview_b64 = None
             if image_type in {"image/png", "image/jpeg"} and len(raw_bytes) <= 64_000:
-                item["preview"] = b64
-            if not _append(item):
-                _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
+                preview_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            inlined = False
+            if len(raw_bytes) <= max_inline_bytes:
+                b64 = preview_b64 if preview_b64 is not None else base64.b64encode(raw_bytes).decode("ascii")
+                item = {
+                    "id": att_id,
+                    "name": rp.name,
+                    "kind": kind,
+                    "media_type": media_type,
+                    "byte_count": len(raw_bytes),
+                    "data": b64,
+                }
+                if preview_b64 is not None:
+                    item["preview"] = preview_b64
+                inlined = _append(item)
+                if inlined:
+                    total_attachment_bytes += len(raw_bytes)
+            if not inlined:
+                if asset_directory is not None:
+                    try:
+                        digest = _store_deliverable_asset(asset_directory, raw_bytes)
+                    except OSError:
+                        _file_failure(rp, "附件暂存失败。")
+                        continue
+                    item = {
+                        "id": att_id,
+                        "name": rp.name,
+                        "kind": kind,
+                        "media_type": media_type,
+                        "byte_count": len(raw_bytes),
+                        "asset_sha256": digest,
+                    }
+                    if preview_b64 is not None:
+                        item["preview"] = preview_b64
+                    if _append(item):
+                        total_attachment_bytes += len(raw_bytes)
+                    else:
+                        _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
+                else:
+                    _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
 
     return attachments or None
 

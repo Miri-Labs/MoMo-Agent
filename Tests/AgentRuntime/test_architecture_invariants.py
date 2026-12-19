@@ -631,6 +631,7 @@ def build(self, workspace):
         base_py = """
 class RelayTunnel:
     MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+    MAX_ATTACHMENT_REQUEST_BODY_BYTES = 50 * 1024 * 1024
     MAX_REQUEST_CHUNK_BYTES = 64 * 1024
     MAX_PENDING_UPLOADS_PER_ROOM = 8
 
@@ -646,6 +647,7 @@ class RelayTunnel:
 public actor NativeRelayHost {
     static let maxPendingUploadsPerRoom = 8
     static let maxRequestBodyBytes = 8 * 1024 * 1024
+    static let maxAttachmentRequestBodyBytes = 50 * 1024 * 1024
     static let maxRequestChunkBytes = 64 * 1024
     // Comment mentioning "x-fake-header" must be ignored
     static let allowedRequestHeaders: Set<String> = [

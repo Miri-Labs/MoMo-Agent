@@ -191,9 +191,72 @@ public struct AgentClient: Sendable {
         _ = try await request(path: ["v1", "runs", runID, "stop"], method: "POST", body: Data("{}".utf8))
     }
 
+    public static let maxAttachmentDownloadBytes = 50 * 1024 * 1024
+    public static let maxAttachmentUploadBytes = 50 * 1024 * 1024
+
+    public struct UploadedAttachmentReceipt: Codable, Sendable, Equatable {
+        public let assetSHA256: String
+        public let byteCount: Int
+        public let mediaType: String
+
+        enum CodingKeys: String, CodingKey {
+            case assetSHA256 = "asset_sha256"
+            case byteCount = "byte_count"
+            case mediaType = "media_type"
+        }
+    }
+
+    public func uploadConversationAttachment(
+        _ data: Data,
+        mediaType: String,
+        filename: String,
+        operationID: UUID,
+        timeout: TimeInterval? = nil
+    ) async throws -> UploadedAttachmentReceipt {
+        guard !data.isEmpty, data.count <= Self.maxAttachmentUploadBytes,
+              !mediaType.isEmpty, !mediaType.unicodeScalars.contains(where: { $0.value < 32 }) else {
+            throw AgentClientError.invalidInput
+        }
+        let resolvedTimeout = timeout ?? min(300, max(60, 30 + TimeInterval(data.count) / (64 * 1024)))
+        let safeFilename = filename
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "attachment"
+        let response = try await rawRequest(
+            path: ["momo", "v1", "conversation", "attachments"],
+            method: "POST",
+            body: data,
+            contentType: mediaType,
+            extraHeaders: [
+                "Idempotency-Key": operationID.uuidString.lowercased(),
+                "X-MoMo-Filename": String(safeFilename.prefix(256)),
+            ],
+            timeout: resolvedTimeout,
+            bypassDataChannel: true
+        )
+        let receipt = try JSONDecoder().decode(UploadedAttachmentReceipt.self, from: response)
+        guard receipt.assetSHA256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              receipt.byteCount == data.count else {
+            throw AgentClientError.invalidResponse
+        }
+        return receipt
+    }
+
+    public func conversationAttachment(sha256: String, timeout: TimeInterval = 180) async throws -> Data {
+        guard sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw AgentClientError.invalidInput
+        }
+        return try await request(
+            path: ["momo", "v1", "conversation", "attachments", sha256],
+            timeout: timeout,
+            maxResponseBytes: Self.maxAttachmentDownloadBytes
+        )
+    }
+
     func request(
         path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
-        query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:]
+        query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:],
+        maxResponseBytes: Int = 8 * 1024 * 1024
     ) async throws -> Data {
         let activeRoute = endpoint.route
         var request = try makeRequest(baseURL: activeRoute.baseURL, path: path, method: method, body: body, operationID: operationID, query: query)
@@ -208,7 +271,7 @@ public struct AgentClient: Sendable {
             var received = Data()
             for try await chunk in stream.chunks {
                 try Task.checkCancellation()
-                guard received.count + chunk.count <= 8 * 1024 * 1024 else { throw AgentClientError.responseTooLarge }
+                guard received.count + chunk.count <= maxResponseBytes else { throw AgentClientError.responseTooLarge }
                 received.append(chunk)
             }
             data = received; status = stream.status; retryAfter = stream.retryAfter
@@ -217,6 +280,7 @@ public struct AgentClient: Sendable {
             defer { _ = managedSession }
             let result = try await session.data(for: request, delegate: NoRedirects.shared)
             guard let response = result.1 as? HTTPURLResponse else { throw AgentClientError.invalidResponse }
+            guard result.0.count <= maxResponseBytes else { throw AgentClientError.responseTooLarge }
             data = result.0; status = response.statusCode; retryAfter = response.value(forHTTPHeaderField: "Retry-After")
         }
         guard (200..<300).contains(status) else {

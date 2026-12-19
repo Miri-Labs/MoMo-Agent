@@ -50,6 +50,29 @@ data class AgentAttachment(
     val text: String? = null,
     val preview: String? = null,
     val recording: RecordingReference? = null,
+    @SerialName("asset_sha256") val assetSha256: String? = null,
+) {
+    companion object {
+        const val MAX_ATTACHMENT_BYTES: Int = 50 * 1_048_576
+        const val MAX_TOTAL_ATTACHMENT_BYTES: Long = 100L * 1_048_576L
+        const val MAX_INLINE_LEGACY_IMAGE_BYTES: Int = 4 * 1_048_576
+        const val MAX_INLINE_LEGACY_TOTAL_IMAGE_BYTES: Int = 5 * 1_048_576
+        val SUPPORTED_IMAGE_MEDIA_TYPES: Set<String> = setOf(
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "image/heic",
+            "image/heif",
+            "image/gif",
+        )
+    }
+}
+
+@Serializable
+data class UploadedAttachmentReceipt(
+    @SerialName("asset_sha256") val assetSha256: String,
+    @SerialName("byte_count") val byteCount: Int,
+    @SerialName("media_type") val mediaType: String,
 )
 
 @Serializable

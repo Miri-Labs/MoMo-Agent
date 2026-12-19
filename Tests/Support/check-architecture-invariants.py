@@ -2323,6 +2323,7 @@ def _find_relay_host_parity_violations(relay_access_py: str, native_relay_swift:
 
     for py_name, sw_name in (
         ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
+        ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes"),
         ("MAX_REQUEST_CHUNK_BYTES", "maxRequestChunkBytes"),
         ("MAX_PENDING_UPLOADS_PER_ROOM", "maxPendingUploadsPerRoom"),
     ):

@@ -25,6 +25,8 @@ from desktop_control import DesktopBridge, DesktopFrameFeed
 
 
 AUDIO_UPLOAD_PATHS = {'/context/v1/audio/chunks', '/context/v1/audio/chunks/batch'}
+ATTACHMENT_UPLOAD_PATH = '/momo/v1/conversation/attachments'
+MAX_ATTACHMENT_UPLOAD_BYTES = 50 * 1024 * 1024
 UPLOAD_STAGE = web.RequestKey('audio-upload-stage', str)
 UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
@@ -139,8 +141,11 @@ class AccessService:
         long_speech_op = context and path.startswith(('/v1/audio/', '/v1/speech/', '/v1/voiceprints/', '/v1/transcription/'))
         long_connector_op = context and path.startswith('/v1/connectors')
         long_diagnostics_op = (not context) and path.startswith('/momo/v1/diagnostics/')
+        long_attachment_op = (not context) and (
+            path == ATTACHMENT_UPLOAD_PATH or path.startswith('/momo/v1/conversation/attachments/')
+        )
         total_timeout = (
-            300 if (context and path == '/v1/connectors/sync')
+            300 if ((context and path == '/v1/connectors/sync') or long_attachment_op)
             else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60)
         )
         timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=total_timeout, sock_connect=10)
@@ -209,6 +214,10 @@ class AccessService:
         for passthrough in ('Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta', 'X-MoMo-Filename', 'X-MoMo-Device-Kind'):
             if passthrough in request.headers:
                 headers[passthrough] = request.headers[passthrough]
+        if request.method == 'POST' and target == ATTACHMENT_UPLOAD_PATH:
+            return await self._proxy_attachment_upload(request, target, headers)
+        if request.method == 'GET' and target.startswith('/momo/v1/conversation/attachments/'):
+            return await self._proxy_attachment_download(request, target, headers)
         has_body = request.method in ('POST', 'PATCH', 'PUT', 'DELETE')
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
@@ -232,7 +241,7 @@ class AccessService:
             if has_body:
                 request[UPLOAD_STAGE] = 'mac-response'
             resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
-            for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At'):
+            for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At', 'X-Content-Type-Options'):
                 if fwd in response.headers:
                     resp_headers[fwd] = response.headers[fwd]
             outgoing = web.Response(status=response.status, body=data, content_type=response.content_type,
@@ -264,6 +273,80 @@ class AccessService:
                 else:
                     outgoing.enable_compression()
             return outgoing
+
+    async def _proxy_attachment_upload(self, request, target, headers):
+        if request.content_length is not None and request.content_length > MAX_ATTACHMENT_UPLOAD_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
+                actual_size=request.content_length,
+            )
+        request[UPLOAD_STAGE] = 'receive-body'
+        overflow = False
+
+        async def _bounded_chunks():
+            nonlocal overflow
+            total = 0
+            async for chunk in request.content.iter_chunked(64 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_ATTACHMENT_UPLOAD_BYTES:
+                    overflow = True
+                    raise web.HTTPRequestEntityTooLarge(
+                        max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
+                        actual_size=total,
+                    )
+                yield chunk
+
+        try:
+            async with await self.upstream('POST', target, _bounded_chunks(), False, headers, streaming=True) as response:
+                request[UPLOAD_STAGE] = 'read-mac-response'
+                data = await response.read()
+                request[UPLOAD_STAGE] = 'mac-response'
+                resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
+                for fwd in ('Retry-After', 'X-Content-Type-Options'):
+                    if fwd in response.headers:
+                        resp_headers[fwd] = response.headers[fwd]
+                return web.Response(
+                    status=response.status,
+                    body=data,
+                    content_type=response.content_type,
+                    headers=resp_headers,
+                )
+        except web.HTTPRequestEntityTooLarge:
+            raise
+        except ClientError:
+            if overflow:
+                raise web.HTTPRequestEntityTooLarge(
+                    max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
+                    actual_size=MAX_ATTACHMENT_UPLOAD_BYTES + 1,
+                )
+            raise
+
+    async def _proxy_attachment_download(self, request, target, headers):
+        async with await self.upstream('GET', target, None, False, headers, streaming=True) as upstream:
+            if upstream.status != 200:
+                err_body = await upstream.read()
+                return web.Response(
+                    status=upstream.status,
+                    body=err_body,
+                    content_type=upstream.content_type,
+                    headers={'Cache-Control': 'no-store'},
+                )
+            resp_headers = {
+                'Content-Type': upstream.headers.get('Content-Type', 'application/octet-stream'),
+                'Cache-Control': upstream.headers.get('Cache-Control', 'no-store'),
+            }
+            for fwd in ('Content-Length', 'X-Content-Type-Options'):
+                if fwd in upstream.headers:
+                    resp_headers[fwd] = upstream.headers[fwd]
+            response = web.StreamResponse(status=upstream.status, headers=resp_headers)
+            await response.prepare(request)
+            async for chunk in upstream.content.iter_chunked(64 * 1024):
+                if chunk:
+                    await response.write(chunk)
+            await response.write_eof()
+            return response
 
     async def desktop_frames(self, request):
         feed = DesktopFrameFeed(self.desktop, self.token(request))
@@ -447,7 +530,8 @@ def public_application(service):
     # or a subscription whose response stays open until the phone disconnects.
     routes = {'/v1/capabilities', '/pair/identity', '/momo/v1/conversation',
               '/momo/v1/conversation/snapshot', '/momo/v1/conversation/subscribe',
-              '/momo/v1/conversation/messages', '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
+              '/momo/v1/conversation/messages', '/momo/v1/conversation/attachments',
+              '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
               '/momo/v1/conversation/works',
               '/momo/v1/conversation/feedback', '/momo/v1/conversation/choices/respond',
               '/momo/v1/memories/learned-preferences',
@@ -485,6 +569,7 @@ def public_application(service):
             request.path in routes
             or request.path.startswith('/momo/v1/briefing/reading/image/')
             or request.path.startswith('/momo/v1/scheduled-tasks/')
+            or request.path.startswith('/momo/v1/conversation/attachments/')
         )
         if logged_route and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key] = attempt

@@ -29,6 +29,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
         public var conversationEvents: Bool? = nil
         public var domainEvents: Bool? = nil
         public var recordingReferences: Bool? = nil
+        public var binaryAttachmentUpload: Bool? = nil
         public var chatFeedback: Bool? = nil
         enum CodingKeys: String, CodingKey {
             case sharedConversation = "shared_conversation", serverOwnedCompletion = "server_owned_completion"
@@ -39,6 +40,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
             case conversationEvents = "conversation_events"
             case domainEvents = "domain_events"
             case recordingReferences = "recording_references"
+            case binaryAttachmentUpload = "binary_attachment_upload"
             case chatFeedback = "chat_feedback"
         }
     }
@@ -833,7 +835,11 @@ extension AgentClient {
                     "media_type": item.mediaType,
                     "byte_count": item.byteCount
                 ]
-                if let data = item.data { dict["data"] = data.base64EncodedString() }
+                if let sha = item.assetSHA256 {
+                    dict["asset_sha256"] = sha
+                } else if let data = item.data {
+                    dict["data"] = data.base64EncodedString()
+                }
                 if let text = item.text { dict["text"] = text }
                 if let preview = item.preview { dict["preview"] = preview.base64EncodedString() }
                 if let recording = item.recording {

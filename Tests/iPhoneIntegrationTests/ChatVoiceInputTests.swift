@@ -2714,7 +2714,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(reportedInsets.last ?? -1, 0, accuracy: 0.5)
         dockVC.composerBar.textView.resignFirstResponder()
 
-        // Verify zero-copy file URL image importer produces both 1536px JPEG and 160px preview.
+        // Verify lossless file URL image importer preserves original bytes and generates a 320px thumbnail preview.
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480))
         let imgData = renderer.jpegData(withCompressionQuality: 0.85) { ctx in
             UIColor.systemTeal.setFill()
@@ -2726,9 +2726,10 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
 
         let imported = try ClientAttachmentImporter.image(at: tempFile, name: "sample.jpg")
         XCTAssertEqual(imported.kind, .image)
-        XCTAssertNotNil(imported.data)
+        XCTAssertEqual(imported.mediaType, "image/jpeg")
+        XCTAssertEqual(imported.data, imgData)
         XCTAssertNotNil(imported.preview)
-        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, imported.data?.count ?? 0)
+        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, 64_000)
     }
 
     func testPhoneSourcesSyncCoalescesPerKindChangesAndSkipsUnchangedDigestUploads() async throws {

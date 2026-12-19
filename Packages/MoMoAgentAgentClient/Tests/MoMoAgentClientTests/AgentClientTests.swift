@@ -222,6 +222,126 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         catch AgentClientError.responseTooLarge { }
     }
 
+    func testConversationAttachmentDownloadSupportsUpTo50MiBAndValidatesDigest() async throws {
+        let digest = String(repeating: "a", count: 64)
+        let thirtyMiB = Data(repeating: 0x42, count: 30 * 1024 * 1024)
+        let okTransport = ByteStub(status: 200, chunks: [thirtyMiB], contentType: "application/octet-stream")
+        let fetched = try await client(transport: okTransport).conversationAttachment(sha256: digest)
+        XCTAssertEqual(fetched.count, thirtyMiB.count)
+        let recorded = await okTransport.request
+        XCTAssertEqual(recorded?.url?.path, "/momo/v1/conversation/attachments/\(digest)")
+
+        let oversizeTransport = ByteStub(status: 200, chunks: [Data(repeating: 0x42, count: 50 * 1024 * 1024 + 1)],
+                                         contentType: "application/octet-stream")
+        do {
+            _ = try await client(transport: oversizeTransport).conversationAttachment(sha256: digest)
+            XCTFail("Expected 50 MiB download limit")
+        } catch AgentClientError.responseTooLarge { }
+
+        do {
+            _ = try await client(transport: okTransport).conversationAttachment(sha256: "../etc/passwd")
+            XCTFail("Expected invalid digest rejection")
+        } catch AgentClientError.invalidInput { }
+    }
+
+    func testConversationAttachmentBinaryUploadEndpoint() async throws {
+        let payload = Data(repeating: 0x5A, count: 6 * 1024 * 1024)
+        let digest = String(repeating: "b", count: 64)
+        let responseBody = Data(#"{"asset_sha256":"\#(digest)","byte_count":\#(payload.count),"media_type":"image/png"}"#.utf8)
+        let exclusiveTransport = ByteStub(
+            status: 200,
+            chunks: [responseBody],
+            contentType: "application/json",
+            requiresExclusiveRouting: true
+        )
+        let opID = UUID()
+        let receipt = try await client(transport: exclusiveTransport).uploadConversationAttachment(
+            payload,
+            mediaType: "image/png",
+            filename: "retina screenshot.png",
+            operationID: opID
+        )
+        XCTAssertEqual(receipt.assetSHA256, digest)
+        XCTAssertEqual(receipt.byteCount, payload.count)
+        XCTAssertEqual(receipt.mediaType, "image/png")
+        let recorded = await exclusiveTransport.request
+        XCTAssertEqual(recorded?.httpMethod, "POST")
+        XCTAssertEqual(recorded?.url?.path, "/momo/v1/conversation/attachments")
+        XCTAssertEqual(recorded?.value(forHTTPHeaderField: "Content-Type"), "image/png")
+        XCTAssertEqual(recorded?.value(forHTTPHeaderField: "Idempotency-Key"), opID.uuidString.lowercased())
+        XCTAssertEqual(recorded?.httpBody?.count, payload.count)
+
+        // Non-exclusive transport (e.g. 32 KiB WebRTC DataChannel) must be bypassed in favor of HTTPS.
+        APIStub.state.reset(status: 200, body: String(decoding: responseBody, as: UTF8.self))
+        let rtcStub = ByteStub(status: 500, chunks: [], requiresExclusiveRouting: false)
+        let viaHTTPS = try await client(transport: rtcStub).uploadConversationAttachment(
+            payload,
+            mediaType: "image/png",
+            filename: "fallback.png",
+            operationID: opID
+        )
+        XCTAssertEqual(viaHTTPS.assetSHA256, digest)
+        let rtcRecorded = await rtcStub.request
+        XCTAssertNil(rtcRecorded)
+        XCTAssertEqual(APIStub.state.requests().last?.url?.path, "/momo/v1/conversation/attachments")
+
+        do {
+            _ = try await client(transport: exclusiveTransport).uploadConversationAttachment(
+                Data(repeating: 0x01, count: 50 * 1024 * 1024 + 1),
+                mediaType: "image/png",
+                filename: "too-big.png",
+                operationID: UUID()
+            )
+            XCTFail("Expected 50 MiB upload limit")
+        } catch AgentClientError.invalidInput { }
+    }
+
+    func testAgentAttachmentValidationAndRemotePayloadResolution() throws {
+        let sixMiB = Data(repeating: 1, count: 6 * 1024 * 1024)
+        let fortyMiB = Data(repeating: 2, count: 40 * 1024 * 1024)
+        let fiftyMiB = Data(repeating: 3, count: 50 * 1024 * 1024)
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "retina.png", kind: .image, mediaType: "image/png", byteCount: sixMiB.count, data: sixMiB)
+        ]))
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "photo.heic", kind: .image, mediaType: "image/heic", byteCount: fiftyMiB.count, data: fiftyMiB)
+        ]))
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "a.webp", kind: .image, mediaType: "image/webp", byteCount: fortyMiB.count, data: fortyMiB),
+            AgentAttachment(name: "b.png", kind: .image, mediaType: "image/png", byteCount: fortyMiB.count, data: fortyMiB),
+        ]))
+        // > 50 MiB single attachment rejected
+        XCTAssertThrowsError(try AgentAttachment.validate([
+            AgentAttachment(name: "oversize.png", kind: .image, mediaType: "image/png",
+                            byteCount: 50 * 1024 * 1024 + 1, data: Data(repeating: 4, count: 50 * 1024 * 1024 + 1))
+        ]))
+        // > 100 MiB total across message rejected (3 x 40 MiB = 120 MiB)
+        let digest = String(repeating: "f", count: 64)
+        XCTAssertThrowsError(try AgentAttachment.validate([
+            AgentAttachment(name: "a.png", kind: .image, mediaType: "image/png", byteCount: 40 * 1024 * 1024, assetSHA256: digest),
+            AgentAttachment(name: "b.png", kind: .image, mediaType: "image/png", byteCount: 40 * 1024 * 1024, assetSHA256: digest),
+            AgentAttachment(name: "c.png", kind: .image, mediaType: "image/png", byteCount: 40 * 1024 * 1024, assetSHA256: digest),
+        ]))
+
+        let json = """
+        {"id":"11111111-1111-1111-1111-111111111111","name":"dream.png","kind":"image","media_type":"image/png","byte_count":5242880,"asset_sha256":"\(digest)"}
+        """
+        let decoded = try JSONDecoder().decode(AgentAttachment.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.assetSHA256, digest)
+        XCTAssertTrue(decoded.needsRemotePayload)
+        let resolvedImage = decoded.withResolvedPayload(Data([0x89, 0x50, 0x4E, 0x47]))
+        XCTAssertFalse(resolvedImage.needsRemotePayload)
+        XCTAssertEqual(resolvedImage.data, Data([0x89, 0x50, 0x4E, 0x47]))
+
+        let htmlMeta = AgentAttachment(name: "report.html", kind: .document, mediaType: "text/html",
+                                       byteCount: 24, assetSHA256: digest)
+        XCTAssertTrue(htmlMeta.needsRemotePayload)
+        let resolvedHTML = htmlMeta.withResolvedPayload(Data("<html><body>ok</body></html>".utf8))
+        XCTAssertFalse(resolvedHTML.needsRemotePayload)
+        XCTAssertEqual(resolvedHTML.text, "<html><body>ok</body></html>")
+        XCTAssertNil(resolvedHTML.data)
+    }
+
     func testPrivateTransportNeverFallsBackForTasksSyncOrSSE() async throws {
         APIStub.state.reset(status: 200, body: "{}")
         let configuration = URLSessionConfiguration.ephemeral
@@ -287,10 +407,21 @@ private actor ByteStub: AgentTransport {
     let chunks: [Data]
     let contentType: String
     let fails: Bool
+    let requiresExclusiveRouting: Bool
     var request: URLRequest?
     var http = false
-    init(status: Int, chunks: [Data], contentType: String = "application/json", fails: Bool = false) {
-        self.status = status; self.chunks = chunks; self.contentType = contentType; self.fails = fails
+    init(
+        status: Int,
+        chunks: [Data],
+        contentType: String = "application/json",
+        fails: Bool = false,
+        requiresExclusiveRouting: Bool = false
+    ) {
+        self.status = status
+        self.chunks = chunks
+        self.contentType = contentType
+        self.fails = fails
+        self.requiresExclusiveRouting = requiresExclusiveRouting
     }
     func useHTTP() { http = true }
     func open(_ request: URLRequest) async throws -> AgentByteStream? {

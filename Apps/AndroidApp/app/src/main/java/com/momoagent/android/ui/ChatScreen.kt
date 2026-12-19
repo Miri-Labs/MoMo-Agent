@@ -256,8 +256,11 @@ fun ChatScreen(
         }
         scope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { imageAttachment(context, uri) } }
-            result.onSuccess { store.addAttachment(it) }
-                .onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+            result.onSuccess { item ->
+                if (!store.addAttachment(item)) {
+                    attachmentFailure = context.getString(R.string.chat_attachment_invalid)
+                }
+            }.onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
         }
     }
 
@@ -554,7 +557,11 @@ fun ChatScreen(
     }
 
     preview?.let { item ->
-        AttachmentPreviewDialog(item, onClose = { preview = null })
+        AttachmentPreviewDialog(
+            item = item,
+            loadRemoteBytes = { store.resolveAttachmentBytes(it) },
+            onClose = { preview = null },
+        )
     }
 
     if (showingTasks) {
@@ -1036,14 +1043,24 @@ private fun Banner(
 }
 
 @Composable
-private fun AttachmentPreviewDialog(item: AgentAttachment, onClose: () -> Unit) {
+private fun AttachmentPreviewDialog(
+    item: AgentAttachment,
+    loadRemoteBytes: suspend (AgentAttachment) -> ByteArray?,
+    onClose: () -> Unit,
+) {
     val palette = LocalMoMoPalette.current
-    val image = remember(item.preview) {
-        item.preview?.let { value ->
-            runCatching {
-                val bytes = Base64.decode(value, Base64.NO_WRAP)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            }.getOrNull()
+    var remoteBytes by remember(item.id, item.assetSha256) { mutableStateOf<ByteArray?>(null) }
+    LaunchedEffect(item.id, item.assetSha256) {
+        if (item.data == null && item.assetSha256 != null) {
+            remoteBytes = loadRemoteBytes(item)
+        }
+    }
+    val image = remember(item.data, item.preview, remoteBytes) {
+        val raw = remoteBytes ?: (item.data ?: item.preview)?.let { value ->
+            runCatching { Base64.decode(value, Base64.NO_WRAP) }.getOrNull()
+        }
+        raw?.let { bytes ->
+            runCatching { decodeBoundedBitmap(bytes, maxSide = 2048) }.getOrNull()
         }
     }
     GlassDialog(
@@ -1082,12 +1099,12 @@ private fun copyText(context: Context, value: String) {
 
 private fun imageAttachment(context: Context, uri: Uri): AgentAttachment {
     val resolver = context.contentResolver
-    val mime = resolver.getType(uri) ?: throw IllegalArgumentException("unknown type")
-    if (mime !in setOf("image/jpeg", "image/png")) throw IllegalArgumentException("unsupported image")
+    val mime = (resolver.getType(uri) ?: throw IllegalArgumentException("unknown type")).lowercase()
+    if (mime !in AgentAttachment.SUPPORTED_IMAGE_MEDIA_TYPES) throw IllegalArgumentException("unsupported image")
     val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
         ?: throw IllegalArgumentException("cannot read image")
-    if (bytes.isEmpty() || bytes.size > 1_048_576) throw IllegalArgumentException("image too large")
-    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    if (bytes.isEmpty() || bytes.size > AgentAttachment.MAX_ATTACHMENT_BYTES) throw IllegalArgumentException("image too large")
+    val bitmap = decodeBoundedBitmap(bytes, maxSide = 512)
         ?: throw IllegalArgumentException("cannot decode image")
     val preview = previewJpeg(bitmap) ?: throw IllegalArgumentException("cannot preview image")
     if (preview.size > 64_000) throw IllegalArgumentException("preview too large")
@@ -1100,6 +1117,19 @@ private fun imageAttachment(context: Context, uri: Uri): AgentAttachment {
         data = Base64.encodeToString(bytes, Base64.NO_WRAP),
         preview = Base64.encodeToString(preview, Base64.NO_WRAP),
     )
+}
+
+private fun decodeBoundedBitmap(bytes: ByteArray, maxSide: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    if (longest <= 0) return null
+    var sample = 1
+    while (longest / (sample * 2) >= maxSide) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
 }
 
 private fun documentAttachment(context: Context, uri: Uri): AgentAttachment {

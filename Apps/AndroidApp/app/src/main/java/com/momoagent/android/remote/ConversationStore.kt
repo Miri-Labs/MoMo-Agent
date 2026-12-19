@@ -163,10 +163,30 @@ class ConversationStore(
         _state.update { it.copy(draft = value) }
     }
 
-    fun addAttachment(value: AgentAttachment) {
+    fun addAttachment(value: AgentAttachment): Boolean {
+        var added = false
         _state.update { current ->
-            if (current.attachments.size >= 4) current
-            else current.copy(attachments = current.attachments + value)
+            val currentTotal = current.attachments.sumOf { it.byteCount.toLong() }
+            if (current.attachments.size >= 4 ||
+                value.byteCount > AgentAttachment.MAX_ATTACHMENT_BYTES ||
+                currentTotal + value.byteCount.toLong() > AgentAttachment.MAX_TOTAL_ATTACHMENT_BYTES
+            ) {
+                current
+            } else {
+                added = true
+                current.copy(attachments = current.attachments + value)
+            }
+        }
+        return added
+    }
+
+    suspend fun resolveAttachmentBytes(item: AgentAttachment): ByteArray? {
+        item.data?.let { encoded ->
+            return runCatching { java.util.Base64.getDecoder().decode(encoded) }.getOrNull()
+        }
+        val sha = item.assetSha256 ?: return null
+        return withContext(Dispatchers.IO) {
+            runCatching { api.downloadConversationAttachment(connection, credential, sha) }.getOrNull()
         }
     }
 
@@ -561,12 +581,53 @@ class ConversationStore(
         }
     }
 
+    private fun prepareAttachmentsForSend(attachments: List<AgentAttachment>): List<AgentAttachment> {
+        if (attachments.none { it.data != null && it.assetSha256 == null }) return attachments
+        val inlineImageTotal = attachments
+            .filter { it.kind == "image" && it.assetSha256 == null && it.data != null }
+            .sumOf { it.byteCount }
+        val legacyInlineAllowed = attachments.all { item ->
+            if (item.data == null || item.assetSha256 != null) true
+            else item.kind == "image" &&
+                item.mediaType.lowercase(Locale.ROOT) in setOf("image/jpeg", "image/png") &&
+                item.byteCount <= AgentAttachment.MAX_INLINE_LEGACY_IMAGE_BYTES
+        } && inlineImageTotal <= AgentAttachment.MAX_INLINE_LEGACY_TOTAL_IMAGE_BYTES
+
+        val uploaded = ArrayList<AgentAttachment>(attachments.size)
+        for (item in attachments) {
+            val rawBase64 = item.data
+            if (rawBase64 == null || item.assetSha256 != null) {
+                uploaded.add(item)
+                continue
+            }
+            val rawBytes = java.util.Base64.getDecoder().decode(rawBase64)
+            try {
+                val receipt = api.uploadConversationAttachment(
+                    connection = connection,
+                    credential = credential,
+                    bytes = rawBytes,
+                    mediaType = item.mediaType,
+                    filename = item.name,
+                    operationID = item.id,
+                )
+                uploaded.add(item.copy(data = null, byteCount = receipt.byteCount, assetSha256 = receipt.assetSha256))
+            } catch (error: AgentHttpException) {
+                if (error.status == 404 && legacyInlineAllowed) {
+                    return attachments
+                }
+                throw error
+            }
+        }
+        return uploaded
+    }
+
     private fun dispatch(outgoing: OutgoingMessage) {
         if (!dispatching.add(outgoing.operationID)) return
         scope.launch {
             try {
                 val run = withContext(Dispatchers.IO) {
-                    api.sendMessage(connection, credential, outgoing.content, outgoing.operationID, outgoing.attachments)
+                    val prepared = prepareAttachmentsForSend(outgoing.attachments)
+                    api.sendMessage(connection, credential, outgoing.content, outgoing.operationID, prepared)
                 }
                 // The Mac durably accepted this operation. A lost response replays the same ID.
                 withContext(Dispatchers.IO) { checkpointSend(outgoing.operationID, null) }

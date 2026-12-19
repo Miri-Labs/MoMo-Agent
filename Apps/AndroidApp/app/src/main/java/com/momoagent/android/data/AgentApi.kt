@@ -246,6 +246,77 @@ class AgentApi {
         return execute(request, clientFor(connection.tlsSHA256))
     }
 
+    fun uploadConversationAttachment(
+        connection: AgentConnection,
+        credential: String,
+        bytes: ByteArray,
+        mediaType: String,
+        filename: String,
+        operationID: String,
+    ): UploadedAttachmentReceipt {
+        require(bytes.isNotEmpty() && bytes.size <= AgentAttachment.MAX_ATTACHMENT_BYTES) {
+            "attachment too large"
+        }
+        val safeFilename = URLEncoder.encode(
+            filename.replace("\r", "").replace("\n", "").take(256).ifBlank { "attachment" },
+            "UTF-8",
+        )
+        val contentMediaType = runCatching { mediaType.toMediaType() }
+            .getOrElse { "application/octet-stream".toMediaType() }
+        val request = authenticated(connection, credential, join(connection.baseURL, "momo/v1/conversation/attachments"))
+            .header("Content-Type", contentMediaType.toString())
+            .header("Idempotency-Key", operationID)
+            .header("X-MoMo-Filename", safeFilename)
+            .header("Accept", "application/json")
+            .post(bytes.toRequestBody(contentMediaType))
+            .build()
+        val uploadClient = clientFor(connection.tlsSHA256).newBuilder()
+            .writeTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
+            .build()
+        return execute(request, uploadClient)
+    }
+
+    fun downloadConversationAttachment(
+        connection: AgentConnection,
+        credential: String,
+        sha256: String,
+    ): ByteArray {
+        require(Regex("^[a-f0-9]{64}$").matches(sha256)) { "invalid attachment digest" }
+        val request = authenticated(
+            connection,
+            credential,
+            join(connection.baseURL, "momo/v1/conversation/attachments/$sha256"),
+        )
+            .get()
+            .build()
+        val downloadClient = clientFor(connection.tlsSHA256).newBuilder()
+            .readTimeout(180, TimeUnit.SECONDS)
+            .build()
+        downloadClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw AgentHttpException(response.code, response.body?.string()?.take(512).orEmpty())
+            }
+            val body = response.body ?: throw IOException("Missing attachment body")
+            val contentLength = body.contentLength()
+            if (contentLength > AgentAttachment.MAX_ATTACHMENT_BYTES) {
+                throw IOException("Attachment exceeds 50 MiB limit")
+            }
+            val stream = body.byteStream()
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(32 * 1024)
+            while (true) {
+                val read = stream.read(buffer)
+                if (read <= 0) break
+                if (out.size() + read > AgentAttachment.MAX_ATTACHMENT_BYTES) {
+                    throw IOException("Attachment exceeds 50 MiB limit")
+                }
+                out.write(buffer, 0, read)
+            }
+            return out.toByteArray()
+        }
+    }
+
     fun sendMessage(
         connection: AgentConnection,
         credential: String,
