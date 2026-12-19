@@ -4693,12 +4693,15 @@ class SuperAgentGateway:
             "decisions": decisions,
         }
 
+    class _RequestPayloadTooLargeError(ValueError):
+        pass
+
     async def _read_optional_json_body(self, request: web.Request, *, max_bytes: int = 262_144) -> dict:
         raw = await request.read()
         if not raw:
             return {}
         if len(raw) > max_bytes:
-            raise ValueError("Payload too large")
+            raise self._RequestPayloadTooLargeError("Payload too large")
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError("JSON object required")
@@ -4709,8 +4712,16 @@ class SuperAgentGateway:
             return refused
         try:
             body = await self._read_optional_json_body(request, max_bytes=512 * 1024)
-        except (ValueError, UnicodeDecodeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        except self._RequestPayloadTooLargeError:
+            return web.json_response(
+                {"error": {"code": "payload_too_large", "message": "诊断日志请求体过大，请稍后重试。"}},
+                status=413,
+            )
+        except (ValueError, UnicodeDecodeError):
+            return web.json_response(
+                {"error": {"code": "invalid_request", "message": "诊断请求格式无效，请稍后重试。"}},
+                status=400,
+            )
         client_context = {
             k: body[k] for k in ("platform", "client_version", "client_build", "note") if isinstance(body.get(k), str)
         }
@@ -4755,8 +4766,16 @@ class SuperAgentGateway:
             return refused
         try:
             body = await self._read_optional_json_body(request, max_bytes=512 * 1024)
-        except (ValueError, UnicodeDecodeError) as exc:
-            return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
+        except self._RequestPayloadTooLargeError:
+            return web.json_response(
+                {"error": {"code": "payload_too_large", "message": "诊断日志请求体过大，请稍后重试。"}},
+                status=413,
+            )
+        except (ValueError, UnicodeDecodeError):
+            return web.json_response(
+                {"error": {"code": "invalid_request", "message": "诊断请求格式无效，请稍后重试。"}},
+                status=400,
+            )
         raw_idem = (request.headers.get("Idempotency-Key") or "").strip()
         idem_key = raw_idem if self._DIAGNOSTICS_IDEMPOTENCY_RE.fullmatch(raw_idem) else None
         now = time.monotonic()
@@ -4812,15 +4831,21 @@ class SuperAgentGateway:
                 {"error": {"code": exc.code, "message": str(exc)}},
                 status=exc.status,
             )
-        except ValueError as exc:
+        except ValueError:
             return web.json_response(
-                {"error": {"code": "invalid_config", "message": str(exc)}},
+                {"error": {"code": "invalid_config", "message": "Mac 端诊断上传配置无效，请检查设置后重试。"}},
                 status=400,
             )
         except Exception as exc:
             log.warning("diagnostics.upload_unexpected error_type=%s detail=%s", type(exc).__name__, exc)
+            platform_label = str(client_context.get("platform") or "macOS").lower()
+            fallback_msg = (
+                "上传诊断日志失败，请稍后重试或先导出本地 ZIP。"
+                if platform_label.startswith("mac")
+                else "上传诊断日志失败，请稍后重试。"
+            )
             return web.json_response(
-                {"error": {"code": "upload_failed", "message": "上传诊断日志失败，请稍后重试或先导出本地 ZIP。"}},
+                {"error": {"code": "upload_failed", "message": fallback_msg}},
                 status=500,
             )
 

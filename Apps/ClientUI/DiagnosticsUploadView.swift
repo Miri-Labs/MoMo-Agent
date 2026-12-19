@@ -23,6 +23,7 @@ struct DiagnosticsUploadSection: View {
     @State private var retryingPending = false
     @State private var exporting = false
     @State private var uploadResult: DiagnosticsUploadResult?
+    @State private var suppressedExternalBundleID: String?
     @State private var exportResult: DiagnosticsExportResult?
     @State private var errorMessage: String?
     @State private var copied = false
@@ -71,7 +72,11 @@ struct DiagnosticsUploadSection: View {
 
     private var displayedResult: DiagnosticsUploadResult? {
         if pendingUpload != nil { return nil }
-        return uploadResult ?? externalResult
+        if let errorMessage, !errorMessage.isEmpty { return nil }
+        if let external = externalResult, external.bundleID != suppressedExternalBundleID {
+            return external
+        }
+        return uploadResult
     }
 
     private var isBusy: Bool {
@@ -150,6 +155,16 @@ struct DiagnosticsUploadSection: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 2)
+        .onChange(of: externalResult?.bundleID) { _, newBundleID in
+            if let newBundleID, newBundleID != suppressedExternalBundleID {
+                suppressedExternalBundleID = nil
+                if uploadResult?.bundleID != newBundleID {
+                    uploadResult = nil
+                    errorMessage = nil
+                    copied = false
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -232,6 +247,8 @@ struct DiagnosticsUploadSection: View {
                 if let onCancelPending {
                     Button(role: .destructive) {
                         errorMessage = nil
+                        uploadResult = nil
+                        suppressedExternalBundleID = externalResult?.bundleID
                         onCancelPending()
                     } label: {
                         Text("取消排队")
@@ -293,21 +310,29 @@ struct DiagnosticsUploadSection: View {
         .accessibilityIdentifier("diagnostics.upload.success")
     }
 
+    private func handleUploadOutcome(_ outcome: DualDiagnosticsUploadOutcome) {
+        switch outcome {
+        case .uploaded(let result):
+            uploadResult = result
+            suppressedExternalBundleID = nil
+            copyBundleID(result.bundleID)
+        case .queuedWaitingForMac:
+            uploadResult = nil
+            suppressedExternalBundleID = externalResult?.bundleID
+        }
+    }
+
     private func triggerUpload() async {
         guard !isBusy else { return }
         uploading = true
+        uploadResult = nil
+        suppressedExternalBundleID = externalResult?.bundleID
         errorMessage = nil
         copied = false
         defer { uploading = false }
         do {
             let outcome = try await onSubmit(note)
-            switch outcome {
-            case .uploaded(let result):
-                uploadResult = result
-                copyBundleID(result.bundleID)
-            case .queuedWaitingForMac:
-                uploadResult = nil
-            }
+            handleUploadOutcome(outcome)
         } catch where Task.isCancelled && AgentTransportFailure.isCancelled(error) {
         } catch {
             errorMessage = Self.readableError(error)
@@ -317,18 +342,14 @@ struct DiagnosticsUploadSection: View {
     private func triggerRetryPending() async {
         guard let onRetryPending, !isBusy else { return }
         retryingPending = true
+        uploadResult = nil
+        suppressedExternalBundleID = externalResult?.bundleID
         errorMessage = nil
         copied = false
         defer { retryingPending = false }
         do {
             if let outcome = try await onRetryPending() {
-                switch outcome {
-                case .uploaded(let result):
-                    uploadResult = result
-                    copyBundleID(result.bundleID)
-                case .queuedWaitingForMac:
-                    uploadResult = nil
-                }
+                handleUploadOutcome(outcome)
             }
         } catch where Task.isCancelled && AgentTransportFailure.isCancelled(error) {
         } catch {
@@ -359,10 +380,16 @@ struct DiagnosticsUploadSection: View {
         copied = true
     }
 
-    private static func shortTimestamp(_ date: Date) -> String {
+    @MainActor
+    private static let shortTimestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    @MainActor
+    private static func shortTimestamp(_ date: Date) -> String {
+        shortTimestampFormatter.string(from: date)
     }
 
     private static func readableError(_ error: Error) -> String {

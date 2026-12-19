@@ -535,14 +535,74 @@ def _compute_included_sides(
     has_client_diag: bool,
     has_client_logs: bool,
 ) -> tuple[list[str], str]:
+    if not (has_client_diag or has_client_logs):
+        return ["mac"], "mac"
     platform_lower = clean_client.get("platform", "").lower()
     if platform_lower.startswith("ios"):
         return ["ios", "mac"], "ios+mac"
     if platform_lower.startswith("android"):
         return ["android", "mac"], "android+mac"
-    if (has_client_diag or has_client_logs) and platform_lower and not platform_lower.startswith("mac"):
+    if platform_lower and not platform_lower.startswith("mac"):
         return [platform_lower[:24], "mac"], f"{platform_lower[:24]}+mac"
     return ["mac"], "mac"
+
+
+def _slice_utf8_tail(data: bytes, max_bytes: int) -> bytes:
+    """Slice at most `max_bytes` from the end of UTF-8 bytes without splitting a codepoint."""
+    if max_bytes <= 0:
+        return b""
+    if len(data) <= max_bytes:
+        return data
+    tail = data[-max_bytes:]
+    idx = 0
+    while idx < len(tail) and (tail[idx] & 0xC0) == 0x80:
+        idx += 1
+    return tail[idx:]
+
+
+def _build_truncated_json_client_log(
+    redacted_text: str,
+    *,
+    original_bytes: int,
+    max_bytes: int,
+) -> bytes:
+    """Return a valid, UTF-8-safe JSON wrapper bounded strictly to `max_bytes`."""
+    if max_bytes <= 0:
+        return b""
+    base_envelope = {
+        "truncated": True,
+        "original_bytes": original_bytes,
+        "max_bytes": max_bytes,
+        "tail_preview": "",
+    }
+    base_bytes = (json.dumps(base_envelope, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(base_bytes) > max_bytes:
+        minimal = b'{"truncated":true}\n'
+        return minimal if len(minimal) <= max_bytes else b""
+
+    raw_redacted = redacted_text.encode("utf-8")
+    preview_budget = max(0, max_bytes - len(base_bytes))
+    while preview_budget >= 0:
+        preview = _slice_utf8_tail(raw_redacted, preview_budget).decode("utf-8", errors="ignore")
+        candidate = (
+            json.dumps(
+                {
+                    "truncated": True,
+                    "original_bytes": original_bytes,
+                    "max_bytes": max_bytes,
+                    "tail_preview": preview,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+        if len(candidate) <= max_bytes:
+            return candidate
+        if preview_budget == 0:
+            break
+        overshoot = len(candidate) - max_bytes
+        preview_budget = max(0, preview_budget - max(overshoot, preview_budget // 4, 1))
+    return base_bytes
 
 
 def _sanitize_client_logs(raw: dict[str, Any] | None) -> list[tuple[str, bytes]]:
@@ -550,36 +610,67 @@ def _sanitize_client_logs(raw: dict[str, Any] | None) -> list[tuple[str, bytes]]
     if not isinstance(raw, dict):
         return []
     out: list[tuple[str, bytes]] = []
+    seen_names: set[str] = set()
     remaining_budget = MAX_TOTAL_CLIENT_LOGS_BYTES
-    for key in sorted(raw.keys()):
+    truncation_banner = "[... truncated earlier client log bytes ...]\n"
+    truncation_banner_bytes = truncation_banner.encode("utf-8")
+    sorted_keys = sorted(
+        (k for k in raw.keys() if isinstance(k, str)),
+        key=lambda k: (k.strip().lower(), k != k.strip().lower(), k),
+    )
+    for key in sorted_keys:
         if len(out) >= MAX_CLIENT_LOG_FILES or remaining_budget <= 0:
             break
-        if not isinstance(key, str):
-            continue
         name = key.strip().lower()
-        if not _SAFE_CLIENT_LOG_NAME_RE.fullmatch(name) or ".." in name:
+        if not _SAFE_CLIENT_LOG_NAME_RE.fullmatch(name) or ".." in name or name in seen_names:
             continue
         val = raw.get(key)
         if not isinstance(val, str) or not val.strip():
             continue
         raw_bytes = val.encode("utf-8", errors="replace")
         cap = min(MAX_SINGLE_CLIENT_LOG_BYTES, remaining_budget)
-        if len(raw_bytes) > cap:
-            # Preserve the newest tail when a line-oriented log exceeds the cap.
-            raw_bytes = raw_bytes[-cap:]
-            text = raw_bytes.decode("utf-8", errors="replace")
-            if not name.endswith(".json"):
-                text = "[... truncated earlier client log bytes ...]\n" + text
+        is_json = name.endswith(".json")
+        was_truncated = len(raw_bytes) > cap
+        if was_truncated:
+            sliced = _slice_utf8_tail(raw_bytes, cap)
+            text = sliced.decode("utf-8", errors="replace")
         else:
             text = raw_bytes.decode("utf-8", errors="replace")
         redacted = redact_paths(redact_text(text))
-        if not redacted.endswith("\n"):
-            redacted += "\n"
-        encoded = redacted.encode("utf-8")
-        if len(encoded) > remaining_budget:
-            encoded = encoded[-remaining_budget:]
+
+        if is_json:
+            if was_truncated:
+                encoded = _build_truncated_json_client_log(
+                    redacted,
+                    original_bytes=len(raw_bytes),
+                    max_bytes=cap,
+                )
+            else:
+                if not redacted.endswith("\n"):
+                    redacted += "\n"
+                encoded = redacted.encode("utf-8")
+                if len(encoded) > cap:
+                    encoded = _build_truncated_json_client_log(
+                        redacted,
+                        original_bytes=len(raw_bytes),
+                        max_bytes=cap,
+                    )
+        else:
+            if was_truncated:
+                redacted = truncation_banner + redacted
+            if not redacted.endswith("\n"):
+                redacted += "\n"
+            encoded = redacted.encode("utf-8")
+            if len(encoded) > cap:
+                if cap > len(truncation_banner_bytes):
+                    body_tail = _slice_utf8_tail(encoded, cap - len(truncation_banner_bytes))
+                    encoded = truncation_banner_bytes + body_tail
+                else:
+                    encoded = _slice_utf8_tail(encoded, cap)
+
         if not encoded:
             continue
+        seen_names.add(name)
         out.append((f"logs/client/{name}", encoded))
         remaining_budget -= len(encoded)
     return out
@@ -724,12 +815,23 @@ def build_diagnostics_zip_bytes(
         trimmed = [item for item in artifacts if not item[2]]
         zip_bytes, included_files = _pack(trimmed)
     if len(zip_bytes) > max_zip_bytes:
-        # Still oversized (extremely unlikely for text logs): halve primary log tails.
-        compact = [
-            (name, payload[-(128 * 1024):], opt)
-            for name, payload, opt in artifacts
-            if not opt
-        ]
+        # Still oversized (extremely unlikely for text logs): halve primary log tails safely.
+        compact: list[tuple[str, bytes, bool]] = []
+        for name, payload, opt in artifacts:
+            if opt:
+                continue
+            if len(payload) > 128 * 1024:
+                if name.endswith(".json"):
+                    trimmed_payload = _build_truncated_json_client_log(
+                        payload.decode("utf-8", errors="replace"),
+                        original_bytes=len(payload),
+                        max_bytes=128 * 1024,
+                    )
+                else:
+                    trimmed_payload = _slice_utf8_tail(payload, 128 * 1024)
+            else:
+                trimmed_payload = payload
+            compact.append((name, trimmed_payload, opt))
         zip_bytes, included_files = _pack(compact)
 
     sha256 = hashlib.sha256(zip_bytes).hexdigest()
@@ -829,19 +931,21 @@ def upload_diagnostics_zip(
         client_logs=client_logs,
         repo_root=repo_root,
     )
-    if len(zip_bytes) > MAX_UPLOAD_BUNDLE_BYTES:
-        raise DiagnosticsUploadError(
-            "诊断日志压缩包过大，请改为导出到本地 ZIP 手动发送。",
-            code="payload_too_large",
-            status=413,
-        )
-
     app_info = read_app_version_info(repo_root)
     clean_client = _sanitize_client_context(client_context)
     app_ver = clean_client.get("client_version") or app_info["version"]
     app_build = clean_client.get("client_build") or app_info["build"]
     platform_label = clean_client.get("platform") or "macOS"
+    supports_local_export = platform_label.lower().startswith("mac")
     note = clean_client.get("note") or ""
+
+    if len(zip_bytes) > MAX_UPLOAD_BUNDLE_BYTES:
+        msg = (
+            "诊断日志压缩包过大，请改为导出到本地 ZIP 手动发送。"
+            if supports_local_export
+            else "诊断日志压缩包过大，请稍后重试。"
+        )
+        raise DiagnosticsUploadError(msg, code="payload_too_large", status=413)
 
     headers = {
         "Content-Type": "application/zip",
@@ -865,16 +969,29 @@ def upload_diagnostics_zip(
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         log.warning("diagnostics.upload_http_error status=%d host=%s elapsed_ms=%d", exc.code, safe_endpoint_host(base_url), elapsed_ms)
         if exc.code == 429:
-            raise DiagnosticsUploadError("上传过于频繁，请稍后再试，或先导出到本地 ZIP。", code="rate_limited", status=429) from exc
+            msg = "上传过于频繁，请稍后再试，或先导出到本地 ZIP。" if supports_local_export else "上传过于频繁，请稍后再试。"
+            raise DiagnosticsUploadError(msg, code="rate_limited", status=429) from exc
         if exc.code == 413:
-            raise DiagnosticsUploadError("诊断包超出服务器大小限制，请先导出到本地 ZIP。", code="payload_too_large", status=413) from exc
+            msg = "诊断包超出服务器大小限制，请先导出到本地 ZIP。" if supports_local_export else "诊断包超出服务器大小限制，请稍后重试。"
+            raise DiagnosticsUploadError(msg, code="payload_too_large", status=413) from exc
         if exc.code == 503:
-            raise DiagnosticsUploadError("诊断接收服务暂未就绪，请稍后再试或先导出到本地 ZIP。", code="service_unavailable", status=503) from exc
-        raise DiagnosticsUploadError(f"上传失败（HTTP {exc.code}），请稍后重试或先导出到本地 ZIP。", code="http_error", status=502) from exc
+            msg = "诊断接收服务暂未就绪，请稍后再试或先导出到本地 ZIP。" if supports_local_export else "诊断接收服务暂未就绪，请稍后再试。"
+            raise DiagnosticsUploadError(msg, code="service_unavailable", status=503) from exc
+        msg = (
+            f"上传失败（HTTP {exc.code}），请稍后重试或先导出到本地 ZIP。"
+            if supports_local_export
+            else f"上传失败（HTTP {exc.code}），请稍后重试。"
+        )
+        raise DiagnosticsUploadError(msg, code="http_error", status=502) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         log.warning("diagnostics.upload_network_error host=%s elapsed_ms=%d error_type=%s", safe_endpoint_host(base_url), elapsed_ms, type(exc).__name__)
-        raise DiagnosticsUploadError("无法连接诊断上传服务，请检查网络或先导出到本地 ZIP。", code="network_error", status=503) from exc
+        msg = (
+            "无法连接诊断上传服务，请检查网络或先导出到本地 ZIP。"
+            if supports_local_export
+            else "Mac 端无法连接诊断上传服务，请检查 Mac 网络后重试。"
+        )
+        raise DiagnosticsUploadError(msg, code="network_error", status=503) from exc
 
     try:
         payload = json.loads(raw_body)

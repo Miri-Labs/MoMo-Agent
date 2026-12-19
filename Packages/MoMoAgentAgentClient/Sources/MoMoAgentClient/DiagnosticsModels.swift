@@ -221,23 +221,61 @@ public struct PendingDiagnosticsUploadStore: Sendable {
     }
 }
 
+/// Generation-fenced off-MainActor writer for `PendingDiagnosticsUploadStore` so disk I/O
+/// never blocks `@MainActor` while strictly preserving write/clear ordering.
+public actor PendingDiagnosticsUploadWriter {
+    private let store: PendingDiagnosticsUploadStore
+    private var latestPendingGeneration: UInt64 = 0
+    private var latestCompletedGeneration: UInt64 = 0
+
+    public init(store: PendingDiagnosticsUploadStore) {
+        self.store = store
+    }
+
+    public func writePending(_ pending: PendingDiagnosticsUpload?, generation: UInt64) {
+        guard generation >= latestPendingGeneration else { return }
+        latestPendingGeneration = generation
+        if let pending {
+            store.savePending(pending)
+        } else {
+            store.clearPending()
+        }
+    }
+
+    public func writeLastCompleted(_ result: DiagnosticsUploadResult?, generation: UInt64) {
+        guard generation >= latestCompletedGeneration else { return }
+        latestCompletedGeneration = generation
+        if let result {
+            store.saveLastCompleted(result)
+        } else {
+            store.clearLastCompleted()
+        }
+    }
+}
+
 /// Orchestrates dual-side (iOS + Mac) diagnostics uploads:
-/// 1. Pre-reconnects if the Mac link is not `.ready` so uploads never stall 60s on a dead socket.
-/// 2. Sends the iOS diagnostics snapshot to Mac with a stable `Idempotency-Key` so Mac merges
+/// 1. Fails fast when authentication is required instead of queuing a misleading offline card.
+/// 2. Pre-reconnects if the Mac link is not `.ready` so uploads never stall 60s on a dead socket.
+/// 3. Sends the iOS diagnostics snapshot to Mac with a stable `Idempotency-Key` so Mac merges
 ///    both sides into a single ZIP and deduplicates retries.
-/// 3. On link drop (`-1005`, internal transport `CancellationError`, 502/503/504), reconnects once
+/// 4. On link drop (`-1005`, internal transport `CancellationError`, 502/503/504), reconnects once
 ///    and retries with the same `Idempotency-Key`.
-/// 4. If Mac is still unreachable, NEVER fakes a phone-only success — queues the iOS snapshot for
+/// 5. If Mac is still unreachable, NEVER fakes a phone-only success — queues the iOS snapshot for
 ///    automatic dual-side upload once Mac reconnects.
 public enum DualDiagnosticsUploadExecutor {
     public static func execute(
         payload: DiagnosticsUploadPayload,
         operationID: UUID = UUID(),
         now: Date = Date(),
+        isAuthenticationRequired: @Sendable () async -> Bool = { false },
         isReady: @Sendable () async -> Bool,
         reconnect: @Sendable () async -> Void,
         upload: @Sendable (DiagnosticsUploadPayload, UUID) async throws -> DiagnosticsUploadResult
     ) async throws -> DualDiagnosticsUploadOutcome {
+        if await isAuthenticationRequired() {
+            throw AgentClientError.http(status: 401, code: "unauthorized", message: nil, retryAfter: nil)
+        }
+
         var attemptedReconnect = false
         var attempts = 0
         var lastMacFailure: Error?
@@ -245,6 +283,9 @@ public enum DualDiagnosticsUploadExecutor {
         if await !isReady() {
             attemptedReconnect = true
             await reconnect()
+            if await isAuthenticationRequired() {
+                throw AgentClientError.http(status: 401, code: "unauthorized", message: nil, retryAfter: nil)
+            }
         }
 
         if await isReady() {
@@ -263,6 +304,9 @@ public enum DualDiagnosticsUploadExecutor {
                 if !attemptedReconnect {
                     attemptedReconnect = true
                     await reconnect()
+                    if await isAuthenticationRequired() {
+                        throw AgentClientError.http(status: 401, code: "unauthorized", message: nil, retryAfter: nil)
+                    }
                     if await isReady() {
                         attempts += 1
                         do {
@@ -295,7 +339,360 @@ public enum DualDiagnosticsUploadExecutor {
     }
 }
 
+/// Single-owner `@MainActor` state machine coordinating manual submissions, manual retries,
+/// foreground reconnect flushes, and background delivery flushes for dual-side diagnostics uploads.
+@MainActor
+public final class DualDiagnosticsUploadCoordinator {
+    public struct Dependencies {
+        public var now: @Sendable () -> Date
+        public var canContactServer: @MainActor () -> Bool
+        public var isAuthenticationRequired: @MainActor () -> Bool
+        public var permitsForegroundTransfers: @MainActor () -> Bool
+        public var permitsBackgroundDelivery: @MainActor () -> Bool
+        public var hasBackgroundBudget: @MainActor (TimeInterval) -> Bool
+        public var reconnect: @MainActor () async -> Void
+        public var refreshPayloadForRetry: @MainActor (DiagnosticsUploadPayload, Bool) async -> DiagnosticsUploadPayload
+        public var upload: @MainActor (DiagnosticsUploadPayload, UUID) async throws -> DiagnosticsUploadResult
+        public var onAuthenticationFailure: @MainActor (Error) -> Void
+        public var onQueuedForBackgroundDelivery: @MainActor () -> Void
+        public var onStateChanged: @MainActor (PendingDiagnosticsUpload?, DiagnosticsUploadResult?) -> Void
+        public var persistSynchronously: Bool
+
+        public init(
+            now: @escaping @Sendable () -> Date = Date.init,
+            canContactServer: @escaping @MainActor () -> Bool,
+            isAuthenticationRequired: @escaping @MainActor () -> Bool,
+            permitsForegroundTransfers: @escaping @MainActor () -> Bool,
+            permitsBackgroundDelivery: @escaping @MainActor () -> Bool,
+            hasBackgroundBudget: @escaping @MainActor (TimeInterval) -> Bool = { _ in true },
+            reconnect: @escaping @MainActor () async -> Void,
+            refreshPayloadForRetry: @escaping @MainActor (DiagnosticsUploadPayload, Bool) async -> DiagnosticsUploadPayload = { payload, _ in payload },
+            upload: @escaping @MainActor (DiagnosticsUploadPayload, UUID) async throws -> DiagnosticsUploadResult,
+            onAuthenticationFailure: @escaping @MainActor (Error) -> Void = { _ in },
+            onQueuedForBackgroundDelivery: @escaping @MainActor () -> Void = {},
+            onStateChanged: @escaping @MainActor (PendingDiagnosticsUpload?, DiagnosticsUploadResult?) -> Void = { _, _ in },
+            persistSynchronously: Bool = false
+        ) {
+            self.now = now
+            self.canContactServer = canContactServer
+            self.isAuthenticationRequired = isAuthenticationRequired
+            self.permitsForegroundTransfers = permitsForegroundTransfers
+            self.permitsBackgroundDelivery = permitsBackgroundDelivery
+            self.hasBackgroundBudget = hasBackgroundBudget
+            self.reconnect = reconnect
+            self.refreshPayloadForRetry = refreshPayloadForRetry
+            self.upload = upload
+            self.onAuthenticationFailure = onAuthenticationFailure
+            self.onQueuedForBackgroundDelivery = onQueuedForBackgroundDelivery
+            self.onStateChanged = onStateChanged
+            self.persistSynchronously = persistSynchronously
+        }
+    }
+
+    public static let minimumBackgroundFlushBudgetSeconds: TimeInterval = 10
+
+    public private(set) var pendingUpload: PendingDiagnosticsUpload?
+    public private(set) var lastCompletedUpload: DiagnosticsUploadResult?
+    public private(set) var isUploadInFlight = false
+
+    private let store: PendingDiagnosticsUploadStore
+    private let writer: PendingDiagnosticsUploadWriter
+    private let deps: Dependencies
+    private var pendingPersistGeneration: UInt64 = 0
+    private var completedPersistGeneration: UInt64 = 0
+    private var operationGeneration: UInt64 = 0
+    private var activeAutoFlushTask: Task<Void, Never>?
+
+    public init(store: PendingDiagnosticsUploadStore, dependencies: Dependencies) {
+        self.store = store
+        self.writer = PendingDiagnosticsUploadWriter(store: store)
+        self.deps = dependencies
+        self.pendingUpload = store.loadPending(now: dependencies.now())
+        self.lastCompletedUpload = store.loadLastCompleted()
+        dependencies.onStateChanged(pendingUpload, lastCompletedUpload)
+    }
+
+    public var activePendingUpload: PendingDiagnosticsUpload? {
+        guard let pending = pendingUpload else { return nil }
+        guard !pending.isExpired(now: deps.now()) else { return nil }
+        return pending
+    }
+
+    public var hasPendingUpload: Bool {
+        activePendingUpload != nil
+    }
+
+    public func pruneExpiredPendingIfNeeded() {
+        if let pending = pendingUpload, pending.isExpired(now: deps.now()) {
+            setPending(nil)
+        }
+    }
+
+    public func cancelPending() {
+        operationGeneration &+= 1
+        activeAutoFlushTask?.cancel()
+        activeAutoFlushTask = nil
+        isUploadInFlight = false
+        setPending(nil)
+    }
+
+    public func cancelBackgroundFlush() {
+        activeAutoFlushTask?.cancel()
+        activeAutoFlushTask = nil
+    }
+
+    public func submit(
+        payload: DiagnosticsUploadPayload,
+        operationID: UUID = UUID(),
+        preservingCreatedAt existingCreatedAt: Date? = nil,
+        priorAttempts: Int = 0
+    ) async throws -> DualDiagnosticsUploadOutcome {
+        activeAutoFlushTask?.cancel()
+        activeAutoFlushTask = nil
+        operationGeneration &+= 1
+        let myGeneration = operationGeneration
+        isUploadInFlight = true
+        defer {
+            if operationGeneration == myGeneration {
+                isUploadInFlight = false
+            }
+        }
+        return try await executeSubmit(
+            payload: payload,
+            operationID: operationID,
+            preservingCreatedAt: existingCreatedAt,
+            priorAttempts: priorAttempts,
+            generation: myGeneration
+        )
+    }
+
+    public func retryPending() async throws -> DualDiagnosticsUploadOutcome? {
+        pruneExpiredPendingIfNeeded()
+        guard let pending = pendingUpload else { return nil }
+        activeAutoFlushTask?.cancel()
+        activeAutoFlushTask = nil
+        operationGeneration &+= 1
+        let myGeneration = operationGeneration
+        isUploadInFlight = true
+        defer {
+            if operationGeneration == myGeneration {
+                isUploadInFlight = false
+            }
+        }
+
+        let refreshedPayload = await deps.refreshPayloadForRetry(pending.payload, false)
+        guard operationGeneration == myGeneration,
+              pendingUpload?.operationID == pending.operationID else { return nil }
+        return try await executeSubmit(
+            payload: refreshedPayload,
+            operationID: pending.operationID,
+            preservingCreatedAt: pending.createdAt,
+            priorAttempts: pending.attemptCount,
+            generation: myGeneration
+        )
+    }
+
+    public func flushPendingIfNeeded(allowBackgroundDelivery: Bool = false) async {
+        pruneExpiredPendingIfNeeded()
+        guard !isUploadInFlight, let pending = pendingUpload else { return }
+        guard deps.canContactServer(), !deps.isAuthenticationRequired() else { return }
+        if allowBackgroundDelivery {
+            guard deps.permitsBackgroundDelivery(),
+                  deps.hasBackgroundBudget(Self.minimumBackgroundFlushBudgetSeconds) else { return }
+        } else {
+            guard deps.permitsForegroundTransfers() else { return }
+        }
+
+        operationGeneration &+= 1
+        let myGeneration = operationGeneration
+        isUploadInFlight = true
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.operationGeneration == myGeneration {
+                    self.isUploadInFlight = false
+                    self.activeAutoFlushTask = nil
+                }
+            }
+
+            let refreshedPayload = await self.deps.refreshPayloadForRetry(pending.payload, true)
+            guard !Task.isCancelled,
+                  self.operationGeneration == myGeneration,
+                  self.pendingUpload?.operationID == pending.operationID else { return }
+            do {
+                let result = try await self.deps.upload(refreshedPayload, pending.operationID)
+                guard self.operationGeneration == myGeneration,
+                      self.pendingUpload?.operationID == pending.operationID else { return }
+                self.setPending(nil)
+                self.setLastCompleted(result)
+            } catch {
+                guard self.operationGeneration == myGeneration,
+                      self.pendingUpload?.operationID == pending.operationID else { return }
+                if Task.isCancelled && AgentTransportFailure.isCancelled(error) {
+                    return
+                }
+                if DiagnosticsUploadErrorFormatting.isAuthenticationFailure(error) {
+                    self.deps.onAuthenticationFailure(error)
+                    self.setPending(nil)
+                    return
+                }
+                if !DiagnosticsUploadErrorFormatting.isMacUnavailableFailure(error, taskCancelled: Task.isCancelled) {
+                    self.setPending(nil)
+                    return
+                }
+                let updated = PendingDiagnosticsUpload(
+                    operationID: pending.operationID,
+                    createdAt: pending.createdAt,
+                    payload: pending.payload,
+                    lastFailureMessage: DiagnosticsUploadErrorFormatting.message(for: error),
+                    attemptCount: pending.attemptCount + 1
+                )
+                self.setPending(updated)
+            }
+        }
+        activeAutoFlushTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func executeSubmit(
+        payload: DiagnosticsUploadPayload,
+        operationID: UUID,
+        preservingCreatedAt existingCreatedAt: Date?,
+        priorAttempts: Int,
+        generation myGeneration: UInt64
+    ) async throws -> DualDiagnosticsUploadOutcome {
+        // Explicit new submit supersedes any stale pending item BEFORE reconnect()
+        // so reconnect hooks cannot pick up and double-post the old operationID.
+        if existingCreatedAt == nil, pendingUpload != nil {
+            setPending(nil)
+        }
+
+        if deps.isAuthenticationRequired() || !deps.canContactServer() {
+            setPending(nil)
+            throw AgentClientError.http(status: 401, code: "unauthorized", message: nil, retryAfter: nil)
+        }
+
+        let now = deps.now()
+        do {
+            let outcome = try await DualDiagnosticsUploadExecutor.execute(
+                payload: payload,
+                operationID: operationID,
+                now: now,
+                isAuthenticationRequired: { @MainActor [deps] in
+                    deps.isAuthenticationRequired() || !deps.canContactServer()
+                },
+                isReady: { @MainActor [deps] in
+                    deps.permitsForegroundTransfers() && deps.canContactServer()
+                },
+                reconnect: { @MainActor [deps] in
+                    await deps.reconnect()
+                },
+                upload: { @MainActor [deps] uploadPayload, opID in
+                    try await deps.upload(uploadPayload, opID)
+                }
+            )
+            guard operationGeneration == myGeneration else {
+                return outcome
+            }
+            switch outcome {
+            case .uploaded(let result):
+                setPending(nil)
+                setLastCompleted(result)
+                return .uploaded(result)
+            case .queuedWaitingForMac(let queued):
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime]
+                let queuedCreatedAt = existingCreatedAt ?? queued.createdAt
+                let stampedPayload: DiagnosticsUploadPayload
+                if queued.payload.clientDiagnostics?["queued_at"] == nil {
+                    stampedPayload = queued.payload.withMergedContext(extraDiagnostics: [
+                        "queued_at": iso.string(from: queuedCreatedAt),
+                    ])
+                } else {
+                    stampedPayload = queued.payload
+                }
+                let persisted = PendingDiagnosticsUpload(
+                    operationID: queued.operationID,
+                    createdAt: queuedCreatedAt,
+                    payload: stampedPayload,
+                    lastFailureMessage: queued.lastFailureMessage,
+                    attemptCount: priorAttempts + queued.attemptCount
+                )
+                setPending(persisted)
+                deps.onQueuedForBackgroundDelivery()
+                return .queuedWaitingForMac(persisted)
+            }
+        } catch {
+            if operationGeneration == myGeneration {
+                if DiagnosticsUploadErrorFormatting.isAuthenticationFailure(error) {
+                    deps.onAuthenticationFailure(error)
+                }
+                if !(Task.isCancelled && AgentTransportFailure.isCancelled(error)),
+                   !DiagnosticsUploadErrorFormatting.isMacUnavailableFailure(error, taskCancelled: Task.isCancelled) {
+                    setPending(nil)
+                }
+            }
+            throw error
+        }
+    }
+
+    private func setPending(_ pending: PendingDiagnosticsUpload?) {
+        pendingUpload = pending
+        deps.onStateChanged(pendingUpload, lastCompletedUpload)
+        pendingPersistGeneration &+= 1
+        let generation = pendingPersistGeneration
+        if deps.persistSynchronously {
+            if let pending {
+                store.savePending(pending)
+            } else {
+                store.clearPending()
+            }
+        } else {
+            let writer = self.writer
+            Task.detached(priority: .utility) {
+                await writer.writePending(pending, generation: generation)
+            }
+        }
+    }
+
+    private func setLastCompleted(_ result: DiagnosticsUploadResult?) {
+        lastCompletedUpload = result
+        deps.onStateChanged(pendingUpload, lastCompletedUpload)
+        completedPersistGeneration &+= 1
+        let generation = completedPersistGeneration
+        if deps.persistSynchronously {
+            if let result {
+                store.saveLastCompleted(result)
+            } else {
+                store.clearLastCompleted()
+            }
+        } else {
+            let writer = self.writer
+            Task.detached(priority: .utility) {
+                await writer.writeLastCompleted(result, generation: generation)
+            }
+        }
+    }
+}
+
 public enum DiagnosticsUploadErrorFormatting {
+    /// Returns true when the error represents an expired/revoked pairing credential or
+    /// relay authentication failure that requires re-pairing rather than offline queuing.
+    public static func isAuthenticationFailure(_ error: Error) -> Bool {
+        if case let AgentClientError.http(status, _, _, _) = error {
+            return status == 401
+        }
+        if let relayError = error as? RelayError, relayError == .authentication {
+            return true
+        }
+        return false
+    }
+
     /// Returns true when a failure from the Mac upload endpoint indicates that the Mac
     /// could not be reached (as opposed to the remote diagnostics gateway rejecting the upload),
     /// so iOS should reconnect/retry and, if still unreachable, queue for dual-side upload upon reconnect.
@@ -307,7 +704,6 @@ public enum DiagnosticsUploadErrorFormatting {
         }
         if AgentTransportFailure.isSocketOrLinkFailure(error) { return true }
         if AgentTransportFailure.isConfigurationFailure(error) { return true }
-        if error is any TransientTransportError { return true }
         if case let AgentClientError.http(status, code, _, _) = error {
             if status == 503 && (code == "unavailable" || code == "access_denied" || code == nil) { return true }
             if status == 502 && (code == "unavailable" || code == nil) { return true }
@@ -318,28 +714,66 @@ public enum DiagnosticsUploadErrorFormatting {
         return false
     }
 
+    private static func localizedServerMessage(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        // Only surface server messages verbatim when they already contain localized CJK copy;
+        // raw English HTTP reasons (e.g. "Unauthorized", "Not Found", "Payload too large",
+        // "Bad Gateway") fall through to our localized status-code copy.
+        let hasCJK = trimmed.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
+        }
+        return hasCJK ? trimmed : nil
+    }
+
     /// Formats transport and HTTP errors into clear, actionable user-facing copy instead of raw
-    /// CFNetwork / `NSURLErrorDomain` codes such as `-1005`.
+    /// CFNetwork / `NSURLErrorDomain` codes such as `-1005` or raw English HTTP reasons.
     public static func message(for error: Error) -> String {
         if case let AgentClientError.http(status, code, message, _) = error {
-            if code == "access_denied" {
+            if status == 503 && code == "access_denied" {
                 return String(localized: "Mac 端已关闭远程访问，请在 Mac 端开启后重试。")
             }
-            if let message, !message.isEmpty {
-                return message
-            }
             switch status {
-            case 429:
-                return String(localized: "上传过于频繁，请稍后再试。")
-            case 413:
-                return String(localized: "诊断日志压缩包过大，请稍后重试。")
-            case 408:
-                return String(localized: "连接 Mac 诊断服务超时，请确认 Mac 在线后重试。")
             case 401, 403:
                 return String(localized: "与 Mac 的身份校验已失效，请重新连接 Mac 后重试。")
+            case 404:
+                return String(localized: "当前 Mac 端版本暂不支持双端诊断上传，请先更新 Mac 端 MoMo 后重试。")
+            case 413:
+                return String(localized: "诊断日志压缩包过大，请稍后重试。")
+            case 400:
+                if code == "payload_too_large" || message?.localizedCaseInsensitiveContains("too large") == true {
+                    return String(localized: "诊断日志请求体过大，请先更新 Mac 端 MoMo 或稍后重试。")
+                }
+                if code == "invalid_request" {
+                    return String(localized: "诊断请求格式无效，请更新 Mac 端与手机端后重试。")
+                }
+                if code == "invalid_config" {
+                    return String(localized: "Mac 端诊断上传配置无效，请检查 Mac 端设置后重试。")
+                }
+                if let localized = Self.localizedServerMessage(message) {
+                    return localized
+                }
+                return String(localized: "上传诊断日志失败（HTTP 400），请稍后重试。")
+            case 429:
+                if let localized = Self.localizedServerMessage(message) {
+                    return localized
+                }
+                return String(localized: "上传过于频繁，请稍后再试。")
+            case 408:
+                if let localized = Self.localizedServerMessage(message) {
+                    return localized
+                }
+                return String(localized: "连接 Mac 诊断服务超时，请确认 Mac 在线后重试。")
             case 502, 503, 504:
+                if let localized = Self.localizedServerMessage(message) {
+                    return localized
+                }
                 return String(localized: "暂时无法连上 Mac 诊断服务（HTTP \(status)），请确认 Mac 在线后重试。")
             default:
+                if let localized = Self.localizedServerMessage(message) {
+                    return localized
+                }
                 return String(localized: "上传诊断日志失败（HTTP \(status)），请稍后重试。")
             }
         }

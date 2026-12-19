@@ -1254,6 +1254,13 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(TailnetLane(request: photoChat, url: msgURL) == .attachments,
                      "Large >32 KB chat message attachment must route onto dedicated .attachments lane")
 
+        let diagURL = URL(string: "http://100.118.16.18:8767/momo/v1/diagnostics/upload")!
+        var smallDiag = URLRequest(url: diagURL)
+        smallDiag.httpMethod = "POST"
+        smallDiag.httpBody = Data("{\"platform\":\"iOS\"}".utf8)
+        precondition(TailnetLane(request: smallDiag, url: diagURL) == .attachments,
+                     "Diagnostics upload must always route onto .attachments lane regardless of body size")
+
         let audioURL = URL(string: "http://100.118.16.18:8767/context/v1/audio/chunks")!
         var audioPost = URLRequest(url: audioURL)
         audioPost.httpMethod = "POST"

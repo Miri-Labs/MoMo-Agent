@@ -329,6 +329,10 @@ private struct PhoneDiagnosticsView: View {
 
     private var macConnectionNotice: String? {
         guard remoteAgent.connection != nil else { return nil }
+        if remoteAgent.connectionManager.state == .authenticationRequired
+            || remoteAgent.store?.canContactServer == false {
+            return String(localized: "当前与 Mac 的身份校验已失效，请先在设置中重新配对连接 Mac 后再上传双端诊断日志。")
+        }
         if remoteAgent.store == nil || remoteAgent.connectionManager.state != .ready {
             return String(localized: "当前与 Mac 的连接尚未就绪。点击上传会先保存本次手机端快照并尝试自动重连 Mac；若暂时连不上，将在连上 Mac 后自动合并上传双端日志。")
         }
@@ -342,7 +346,7 @@ private struct PhoneDiagnosticsView: View {
                     canUpload: remoteAgent.connection != nil,
                     unavailableHint: String(localized: "尚未配对 Mac。排查问题需要同时打包手机端与 Mac 端日志，请先完成 Mac 配对后再上传。"),
                     descriptionText: String(localized: "遇到转录异常、响应超时或无法连接时，可一键合并上传手机端与 Mac 端脱敏诊断日志，并将返回的诊断码发给开发者排查。"),
-                    pendingUpload: remoteAgent.pendingDiagnosticsUpload,
+                    pendingUpload: remoteAgent.activePendingDiagnosticsUpload,
                     externalResult: remoteAgent.lastCompletedDiagnosticsUpload,
                     onSubmit: { note in
                         let payload = await buildPhoneDiagnosticsPayload(note: note)
@@ -373,17 +377,10 @@ private struct PhoneDiagnosticsView: View {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
 
-        var clientDiag: [String: String] = [
-            "ios_version": UIDevice.current.systemVersion,
-            "device_model": PhoneRemoteAgent.hardwareModelIdentifier(),
-            "connection_state": remoteAgent.connectionManager.state.label,
-            "network_mode": remoteAgent.connection?.network ?? "unpaired",
-            "tailnet_state": remoteAgent.tailnet.state,
-            "captured_at": iso.string(from: Date()),
-        ]
-        if let warning = remoteAgent.tailnet.controlPlaneWarning, !warning.isEmpty {
-            clientDiag["tailnet_warning"] = String(warning.prefix(160))
-        }
+        var clientDiag = remoteAgent.diagnosticsLinkMetadata()
+        clientDiag["ios_version"] = UIDevice.current.systemVersion
+        clientDiag["device_model"] = PhoneRemoteAgent.hardwareModelIdentifier()
+        clientDiag["captured_at"] = iso.string(from: Date())
         if let uploader {
             clientDiag["audio_pending_count"] = String(uploader.pendingCount)
             clientDiag["audio_uploaded_count"] = String(uploader.uploadedCount)

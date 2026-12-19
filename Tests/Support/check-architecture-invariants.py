@@ -4882,6 +4882,24 @@ def main() -> int:
     except SyntaxError as exc:
         FAILURES.append(f"gateway capabilities AST invariant check failed with syntax error: {exc}")
 
+    # 53. Dual-side diagnostics upload resilience & cross-runtime contract invariants (PR #407)
+    diag_models_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/DiagnosticsModels.swift")
+    phone_remote_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
+    phone_settings_swift = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
+    tailnet_transport_swift = read("Apps/ClientUI/Network/EmbeddedTailnetTransport.swift")
+    check(
+        'status == 503 && code == "access_denied"' in diag_models_swift
+        and 'if code == "access_denied"' not in diag_models_swift
+        and "if error is any TransientTransportError" not in diag_models_swift
+        and 'path == "/momo/v1/diagnostics/upload"' in tailnet_transport_swift
+        and '(path == "/momo/v1/conversation/messages" || path == "/momo/v1/diagnostics/upload")' not in tailnet_transport_swift
+        and "flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)" in phone_remote_swift
+        and "|| hasPendingDiagnosticsUpload" in phone_remote_swift
+        and 'connection?.network ?? "unpaired"' not in phone_remote_swift
+        and 'connection?.network ?? "unpaired"' not in phone_settings_swift,
+        "Dual-side diagnostics invariants: gate access_denied remote-access copy on status==503, respect TransientTransportError.isTransientTransportFailure, route /momo/v1/diagnostics/upload unconditionally to .attachments, enable background flush + offline leavingForeground scheduling, and never report paired direct connections as 'unpaired'",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:
