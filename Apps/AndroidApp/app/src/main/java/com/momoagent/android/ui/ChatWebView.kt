@@ -112,7 +112,11 @@ private fun ChatRenderer(
         },
         update = { controller.render(frame) },
         onRelease = { view ->
-            controller.web = null
+            if (controller.web === view) {
+                controller.web = null
+                view.removeJavascriptInterface("AndroidChat")
+                view.stopLoading()
+            }
             view.destroy()
         },
         modifier = modifier,
@@ -233,7 +237,7 @@ private class ChatWebController {
         }
         val rawValue = message.opt("value")
         val value = rawValue as? JSONObject ?: JSONObject().put("value", rawValue)
-        if (type == "pressedBubble") {
+        if (type == "androidCopyTarget") {
             lastPressed = if (value.optBoolean("hit", false)) {
                 PressedBubbleInfo(
                     messageID = value.optString("messageID"),
@@ -259,7 +263,7 @@ private class ChatWebController {
             renderedStructureKey == frame.structureKey &&
             frame.tailPatch != null
         ) {
-            val tail = frame.tailPatch
+            val tail = jsonArgument(frame.tailPatch)
             val fallbackFull = frame.fullPayload
             lastFullPayload = fallbackFull
             w.evaluateJavascript(
@@ -267,13 +271,24 @@ private class ChatWebController {
             ) { result ->
                 if (web === w && pendingFrame === frame && result != "true") {
                     renderedStructureKey = frame.structureKey
-                    w.evaluateJavascript("window.MoMoChat && window.MoMoChat.render($fallbackFull)", null)
+                    renderFull(w, fallbackFull)
                 }
             }
             return
         }
         renderedStructureKey = frame.structureKey
         lastFullPayload = frame.fullPayload
-        w.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(${frame.fullPayload})", null)
+        renderFull(w, frame.fullPayload)
+    }
+
+    private fun renderFull(view: WebView, payload: String) {
+        view.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(${jsonArgument(payload)})", null)
+    }
+
+    private fun jsonArgument(payload: String): String {
+        val quoted = JSONObject.quote(payload)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        return "JSON.parse($quoted)"
     }
 }

@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { explicitMomoChat, key, latestAssignment, latestReport, liveTicket, resultTriggerId, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -41,18 +41,82 @@ const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ?
  * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
  */
 class PrepareFailed extends Error {}
-const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
-  'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b'].join('|'), 'i')
+const NON_TRANSIENT_CODES = new Set([
+  'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID',
+  'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'INVALID_REQUEST', 'CONTEXT_WINDOW_EXCEEDED',
+  'MODEL_SWITCH_COMPACTION_FAILED',
+  'CONTENT_REFUSED', 'NO_ADAPTER', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION', 'UNSUPPORTED_REASONING_EFFORT', 'INVALID_CONFIG', 'CLIENT_UPGRADE_REQUIRED',
+  'ABORTED', 'INVALID_ADAPTER', 'INVALID_CATALOG', 'INVALID_PREPARED_CALL', 'INVALID_REPLAY_STATE',
+])
+const TRANSIENT_CODES = new Set([
+  'RATE_LIMIT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT', 'EMPTY_RESPONSE', 'MALFORMED_RESPONSE',
+])
+const NON_TRANSIENT = new RegExp([
+  '\\b(?:401|403)\\b', 'invalid[\\s_-]*api[\\s_-]*key', 'token.*expired', 'please try signing in',
+  'unauthorized', 'unauthenticated', 'no credits? remaining', 'insufficient[\\s_-]*(?:quota|credits?|balance|funds)',
+  'credit balance is too low', 'budget[\\s_-]*exceeded', 'budget has been exceeded',
+  'out of (?:credits?|quota)', 'payment[\\s_-]*required', 'account[\\s_-]*quota',
+  'usage limit has been reached', 'usage[\\s_-]*limit(?:[\\s_-]*reached)?', 'quota[\\s_-]*exceeded', 'billing[\\s_-]*hard[\\s_-]*limit',
+  '(?:reached|exceeded|hit)\\s+(?:your|the)\\s+(?:[\\w-]+\\s+){0,3}(?:usage|plan|model|credit|quota|billing|spending|daily|weekly|monthly|account|subscription)\\s+limit',
+  '(?:usage|plan|token\\s+plan|coding\\s+plan|subscription|billing|spending|credit|free\\s+tier)\\s+(?:usage\\s+)?(?:limit|quota|cap)\\s+(?:reached|exceeded|exhausted|hit)',
+  '(?:quota|credits?|balance|allowance)\\s+(?:has\\s+been\\s+|is\\s+)?(?:exhausted|depleted|used\\s+up)',
+  '(?:额度|配额|余额|积分|点数|算力|资源包|套餐(?:用量|额度|配额)?)(?:已)?(?:不足|用完|用尽|耗尽|超限|用罄|归零|为\\s*0)',
+  '(?:用量|额度|配额|积分|套餐)(?:已)?(?:达|达到|到达|超出|超过|触及)上限',
+  '(?:已)?(?:达到|到达|超出|超过|触及)[^。\\n]{0,24}(?:用量|额度|配额|套餐|积分|消费|账单)(?:上限|限额)',
+  '欠费',
+].join('|'), 'i')
+const PASSING = new RegExp([
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR',
+  'socket hang up', 'fetch failed', 'network error', 'connection error', 'connect timeout',
+  'stream idle timeout', 'websocket[^\\n]*(?:closed|error|disconnect|reset|timeout)',
+  'closed before', 'code[=:]\\s*10(?:01|06|11|12|13)', 'temporarily unavailable',
+  'bad gateway', 'service unavailable', 'gateway timeout',
+  'overloaded', 'rate limit', '\\b(?:408|429|50[0-4]|529)\\b',
+].join('|'), 'i')
+
+function structuredFailure(error: unknown): { code?: string; status?: number } {
+  const obj = error as { code?: unknown; status?: unknown; failure?: { code?: unknown; status?: unknown } } | undefined
+  const rawCode = obj?.failure?.code ?? obj?.code
+  const rawStatus = obj?.failure?.status ?? obj?.status
+  const code = typeof rawCode === 'string' && rawCode.trim() ? rawCode.trim().toUpperCase() : undefined
+  const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : undefined
+  return { ...(code ? { code } : {}), ...(status !== undefined ? { status } : {}) }
+}
+
+/** Formats an executor error while preserving structured DSH `LlmError` code/status and `PrepareFailed` marker. */
+export function formatFailureSummary(error: unknown): string {
+  if (error instanceof PrepareFailed) return `PrepareFailed: ${error.message}`
+  const base = String(error)
+  const { code, status } = structuredFailure(error)
+  if (!code && status === undefined) return base
+  const tag = `[${[code ? `code=${code}` : '', status !== undefined ? `status=${status}` : ''].filter(Boolean).join(' ')}]`
+  return base.includes(tag) ? base : `${tag} ${base}`
+}
+
 /**
- * True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
- * connection that was refused, reset, timed out, or could not resolve its host.
+ * True when an error represents a transient network or model-provider failure: reads structured DSH `LlmError.failure`
+ * code/status first, then falls back to text classification, strictly rejecting prepare, auth, and quota failures.
  */
 export function transient(error: unknown): boolean {
-  const status = (error as { status?: unknown } | undefined)?.status
-  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
-  const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
+  if (error instanceof PrepareFailed) return false
+  const { code, status } = structuredFailure(error)
+  if (code && NON_TRANSIENT_CODES.has(code)) return false
+  if (status !== undefined && (status === 400 || status === 401 || status === 402 || status === 403 || status === 404 || status === 422)) {
+    return false
+  }
+  const errObj = error as { name?: unknown; message?: unknown; code?: unknown } | undefined
+  const text = error instanceof Error
+    ? `${error.name} ${error.message} ${String(errObj?.code ?? '')}`
+    : errObj && typeof errObj === 'object'
+      ? `${String(errObj.name ?? '')} ${String(errObj.message ?? '')} ${String(errObj.code ?? '')}`.trim() || String(error)
+      : String(error)
+  if (NON_TRANSIENT.test(text)) return false
+  if (code && TRANSIENT_CODES.has(code)) return true
+  if (status !== undefined) return status === 408 || status === 429 || status >= 500
   return PASSING.test(text)
 }
+const MISSING_REPORT_NUDGE = 'Your turn ended without calling orchestrator_report. If you received a follow-up correction, acknowledge it with orchestrator_ack first; then report the verified outcome now with orchestrator_report (use state="ready" with result_text if finished, state="waiting" if awaiting external review, or state="blocked" with human_action if owner input is needed). Do not redo already completed work.'
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
@@ -142,6 +206,7 @@ export function triggerMessage(
   limit = TRIGGER_CHARS,
 ) {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
+    ...trigger.parentTriggerId ? { parent_trigger_id: trigger.parentTriggerId } : {},
     ...capped(trigger.text, limit, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
@@ -245,6 +310,8 @@ export class DshExecutor implements Executor {
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
+  /** Assignments that already received an automatic missing-report nudge after finishing a turn with text but no orchestrator_report. */
+  private readonly reportNudged = new Set<string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
@@ -378,7 +445,7 @@ export class DshExecutor implements Executor {
    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
-    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
+    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`); this.reportNudged.delete(assignment.id)
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
@@ -434,13 +501,31 @@ export class DshExecutor implements Executor {
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return
-    this.failed(ticketId, String(error))
+    this.failed(ticketId, formatFailureSummary(error))
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
   private failed(ticketId: string, summary: string): void {
     this.host.store.atomic(() => {
-      const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
-      this.relay(resultRelay(updated, 'failed', summary))
+      const current = this.host.store.tickets.get(ticketId)
+      let pendingChatTriggerId: string | undefined
+      if (current && liveTicket(current) && !current.attention) {
+        const origin = this.host.store.triggers.get(current.origin.triggerId)
+        if (explicitMomoChat(current, origin)) {
+          const targetId = resultTriggerId(current)
+          const trig = this.host.store.triggers.get(targetId)
+          if (trig?.human && trig.source === 'momo' && trig.meta.stream === 'chat' && trig.channel
+            && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) {
+            pendingChatTriggerId = trig.id
+          }
+        }
+      }
+      const updated = this.host.engine.report(ticketId, {
+        state: 'failed',
+        summary,
+        executorFailure: true,
+        ...(pendingChatTriggerId ? { answers: pendingChatTriggerId } : {}),
+      })
+      this.relay(resultRelay(updated, 'failed', summary, pendingChatTriggerId))
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
@@ -531,7 +616,7 @@ export class DshExecutor implements Executor {
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
-      void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+      void this.background(Promise.resolve().then(() => { this.failed(ticket.id, formatFailureSummary(error)) }))
     }))
   }
   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
@@ -598,6 +683,27 @@ export class DshExecutor implements Executor {
     }
     this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
   }
+  /** Sends a one-time wake prompt when a worker finishes an explicit MoMo chat turn with substantive text but forgot to call `orchestrator_report`. */
+  private nudgeMissingReport(ticketId: string, assignmentId: string): void {
+    this.reportNudged.add(assignmentId)
+    this.resuming.add(assignmentId)
+    const go = () => {
+      if (this.host.closing()) { this.resuming.delete(assignmentId); return }
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
+      if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
+      const sessionId = workerSessionId(ticketId)
+      const waking = !this.running(ticket)
+      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+        if (!(failure instanceof Later)) { this.resuming.delete(assignmentId); throw failure }
+        this.after(SLOT_WAIT_MS, go); return
+      }
+      const sent = this.host.sessions.prompt(sessionId, `missing-report:${assignmentId}`, MISSING_REPORT_NUDGE, 'queue')
+      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
+        .catch(failure => { this.failed(ticketId, String(failure)) }))
+    }
+    go()
+  }
   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
   private after(ms: number, then: () => void): void {
     const timer = setTimeout(() => { this.timers.delete(timer); then() }, ms)
@@ -638,7 +744,7 @@ export class DshExecutor implements Executor {
     const handedOff = (stored: Ticket) => {
       const assignment = runningAssignment(stored), report = assignment?.report
       const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
-      return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
+      return ((report?.state === 'ready' || report?.state === 'waiting' || !!stored.attention) && !since) || waitsForPerson(stored)
     }
     const before = live()
     if (!before || this.host.closing()) return
@@ -663,7 +769,6 @@ export class DshExecutor implements Executor {
     finally { clearTimeout(timer); if (this.settling.get(ticket.id) === look) this.settling.delete(ticket.id) }
     const current = live()
     if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
-    if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
     let stopped = ''
     if (!quiet) {
       // Its shell jobs that ran past the limit are killed, which it is told at its next turn; its subagents, whose stop would
@@ -679,26 +784,56 @@ export class DshExecutor implements Executor {
         : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
     }
     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
-    if (handedOff(current)) return
+    if (handedOff(current)) {
+      if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
+      return
+    }
     const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
     const text = last?.type === 'assistant/message'
       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
     const said = [text, stopped].filter(Boolean).join('\n\n')
+    if (quiet) {
+      // Keep the existing answer relay for a substantive unlinked follow-up. An empty turn has nothing to relay.
+      const deliveredFollowups = current.inputs.filter(input => input.kind === 'trigger' && input.human
+        && !input.context && input.deliveredTo === idle.id)
+      const hasUnresolvedLinked = current.inputs.some(input => {
+        if (input.kind !== 'trigger' || !input.parentTriggerId || input.acceptedSteer) return false
+        const disposition = this.host.store.triggers.disposition(input.triggerId)
+        return !disposition?.acked?.includes(ticket.id)
+          && !disposition?.handbacks?.some(item => item.ticketId === ticket.id)
+      })
+      const followup = !!text && deliveredFollowups.some(input => input.kind === 'trigger' && !input.parentTriggerId)
+      const origin = this.host.store.triggers.get(current.origin.triggerId)
+      // Only nudge once on pure Turn-1 forgetfulness (no prior report at all, substantive text, nothing pending/followed).
+      // Never forge `ready` from unverified assistant prose on a second idle: let turnEnded fail honestly as workerResultMissing.
+      const firstUnreportedChat = !!text && !followup && !this.personal.has(ticket.id)
+        && !current.undelivered.length && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length
+        && !runningAssignment(current)?.report
+      if ((firstUnreportedChat || (!!text && hasUnresolvedLinked && !current.undelivered.length && !this.personal.has(ticket.id)))
+        && !this.reportNudged.has(idle.id)) {
+        this.nudgeMissingReport(ticket.id, idle.id)
+        return
+      }
+      if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !this.personal.has(ticket.id))) return
+    }
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''
       const summary = said || before
       // If a MoMo chat request or attached follow-up reached this worker and has not received a real reply yet,
       // authorize the main Session to answer it so the user is never stranded after an acknowledgement.
       let pendingChatTriggerId: string | undefined
-      if (!current.attention && summary.trim()) {
+      if (!current.attention && text.trim()) {
         const latestDelivered = [...current.inputs].reverse().find(input => {
-          if (input.kind !== 'trigger' || input.deliveredTo !== idle.id) return false
+          if (input.kind !== 'trigger' || input.deliveredTo !== idle.id || input.context) return false
           const trig = this.host.store.triggers.get(input.triggerId)
           return !!trig?.human && trig.source === 'momo' && trig.meta.stream === 'chat' && !!trig.channel
         })
-        const candidateId = latestDelivered?.kind === 'trigger' ? latestDelivered.triggerId : current.origin.triggerId
-        const trig = this.host.store.triggers.get(candidateId)
-        if (trig?.human && trig.source === 'momo' && trig.meta.stream === 'chat' && trig.channel
+        // An idle turn's text cannot answer an unread message or implicitly accept a correction.
+        const trig = latestDelivered?.kind === 'trigger'
+          ? latestDelivered.readAt && !this.host.store.triggers.disposition(latestDelivered.triggerId)?.handbacks?.some(item => item.ticketId === ticket.id)
+            ? this.host.store.triggers.get(latestDelivered.triggerId) : undefined
+          : this.host.store.triggers.get(current.origin.triggerId)
+        if (trig?.human && !trig.parentTriggerId && trig.source === 'momo' && trig.meta.stream === 'chat' && trig.channel
           && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) {
           pendingChatTriggerId = trig.id
         }

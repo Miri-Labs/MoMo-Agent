@@ -84,6 +84,7 @@ struct PhoneRootView: View {
                 // chat composer responder chain stays flat and ChatKeyboardDockedViewController's
                 // explicit composerBottomConstraint coordinates directly with UITabBarController.
                 PhoneRemoteView(agent: runtime.remoteAgent, openSettings: { showingSettings = true },
+                    updater: runtime.updater,
                     library: runtime.library, requestWatchStatus: runtime.requestWatchStatus(viewing:),
                     openLibrary: { selectedTab = .transcripts },
                     openToday: { selectedTab = .today },
@@ -153,12 +154,17 @@ struct PhoneRootView: View {
                 SettingsView(archive: runtime.archive, remoteAgent: runtime.remoteAgent,
                     uploader: runtime.uploader,
                     speechSettings: runtime.speechSettings, illustrations: runtime.lifeIllustrations, earphone: runtime.earphone,
-                    onSpeakersChanged: { await runtime.didMutateSpeakers() })
+                    updater: runtime.updater,
+                    onSpeakersChanged: { await runtime.didMutateSpeakers() },
+                    onBeforePreviewPlayback: { await runtime.playback.stop(deactivateImmediately: true) })
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showingSettings = false } } }
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            PhoneRuntimeFailureBanner(runtime: runtime)
+            VStack(spacing: 0) {
+                PhoneRuntimeFailureBanner(runtime: runtime)
+                PhoneUpdateBanner(updater: runtime.updater)
+            }
         }
         .overlay {
             PhoneTabBarEdgeTouchOverlay(
@@ -274,6 +280,7 @@ private struct PhoneMemoryTabHost: View {
             RemoteMemoryView(
                 sync: sync,
                 taskStore: runtime.remoteAgent.store,
+                learnedPreferencesRefreshToken: runtime.remoteAgent.learnedPreferencesRefreshToken,
                 notebookTarget: $notebookTarget,
                 allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
                     agent?.connectionManager.state == .ready

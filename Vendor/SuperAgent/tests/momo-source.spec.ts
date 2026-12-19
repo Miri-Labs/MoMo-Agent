@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { Setup } from '../src/app/setup.ts'
 import { candidateCard } from '../src/app/links.ts'
@@ -16,7 +16,7 @@ import { MomoConfigSchema, SOURCE, momoKind, momoThreadContext, momoTrigger, pol
 import { SourceRegistry } from '../src/sources/registry.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import type { ReceiveResult, Thread, Trigger } from '../src/core/index.ts'
-import { testMachine } from './fixtures/deployment.ts'
+import { testDeployment, testMachine } from './fixtures/deployment.ts'
 
 const emptyThread = (id: string): Thread => ({
   key: `momo:${id}`,
@@ -150,6 +150,16 @@ describe('momoKind policy and loopback bridge', () => {
     expect(offPolicy.gate(transcriptTrigger, emptyThread('transcript:rec-1'), [])).toMatchObject({ admissible: false })
   })
 
+  it('passes the stored outcome of a delayed result to the gateway', async () => {
+    const commands = new Commands(() => testDeployment({ stateDir: dir }), {}, new AbortController().signal)
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ status: 'sent' }))
+    try {
+      await sendMomo({ commands }, { id: 'result', kind: 'reply', ticketId: 'one', text: '未修改。',
+        resultOutcome: 'failed', channel: { source: 'momo', thread: 'chat:one', address: { messageId: 'first' } } })
+      expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toMatchObject({ id: 'result', result_outcome: 'failed' })
+    } finally { send.mockRestore() }
+  })
+
   it('polls triggers, reads thread context, and posts outbound messages with bridge secret', async () => {
     const stateDir = join(dir, 'state')
     mkdirSync(stateDir, { recursive: true })
@@ -277,6 +287,17 @@ describe('momoKind policy and loopback bridge', () => {
       expect(mediumCard).not.toHaveProperty('read')
       expect(String(mediumCard.next_action)).toContain('orchestrator_route(ignore)')
       expect(String(mediumCard.next_action)).toContain('orchestrator_eval')
+
+      const dated = '[MoMo 同步录音转写 | 会议]\n' + '[2026-12-14 23:58:10] [我] 记录讨论内容和下一步。\n'.repeat(66)
+        + '[2026-12-15 00:00:01] [他人:同事] 明早提交。'
+      expect(dated.length).toBeGreaterThan(2400)
+      const datedCard = await candidateCard(linkHost, {
+        evalId: 'eval-dated', thread: emptyThread('transcript:s1'), strength: 'inferred', policyVersion: 'v1',
+        triggers: [{ ...ingested[0]!, text: dated }], tickets: [],
+      })
+      expect(datedCard).not.toHaveProperty('read')
+      expect(datedCard.text.match(/23:58:10/g)).toHaveLength(66)
+      expect(datedCard.text).toContain('[2026-12-15 00:00:01] [他人:同事] 明早提交。')
 
       // Truncated transcript card (>2400 chars, carries chars/read) must require orchestrator_eval and forbid card-only ignore.
       const longTranscript = { ...ingested[0]!, id: 'momo:m1-long', text: '长录音讨论内容，后面还有关键承诺与行动项。'.repeat(130) }

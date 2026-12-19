@@ -55,17 +55,11 @@ data class ConnectionRoute(
             val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
             val kind = classifyRoute(trimmedBase, network)
             if (!keepsItsHost(scheme, host, uri.port, kind, network, relayCode, tlsSHA256)) return null
-            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val portPart = if (uri.port == -1 || uri.port == okhttp3.HttpUrl.defaultPort(scheme)) "" else ":${uri.port}"
             val canonicalID = "${kind.name.lowercase()}:$scheme://$host$portPart"
             val resolvedData = dataURL?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
                 ?: "$trimmedBase/context"
-            val data = runCatching { URI(resolvedData) }.getOrNull() ?: return null
-            // Both endpoints receive credentials. Compare raw paths so encoded separators cannot bypass validation.
-            if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null || uri.rawPath != "" ||
-                data.rawUserInfo != null || data.rawQuery != null || data.rawFragment != null ||
-                data.scheme?.lowercase() != scheme || data.host?.lowercase() != host || data.port != uri.port ||
-                (data.rawPath != "" && data.rawPath != "/context")
-            ) return null
+            if (!sameContextOrigin(uri, resolvedData)) return null
             return ConnectionRoute(
                 id = canonicalID,
                 baseURL = trimmedBase,
@@ -74,6 +68,24 @@ data class ConnectionRoute(
                 relayCode = relayCode,
                 tlsSHA256 = tlsSHA256,
             )
+        }
+
+        private fun URI.effectivePort(): Int = if (port == -1) okhttp3.HttpUrl.defaultPort(scheme.lowercase()) else port
+
+        internal fun sameContextOrigin(baseURL: String, dataURL: String): Boolean {
+            val base = runCatching { URI(baseURL.trim().trimEnd('/')) }.getOrNull() ?: return false
+            return sameContextOrigin(base, dataURL.trim().trimEnd('/'))
+        }
+
+        // Both endpoints receive credentials. Compare raw paths to reject encoded separators.
+        private fun sameContextOrigin(base: URI, dataURL: String): Boolean {
+            val data = runCatching { URI(dataURL) }.getOrNull() ?: return false
+            return base.scheme?.lowercase() in setOf("http", "https") && base.host != null &&
+                base.rawUserInfo == null && base.rawQuery == null && base.rawFragment == null && base.rawPath == "" &&
+                data.rawUserInfo == null && data.rawQuery == null && data.rawFragment == null &&
+                base.scheme.equals(data.scheme, ignoreCase = true) && base.host.equals(data.host, ignoreCase = true) &&
+                base.effectivePort() in 1..65535 && base.effectivePort() == data.effectivePort() &&
+                (data.rawPath == "" || data.rawPath == "/context")
         }
 
         fun classifyRoute(baseURL: String, network: String?): ConnectionRouteKind {

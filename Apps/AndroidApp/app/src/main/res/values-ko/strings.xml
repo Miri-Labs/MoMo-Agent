@@ -186,8 +186,6 @@
     <string name="today_todos_empty">오늘 할 일이 아직 없습니다.</string>
     <string name="today_todo_work">업무</string>
     <string name="today_todo_life">생활</string>
-    <string name="today_todos_aging">이전 미완료 · %1$d</string>
-    <string name="today_todo_renew">오늘로 가져오기</string>
     <string name="today_todo_delegate">MoMo에게 맡기기</string>
     <string name="today_todo_hint_complete">%1$s · 완료 표시</string>
     <string name="today_todo_add">할 일 추가</string>
@@ -483,4 +481,20 @@
     <string name="transcripts_share_range_title">전사 공유</string>
     <string name="transcripts_share_start">시작</string>
     <string name="transcripts_summary_card_title">요약</string>
+    <string name="learned_preferences_title">학습한 선호 사항</string>
+    <string name="learned_pref_remember">기억하기</string>
+    <string name="learned_pref_ignore">무시</string>
+    <string name="learned_pref_filter_all">전체</string>
+    <string name="learned_pref_filter_decision">작업 범위</string>
+    <string name="learned_pref_filter_thumb">답변 스타일</string>
+    <string name="learned_pref_filter_observing">관찰 중</string>
+    <string name="learned_pref_source">출처</string>
+    <string name="learned_pref_edit">편집</string>
+    <string name="learned_pref_forget">잊기</string>
+    <string name="learned_pref_undo">실행 취소</string>
+    <string name="learned_pref_save">저장</string>
+    <string name="learned_pref_reload">새로고침</string>
+    <string name="learned_pref_empty">아직 학습한 선호 사항이 없습니다</string>
+    <string name="learned_pref_filter_empty">이 카테고리에 선호 사항이 없습니다</string>
+    <string name="learned_pref_action_failed">작업을 완료할 수 없습니다</string>
 </resources>

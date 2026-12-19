@@ -283,8 +283,6 @@
     <string name="today_todos_empty">今天还没有待办事项。</string>
     <string name="today_todo_work">工作</string>
     <string name="today_todo_life">生活</string>
-    <string name="today_todos_aging">之前未完成 %1$d</string>
-    <string name="today_todo_renew">拉回今日</string>
     <string name="today_todo_delegate">交给 MoMo</string>
     <string name="today_todo_hint_complete">%1$s · 标为完成</string>
     <string name="today_todo_add">添加待办</string>
@@ -493,4 +491,20 @@
     <string name="transcripts_share_range_title">分享转录</string>
     <string name="transcripts_share_start">开始</string>
     <string name="transcripts_summary_card_title">总结</string>
+    <string name="learned_preferences_title">学到的偏好</string>
+    <string name="learned_pref_remember">记住</string>
+    <string name="learned_pref_ignore">忽略</string>
+    <string name="learned_pref_filter_all">全部</string>
+    <string name="learned_pref_filter_decision">推进边界</string>
+    <string name="learned_pref_filter_thumb">回复风格</string>
+    <string name="learned_pref_filter_observing">观察中</string>
+    <string name="learned_pref_source">来源</string>
+    <string name="learned_pref_edit">编辑</string>
+    <string name="learned_pref_forget">忘记</string>
+    <string name="learned_pref_undo">撤销</string>
+    <string name="learned_pref_save">保存</string>
+    <string name="learned_pref_reload">重新加载</string>
+    <string name="learned_pref_empty">还没有学到的偏好</string>
+    <string name="learned_pref_filter_empty">该分类下暂无偏好</string>
+    <string name="learned_pref_action_failed">操作未完成，请重试</string>
 </resources>

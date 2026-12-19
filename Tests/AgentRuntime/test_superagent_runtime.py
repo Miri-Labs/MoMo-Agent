@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from unittest.mock import patch
+import urllib.error
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -19,7 +23,6 @@ for extra in (
     REPOSITORY / "Apps/MacApp/Runtime",
     REPOSITORY / "Apps/MacApp/Context",
     REPOSITORY / "Apps/MacApp/Access",
-    REPOSITORY / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
@@ -56,6 +59,317 @@ from superagent_gateway import BridgeStore, SuperAgentGateway
 from superagent_runtime import prepare_dsh_instance, resolve_superagent_llm
 
 
+class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name) / "Agent"
+        conn = momo_agent.initialize(self.data, 19835)
+        self.gateway = SuperAgentGateway(self.data, conn, python_executable=Path(sys.executable),
+                                         base_env={}, manage_dsh=True)
+        self.addCleanup(self.gateway.bridge.close)
+        self.addCleanup(self.gateway.store.db.close)
+        self.triage = self.gateway.recording_triage
+        self.store = ContextStore(self.data / "context")
+        self.addCleanup(self.store.close)
+
+    def ingest(self, text):
+        payload = make_source_payload("录音", [text])
+        sid = self.store.sync_source(payload)["source_id"]
+        self.assertEqual(len(self.gateway.ingest_context_sources(sid, force_flush=True)), 1)
+        self.assertEqual(self.gateway.ingest_context_sources(sid, force_flush=True), [])
+        return sid
+
+    async def test_late_commits_screen_once_and_do_not_block_chat(self):
+        payload = make_source_payload("录音", [])
+        now = time.time()
+        for i in range(5):
+            payload["spans"].append(dict(id=str(uuid.uuid4()), recorded_at=now - 1200 + i * 60, text=f"闲聊第{i}段"))
+            payload.update(version=i + 1, text_sha256=digest("\n".join(s["text"] for s in payload["spans"])))
+            sid = self.store.sync_source(payload)["source_id"]
+            self.assertEqual(self.gateway.ingest_context_sources(sid, now=now + i * 60), [])
+        self.assertEqual(len(self.gateway.flush_pending_transcripts(now=now + 300)), 1)
+        self.assertEqual(self.triage.status()["pending"], 1)
+        self.gateway.bridge.enqueue_trigger(trigger_id="chat", kind="chat", thread_id="c", message_id="msg",
+                                            text="直接提问", addressed=True, observed=False)
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0][0]["text"], "直接提问")
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage={"total_tokens": 432})) as model:
+            await self.triage.step()
+            self.assertIsNone(await self.triage.step())
+            model.assert_called_once()
+            for i in range(5):
+                self.assertIn(f"闲聊第{i}段", model.call_args.args[1])
+            self.assertNotIn("直接提问", model.call_args.args[1])
+        self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), 1)
+        self.assertEqual(self.triage.status()["tokens"], 432)
+
+    async def test_incremental_updates_do_not_repeat_upgrade_while_full_scan_is_deferred(self):
+        payload = make_source_payload("录音", [])
+        start = time.time() - 1800
+        with self.gateway.bridge.db:
+            self.gateway.bridge.db.execute("DELETE FROM meta WHERE key='recording_observations_v2'")
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)) as model:
+            for i in range(15):
+                now = start + 60 * i
+                payload["spans"].append(dict(id=str(uuid.uuid4()), recorded_at=now - 1200, text=f"段落 {i}。"))
+                payload.update(version=i + 1, text_sha256=digest("\n".join(s["text"] for s in payload["spans"])))
+                sid = self.store.sync_source(payload)["source_id"]
+                self.gateway.ingest_context_sources(sid, now=now)
+                self.gateway.flush_pending_transcripts(now=now + 60)
+                await self.triage.step()
+        self.assertEqual(model.call_count, 3)
+        self.assertIn("段落 14。", model.call_args.args[1])
+        self.assertNotIn("段落 0。", model.call_args.args[1])
+
+    def append_window(self, payload, at, *texts):
+        for i, text in enumerate(texts):
+            payload["spans"].append(dict(id=str(uuid.uuid4()), recorded_at=at+i, text=text))
+        payload.update(version=payload["version"] + 1, text_sha256=digest("\n".join(s["text"] for s in payload["spans"])))
+        sid = self.store.sync_source(payload)["source_id"]
+        self.assertEqual(len(self.gateway.ingest_context_sources(sid, force_flush=True)), 1)
+
+    async def test_implicit_decision_recovers_original_proposal_after_restart_and_backlog(self):
+        from recording_triage import RecordingTriage
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 1900
+        proposal = "合肥门店先试三天，周四小林给采购结果，等您决定。"
+        self.append_window(payload, start, "早上好。", "[同事] " + proposal, "开窗吧。")
+        for i in range(1, 6):
+            self.append_window(payload, start + i * 300, *[f"路边有棵树 {k}" for k in range(6)])
+        self.append_window(payload, start + 1800, "行，就这么定了。")
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)) as model:
+            await self.triage.step()
+            self.assertIn("[他人:同事] " + proposal, model.call_args.args[1])
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        restored = RecordingTriage(self.data, self.gateway.bridge, asyncio.Event())
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)):
+            for _ in range(5):
+                await restored.step()
+        with patch("recording_triage._screen", return_value=Mock(text="CONTEXT", usage=None)) as model:
+            await restored.step()
+            self.assertNotIn(proposal, model.call_args.args[1])
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        self.assertIn("行，就这么定了。", event["text"])
+        self.assertIn("[他人:同事] " + proposal, event["text"])
+        self.assertIn("早上好。", event["text"])
+        self.assertFalse(event["human"])
+        self.assertEqual(restored.status()["handoffs"], 1)
+
+    async def test_context_does_not_cross_sources_or_silence_and_invalid_verdict_cannot_drop_speech(self):
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 2000
+        self.append_window(payload, start, "展板得有人去取。")
+        with patch("recording_triage._screen", return_value=Mock(text="PASS", usage=None)):
+            await self.triage.step()
+        self.append_window(make_source_payload("讨论", []), start + 10, "那就我吧。")
+        self.append_window(payload, start + 1800, "行。")
+        with patch("recording_triage._screen", return_value=Mock(text="PASS 999", usage=None)) as model:
+            for _ in range(2):
+                await self.triage.step()
+                self.assertNotIn("展板", model.call_args.args[1])
+        self.assertEqual(self.triage.status()["handoffs"], 2)
+        for event in self.gateway.bridge.list_triggers(0)[0]:
+            self.assertNotIn("展板", event["text"])
+
+    async def test_ambiguous_response_recovers_middle_and_correction_but_not_future_speech(self):
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 900
+        middle = "完整条件：" + "交付细节" * 100 + "每次都要验收。"
+        self.append_window(payload, start, "合肥试点由小林负责。", *[f"背景 {i}" for i in range(20)],
+                           middle, *[f"讨论 {i}" for i in range(20)], "更正，周五交报告。")
+        self.append_window(payload, start + 300, "好。", "嗯。", "对。", "谢谢。")
+        self.append_window(payload, start + 500, "按刚才的办。")
+        self.append_window(payload, start + 600, "未来才发生的事。")
+        with patch("recording_triage._screen", side_effect=[
+            Mock(text="PASS", usage=None), Mock(text="PASS", usage=None), Mock(text="", usage=None),
+        ]) as model:
+            for _ in range(3):
+                await self.triage.step()
+            self.assertNotIn(middle, model.call_args.args[1])
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        text = event["text"]
+        self.assertLess(text.index("合肥试点由小林负责。"), text.index(middle))
+        self.assertLess(text.index(middle), text.index("更正，周五交报告。"))
+        self.assertNotIn("未来才发生的事", text)
+        self.assertEqual(text.count("谢谢。"), 1)
+
+    async def test_complete_adjacent_utterance_and_no_history_fetch_for_clear_verdicts(self):
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 600
+        question = "采购的要求是" + "追加细节" * 100 + "可以吗？"
+        self.append_window(payload, start, "更早的发言。", question)
+        self.append_window(payload, start + 300, "周五签约。")
+        with patch("recording_triage._prior_evidence") as lookup, patch(
+            "recording_triage._screen", side_effect=[Mock(text=r, usage=None) for r in ("PASS", "KEEP")]
+        ) as model:
+            await self.triage.step()
+            await self.triage.step()
+            self.assertIn(question, model.call_args.args[1])
+            self.assertNotIn("更早的发言。", model.call_args.args[1])
+            lookup.assert_not_called()
+
+    async def test_long_history_is_paged_instead_of_copied_into_every_handoff(self):
+        from recording_triage import READ_HISTORY
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 900
+        self.append_window(payload, start - 1800, "另一个会议的内容。")
+        self.append_window(payload, start, "本轮提议是延期两周。",
+                           *[f"背景 {i}：" + "细节" * 80 for i in range(80)], "改为延期一周，行吗？")
+        self.append_window(payload, start + 300, "那就这样。")
+        self.append_window(payload, start + 400, "之后同步的内容。")
+        with patch("recording_triage._screen", side_effect=[Mock(text=r, usage=None) for r in ("PASS", "PASS", "CONTEXT")]):
+            await self.triage.step()
+            await self.triage.step()
+            await self.triage.step()
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        self.assertIn(READ_HISTORY, event["text"])
+        self.assertNotIn("背景 30", event["text"])
+        pages, cursor = self.gateway._transcript_thread_messages(event["source_id"], message_id=event["id"])
+        self.assertIn("那就这样。", pages[-1]["text"])
+        self.assertTrue(cursor)
+        while cursor:
+            older, cursor = self.gateway._transcript_thread_messages(event["source_id"], message_id=event["id"], cursor=cursor)
+            pages = older + pages
+        recovered = "\n".join(page["text"] for page in pages)
+        self.assertNotIn("另一个会议的内容", recovered)
+        self.assertNotIn("之后同步的内容", recovered)
+        self.assertLess(recovered.index("本轮提议是延期两周。"), recovered.index("背景 30"))
+        self.assertLess(recovered.index("背景 30"), recovered.index("改为延期一周，行吗？"))
+
+    async def test_later_reference_survives_coalescing_without_becoming_new_speech(self):
+        from superagent_gateway import _split_transcript_trigger_text
+        payload = make_source_payload("讨论", [])
+        start = time.time() - 700
+        self.append_window(payload, start, "还有一个风险。")
+        self.append_window(payload, start + 300, "周五取回展板。", "一", "二", "三", "四")
+        self.append_window(payload, start + 600, "那我去。")
+        with patch("recording_triage._screen", side_effect=[Mock(text=r, usage=None) for r in ("KEEP", "PASS", "CONTEXT")]):
+            for _ in range(3):
+                await self.triage.step()
+        self.assertEqual(self.gateway.bridge.coalesce_unpolled_transcripts(), 1)
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        _, body, _, prior = _split_transcript_trigger_text(event["text"])
+        self.assertIn("那我去。", "\n".join(body))
+        self.assertNotIn("展板", "\n".join(body))
+        self.assertEqual("\n".join(prior).count("周五取回展板。"), 1)
+
+    async def test_long_recording_fits_configured_window_in_one_call(self):
+        self.ingest("闲聊" * 2600 + "明早给客户方案")
+        with patch("recording_triage.load_config", return_value={"model": {"context_length": 128000}}), patch(
+            "recording_triage._screen", return_value=Mock(text="KEEP", usage=None)
+        ) as model:
+            await self.triage.step()
+            model.assert_called_once()
+            self.assertIn("明早给客户方案", model.call_args.args[1])
+
+    async def test_long_recording_restart_preserves_tail_and_permissions(self):
+        from recording_triage import RecordingTriage
+        speech = "闲聊" * 2600 + "明早给客户方案"
+        self.ingest(speech)
+        parts = []
+
+        def screen(data, prompt):
+            part = json.loads(prompt)["recording"]
+            parts.append(part)
+            return Mock(text="KEEP" if "明早给客户方案" in part else "PASS", usage=None)
+
+        with patch("recording_triage.load_config", return_value={"model": {"context_length": 8192}}), patch(
+            "recording_triage._screen", side_effect=screen
+        ):
+            await self.triage.step()
+            self.assertNotIn("明早给客户方案", parts[0])
+            restored = RecordingTriage(self.data, self.gateway.bridge, asyncio.Event())
+            while restored.status()["pending"]:
+                await restored.step()
+            self.assertIn(speech, "".join(parts))
+            self.assertEqual(restored.status()["estimated_calls"], len(parts))
+            self.assertEqual(restored.status()["handoffs"], 1)
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        self.assertIn("明早给客户方案", event["text"])
+        self.assertNotIn("addressed", event)
+        self.assertFalse(event["human"])
+
+    async def test_limit_stops_ambient_calls_but_not_direct_wake_or_open_ticket(self):
+        from life_pulse import write_pulse_config
+        write_pulse_config(self.data, {"recording_token_limit": 100_000})
+        with self.triage.db:
+            self.triage.db.execute("INSERT INTO recording_usage VALUES(?,99999,0,'pass')", (time.time(),))
+        sid = self.ingest("闲聊")
+        with patch("recording_triage._screen") as model:
+            self.assertEqual(await self.triage.step(), 60)
+            self.assertTrue(self.triage.status()["paused"])
+            self.ingest("MoMo，帮我记一下明天要开会。")
+            self.gateway._cached_tickets = [{"threads": ["momo:thread"], "state": "open"}]
+            self.gateway._queue_recording(wake=False, trigger_id="update", kind="transcripts", thread_id="thread",
+                                          message_id="update", text="改到周五", addressed=False, observed=True)
+            self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), 2)
+            with self.triage.db:
+                self.triage.db.execute("UPDATE recording_usage SET at=at-86401")
+            with self.store.db:
+                self.store.db.execute("UPDATE sources SET deleted=1 WHERE id=?", (sid,))
+            await self.triage.step()
+            self.assertEqual(self.triage.status()["pending"], 0)
+            self.assertEqual(self.triage.status()["tokens"], 0)
+            write_pulse_config(self.data, {"recording_token_limit": 0})
+            self.ingest("新内容")
+            self.assertIsNone(await self.triage.step())
+            model.assert_not_called()
+
+    async def test_default_keeps_delivering_after_many_handoffs_and_high_usage(self):
+        from life_pulse import write_pulse_config
+        self.assertIsNone(self.triage.status()["limit"])
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage={"total_tokens": 20000})) as model:
+            for i in range(20):
+                self.ingest(f"新的改期安排 {i}")
+                self.assertEqual(await self.triage.step(), 0)
+        self.assertEqual(model.call_count, 20)
+        self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), 20)
+        self.assertEqual(self.triage.status()["tokens"], 400000)
+        self.assertEqual(self.triage.status()["handoffs"], 20)
+        self.assertFalse(self.triage.status()["paused"])
+        write_pulse_config(self.data, {"recording_token_limit": 123456})
+        self.assertEqual(self.triage.status()["limit"], 123456)
+        self.assertTrue(self.triage.status()["paused"])
+        write_pulse_config(self.data, {"recording_token_limit": None})
+        self.assertFalse(self.triage.status()["paused"])
+        for invalid in (-1, True, "500", 1.1):
+            with self.assertRaises(ValueError):
+                write_pulse_config(self.data, {"recording_token_limit": invalid})
+
+    def test_provider_usage_counts_cache_once(self):
+        from types import SimpleNamespace
+        from backends.direct_http.oneshot import _usage
+        self.assertEqual(_usage(SimpleNamespace(usage=SimpleNamespace(total_tokens=123, cache_read_input_tokens=30))),
+                         {"total_tokens": 123})
+        self.assertEqual(_usage(SimpleNamespace(usage=SimpleNamespace(input_tokens=10, output_tokens=5,
+                         cache_read_input_tokens=20, cache_creation_input_tokens=30))), {"total_tokens": 65})
+        self.assertIsNone(_usage(SimpleNamespace(usage=None)))
+
+    async def test_failure_retries_without_blocking_other_recordings_or_losing_the_original(self):
+        self.ingest("先到的承诺")
+        self.ingest("改期")
+        with patch("recording_triage._screen", side_effect=[TimeoutError, Mock(text="?", usage=None)]):
+            self.assertEqual(await self.triage.step(), 0)
+            self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+            self.assertEqual(await self.triage.step(), 0)
+        event, = self.gateway.bridge.list_triggers(0)[0]
+        self.assertIn("改期", event["text"])
+        now = time.time()
+        with patch("recording_triage._screen", side_effect=TimeoutError) as model:
+            self.assertGreater(await self.triage.step(), 0)
+            model.assert_not_called()
+            for seconds in (61, 362):
+                with patch("recording_triage.time.time", return_value=now + seconds):
+                    await self.triage.step()
+        self.assertEqual(self.triage.status()["failures"], 3)
+        self.assertEqual(self.triage.status()["pending"], 1)
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage=None)), \
+             patch("recording_triage.time.time", return_value=now + 1863):
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["pending"], 0)
+        self.assertIn("先到的承诺", self.gateway.bridge.list_triggers(0)[0][-1]["text"])
+
+
 class RuntimeEngineConfigTests(unittest.TestCase):
     def test_upgrades_stock_prompt_parts_without_overwriting_custom_parts(self) -> None:
         from superagent_runtime import _upgrade_prompt_defaults
@@ -69,6 +383,17 @@ class RuntimeEngineConfigTests(unittest.TestCase):
             "scope": "custom", "skills": {"extra": "mine", "new": "new"},
             "overrides": {"admission": {"text": "read the record"}, "handoff": {"text": "my handoff"}},
         })
+
+    def test_connectors_skill_migration_keeps_custom_text_and_one_callable_name(self):
+        from superagent_runtime import MOMO_PROMPT_CONFIG, _upgrade_prompt_defaults
+        old = {"skills": {"connectors-setup": "old"}}
+        new = {"skills": {"connectors": "new"}}
+        self.assertEqual(_upgrade_prompt_defaults(old, old, new)["skills"], new["skills"])
+        edited = {"skills": {"connectors-setup": "edited"}}
+        self.assertEqual(_upgrade_prompt_defaults(old, edited, new)["skills"], {"connectors": "edited"})
+        self.assertEqual(_upgrade_prompt_defaults(old, {"skills": {}}, new)["skills"], {})
+        self.assertIn("connectors", MOMO_PROMPT_CONFIG["skills"])
+        self.assertNotIn("connectors-setup", json.dumps(MOMO_PROMPT_CONFIG))
 
     def test_defaults_to_superagent_without_creating_files_and_persists_privately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,11 +570,11 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
 
     def test_third_party_openai_compatible_endpoints_disable_store_compat(self) -> None:
         endpoints = [
-            ("https://api.deepseek.com/v1", "deepseek-chat"),
-            ("https://openrouter.ai/api/v1", "google/gemini-2.5-pro"),
-            ("http://127.0.0.1:11434/v1", "qwen3:32b"),
+            ("https://api.deepseek.com/v1", "deepseek-chat", 128_000),
+            ("https://openrouter.ai/api/v1", "google/gemini-2.5-pro", 1_048_576),
+            ("http://127.0.0.1:11434/v1", "qwen3:32b", None),
         ]
-        for base_url, model_id in endpoints:
+        for base_url, model_id, expected_ctx in endpoints:
             with self.subTest(base_url=base_url), tempfile.TemporaryDirectory() as tmp:
                 data = self._init_profile(
                     tmp,
@@ -258,11 +583,159 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
                 llm = resolve_superagent_llm(data)
                 self.assertEqual(llm["dsh_provider"], "momo-custom")
                 self.assertEqual(llm["base_url"], base_url)
+                self.assertEqual(llm["wire_api"], "openai-completions")
                 provider_cfg = llm["providers_config"]["momo-custom"]
                 self.assertEqual(provider_cfg["api"], "openai-completions")
                 self.assertEqual(provider_cfg["baseURL"], base_url)
                 self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
-                self.assertEqual(provider_cfg["models"], [{"id": model_id, "input": ["text", "image"]}])
+                self.assertEqual(provider_cfg["streamIdleTimeoutMs"], 120_000)
+                expected_model = {"id": model_id, "input": ["text", "image"]}
+                if expected_ctx is not None:
+                    expected_model["contextWindow"] = expected_ctx
+                self.assertEqual(provider_cfg["models"], [expected_model])
+
+    def test_catalog_backed_model_adaptation_and_legacy_128k_upgrade(self) -> None:
+        from backends.direct_http.oneshot import run_direct_http_oneshot
+        from backends.protocols import OneshotRequest
+        from model_catalog import resolve_custom_model_profile
+
+        # 1. Legacy DesktopModel stamp `context_length: 128000` on MiniMax-M3.1-Flash auto-upgrades to 1,000,000.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["wire_api"], "openai-completions")
+            self.assertEqual(llm["context_window"], 1_000_000)
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
+            self.assertGreaterEqual(provider_cfg["defaultMaxTokens"], 131_072)
+
+        # 2. Explicit `context_length_explicit: True` honors 128000 without upgrading.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "context_length": 128000,
+                    "context_length_explicit": True,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 128_000)
+
+        # 3. Custom `/anthropic` endpoints detect `anthropic-messages`, strip trailing `/v1`, and route direct_http via Anthropic SDK.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/anthropic/v1",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["dsh_provider"], "momo-custom")
+            self.assertEqual(llm["wire_api"], "anthropic-messages")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/anthropic")
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["api"], "anthropic-messages")
+            self.assertEqual(provider_cfg["baseURL"], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
+
+            fake_resp = Mock(content=[Mock(text="OK")], usage=Mock(input_tokens=10, output_tokens=2, cache_read_input_tokens=0, cache_creation_input_tokens=0))
+            fake_client = Mock()
+            fake_client.__enter__ = Mock(return_value=fake_client)
+            fake_client.__exit__ = Mock(return_value=False)
+            fake_client.messages.create.return_value = fake_resp
+            with patch("anthropic_transport.build_anthropic_client", return_value=fake_client) as mock_client, \
+                 patch("anthropic_transport.build_anthropic_kwargs", return_value={"model": "MiniMax-M3.1-Flash", "messages": [], "max_tokens": 256}):
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256))
+            self.assertEqual(res.text, "OK")
+            mock_client.assert_called_once()
+            self.assertEqual(mock_client.call_args.args[1], "https://api.minimaxi.com/anthropic")
+            self.assertEqual(mock_client.call_args.kwargs["timeout"], 90.0)
+
+        # 4. Bundled pi-ai catalog lookup inherits offered compat fields and strips withheld DSH fields.
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_dir = Path(tmp) / "providers_data"
+            cat_dir.mkdir()
+            (cat_dir / "zai-coding-cn.json").write_text(json.dumps({
+                "openai-completions": {
+                    "chat:glm-5.3": {
+                        "id": "glm-5.3",
+                        "api": "openai-completions",
+                        "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 131_072,
+                        "type": "chat",
+                        "compat": {
+                            "supportsStore": False,
+                            "maxTokensField": "max_tokens",
+                            "thinkingFormat": "zai",
+                            "supportsStrictMode": True,
+                            "zaiToolStream": True,
+                            "sendSessionAffinityHeaders": True,
+                        },
+                    }
+                }
+            }), encoding="utf-8")
+            resolved = resolve_custom_model_profile(
+                "glm-5.3",
+                base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+                model_cfg={"provider": "custom", "default": "glm-5.3", "context_length": 128000},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(resolved.context_window, 1_000_000)
+            self.assertEqual(resolved.default_max_tokens, 131_072)
+            self.assertEqual(resolved.compat, {
+                "supportsStore": False,
+                "maxTokensField": "max_tokens",
+                "thinkingFormat": "zai",
+                "supportsStrictMode": True,
+            })
+            # Same model behind a generic relay inherits contextWindow/maxTokens, NOT vendor-specific compat.
+            relayed = resolve_custom_model_profile(
+                "z-ai/glm-5.3",
+                base_url="https://my-relay.example/v1",
+                model_cfg={"provider": "custom", "default": "z-ai/glm-5.3"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(relayed.context_window, 1_000_000)
+            self.assertEqual(relayed.compat, {"supportsStore": False})
+
+    def test_superagent_runtime_loads_standalone_via_spec_from_file_location(self) -> None:
+        # Mirrors Scripts/bundle-mac-runtime.py loading superagent_runtime.py in an isolated
+        # interpreter without Apps/MacApp/Runtime pre-added to sys.path.
+        probe = (
+            "import importlib.util, pathlib, sys; "
+            "repo = pathlib.Path(sys.argv[1]); "
+            "bundle_spec = importlib.util.spec_from_file_location('bundle_mac_runtime', repo / 'Scripts/bundle-mac-runtime.py'); "
+            "bundle_mod = importlib.util.module_from_spec(bundle_spec); "
+            "bundle_spec.loader.exec_module(bundle_mod); "
+            "sa = bundle_mod.load_module('bundle_superagent_runtime', repo / 'Apps/MacApp/Runtime/superagent_runtime.py'); "
+            "assert callable(sa.resolve_superagent_llm); "
+            "assert sa.model_context_window({'default': 'MiniMax-M3.1-Flash', 'context_length': 128000}) == 1_000_000"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", probe, str(REPOSITORY)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Standalone load failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
 
     def test_official_openai_custom_api_keeps_openai_responses_without_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,6 +771,11 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             patch_entries = json.loads((instance["state_dir"] / "momo-runtime.patch.yml").read_text(encoding="utf-8"))
             pi_ai_cfg = next(e for e in patch_entries if e["id"] == "llm-pi-ai")["config"]
             self.assertEqual(pi_ai_cfg["providers"]["momo-custom"]["models"][0]["contextWindow"], 128000)
+            compaction_cfg = next(e for e in patch_entries if e["id"] == "compaction-basic")["config"]
+            self.assertEqual(
+                compaction_cfg,
+                {"summarizationProvider": "momo-custom", "summarizationModel": "deepseek-chat"},
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(
@@ -462,7 +940,732 @@ class SharedContextAndMemoryCLITests(unittest.TestCase):
             self.assertIn("三段式精简纪要", notebook_items[0]["text"])
 
 
+class ChatResultTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        self.connection = momo_agent.initialize(self.data, 19830)
+        self.open_gateway()
+
+    def open_gateway(self):
+        with patch("superagent_gateway._allocate_loopback_port", return_value=19840):
+            self.gateway = SuperAgentGateway(self.data, self.connection, python_executable=Path(sys.executable),
+                                             base_env=momo_agent.child_environment(self.data), manage_dsh=False)
+        self.addCleanup(self.gateway.bridge.close)
+        self.addCleanup(self.gateway.store.db.close)
+        self.db = self.gateway.bridge.db
+
+    async def submit(self, **extra):
+        body = {"operation_id": str(uuid.uuid4()), "content": "核对", **extra}
+        response = await self.gateway._handle_post_message(Mock(json=AsyncMock(return_value=body), headers={}))
+        turn = json.loads(response.body)
+        return self.db.execute("SELECT * FROM triggers WHERE run_id=?", (turn["run_id"],)).fetchone()
+
+    def send(self, trigger, **extra):
+        reply = {"ticket_id": "check", "id": trigger["id"], "text": "已核实。",
+                 "channel": {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}}
+        self.assertEqual(self.gateway._deliver_outbound({**reply, **extra}).status, 200)
+
+    def status(self, trigger):
+        return self.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (trigger["run_id"],)).fetchone()[0]
+
+    async def test_linked_corrections_keep_evidence_and_wait_for_worker_acceptance(self):
+        from aiohttp import web
+        parent = await self.submit(content="优化一下")
+        self.send(parent, kind="acknowledgement")
+        ticket = {"id": "check", "chatOriginTriggerId": parent["id"], "state": "open", "strength": "explicit",
+                  "attention": {"id": "approval", "triggerId": parent["id"], "question": "是否允许发送？"}}
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(self.status(parent), "waiting_for_input")
+        args = dict(content="用 6.3", target_run_id=parent["run_id"], execution_generation=1)
+        for invalid in ({"work_id": "other"}, {"execution_generation": 2}):
+            with self.assertRaises(web.HTTPConflict):
+                await self.submit(**{**args, **invalid})
+        model = await self.submit(**args)
+        for wrong_ticket in ("other", None):
+            response = self.gateway._deliver_outbound({
+                "id": "wrong", "kind": "acknowledgement", "ticket_id": wrong_ticket, "text": "已接收",
+                "channel": {"thread": model["thread_id"], "address": {"messageId": model["message_id"]}},
+            })
+            self.assertEqual(response.status, 410)
+        operation = str(uuid.uuid4())
+        correction = dict(operation_id=operation, content="用 Codex CLI 跑 6.3", target_run_id=model["run_id"])
+        cli = await self.submit(**correction)
+        await self.submit(**correction)
+        events, _, _ = self.gateway.bridge.list_triggers(0)
+        self.assertEqual([event["text"] for event in events], ["优化一下", "用 6.3", "用 Codex CLI 跑 6.3"])
+        self.assertEqual([event.get("parent_id") for event in events], [None, parent["message_id"], model["message_id"]])
+        self.assertEqual({event["thread_id"] for event in events}, {parent["thread_id"]})
+        self.assertEqual(set(self.gateway.store.message_states().values()), {"pending"})
+        ticket["acceptedSteerTriggerIds"] = [model["id"], cli["id"]]
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(set(self.gateway.store.message_states().values()), {"applied"})
+        self.assertEqual([tuple(row) for row in self.db.execute(
+            "SELECT ticket_id,status FROM chat_runs ORDER BY seq")], [("check", "waiting_for_input")] * 3)
+        self.send(parent, id="result", result_outcome="completed")
+        closed = {**ticket, "state": "ended", "attention": None, "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
+        self.gateway._apply_dsh_projections({}, [closed], [])
+        await self.submit(**correction)
+        self.assertEqual([self.status(t) for t in (parent, model, cli)], ["completed"] * 3)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 3)
+        self.assertEqual(set(self.gateway.store.message_states().values()), {"applied"})
+
+    async def test_unaccepted_turns_get_one_receipt_without_replaying_a_correction(self):
+        parent = await self.submit()
+        child = await self.submit(target_run_id=parent["run_id"])
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        decisions = [{"kind": "ignore", "triggerIds": [t["id"]]} for t in (parent, child)]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            for _ in range(2):
+                self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], decisions)
+        self.assertEqual(self.gateway.store.message_states(), {child["message_id"]: "not_applied"})
+        self.assertEqual([self.status(t) for t in (parent, child)], ["failed", "failed"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 2)
+        self.assertEqual([tuple(r) for r in self.gateway.store.db.execute(
+            "SELECT run_id,content FROM messages WHERE role='assistant' ORDER BY seq")], [
+            (parent["run_id"], "这条请求未能确认受理，请重新发送。"),
+            (child["run_id"], "这条补充消息未被原任务接收。"),
+        ])
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+
+    async def test_unpolled_request_expires_only_when_idle_and_cannot_dispatch_after_receipt(self):
+        request = await self.submit()
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [], [])
+            self.assertEqual(self.status(request), "queued")
+            self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], [])
+        self.assertEqual(self.status(request), "failed")
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (request["run_id"],)
+        ).fetchone()[0], "这条请求未能确认受理，请重新发送。")
+
+    async def test_pending_answer_timeout_cannot_be_masked_by_an_ack_and_sent_parent_result(self):
+        parent = await self.submit()
+        query = await self.submit(target_run_id=parent["run_id"], content="审阅了吗？")
+        self.send(query, id="ack", kind="acknowledgement")
+        self.send(parent, result_outcome="completed")
+        ticket = {"id": "check", "state": "ended", "ended": {"outcome": "completed"}, "resultDelivery": "sent",
+                  "chatOriginTriggerId": parent["id"], "acceptedSteerTriggerIds": [query["id"]],
+                  "pendingAnswerTriggerIds": [query["id"]]}
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual([self.status(t) for t in (parent, query)], ["completed", "failed"])
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq DESC", (query["run_id"],)
+        ).fetchone()[0], "这条补充消息没有收到单独答复。")
+
+    async def test_unlinked_routed_followup_settles_completed_when_worker_accepts_steer(self):
+        parent = await self.submit(content="排查邮件")
+        followup = await self.submit(content="补充：也查一下昨天的邮件")
+        self.send(parent, id="ack-parent", kind="acknowledgement", text="我去查邮件。")
+        self.send(followup, id="ack-followup", kind="acknowledgement", text="好，一起查昨天的邮件。")
+        self.send(parent, id="result-parent", result_outcome="completed", text="都核查完了。")
+        ticket = {
+            "id": "check",
+            "state": "ended",
+            "ended": {"outcome": "completed"},
+            "resultDelivery": "sent",
+            "chatOriginTriggerId": parent["id"],
+            "acceptedSteerTriggerIds": [followup["id"]],
+        }
+        decisions = [
+            {"kind": "ignore", "triggerIds": [followup["id"]], "reason": [{"code": "routed", "values": {"ticket": "check"}}]},
+        ]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], decisions)
+        self.assertEqual([self.status(t) for t in (parent, followup)], ["completed", "completed"])
+        assistant_texts = [
+            row[0]
+            for row in self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE role='assistant' AND run_id=?",
+                (followup["run_id"],),
+            ).fetchall()
+        ]
+        self.assertNotIn("这条补充消息没有收到单独答复。", assistant_texts)
+
+    async def test_covered_by_ignore_settles_only_when_sibling_has_verified_response(self):
+        concrete = await self.submit(content="帮我看看这张截图")
+        greeting = await self.submit(content="嗨？")
+        self.send(concrete, id="ans-concrete", ticket_id=None, text="我在，截图我看完了。")
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        decisions = [
+            {"kind": "ignore", "triggerIds": [concrete["id"]], "reason": [{"code": "said", "values": {"text": "Answered"}}]},
+            {"kind": "ignore", "triggerIds": [greeting["id"]], "reason": [{"code": "coveredBy", "values": {"trigger": concrete["id"]}}]},
+        ]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], decisions)
+        self.assertEqual([self.status(t) for t in (concrete, greeting)], ["completed", "completed"])
+        self.assertEqual(
+            self.gateway.store.db.execute(
+                "SELECT count(*) FROM messages WHERE role='assistant' AND run_id=?",
+                (greeting["run_id"],),
+            ).fetchone()[0],
+            0,
+        )
+
+        # Unverified or failed sibling must NOT falsely complete an unanswered greeting.
+        unreplied_sibling = await self.submit(content="另一条未回复消息")
+        orphan_greeting = await self.submit(content="在吗？")
+        bad_decisions = [
+            {"kind": "ignore", "triggerIds": [unreplied_sibling["id"]], "reason": [{"code": "said", "values": {"text": "No reply"}}]},
+            {"kind": "ignore", "triggerIds": [orphan_greeting["id"]], "reason": [{"code": "coveredBy", "values": {"trigger": unreplied_sibling["id"]}}]},
+        ]
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], bad_decisions)
+        self.assertEqual([self.status(t) for t in (unreplied_sibling, orphan_greeting)], ["failed", "failed"])
+        self.assertEqual(
+            self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE role='assistant' AND run_id=?",
+                (orphan_greeting["run_id"],),
+            ).fetchone()[0],
+            "这条请求未能确认受理，请重新发送。",
+        )
+
+    async def test_progress_and_later_question_do_not_close_or_redirect_the_task(self):
+        parent = await self.submit()
+        self.send(parent, id="progress", intermediate=True, text="已完成初稿，等待审阅。")
+        self.assertEqual(self.status(parent), "started")
+        query = await self.submit(target_run_id=parent["run_id"], content="审阅了吗？")
+        self.send(query, id="query-ack", kind="acknowledgement")
+        ticket = {"id": "check", "chatOriginTriggerId": parent["id"], "state": "open", "strength": "explicit"}
+        blocked = {**ticket, "stage": "person", "action": "blocked", "actions": {"retry": True}}
+        self.gateway.dsh_ready = True
+        with patch("superagent_gateway.dsh_api_request") as dispatch:
+            await self.gateway._recover_interrupted_tickets({}, [blocked])
+            dispatch.assert_not_called()
+        self.gateway.dsh_ready = False
+        self.gateway._apply_dsh_projections({}, [blocked], [])
+        self.assertEqual(self.status(parent), "waiting_for_input")
+        work = self.gateway._project_ticket_work(blocked, allow_ended=False)
+        self.assertEqual((work["origin_run_id"], work["report_state"]), (parent["run_id"], "blocked"))
+        for stage in ("idle", "person"):
+            self.gateway._apply_dsh_projections({}, [{**ticket, "stage": stage, "action": "review"}], [])
+            self.assertEqual(self.status(parent), "started")
+        for channel, tid in (({"thread": parent["thread_id"]}, "check"),
+                             ({"thread": query["thread_id"], "address": {"messageId": query["message_id"]}}, "other")):
+            self.assertEqual(self.gateway._deliver_outbound({"id": "wrong", "ticket_id": tid,
+                "channel": channel, "text": "错误投递"}).status, 410)
+        ended = {**ticket, "state": "ended", "ended": {"outcome": "failed", "reason": "workerResultMissing"},
+                 "pendingAnswerTriggerIds": [query["id"]]}
+        for _ in range(2):
+            self.gateway._apply_dsh_projections({}, [ended], [])
+        self.assertEqual([self.status(t) for t in (parent, query)], ["failed", "started"])
+        self.send(query, id="answer", text="尚未审阅。")
+        self.send(query, id="answer", text="尚未审阅。")
+        self.assertEqual([tuple(row) for row in self.gateway.store.db.execute(
+            "SELECT run_id,content FROM messages WHERE role='assistant' ORDER BY seq")][-2:], [
+            (parent["run_id"], "这次任务已停止，但没有可确认的结果。"), (query["run_id"], "尚未审阅。"),
+        ])
+
+    async def test_intermediate_answer_emits_push_and_idle_ticket_projects_external_wait(self):
+        parent = await self.submit(content="看看可不可以让 codex 提个 PR")
+        self.send(parent, id="pr-339-answer", intermediate=True, text="Codex 已提交 PR #339，两项检查通过，待审查。")
+        # Intermediate milestone reply keeps the chat run active while still notifying the phone via APNs push.
+        self.assertEqual(self.status(parent), "started")
+        push_row = self.gateway.store.db.execute(
+            "SELECT event_key, kind, preview FROM push_events WHERE event_key=?",
+            ("terminal:superagent:pr-339-answer",),
+        ).fetchone()
+        self.assertIsNotNone(push_row)
+        self.assertEqual(push_row["kind"], "final")
+        self.assertIn("PR #339", push_row["preview"])
+
+        # An open ticket whose worker is parked in `stage='idle'` (waiting on external PR review)
+        # must project `wait_reason='external'` instead of looking like an actively running task.
+        idle_ticket = {
+            "id": "check",
+            "title": "核查「今日」反馈学习，若有缺口用 Codex 修复并提 PR",
+            "chatOriginTriggerId": parent["id"],
+            "state": "open",
+            "stage": "idle",
+            "strength": "explicit",
+            "createdAt": "2026-12-14T11:19:15.762Z",
+            "updatedAt": "2026-12-14T11:35:16.630Z",
+        }
+        work = self.gateway._project_ticket_work(idle_ticket, allow_ended=False)
+        self.assertIsNotNone(work)
+        self.assertEqual(work["native_state"], "idle")
+        self.assertEqual(work["wait_reason"], "external")
+
+    def test_owner_correction_and_cli_guidance_is_versioned(self):
+        from superagent_runtime import MOMO_PROMPT_CONFIG
+        parts = MOMO_PROMPT_CONFIG["overrides"]
+        for phrase in ("读到并接纳更正后", "不授权外发", "codex --version", "精确模型标识", "不静默换模型", "等待审阅人"):
+            self.assertIn(phrase, parts["runtime/worker"]["text"])
+        self.assertIn("等待审批或受阻", parts["runtime/dispatch"]["text"])
+        for phrase in ("Active Sessions & Tickets Board", "orchestrator_session", "orchestrator_ticket_manage",
+                       "rotate_main", "supersedes_ticket_ids"):
+            self.assertIn(phrase, parts["runtime/orchestrator"]["text"])
+
+    async def test_transient_recovery_grace_window_and_stale_attention_expiry(self):
+        from provider_notice import classify_provider_issue
+        overloaded = "LlmError: Codex error: Our servers are currently overloaded. Please try again later."
+        self.assertEqual((classify_provider_issue(overloaded) or {}).get("kind"), "rate_limit")
+        for recoverable in (
+            overloaded,
+            "LlmError: WebSocket closed 1006",
+            "LlmError: WebSocket closed before response.completed (code=1006, reason=none)",
+            "LlmError: pi-ai stream idle timeout after 300000ms",
+        ):
+            self.assertTrue(self.gateway._can_recover_ticket({"action": "failed", "summary": recoverable}), recoverable)
+        for non_recoverable in (
+            "Provided authentication token is expired. Please try signing in again.",
+            "You have no credits remaining. Add credits to continue.",
+            "401 Unauthorized: WebSocket closed 1006",
+            "HTTP 403 Forbidden: socket hang up",
+            "PrepareFailed: The prepare command failed: timeout after 60s",
+            "[code=AUTH status=401] LlmError: WebSocket closed",
+            "[code=QUOTA] LlmError: Rate limit",
+        ):
+            self.assertFalse(self.gateway._can_recover_ticket({"action": "failed", "summary": non_recoverable}), non_recoverable)
+
+        # Failed ticket with pendingAnswerTriggerIds passes graceMs to settle-failure;
+        # even during provider backoff hold, stale expiry and recover=False settlement still execute,
+        # and expired ticket IDs are returned so stale snapshots cannot deliver expired attention questions.
+        self.gateway.dsh_ready = True
+        calls = []
+        def fake_api(port, method, path, body=None, timeout=4.0):
+            calls.append((method, path, body))
+            return {"outcome": "unchanged"} if path.endswith("/settle-failure") else {"closed": True}
+
+        fresh_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+        stale_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 90_000))
+        tickets = [
+            {
+                "id": "failed-with-answer", "state": "open", "action": "failed", "actions": {"retry": True},
+                "updatedAt": fresh_iso, "assignments": 1, "pendingAnswerTriggerIds": ["momo:u1"],
+                "summary": "Provided authentication token is expired.",
+            },
+            {
+                "id": "transient-during-hold", "state": "open", "action": "failed", "actions": {"retry": True},
+                "updatedAt": fresh_iso, "assignments": 1,
+                "summary": "LlmError: WebSocket closed 1006",
+            },
+            {
+                "id": "fresh-attention", "state": "open", "updatedAt": fresh_iso,
+                "attention": {"id": "a1", "question": "确认吗？"},
+            },
+            {
+                "id": "stale-attention", "state": "open", "updatedAt": stale_iso,
+                "attention": {"id": "a2", "question": "两天前的老确认"},
+            },
+            {
+                "id": "stale-blocked", "state": "open", "action": "blocked", "chatOriginTriggerId": "momo:u2",
+                "updatedAt": stale_iso, "actions": {"retry": True},
+            },
+            {
+                "id": "stale-idle", "state": "open", "stage": "idle", "undelivered": 0,
+                "updatedAt": stale_iso,
+            },
+            {
+                "id": "stale-pr-backed", "state": "open", "stage": "idle", "undelivered": 0,
+                "openFollowsCount": 1, "updatedAt": stale_iso,
+            },
+        ]
+        with patch("superagent_gateway.dsh_api_request", side_effect=fake_api), \
+             patch.object(self.gateway, "_background_hold", return_value=True):
+            expired_ids = await self.gateway._recover_interrupted_tickets({}, tickets)
+        self.gateway.dsh_ready = False
+
+        self.assertEqual(expired_ids, {"stale-attention", "stale-blocked", "stale-idle"})
+        self.assertIn(("POST", "/orchestrator/api/tickets/failed-with-answer/settle-failure", {
+            "updatedAt": fresh_iso, "assignments": 1, "recover": False, "graceMs": 45_000,
+        }), calls)
+        # During provider hold, even a transient failure settles with recover=False (no LLM retry spend).
+        self.assertIn(("POST", "/orchestrator/api/tickets/transient-during-hold/settle-failure", {
+            "updatedAt": fresh_iso, "assignments": 1, "recover": False,
+        }), calls)
+        self.assertIn(("POST", "/orchestrator/api/tickets/stale-attention/close", {
+            "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
+        }), calls)
+        self.assertIn(("POST", "/orchestrator/api/tickets/stale-blocked/close", {
+            "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
+        }), calls)
+        self.assertIn(("POST", "/orchestrator/api/tickets/stale-idle/close", {
+            "outcome": "dropped", "reason": "staleAttentionExpired", "expectedUpdatedAt": stale_iso,
+        }), calls)
+        self.assertFalse(any("fresh-attention" in path for _, path, _ in calls))
+        self.assertFalse(any("stale-pr-backed" in path for _, path, _ in calls))
+
+        # Stopped close with pending closing note stays started until delivery, then result_outcome='cancelled' marks run cancelled.
+        stopped_run = await self.submit()
+        route = {"kind": "accept", "triggerIds": [stopped_run["id"]], "ticketId": "closed-with-note"}
+        self.gateway._apply_dsh_projections({}, [{
+            "id": "closed-with-note", "state": "ended", "strength": "explicit",
+            "ended": {"outcome": "stopped", "reason": "User cancelled"}, "resultDelivery": "pending",
+        }], [route])
+        self.assertEqual(self.status(stopped_run), "started")
+        self.send(stopped_run, id="closing-note-1", ticket_id="closed-with-note",
+                  text="好的，我把这张任务停掉啦。", result_outcome="cancelled")
+        self.assertEqual(self.status(stopped_run), "cancelled")
+
+        # Stale-expired / superseded dropped tickets transition explicit chat_run to cancelled rather than falsely completed.
+        expired_run = await self.submit()
+        self.gateway._apply_dsh_projections({}, [{
+            "id": "expired-ticket", "state": "ended", "strength": "explicit",
+            "ended": {"outcome": "dropped", "reason": "staleAttentionExpired"},
+        }], [{"kind": "accept", "triggerIds": [expired_run["id"]], "ticketId": "expired-ticket"}])
+        self.assertEqual(self.status(expired_run), "cancelled")
+
+        # Cancelling an already-polled linked steer stops its parent ticket even without an accept decision of its own,
+        # and _settle_steer self-heals store.db even if bridge.db was already settled on a prior partial attempt.
+        parent = await self.submit()
+        steer = await self.submit(target_run_id=parent["run_id"])
+        self.gateway.bridge.list_triggers(0)  # marks both polled
+        with self.gateway.bridge.db:
+            self.gateway.bridge.db.execute("UPDATE chat_runs SET ticket_id='parent-ticket' WHERE run_id=?", (parent["run_id"],))
+            self.gateway.bridge.db.execute(
+                "UPDATE chat_runs SET status='cancelled', cancel_requested=1, delivery_state='not_applied' WHERE run_id=?",
+                (steer["run_id"],),
+            )
+        # Simulate bridge.db settled while store.db is still pending -> _settle_steer replays idempotently.
+        steer_row = self.gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (steer["run_id"],)).fetchone()
+        self.gateway._settle_steer(steer_row, "not_applied")
+        self.assertEqual(self.gateway.store.message_states().get(steer["message_id"]), "not_applied")
+
+        stop_calls = []
+        def fake_stop(port, method, path, body=None, timeout=4.0):
+            stop_calls.append((method, path))
+            return {"stopped": True}
+        self.gateway.dsh_ready = True
+        with patch("superagent_gateway.dsh_api_request", side_effect=fake_stop):
+            cancelled_tickets = await self.gateway._reconcile_cancelled_tickets(
+                [{"id": "parent-ticket", "state": "open"}], [],
+            )
+        self.gateway.dsh_ready = False
+        self.assertEqual(cancelled_tickets, {"parent-ticket"})
+        self.assertIn(("POST", "/orchestrator/api/tickets/parent-ticket/stop"), stop_calls)
+
+        # Direct projection paths (/works, /proactive) must never deliver a >24h stale attention question.
+        stale_turn = await self.submit()
+        fresh_turn = await self.submit()
+        self.gateway._apply_dsh_projections({}, [
+            {
+                "id": "stale-direct-attention", "state": "open", "strength": "explicit",
+                "chatOriginTriggerId": stale_turn["id"], "updatedAt": stale_iso,
+                "attention": {"id": "att-stale-direct", "question": "两天前的陈旧确认，绝不能再推送"},
+            },
+            {
+                "id": "fresh-direct-attention", "state": "open", "strength": "explicit",
+                "chatOriginTriggerId": fresh_turn["id"], "updatedAt": fresh_iso,
+                "attention": {"id": "att-fresh-direct", "question": "刚刚发起的新确认，应正常推送"},
+            },
+        ], [
+            {"kind": "accept", "triggerIds": [stale_turn["id"]], "ticketId": "stale-direct-attention"},
+            {"kind": "accept", "triggerIds": [fresh_turn["id"]], "ticketId": "fresh-direct-attention"},
+        ])
+        stale_msgs = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant'", (stale_turn["run_id"],),
+        ).fetchall()
+        fresh_msgs = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant'", (fresh_turn["run_id"],),
+        ).fetchall()
+        self.assertEqual(stale_msgs, [])
+        self.assertEqual(len(fresh_msgs), 1)
+        self.assertIn("刚刚发起的新确认", fresh_msgs[0]["content"])
+
+        # Direct outbound replay of a >24h stale attention message must also return 410 without publishing or pushing.
+        stale_outbound_resp = self.gateway._deliver_outbound({
+            "id": "outbox-stale-attention-replay",
+            "kind": "reply",
+            "ticket_id": "stale-direct-attention",
+            "attention_id": "att-stale-direct",
+            "text": "两天前的陈旧确认，绝不能再推送",
+            "channel": {"thread": stale_turn["thread_id"], "address": {"messageId": stale_turn["message_id"]}},
+        })
+        self.assertEqual(stale_outbound_resp.status, 410)
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant'", (stale_turn["run_id"],),
+        ).fetchall(), [])
+
+        # A late/reordered failed receipt from a superseded retry attempt must never overwrite an already completed turn.
+        completed_turn = await self.submit()
+        self.send(completed_turn, id="retry-verified-result", ticket_id="retry-ticket",
+                  text="重试成功，已交付结果。", result_outcome="completed")
+        self.assertEqual(self.status(completed_turn), "completed")
+        late_fail_resp = self.gateway._deliver_outbound({
+            "id": "stale-attempt1-failure",
+            "kind": "reply",
+            "ticket_id": "retry-ticket",
+            "text": "第一次尝试失败了。",
+            "result_outcome": "failed",
+            "channel": {"thread": completed_turn["thread_id"], "address": {"messageId": completed_turn["message_id"]}},
+        })
+        self.assertEqual(late_fail_resp.status, 410)
+        self.assertEqual(self.status(completed_turn), "completed")
+        completed_msgs = [
+            row["content"] for row in self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+                (completed_turn["run_id"],),
+            ).fetchall()
+        ]
+        self.assertEqual(completed_msgs, ["重试成功，已交付结果。"])
+
+    async def test_steer_settles_only_its_resolved_ticket_on_first_projection(self):
+        ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
+        for owner, expected in (("other", "started"), ("check", "completed")):
+            parent = await self.submit()
+            steer = await self.submit(target_run_id=parent["run_id"])
+            self.send(steer, ticket_id=owner)
+            route = {"kind": "ignore", "triggerIds": [parent["id"]],
+                     "reason": [{"code": "routed", "values": {"ticket": "check"}}]}
+            self.gateway._apply_dsh_projections({}, [ticket], [route])
+            self.assertEqual(self.status(parent), expected)
+            self.assertEqual(self.status(steer), "completed")
+
+    async def test_sent_parent_result_does_not_settle_unread_steer_or_attachment(self):
+        parent = await self.submit()
+        steer = await self.submit(target_run_id=parent["run_id"])
+        attached = await self.submit()
+        for child in (steer, attached):
+            self.send(child, kind="acknowledgement", id="ack-" + child["id"])
+        self.send(parent)
+        ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "completed"}, "resultDelivery": "sent"}
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual([self.status(t) for t in (parent, steer, attached)], ["completed", "started", "started"])
+        self.send(steer)
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual([self.status(t) for t in (steer, attached)], ["completed", "failed"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 3)
+
+    async def test_legacy_failed_answer_beats_fallback_and_survives_delayed_relay(self):
+        for late in (False, True):
+            turn = await self.submit()
+            self.send(turn, kind="acknowledgement", id="ack-" + turn["id"])
+            ticket = {"id": "check", "state": "ended", "strength": "explicit", "ended": {"outcome": "failed"},
+                      "pendingAnswerTriggerIds": [turn["id"]], "summary": "/private/internal"}
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+            self.assertEqual(self.status(turn), "started")
+            if late:
+                with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+                    self.gateway._apply_dsh_projections({}, [ticket], [])
+                self.assertEqual(self.status(turn), "failed")
+            for _ in range(2):
+                self.send(turn, result_outcome="failed", text="核实了两项。")
+            messages = [r[0] for r in self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq", (turn["run_id"],))]
+            self.assertEqual(messages[-1], "核实了两项。")
+            self.assertEqual(len(messages), 3 if late else 2)
+            self.assertEqual(self.status(turn), "failed")
+
+    async def test_pre_upgrade_failure_answer_already_in_outbox_survives_restart(self):
+        turn = await self.submit()
+        self.send(turn, kind="acknowledgement", id="ack")
+        self.gateway.bridge.close()
+        self.gateway.store.db.close()
+        self.open_gateway()
+        ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "failed", "by": "executor"}}
+        self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(self.status(turn), "started")
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [ticket], [])
+        self.assertEqual(self.status(turn), "failed")
+        self.assertEqual(self.gateway._deliver_outbound({
+            "ticket_id": "check", "id": "unrelated", "text": "旧转述",
+            "channel": {"thread": turn["thread_id"], "address": {"messageId": turn["message_id"]}},
+        }).status, 410)
+        # Before the upgrade, the answer had only its deterministic reply ID and no outcome field.
+        text = "已核实两项。"
+        key = json.dumps(["reply", turn["id"], text], ensure_ascii=False, separators=(",", ":"))
+        self.send(turn, id=hashlib.sha256(key.encode()).hexdigest()[:32], text=text)
+        self.assertEqual(self.status(turn), "failed")
+        self.assertEqual(self.gateway.store.db.execute("SELECT content FROM messages ORDER BY seq DESC LIMIT 1").fetchone()[0], text)
+
+    async def test_pre_upgrade_answer_keeps_observed_failure_after_reassignment(self):
+        turn = await self.submit()
+        self.send(turn, kind="acknowledgement", id="ack")
+        failed = {"id": "check", "state": "ended", "strength": "explicit",
+                  "ended": {"outcome": "failed", "by": "executor"}}
+        with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+            self.gateway._apply_dsh_projections({}, [failed], [])
+        self.assertEqual(self.status(turn), "failed")
+        self.gateway.bridge.close()
+        self.gateway.store.db.close()
+        self.open_gateway()
+        running = {"id": "check", "state": "open", "strength": "explicit", "action": "running"}
+        self.gateway._apply_dsh_projections({}, [running], [])
+        text = "这次只核实了两项。"
+        key = json.dumps(["reply", turn["id"], text], ensure_ascii=False, separators=(",", ":"))
+        reply_id = hashlib.sha256(key.encode()).hexdigest()[:32]
+        self.gateway._cached_tickets.append({**running, "id": "other"})
+        self.assertEqual(self.gateway._deliver_outbound({
+            "ticket_id": "other", "id": reply_id, "text": text,
+            "channel": {"thread": turn["thread_id"], "address": {"messageId": turn["message_id"]}},
+        }).status, 410)
+        for _ in range(2):
+            self.send(turn, id=reply_id, text=text)
+        self.assertEqual(self.status(turn), "failed")
+        self.assertEqual(self.gateway.store.db.execute(
+            "SELECT count(*) FROM messages WHERE content=?", (text,)).fetchone()[0], 1)
+
+    async def test_multi_owner_fanout_waits_without_retry_until_handback(self):
+        turn = await self.submit()
+        with self.db:
+            self.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+            self.db.execute("UPDATE chat_runs SET updated_at=updated_at-300")
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        disposition = {"fanout": ["context", "one", "two"], "handbacks": []}
+
+        def fetch(port, method, path, **kwargs):
+            if path.endswith("/state"):
+                return {"health": {"assessment": idle, "relay": idle}}
+            if "/decisions?" in path:
+                return {"items": list(decisions)}
+            if "/threads/" in path:
+                return {"context": ["context"], "timeline": [{"id": turn["id"], "disposition": disposition}]}
+            if path.endswith("/tickets/two"):
+                return {"id": "two", "state": "open"}
+            return {"items": []}
+
+        with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+            for decisions in ([], [{"kind": "unavailable", "triggerIds": [turn["id"]]}]):
+                self.gateway._apply_dsh_projections(*self.gateway._fetch_dsh_snapshots())
+                self.assertEqual(tuple(self.db.execute(
+                    "SELECT ticket_id, execution_generation FROM chat_runs").fetchone()), (None, 1))
+                self.assertIn(self.status(turn), ("queued", "started"))
+            self.gateway.bridge.close()
+            self.gateway.store.db.close()
+            self.open_gateway()
+            with patch("superagent_gateway.time.time", return_value=time.time() + 301):
+                self.gateway._apply_dsh_projections({"health": {"assessment": idle, "relay": idle}}, [], decisions)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 1)
+            disposition["handbacks"].append({"ticketId": "one"})
+            self.gateway._apply_dsh_projections(*self.gateway._fetch_dsh_snapshots())
+        self.assertEqual(tuple(self.db.execute(
+            "SELECT ticket_id, execution_generation, wait_reason FROM chat_runs").fetchone()), ("two", 1, None))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 1)
+
+    async def test_batched_unavailable_routes_only_matching_trigger_and_recovers_other_fanout(self):
+        first, second = await self.submit(), await self.submit()
+        with self.db:
+            self.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+        idle = {"state": "ready", "detail": "Nothing waiting"}
+        decision = {"kind": "unavailable", "triggerIds": [first["id"], second["id"]],
+                    "reason": [{"code": "routed", "triggerId": first["id"], "values": {"ticket": "one"}}]}
+        routes = self.gateway._decisions_by_trigger([{"kind": "unavailable", "triggerIds": [first["id"]]}, decision])
+        self.assertEqual(routes[first["id"]]["ticketId"], "one")
+        self.assertNotIn("ticketId", routes[second["id"]])
+
+        def fetch(port, method, path, **kwargs):
+            if path.endswith("/state"):
+                return {"health": {"assessment": idle, "relay": idle}}
+            if "/decisions?" in path:
+                return {"items": [decision]}
+            if "/threads/" in path:
+                return {"decisions": [decision], "timeline": [{"id": second["id"], "disposition": {"fanout": ["two"]}}]}
+            if path.endswith("/tickets/one"):
+                with urllib.error.HTTPError(path, 404, "gone", {}, None) as error:
+                    raise RuntimeError("retired") from error
+            if path.endswith("/tickets/two"):
+                return {"id": "two", "state": "open"}
+            return {"items": []}
+        with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+            self.gateway._apply_dsh_projections(*self.gateway._fetch_dsh_snapshots())
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            "SELECT ticket_id, execution_generation FROM chat_runs ORDER BY seq")], [("one", 1), ("two", 1)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 2)
+
+    async def test_delayed_result_keeps_original_outcome_after_resume(self):
+        first, second = await self.submit(), await self.submit()
+        running = {"id": "check", "state": "open", "action": "running"}
+        self.gateway._apply_dsh_projections({}, [running], [])
+        self.send(first, result_outcome="failed")
+        self.gateway._apply_dsh_projections({}, [running], [])
+        self.assertEqual(self.status(first), "failed")
+        self.gateway._apply_dsh_projections({}, [{"id": "check", "ended": {"outcome": "failed"}}], [])
+        self.send(second, result_outcome="completed")
+        self.assertEqual(self.status(second), "completed")
+
+
 class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_snapshot_pages_runs_without_advancing_the_event_anchor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            conn = momo_agent.initialize(data, 19830)
+            gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            session = gateway.store.identity['root']
+            old_operation = str(uuid.uuid4())
+            gateway.store.accept(old_operation, 'old supplement', 'owner', target='run-0', generation=1, work_id=session)
+            with gateway.store.db:
+                gateway.store.db.execute("UPDATE inputs SET delivery_state='not_applied' WHERE operation_id=?", (old_operation,))
+            with gateway.bridge.db:
+                gateway.bridge.db.executemany('''INSERT INTO chat_runs(run_id,session_id,work_id,title,status,created_at,updated_at,operation_id)
+                    VALUES(?,?,?,?,?,?,?,?)''', (
+                    (f'run-{n}', session, f'work-{n}', '研究资料和计划回顾' * 7, 'started' if n == 0 else 'completed', n, n,
+                     old_operation if n == 1 else None) for n in range(7000)
+                ))
+                plan = gateway.bridge.db.execute("EXPLAIN QUERY PLAN SELECT * FROM chat_runs WHERE status IN ('queued','started','waiting_for_input') ORDER BY seq DESC")
+                self.assertIn('USING INDEX chat_runs_active_seq', ' '.join(row[3] for row in plan))
+
+            archive = base64.b64encode(b'x' * (3 * 1024**2)).decode()
+            attachment = {'kind': 'file', 'id': 'archive', 'name': 'report.zip', 'data': archive}
+            image = {'kind': 'image', 'id': 'image', 'name': 'chart.png', 'data': base64.b64encode(b'x' * 1024**2).decode()}
+            ids = [gateway.store.append_assistant(str(n), 'delivery', n, attachments=attachments)
+                   for n, attachments in enumerate(([attachment], [attachment, image]))]
+            path = '/momo/v1/conversation'
+            auth = {'Authorization': f'Bearer {gateway.api_key}'}
+            anchor = gateway.store.events.cursor
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                async def get(suffix):
+                    response = await client.get(path + suffix, headers=auth)
+                    self.assertEqual(response.status, 200)
+                    raw = await response.read()
+                    self.assertLessEqual(len(raw), 8 * 1024**2)
+                    return json.loads(raw)
+
+                initial = await get('/snapshot')
+                self.assertEqual(initial['cursor'], anchor)
+                self.assertEqual(gateway.store.events.cursor, anchor, 'Reading a snapshot must not publish historic runs')
+                self.assertEqual(initial['runs'][0]['run_id'], 'run-0', 'Legacy cold clients still see older active work')
+                self.assertEqual(initial['runs'][-1]['run_id'], 'run-6999')
+                message_page = initial['messages']
+                self.assertTrue(message_page['has_more'])
+                self.assertEqual([r['id'] for r in message_page['data']], ids[-1:])
+                self.assertEqual(message_page['data'][0]['attachments'][0]['data'], archive)
+                continuation = initial['runs_before']
+                recovered = {r['run_id'] for r in initial['runs']}
+                # Mutations in between independent HTTP pages must replay after the first response's anchor.
+                appended = gateway.store.append_assistant('raced', 'written during pagination', 3)
+                states = dict(initial['message_states'])
+                while continuation is not None:
+                    suffix = f'/snapshot?runs_before={continuation}'
+                    self.assertIsNotNone(permitted_route('GET', path + suffix))
+                    page = await get(suffix)
+                    self.assertEqual(page['messages']['data'], [])
+                    self.assertTrue(page['runs'])
+                    recovered.update(r['run_id'] for r in page['runs'])
+                    states.update(page['message_states'])
+                    next_cursor = page.get('runs_before')
+                    if next_cursor is not None:
+                        self.assertLess(next_cursor, continuation)
+                    continuation = next_cursor
+                self.assertEqual(recovered, {f'run-{n}' for n in range(7000)})
+                self.assertEqual(states, {'user-' + old_operation: 'not_applied'})
+                self.assertEqual([e['message']['id'] for e in gateway.store.events.after(anchor)], [appended])
+                older = await get(f"/messages?before={message_page['next_cursor']}")
+                self.assertEqual([r['id'] for r in older['data']], ['user-' + old_operation, ids[0]])
+                self.assertEqual(older['data'][0]['delivery_state'], 'not_applied')
+                self.assertEqual(older['data'][1]['attachments'][0]['data'], archive)
+                self.assertFalse(older['has_more'])
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&runs_before=2'))
+                # A legacy single message past the soft page limit is still readable
+                # losslessly when its actual UTF-8 representation fits the transport.
+                text = '归' * (2200 * 1024)
+                gateway.store.append_legacy('legacy:large-text', 'assistant', text, 4, None, session)
+                legacy = await get('/snapshot')
+                [message] = legacy['messages']['data']
+                self.assertEqual(len(message['content']), len(text))
+                self.assertEqual(message['content'], text)
+                self.assertTrue(legacy['messages']['has_more'])
+
     async def test_long_recording_reference_preserves_exact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
@@ -679,6 +1882,149 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 reopened.close()
 
+    async def test_failed_initial_and_retry_outbox_write_roll_back_run_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                path = "/momo/v1/conversation/messages"
+                body = {"operation_id": str(uuid.uuid4()), "content": "retry safely"}
+                await client.post("/momo/v1/conversation/mode", headers=auth, json={"mode": "creator"})
+                db = gateway.bridge.db
+                fail_insert = """CREATE TRIGGER reject_outbox AFTER INSERT ON triggers
+                    BEGIN SELECT RAISE(ABORT, 'injected outbox write failure'); END"""
+                db.execute(fail_insert)
+                self.assertEqual((await client.post(path, headers=auth, json=body)).status, 500)
+                self.assertIsNone(db.execute("SELECT * FROM chat_runs WHERE operation_id=?", (body["operation_id"],)).fetchone())
+                trigger_id = f"momo:user-{body['operation_id']}"
+                self.assertIsNone(db.execute("SELECT * FROM triggers WHERE id=?", (trigger_id,)).fetchone())
+                db.execute("DROP TRIGGER reject_outbox")
+                turn = await (await client.post(path, headers=auth, json=body)).json()
+                repeat = await (await client.post(path, headers=auth, json=body)).json()
+                self.assertEqual(turn["run_id"], repeat["run_id"])
+
+                def current():
+                    return db.execute("SELECT * FROM chat_runs WHERE run_id=?", (turn["run_id"],)).fetchone()
+
+                old = current()
+                trigger = db.execute("SELECT * FROM triggers WHERE id=?", (trigger_id,)).fetchone()
+                gateway._trigger_wakeup.clear()
+                db.execute(fail_insert)
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "injected outbox write failure"):
+                    gateway._requeue_chat_run_retry(old, trigger, time.time())
+                self.assertFalse(gateway._trigger_wakeup.is_set())
+                self.assertEqual(dict(current()), dict(old))
+                db.execute("DROP TRIGGER reject_outbox")
+                await client.post("/momo/v1/conversation/mode", headers=auth, json={"mode": "standard"})
+                gateway._requeue_chat_run_retry(old, trigger, time.time())
+                gateway._requeue_chat_run_retry(old, trigger, time.time())
+                self.assertEqual(current()["execution_generation"], 2)
+                self.assertTrue(gateway._trigger_wakeup.is_set())
+                events, _, _ = gateway.bridge.list_triggers(0)
+                self.assertEqual([(e["id"], e["chat_mode"]) for e in events], [(turn["message_id"] + "-r1", "creator")])
+                stale = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                    "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                })
+                self.assertEqual(stale.status, 409)
+                outbound = {"id": "stale-result", "text": "旧回复", "channel": {
+                    "thread": "chat:" + turn["work_id"], "address": {"messageId": turn["message_id"]},
+                }}
+                self.assertEqual(gateway._deliver_outbound(outbound).status, 410)
+                self.assertEqual(current()["status"], "queued")
+
+    async def test_cancelled_run_is_not_polled_or_completed_by_a_late_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                path = "/momo/v1/conversation/messages"
+                body = {"operation_id": str(uuid.uuid4()), "content": "cancel before poll"}
+                turn = await (await client.post(path, headers=auth, json=body)).json()
+                cancel = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                    "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                })
+                self.assertEqual(cancel.status, 200, await cancel.text())
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                polled = await (await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)).json()
+                self.assertEqual(polled["events"], [])
+                self.assertGreater(int(polled["next_cursor"]), 0)
+                late = await client.post("/momo/internal/superagent/outbound", headers=bridge, json={
+                    "id": "late-result", "text": "迟到结果", "channel": {
+                        "thread": "chat:" + turn["work_id"], "address": {"messageId": turn["message_id"]},
+                    },
+                })
+                self.assertEqual(late.status, 410)
+                run = gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (turn["run_id"],)).fetchone()
+                self.assertEqual((run["status"], run["cancel_requested"]), ("cancelled", 1))
+                self.assertIsNone(gateway.store.db.execute("SELECT 1 FROM messages WHERE role='assistant'").fetchone())
+                self.assertIsNone(gateway.bridge.db.execute("SELECT 1 FROM outbound_receipts WHERE id='late-result'").fetchone())
+                next_turn = await (await client.post(path, headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "new turn",
+                })).json()
+                next_poll = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={polled['next_cursor']}", headers=bridge,
+                )).json()
+                self.assertEqual([event["id"] for event in next_poll["events"]], [next_turn["message_id"]])
+
+    async def test_polled_then_cancelled_run_fences_pim_and_stops_late_bound_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "cancel after poll",
+                })).json()
+                await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)
+                result = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                    "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                })
+                self.assertEqual(result.status, 200)
+                decision = {"kind": "accept", "ticketId": "late-ticket", "triggerIds": ["momo:" + turn["message_id"]]}
+                ticket = {"id": "late-ticket", "state": "open", "decision": decision, "assignments": [{"id": "assignment"}]}
+                gateway.dsh_ready = True
+                with patch.object(gateway, "_computer_ticket", return_value=ticket), patch.object(gateway.pim, "call") as pim:
+                    blocked = await client.post("/momo/internal/superagent/pim", headers=bridge, json={
+                        "ticket_id": ticket["id"], "assignment_id": "assignment", "op": "create_reminder", "args": {},
+                    })
+                    self.assertEqual(blocked.status, 409)
+                    pim.assert_not_called()
+                with patch.object(gateway, "_stop_dsh_ticket", side_effect=[False, True]) as stop:
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], [decision]), {ticket["id"]})
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], [decision]), {ticket["id"]})
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], [decision]), set())
+                    self.assertEqual(stop.await_count, 2)
+
+    async def test_linked_cancellation_retries_stop_after_transient_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "cancel linked",
+                })).json()
+                ticket = {"id": "linked-ticket", "state": "open"}
+                ack = gateway._deliver_outbound({"id": "linked-ack", "kind": "acknowledgement", "ticket_id": ticket["id"],
+                    "text": "已接收", "channel": {"thread": "chat:" + turn["work_id"], "address": {"messageId": turn["message_id"]}},
+                })
+                self.assertEqual(ack.status, 200)
+                with patch.object(gateway, "_stop_dsh_ticket", side_effect=[False, True]) as stop:
+                    response = await client.post(f"/momo/v1/conversation/work/{turn['work_id']}/cancel", headers=auth, json={
+                        "target_run_id": turn["run_id"], "operation_id": str(uuid.uuid4()), "execution_generation": 1,
+                    })
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], []), {ticket["id"]})
+                    self.assertEqual(await gateway._reconcile_cancelled_tickets([ticket], []), set())
+                    self.assertEqual(stop.await_count, 2)
+
     async def test_two_dispatched_chat_tasks_can_reply_in_reverse_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "Agent"
@@ -752,12 +2098,300 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "target_run_id": turn["run_id"], "execution_generation": 1, "work_id": turn["work_id"],
                 })
                 self.assertEqual(reply.status, 200, await reply.text())
-                await deliver({**out, "id": "result", "attention_id": None, "text": "已复查。"})
+                result = {**out, "id": "result", "attention_id": None, "text": "已复查。"}
+                # The thread now contains both the request and the approval. Require the original address.
+                self.assertEqual(gateway._deliver_outbound(result).status, 410)
+                await deliver({**result, "channel": {**out["channel"], "address": {"messageId": turn["message_id"]}}})
                 self.assertEqual(state(), "completed")
                 gateway._apply_dsh_projections({}, pending, [])
                 self.assertEqual(state(), "completed")
                 history = await (await client.get(path, headers=auth)).json()
                 self.assertEqual([m["content"] for m in history["data"]], ["复查群里的进展", "可以沿用原身份只读吗？", "可以，只读", "已复查。"])
+
+    async def test_success_waits_for_outbox_and_retries_only_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                turn = await (await client.post("/momo/v1/conversation/messages", headers=auth, json={
+                    "operation_id": str(uuid.uuid4()), "content": "Synthetic check",
+                })).json()
+                run_id = turn["run_id"]
+                trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                channel = {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}
+                decisions = [{"kind": "accept", "triggerId": trigger["id"], "ticketId": "check"}]
+                ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                          "ended": {"outcome": "completed"}, "resultDelivery": "pending"}
+                reply = {"id": "fixture-ready", "ticket_id": "check", "text": "已核对。", "channel": channel}
+                gateway._apply_dsh_projections({}, [ticket], decisions)
+                # After downtime the accepted ticket may be older than the recent-ended window.
+                with patch("superagent_gateway.dsh_api_request", side_effect=[{}, {"items": []}, {"items": []}, {"items": []}, ticket]) as api:
+                    _, fetched, _ = gateway._fetch_dsh_snapshots()
+                    self.assertEqual(fetched, [ticket])
+                    self.assertEqual(api.call_args.args[2], "/orchestrator/api/tickets/check")
+                with patch.object(gateway.push, "emit", side_effect=OSError("injected push interruption")), self.assertRaises(OSError):
+                    gateway._deliver_outbound(reply)
+                gateway._apply_dsh_projections({}, [ticket], decisions)
+                query = "SELECT status, execution_generation FROM chat_runs WHERE run_id=?"
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("started", 1))
+                for _ in range(2):
+                    self.assertEqual(gateway._deliver_outbound(reply).status, 200)
+                gateway._apply_dsh_projections({}, [ticket], decisions)  # Stale pending snapshot cannot reopen it.
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("completed", 1))
+                self.assertEqual(gateway.bridge.db.execute("SELECT COUNT(*) FROM triggers").fetchone()[0], 1)
+                self.assertEqual(gateway.store.db.execute("SELECT COUNT(*) FROM messages WHERE run_id=? AND role='assistant'", (run_id,)).fetchone()[0], 1)
+                self.assertEqual(gateway.store.db.execute("SELECT COUNT(*) FROM push_events WHERE event_key='terminal:superagent:fixture-ready'").fetchone()[0], 1)
+
+    async def test_result_delivery_recovers_unlinked_failure_after_both_pages_roll_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19830)
+
+            def open_gateway():
+                return SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                         base_env=momo_agent.child_environment(data), manage_dsh=False)
+
+            gateway = open_gateway()
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                turn = await (await client.post("/momo/v1/conversation/messages",
+                    headers={"Authorization": f"Bearer {gateway.api_key}"},
+                    json={"operation_id": str(uuid.uuid4()), "content": "检查日历"})).json()
+                run_id = turn["run_id"]
+                trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+                    gateway.bridge.db.execute("UPDATE chat_runs SET status='started', updated_at=updated_at-300")
+
+            gateway = open_gateway()
+            async with TestClient(TestServer(gateway.create_app())):
+                idle = {"state": "ready", "detail": "Nothing waiting"}
+                ticket = {"id": "check", "state": "ended", "strength": "explicit", "summary": "/private/internal",
+                          "ended": {"outcome": "failed"}, "resultDelivery": "pending"}
+                def fetch(port, method, path, **kwargs):
+                    self.assertEqual(method, "GET")
+                    if path.endswith("/state"):
+                        return {"health": {"assessment": idle, "relay": idle}}
+                    if "/decisions?" in path:
+                        return {"items": [], "next_offset": 40}
+                    if "/threads/" in path:
+                        self.assertIn("momo%3Achat%3A" + turn["work_id"], path)
+                        return {"decisions": [
+                            {"kind": "accept", "triggerIds": ["other"], "ticketId": "unrelated"},
+                            {"kind": "accept", "triggerIds": [trigger["id"]], "ticketId": "check"},
+                        ]}
+                    if path.endswith("/tickets/check"):
+                        return ticket
+                    return {"items": []}
+
+                with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+                    gateway._apply_dsh_projections(*gateway._fetch_dsh_snapshots())
+                query = "SELECT status, ticket_id, execution_generation FROM chat_runs WHERE run_id=?"
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("started", "check", 1))
+                self.assertEqual([m[0] for m in gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (run_id,))], [])
+                reply = {"id": "failure-outbox", "ticket_id": "check", "text": "日历服务未响应，未修改。",
+                         "channel": {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}}
+                for _ in range(2):
+                    self.assertEqual(gateway._deliver_outbound(reply).status, 200)
+                gateway._apply_dsh_projections({}, [ticket], [])
+                self.assertEqual(tuple(gateway.bridge.db.execute(query, (run_id,)).fetchone()), ("failed", "check", 1))
+                self.assertEqual(gateway.bridge.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 1)
+                self.assertEqual([m[0] for m in gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (run_id,))], [reply["text"]])
+
+    async def test_result_delivery_direct_steer_and_parent_share_one_terminal_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                async def submit(**extra):
+                    return await (await client.post("/momo/v1/conversation/messages",
+                        headers={"Authorization": f"Bearer {gateway.api_key}"},
+                        json={"operation_id": str(uuid.uuid4()), "content": "核对", **extra})).json()
+                parent = await submit()
+                child = await submit(target_run_id=parent["run_id"], intent="steer", work_id=parent["work_id"])
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE triggers SET polled_at=?", (time.time() - 300,))
+                    gateway.bridge.db.execute("UPDATE chat_runs SET status='started', updated_at=updated_at-300")
+                    gateway.bridge.db.execute("UPDATE chat_runs SET ticket_id='check' WHERE run_id=?", (parent["run_id"],))
+                ticket = {"id": "check", "state": "ended", "strength": "explicit",
+                          "ended": {"outcome": "failed", "reason": "workerResultMissing"}}
+
+                def fetch(port, method, path, **kwargs):
+                    if "/threads/" in path:
+                        return {"context": ["read-only"], "timeline": [
+                            {"id": "momo:" + child["message_id"], "disposition": {"fanout": ["read-only", "check"]}},
+                        ]}
+                    if path.endswith("/tickets/check"):
+                        return ticket
+                    return {"items": []}
+
+                with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+                    snapshots = gateway._fetch_dsh_snapshots()
+                for _ in range(2):
+                    gateway._apply_dsh_projections(*snapshots)
+                self.assertEqual([tuple(r) for r in gateway.bridge.db.execute(
+                    "SELECT status, execution_generation FROM chat_runs")], [("failed", 1), ("failed", 1)])
+                self.assertEqual([r[0] for r in gateway.store.db.execute(
+                    "SELECT run_id FROM messages WHERE role='assistant'")], [parent["run_id"]])
+
+    async def test_result_delivery_dropped_or_missing_settles_once_despite_retired_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                runs = {}
+                for name in ("retired", "dropped", "legacy"):
+                    turn = await (await client.post("/momo/v1/conversation/messages",
+                        headers={"Authorization": f"Bearer {gateway.api_key}"},
+                        json={"operation_id": str(uuid.uuid4()), "content": name})).json()
+                    runs[name] = turn
+                    with gateway.bridge.db:
+                        gateway.bridge.db.execute("UPDATE chat_runs SET status='started', ticket_id=? WHERE run_id=?",
+                                                  (name, turn["run_id"]))
+
+                def fetch(port, method, path, **kwargs):
+                    if path.endswith("/retired"):
+                        with urllib.error.HTTPError(path, 404, "gone", {}, None) as error:
+                            raise RuntimeError("retired") from error
+                    if "/tickets/" in path:
+                        item = {"id": path.split("/")[-1], "state": "ended", "strength": "explicit",
+                                "ended": {"outcome": "completed"}}
+                        if item["id"] == "dropped":
+                            item["resultDelivery"] = "dropped"
+                        return item
+                    return {"items": []}
+
+                with patch("superagent_gateway.dsh_api_request", side_effect=fetch):
+                    snapshots = gateway._fetch_dsh_snapshots()
+                gateway._apply_dsh_projections(*snapshots)
+                with gateway.bridge.db:
+                    gateway.bridge.db.execute("UPDATE chat_runs SET updated_at=updated_at-121")
+                for _ in range(2):
+                    gateway._apply_dsh_projections(*snapshots)
+                for name in ("dropped", "legacy"):
+                    turn = runs[name]
+                    self.assertEqual(gateway._deliver_outbound({"id": "late-" + name, "ticket_id": name,
+                        "text": "延迟的重复转述", "channel": {"thread": "chat:" + turn["work_id"],
+                        "address": {"messageId": turn["message_id"]}}}).status, 410)
+                self.assertEqual(gateway.bridge.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 3)
+                self.assertEqual([m[0] for m in gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' ORDER BY seq")],
+                    ["任务已完成，但结果未送达。", "任务已结束，但没有收到可确认的结果。"])
+                # A transient 404 is not terminal. Persistent loss must not cause a new assignment.
+                with patch("superagent_gateway.time.time", return_value=time.time() + 121):
+                    gateway._apply_dsh_projections(*snapshots)
+                retired = runs["retired"]["run_id"]
+                self.assertEqual(tuple(gateway.bridge.db.execute(
+                    "SELECT status, execution_generation FROM chat_runs WHERE run_id=?", (retired,)).fetchone()), ("failed", 1))
+                self.assertEqual(gateway.store.db.execute(
+                    "SELECT content FROM messages WHERE role='assistant' AND run_id=?", (retired,)).fetchone()[0],
+                    "未能找回这次任务的结果。")
+
+    async def test_chat_failure_receipt_is_routed_once_without_replaying_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gateway = SuperAgentGateway(data, momo_agent.initialize(data, 19830), python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            path = "/momo/v1/conversation/messages"
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                tickets, decisions, expected = [], [], {}
+                cases = (
+                    ("disconnect", "failed", "explicit", "Connection error /private/internal.log", "这次交办的任务没能完成。"),
+                    ("overload", "failed", "explicit", "HTTP 529 overloaded", "这次交办的任务没能完成。当时服务繁忙。"),
+                    ("no-result", "failed", "explicit", "workerResultMissing", "这次任务已停止，但没有可确认的结果。"),
+                    ("stopped", "stopped", "explicit", "", None),
+                    ("dropped", "dropped", "explicit", "", None),
+                    ("proactive", "failed", "inferred", "", None),
+                    ("replied", "failed", "explicit", "", None),
+                )
+                for name, outcome, strength, reason, receipt in cases:
+                    turn = await (await client.post(path, headers=auth, json={
+                        "operation_id": str(uuid.uuid4()), "content": name,
+                    })).json()
+                    run_id = turn["run_id"]
+                    trigger = gateway.bridge.db.execute("SELECT * FROM triggers WHERE run_id=?", (run_id,)).fetchone()
+                    channel = {"thread": trigger["thread_id"], "address": {"messageId": trigger["message_id"]}}
+                    if name in ("disconnect", "replied"):
+                        is_ack = name == "disconnect"
+                        self.assertEqual(gateway._deliver_outbound({
+                            "id": f"fixture-{name}", "kind": "acknowledgement" if is_ack else "reply",
+                            "ticket_id": name, "text": "收到。" if is_ack else "已有结果。", "channel": channel,
+                        }).status, 200)
+                    tickets.append({"id": name, "state": "ended", "strength": strength, "summary": reason,
+                                    "ended": {"outcome": outcome, "reason": reason}})
+                    decisions.append({"kind": "accept", "triggerId": trigger["id"], "ticketId": name})
+                    if receipt:
+                        expected[run_id] = receipt
+
+                # A recoverable failure still awaiting settlement is not a terminal failure.
+                gateway._apply_dsh_projections({}, [{"id": "disconnect", "state": "open", "action": "failed"}], [])
+                self.assertEqual(gateway.store.db.execute(
+                    "SELECT count(*) FROM messages WHERE role='assistant' AND run_id IS NOT NULL",
+                ).fetchone()[0], 2)
+                for _ in range(2):
+                    gateway._apply_dsh_projections({}, tickets, decisions)
+                history = await (await client.get(path, headers=auth)).json()
+                self.assertEqual([(m["run_id"], m["content"]) for m in history["data"]
+                                  if m["role"] == "assistant" and m["run_id"] and m["content"] not in ("收到。", "已有结果。")],
+                                 list(expected.items()))
+                for run_id in expected:
+                    self.assertEqual(gateway.bridge.db.execute(
+                        "SELECT status, execution_generation FROM chat_runs WHERE run_id=?", (run_id,),
+                    ).fetchone()[:], ("failed", 1))
+                    self.assertFalse(gateway._has_non_ack_reply(run_id))
+                self.assertEqual(gateway.bridge.db.execute("SELECT count(*) FROM triggers").fetchone()[0], len(cases))
+                self.assertEqual(gateway.store.db.execute(
+                    "SELECT count(*) FROM push_events WHERE event_key GLOB 'terminal:chat-failure:*'",
+                ).fetchone()[0], len(expected))
+
+    async def test_chat_failure_receipt_recovers_after_restart_without_duplicate_message(self):
+        for failed_step in ("append", "push"):
+            with self.subTest(failed_step=failed_step), tempfile.TemporaryDirectory() as tmp:
+                data = Path(tmp) / "Agent"
+                conn = momo_agent.initialize(data, 19830)
+
+                def new_gateway():
+                    return SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                             base_env=momo_agent.child_environment(data), manage_dsh=False)
+
+                gateway = new_gateway()
+                path = "/momo/v1/conversation/messages"
+                async with TestClient(TestServer(gateway.create_app())) as client:
+                    auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                    turn = await (await client.post(path, headers=auth, json={
+                        "operation_id": str(uuid.uuid4()), "content": "Synthetic task",
+                    })).json()
+                    run_id = turn["run_id"]
+                    trigger_id = gateway.bridge.db.execute("SELECT trigger_id FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()[0]
+                    owner, method = (gateway.store, "append_assistant") if failed_step == "append" else (gateway.push, "emit")
+                    with patch.object(owner, method, side_effect=OSError("simulated interruption")), self.assertLogs(level="ERROR"):
+                        gateway._apply_dsh_projections({}, [{"id": "offline", "state": "failed", "strength": "explicit"}],
+                                                       [{"triggerId": trigger_id, "ticketId": "offline"}])
+                    self.assertEqual(gateway.bridge.db.execute(
+                        "SELECT status FROM chat_runs WHERE run_id=?", (run_id,),
+                    ).fetchone()[0], "failed")
+                    saved = gateway.store.db.execute("SELECT id FROM messages WHERE source_key=?", (f"chat-failure:{run_id}",)).fetchone()
+                    self.assertEqual(saved is not None, failed_step == "push")
+
+                # The restarted gateway hasn't received any worker snapshots and cannot replay the task.
+                restarted = new_gateway()
+                async with TestClient(TestServer(restarted.create_app())) as client:
+                    restarted._apply_dsh_projections({}, [], [])
+                    history = await (await client.get(path, headers={"Authorization": f"Bearer {restarted.api_key}"})).json()
+                    replies = [m for m in history["data"] if m["role"] == "assistant" and m["run_id"]]
+                    self.assertEqual([(m["run_id"], m["content"]) for m in replies], [(run_id, "这次交办的任务没能完成。")])
+                    if saved:
+                        self.assertEqual(replies[0]["id"], saved[0])
+                    self.assertEqual(restarted.store.db.execute(
+                        "SELECT count(*) FROM push_events WHERE event_key=?", (f"terminal:chat-failure:{run_id}",),
+                    ).fetchone()[0], 1)
+                    self.assertEqual(restarted.bridge.db.execute("SELECT count(*) FROM triggers").fetchone()[0], 1)
 
     async def test_routed_followup_waits_for_its_own_reply(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -822,7 +2456,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 # Even when decision is kind=ignore (routed) and ticket is idle without a real reply yet,
                 # an acknowledgement-only run MUST NOT settle to completed!
                 decision = {"kind": "ignore", "triggerIds": [trigger["id"]], "reason": [{"code": "routed", "values": {"ticket": "ticket-review"}}]}
-                open_idle_ticket = [{"id": "ticket-review", "state": "idle", "strength": "explicit"}]
+                open_idle_ticket = [{"id": "ticket-review", "state": "open", "stage": "idle", "strength": "explicit"}]
                 gateway._apply_dsh_projections(state, open_idle_ticket, [decision])
                 self.assertEqual(run_row()["status"], "started")
                 self.assertFalse(gateway._has_non_ack_reply(run_id))
@@ -855,7 +2489,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "channel": {"thread": steer_trig["thread_id"], "address": {"messageId": steer_trig["message_id"]}},
                 }
                 self.assertEqual((await client.post("/momo/internal/superagent/outbound", headers=bridge, json=steer_reply)).status, 200)
-                gateway._apply_dsh_projections(state, [{"id": "ticket-2", "state": "idle", "strength": "explicit"}], [])
+                gateway._apply_dsh_projections(state, [{"id": "ticket-2", "state": "open", "stage": "idle", "strength": "explicit"}], [])
                 orig_status = gateway.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id=?", (orig_run,)).fetchone()[0]
                 self.assertEqual(orig_status, "completed")
 
@@ -1135,7 +2769,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 notify = {"origin": "source_sync", "source_id": synced_stream["source_id"]}
                 async def notify_commit():
                     response = await client.post("/momo/v1/proactive/ingest", headers=auth, json=notify)
-                    return (await response.json())["count"]
+                    self.assertEqual((await response.json())["count"], 0)
+                    # A late upload is acknowledged immediately but still waits for its window.
+                    return len(gateway.flush_pending_transcripts(now=time.time() + 301))
                 self.assertEqual(await notify_commit(), 1)
                 self.assertEqual(await notify_commit(), 0)
                 polled3_a = await (
@@ -1622,6 +3258,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 outside_attempt = collect_deliverable_attachments(
                     f"参考 /etc/hosts 与 {html_path}",
                     allowed_roots=[data / "workspace"],
+                    extra_dirs=[deliverable_dir],
                     source_key="sec-check",
                 )
                 self.assertIsNotNone(outside_attempt)
@@ -1650,17 +3287,39 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", latest_assistant["attachments"][0]["text"])
                 self.assertEqual(latest_assistant["attachments"][1]["media_type"], "text/markdown")
 
+                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (3 * 1024 * 1024 + 1))
+                (deliverable_dir / "notes.pdf").write_bytes(b"%PDF-1.7")
+                async with client.post(
+                    "/momo/internal/superagent/outbound",
+                    headers=bridge_headers,
+                    json={
+                        "id": "out-startup-binary-deliverable",
+                        "kind": "reply",
+                        "channel": {"source": "momo", "id": seg_poll_1["events"][0]["thread_id"]},
+                        "ticket_id": "tkt_startup123456",
+                        "text": "附件：[下载](notes.pdf)\n附件：[下载](clip.mp4)",
+                    },
+                ) as reply:
+                    self.assertEqual(reply.status, 200)
+                messages = await (await client.get("/momo/v1/conversation/messages", headers=auth)).json()
+                delivery = messages['data'][-1]
+                self.assertIn('单文件超过 3 MiB', delivery['content'])
+                self.assertIn('clip.mp4', delivery['content'])
+                self.assertNotIn('附件：[下载]', delivery['content'])
+                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf'])
+
+                (deliverable_dir / "notes.pdf").write_bytes(b'%PDF-1.7 replaced')
                 startup_detail = await (
                     await client.get("/momo/v1/conversation/work/superagent%3Atkt_startup123456", headers=auth)
                 ).json()
-                self.assertEqual(
-                    [a["name"] for a in startup_detail["attachments"]],
-                    ["startup-roadmap.html", "market-research.md"],
-                )
+                self.assertEqual(startup_detail["attachments"], delivery['attachments'])
+                self.assertIn('clip.mp4', startup_detail['summary'])
             finally:
                 await client.close()
 
-    async def test_source_upload_drives_ingest_and_retries_a_lost_receipt(self):
+    # The independent daily reading worker can outlive this test's temporary store.
+    @patch.object(SuperAgentGateway, "_morning_briefings", new_callable=AsyncMock)
+    async def test_source_upload_drives_ingest_and_retries_a_lost_receipt(self, _briefings):
         from context_server import ContextService
         import threading
         from aiohttp import ClientSession
@@ -1684,6 +3343,8 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     for _ in range(2):
                         async with phone.post(url, json=payload, headers=headers) as response:
                             self.assertEqual(response.status, 200)
+                    self.assertEqual(gateway.bridge.list_triggers(0)[0], [])
+                    self.assertEqual(len(gateway.flush_pending_transcripts(now=time.time() + 301)), 1)
                     events = gateway.bridge.list_triggers(0)[0]
                     self.assertEqual(len(events), 1)
                     self.assertIn("短句", events[0]["text"])
@@ -2245,7 +3906,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run_row(run5)["status"], "failed")
                 self.assertIn("400 Bad Request", run_row(run5)["error"])
 
-                # 7. Active SSE stream receives run.failed immediately on terminal orchestrator error.
+                # 7. Active SSE stream gets the durable unaccepted-request receipt, then run.failed.
                 sse_op = str(uuid.uuid4())
                 sse_resp = await client.post(
                     "/momo/v1/conversation/messages",
@@ -2279,6 +3940,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     [],
                     [],
                 )
+                receipt_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
+                receipt_ev = json.loads(receipt_frame.split(b"\ndata: ", 1)[1])
+                self.assertEqual((receipt_ev["event"], receipt_ev["run_id"]), ("message.committed", run6))
+                self.assertEqual(receipt_ev["message"]["content"], gateway.current_provider_notice()["short_error"])
+                self.assertIn("当前额度已用完", receipt_ev["message"]["content"])
+                self.assertNotIn("insufficient_quota", receipt_ev["message"]["content"])
                 fail_frame = await asyncio.wait_for(sse_resp.content.readuntil(b"\n\n"), timeout=2.0)
                 fail_ev = json.loads(fail_frame.split(b"\ndata: ", 1)[1])
                 sse_resp.close()
@@ -2332,6 +3999,327 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         None,
                     )
                 )
+
+                # 10. MODEL_SWITCH_COMPACTION_FAILED must fail fast (non-retryable) and must NOT be
+                # misclassified as a context-window overflow just because its hint mentions "larger context window".
+                switch_err = {
+                    "code": "MODEL_SWITCH_COMPACTION_FAILED",
+                    "status": None,
+                    "provider": "momo-custom",
+                    "message": (
+                        'Cannot switch to momo-custom/deepseek-v4-flash: context compaction failed: '
+                        'pi-ai provider "momo-custom" has no configured model "MiniMax-M3.1-Flash". '
+                        'The previous request model is preserved; retry or select a model with a larger context window.'
+                    ),
+                }
+                self.assertTrue(gateway._is_non_retryable_orchestrator_error(switch_err, None))
+                formatted_turn = gateway._format_orchestrator_turn_error(switch_err, None)
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_turn)
+                self.assertNotIn("超出模型长度限制", formatted_turn)
+                formatted_unaccepted = gateway._format_unaccepted_chat_failure_reply(
+                    {"intent": "chat"},
+                    orch_error=switch_err,
+                )
+                self.assertIn("切换模型后压缩历史上下文失败", formatted_unaccepted)
+                self.assertNotIn("超出模型长度限制", formatted_unaccepted)
+
+                # Statusless token errors must name the active service and its recovery action.
+                cases = (
+                    ("openai-codex", "Codex 登录状态已过期"),
+                    ("anthropic", "Claude 登录状态已过期"),
+                    ("custom", "自定义 API 密钥不可用"),
+                )
+                for turn, (provider, expected) in enumerate(cases, start=10):
+                    with self.subTest(provider=provider):
+                        gateway.dsh_provider = provider
+                        expired_run = await (await client.post(
+                            "/momo/v1/conversation/messages", headers=auth,
+                            json={"operation_id": str(uuid.uuid4()), "content": "检查登录"},
+                        )).json()
+                        await client.get("/momo/internal/superagent/triggers?after=0", headers=bridge)
+                        trigger = trig_row(expired_run["run_id"])
+                        gateway._apply_dsh_projections({
+                            "health": base_health,
+                            "orchestratorError": {
+                                "sessionId": "orchestrator-test", "turn": turn, "seq": turn * 4,
+                                "at": iso_at(float(trigger["polled_at"]) + 0.5),
+                                "code": "PI_AI_ERROR",
+                                "message": "Provided authentication token is expired. Please try signing in again.",
+                                "triggerIds": [trigger["id"]],
+                            },
+                        }, [], [])
+                        failed = run_row(expired_run["run_id"])
+                        self.assertEqual(failed["status"], "failed")
+                        self.assertEqual(failed["execution_generation"], 1)
+                        self.assertIn(expected, failed["error"])
+                        self.assertIn("「设置 → 模型」", failed["error"])
+                        receipt = gateway.store.db.execute(
+                            "SELECT content FROM messages WHERE role='assistant' AND run_id=?",
+                            (expired_run["run_id"],),
+                        ).fetchone()
+                        self.assertIsNotNone(receipt)
+                        self.assertIn(expected, receipt[0])
+                        self.assertNotIn("Provided authentication token", receipt[0])
+
+    async def test_chat_failure_receipts_surface_provider_quota_auth_and_timeout_generically(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from datetime import datetime, timezone
+        import provider_notice as pn
+
+        def iso_at(epoch: float) -> str:
+            return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19835)
+            gateway = SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env=momo_agent.child_environment(data),
+                manage_dsh=False,
+            )
+            gateway.dsh_provider = "custom"
+            app = gateway.create_app()
+            idle = {"state": "ready", "detail": "Nothing waiting"}
+            base_health = {"assessment": idle, "relay": idle}
+
+            async with TestClient(TestServer(app)) as client:
+                auth = {"Authorization": f"Bearer {gateway.api_key}"}
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                cursor = 0
+
+                def run_row(run_id: str):
+                    return gateway.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+
+                def trig_row(run_id: str):
+                    return gateway.bridge.db.execute(
+                        "SELECT * FROM triggers WHERE run_id=? ORDER BY seq DESC LIMIT 1", (run_id,)
+                    ).fetchone()
+
+                def assistant_reply(run_id: str) -> str | None:
+                    r = gateway.store.db.execute(
+                        "SELECT content FROM messages WHERE role='assistant' AND run_id=? ORDER BY seq DESC LIMIT 1",
+                        (run_id,),
+                    ).fetchone()
+                    return r[0] if r else None
+
+                async def submit_and_poll(content: str) -> tuple[str, sqlite3.Row]:
+                    nonlocal cursor
+                    turn = await (await client.post(
+                        "/momo/v1/conversation/messages",
+                        headers=auth,
+                        json={"operation_id": str(uuid.uuid4()), "content": content},
+                    )).json()
+                    polled = await (await client.get(
+                        f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                    )).json()
+                    cursor = int(polled["next_cursor"])
+                    return turn["run_id"], trig_row(turn["run_id"])
+
+                # 1. Chinese 429 Token Plan cap on orchestratorError fails fast (gen=1) with app-owned quota copy.
+                run_quota, t_quota = await submit_and_poll("帮我看下今天的日程")
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 1,
+                            "seq": 3,
+                            "at": iso_at(float(t_quota["polled_at"]) + 0.5),
+                            "code": "RATE_LIMIT",
+                            "status": 429,
+                            "message": "已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056) /private/secret.key",
+                            "provider": "custom",
+                            "triggerIds": [t_quota["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_quota)["status"], "failed")
+                self.assertEqual(run_row(run_quota)["execution_generation"], 1)
+                self.assertEqual(gateway.current_provider_notice()["kind"], "quota")
+                quota_reply = assistant_reply(run_quota)
+                self.assertIn("当前额度已用完", quota_reply)
+                self.assertNotIn("未能确认受理", quota_reply)
+                self.assertNotIn("/private/secret.key", quota_reply)
+
+                # Clear notice before testing pure timeout path.
+                pn.clear_provider_notice(data)
+
+                # 2. Orchestrator TIMEOUT error retries once, then emits app-owned timeout copy without leaking raw text.
+                run_to, t_to = await submit_and_poll("超时测试")
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 2,
+                            "seq": 6,
+                            "at": iso_at(float(t_to["polled_at"]) + 0.5),
+                            "code": "TIMEOUT",
+                            "message": "Request timed out after 120s at https://api.internal.example/v1",
+                            "provider": "custom",
+                            "triggerIds": [t_to["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_to)["status"], "queued")
+                self.assertEqual(run_row(run_to)["execution_generation"], 2)
+                polled_retry = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_retry["next_cursor"])
+                t_to_r1 = trig_row(run_to)
+                gateway._apply_dsh_projections(
+                    {
+                        "masterId": "orch",
+                        "paused": False,
+                        "health": base_health,
+                        "orchestratorError": {
+                            "sessionId": "orch",
+                            "turn": 3,
+                            "seq": 9,
+                            "at": iso_at(float(t_to_r1["polled_at"]) + 0.5),
+                            "code": "TIMEOUT",
+                            "message": "Request timed out after 120s at https://api.internal.example/v1",
+                            "provider": "custom",
+                            "triggerIds": [t_to_r1["id"]],
+                        },
+                    },
+                    [],
+                    [],
+                )
+                self.assertEqual(run_row(run_to)["status"], "failed")
+                to_reply = assistant_reply(run_to)
+                self.assertIn("请求超时", to_reply)
+                self.assertNotIn("未能确认受理", to_reply)
+                self.assertNotIn("api.internal.example", to_reply)
+
+                # 3. Polled trigger timing out with no provider notice surfaces timeout copy after retry.
+                run_idle_to, t_idle_to = await submit_and_poll("静默超时测试")
+                polled_ts = float(t_idle_to["polled_at"])
+                with patch("superagent_gateway.time.time", return_value=polled_ts + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_idle_to)["execution_generation"], 2)
+                polled_idle_r1 = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_idle_r1["next_cursor"])
+                t_idle_r1 = trig_row(run_idle_to)
+                with patch("superagent_gateway.time.time", return_value=float(t_idle_r1["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_idle_to)["status"], "failed")
+                self.assertEqual(assistant_reply(run_idle_to), "等待回复超时，请重新发送。")
+
+                # 4. dsh.log Chinese quota line surfaces quota notice without futile retry on unavailable/timeout.
+                run_log_quota, t_log_quota = await submit_and_poll("日志额度测试")
+                dsh_log = data / "superagent/dsh.log"
+                dsh_log.parent.mkdir(parents=True, exist_ok=True)
+                dsh_log.write_text(
+                    "ERROR llm request failed: 已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。\n",
+                    encoding="utf-8",
+                )
+                with patch("superagent_gateway.time.time", return_value=float(t_log_quota["polled_at"]) + 50.0):
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [],
+                        [{"id": "dec-u1", "kind": "unavailable", "triggerIds": [t_log_quota["id"]]}],
+                    )
+                self.assertEqual(run_row(run_log_quota)["status"], "failed")
+                self.assertEqual(run_row(run_log_quota)["execution_generation"], 1)
+                self.assertIn("当前额度已用完", assistant_reply(run_log_quota))
+
+                # 5. Cross-provider notice isolation: Codex quota notice must not be attributed to Claude timeout.
+                pn.clear_provider_notice(data)
+                pn.record_provider_issue(data, "usage_limit_reached", provider="openai-codex", now=time.time())
+                gateway.dsh_provider = "anthropic"
+                run_other_prov, t_other_prov = await submit_and_poll("切换服务后的超时")
+                with patch("superagent_gateway.time.time", return_value=float(t_other_prov["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                polled_other_r1 = await (await client.get(
+                    f"/momo/internal/superagent/triggers?after={cursor}", headers=bridge
+                )).json()
+                cursor = int(polled_other_r1["next_cursor"])
+                t_other_r1 = trig_row(run_other_prov)
+                with patch("superagent_gateway.time.time", return_value=float(t_other_r1["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_other_prov)["status"], "failed")
+                self.assertEqual(assistant_reply(run_other_prov), "等待回复超时，请重新发送。")
+
+                # 6. Accepted ticket failing due to quota/auth/timeout carries app-owned reason without leaking paths.
+                gateway.dsh_provider = "custom"
+                for idx, (label_name, reason_text, expected_substr) in enumerate((
+                    ("tkt-quota", "HTTP 429: 已达到 Token Plan 用量上限 /private/key", "当前额度已用完"),
+                    ("tkt-auth", "401 Unauthorized: invalid_api_key /etc/secret", "密钥不可用"),
+                    ("tkt-timeout", "LlmError: Request timed out after 300s /tmp/trace", "模型请求超时"),
+                ), start=1):
+                    r_tkt, tr_tkt = await submit_and_poll(f"任务 {label_name}")
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [{
+                            "id": label_name,
+                            "state": "ended",
+                            "strength": "explicit",
+                            "summary": reason_text,
+                            "ended": {"outcome": "failed", "reason": reason_text},
+                        }],
+                        [{"id": f"dec-tkt-{idx}", "kind": "accept", "triggerId": tr_tkt["id"], "ticketId": label_name}],
+                    )
+                    reply = assistant_reply(r_tkt)
+                    self.assertTrue(reply.startswith("这次交办的任务没能完成。"), reply)
+                    self.assertIn(expected_substr, reply)
+                    self.assertNotIn("/private/key", reply)
+                    self.assertNotIn("/etc/secret", reply)
+                    self.assertNotIn("/tmp/trace", reply)
+
+                # 7. Active same-scope quota notice also overrides generic "未能确认受理" on
+                #    ignore-without-delivery (120s) and unpolled-idle (120s) timeouts.
+                pn.clear_provider_notice(data)
+                gateway.dsh_provider = "anthropic"
+                pn.record_provider_issue(
+                    data,
+                    "Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', "
+                    "'message': '已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)', 'http_code': '429'}}",
+                    provider="anthropic",
+                    now=time.time(),
+                )
+                run_ign_quota, t_ign_quota = await submit_and_poll("忽略超时仍需报额度")
+                with patch("superagent_gateway.time.time", return_value=float(t_ign_quota["polled_at"]) + 125.0):
+                    gateway._apply_dsh_projections(
+                        {"health": base_health},
+                        [],
+                        [{"id": "dec-ign-q", "kind": "ignore", "triggerIds": [t_ign_quota["id"]]}],
+                    )
+                self.assertEqual(run_row(run_ign_quota)["status"], "failed")
+                ign_reply = assistant_reply(run_ign_quota)
+                self.assertIn("当前额度已用完", ign_reply)
+                self.assertNotIn("未能确认受理", ign_reply)
+
+                unpolled_resp = await client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=auth,
+                    json={"operation_id": str(uuid.uuid4()), "content": "未领取超时仍需报额度"},
+                )
+                self.assertEqual(unpolled_resp.status, 200)
+                run_unp_quota = (await unpolled_resp.json())["run_id"]
+                with patch("superagent_gateway.time.time", return_value=time.time() + 125.0):
+                    gateway._apply_dsh_projections({"health": base_health}, [], [])
+                self.assertEqual(run_row(run_unp_quota)["status"], "failed")
+                unp_reply = assistant_reply(run_unp_quota)
+                self.assertIn("当前额度已用完", unp_reply)
+                self.assertNotIn("未能确认受理", unp_reply)
+
+                # 8. Gateway registers on_shutdown hook to wake/close active SSE streams before aiohttp cancels tasks.
+                app = gateway.create_app()
+                self.assertIn(gateway.on_shutdown, app.on_shutdown)
 
     async def test_live_transcript_windowed_coalescing_wake_fast_path_and_origin_scoping(self) -> None:
         import time
@@ -2800,7 +4788,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     cstore.close()
                 sid = synced["source_id"]
 
-                # Append one more span to also verify [近期前文参考] is capped to <= 300 chars and omits proactive_feedback.
+                # Check that the adjacent utterance is preserved without proactive_feedback.
                 gateway._cached_tickets = [
                     {
                         "id": "tkt_ctx_check",
@@ -2865,7 +4853,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("life_context", ctx_prev["body"])
 
                 # Reordered trigger: even with 6 open tickets + prior context, new speech appears right after header (inside first 600 chars),
-                # with [近期相关工单] and [近期前文参考] moved after the new body, and [近期前文参考] capped at <= 300 chars.
+                # with [近期相关工单] and [近期前文参考] moved after the new body.
                 gateway._cached_tickets = [
                     {
                         "id": f"tkt_ctx_check_{idx}",
@@ -2901,7 +4889,7 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(ev2["text"].index(new_speech), ev2["text"].index("[近期相关工单："))
                 self.assertLess(ev2["text"].index("[近期相关工单："), ev2["text"].index("[近期前文参考]"))
                 prior_section = ev2["text"].split("[近期前文参考]\n", 1)[1]
-                self.assertLessEqual(len(prior_section), 300)
+                self.assertIn(long_spans[-1], prior_section)
                 self.assertNotIn("近期互动反馈", ev2["text"])
 
                 # Context lookup on a reordered trigger still anchors on the NEW speech (not the trailing [近期前文参考]).
@@ -3086,6 +5074,83 @@ class BenchmarkContributeSkillContractTests(unittest.TestCase):
         self.assertIn("benchmark-contribute", momo_skill)
         self.assertIn("benchmark-contribute", orch_ov)
         self.assertIn("momo-choices", orch_ov)
+
+
+class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_auth_error_triggers_bounded_refresh_and_dsh_restart(self) -> None:
+        import hashlib
+        import os
+        from unittest.mock import Mock, patch
+        import momo_agent as runtime
+        import provider_notice as pn
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            connection = runtime.initialize(data, 8793)
+            gateway = sg.SuperAgentGateway(
+                data,
+                connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=True,
+            )
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.close)
+
+            gateway.dsh_provider = "openai-codex"
+            gateway.dsh_ready = True
+            gateway._dsh_codex_token_digest = hashlib.sha256(b"stale-plus-token").hexdigest()[:16]
+            stop_mock = Mock()
+            gateway._stop_dsh_process = stop_mock  # type: ignore[method-assign]
+
+            # 1. Recording an expired Codex auth issue flags a refresh attempt.
+            notice = gateway._record_provider_issue(
+                "Provided authentication token is expired. Please try signing in again.",
+                provider="openai-codex",
+                status_code=401,
+            )
+            self.assertIsNotNone(notice)
+            self.assertEqual(notice["kind"], "auth")
+            self.assertTrue(gateway._codex_auth_refresh_needed)
+            self.assertIsNotNone(pn.read_provider_notice(data))
+
+            # 2. Failed refresh preserves the auth notice and 24h background hold, without restarting dsh.
+            with patch.object(sg, "refresh_codex_runtime_token", side_effect=RuntimeError("revoked")):
+                refreshed = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 3. Cooldown prevents immediate retry storm.
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token") as refresh_fn:
+                refreshed_during_cooldown = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_during_cooldown)
+            refresh_fn.assert_not_called()
+
+            # 4. Unchanged token also preserves the auth notice and background hold, without restarting dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="stale-plus-token"):
+                refreshed_same = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertFalse(refreshed_same)
+            self.assertTrue(gateway.dsh_ready)
+            stop_mock.assert_not_called()
+            self.assertIsNotNone(pn.read_provider_notice(data))
+            self.assertIsNotNone(pn.background_provider_hold(data, "openai-codex"))
+
+            # 5. A fresh token clears both notice and 24h background hold, invalidates quota cache, and restarts dsh.
+            gateway._last_codex_refresh_attempt = None
+            with patch.object(sg, "refresh_codex_runtime_token", return_value="fresh-pro-token"), \
+                    patch.object(gateway._quota_cache, "invalidate") as invalidate_quota:
+                refreshed_ok = await gateway._try_refresh_codex_dsh_credentials()
+            self.assertTrue(refreshed_ok)
+            self.assertFalse(gateway.dsh_ready)
+            stop_mock.assert_called_once()
+            invalidate_quota.assert_called_once()
+            self.assertIsNone(pn.read_provider_notice(data))
+            self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
 
 
 if __name__ == "__main__":

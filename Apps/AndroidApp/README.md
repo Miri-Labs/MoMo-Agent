@@ -69,7 +69,7 @@ Welcome experience → Pairing (QR / Manual) → Chat / Today / Transcripts / Me
   non-blocking docked live keyboard bar with Mac modifiers (`⌘`, `⌃`, `⌥`, `⇧`),
   arrows, and shortcuts.
 - **Localization**: Full parity across English (`values`), Simplified Chinese
-  (`values-zh-rCN`), Japanese (`values-ja`), and Korean (`values-ko`) — **455
+  (`values-zh-rCN`), Japanese (`values-ja`), and Korean (`values-ko`) — **469
   keys** in every locale.
 
 ## Source layout
@@ -99,7 +99,7 @@ cd Apps/AndroidApp
 ```
 
 Verified on `v0.8.38` (`versionCode 10`):
-- **148/148 JVM unit tests pass** (including live bidirectional Python
+- **160/160 JVM unit tests pass** (including live bidirectional Python
   `Apps/MacApp/Access/relay_crypto.py` ↔ Kotlin `RelayCipher` interop, strict
   Tailscale cleartext guard, route TLS fingerprint preservation, Mac v0.8.38
   controls/speech/voiceprints/connectors/telemetry wire contracts, AIMD batch

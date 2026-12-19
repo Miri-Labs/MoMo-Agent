@@ -45,7 +45,9 @@ class PairingStore(private val vault: VaultStorage) {
         val credential = vault.getString(KEY_CREDENTIAL) ?: return null
         val raw = vault.getString(KEY_CONNECTION) ?: return null
         return runCatching {
-            StoredPairing(json.decodeFromString<AgentConnection>(raw), credential)
+            val connection = json.decodeFromString<AgentConnection>(raw)
+            if (!ConnectionRoute.sameContextOrigin(connection.baseURL, connection.dataURL)) return null
+            StoredPairing(connection, credential)
         }.getOrNull()
     }
 

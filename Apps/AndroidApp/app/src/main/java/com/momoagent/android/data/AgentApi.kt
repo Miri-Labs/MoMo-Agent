@@ -4,7 +4,11 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.UUID
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
@@ -68,6 +72,7 @@ class AgentApi(
         .build()
     private val relay: RelayTransport = relay ?: RelayTransport(this.http)
     private val json = Json {
+        coerceInputValues = true
         ignoreUnknownKeys = true
         isLenient = true
         encodeDefaults = true
@@ -342,6 +347,69 @@ class AgentApi(
             connection = connection,
         ).map { json.decodeFromString<ConversationEvent>(it) }
     }
+
+    fun fetchConversationFeedback(
+        connection: AgentConnection,
+        credential: String,
+        afterTs: Double? = null,
+    ): ConversationFeedbackSnapshot {
+        val suffix = if (afterTs != null && afterTs.isFinite() && afterTs >= 0.0) {
+            "?after_ts=${String.format(Locale.US, "%.9f", afterTs)}"
+        } else ""
+        return executeJson(
+            "GET", join(connection.baseURL, "momo/v1/conversation/feedback$suffix"),
+            authHeaders(connection, credential), connection = connection,
+        )
+    }
+
+    private inline fun <reified T> postOperation(
+        connection: AgentConnection, credential: String, path: String, operationID: String, body: String,
+    ): T = executeJson(
+        "POST", join(connection.baseURL, path),
+        authHeaders(connection, credential) + mapOf("Accept" to "application/json", "Idempotency-Key" to operationID),
+        body.toByteArray(Charsets.UTF_8), connection,
+    )
+
+    fun setMessageFeedback(
+        connection: AgentConnection, credential: String, messageID: String, reaction: String?, operationID: String,
+    ): MessageFeedbackResponse = postOperation(
+        connection, credential, "momo/v1/conversation/feedback", operationID,
+        json.encodeToString(MessageFeedbackBody(
+            operationID = operationID, messageID = messageID, reaction = normalizeMessageReaction(reaction).orEmpty(), note = "",
+        )),
+    )
+
+    fun respondToChoice(
+        connection: AgentConnection, credential: String, choice: ChoiceRespondBody,
+    ): ChoiceRespondResponse {
+        val safeChoice = if (choice.disposition == "proceed") choice.copy(updateReason = false) else choice.copy(sendReply = false)
+        return postOperation(connection, credential, "momo/v1/conversation/choices/respond", safeChoice.operationID, json.encodeToString(safeChoice))
+    }
+
+    fun fetchLearnedPreferences(connection: AgentConnection, credential: String): LearnedPreferencesResponse =
+        executeJson("GET", join(connection.baseURL, "momo/v1/memories/learned-preferences"),
+            authHeaders(connection, credential), connection = connection)
+
+    fun decideLearnedPreferenceProposal(
+        connection: AgentConnection, credential: String, proposalID: String, action: String, operationID: String,
+    ): LearnedPreferenceDecideResponse = postOperation(
+        connection, credential, "momo/v1/memories/learned-preferences/decide", operationID,
+        json.encodeToString(LearnedPreferenceDecideBody(proposalID = proposalID, action = action)),
+    )
+
+    fun editLearnedPreference(
+        connection: AgentConnection, credential: String, ruleID: String, ruleText: String, operationID: String,
+    ): LearnedPreferenceEditResponse = postOperation(
+        connection, credential, "momo/v1/memories/learned-preferences/edit", operationID,
+        json.encodeToString(LearnedPreferenceEditBody(ruleID = ruleID, ruleText = ruleText)),
+    )
+
+    fun revokeLearnedPreference(
+        connection: AgentConnection, credential: String, ruleID: String, restore: Boolean, operationID: String,
+    ): LearnedPreferenceRevokeResponse = postOperation(
+        connection, credential, "momo/v1/memories/learned-preferences/revoke", operationID,
+        json.encodeToString(LearnedPreferenceRevokeBody(ruleID = ruleID, restore = restore)),
+    )
 
     fun sendMessage(
         connection: AgentConnection,
@@ -1983,7 +2051,26 @@ internal class SseLineParser(private val onData: (String) -> Unit) {
     }
 }
 
-class AgentHttpException(val status: Int, message: String) : IOException("HTTP $status: $message")
+class AgentHttpException(
+    val status: Int,
+    val rawBody: String,
+    val errorCode: String? = extractErrorCode(rawBody),
+) : IOException("HTTP $status: $rawBody") {
+    val isDomainNotFound: Boolean
+        get() = status == 404 && errorCode == "not_found"
+
+    companion object {
+        internal fun extractErrorCode(body: String): String? {
+            val trimmed = body.trim()
+            if (!trimmed.startsWith("{")) return null
+            return runCatching {
+                val root = Json.parseToJsonElement(trimmed).jsonObject
+                val errObj = root["error"]?.jsonObject ?: return null
+                errObj["code"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        }
+    }
+}
 
 /**
  * Enforces strict transport encryption in both Debug and Release builds while still

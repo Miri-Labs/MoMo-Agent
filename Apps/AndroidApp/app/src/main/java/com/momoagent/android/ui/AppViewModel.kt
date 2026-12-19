@@ -23,7 +23,6 @@ import com.momoagent.android.data.AudioChunkLedger
 import com.momoagent.android.data.ConnectionRoute
 import com.momoagent.android.data.ConnectionRouteCatalog
 import com.momoagent.android.data.ConnectionRouteRacer
-import com.momoagent.android.data.PairingCode
 import com.momoagent.android.data.PairingStore
 import com.momoagent.android.data.StoredPairing
 import com.momoagent.android.remote.AudioPlaybackManager
@@ -438,11 +437,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val connection = json.decodeFromString<AgentConnection>(configuration.trim())
                 val key = credential.trim()
                 if (key.isEmpty()) throw IllegalArgumentException("credential required")
-                if (!PairingCode.isAllowedBaseURL(connection.baseURL, connection.network) ||
-                    !PairingCode.isAllowedBaseURL(connection.dataURL, connection.network)
-                ) {
-                    throw IllegalArgumentException("connection address is not allowed")
-                }
+                require(connection.primaryRoute() != null) { "Invalid connection origin" }
                 withContext(Dispatchers.IO) {
                     val capabilities = api.capabilities(connection, key)
                     if (capabilities.features.runSubmission != true ||
@@ -547,7 +542,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             onDomainInvalidation = { resource ->
                 when (resource) {
                     "today" -> tdStore.refresh(force = true)
-                    "memories" -> ctxStore.loadMemories()
+                    "memories" -> {
+                        ctxStore.loadMemories()
+                        ctxStore.loadLearnedPreferences()
+                    }
                     "transcripts", "summaries", "voiceprints" -> ctxStore.loadSources()
                     "illustrations" -> ctxStore.loadIllustrations()
                 }

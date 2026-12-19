@@ -8,15 +8,26 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.SystemClock
 import com.momoagent.android.capture.CaptureController
+import com.momoagent.android.capture.recoveredDurationMs
 import com.momoagent.android.capture.stopEncodedAudio
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+
+private const val MIN_CLIP_MS = 250L
+
+// Some devices finalize the container before delivering MAX_DURATION_REACHED.
+internal fun usableVoiceClip(stopped: Boolean, reachedLimit: Boolean, elapsedMs: Long, durationMs: () -> Long?): Boolean {
+    if (elapsedMs < MIN_CLIP_MS) return false
+    if (stopped) return true
+    return reachedLimit && (durationMs() ?: 0L) >= MIN_CLIP_MS
+}
 
 /** One structured IO lifetime for transient focus, microphone ownership and the temporary M4A. */
 internal class VoiceDictationRecorder(private val context: Context) {
@@ -53,6 +64,7 @@ internal class VoiceDictationRecorder(private val context: Context) {
         try {
             var started = false
             var stopped = false
+            val reachedLimit = AtomicBoolean(false)
             val elapsed: Long
             try {
                 recorder.apply {
@@ -64,7 +76,10 @@ internal class VoiceDictationRecorder(private val context: Context) {
                     setAudioEncodingBitRate(32_000)
                     setMaxDuration(120_000)
                     setOnInfoListener { _, what, _ ->
-                        if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) finish.complete(Unit)
+                        if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                            reachedLimit.set(true)
+                            finish.complete(Unit)
+                        }
                     }
                     setOnErrorListener { _, _, _ -> finish.completeExceptionally(IOException("Recorder failed")) }
                     setOutputFile(file.absolutePath)
@@ -86,7 +101,9 @@ internal class VoiceDictationRecorder(private val context: Context) {
                 }
             }
             currentCoroutineContext().ensureActive()
-            return if (stopped && elapsed >= 250L && file.length() > 0L) file.readBytes() else null
+            if (file.length() == 0L) return null
+            val usable = usableVoiceClip(stopped, reachedLimit.get(), elapsed) { recoveredDurationMs(file) }
+            return if (usable) file.readBytes() else null
         } finally {
             file.delete()
         }

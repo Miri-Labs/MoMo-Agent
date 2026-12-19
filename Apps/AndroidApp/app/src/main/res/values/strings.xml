@@ -283,8 +283,6 @@
     <string name="today_todos_empty">No todos for today yet.</string>
     <string name="today_todo_work">Work</string>
     <string name="today_todo_life">Life</string>
-    <string name="today_todos_aging">Earlier open · %1$d</string>
-    <string name="today_todo_renew">Bring to today</string>
     <string name="today_todo_delegate">Hand to MoMo</string>
     <string name="today_todo_hint_complete">%1$s · Mark done</string>
     <string name="today_todo_add">Add todo</string>
@@ -493,4 +491,20 @@
     <string name="transcripts_share_range_title">Share transcripts</string>
     <string name="transcripts_share_start">Start</string>
     <string name="transcripts_summary_card_title">Summary</string>
+    <string name="learned_preferences_title">Learned Preferences</string>
+    <string name="learned_pref_remember">Remember</string>
+    <string name="learned_pref_ignore">Ignore</string>
+    <string name="learned_pref_filter_all">All</string>
+    <string name="learned_pref_filter_decision">Action Boundaries</string>
+    <string name="learned_pref_filter_thumb">Reply Style</string>
+    <string name="learned_pref_filter_observing">Observing</string>
+    <string name="learned_pref_source">Source</string>
+    <string name="learned_pref_edit">Edit</string>
+    <string name="learned_pref_forget">Forget</string>
+    <string name="learned_pref_undo">Undo</string>
+    <string name="learned_pref_save">Save</string>
+    <string name="learned_pref_reload">Reload</string>
+    <string name="learned_pref_empty">No learned preferences yet</string>
+    <string name="learned_pref_filter_empty">No preferences in this category</string>
+    <string name="learned_pref_action_failed">Action could not be completed</string>
 </resources>

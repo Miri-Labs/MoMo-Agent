@@ -227,12 +227,14 @@ class ContextStore:
                     source_id TEXT NOT NULL, source_stamp TEXT NOT NULL, payload TEXT NOT NULL,
                     state TEXT NOT NULL DEFAULT 'pending', result TEXT, decision_operation TEXT,
                     created REAL NOT NULL, delivered REAL);
+                CREATE INDEX IF NOT EXISTS speaker_proposals_state_created
+                    ON speaker_proposals(state, created DESC);
             """)
             self.db.execute("""CREATE TABLE IF NOT EXISTS speaker_exclusions(
                 id TEXT PRIMARY KEY, speaker TEXT NOT NULL, source_id TEXT, span_ids TEXT NOT NULL,
                 recorded_from REAL, applied_on_phone INTEGER NOT NULL DEFAULT 0)""")
             from voiceprint_store import init_voiceprint_schema
-            from mac_audio_pipeline import init_audio_pipeline_schema
+            from audio_pipeline import init_audio_pipeline_schema
             init_voiceprint_schema(self.db)
             init_audio_pipeline_schema(self.db)
             # Legacy agents used this placeholder as a positive identity. Keep the original receipts for migration.
@@ -345,6 +347,8 @@ class ContextStore:
             out = dict(doc)
             out.pop('pending_transcription_ranges', None)
             out.pop('recorded_at', None)
+            out.pop('acoustic_tags', None)
+            out.pop('acoustic_windows', None)
             if isinstance(out.get("spans"), list):
                 out["spans"] = [
                     {k: v for k, v in s.items() if k not in ("is_owner", "timezone_offset", "end_at")} if isinstance(s, dict) else s
@@ -459,6 +463,7 @@ class ContextStore:
                             {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                             auto_background=True,
                             window_end_at=g["end_at"],
+                            source_id=source_id,
                         )
                         active_fps.add(fp)
                     except Exception:
@@ -758,6 +763,7 @@ class ContextStore:
                                 {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                                 auto_background=True,
                                 window_end_at=w["end_at"],
+                                source_id=sid,
                             )
                             active_fps.add(fp)
                         except Exception:
@@ -943,14 +949,27 @@ class ContextStore:
                 payload = json.loads(row["payload"])
                 if not payload.get("transcribed_on_mac"):
                     continue
-                # Build cluster_key -> matched_profile_id map so voice_profile_id stays accurate
-                cluster_profiles: dict[str, str | None] = {}
+                # Build cluster_key -> (matched_profile_id, matched_name, is_owner) map so
+                # voice_profile_id stays accurate without stamping a cluster's profile onto
+                # manually overridden spans (while preserving custom-named Owner profiles whose
+                # spans normalize `speaker` to "我").
+                cluster_profiles: dict[str, tuple[str | None, str, bool]] = {}
                 try:
                     for crow in self.db.execute(
-                        "SELECT cluster_key, matched_profile_id FROM session_speaker_clusters WHERE source_id=?",
+                        """
+                        SELECT c.cluster_key, c.matched_profile_id, c.matched_name,
+                               COALESCE(p.is_owner, 0) AS profile_is_owner
+                        FROM session_speaker_clusters c
+                        LEFT JOIN voice_profiles p ON p.id = c.matched_profile_id
+                        WHERE c.source_id=?
+                        """,
                         (source_id,),
                     ):
-                        cluster_profiles[crow["cluster_key"]] = crow["matched_profile_id"]
+                        cluster_profiles[crow["cluster_key"]] = (
+                            crow["matched_profile_id"],
+                            str(crow["matched_name"] or "").strip(),
+                            bool(crow["profile_is_owner"]),
+                        )
                 except sqlite3.OperationalError:
                     pass
 
@@ -963,8 +982,10 @@ class ContextStore:
                     if clean.get("speaker_attribution_excluded"):
                         clean.pop("voice_profile_id", None)
                     elif ck and ck in cluster_profiles:
-                        pid = cluster_profiles[ck]
-                        if pid:
+                        pid, matched_name, cluster_is_owner = cluster_profiles[ck]
+                        span_speaker = str(clean.get("speaker") or "").strip()
+                        owner_match = cluster_is_owner and bool(clean.get("is_owner")) and span_speaker == "我"
+                        if pid and (not matched_name or span_speaker == matched_name or owner_match):
                             clean["voice_profile_id"] = pid
                         else:
                             clean.pop("voice_profile_id", None)

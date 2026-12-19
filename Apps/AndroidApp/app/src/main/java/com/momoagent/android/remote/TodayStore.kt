@@ -448,18 +448,6 @@ class TodayStore(
         enqueueOutbox(TodayOutboxOp(kind = "delegate", day = day, itemID = item.id))
     }
 
-    fun renewTodo(item: TodayTodoItem) {
-        val day = _state.value.selectedDay.ifBlank { item.day.ifBlank { null } }
-        updateEditionForDay(day) { ed ->
-            ed.copy(
-                todos = ed.todos.map {
-                    if (it.id == item.id) it.copy(carriedDays = 0, status = "confirmed", completionHint = "") else it
-                },
-            )
-        }
-        enqueueOutbox(TodayOutboxOp(kind = "renew", day = day, itemID = item.id))
-    }
-
     fun dismissTodo(item: TodayTodoItem) {
         val day = _state.value.selectedDay.ifBlank { item.day.ifBlank { null } }
         updateEditionForDay(day) { ed ->

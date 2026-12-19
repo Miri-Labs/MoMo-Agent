@@ -10,6 +10,8 @@ import com.momoagent.android.data.AgentRun
 import com.momoagent.android.data.AgentRunEvent
 import com.momoagent.android.data.ConnectionMetadata
 import com.momoagent.android.data.ConnectionRouteCatalog
+import com.momoagent.android.data.ChatChoiceState
+import com.momoagent.android.data.ChoiceRespondBody
 import com.momoagent.android.data.ConversationEvent
 import com.momoagent.android.data.ConversationMessage
 import com.momoagent.android.data.ConversationWork
@@ -17,6 +19,7 @@ import com.momoagent.android.data.ConversationWorkDetail
 import com.momoagent.android.data.ConversationWorkOverview
 import com.momoagent.android.data.HostEventLoopStall
 import com.momoagent.android.data.ProviderServiceNotice
+import com.momoagent.android.data.normalizeMessageReaction
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -79,9 +82,13 @@ data class ConversationState(
     val workDetailLoading: Boolean = false,
     val workDetailError: Int? = null,
     val messageStates: Map<String, String> = emptyMap(),
+    val messageFeedback: Map<String, String> = emptyMap(),
+    val choiceStates: Map<String, ChatChoiceState> = emptyMap(),
+    val chatFeedbackSupported: Boolean = true,
+    val feedbackSyncEpoch: Int = 0,
     val providerNotice: ProviderServiceNotice? = null,
     val cursor: Int = 0,
-    val hasOlderMessages: Boolean = false,
+    val olderMessagesBefore: Int? = null,
     val loadingOlderMessages: Boolean = false,
     val olderMessagesError: Int? = null,
     val chatMode: String = "standard",
@@ -96,6 +103,9 @@ data class ConversationState(
     val runtimeEpoch: String? = null,
     val lastStall: HostEventLoopStall? = null,
 ) {
+    val hasOlderMessages: Boolean
+        get() = olderMessagesBefore != null
+
     val busy: Boolean
         get() = runs.values.any { !it.isTerminal } ||
             outgoing.any { !it.failed && it.runID == null }
@@ -128,6 +138,7 @@ class ConversationStore(
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
+        coerceInputValues = true
     }
     private val _state = MutableStateFlow(ConversationState())
     val state: StateFlow<ConversationState> = _state
@@ -136,8 +147,15 @@ class ConversationStore(
 
     private var job: Job? = null
     private var readSyncJob: Job? = null
-    private var olderJob: Job? = null
     private var readingPositionSaveJob: Job? = null
+    private var feedbackRefreshJob: Job? = null
+    private var feedbackRefreshPending = false
+    private var olderPageJob: Job? = null
+    private var feedbackServerTs: Double? = null
+    private var chatFeedbackCapabilityChecked = false
+    private var feedbackMutationSeq = 0L
+    private val pendingFeedbackMutations = mutableMapOf<String, Long>()
+    private val pendingChoiceMutations = mutableMapOf<String, Long>()
     private var subscriptionStarted = false
     private var restoredOutbox = false
     private val enqueueMutex = Mutex()
@@ -183,8 +201,16 @@ class ConversationStore(
                     return@launch
                 }
             }
+            val reconnecting = chatFeedbackCapabilityChecked
             loadSnapshot()
-            scope.launch { probeCapabilitiesAndMode() }
+            launch {
+                // Route discovery still needs metadata when feedback support came from the snapshot.
+                if (reconnecting || (feedbackServerTs != null && onConnectionUpdated != null)) {
+                    probeCapabilitiesAndMode()
+                } else {
+                    probeMode()
+                }
+            }
             subscribeLoop()
         }
     }
@@ -193,7 +219,12 @@ class ConversationStore(
         job?.cancel()
         job = null
         readSyncJob?.cancel()
-        olderJob?.cancel()
+        _state.update { it.copy(loadingOlderMessages = false) }
+        feedbackRefreshJob?.cancel()
+        feedbackRefreshJob = null
+        feedbackRefreshPending = false
+        olderPageJob?.cancel()
+        olderPageJob = null
         subscriptionStarted = false
     }
 
@@ -442,28 +473,226 @@ class ConversationStore(
         dispatch(outgoing.copy(failed = false, failure = null))
     }
 
-    fun loadOlderMessages() {
-        val current = _state.value
-        if (!current.hasOlderMessages || current.loadingOlderMessages) return
-        val oldestSeq = current.messages.minOfOrNull { it.seq } ?: return
-        if (oldestSeq <= 1) {
-            _state.update { it.copy(hasOlderMessages = false) }
+    fun loadOlderMessages() = loadOlderPage()
+
+    fun setMessageFeedback(messageID: String, reaction: String?) {
+        val trimmedID = messageID.trim()
+        if (trimmedID.isEmpty()) return
+        if (chatFeedbackCapabilityChecked && !_state.value.chatFeedbackSupported) {
+            _state.update { it.copy(feedbackSyncEpoch = it.feedbackSyncEpoch + 1) }
             return
         }
-        olderJob?.cancel()
-        olderJob = scope.launch {
-            _state.update { it.copy(loadingOlderMessages = true, olderMessagesError = null) }
+        val trimmedReaction = reaction?.trim().orEmpty()
+        val normalized = if (trimmedReaction.isEmpty()) {
+            null
+        } else {
+            normalizeMessageReaction(trimmedReaction) ?: run {
+                _state.update { it.copy(feedbackSyncEpoch = it.feedbackSyncEpoch + 1) }
+                return
+            }
+        }
+        val previous = _state.value.messageFeedback[trimmedID]
+        feedbackMutationSeq += 1
+        val token = feedbackMutationSeq
+        pendingFeedbackMutations[trimmedID] = token
+        val operationID = UUID.randomUUID().toString().lowercase()
+        _state.update { current ->
+            val updated = if (normalized != null) {
+                current.messageFeedback + (trimmedID to normalized)
+            } else {
+                current.messageFeedback - trimmedID
+            }
+            current.copy(messageFeedback = updated)
+        }
+        scope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) {
+                    api.setMessageFeedback(connection, credential, trimmedID, normalized, operationID)
+                }
+                if (pendingFeedbackMutations[trimmedID] == token) {
+                    pendingFeedbackMutations.remove(trimmedID)
+                    _state.update { current ->
+                        val confirmed = response.reaction?.takeIf { it.isNotEmpty() }
+                        val updated = if (confirmed != null) {
+                            current.messageFeedback + (trimmedID to confirmed)
+                        } else {
+                            current.messageFeedback - trimmedID
+                        }
+                        current.copy(
+                            messageFeedback = updated,
+                            feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                        )
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val legacyMissingRoute = isLegacyMissingFeedbackRoute(error)
+                if (legacyMissingRoute) {
+                    chatFeedbackCapabilityChecked = true
+                }
+                if (pendingFeedbackMutations[trimmedID] == token) {
+                    pendingFeedbackMutations.remove(trimmedID)
+                    _state.update { current ->
+                        val reverted = if (previous != null) {
+                            current.messageFeedback + (trimmedID to previous)
+                        } else {
+                            current.messageFeedback - trimmedID
+                        }
+                        current.copy(
+                            messageFeedback = reverted,
+                            chatFeedbackSupported = if (legacyMissingRoute) false else current.chatFeedbackSupported,
+                            feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun respondToChoice(choice: ChoiceRespondBody) {
+        if (choice.messageID.isEmpty() || choice.cardKey.isEmpty()) return
+        val stateKey = "${choice.messageID}:${choice.cardKey}"
+        val previous = _state.value.choiceStates[stateKey]
+        val optimisticStatus = if (choice.disposition == "proceed") "submitted" else "declined"
+        val optimistic = ChatChoiceState(
+            messageID = choice.messageID,
+            cardKey = choice.cardKey,
+            cardID = choice.cardID.ifEmpty { previous?.cardID.orEmpty() },
+            cardKind = choice.cardKind.ifEmpty { previous?.cardKind ?: "choice" },
+            cardTopic = choice.cardTopic.ifEmpty { previous?.cardTopic.orEmpty() },
+            cardTitle = choice.cardTitle.ifEmpty { previous?.cardTitle.orEmpty() },
+            disposition = if (choice.updateReason) (previous?.disposition ?: choice.disposition) else choice.disposition,
+            status = if (choice.updateReason) (previous?.status ?: optimisticStatus) else optimisticStatus,
+            selectedOptionIDs = if (choice.updateReason) (previous?.selectedOptionIDs ?: choice.selectedOptionIDs) else choice.selectedOptionIDs,
+            selectedLabels = if (choice.updateReason) (previous?.selectedLabels ?: choice.selectedLabels) else choice.selectedLabels,
+            unselectedLabels = if (choice.updateReason) (previous?.unselectedLabels ?: choice.unselectedLabels) else choice.unselectedLabels,
+            reason = if (choice.updateReason) choice.reason else if (choice.disposition == "proceed") "" else choice.reason,
+            replyMessageID = previous?.replyMessageID,
+            operationID = choice.operationID,
+            updatedAt = System.currentTimeMillis() / 1_000.0,
+        )
+        // Seamless downgrade when connected to an older Mac server without `capabilities.chat_feedback`.
+        if (chatFeedbackCapabilityChecked && !_state.value.chatFeedbackSupported) {
+            if (choice.disposition == "proceed" && choice.sendReply && choice.replyText.isNotBlank()) {
+                _state.update { current ->
+                    current.copy(
+                        choiceStates = current.choiceStates + (stateKey to optimistic),
+                        feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                    )
+                }
+                sendQuickReply(choice.replyText)
+            } else {
+                _state.update { current ->
+                    val nextChoices = if (choice.updateReason) current.choiceStates else current.choiceStates + (stateKey to optimistic)
+                    current.copy(
+                        choiceStates = nextChoices,
+                        feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                    )
+                }
+            }
+            return
+        }
+        feedbackMutationSeq += 1
+        val token = feedbackMutationSeq
+        pendingChoiceMutations[stateKey] = token
+        _state.update { current ->
+            current.copy(choiceStates = current.choiceStates + (stateKey to optimistic))
+        }
+        scope.launch {
+            try {
+                val response = withContext(Dispatchers.IO) {
+                    api.respondToChoice(connection, credential, choice)
+                }
+                _state.update { current ->
+                    var next = current
+                    if (pendingChoiceMutations[stateKey] == token) {
+                        pendingChoiceMutations.remove(stateKey)
+                        response.choiceState?.let { authoritative ->
+                            next = next.copy(choiceStates = next.choiceStates + (stateKey to authoritative))
+                        }
+                        next = next.copy(feedbackSyncEpoch = next.feedbackSyncEpoch + 1)
+                    }
+                    response.run?.takeIf { it.runID.isNotEmpty() }?.let { run ->
+                        next = next.copy(runs = next.runs + (run.runID to run))
+                    }
+                    next
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val legacyMissingRoute = isLegacyMissingFeedbackRoute(error)
+                if (legacyMissingRoute) {
+                    chatFeedbackCapabilityChecked = true
+                    if (choice.disposition == "proceed" &&
+                        choice.sendReply &&
+                        choice.replyText.isNotBlank()
+                    ) {
+                        if (pendingChoiceMutations[stateKey] == token) {
+                            pendingChoiceMutations.remove(stateKey)
+                            _state.update { current ->
+                                current.copy(
+                                    choiceStates = current.choiceStates + (stateKey to optimistic),
+                                    chatFeedbackSupported = false,
+                                    feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                                )
+                            }
+                        }
+                        sendQuickReply(choice.replyText)
+                        return@launch
+                    }
+                }
+                if (pendingChoiceMutations[stateKey] == token) {
+                    pendingChoiceMutations.remove(stateKey)
+                    _state.update { current ->
+                        val reverted = if (previous != null) {
+                            current.choiceStates + (stateKey to previous)
+                        } else {
+                            current.choiceStates - stateKey
+                        }
+                        current.copy(
+                            choiceStates = reverted,
+                            chatFeedbackSupported = if (legacyMissingRoute) false else current.chatFeedbackSupported,
+                            feedbackSyncEpoch = current.feedbackSyncEpoch + 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isLegacyMissingFeedbackRoute(error: Exception): Boolean {
+        if (chatFeedbackCapabilityChecked) return false
+        val httpError = error as? AgentHttpException ?: return false
+        return httpError.status == 404 && !httpError.isDomainNotFound
+    }
+
+    fun loadOlderPage(limit: Int = 50) {
+        if (olderPageJob?.isActive == true) return
+        val before = _state.value.olderMessagesBefore ?: return
+        _state.update { it.copy(loadingOlderMessages = true, olderMessagesError = null) }
+        olderPageJob = scope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
-                    api.conversationMessagesBefore(connection, credential, before = oldestSeq, limit = 50)
+                    api.conversationMessagesBefore(connection, credential, before = before, limit = limit)
                 }
-                _state.update { state ->
-                    val existingIDs = state.messages.map { it.id }.toSet()
-                    val fresh = page.data.filterNot { it.id in existingIDs }
-                    val merged = (fresh + state.messages).sortedBy { it.seq }
-                    state.copy(
-                        messages = merged,
-                        hasOlderMessages = page.hasMore && page.data.isNotEmpty(),
+                _state.update { current ->
+                    val mergedMessages = (current.messages + page.data)
+                        .distinctBy { it.id }
+                        .sortedBy { it.seq }
+                    val mergedFeedback = current.messageFeedback.toMutableMap()
+                    page.messageFeedback.forEach { (id, reaction) ->
+                        if (id !in pendingFeedbackMutations) mergedFeedback[id] = reaction
+                    }
+                    val mergedChoices = current.choiceStates.toMutableMap()
+                    page.choiceStates.forEach { (key, state) ->
+                        if (key !in pendingChoiceMutations) mergedChoices[key] = state
+                    }
+                    current.copy(
+                        messages = mergedMessages,
+                        messageFeedback = mergedFeedback,
+                        choiceStates = mergedChoices,
+                        olderMessagesBefore = if (page.hasMore && page.data.isNotEmpty() && page.nextCursor < before) page.nextCursor else null,
                         loadingOlderMessages = false,
                         olderMessagesError = null,
                     )
@@ -499,6 +728,24 @@ class ConversationStore(
                 throw error
             } catch (_: Exception) {
                 // Non-critical read receipt; retried on next scroll update.
+            }
+        }
+    }
+
+    private fun scheduleIncrementalFeedbackRefresh() {
+        if (feedbackRefreshJob?.isActive == true) {
+            feedbackRefreshPending = true
+            return
+        }
+        feedbackRefreshJob = scope.launch {
+            try {
+                do {
+                    feedbackRefreshPending = false
+                    refreshFeedbackIncremental()
+                } while (feedbackRefreshPending && isActive)
+            } finally {
+                feedbackRefreshJob = null
+                feedbackRefreshPending = false
             }
         }
     }
@@ -635,29 +882,71 @@ class ConversationStore(
     private suspend fun probeCapabilitiesAndMode() {
         try {
             val caps = withContext(Dispatchers.IO) { api.capabilities(connection, credential) }
-            val meta = caps.momoConnection
-            val epoch = meta?.runtimeEpoch
-            val epochChanged = epoch != null && lastRuntimeEpoch != null && epoch != lastRuntimeEpoch
-            if (epoch != null) lastRuntimeEpoch = epoch
-            _state.update {
-                it.copy(
-                    runtimeEpoch = epoch ?: it.runtimeEpoch,
-                    lastStall = meta?.lastStall ?: it.lastStall,
-                )
-            }
-
-            if (meta != null) connection.learnedRoutes(meta)?.let(::updateConnection)
-            if (epochChanged) {
-                loadSnapshot()
-                listOf("today", "memories", "transcripts", "illustrations").forEach {
-                    onDomainInvalidation?.invoke(it)
-                }
-            }
+            caps.momoConnection?.let { applyMetadata(it) }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
             // Non-fatal metadata probe.
         }
+        probeMode()
+    }
+
+    private suspend fun applyMetadata(meta: ConnectionMetadata) {
+        val epoch = meta.runtimeEpoch
+        val epochChanged = epoch != null && lastRuntimeEpoch != null && epoch != lastRuntimeEpoch
+        if (epoch != null) lastRuntimeEpoch = epoch
+        _state.update {
+            it.copy(
+                runtimeEpoch = epoch ?: it.runtimeEpoch,
+                lastStall = meta.lastStall ?: it.lastStall,
+            )
+        }
+        connection.learnedRoutes(meta)?.let(::updateConnection)
+        if (epochChanged) {
+            loadSnapshot()
+            listOf("today", "memories", "transcripts", "illustrations").forEach {
+                onDomainInvalidation?.invoke(it)
+            }
+        }
+    }
+
+    private suspend fun refreshFeedbackIncremental() {
+        try {
+            repeat(10) {
+                val cursorBefore = feedbackServerTs
+                val snap = withContext(Dispatchers.IO) {
+                    api.fetchConversationFeedback(connection, credential, afterTs = cursorBefore)
+                }
+                _state.update { current ->
+                    val nextFeedback = current.messageFeedback.toMutableMap()
+                    snap.messageFeedback.forEach { (id, reaction) ->
+                        if (id !in pendingFeedbackMutations) nextFeedback[id] = reaction
+                    }
+                    snap.clearedMessageIDs.forEach { id ->
+                        if (id !in pendingFeedbackMutations) nextFeedback.remove(id)
+                    }
+                    val nextChoices = current.choiceStates.toMutableMap()
+                    snap.choiceStates.forEach { (key, state) ->
+                        if (key !in pendingChoiceMutations) nextChoices[key] = state
+                    }
+                    current.copy(messageFeedback = nextFeedback, choiceStates = nextChoices)
+                }
+                snap.serverTs?.let { ts ->
+                    feedbackServerTs = maxOf(feedbackServerTs ?: 0.0, ts)
+                }
+                val nextTs = snap.serverTs
+                if (!snap.hasMore || nextTs == null || nextTs <= (cursorBefore ?: -1.0)) {
+                    return
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Best-effort sync; next snapshot or invalidation reconciles cleanly.
+        }
+    }
+
+    private suspend fun probeMode() {
         try {
             val mode = withContext(Dispatchers.IO) { api.conversationMode(connection, credential) }
             _state.update { it.copy(chatMode = mode.mode, chatModeSupported = true) }
@@ -739,6 +1028,32 @@ class ConversationStore(
         _state.update { it.copy(loading = true, connection = ConnectionState.Connecting) }
         try {
             val snapshot = withContext(Dispatchers.IO) { api.conversationSnapshot(connection, credential) }
+            var resolvedFeedbackCap: Boolean? = null
+            if (!chatFeedbackCapabilityChecked) {
+                if (snapshot.feedbackServerTs != null) {
+                    // Snapshot already proves chat_feedback support; skip serial /capabilities RTT (§5).
+                    chatFeedbackCapabilityChecked = true
+                    resolvedFeedbackCap = true
+                } else {
+                    val caps = withContext(Dispatchers.IO) {
+                        try {
+                            api.capabilities(connection, credential)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    if (caps != null) {
+                        chatFeedbackCapabilityChecked = true
+                        resolvedFeedbackCap = caps.features.chatFeedback == true
+                        caps.momoConnection?.let { applyMetadata(it) }
+                    }
+                }
+            }
+            snapshot.feedbackServerTs?.let { ts ->
+                feedbackServerTs = maxOf(feedbackServerTs ?: 0.0, ts)
+            }
             val echoed = snapshot.messages.data.mapNotNull { it.operationID }.toSet()
             val acknowledged = _state.value.outgoing.filter { it.operationID in echoed }
             withContext(Dispatchers.IO) { acknowledged.forEach { checkpointSend(it.operationID, null) } }
@@ -751,9 +1066,23 @@ class ConversationStore(
                     emptyList()
                 }
                 val merged = (retainedOlder + incoming).distinctBy { it.id }.sortedBy { it.seq }
-                val hasMore = if (retainedOlder.isNotEmpty()) current.hasOlderMessages else snapshot.messages.hasMore
+                val retainedIDs = retainedOlder.mapTo(mutableSetOf()) { it.id }
                 val activeRunIDs = snapshot.runs.filterNot { it.isTerminal }.map { it.runID }.toSet()
                 val confirmedAssistantRuns = merged.filter { it.role == "assistant" }.mapNotNull { it.runID }.toSet()
+                val incomingFeedback = snapshot.messageFeedback.ifEmpty { snapshot.messages.messageFeedback }
+                val incomingChoices = snapshot.choiceStates.ifEmpty { snapshot.messages.choiceStates }
+                val mergedFeedback = current.messageFeedback.filterKeys { it in retainedIDs }.toMutableMap()
+                mergedFeedback.putAll(incomingFeedback)
+                pendingFeedbackMutations.keys.forEach { id ->
+                    val localVal = current.messageFeedback[id]
+                    if (localVal != null) mergedFeedback[id] = localVal else mergedFeedback.remove(id)
+                }
+                val mergedChoices = current.choiceStates.filterValues { it.messageID in retainedIDs }.toMutableMap()
+                mergedChoices.putAll(incomingChoices)
+                pendingChoiceMutations.keys.forEach { key ->
+                    val localVal = current.choiceStates[key]
+                    if (localVal != null) mergedChoices[key] = localVal else mergedChoices.remove(key)
+                }
                 current.copy(
                     conversationID = snapshot.conversationID,
                     messages = merged,
@@ -762,9 +1091,17 @@ class ConversationStore(
                     streamingTools = current.streamingTools.filterKeys { it in activeRunIDs && it !in confirmedAssistantRuns },
                     works = snapshot.backgroundWork,
                     messageStates = snapshot.messageStates,
+                    messageFeedback = mergedFeedback,
+                    choiceStates = mergedChoices,
+                    chatFeedbackSupported = resolvedFeedbackCap ?: current.chatFeedbackSupported,
                     providerNotice = snapshot.providerNotice ?: current.providerNotice,
                     cursor = maxOf(current.cursor, snapshot.cursor),
-                    hasOlderMessages = hasMore,
+                    olderMessagesBefore = when {
+                        retainedOlder.isNotEmpty() -> current.olderMessagesBefore
+                        snapshot.messages.hasMore -> oldestIncoming?.takeIf { it > 1 }
+                        else -> null
+                    },
+                    olderMessagesError = null,
                     outgoing = current.outgoing.filterNot { it.operationID in echoed },
                     loading = false,
                     connection = ConnectionState.Ready,
@@ -858,6 +1195,7 @@ class ConversationStore(
     private suspend fun apply(event: ConversationEvent) {
         if (event.kind == "resource.changed") {
             val resource = event.resource?.trim().orEmpty()
+            if (resource == "chat_feedback") scheduleIncrementalFeedbackRefresh()
             if (resource.isNotEmpty()) {
                 onDomainInvalidation?.invoke(resource)
             }
@@ -1036,6 +1374,7 @@ class ConversationStore(
                 delivery = if (message.role == "user") {
                     receipt(message.runID?.let(current.runs::get), current.messageStates[message.id] ?: message.deliveryState)
                 } else null,
+                reaction = if (message.role == "assistant") current.messageFeedback[message.id] else null,
             )
             remoteAnchors += message.seq to sentAtMs
         }
@@ -1150,8 +1489,18 @@ class ConversationStore(
             hasOlderMessages = current.hasOlderMessages,
             loadingOlderMessages = current.loadingOlderMessages,
             olderMessagesError = current.olderMessagesError?.let(localize),
+            messageFeedback = current.messageFeedback,
+            choiceStates = current.choiceStates,
+            chatFeedbackSupported = current.chatFeedbackSupported,
+            feedbackSyncEpoch = current.feedbackSyncEpoch,
             readingPosition = readingPosition(),
-            appearance = RenderAppearance(dark = dark, reduceMotion = reduceMotion, scale = scale, headerInset = headerInset),
+            appearance = RenderAppearance(
+                dark = dark,
+                reduceMotion = reduceMotion,
+                scale = scale,
+                headerInset = headerInset,
+                platform = "android",
+            ),
         )
         val full = json.encodeToString(ChatRenderPayload.serializer(), payload)
         val lastMsg = rendered.lastOrNull()
@@ -1161,6 +1510,9 @@ class ConversationStore(
             append(dark).append('|').append(scale).append('|').append(reduceMotion).append('|').append(headerInset.toInt()).append('|')
             append(current.busy).append('|').append(waiting).append('|').append(current.loading).append('|')
             append(current.hasOlderMessages).append('|').append(current.loadingOlderMessages).append('|')
+            append(current.olderMessagesError).append('|').append(current.chatFeedbackSupported).append('|')
+            append(current.feedbackSyncEpoch).append('|').append(current.messageFeedback.hashCode()).append('|')
+            append(current.choiceStates.hashCode()).append('|')
             append(rendered.size).append('|')
             val prefixCount = if (canTailPatch) rendered.size - 1 else rendered.size
             for (i in 0 until prefixCount) {

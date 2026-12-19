@@ -113,8 +113,10 @@ import com.momoagent.android.data.AgentAttachment
 import com.momoagent.android.data.AgentControl
 import com.momoagent.android.data.AgentLink
 import com.momoagent.android.data.AgentRun
+import com.momoagent.android.data.ChoiceRespondBody
 import com.momoagent.android.data.ContextMemory
 import com.momoagent.android.data.ConversationWork
+import com.momoagent.android.data.normalizeMessageReaction
 import com.momoagent.android.data.parseAgentLink
 import com.momoagent.android.remote.AudioUploadState
 import com.momoagent.android.remote.ConnectionState
@@ -177,6 +179,10 @@ fun ChatScreen(
         state.streaming,
         state.streamingTools,
         state.messageStates,
+        state.messageFeedback,
+        state.feedbackSyncEpoch,
+        state.choiceStates,
+        state.chatFeedbackSupported,
         state.loading,
         state.hasOlderMessages,
         state.loadingOlderMessages,
@@ -428,14 +434,6 @@ fun ChatScreen(
                         store.markVisibleMessagesRead(ids)
                     }
                 }
-                "loadOlder" -> store.loadOlderMessages()
-                "quickReply" -> {
-                    val session = value.optString("sessionID")
-                    val text = value.optString("text")
-                    if ((session.isEmpty() || session == store.connection.assistantID) && text.isNotBlank()) {
-                        store.sendQuickReply(text)
-                    }
-                }
                 "link" -> value.optString("value").takeIf { it.isNotBlank() }?.let(::openAgentLink)
                 "copy" -> value.optString("value").takeIf { it.isNotBlank() }?.let { copyText(context, it) }
                 "retryMessage" -> {
@@ -446,6 +444,71 @@ fun ChatScreen(
                         } else {
                             store.retry(turnID)
                         }
+                    }
+                }
+                "loadOlder" -> {
+                    val sid = value.optString("sessionID")
+                    if (sid.isBlank() || sid == store.connection.assistantID) {
+                        store.loadOlderMessages()
+                    }
+                }
+                "quickReply" -> {
+                    val sid = value.optString("sessionID")
+                    val text = value.optString("text").trim()
+                    if (text.isNotEmpty() && text.toByteArray(Charsets.UTF_8).size <= 16_384 && (sid.isBlank() || sid == store.connection.assistantID)) {
+                        store.sendQuickReply(text)
+                    }
+                }
+                "messageFeedback" -> {
+                    val sid = value.optString("sessionID")
+                    val messageID = value.optString("messageID")
+                    if (sid == store.connection.assistantID &&
+                        messageID.isNotEmpty() &&
+                        store.state.value.messages.any { it.id == messageID && it.role == "assistant" }
+                    ) {
+                        val rawReaction = if (value.isNull("reaction")) null else value.optString("reaction").trim().takeIf { it.isNotEmpty() }
+                        if (rawReaction == null) {
+                            store.setMessageFeedback(messageID, null)
+                        } else {
+                            normalizeMessageReaction(rawReaction)?.let { store.setMessageFeedback(messageID, it) }
+                        }
+                    }
+                }
+                "choiceDecision" -> {
+                    val sid = value.optString("sessionID")
+                    val messageID = value.optString("messageID")
+                    val cardKey = value.optString("cardKey")
+                    val disposition = value.optString("disposition")
+                    if (sid == store.connection.assistantID &&
+                        messageID.isNotEmpty() &&
+                        cardKey.isNotEmpty() &&
+                        disposition in setOf("proceed", "decline", "defer") &&
+                        store.state.value.messages.any { it.id == messageID && it.role == "assistant" }
+                    ) {
+                        fun stringList(key: String): List<String> {
+                            val arr = value.optJSONArray(key) ?: return emptyList()
+                            return (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { it.isNotEmpty() } }
+                        }
+                        val operationID = UUID.randomUUID().toString().lowercase()
+                        store.respondToChoice(
+                            ChoiceRespondBody(
+                                operationID = operationID,
+                                messageID = messageID,
+                                cardKey = cardKey,
+                                cardID = value.optString("cardID"),
+                                cardKind = value.optString("cardKind", "choice"),
+                                cardTopic = value.optString("cardTopic"),
+                                cardTitle = value.optString("cardTitle"),
+                                disposition = disposition,
+                                selectedOptionIDs = stringList("selectedOptionIDs"),
+                                selectedLabels = stringList("selectedLabels"),
+                                unselectedLabels = stringList("unselectedLabels"),
+                                replyText = value.optString("replyText"),
+                                reason = value.optString("reason"),
+                                sendReply = value.optBoolean("sendReply", disposition == "proceed"),
+                                updateReason = value.optBoolean("updateReason", false),
+                            ),
+                        )
                     }
                 }
                 "attachment" -> {
@@ -1414,6 +1477,7 @@ private fun taskHintLabel(hint: TaskHint): String = stringResource(
     when (hint) {
         TaskHint.WaitingForComputer -> R.string.task_hint_waiting_computer
         TaskHint.WaitingForConfirmation -> R.string.task_hint_waiting_confirm
+        TaskHint.WaitingExternal -> R.string.task_hint_waiting_external
         TaskHint.Queued -> R.string.task_hint_queued
         TaskHint.Finalizing -> R.string.task_hint_finalizing
         TaskHint.NeedsReview -> R.string.task_hint_needs_review

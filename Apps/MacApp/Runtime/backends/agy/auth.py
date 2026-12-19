@@ -201,6 +201,7 @@ def parse_agy_usage_json(raw_stdout: str, *, fetched_at: float | None = None) ->
 
     snapshot = QuotaSnapshot(
         provider="agy",
+        provider_label="Antigravity",
         buckets=tuple(buckets),
         summary=summary,
         exhausted=exhausted,
@@ -356,7 +357,12 @@ class AgyAuthProvider:
             client = (
                 self._client_factory(binary=cli, cwd=work_dir, on_stderr_line=_on_stderr)
                 if self._client_factory is not None
-                else AgyAcpClient(binary=cli, cwd=work_dir, on_stderr_line=_on_stderr)
+                else AgyAcpClient(
+                    binary=cli,
+                    cwd=work_dir,
+                    on_stderr_line=_on_stderr,
+                    dangerously_skip_permissions=False,
+                )
             )
             previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
 
@@ -450,7 +456,7 @@ class AgyAuthProvider:
             client = (
                 self._client_factory(binary=cli, cwd=work_dir)
                 if self._client_factory is not None
-                else AgyAcpClient(binary=cli, cwd=work_dir)
+                else AgyAcpClient(binary=cli, cwd=work_dir, dangerously_skip_permissions=False)
             )
             previous = signal.getsignal(signal.SIGTERM) if threading.current_thread() is threading.main_thread() else None
 

@@ -23,6 +23,22 @@ class ConnectionRoutesTest {
     }
 
     @Test
+    fun defaultPortsShareAnOriginAndRouteIdentityWithoutWeakeningPins() {
+        for ((base, port) in listOf("https://mac.example.com" to 443, "http://localhost" to 80)) {
+            val implicit = ConnectionRoute.from(base, "$base:$port/context")!!
+            val explicit = ConnectionRoute.from("$base:$port", "$base/context")!!
+            assertEquals(implicit.id, explicit.id)
+            assertNull(ConnectionRoute.from(base, "$base:8767/context"))
+            assertNull(ConnectionRoute.from("$base:65536"))
+        }
+        val pin = "b".repeat(64)
+        val paired = ConnectionRoute.from("https://mac.local:443", network = "lan", tlsSHA256 = pin)!!
+        val catalog = ConnectionRouteCatalog(paired, emptyList())
+        catalog.learn(listOf(ReportedDirectEndpoint("https://mac.local")), null)
+        assertEquals(pin, catalog.routes.single().tlsSHA256)
+    }
+
+    @Test
     fun everyRouteRequiresSameOriginAndPlainContextPath() {
         val routes = listOf(
             ConnectionRoute.from("https://192.168.1.42:8767", network = "lan", tlsSHA256 = "b".repeat(64))!!,

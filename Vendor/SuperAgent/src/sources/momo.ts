@@ -103,6 +103,7 @@ export function momoTrigger(event: MomoBridgeEvent, bridgeUrl: string): Trigger 
   }
   return {
     id: momoTriggerId(event.id),
+    ...(event.stream === 'chat' && event.parent_id ? { parentTriggerId: momoTriggerId(event.parent_id) } : {}),
     source: SOURCE,
     threads: [thread],
     actor: { source: SOURCE, id: event.actor_id },
@@ -136,6 +137,8 @@ export async function sendMomo(host: Pick<SourceContext, 'commands'>, message: O
       kind: message.kind,
       ticket_id: message.ticketId ?? null,
       attention_id: message.attentionId,
+      result_outcome: message.resultOutcome,
+      intermediate: message.intermediate,
       text: message.text,
       channel: message.channel,
     }),

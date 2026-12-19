@@ -163,6 +163,7 @@ const stateView = (): StateView => ({
   // The panel does not read health; the service script does.
   health: {},
   orchestratorError: null,
+  masterSession: null,
 })
 const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890',
@@ -339,6 +340,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
+  } },
+  'POST tickets/:id/close': { body: true, answer: ({ params }) => {
+    if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
+    server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
+    return { closed: true }
   } },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }

@@ -268,7 +268,7 @@ class ApplePIMTests(unittest.IsolatedAsyncioTestCase):
                     "superagent_gateway.dsh_api_request",
                     side_effect=lambda port, method, path, payload=None, timeout=8.0: (recovery_calls.append((path, payload["recover"])) or {"outcome": "retried" if payload["recover"] else "failed"}),
                 ):
-                    gateway._recover_interrupted_tickets(
+                    await gateway._recover_interrupted_tickets(
                         {"paused": False},
                         [
                             {
@@ -319,6 +319,7 @@ class ApplePIMTests(unittest.IsolatedAsyncioTestCase):
                 atts = collect_deliverable_attachments(
                     f"完整文件见 `{report_path}`。",
                     allowed_roots=[data / "workspace"],
+                    extra_dirs=[ticket_dir],
                     source_key="space-test",
                 )
                 self.assertIsNotNone(atts)
@@ -361,6 +362,51 @@ class ApplePIMTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([a["name"] for a in bubble["attachments"]], ["架构对比卡片.html"])
             finally:
                 await client.close()
+
+    async def test_fallback_jxa_timeout_returns_clean_400_without_leaking_script_and_preserves_write_unknown(self) -> None:
+        import subprocess
+        import apple_pim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(data, 19841)
+            gateway = SuperAgentGateway(
+                data,
+                conn,
+                python_executable=Path(sys.executable),
+                base_env={},
+                manage_dsh=False,
+            )
+
+            async def _noop_briefings() -> None:
+                return None
+
+            gateway._morning_briefings = _noop_briefings  # type: ignore[method-assign]
+            jxa_timeout = subprocess.TimeoutExpired(
+                cmd=["/usr/bin/osascript", "-l", "JavaScript", "-e", apple_pim._FALLBACK_JXA_SCRIPT],
+                timeout=20,
+            )
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                bridge = {"X-MoMo-Bridge": gateway.bridge_secret}
+                with mock.patch("apple_pim.subprocess.run", side_effect=jxa_timeout):
+                    read_resp = await client.post(
+                        "/momo/internal/superagent/pim",
+                        headers=bridge,
+                        json={"op": "search_notes", "args": {"query": "合同"}},
+                    )
+                    self.assertEqual(read_resp.status, 400)
+                    read_body = await read_resp.json()
+                    self.assertIn("timed out", read_body.get("error", "").lower())
+                    self.assertNotIn("ObjC.import", read_body.get("error", ""))
+
+                    write_resp = await client.post(
+                        "/momo/internal/superagent/pim",
+                        headers=bridge,
+                        json={"op": "create_note", "args": {"title": "测试", "body": "正文"}},
+                    )
+                    self.assertEqual(write_resp.status, 200)
+                    write_body = await write_resp.json()
+                    self.assertEqual(write_body.get("state"), "outcome_unknown")
 
 
 if __name__ == "__main__":

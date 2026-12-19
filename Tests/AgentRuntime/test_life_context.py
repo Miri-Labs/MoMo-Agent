@@ -16,7 +16,6 @@ for extra in (
     ROOT / "Apps/MacApp/Runtime",
     ROOT / "Apps/MacApp/Context",
     ROOT / "Apps/MacApp/Access",
-    ROOT / "Vendor/HermesAgent",
 ):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
@@ -328,7 +327,7 @@ class HolisticLifeContextTests(unittest.TestCase):
         }
         with patch.object(gen, "resolve", return_value=fake_llm), patch.object(
             gen, "client", return_value=_FakeClient()
-        ), patch("agent.auxiliary_client._CodexCompletionsAdapter", _FakeAdapter):
+        ), patch("codex_transport.CodexCompletionsAdapter", _FakeAdapter):
             out = gen.prepare(evidence)
 
         self.assertIn("猫咪“皮皮”", out)
@@ -344,11 +343,29 @@ class HolisticLifeContextTests(unittest.TestCase):
         # When interest_reading.sqlite does not exist yet, situational context stays clean and does not create it.
         store = ContextStore(self.data / "context")
         try:
+            # Seed the user's device timezone so logical_today_day resolves Asia/Shanghai
+            # deterministically even when tests run on a UTC host (e.g. Linux CI).
+            sync_phone_source(
+                store,
+                {
+                    "device_id": str(uuid.uuid4()),
+                    "kind": "calendar",
+                    "revision": 1,
+                    "state": "enabled",
+                    "observed_at": self.now_ts - 60,
+                    "window_start": self.now_ts - 3600,
+                    "window_end": self.now_ts + 3600,
+                    "timezone": "Asia/Shanghai",
+                    "records": [],
+                },
+            )
             sit_empty = read_situational_context(store, data_dir=self.data, now=self.now_ts)
             self.assertEqual(sit_empty["schedule"]["today_todos"], [])
             self.assertFalse((self.data / "runtime/interest_reading.sqlite").exists())
 
-            # Seed today's work todo + a 5-day aging carried-over life todo + a completed todo (excluded from open snapshot)
+            # Seed today's work todo + a 5-day carried-over life todo + a completed todo (excluded from open snapshot)
+            # + yesterday's open auto todo + a 4-day-old open auto todo (all roll over indefinitely without collapsing)
+            # + yesterday's open auto todo whose title was already dismissed today (must not resurrect).
             ir_store = ir.InterestReadingStore(self.data)
             work_res = ir_store.create_today_todo(
                 "2026-11-17",
@@ -359,6 +376,26 @@ class HolisticLifeContextTests(unittest.TestCase):
                 now=self.now_ts - 600,
             )
             aging = ir_store.add_manual_todo("2026-11-12", "life", "预约宠物年度体检", now=self.now_ts - 5 * 86400)
+            yest_autos = ir_store.save_auto_todos(
+                "2026-11-16",
+                [
+                    {"category": "work", "title": "跟进客户账单地址确认", "due": "今天", "source": "飞书"},
+                    {"category": "work", "title": "已删的昨日重复建议", "source": "飞书"},
+                ],
+                now=self.now_ts - 86400,
+            )
+            yest_auto = next(x for x in yest_autos if x["title"] == "跟进客户账单地址确认")
+            older_auto = ir_store.save_auto_todos(
+                "2026-11-13",
+                [{"category": "work", "title": "超过三天的历史自动建议", "source": "飞书"}],
+                now=self.now_ts - 4 * 86400,
+            )[0]
+            today_dismissed = ir_store.save_auto_todos(
+                "2026-11-17",
+                [{"category": "work", "title": "已删的昨日重复建议", "source": "飞书"}],
+                now=self.now_ts - 700,
+            )[0]
+            ir_store.dismiss_todo("2026-11-17", today_dismissed["id"], now=self.now_ts - 650)
             done_res = ir_store.create_today_todo("2026-11-17", category="life", title="已买猫粮", now=self.now_ts - 1200)
             ir_store.toggle_todo("2026-11-17", done_res["item"]["id"], True, now=self.now_ts - 900)
 
@@ -367,8 +404,16 @@ class HolisticLifeContextTests(unittest.TestCase):
             by_id = {td["id"]: td for td in open_todos}
             self.assertIn(work_res["item"]["id"], by_id)
             self.assertIn(aging["id"], by_id)
+            self.assertIn(yest_auto["id"], by_id)
+            self.assertIn(older_auto["id"], by_id)
+            self.assertEqual(by_id[yest_auto["id"]]["carried_days"], 1)
+            self.assertEqual(by_id[yest_auto["id"]]["due"], "")
+            self.assertFalse(by_id[yest_auto["id"]]["is_aging_backlog"])
+            self.assertEqual(by_id[older_auto["id"]]["carried_days"], 4)
+            self.assertFalse(by_id[older_auto["id"]]["is_aging_backlog"])
+            self.assertNotIn("已删的昨日重复建议", [td["title"] for td in open_todos])
             self.assertNotIn(done_res["item"]["id"], by_id)
-            self.assertTrue(by_id[aging["id"]]["is_aging_backlog"])
+            self.assertFalse(by_id[aging["id"]]["is_aging_backlog"])
             self.assertEqual(by_id[aging["id"]]["carried_days"], 5)
 
             pack = life_context.build_life_context_pack(
@@ -380,7 +425,10 @@ class HolisticLifeContextTests(unittest.TestCase):
                 now=self.now_ts,
             )
             digest_todos = pack["ambient_situation"]["today_todos"]
-            self.assertEqual([t["title"] for t in digest_todos], ["对齐发布窗口", "预约宠物年度体检"])
+            self.assertEqual(
+                [t["title"] for t in digest_todos],
+                ["对齐发布窗口", "跟进客户账单地址确认", "超过三天的历史自动建议", "预约宠物年度体检"],
+            )
 
             brief = life_pulse.format_pulse_brief(
                 sit,
@@ -391,7 +439,8 @@ class HolisticLifeContextTests(unittest.TestCase):
             self.assertIn("MoMo 今日待办", brief)
             self.assertIn("对齐发布窗口", brief)
             self.assertIn("预约宠物年度体检", brief)
-            self.assertIn("已顺延5天·之前未完成", brief)
+            self.assertIn("已顺延5天", brief)
+            self.assertNotIn("之前未完成", brief)
         finally:
             store.close()
 

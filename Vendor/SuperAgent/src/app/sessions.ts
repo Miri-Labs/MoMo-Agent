@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -15,14 +15,79 @@ import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
-import { RetryHealth, type TurnErrorStatus } from './retry-health.ts'
-import { initializeRoleModel, syncRoleModel } from './role-models.ts'
+import { RetryHealth, type SessionTurnSummary, type TurnErrorStatus } from './retry-health.ts'
+import { activeRoleSelection, initializeRoleModel, installCompactionModelFallback, syncRoleModel } from './role-models.ts'
 import type { RoleModel } from '../policy.ts'
 import { bundledSkills, creatorSkill } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import type { PromptVersion, Prompts } from './prompts.ts'
+import { skillName } from '../skill-name.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+
+/** Only count consecutive, completed observations within the same turn. */
+export function momoWorkLimit(events: readonly SessionEvent[], inferred: boolean): string | undefined {
+  let previous: string | undefined
+  let result: SessionEvent<'tool/result'>['data']['message'] | undefined
+  let repeats = 0
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!
+    if (event.type === 'turn/start') break
+    if (event.type === 'user/message' && !['runtime-context', 'skill-catalog'].includes(event.data.source.kind)) break
+    if (event.type === 'tool/result') {
+      if (result) break // A parallel batch is not a sequence of retries.
+      result = event.data.message
+    }
+    if (event.type !== 'tool/call') continue
+    const call = event.data
+    if (!result || result.toolCallId !== call.callId) break
+    const connector = call.name === 'bash'
+    if (connector) {
+      let command: unknown
+      try { command = JSON.parse(call.arguments)?.command } catch { break }
+      if (typeof command !== 'string' || !/^\s*"?\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors(?:\s+--action(?:=|\s+)status)?(?:\s+2>&1)?\s*$/.test(command)) break
+    } else if (!inferred || !['read', 'glob', 'grep', 'search_memory', 'read_recording', 'search_recordings', 'read_memory_evidence'].includes(call.name)) {
+      break
+    }
+    const key = JSON.stringify([call.name, call.arguments, result.content])
+    if (previous !== undefined && previous !== key) break
+    if (++repeats >= 3) return connector
+      ? '连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。'
+      : '主动任务连续三次读取相同内容，已停止重复查询。'
+    previous = key
+    result = undefined
+  }
+}
+
+/** Privacy-safe structural header for one recent main-Session event exposed to diagnostics telemetry. */
+export interface MasterSessionEventHeader {
+  seq: number
+  at?: string
+  type: string
+  kind?: string
+  code?: string
+  status?: number
+  provider?: string
+  retry?: number
+  inputTokens?: number
+  outputTokens?: number
+  toolCalls?: number
+}
+
+/** Privacy-safe runtime health summary of the main Orchestrator session (contains zero user/assistant text). */
+export interface MasterSessionTelemetry {
+  sessionId: string
+  status: 'idle' | 'running' | 'unloaded'
+  inboxPending: number
+  eventCount: number | null
+  sizeBytes: number | null
+  estimatedTokens: number | null
+  contextWindow: number | null
+  lastTurnEndReason: string | null
+  consecutiveMaxTokensTurns: number
+  compactionFailures: number
+  recentEvents: MasterSessionEventHeader[]
+}
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -37,6 +102,12 @@ export interface SessionsHost {
   readonly stateDir?: string
   readonly lifetime: AbortSignal
   closing(): boolean
+  /** Optional dynamic active-sessions board rendered at the tail of the main Session context. */
+  sessionBoard?: () => string
+  /** Optional hook notified whenever the main Session closes a turn (`completed`, `max-tokens`, `error`, etc.). */
+  onMasterTurnEnd?: (sessionId: string, reasonKind: string) => void
+  /** Optional hook notified when orchestrator context-cap compaction fails. */
+  onMasterCompactionFailure?: (consecutiveFailures: number, nearWindowLimit: boolean) => void
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
@@ -151,6 +222,54 @@ interface ContextCapGuardState {
   retryAtTokens: number | null
   backoffUntilStep: number
   consecutiveFailures: number
+  lastTokens?: number
+  lastContextWindow?: number
+}
+
+const TELEMETRY_SAFE_EVENT_TYPES = new Set([
+  'turn/start',
+  'turn/end',
+  'llm/retry',
+  'compaction/start',
+  'compaction/end',
+  'assistant/message',
+  'model/selection',
+])
+
+function sanitizeTelemetryEvent(event: SessionEvent): MasterSessionEventHeader | undefined {
+  const raw = event as unknown as { seq?: unknown; time?: unknown; type?: unknown; data?: Record<string, unknown> }
+  const type = typeof raw.type === 'string' ? raw.type : ''
+  if (!TELEMETRY_SAFE_EVENT_TYPES.has(type)) return undefined
+  const seq = typeof raw.seq === 'number' && Number.isSafeInteger(raw.seq) ? raw.seq : -1
+  const at = typeof raw.time === 'number' && Number.isFinite(raw.time) ? new Date(raw.time).toISOString() : undefined
+  const data = raw.data && typeof raw.data === 'object' ? raw.data : {}
+  const header: MasterSessionEventHeader = { seq, ...(at ? { at } : {}), type }
+  if (type === 'turn/end') {
+    const reason = data.reason && typeof data.reason === 'object' ? data.reason as Record<string, unknown> : undefined
+    if (typeof reason?.kind === 'string') header.kind = reason.kind.slice(0, 40)
+    const err = reason?.error && typeof reason.error === 'object' ? reason.error as Record<string, unknown> : undefined
+    if (typeof err?.code === 'string') header.code = err.code.slice(0, 64)
+    if (typeof err?.status === 'number' && Number.isInteger(err.status)) header.status = err.status
+  } else if (type === 'llm/retry') {
+    if (typeof data.provider === 'string') header.provider = data.provider.slice(0, 64)
+    if (typeof data.retry === 'number' && Number.isInteger(data.retry)) header.retry = data.retry
+    const failure = data.failure && typeof data.failure === 'object' ? data.failure as Record<string, unknown> : undefined
+    if (typeof failure?.code === 'string') header.code = failure.code.slice(0, 64)
+    if (typeof failure?.status === 'number' && Number.isInteger(failure.status)) header.status = failure.status
+  } else if (type === 'compaction/end') {
+    if (typeof data.status === 'string') header.kind = data.status.slice(0, 40)
+  } else if (type === 'assistant/message') {
+    const usage = data.usage && typeof data.usage === 'object' ? data.usage as Record<string, unknown> : undefined
+    if (typeof usage?.input === 'number' && Number.isFinite(usage.input)) header.inputTokens = Math.round(usage.input)
+    if (typeof usage?.output === 'number' && Number.isFinite(usage.output)) header.outputTokens = Math.round(usage.output)
+    const msg = data.message && typeof data.message === 'object' ? data.message as { content?: unknown } : undefined
+    if (Array.isArray(msg?.content)) {
+      header.toolCalls = msg.content.filter(b => b && typeof b === 'object' && (b as { type?: unknown }).type === 'tool-call').length
+    }
+  } else if (type === 'model/selection') {
+    if (typeof data.provider === 'string') header.provider = data.provider.slice(0, 64)
+  }
+  return header
 }
 
 function clampDensityScale(scale: number): number {
@@ -344,9 +463,25 @@ export function momoMemoryGuidanceBlock(): string {
   return process.env.MOMO_DATA_DIR?.trim() ? MOMO_MEMORY_STATIC_GUIDANCE : ''
 }
 
+const LEARNINGS_HOT_STOP_HEADINGS = ['## 历史归档', '## 观察池', '## Archive', '## Archived', '## Observing']
+
+function extractHotLearnings(raw: string, maxChars = 1200): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const kept: string[] = []
+  for (const line of trimmed.split('\n')) {
+    const s = line.trim()
+    if (LEARNINGS_HOT_STOP_HEADINGS.some(h => s.startsWith(h))) break
+    kept.push(line)
+  }
+  const active = kept.join('\n').trim()
+  if (!active) return ''
+  return active.length <= maxChars ? active : `${active.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`
+}
+
 /**
  * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
- * Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, optional worker `BRIEFING.md`) and
+ * Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, `LEARNINGS.md` active section, optional worker `BRIEFING.md`) and
  * the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
  * `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
  * note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
@@ -354,7 +489,11 @@ export function momoMemoryGuidanceBlock(): string {
 export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {}): string {
   const dataDir = process.env.MOMO_DATA_DIR?.trim()
   if (!dataDir) return ''
-  const memDir = existsSync(join(dataDir, 'memories')) ? join(dataDir, 'memories') : join(dataDir, 'hermes/memories')
+  const memDir = existsSync(join(dataDir, 'memories'))
+    ? join(dataDir, 'memories')
+    : existsSync(join(dataDir, 'profile/memories'))
+      ? join(dataDir, 'profile/memories')
+      : join(dataDir, 'hermes/memories')
   if (!existsSync(memDir)) return ''
   const readMd = (rel: string, maxChars = 3600): string => {
     try {
@@ -367,8 +506,10 @@ export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {
   if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`)
   const memMd = readMd('MEMORY.md', 4000)
   if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`)
-  const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 1800)
+  const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 5000)
   if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`)
+  const learningsMd = extractHotLearnings(readMd('LEARNINGS.md', 8000), 1200)
+  if (learningsMd) sections.push(`### LEARNINGS.md (已验证的偏好、纠偏与高频工作流规则)\n${learningsMd}`)
   if (options.includeBriefing) {
     const briefingMd = readMd('BRIEFING.md', 2400)
     if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`)
@@ -387,7 +528,7 @@ export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {
         if (entry.isDirectory()) {
           collectVaultMd(relPath, depth + 1)
         } else if (entry.isFile() && entry.name.endsWith('.md')) {
-          if (!relDir && ['MEMORY.MD', 'USER.MD', 'BRIEFING.MD', 'PROACTIVE_PREFERENCES.MD'].includes(entry.name.toUpperCase())) continue
+          if (!relDir && ['MEMORY.MD', 'USER.MD', 'BRIEFING.MD', 'PROACTIVE_PREFERENCES.MD', 'LEARNINGS.MD'].includes(entry.name.toUpperCase())) continue
           let mtimeMs = 0
           try { mtimeMs = statSync(join(absDir, entry.name)).mtimeMs } catch {}
           vaultCandidates.push({ relPath, name: entry.name, mtimeMs })
@@ -422,6 +563,9 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
   return undefined
 }
 
+/** Internal signal thrown when main-Session rotation completes before an async delivery mutates the old inbox. */
+class MasterRotatedError extends Error {}
+
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -433,14 +577,19 @@ export class Sessions {
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
+  private pendingMasterId?: string
+  private masterDeliveries = 0
+  private masterCompactionFailures = 0
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    host.effects.handle('relay', ({ text }, requestId) => this.promptMaster(requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
+  /** True while an async delivery to the main Session is in flight (blocks rotation until drained). */
+  hasInFlightMasterDelivery(): boolean { return this.masterDeliveries > 0 }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
@@ -454,6 +603,11 @@ export class Sessions {
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
+      if (agent.id === this.host.masterId && event.type === 'turn/end') {
+        const reason = (event.data as { reason?: { kind?: unknown } } | undefined)?.reason
+        const kind = typeof reason?.kind === 'string' ? reason.kind.trim() : ''
+        if (kind) this.host.onMasterTurnEnd?.(agent.id, kind)
+      }
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -471,6 +625,32 @@ export class Sessions {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
+    installCompactionModelFallback(ctx, sessionId => this.compactionFallbackTarget(sessionId))
+  }
+  private compactionFallbackTarget(sessionId: string | undefined): { provider: string; model: string } | undefined {
+    if (sessionId) {
+      const agent = this.ctx.agents.get(sessionId as SessionId)
+      const override = agent ? activeRoleSelection(agent) : undefined
+      if (override) return { provider: override.provider, model: override.model }
+      const role = sessionId === this.host.masterId ? 'orchestrator'
+        : (ticketOfSession(sessionId) !== undefined || isMemorySession(sessionId)) ? 'worker' : undefined
+      const roleModel = role ? this.effectiveRoleModel(role) : null
+      if (roleModel) return { provider: roleModel.provider, model: roleModel.model }
+      if (agent) {
+        const events = agent.session.snapshotEvents()
+        for (let i = events.length - 1; i >= 0; i--) {
+          const event = events[i]!
+          if (event.type === 'model/selection' && event.data && typeof event.data === 'object') {
+            const sel = event.data as { provider?: string; model?: string }
+            if (sel.provider && sel.model) return { provider: sel.provider, model: sel.model }
+          }
+        }
+      }
+    }
+    const momoProvider = process.env.MOMO_LLM_PROVIDER?.trim()
+    const momoModel = process.env.MOMO_LLM_MODEL?.trim()
+    if (momoProvider && momoModel) return { provider: momoProvider, model: momoModel }
+    return undefined
   }
   private workerPreset(ticketId: string | undefined): string {
     const ticket = ticketId ? this.host.store.tickets.get(ticketId) : undefined
@@ -505,20 +685,25 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
-    let result = await ctx.sessionController.resolveAgent(id as SessionId)
-    if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET })
-      result = await ctx.sessionController.resolveAgent(id as SessionId)
+    if (role === 'orchestrator') this.pendingMasterId = id
+    try {
+      let result = await ctx.sessionController.resolveAgent(id as SessionId)
+      if ('error' in result && result.error.code === 'session/not-found') {
+        const workspace = await ctx.workspaceRegistry.create(cwd)
+        // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
+        await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+          agentPreset: role === 'worker' ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET })
+        result = await ctx.sessionController.resolveAgent(id as SessionId)
+      }
+      if ('error' in result) throw result.error
+      await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role))
+      await this.decorate(result.agent)
+      ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+      await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+      return result.agent
+    } finally {
+      if (this.pendingMasterId === id) this.pendingMasterId = undefined
     }
-    if ('error' in result) throw result.error
-    await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role))
-    await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
-    return result.agent
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
@@ -537,6 +722,30 @@ export class Sessions {
     }
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
+  /**
+   * Deliver a message to the current main Orchestrator session, synchronized against live session rotation:
+   * if `masterId` changes while agent resolution or history loading awaits, retries automatically against the new master.
+   */
+  async promptMaster(requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }): Promise<void> {
+    this.masterDeliveries++
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const targetId = this.host.masterId
+        try {
+          await this.prompt(targetId, requestId, text, mode, () => {
+            if (targetId !== this.host.masterId) throw new MasterRotatedError('Main session rotated before delivery')
+          })
+          return
+        } catch (error) {
+          if (error instanceof MasterRotatedError && !this.host.closing()) continue
+          throw error
+        }
+      }
+      throw new Error('Main session delivery exceeded rotation retry attempts')
+    } finally {
+      this.masterDeliveries--
+    }
+  }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
@@ -548,13 +757,32 @@ export class Sessions {
     await this.host.effects.idle('notice')
     return this.host.effects.pending('notice', name) ? 'pending' : 'injected'
   }
-  /** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
+  /** Injects a notice into the current main Session without waking it; retries on concurrent rotation; no-op if absent. */
   private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
-    const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
-    if ('error' in resolved) return
-    // Deduplicate by notice name and payload hash so retries are idempotent while updated payloads still deliver.
-    const text = JSON.stringify(value)
-    await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
+    this.masterDeliveries++
+    try {
+      const text = JSON.stringify(value)
+      const requestId = `notice:${name}:${key(text)}`
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const targetId = this.host.masterId
+        const resolved = await this.ctx.sessionController.resolveAgent(targetId as SessionId)
+        if ('error' in resolved) {
+          if (targetId !== this.host.masterId && !this.host.closing()) continue
+          return
+        }
+        try {
+          await this.agentDelivery.send(resolved.agent, requestId, text, { inject: summary }, this.host.lifetime, () => {
+            if (targetId !== this.host.masterId) throw new MasterRotatedError('Main session rotated before notice injection')
+          })
+          return
+        } catch (error) {
+          if (error instanceof MasterRotatedError && !this.host.closing()) continue
+          throw error
+        }
+      }
+    } finally {
+      this.masterDeliveries--
+    }
   }
   /** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether the main Session still has a pending `'prompts'` notice. */
   status() {
@@ -594,6 +822,118 @@ export class Sessions {
   /** Returns `sessionId`'s latest terminal `turn/end` error when its last closed turn ended with an error, or `undefined` otherwise. */
   turnError(sessionId: string | undefined): TurnErrorStatus | undefined {
     return sessionId ? this.retryHealth.turnError(sessionId) : undefined
+  }
+  /** Returns `sessionId`'s latest terminal turn reason and consecutive `max-tokens` streak. */
+  turnSummary(sessionId: string | undefined): SessionTurnSummary {
+    return sessionId ? this.retryHealth.turnSummary(sessionId) : { consecutiveMaxTokensTurns: 0 }
+  }
+  /** Resets tracked master-session compaction failure counters after a rotation. */
+  resetMasterHealth(): void {
+    this.masterCompactionFailures = 0
+  }
+  /** Returns privacy-safe runtime telemetry for the main Orchestrator session (zero message contents). */
+  masterTelemetry(sessionId: string, stat?: { sizeBytes?: number; eventCount?: number }): MasterSessionTelemetry {
+    const agent = this.ctx.agents.get(sessionId as SessionId)
+    const inbox = (agent as unknown as { inbox?: { nextTurn?: readonly unknown[]; nextStep?: readonly unknown[] } } | undefined)?.inbox
+    const inboxPending = (inbox?.nextTurn?.length ?? 0) + (inbox?.nextStep?.length ?? 0)
+    const summary = this.retryHealth.turnSummary(sessionId)
+    let eventCount: number | null = stat?.eventCount ?? null
+    let estimatedTokens: number | null = null
+    let contextWindow: number | null = null
+    let recentEvents: MasterSessionEventHeader[] = []
+    if (agent) {
+      const events = agent.session.snapshotEvents()
+      eventCount = Math.max(eventCount ?? 0, events.length)
+      recentEvents = events
+        .map(sanitizeTelemetryEvent)
+        .filter((item): item is MasterSessionEventHeader => item !== undefined)
+        .slice(-12)
+      const requestContext = (
+        agent.session as { requestContext?: () => { contextWindow?: number } | undefined }
+      ).requestContext?.()
+      if (typeof requestContext?.contextWindow === 'number' && Number.isFinite(requestContext.contextWindow)) {
+        contextWindow = requestContext.contextWindow
+      }
+      const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
+      if (meter) {
+        try {
+          const measured = meter.measure(agent.session, agent.session.requestHeader())
+          if (typeof measured.totalTokens === 'number' && Number.isFinite(measured.totalTokens)) {
+            estimatedTokens = Math.round(measured.totalTokens)
+          }
+        } catch { /* Telemetry reads never fail the status route. */ }
+      }
+    }
+    return {
+      sessionId,
+      status: agent ? (agent.status === 'running' ? 'running' : 'idle') : 'unloaded',
+      inboxPending,
+      eventCount,
+      sizeBytes: stat?.sizeBytes ?? null,
+      estimatedTokens,
+      contextWindow,
+      lastTurnEndReason: summary.lastTurnEndReason ?? null,
+      consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
+      compactionFailures: this.masterCompactionFailures,
+      recentEvents,
+    }
+  }
+  /** Evaluates whether the loaded main Session is already saturated or left in a `max-tokens` loop on startup. */
+  async checkMasterContextHealth(sessionId: string): Promise<{
+    saturated: boolean
+    lastTurnEndReason?: string
+    consecutiveMaxTokensTurns: number
+    estimatedTokens?: number
+    contextWindow?: number
+  }> {
+    const summary = this.retryHealth.turnSummary(sessionId)
+    const agent = this.ctx.agents.get(sessionId as SessionId)
+    if (!agent) {
+      return {
+        saturated: false,
+        ...(summary.lastTurnEndReason ? { lastTurnEndReason: summary.lastTurnEndReason } : {}),
+        consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
+      }
+    }
+    const header = agent.session.requestHeader()
+    const selection = activeRoleSelection(agent)
+    const provider = selection?.provider ?? header?.config?.provider
+    const model = selection?.model ?? header?.config?.model
+    const requestContext = (
+      agent.session as { requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined }
+    ).requestContext?.()
+    let contextWindow = provider && model && requestContext?.provider === provider && requestContext?.model === model
+      ? requestContext.contextWindow
+      : undefined
+    if (contextWindow === undefined && provider && model) {
+      const llm = this.ctx.get('llm') as { resolveModelInfo?: (provider: string, model: string) => Promise<{ context?: { contextWindow?: number } }> } | undefined
+      try {
+        contextWindow = (await llm?.resolveModelInfo?.(provider, model))?.context?.contextWindow
+      } catch { /* Ignore model-info lookup failure during startup probe. */ }
+    }
+    let estimatedTokens: number | undefined
+    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
+    if (meter) {
+      try {
+        const measured = meter.measure(agent.session, header)
+        if (typeof measured.totalTokens === 'number' && Number.isFinite(measured.totalTokens)) {
+          estimatedTokens = Math.round(measured.totalTokens)
+        }
+      } catch { /* Ignore metering failure during startup probe. */ }
+    }
+    const saturated = Boolean(
+      typeof contextWindow === 'number'
+      && contextWindow > 0
+      && typeof estimatedTokens === 'number'
+      && estimatedTokens >= Math.floor(contextWindow * 0.85),
+    )
+    return {
+      saturated,
+      ...(summary.lastTurnEndReason ? { lastTurnEndReason: summary.lastTurnEndReason } : {}),
+      consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
+      ...(estimatedTokens !== undefined ? { estimatedTokens } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    }
   }
   private updateModelHealth(): void {
     const retries = this.retryHealth.list()
@@ -640,7 +980,7 @@ export class Sessions {
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
     const host = this.host
-    const master = agent.id === host.masterId
+    const master = agent.id === host.masterId || agent.id === this.pendingMasterId
     const memory = !master && isMemorySession(agent.id)
     const ticket = master || memory ? undefined : this.ticketOf(agent)
     if (!master && !memory && !ticket) { this.limitSubagent(agent); return }
@@ -699,6 +1039,15 @@ export class Sessions {
         required: true,
         text: () => momoMemoryPromptBlock({ includeBriefing: !master }),
       }))
+      if (master && host.sessionBoard) {
+        binding.disposers.push(agent.ctx.systemPrompt.context({
+          name: 'superagent-session-board',
+          order: 310,
+          interpolate: false,
+          required: false,
+          text: () => host.sessionBoard!(),
+        }))
+      }
     } else if (process.env.MOMO_DATA_DIR?.trim()) {
       this.ctx.logger.warn(
         'dsh-superagent cannot inject momo-memory for %s: host systemPrompt.context() is unavailable on this DSH version',
@@ -722,12 +1071,25 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      const parent = scopeParentOf(agent)
+      const masterAllowed = ['skill', 'bash', 'read', 'read_image', 'glob', 'grep', 'job_output', 'job_list', 'job_kill']
+        .filter(name => agent.ctx.tools.get(name, parent))
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))),
         this.installOrchestratorContextCap(agent))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id, creator))
+      if (ticket && host.store.triggers.get(ticket.origin.triggerId)?.source === 'momo') {
+        binding.disposers.push(agent.ctx.on('agent/pre-step', async ({ step, messages }, next) => {
+          if (step > 1 && !messages.length) {
+            const current = host.store.tickets.get(ticket.id)
+            const reason = momoWorkLimit(agent.session.snapshotEvents(), current?.mandate.strength === 'inferred')
+            if (reason) throw new Error(reason)
+          }
+          return next()
+        }))
+      }
     }
   }
   /**
@@ -753,6 +1115,12 @@ export class Sessions {
       } catch (error: unknown) {
         if (!signal.aborted) {
           state.consecutiveFailures += 1
+          this.masterCompactionFailures = state.consecutiveFailures
+          const nearWindowLimit = Boolean(
+            state.lastContextWindow
+            && state.lastTokens !== undefined
+            && state.lastTokens >= Math.floor(state.lastContextWindow * 0.8),
+          )
           const backoffSteps = Math.min(12, ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures)
           state.backoffUntilStep = state.seenSteps + backoffSteps
           this.ctx.logger.warn(
@@ -760,6 +1128,7 @@ export class Sessions {
             String(error),
             backoffSteps,
           )
+          this.host.onMasterCompactionFailure?.(state.consecutiveFailures, nearWindowLimit)
         }
       }
       return decision
@@ -775,14 +1144,13 @@ export class Sessions {
     const provider = modelSelection?.provider ?? header?.config?.provider
     const model = modelSelection?.model ?? header?.config?.model
     if (!provider || !model) return
-    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
-    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
-    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
-    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return
+    const services = this.compactionServices(agent)
+    if (!services) return
+    const { meter, compaction } = services
     const requestContext = (
       agent.session as { requestContext?: () => { provider?: string; model?: string; contextWindow?: number } | undefined }
     ).requestContext?.()
-    let contextWindow = requestContext?.provider === provider && requestContext?.model === model
+    let contextWindow = provider && model && requestContext?.provider === provider && requestContext?.model === model
       ? requestContext.contextWindow
       : undefined
     if (contextWindow === undefined) {
@@ -793,9 +1161,12 @@ export class Sessions {
     if (!limits) return
     const { cap, retainTokens } = limits
     const measurement = meter.measure(agent.session, header)
+    state.lastContextWindow = contextWindow
+    state.lastTokens = measurement.totalTokens
     if (measurement.totalTokens < cap) {
       state.retryAtTokens = null
       state.consecutiveFailures = 0
+      this.masterCompactionFailures = 0
       state.backoffUntilStep = 0
       return
     }
@@ -809,9 +1180,11 @@ export class Sessions {
       && measurement.surfaceDeltaTokens < 0
       ? estimateScaledRealTokens(measurement, densityScale, estTools)
       : measurement.totalTokens
+    state.lastTokens = currentTokens
     if (currentTokens < cap) {
       state.retryAtTokens = null
       state.consecutiveFailures = 0
+      this.masterCompactionFailures = 0
       state.backoffUntilStep = 0
       return
     }
@@ -833,6 +1206,7 @@ export class Sessions {
       state.retryAtTokens = null
     }
     state.consecutiveFailures = 0
+    this.masterCompactionFailures = 0
     state.backoffUntilStep = 0
   }
   /**
@@ -899,7 +1273,7 @@ export class Sessions {
       const bundled = name === 'feishu' || name === 'github' ? bundledSkills[name] : undefined
       const body = version.config.skills[name] ?? ''
       const description = bundled?.description ?? (body.replace(/\s+/g, ' ').slice(0, 120) || 'Custom dsh-superagent operational skill.')
-      disposers.push(scope.skills.register({ name: `${SKILL_PREFIX}${name}`, description, content, source: 'runtime',
+      disposers.push(scope.skills.register({ name: skillName(name), description, content, source: 'runtime',
         ...(bundled ? { resourceBase: { kind: 'directory' as const, path: dirname(bundled.path) } } : {}) }))
     }
     binding.skills = { revision: version.revision, dispose: () => { disposers.forEach(dispose => dispose()) } }
@@ -915,6 +1289,39 @@ export class Sessions {
     const bound = [...revisions.filter(revision => revision !== version.revision), version.revision]
     if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound)
     return version
+  }
+  /** Resolves the token meter and compaction service for `agent`, or undefined when unavailable. */
+  private compactionServices(agent: Agent): { meter: TokenMeterLike; compaction: CompactionLike } | undefined {
+    const meter = this.ctx.get('tokenMeter') as TokenMeterLike | undefined
+    const presets = this.ctx.get('agentPresets') as PresetRegistryLike | undefined
+    const compaction = (presets?.serviceFor?.(agent, 'compaction') ?? this.ctx.get('compaction')) as CompactionLike | undefined
+    if (!meter || !compaction || typeof compaction.compactRegion !== 'function') return undefined
+    return { meter, compaction }
+  }
+  /** Releases prompt/tool/skill registrations for one specific agent (used when rotating the main Session). */
+  releaseAgent(agent: Agent): void { this.release(agent) }
+  /** Runs one immediate balanced compaction pass on the main Orchestrator session when compaction services are available. */
+  async compactMain(signal?: AbortSignal): Promise<{ compacted: boolean; before_tokens?: number; after_tokens?: number; detail: string }> {
+    const agent = this.ctx.agents.get(this.host.masterId as SessionId)
+    if (!agent) return { compacted: false, detail: 'Main orchestrator session is not loaded' }
+    const header = agent.session.requestHeader()
+    const services = this.compactionServices(agent)
+    if (!services) return { compacted: false, detail: 'Compaction service is unavailable on this host' }
+    const { meter, compaction } = services
+    const before = meter.measure(agent.session, header)
+    const sessionView = agent.session as Parameters<typeof selectBalancedCompactionRange>[0]
+    const densityScale = calibrateCompactionDensityScale(sessionView, before, estimateHeaderToolsTokens(header))
+    const retain = Math.max(ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS, Math.floor(ORCHESTRATOR_RETAIN_TOKENS / densityScale))
+    const range = selectBalancedCompactionRange(sessionView, before.nodes, retain)
+    if (!range) return { compacted: false, before_tokens: before.totalTokens, after_tokens: before.totalTokens, detail: 'Nothing compactable outside retained tail' }
+    const result = await compaction.compactRegion(range.start, range.end, agent, signal)
+    const after = meter.measure(agent.session, header)
+    return {
+      compacted: result != null,
+      before_tokens: before.totalTokens,
+      after_tokens: after.totalTokens,
+      detail: result != null ? 'Compacted main orchestrator session' : 'Compaction returned no change',
+    }
   }
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {

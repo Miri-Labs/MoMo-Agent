@@ -35,8 +35,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -125,8 +123,6 @@ fun TodayScreen(
     var showDayMenu by remember { mutableStateOf(false) }
     var showRefreshMenu by remember { mutableStateOf(false) }
     var showAddTodo by rememberSaveable { mutableStateOf(false) }
-    var agingExpanded by rememberSaveable { mutableStateOf(false) }
-
     LaunchedEffect(todayStore) {
         todayStore.refresh(force = false)
     }
@@ -445,8 +441,6 @@ fun TodayScreen(
                                     editable = pageIsToday,
                                     generating = pageEdition?.todosGenerating == true || state.refreshingTodos,
                                     hasDeferredSync = state.hasDeferredSync,
-                                    agingExpanded = agingExpanded,
-                                    onToggleAging = { agingExpanded = !agingExpanded },
                                     onFlushOutbox = { todayStore.flushOutboxAsync() },
                                     onRefresh = { todayStore.refreshTodos() },
                                     onAdd = { showAddTodo = true },
@@ -455,7 +449,6 @@ fun TodayScreen(
                                         todayStore.delegateTodo(item)
                                         onDispatchTodo(item)
                                     },
-                                    onRenew = { todayStore.renewTodo(it) },
                                     onDismiss = { todayStore.dismissTodo(it) },
                                 )
                             }
@@ -601,29 +594,23 @@ private fun TodayTodosSection(
     editable: Boolean,
     generating: Boolean,
     hasDeferredSync: Boolean,
-    agingExpanded: Boolean,
-    onToggleAging: () -> Unit,
     onFlushOutbox: () -> Unit,
     onRefresh: () -> Unit,
     onAdd: () -> Unit,
     onToggle: (TodayTodoItem) -> Unit,
     onDelegate: (TodayTodoItem) -> Unit,
-    onRenew: (TodayTodoItem) -> Unit,
     onDismiss: (TodayTodoItem) -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
-    val active = todos.filterNot { it.isAgingBacklog }
-    val aging = todos.filter { it.isAgingBacklog }
-    val work = active.filter { it.category != "life" }
-    val life = active.filter { it.category == "life" }
-    val completedCount = active.count { it.completed }
+    val (life, work) = todos.partition { it.category == "life" }
+    val completedCount = todos.count { it.completed }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.today_section_todos), style = MoMoType.section, color = palette.muted)
             Spacer(Modifier.width(8.dp))
-            if (active.isNotEmpty()) {
-                Text("$completedCount / ${active.size}", style = MoMoType.caption, color = palette.muted)
+            if (todos.isNotEmpty()) {
+                Text("$completedCount / ${todos.size}", style = MoMoType.caption, color = palette.muted)
             }
             if (hasDeferredSync) {
                 Spacer(Modifier.width(8.dp))
@@ -669,7 +656,7 @@ private fun TodayTodosSection(
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.muted)
                 Text(stringResource(R.string.today_todos_refreshing), style = MoMoType.caption, color = palette.muted)
             }
-        } else if (active.isEmpty() && aging.isEmpty()) {
+        } else if (todos.isEmpty()) {
             Text(stringResource(R.string.today_todos_empty), style = MoMoType.metadata, color = palette.muted)
         } else {
             if (work.isNotEmpty()) {
@@ -691,67 +678,6 @@ private fun TodayTodosSection(
                     onDelegate = onDelegate,
                     onDismiss = onDismiss,
                 )
-            }
-            if (aging.isNotEmpty()) {
-                Surface(
-                    color = palette.surface.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = onToggleAging)
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.today_todos_aging, aging.size),
-                                style = MoMoType.metadata,
-                                color = palette.muted,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                if (agingExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                contentDescription = null,
-                                tint = palette.muted,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        if (agingExpanded) {
-                            HorizontalDivider(color = palette.line)
-                            aging.forEachIndexed { idx, item ->
-                                if (idx > 0) HorizontalDivider(color = palette.line, modifier = Modifier.padding(start = 14.dp))
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(item.title, style = MoMoType.body, color = palette.ink)
-                                        val catLabel = if (item.category == "life") {
-                                            stringResource(R.string.today_todo_life)
-                                        } else {
-                                            stringResource(R.string.today_todo_work)
-                                        }
-                                        Text(catLabel, style = MoMoType.caption, color = palette.muted)
-                                    }
-                                    if (editable) {
-                                        TextButton(onClick = { onRenew(item) }) {
-                                            Text(stringResource(R.string.today_todo_renew), style = MoMoType.caption, color = palette.ink)
-                                        }
-                                        IconButton(onClick = { onDismiss(item) }, modifier = Modifier.size(28.dp)) {
-                                            Icon(Icons.Filled.Close, null, tint = palette.muted, modifier = Modifier.size(16.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }

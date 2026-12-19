@@ -135,7 +135,10 @@ class TodayAndV0838ContractTest {
             val state = store.state.value
             assertEquals("2026-12-11", state.selectedDay)
             assertEquals(2, state.edition?.todos?.size)
-            assertTrue(state.edition?.todos?.last()?.isAgingBacklog == true)
+            val carried = state.edition!!.todos.last()
+            assertEquals("td_old", carried.id)
+            assertEquals("life", carried.category)
+            assertEquals(5, carried.carriedDays)
             assertEquals(1, state.edition?.reading?.items?.size)
             val req = server.takeRequest(2, TimeUnit.SECONDS)!!
             assertEquals("/momo/v1/briefing/edition", req.path)

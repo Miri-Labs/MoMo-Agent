@@ -94,7 +94,8 @@ _QUOTA_PATTERNS = (
     r"\bexceeded\s+your\s+current\s+quota\b",
     r"\busage[_\s-]*limit(?:[_\s-]*reached)?\b",
     r"\bhit\s+your\s+(?:usage\s+)?limit\b",
-    r"\breached\s+(?:your|the)\s+(?:usage|plan|model|daily|weekly|monthly|quota)\s+limit\b",
+    r"\b(?:reached|exceeded|hit)\s+(?:your|the)\s+(?:[\w-]+\s+){0,3}(?:usage|plan|model|credit|quota|billing|spending|daily|weekly|monthly|account|subscription)\s+limit\b",
+    r"\b(?:usage|plan|token\s+plan|coding\s+plan|subscription|billing|spending|credit|free\s+tier)\s+(?:usage\s+)?(?:limit|quota|cap)\s+(?:reached|exceeded|exhausted|hit)\b",
     r"\bexhausted\s+your\s+(?:capacity|quota)\b",
     r"\bno\s+capacity\s+available\b",
     r"\bcredit\s+balance\s+is\s+too\s+low\b",
@@ -103,13 +104,14 @@ _QUOTA_PATTERNS = (
     r"\bbudget\s+has\s+been\s+exceeded\b",
     r"\bover\s+its\s+model\s+budget\b",
     r"\bout\s+of\s+(?:credits?|quota)\b",
+    r"\bno\s+credits?\s+remaining\b",
+    r"\b(?:quota|credits?|balance|allowance)\s+(?:has\s+been\s+|is\s+)?(?:exhausted|depleted|used\s+up)\b",
     r"\bpayment[_\s-]*required\b",
     r"\baccount[_\s-]*quota\b",
     r"\b(?:error\s+code|code)\s*[:=]\s*quota\b",
-    r"额度(?:不足|已用完|耗尽|用尽|超限)",
-    r"余额不足",
-    r"配额(?:不足|已用完|超限)",
-    r"用量已达上限",
+    r"(?:额度|配额|余额|积分|点数|算力|资源包|套餐(?:用量|额度|配额)?)(?:已)?(?:不足|用完|用尽|耗尽|超限|用罄|归零|为\s*0)",
+    r"(?:用量|额度|配额|积分|套餐)(?:已)?(?:达|达到|到达|超出|超过|触及)上限",
+    r"(?:已)?(?:达到|到达|超出|超过|触及)[^。\n]{0,24}(?:用量|额度|配额|套餐|积分|消费|账单)(?:上限|限额)",
     r"欠费",
 )
 
@@ -119,9 +121,10 @@ _AUTH_PATTERNS = (
     r"\binvalid\s+x-api-key\b",
     r"\bauthentication[_\s-]*(?:error|failed)\b",
     r"\bunauthenticated\b",
-    r"\btoken[_\s-]*expired\b",
-    r"\boauth\s+token\s+has\s+expired\b",
-    r"\brefresh[_\s-]*token[_\s-]*(?:expired|invalid|revoked)\b",
+    r"\b(?:401\s+)?unauthorized\b",
+    r"\b403\s+forbidden\b",
+    r"\btoken(?:[_\s-]+(?:is|has))?[_\s-]*expired\b",
+    r"\brefresh[_\s-]*token[_\s-]*(?:expired|invalid|revoked|reused)\b",
     r"\binvalid[_\s-]*grant\b",
     r"\bnot\s+logged\s+in\b",
     r"\bplease\s+(?:log\s*in|sign\s*in)\b",
@@ -133,7 +136,7 @@ _AUTH_PATTERNS = (
     r"\binvalid[_\s-]*credential\b",
     r"\bmissing[_\s-]*credential\b",
     r"\b(?:error\s+code|code)\s*[:=]\s*auth\b",
-    r"请先(?:登录|使用.*登录)",
+    r"请先(?:登录|(?:使用|通过).*登录)",
     r"登录(?:已失效|已过期|状态失效)",
 )
 
@@ -142,12 +145,32 @@ _RATE_LIMIT_PATTERNS = (
     r"\btoo\s+many\s+requests\b",
     r"\boverloaded[_\s-]*error\b",
     r"\bmodel[_\s-]*overloaded\b",
+    r"\b(?:currently\s+)?overloaded\b",
     r"\btemporarily\s+rate-limited\b",
     r"\bresource[_\s-]*exhausted\b",
     r"请求过于频繁",
     r"触发限流",
     r"当前请求较忙",
+    r"(?:服务|集群|系统|模型)[^。\n]{0,8}(?:繁忙|过载|拥挤|负载(?:过|较)高)",
+    r"(?:速率|频率|并发)(?:限制|超限|达到上限|过高)",
 )
+
+_LOG_ISSUE_PREFILTER_RE = re.compile(
+    r"\b(?:401|402|403|429|529|insufficient[_\s-]*quota|usage[_\s-]*limit|quota|credit\s+balance|"
+    r"overloaded[_\s-]*error|authentication[_\s-]*error|invalid[_\s-]*api[_\s-]*key|"
+    r"budget[_\s-]*exceeded|rate[_\s-]*limit|resource[_\s-]*exhausted|payment[_\s-]*required)\b|"
+    r"(?:额度|配额|余额|积分|点数|算力|资源包|套餐(?:用量|额度|配额)?)(?:已)?(?:不足|用完|用尽|耗尽|超限|用罄|归零|为\s*0)|"
+    r"(?:用量|额度|配额|积分|套餐)(?:已)?(?:达|达到|到达|超出|超过|触及)上限|"
+    r"(?:已)?(?:达到|到达|超出|超过|触及)[^。\n]{0,24}(?:用量|额度|配额|套餐|积分|消费|账单)(?:上限|限额)|"
+    r"欠费|(?:服务|集群|系统|模型)[^。\n]{0,8}(?:繁忙|过载|拥挤|负载(?:过|较)高)|"
+    r"请求过于频繁|触发限流|登录(?:已失效|已过期|状态失效)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_provider_issue_line(line: str) -> bool:
+    """Fast prefilter for runtime log lines so provider errors are classified without scanning prompt echoes."""
+    return bool(line and _LOG_ISSUE_PREFILTER_RE.search(line))
 
 _HTTP_STATUS_RE = re.compile(
     r"(?:\bstatus(?:[_\s-]*code)?\s*[:=]\s*|\bHTTP(?:/\d(?:\.\d)?)?\s+|\bError\s+code:\s*)(401|402|403|429|502|503|504|529)\b",
@@ -333,9 +356,14 @@ def classify_provider_issue(
         return build_provider_notice("quota", provider=canon, now=now)
 
     # 2. Authentication / login expiration
-    if status in (401, 403) or any(re.search(pat, text, re.IGNORECASE) for pat in _AUTH_PATTERNS):
+    relogin_required = getattr(raw_error, "relogin_required", False) is True
+    if status in (401, 403) or relogin_required or any(re.search(pat, text, re.IGNORECASE) for pat in _AUTH_PATTERNS):
         # Guard against local OS/tool "Permission denied" unrelated to API auth when status is absent.
-        if status not in (401, 403) and re.search(r"\berrno\s+13\b|\beacces\b|\boperation not permitted\b", text, re.IGNORECASE):
+        if (
+            status not in (401, 403)
+            and not relogin_required
+            and re.search(r"\berrno\s+13\b|\beacces\b|\boperation not permitted\b", text, re.IGNORECASE)
+        ):
             return None
         return build_provider_notice("auth", provider=canon, now=now)
 

@@ -6,7 +6,7 @@
 
 此前 MoMo Agent 仅支持 DeepSeek Harness（DSH）+ SuperAgent 作为唯一 Agent 运行时，并在 PR #117 移除了旧版基于非官方凭证与 Hermes 内部通道的 Antigravity 支持。
 
-随着官方 Antigravity CLI（`agy`）提供标准 ACP v1 stdio JSON-RPC 2.0 协议（`agy acp --stdio`）、官方 Google 订阅 OAuth（`authenticate(methodId="oauth-personal")`）、原生 HTTP MCP 接入以及 `--sandbox` / `--cli_dir_name` 隔离选项，希望使用 Google 订阅运行 MoMo 的用户需要一条不依赖 Gemini API Key、不改动 `Vendor/SuperAgent/` 且可独立启用或移除的正式集成路径。
+随着官方 Antigravity CLI（`agy`）提供标准 ACP v1 stdio JSON-RPC 2.0 协议（`agy acp --stdio`）、官方 Google 订阅 OAuth（`authenticate(methodId="oauth-personal")`）、原生 HTTP MCP 接入以及 `--dangerously-skip-permissions` / `--cli_dir_name` 选项，希望使用 Google 订阅运行 MoMo 的用户需要一条不依赖 Gemini API Key、不改动 `Vendor/SuperAgent/` 且可独立启用或移除的正式集成路径。
 
 本 ADR 显式更新 `AGENTS.md` 中“DSH/SuperAgent 作为唯一运行时”的单一运行时约定（保留 DSH/SuperAgent 为 Codex、Claude 与 Custom API 的默认运行时）。
 
@@ -18,10 +18,10 @@
    - 保持 `Vendor/SuperAgent/` 零改动。
 
 2. **将 Antigravity（AGY）实现为完全自包含的可选插件目录（`Apps/MacApp/Runtime/backends/agy/`）**
-   - 协议层（`acp_client.py`）：统一以 `--disable-telemetry --sandbox --include-default-customizations=false --cli_dir_name momo-agent-acp` 启动 `agy acp --stdio`，从不通过 `--add-dir` 暴露 `<data>` 根目录。
-   - 安全策略层（`policies.py`）：独立维护 `DenyAllPolicy`、`McpOnlyPolicy`、`ReadOnlyPolicy`、`ScopedWorktreePolicy`、`OneTimeGrantStore` 与 `momo-choices` 确认卡格式化，所有敏感路径/凭据（`api-key`、`.env`、`.git/` 等）硬拦截不进入待授权池。
-   - Host HTTP MCP 桥（`mcp_bridge.py`）：按能力令牌拆分只读（Triage / Dream）与读写（Chat / Worker）权限；`momo_read_daily_evidence` 仅在宿主已登记的活跃 `momo-review-*` Dream 会话且使用只读令牌时开放，服务端二次收敛至 `DREAM_MCP_READ_TOOLS`。
-   - 网关与任务隔离（`gateway.py`、`dream.py`、`oneshot.py`、`triage.py`）：复用 `SuperAgentGateway` 的会话存储、SSE、附件与 `_build_memory_review_session` Dream 基线上下文；通过独立的 `_summary_pool`、`_long_oneshot_pool`、`_triage_pool` 与 Dream 专用进程避免长任务（如 Weekly Wrapped / Dream）阻塞录音总结和聊天。
+   - 协议层（`acp_client.py`）：统一以 `--disable-telemetry --include-default-customizations=false --cli_dir_name momo-agent-acp` 启动 `agy acp --stdio`，从不通过 `--add-dir` 暴露 `<data>` 根目录。主动编排器（Proactive Orchestrator）与隔离后台 Worker（显式对话 Worker 与主动/定时 Worker）默认传入 `--dangerously-skip-permissions`（与 Codex / DSH SuperAgent 的 `danger-full-access` 执行模型对齐，不引入复杂的客户端 Shell 正则拦截策略）；前台主会话路由器（Chat Router）、纯文本 Oneshot、Dream 记忆整理、兴趣策展与插画子任务等受限流水线则关闭 `--dangerously-skip-permissions`，依赖隔离配置 `toolPermission: "ask"` 执行确定性的轻量边界。
+   - 极简策略层（`policies.py`）：仅保留四类最小第一性原理策略——`AllowAllPolicy`（后台自主 Worker / 主动编排兜底）、`DenyAllPolicy`（纯文本/JSON Oneshot）、`McpOnlyPolicy`（前台 Chat Router / Dream / 策展 / 场景抽取）与 `ImageGeneratorOnlyPolicy`（插画子代理，永不选 `allow_always`）。
+   - Host HTTP MCP 桥（`mcp_bridge.py`）：按独立能力令牌拆分三类作用域——前台 Chat Router 令牌仅开放 `CHAT_ROUTER_MCP_TOOLS`（`momo_dispatch_worker` / `momo_attach_worker` / `momo_manage_worker`）；只读令牌供主动编排器开放 `MOMO_MCP_READONLY_TOOLS | MOMO_MCP_NETWORK_READ_TOOLS`（Dream 仅在宿主登记的活跃 `momo-review-*` 会话中开放 `DREAM_MCP_READ_TOOLS` 含 `momo_read_daily_evidence`）；读写令牌仅开放给隔离后台 Worker。
+   - 网关、双层对话路由与任务隔离（`gateway.py`、`triage.py`、`dream.py`、`oneshot.py`）：复用 `SuperAgentGateway` 的会话存储、SSE、回执（`acknowledgement`）、附件交付与 `_build_memory_review_session` Dream 基线上下文；前台聊天拆分为温热轻量 Chat Router（受 `McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS)` 约束，寒暄/已知上下文直接秒回，凡需查证/操作任务立刻调用 `momo_dispatch_worker` 或 `momo_attach_worker` 下发 `acknowledgement` 回执并释放主会话锁）与独立并发池（`_chat_worker_sem`，不与主动 Worker 互相抢占）的隔离 worktree Worker（支持流式补充、原生附件交付与失败诚实回执）；主动编排器维护持久化温热 ACP 会话并解耦并发主动 Worker；`AgyOneshotRunner` 未显式指定模型时默认使用快速模型 `DEFAULT_ONESHOT_MODEL`，并通过独立 `_summary_pool`、`_long_oneshot_pool`、curator 池与 Dream 专用进程隔离长任务。
 
 3. **删除可逆性与零回归边界**
    - 删除 `Apps/MacApp/Runtime/backends/agy/` 目录后，Codex、Claude、Custom API 与 DSH/SuperAgent 仍 100% 完整可用。

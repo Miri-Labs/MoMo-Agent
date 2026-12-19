@@ -1,7 +1,7 @@
-import { _ as settled, b as waitsForPerson, c as wordCount, d as latestAssignment, f as latestReport, g as runningAssignment, h as readUntil, i as checkedImText, l as followupOwners, m as reached, n as health, p as liveTicket, s as sameName, t as KV, u as isoTime, v as threadKey, y as ticketOutcome } from "./kv-BKzBGVb4.js";
-import { D as LIMITS, E as SetupError, O as key, S as writeEnvironment, _ as runAsWorker, b as withoutDirectory, d as resolveDeployment, f as resolveFeishuBot, g as applyEnvironment, h as agentVariables, l as SETUP_FIELDS, m as WORKER_COMMANDS, o as Config, p as workerProbe, u as machineOf, v as verifyDirectory, w as Commands, x as workerBin, y as verifyEnvironment } from "./poll-C_VP4DGT.js";
-import { i as pullOf, m as readRepositoryPath, o as readPull, p as readGithub, r as pullEndNotices, t as claimPull } from "./github-pull-C3KAqERt.js";
-import { b as feishuTriggerId, d as feishuChatLink, f as feishuRead, g as feishuRef, m as readFeishuLink, p as feishuReferences, r as feishuSettings } from "./feishu-DZfozmN4.js";
+import { _ as runningAssignment, b as ticketOutcome, c as wordCount, d as latestAssignment, f as latestReport, g as resultTriggerId, h as readUntil, i as checkedImText, l as followupOwners, m as reached, n as health, p as liveTicket, s as sameName, t as KV, u as isoTime, v as settled, x as waitsForPerson, y as threadKey } from "./kv-jWqn_Bo7.js";
+import { D as LIMITS, E as SetupError, O as key, S as writeEnvironment, _ as runAsWorker, b as withoutDirectory, d as resolveDeployment, f as resolveFeishuBot, g as applyEnvironment, h as agentVariables, l as SETUP_FIELDS, m as WORKER_COMMANDS, o as Config, p as workerProbe, u as machineOf, v as verifyDirectory, w as Commands, x as workerBin, y as verifyEnvironment } from "./poll-CXlXB_AP.js";
+import { i as pullOf, m as readRepositoryPath, o as readPull, p as readGithub, r as pullEndNotices, t as claimPull } from "./github-pull-NGNOo6_K.js";
+import { b as feishuTriggerId, d as feishuChatLink, f as feishuRead, g as feishuRef, m as readFeishuLink, p as feishuReferences, r as feishuSettings } from "./feishu-DiZbRxWw.js";
 import { Service } from "@deepseek-ai/cordis";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -24,6 +24,8 @@ const USER_ERRORS = {
 	unknownPromptRevision: ["missing", "Unknown prompt revision {revision}"],
 	unknownPromptPart: ["refused", "Unknown built-in prompt part {part}"],
 	ticketEnded: ["refused", "Ticket has ended"],
+	steerNeedsInstruction: ["refused", "Steer requires a non-empty instruction"],
+	unresolvedLinkedInput: ["refused", "Read each linked owner message first. Accept corrections with orchestrator_ack or answer questions with reply_to_trigger_id."],
 	assignmentEnded: ["refused", "Assignment has ended; a newer assignment owns this ticket"],
 	evalFinished: ["refused", "Eval {eval} has finished or a later eval replaced it; decide the trigger's current eval"],
 	notAdmissible: ["refused", "Trigger is not admissible: {reason}"],
@@ -184,6 +186,14 @@ var EnginePart = class {
 	}
 	reaches(ticket, trigger, context = true) {
 		return reached(ticket, trigger, (k) => this.repo.threads.get(k), context);
+	}
+	/** True when any linked owner correction across the ticket's history remains unaccepted, unanswered, and not handed back. */
+	hasUnresolvedLinkedInput(ticket, excludeTriggerId) {
+		return ticket.inputs.some((input) => {
+			if (input.kind !== "trigger" || !input.parentTriggerId || input.triggerId === excludeTriggerId || input.acceptedSteer) return false;
+			const disposition = this.repo.triggers.disposition(input.triggerId);
+			return !disposition?.acked?.includes(ticket.id) && !disposition?.handbacks?.some((item) => item.ticketId === ticket.id);
+		});
 	}
 };
 //#endregion
@@ -346,10 +356,25 @@ var Tickets = class extends EnginePart {
 		const trigger = this.repo.triggers.get(triggerId);
 		if (!trigger) throw new UserError("unknownTrigger");
 		this.leftToWorkers(trigger);
+		if (trigger.parentTriggerId) throw new UserError("notReached");
 		const current = this.require(ticketId);
 		if (current.ended?.by === "human") throw new UserError("ticketStopped");
 		if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError("mandateRevoked");
 		return trigger;
+	}
+	/** A targeted turn belongs only to the worker holding its parent, even on a shared thread. */
+	routeLinked(trigger) {
+		const parent = trigger.parentTriggerId && this.repo.triggers.get(trigger.parentTriggerId);
+		if (!parent || !parent.human || !trigger.human || trigger.addressed !== "direct" || parent.addressed !== "direct" || trigger.actor.id !== "owner" || parent.actor.source !== trigger.actor.source || parent.actor.id !== trigger.actor.id || parent.channel?.address.stream !== "chat" || trigger.channel?.address.stream !== "chat" || (parent.meta.chatMode ?? "standard") !== (trigger.meta.chatMode ?? "standard") || trigger.threads.length !== 1 || threadKey(parent.threads[0]) !== threadKey(trigger.threads[0])) return false;
+		const thread = this.thread(trigger.threads[0]);
+		const tickets = this.ticketsOnThread(thread);
+		const gate = this.policy().gate(trigger, thread, tickets);
+		if (!gate.admissible || gate.strength !== "explicit") return false;
+		const owners = this.owners(parent);
+		const matches = tickets.filter((ticket) => liveTicket(ticket) && !thread.context?.includes(ticket.id) && ticket.mandate.strength === "explicit" && ticket.mandate.actor.id === trigger.actor.id && ticket.mandate.actor.source === trigger.actor.source && (ticket.origin.triggerIds.includes(parent.id) || owners.includes(ticket.id)));
+		if (matches.length !== 1) return false;
+		this.attach(matches[0].id, trigger);
+		return true;
 	}
 	/**
 	* Subscribe a ticket to an attached Trigger's Threads and add the Trigger as an Input, with its note. The ticket's worker
@@ -379,6 +404,7 @@ var Tickets = class extends EnginePart {
 			triggerId: trigger.id,
 			at,
 			...note ? { note } : {},
+			...trigger.parentTriggerId ? { parentTriggerId: trigger.parentTriggerId } : {},
 			...trigger.human ? { human: true } : {}
 		});
 		if (existing?.kind !== "trigger") this.addInput(ticket, input(id));
@@ -406,6 +432,92 @@ var Tickets = class extends EnginePart {
 		return true;
 	}
 	/**
+	* Actively wake, steer, request status from, or resume any open ticket's worker session, optionally clearing stale attention.
+	* @throws UserError when the ticket is unknown, ended, or `steer` lacks an instruction.
+	*/
+	nudge(ticketId, options) {
+		const ticket = this.require(ticketId);
+		if (!liveTicket(ticket)) throw new UserError("ticketEnded");
+		const instruction = options.instruction?.trim();
+		if (options.mode === "steer" && !instruction) throw new UserError("steerNeedsInstruction");
+		let clearedAttention = false;
+		if (options.clearAttention && ticket.attention) {
+			this.replies.withdrawAttention(ticket.attention.id);
+			delete ticket.attention;
+			ticket.updatedAt = this.now();
+			this.repo.tickets.save(ticket);
+			clearedAttention = true;
+		}
+		const at = this.now();
+		const current = this.require(ticketId);
+		if (options.mode === "status" && !runningAssignment(current)) return {
+			action: "observed",
+			clearedAttention,
+			ticket: current
+		};
+		if ((options.mode === "resume" || options.mode === "steer" && latestAssignment(current)?.report?.state === "failed") && canRetry(current)) {
+			this.retry(ticketId, "retried");
+			if (instruction) {
+				const refreshed = this.require(ticketId);
+				this.addInput(refreshed, {
+					id: key("input", ticketId, "nudge", options.mode, at, instruction),
+					kind: "text",
+					text: `[Orchestrator ${options.mode}] ${instruction}`,
+					at,
+					wakes: true
+				});
+			}
+			return {
+				action: "retried",
+				clearedAttention,
+				ticket: this.require(ticketId)
+			};
+		}
+		const text = options.mode === "status" ? instruction ? `${STATUS_REQUEST}\nAdditional context: ${instruction}` : STATUS_REQUEST : options.mode === "resume" ? instruction ? `[Orchestrator resume] ${instruction}\nContinue the assignment and report verified status with orchestrator_report.` : "Continue the unfinished assignment and report its verified status with orchestrator_report." : `[Orchestrator steer] ${instruction}`;
+		const refreshed = this.require(ticketId);
+		this.addInput(refreshed, {
+			id: key("input", ticketId, "nudge", options.mode, at, text),
+			kind: "text",
+			text,
+			at,
+			wakes: true
+		});
+		return {
+			action: "delivered",
+			clearedAttention,
+			ticket: this.require(ticketId)
+		};
+	}
+	/**
+	* Actively close an open ticket (such as a superseded, obsolete, duplicate, or stale-attention session).
+	* Idempotent when already ended; respects `expectedUpdatedAt` when supplied for race-free background expiry.
+	*/
+	close(ticketId, options) {
+		const ticket = this.require(ticketId);
+		if (!liveTicket(ticket)) return {
+			closed: false,
+			alreadyEnded: true,
+			ticket
+		};
+		if (options.expectedUpdatedAt && ticket.updatedAt !== options.expectedUpdatedAt) return {
+			closed: false,
+			unchanged: true,
+			ticket
+		};
+		const at = this.now();
+		if (ticket.attention) this.replies.withdrawAttention(ticket.attention.id);
+		const by = options.outcome === "stopped" ? "human" : "executor";
+		const fullReason = options.supersededBy ? `${options.reason} (superseded by ${options.supersededBy})` : options.reason;
+		this.end(ticketId, by, options.outcome, at, fullReason);
+		const ended = this.require(ticketId);
+		const notify = options.notifyText?.trim();
+		if (notify) this.replies.deliverClosingNote(ended, notify, options.outcome);
+		return {
+			closed: true,
+			ticket: this.require(ticketId)
+		};
+	}
+	/**
 	* Stops a ticket on behalf of a human, ending any active assignments.
 	* @throws UserError when the ticket is unknown.
 	*/
@@ -414,14 +526,24 @@ var Tickets = class extends EnginePart {
 		return this.require(ticketId);
 	}
 	/** Reconcile only the failure the caller observed. A new assignment, follow-up or question takes precedence. */
-	settleFailure(id, updatedAt, count, recover) {
+	settleFailure(id, updatedAt, count, recover, graceMs = 0) {
 		const ticket = this.require(id);
 		const report = latestAssignment(ticket)?.report;
 		if (this.policy().paused || !liveTicket(ticket) || ticket.attention || ticket.delivery || !report || !waitsForPerson(ticket) || ticket.updatedAt !== updatedAt || ticket.assignments.length !== count) return "unchanged";
 		const previous = ticket.assignments.at(-2)?.endedReason;
-		if (recover && previous !== "retried" && previous !== "autoRetried") {
+		if (recover && !ticket.chatResultReplyId && previous !== "retried" && previous !== "autoRetried") {
 			this.retry(id, "autoRetried");
 			return "retried";
+		}
+		if (graceMs > 0 && ticket.answers?.length) {
+			const failedMs = Date.parse(report.at || ticket.updatedAt);
+			const nowMs = Date.parse(this.now());
+			if (Number.isFinite(failedMs) && Number.isFinite(nowMs) && nowMs - failedMs < graceMs) return "unchanged";
+			if (report.failedAnswerTriggerId) {
+				ticket.answers = ticket.answers.filter((item) => item !== report.failedAnswerTriggerId);
+				if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.failedAnswerTriggerId);
+				this.repo.tickets.save(ticket);
+			}
 		}
 		this.end(id, "executor", "failed", this.now(), report.summary);
 		return "failed";
@@ -434,6 +556,10 @@ var Tickets = class extends EnginePart {
 		const ticket = this.require(ticketId);
 		const latest = latestAssignment(ticket);
 		if (!canRetry(ticket) || !latest) throw new UserError("notRetryable");
+		if (latest.report?.failedAnswerTriggerId) {
+			if (ticket.answers?.length) ticket.answers = ticket.answers.filter((item) => item !== latest.report.failedAnswerTriggerId);
+			if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== latest.report.failedAnswerTriggerId);
+		}
 		this.endAssignment(ticket, latest, reason);
 		this.requeueUntaken(ticket, latest);
 		const assignment = this.newAssignment(ticket);
@@ -672,6 +798,7 @@ var Tickets = class extends EnginePart {
 	* change asks for no work.
 	*/
 	unfinished(ticket, at) {
+		if (this.hasUnresolvedLinkedInput(ticket)) return true;
 		const until = readUntil(ticket, false);
 		const taken = this.triggersOf(ticket, ticket.inputs.flatMap((input) => input.kind === "trigger" && !readBefore(input, until) ? [input.id] : [])).some((trigger) => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger));
 		const latest = latestAssignment(ticket);
@@ -688,6 +815,7 @@ var Tickets = class extends EnginePart {
 			createdAt: this.now()
 		};
 		ticket.assignments.push(assignment);
+		delete ticket.chatResultReplyId;
 		delete ticket.delivery;
 		return assignment;
 	}
@@ -748,6 +876,9 @@ var Tickets = class extends EnginePart {
 //#endregion
 //#region src/core/assignments.ts
 /** What the Executor and its workers report about the Assignments that run tickets. */
+function explicitMomoChat(ticket, origin) {
+	return ticket.mandate.strength === "explicit" && !!origin?.human && origin.channel?.source === "momo" && origin.channel.address.stream === "chat";
+}
 const RECOVERY_NOTE = "The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.";
 /**
 * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
@@ -803,11 +934,16 @@ var Assignments = class extends EnginePart {
 		for (const input of ticket.inputs) if (input.kind === "trigger" && inputIds.includes(input.id)) input.readAt ||= this.now();
 		this.repo.tickets.save(ticket);
 	}
-	turnEnded(ticketId, assignmentId) {
+	/** Commit idle and a missing-result end together, so restart cannot replay an exhausted worker. */
+	turnEnded(ticketId, assignmentId, exhausted) {
 		const ticket = this.running(ticketId, assignmentId);
-		if (!ticket) return;
-		runningAssignment(ticket).idleAt = this.now();
+		if (!ticket) return false;
+		const assignment = runningAssignment(ticket);
+		assignment.idleAt = this.now();
 		this.repo.tickets.save(ticket);
+		if (!exhausted || ticket.attention || ticket.delivery || ticket.undelivered.length || ticket.follows?.length || ticket.answers?.length || assignment.report && assignment.report.state !== "progress" || ticket.inputs.some((input) => input.kind === "trigger" && input.human && !input.context && input.deliveredTo === assignmentId && !input.readAt) || !explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId))) return false;
+		this.tickets.end(ticketId, "executor", "failed", assignment.idleAt, "workerResultMissing");
+		return true;
 	}
 	deliveryFailed(ticketId, assignmentId, error) {
 		const ticket = this.running(ticketId, assignmentId);
@@ -829,12 +965,12 @@ var Assignments = class extends EnginePart {
 		if (!ticket || !running) return;
 		const report = running.report;
 		const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at;
-		if (!(!!report && [
+		if (!(!!report && !busy && (!!ticket.attention || [
 			"waiting",
 			"ready",
 			"blocked",
 			"failed"
-		].includes(report.state) && !busy)) this.tickets.restart(ticket, running, "hostRestarted", RECOVERY_NOTE);
+		].includes(report.state)))) this.tickets.restart(ticket, running, "hostRestarted", RECOVERY_NOTE);
 		else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running);
 	}
 	/**
@@ -870,21 +1006,33 @@ var Assignments = class extends EnginePart {
 		});
 		const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous;
 		const attention = report.question === null || report.state === "ready" ? void 0 : asked;
+		const explicitChat = explicitMomoChat(ticket, this.repo.triggers.get(ticket.origin.triggerId));
+		const finalFailure = report.state === "failed" && !report.executorFailure && (report.finalFailure || report.answers) && !attention && explicitChat;
+		if (explicitChat && (report.state === "ready" || report.state === "dropped" || finalFailure) && this.hasUnresolvedLinkedInput(ticket, report.answers)) throw new UserError("unresolvedLinkedInput");
 		if (attention) ticket.attention = attention;
 		else delete ticket.attention;
 		if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id);
+		const failedAnswerTrigger = report.state === "failed" && !report.finalFailure && report.answers && !attention && explicitChat ? report.answers : void 0;
 		assignment.report = {
 			state: report.state,
 			summary: report.summary,
-			at
+			at,
+			...failedAnswerTrigger ? { failedAnswerTriggerId: failedAnswerTrigger } : {}
 		};
 		ticket.updatedAt = at;
 		if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers];
+		if (failedAnswerTrigger) {
+			if (!ticket.failedAnswers?.includes(failedAnswerTrigger)) ticket.failedAnswers = [...ticket.failedAnswers ?? [], failedAnswerTrigger];
+		} else if (report.state !== "failed") {
+			const cleared = /* @__PURE__ */ new Set([resultTriggerId(ticket), ...report.answers ? [report.answers] : []]);
+			if (ticket.failedAnswers?.some((item) => cleared.has(item))) ticket.failedAnswers = ticket.failedAnswers.filter((item) => !cleared.has(item));
+			if (ticket.chatResultReplyId) delete ticket.chatResultReplyId;
+		} else if (report.answers && ticket.failedAnswers?.includes(report.answers)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== report.answers);
 		if (report.answers) this.takeUp(ticketId, report.answers);
 		if (report.state === "blocked" || report.state === "failed") ticket.undelivered = ticket.undelivered.filter((id) => !automatic(ticket.inputs.find((input) => input.id === id)));
 		this.repo.tickets.save(ticket);
 		const ready = !ticket.follows?.length ? "completed" : this.tickets.followsDone(ticket)?.outcome;
-		const outcome = report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
+		const outcome = finalFailure ? "failed" : report.state === "dropped" ? this.tickets.followsDone(ticket)?.outcome ?? "dropped" : report.state === "ready" ? ready : void 0;
 		if (outcome) this.tickets.end(ticketId, "executor", outcome, at);
 		return this.require(ticketId);
 	}
@@ -908,6 +1056,7 @@ const REASONS = {
 	startedTicket: "Already started ticket {ticket}",
 	acceptedBefore: "Trigger {trigger} was accepted before",
 	routed: "Routed to ticket {ticket}",
+	coveredBy: "Covered by {trigger}",
 	explicitRouted: "Explicit request from an allowed sender routed by the orchestrator",
 	humanStop: "Human asked to stop",
 	legacyImport: "Imported from the pre-domain-model task record",
@@ -1005,6 +1154,16 @@ var Evals = class extends EnginePart {
 	start(threadKeyValue, policy) {
 		const thread = this.repo.threads.get(threadKeyValue);
 		const at = this.now();
+		const deferred = [];
+		for (const id of [...thread.pending]) {
+			const trigger = this.repo.triggers.get(id);
+			if (!trigger?.parentTriggerId) continue;
+			const parent = this.repo.triggers.get(trigger.parentTriggerId);
+			if (parent && !this.owners(parent).length && (thread.pending.includes(parent.id) || deferred.includes(parent.id))) {
+				thread.pending = thread.pending.filter((item) => item !== id);
+				deferred.push(id);
+			} else if (!this.owners(trigger).length && (this.repo.triggers.disposition(id)?.handbacks?.length || !this.tickets.routeLinked(trigger))) this.ignore(thread, [id], [{ code: "noAdmissible" }], policy, at);
+		}
 		const delivered = (id) => {
 			const trigger = this.repo.triggers.get(id);
 			return !!trigger && this.owners(trigger).length > 0;
@@ -1014,7 +1173,7 @@ var Evals = class extends EnginePart {
 			thread.pending = thread.pending.filter((id) => !followups.includes(id));
 			this.repo.threads.save(thread);
 			for (const triggerId of followups) this.emit("trigger.followup", { triggerId });
-			if (!thread.pending.length) return;
+			if (!thread.pending.length && !deferred.length) return;
 		}
 		const accepted = this.accepted(thread.key);
 		const started = thread.pending.filter((id) => accepted.has(id));
@@ -1049,6 +1208,7 @@ var Evals = class extends EnginePart {
 		}
 		if (!strongest) {
 			if (thread.pending.length) this.ignore(thread, [...thread.pending], reasons.length ? reasons : [{ code: "noAdmissible" }], policy, at);
+			thread.pending = deferred;
 			this.repo.threads.save(thread);
 			return;
 		}
@@ -1067,7 +1227,7 @@ var Evals = class extends EnginePart {
 			startedAt: at,
 			deadline
 		};
-		thread.pending = [];
+		thread.pending = deferred;
 		this.repo.threads.save(thread);
 		for (const trigger of triggers) this.repo.triggers.saveDisposition(trigger.id, {
 			...this.repo.triggers.disposition(trigger.id) ?? {
@@ -1118,6 +1278,7 @@ var Evals = class extends EnginePart {
 			return earlier;
 		}
 		if (outcome.kind !== "stop") this.leftToWorkers(trigger);
+		if (trigger.parentTriggerId && (outcome.kind === "accept" || outcome.kind === "stop" && !this.owners(trigger).includes(outcome.ticketId))) throw new UserError("notReached");
 		const thread = held ?? this.thread(trigger.threads[0]);
 		const evaluation = held?.evaluating ?? this.directEval(thread, trigger, outcome.kind, outcome.kind === "stop" ? outcome.ticketId : void 0);
 		if (outcome.kind === "accept" && evaluation.strength !== "explicit" && !this.policy().admitsInferred(outcome.rules ?? [])) throw new UserError("notExplicit");
@@ -1204,6 +1365,15 @@ var Evals = class extends EnginePart {
 			from,
 			to
 		});
+	}
+	/** Re-enqueue active evaluations onto a newly rotated main Session without expiring or duplicating their evals. */
+	requeueInFlight() {
+		for (const thread of this.repo.threads.active()) {
+			if (!thread.evaluating) continue;
+			delete thread.evaluating.delivered;
+			this.repo.threads.save(thread);
+			this.options.assessor.request(this.candidateOf(thread));
+		}
 	}
 	/** End a Thread's Eval as unavailable for `reason` and queue its Triggers, except `without`, for a new Eval ahead of the others. */
 	reassess(thread, reason, without = []) {
@@ -1457,7 +1627,7 @@ var Intake = class extends EnginePart {
 			const thread = this.thread(ref);
 			if (!thread.lastAt || trigger.at > thread.lastAt) thread.lastAt = trigger.at;
 			thread.correlated = [.../* @__PURE__ */ new Set([...thread.correlated, ...keys.filter((other) => other !== thread.key)])];
-			for (const ticketId of thread.subscriptions) {
+			for (const ticketId of trigger.parentTriggerId ? [] : thread.subscriptions) {
 				const ticket = this.repo.tickets.get(ticketId);
 				const followed = !!thread.context?.includes(ticketId);
 				const resumes = trigger.human && ticket?.ended?.by !== "human" && !followed;
@@ -1484,6 +1654,7 @@ var Intake = class extends EnginePart {
 			at
 		};
 		this.repo.triggers.saveDisposition(trigger.id, disposition);
+		if (trigger.parentTriggerId) this.tickets.routeLinked(trigger);
 		if (!this.owners(trigger).length) this.queueForEval(trigger);
 		for (const ticketId of fanout) this.tickets.wake(ticketId);
 		this.emit("trigger.received", {
@@ -1532,12 +1703,72 @@ var Replies = class extends EnginePart {
 	withdrawAttention(attentionId) {
 		this.options.outbox.withdraw(key("attention-reply", attentionId));
 	}
+	/** Queue a concise closing message for an orchestrator-closed ticket on its originating channel if no final chat result went out yet. */
+	deliverClosingNote(ticket, text, outcome) {
+		const channel = this.resultChannel(ticket);
+		if (!channel) return void 0;
+		if (ticket.chatResultReplyId) {
+			const status = this.options.outbox.status(ticket.chatResultReplyId);
+			if (status) return {
+				id: ticket.chatResultReplyId,
+				status,
+				reused: true
+			};
+		}
+		const momoChat = this.isMomoChat(channel);
+		const id = momoChat ? this.chatResultKey(ticket, channel, {
+			assignment: latestAssignment(ticket),
+			durable: true
+		}) : key("reply", ticket.id, text);
+		const existing = this.options.outbox.status(id);
+		if (!existing) {
+			this.options.outbox.send({
+				id,
+				channel,
+				text,
+				kind: "reply",
+				ticketId: ticket.id,
+				...momoChat ? { resultOutcome: outcome === "completed" ? "completed" : "cancelled" } : {}
+			});
+			if (momoChat) {
+				const current = resultTriggerId(ticket);
+				ticket.chatResultReplyId = id;
+				if (ticket.answers?.includes(current)) ticket.answers = ticket.answers.filter((item) => item !== current);
+				if (ticket.failedAnswers?.includes(current)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== current);
+				ticket.updatedAt = this.now();
+				this.repo.tickets.save(ticket);
+			}
+		}
+		return {
+			id,
+			status: this.options.outbox.status(id) ?? "pending",
+			reused: existing !== void 0
+		};
+	}
 	acknowledge(request) {
 		const ticket = this.require(request.ticketId);
 		if (!liveTicket(ticket)) throw new UserError("ackEnded");
 		const trigger = this.repo.triggers.get(request.triggerId);
 		if (!trigger) throw new UserError("unknownTrigger");
 		if (!this.reaches(ticket, trigger, false)) throw new UserError("notReached");
+		if (trigger.parentTriggerId) {
+			const input = ticket.inputs.findLast((item) => item.kind === "trigger" && item.triggerId === trigger.id);
+			if (input?.kind !== "trigger" || !input.readAt || !this.owners(trigger).includes(ticket.id)) throw new UserError("notReached");
+			input.acceptedSteer = true;
+			const currentTurn = resultTriggerId(ticket);
+			if (ticket.failedAnswers?.includes(currentTurn)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
+			if (ticket.chatResultReplyId) delete ticket.chatResultReplyId;
+			this.repo.tickets.save(ticket);
+		} else if (trigger.human && this.isMomoChat(trigger.channel) && trigger.id !== resultTriggerId(ticket)) {
+			const input = ticket.inputs.findLast((item) => item.kind === "trigger" && item.triggerId === trigger.id);
+			if (input?.kind === "trigger" && input.readAt && this.owners(trigger).includes(ticket.id)) {
+				input.acceptedSteer = true;
+				const currentTurn = resultTriggerId(ticket);
+				if (ticket.failedAnswers?.includes(currentTurn)) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== currentTurn);
+				if (ticket.chatResultReplyId) delete ticket.chatResultReplyId;
+				this.repo.tickets.save(ticket);
+			}
+		}
 		if (!trigger.channel) throw new UserError("ackNoChannel");
 		const id = key("ack", trigger.id);
 		const existing = this.options.outbox.status(id);
@@ -1559,34 +1790,89 @@ var Replies = class extends EnginePart {
 	answer(request) {
 		const trigger = request.triggerId ? this.repo.triggers.get(request.triggerId) : void 0;
 		if (request.triggerId && !trigger) throw new UserError("unknownTrigger");
-		const ticket = request.ticketId ? this.require(request.ticketId) : trigger ? this.repo.tickets.list().find((item) => this.reaches(item, trigger)) : void 0;
+		const tickets = !request.ticketId && trigger ? this.repo.tickets.list() : [];
+		const ticket = request.ticketId ? this.require(request.ticketId) : trigger ? tickets.find((item) => item.answers?.includes(trigger.id)) ?? tickets.find((item) => this.reaches(item, trigger)) : void 0;
+		const outcome = ticket && ticketOutcome(ticket);
 		if (request.purpose === "result") {
-			const outcome = ticket && ticketOutcome(ticket);
-			const reported = !!ticket && liveTicket(ticket) && latestAssignment(ticket)?.report?.state === "ready";
-			if (!ticket || !(outcome === "merged" || outcome === "completed" || outcome === "dropped" || reported)) throw new UserError("notReady");
+			const reported = !!ticket && (liveTicket(ticket) || request.durableChatResult && outcome === "closed") && latestAssignment(ticket)?.report?.state === "ready";
+			if (!ticket || !(outcome === "merged" || outcome === "completed" || outcome === "dropped" || reported || request.durableChatResult && outcome === "failed")) throw new UserError("notReady");
+			if (!request.durableChatResult && ticket.chatResultReplyId) {
+				const status = this.options.outbox.status(ticket.chatResultReplyId);
+				if (status) return {
+					id: ticket.chatResultReplyId,
+					status,
+					reused: true
+				};
+			}
 		}
 		const attention = request.purpose === "attention" ? ticket?.attention : void 0;
 		if (request.purpose === "attention" && (!attention || attention.question !== request.question)) throw new UserError("notAttention");
 		if (request.purpose === "answer" && !trigger?.human) throw new UserError("notQuestion");
-		const id = attention ? key("attention-reply", attention.id) : key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
-		const existing = this.options.outbox.status(id);
-		const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id);
-		if (request.purpose === "answer" && !ready && !existing) throw new UserError("noAnswer");
+		if (request.purpose === "answer" && trigger?.parentTriggerId && !ticket) throw new UserError("notReached");
 		const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : void 0;
 		const channel = request.purpose === "answer" ? trigger.channel : asker?.channel ?? (ticket ? this.resultChannel(ticket) : void 0);
 		if (!channel) throw new UserError("noChannel");
-		const text = attention && channel.source === "momo" && channel.address.stream === "chat" && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
+		const latest = ticket ? latestAssignment(ticket) : void 0;
+		const answers = ticket?.answers;
+		const authorized = request.purpose === "answer" && trigger && ticket && answers && answers.includes(trigger.id);
+		const stillFailed = !(ticket ? trigger?.id === resultTriggerId(ticket) : false) || Boolean(ticket && (liveTicket(ticket) ? latest?.report?.state === "failed" && waitsForPerson(ticket) && !this.hasUnresolvedLinkedInput(ticket) : outcome === "failed"));
+		const explicitFailedAuth = Boolean(authorized && stillFailed && ticket.failedAnswers?.includes(trigger.id));
+		const legacyFailedAuth = Boolean(authorized && ticket.failedAnswers === void 0 && !liveTicket(ticket) && outcome === "failed" && !ticket.chatResultReplyId);
+		const failedAnswer = explicitFailedAuth || legacyFailedAuth;
+		const failedAssignment = ticket && trigger ? ticket.assignments.findLast((item) => item.report?.failedAnswerTriggerId === trigger.id) : void 0;
+		const targetAssignment = failedAnswer ? failedAssignment ?? latest : latest;
+		const durable = Boolean((request.durableChatResult || failedAnswer) && ticket && this.isMomoChat(channel));
+		const resultId = ticket && this.isMomoChat(channel) ? this.chatResultKey(ticket, channel, {
+			triggerId: trigger?.id,
+			assignment: targetAssignment,
+			durable,
+			failedAssignment
+		}) : void 0;
+		if (resultId && request.purpose === "answer" && !authorized) {
+			const status = this.options.outbox.status(resultId);
+			if (status) return {
+				id: resultId,
+				status,
+				reused: true
+			};
+		}
+		const id = attention ? key("attention-reply", attention.id) : durable ? resultId : key("reply", trigger?.id ?? ticket?.id ?? "", request.text);
+		const existing = this.options.outbox.status(id);
+		if (request.purpose === "answer" && ticket && !authorized && !existing) throw new UserError("noAnswer");
+		const text = attention && this.isMomoChat(channel) && !request.text.includes(attention.question) ? `${request.text}\n\n${attention.question}` : request.text;
 		this.options.outbox.send({
 			id,
 			channel,
 			text,
 			kind: "reply",
 			...ticket ? { ticketId: ticket.id } : {},
+			...durable ? { resultOutcome: failedAnswer || outcome === "failed" ? "failed" : "completed" } : {},
+			...authorized && resultId && !durable && liveTicket(ticket) && trigger.id === resultTriggerId(ticket) ? { intermediate: true } : {},
+			...authorized && resultId && !durable && trigger.id !== resultTriggerId(ticket) ? { resultOutcome: "completed" } : {},
 			...attention ? { attentionId: attention.id } : {}
 		});
-		if (request.purpose === "answer" && ticket && trigger && ticket.answers?.includes(trigger.id)) {
-			ticket.answers = ticket.answers.filter((item) => item !== trigger.id);
+		if (authorized) {
+			ticket.answers = answers.filter((item) => item !== trigger.id);
+			if (ticket.failedAnswers?.length) ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== trigger.id);
+			if (durable && (!failedAssignment || failedAssignment === latestAssignment(ticket))) ticket.chatResultReplyId = id;
+			ticket.updatedAt = this.now();
 			this.repo.tickets.save(ticket);
+		} else if (durable && ticket && request.purpose === "result") {
+			const current = resultTriggerId(ticket);
+			let changed = ticket.chatResultReplyId !== id;
+			if (changed) ticket.chatResultReplyId = id;
+			if (ticket.answers?.includes(current)) {
+				ticket.answers = ticket.answers.filter((item) => item !== current);
+				changed = true;
+			}
+			if (ticket.failedAnswers?.includes(current)) {
+				ticket.failedAnswers = ticket.failedAnswers.filter((item) => item !== current);
+				changed = true;
+			}
+			if (changed) {
+				ticket.updatedAt = this.now();
+				this.repo.tickets.save(ticket);
+			}
 		}
 		return {
 			id,
@@ -1594,21 +1880,48 @@ var Replies = class extends EnginePart {
 			reused: existing !== void 0
 		};
 	}
+	isMomoChat(channel) {
+		return channel?.source === "momo" && channel.address.stream === "chat";
+	}
+	/**
+	* Deterministic durable chat-result receipt key for a MoMo chat channel.
+	* Preserves the legacy base key whenever unused, scopes to the owning assignment (and report timestamp if reused on the
+	* same assignment after a steer) when an earlier receipt already occupies the base key, and resolves the newest receipt on replay.
+	*/
+	chatResultKey(ticket, channel, options) {
+		const base = key("chat-result", ticket.id, channel.thread, channel.address.messageId ?? "");
+		const scoped = (assignment) => key("chat-result", ticket.id, assignment.id, channel.thread, channel.address.messageId ?? "");
+		const reportScoped = (assignment) => assignment.report?.at ? key("chat-result", ticket.id, assignment.id, assignment.report.at, channel.thread, channel.address.messageId ?? "") : scoped(assignment);
+		const targetsCurrentTurn = options.triggerId === void 0 || options.triggerId === resultTriggerId(ticket);
+		if (!options.durable) {
+			if (targetsCurrentTurn && ticket.chatResultReplyId && this.options.outbox.status(ticket.chatResultReplyId) !== void 0) return ticket.chatResultReplyId;
+			if (options.failedAssignment) {
+				const rep = reportScoped(options.failedAssignment);
+				if (this.options.outbox.status(rep) !== void 0) return rep;
+				const asc = scoped(options.failedAssignment);
+				if (this.options.outbox.status(asc) !== void 0) return asc;
+			}
+			return base;
+		}
+		if (targetsCurrentTurn && ticket.chatResultReplyId && this.options.outbox.status(ticket.chatResultReplyId) !== void 0) return ticket.chatResultReplyId;
+		if (this.options.outbox.status(base) === void 0) return base;
+		const owner = options.assignment;
+		if (!owner) return base;
+		const asc = scoped(owner);
+		if (this.options.outbox.status(asc) === void 0) return asc;
+		const rep = reportScoped(owner);
+		if (this.options.outbox.status(rep) === void 0) return rep;
+		return key("chat-result", ticket.id, owner.id, ticket.ended?.at ?? this.now(), channel.thread, channel.address.messageId ?? "");
+	}
 	/** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
 	sourceChannel(ticket) {
 		return this.source(ticket)?.channel ?? ticket.channels[0];
 	}
-	/**
-	* Where a ticket's closing result goes: normally its origin conversation, or for a MoMo chat ticket with a newer
-	* cross-thread attached MoMo chat follow-up, that active follow-up's chat channel so its run settles with the result.
-	*/
 	resultChannel(ticket) {
 		const origin = this.sourceChannel(ticket);
-		if (origin?.source === "momo" && origin.address.stream === "chat") for (let i = ticket.inputs.length - 1; i >= 0; i--) {
-			const input = ticket.inputs[i];
-			if (input.kind !== "trigger") continue;
-			const latest = this.repo.triggers.get(input.triggerId);
-			if (latest?.human && latest.channel?.source === "momo" && latest.channel.address.stream === "chat" && latest.channel.thread !== origin.thread) return latest.channel;
+		if (this.isMomoChat(origin)) {
+			const turn = this.repo.triggers.get(resultTriggerId(ticket));
+			if (turn?.human && this.isMomoChat(turn.channel) && !this.repo.triggers.disposition(turn.id)?.handbacks?.some((item) => item.ticketId === ticket.id)) return turn.channel;
 		}
 		return origin;
 	}
@@ -1680,7 +1993,12 @@ var Engine = class {
 		for (const ticket of this.repo.tickets.active()) if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => {
 			this.tickets.wake(ticket.id);
 		});
-		for (const thread of this.repo.threads.active()) if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => {
+		const hasDirectHuman = (thread) => thread.pending.some((id) => {
+			const trigger = this.repo.triggers.get(id);
+			return Boolean(trigger?.human && trigger.addressed === "direct");
+		});
+		const pendingThreads = this.repo.threads.active().filter((thread) => thread.pending.length && !thread.evaluating).sort((a, b) => Number(hasDirectHuman(b)) - Number(hasDirectHuman(a)));
+		for (const thread of pendingThreads) this.repo.atomic(() => {
 			this.evals.start(thread.key, policy);
 		});
 	}
@@ -1744,6 +2062,12 @@ var Engine = class {
 	reply(request) {
 		return this.repo.atomic(() => this.replies.reply(request));
 	}
+	/** Re-enqueue active in-flight evaluations onto a newly rotated main Session. */
+	requeueInFlightEvals() {
+		this.repo.atomic(() => {
+			this.evals.requeueInFlight();
+		});
+	}
 	/** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
 	candidateDelivered(evalId) {
 		this.repo.atomic(() => {
@@ -1772,6 +2096,19 @@ var Engine = class {
 		return this.repo.atomic(() => this.tickets.dropSubscriptions(thread, "person"));
 	}
 	/**
+	* Actively wake, steer, request status from, or resume an open ticket's worker session, optionally clearing stale attention.
+	* @throws UserError when the ticket is unknown or ended.
+	*/
+	nudgeTicket(ticketId, options) {
+		return this.repo.atomic(() => this.tickets.nudge(ticketId, options));
+	}
+	/**
+	* Actively close an open ticket (e.g. superseded, obsolete, duplicate, or stale-attention session).
+	*/
+	closeTicket(ticketId, options) {
+		return this.repo.atomic(() => this.tickets.close(ticketId, options));
+	}
+	/**
 	* A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
 	* @throws UserError when the ticket is unknown.
 	*/
@@ -1786,8 +2123,8 @@ var Engine = class {
 	retryTicket(ticketId) {
 		return this.repo.atomic(() => this.tickets.retry(ticketId));
 	}
-	settleFailure(id, updatedAt, count, recover) {
-		return this.repo.atomic(() => this.tickets.settleFailure(id, updatedAt, count, recover));
+	settleFailure(id, updatedAt, count, recover, graceMs = 0) {
+		return this.repo.atomic(() => this.tickets.settleFailure(id, updatedAt, count, recover, graceMs));
 	}
 	/**
 	* The Executor's fact that an Assignment runs; the Inputs that wait for it go out.
@@ -1818,10 +2155,8 @@ var Engine = class {
 		});
 	}
 	/** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */
-	turnEnded(ticketId, assignmentId) {
-		this.repo.atomic(() => {
-			this.assignments.turnEnded(ticketId, assignmentId);
-		});
+	turnEnded(ticketId, assignmentId, exhausted = false) {
+		return this.repo.atomic(() => this.assignments.turnEnded(ticketId, assignmentId, exhausted));
 	}
 	/** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
 	deliveryFailed(ticketId, assignmentId, error) {
@@ -2740,9 +3075,9 @@ var Effects = class {
 		this.seq = Number(store.db.prepare("SELECT IFNULL(MAX(seq), 0) AS seq FROM effect").get()?.seq ?? 0);
 	}
 	/** Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its queue position. */
-	enqueue(kind, key, payload) {
-		this.store.db.prepare(`INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE
-      SET value = excluded.value, generation = generation + 1, attempts = 0, error = '', due = excluded.due`).run(kind, key, JSON.stringify(payload), ++this.seq, this.now(), new Date(this.now()).toISOString());
+	enqueue(kind, key, payload, priority = 0) {
+		this.store.db.prepare(`INSERT INTO effect (kind, key, value, seq, priority, due, since) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE
+      SET value = excluded.value, generation = generation + 1, priority = MAX(priority, excluded.priority), attempts = 0, error = '', due = excluded.due`).run(kind, key, JSON.stringify(payload), ++this.seq, priority, this.now(), new Date(this.now()).toISOString());
 		this.kick();
 	}
 	handle(kind, run, options = {}) {
@@ -2799,7 +3134,7 @@ var Effects = class {
 		if (!this.started || this.stopped) return;
 		for (const [kind, handler] of this.handlers) try {
 			const running = new Set([...this.tasks].filter((task) => task.kind === kind).map((task) => task.key));
-			const rows = handler.ordered ? this.store.db.prepare("SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1").all(kind) : this.store.db.prepare("SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?").all(kind, this.now(), 16 + running.size);
+			const rows = handler.ordered ? this.store.db.prepare("SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1").all(kind) : this.store.db.prepare("SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY priority DESC, seq LIMIT ?").all(kind, this.now(), 16 + running.size);
 			const ready = handler.ordered && running.size ? [] : rows.filter((row) => row.due <= this.now() && !running.has(row.key));
 			let room = ready.length ? handler.limit() - running.size : 0;
 			for (const row of ready) {
@@ -3210,6 +3545,11 @@ function transcriptEntry(event) {
 	};
 }
 //#endregion
+//#region src/skill-name.ts
+/** Use the exact same invocation name in DSH, prompt discovery and the editor. */
+const SKILL_PREFIX = "dsh-superagent-";
+const skillName = (key, prefix = SKILL_PREFIX) => key === "connectors" ? key : prefix + key;
+//#endregion
 //#region src/app/views/text.ts
 /** Text sanitization and formatting helpers for plain-text previews and HTML-free Markdown in views. */
 const ENTITIES = {
@@ -3450,10 +3790,20 @@ function threadFacts(store, thread) {
 		facts: thread.meta.facts ?? {}
 	};
 }
-const ticketLine = (view, ticket) => ({
-	...ticketSummary(ticket),
-	threads: view.threadsOf(ticket.id).map((thread) => threadFacts(view.store, thread))
-});
+const ticketLine = (view, ticket) => {
+	const openFollows = (ticket.follows ?? []).filter((follow) => !follow.closed).length;
+	return {
+		...ticketSummary(ticket),
+		...ticket.chatResultReplyId ? { resultDelivery: view.store.replyStatus(ticket.chatResultReplyId) } : {},
+		...ticket.channels.some((channel) => channel.source === "momo" && channel.address.stream === "chat") ? {
+			chatOriginTriggerId: resultTriggerId(ticket),
+			acceptedSteerTriggerIds: ticket.inputs.flatMap((input) => input.kind === "trigger" && input.acceptedSteer ? [input.triggerId] : [])
+		} : {},
+		...ticket.answers?.length ? { pendingAnswerTriggerIds: ticket.answers } : {},
+		...openFollows ? { openFollowsCount: openFollows } : {},
+		threads: view.threadsOf(ticket.id).map((thread) => threadFacts(view.store, thread))
+	};
+};
 function threadTitle(store, thread) {
 	const label = attribute(thread.meta.label);
 	if (label) return label;
@@ -3620,7 +3970,16 @@ async function candidateCard(host, candidate) {
 	})));
 	const others = candidate.triggers.filter((trigger) => trigger.id !== primary.id);
 	const isSingleMomoTranscript = others.length === 0 && primary.source === "momo" && primary.meta.stream === "transcripts";
-	const message = triggerMessage(primary, await sourceLink(host, primary), void 0, repliedTo(host, primary), isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : void 0);
+	let previousDate = "";
+	const compact = isSingleMomoTranscript && primary.text.startsWith("[MoMo 同步录音转写 |") ? primary.text.replace(/^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)\] /gm, (stamp, date, clock) => {
+		if (previousDate === date) return `[${clock}] `;
+		previousDate = date;
+		return stamp;
+	}) : primary.text;
+	const message = triggerMessage(compact.length <= 2400 ? {
+		...primary,
+		text: compact
+	} : primary, await sourceLink(host, primary), void 0, repliedTo(host, primary), isSingleMomoTranscript ? MOMO_TRANSCRIPT_CARD_CHARS : void 0);
 	const cardComplete = !("chars" in message || "read" in message) && others.length === 0;
 	return {
 		...message,
@@ -3889,8 +4248,6 @@ const TEAM_HEADINGS = {
 	delivery: "Delivery requirements"
 };
 const SKILL_NAME = /^[a-z][a-z0-9-]*$/;
-/** Prefix prepended to skill names when registering them in DSH Sessions. */
-const SKILL_PREFIX = "dsh-superagent-";
 const SkillNameSchema = z.string().regex(SKILL_NAME).refine((name) => !Object.keys(sourceSkills).includes(name), "This name belongs to a built-in skill");
 /** A team's text for a built-in part, and `base`, the key of the built-in text it was edited from. */
 const OverrideSchema = z.object({
@@ -4249,8 +4606,17 @@ async function savePrompts(host, config, baseRevision, origin) {
 }
 //#endregion
 //#region src/app/resources.ts
+/** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 const RESOURCES = [
+	{
+		name: "sessions",
+		holds: "live main session health, worker slots and open worker sessions"
+	},
+	{
+		name: "session/<ticket-id>",
+		holds: "live worker session details, jobs, recent activity and errors"
+	},
 	{
 		name: "tickets",
 		holds: "ticket cards, newest first; a card's state is person/review after a ready report, person/blocked or person/failed after those reports, person/answer with a question, person/delivery when an input could not reach the worker, working or working/queued while it works, idle once the worker ended its turn without a report, else how the ticket ended"
@@ -4438,6 +4804,12 @@ async function transcript(host, ticketId, signal) {
 	return events;
 }
 const ROUTES = [
+	["sessions", async (read) => main(read).sessionManager.inspect()],
+	["session/", async (read) => {
+		const host = main(read);
+		if (!read.rest || read.rest.includes("/")) throw new Error("Unknown context resource");
+		return host.sessionManager.inspect(read.rest);
+	}],
 	["tickets", (read) => {
 		const host = main(read), tickets = host.store.tickets.list();
 		const card = (ticket) => ({
@@ -4504,8 +4876,8 @@ const ROUTES = [
 				revision: session.revision
 			})),
 			skills: {
-				built_in: skills.filter((name) => !(name in current.config.skills)).map((name) => `dsh-superagent-${name}`),
-				team: Object.keys(current.config.skills).map((name) => `dsh-superagent-${name}`)
+				built_in: skills.filter((name) => !(name in current.config.skills)).map((name) => skillName(name)),
+				team: Object.keys(current.config.skills).map((name) => skillName(name))
 			},
 			items: history.revisions.map(({ previousRevision, savedAt, ...version }) => ({
 				...version,
@@ -4803,9 +5175,10 @@ var MasterAssessor = class {
 			this.host.engine.candidateDelivered(evalId);
 		}, { limit: () => host.paused() ? 0 : 4 });
 	}
-	/** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */
+	/** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session, prioritizing explicit human requests over background transcripts. */
 	request(candidate) {
-		this.host.effects.enqueue("assessment", candidate.evalId, { triggerId: candidate.triggers[0].id });
+		const priority = candidate.strength === "explicit" ? 10 : 0;
+		this.host.effects.enqueue("assessment", candidate.evalId, { triggerId: candidate.triggers[0].id }, priority);
 	}
 	/** Whether `evalId` is still the active evaluation for `trigger`. */
 	live(evalId, trigger) {
@@ -5321,6 +5694,68 @@ const fromPerson = (input) => input?.kind === "trigger" ? !!input.human && !inpu
 * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
 */
 var PrepareFailed = class extends Error {};
+const NON_TRANSIENT_CODES = /* @__PURE__ */ new Set([
+	"AUTH",
+	"QUOTA",
+	"ACCOUNT_QUOTA",
+	"ACCOUNT_SIGN_IN_REQUIRED",
+	"ACCOUNT_TOKEN_INVALID",
+	"INVALID_CREDENTIAL",
+	"MISSING_CREDENTIAL",
+	"INVALID_REQUEST",
+	"CONTEXT_WINDOW_EXCEEDED",
+	"MODEL_SWITCH_COMPACTION_FAILED",
+	"CONTENT_REFUSED",
+	"NO_ADAPTER",
+	"UNKNOWN_MODEL",
+	"MODEL_UNSUPPORTED",
+	"UNSUPPORTED_CONTENT",
+	"UNSUPPORTED_OPTION",
+	"UNSUPPORTED_REASONING_EFFORT",
+	"INVALID_CONFIG",
+	"CLIENT_UPGRADE_REQUIRED",
+	"ABORTED",
+	"INVALID_ADAPTER",
+	"INVALID_CATALOG",
+	"INVALID_PREPARED_CALL",
+	"INVALID_REPLAY_STATE"
+]);
+const TRANSIENT_CODES = /* @__PURE__ */ new Set([
+	"RATE_LIMIT",
+	"SERVER",
+	"STREAM_CLOSED",
+	"TIMEOUT",
+	"TRANSPORT",
+	"EMPTY_RESPONSE",
+	"MALFORMED_RESPONSE"
+]);
+const NON_TRANSIENT = new RegExp([
+	"\\b(?:401|403)\\b",
+	"invalid[\\s_-]*api[\\s_-]*key",
+	"token.*expired",
+	"please try signing in",
+	"unauthorized",
+	"unauthenticated",
+	"no credits? remaining",
+	"insufficient[\\s_-]*(?:quota|credits?|balance|funds)",
+	"credit balance is too low",
+	"budget[\\s_-]*exceeded",
+	"budget has been exceeded",
+	"out of (?:credits?|quota)",
+	"payment[\\s_-]*required",
+	"account[\\s_-]*quota",
+	"usage limit has been reached",
+	"usage[\\s_-]*limit(?:[\\s_-]*reached)?",
+	"quota[\\s_-]*exceeded",
+	"billing[\\s_-]*hard[\\s_-]*limit",
+	"(?:reached|exceeded|hit)\\s+(?:your|the)\\s+(?:[\\w-]+\\s+){0,3}(?:usage|plan|model|credit|quota|billing|spending|daily|weekly|monthly|account|subscription)\\s+limit",
+	"(?:usage|plan|token\\s+plan|coding\\s+plan|subscription|billing|spending|credit|free\\s+tier)\\s+(?:usage\\s+)?(?:limit|quota|cap)\\s+(?:reached|exceeded|exhausted|hit)",
+	"(?:quota|credits?|balance|allowance)\\s+(?:has\\s+been\\s+|is\\s+)?(?:exhausted|depleted|used\\s+up)",
+	"(?:额度|配额|余额|积分|点数|算力|资源包|套餐(?:用量|额度|配额)?)(?:已)?(?:不足|用完|用尽|耗尽|超限|用罄|归零|为\\s*0)",
+	"(?:用量|额度|配额|积分|套餐)(?:已)?(?:达|达到|到达|超出|超过|触及)上限",
+	"(?:已)?(?:达到|到达|超出|超过|触及)[^。\\n]{0,24}(?:用量|额度|配额|套餐|积分|消费|账单)(?:上限|限额)",
+	"欠费"
+].join("|"), "i");
 const PASSING = new RegExp([
 	"ECONNRESET",
 	"ECONNREFUSED",
@@ -5332,20 +5767,57 @@ const PASSING = new RegExp([
 	"socket hang up",
 	"fetch failed",
 	"network error",
+	"connection error",
+	"connect timeout",
+	"stream idle timeout",
+	"websocket[^\\n]*(?:closed|error|disconnect|reset|timeout)",
+	"closed before",
+	"code[=:]\\s*10(?:01|06|11|12|13)",
+	"temporarily unavailable",
+	"bad gateway",
+	"service unavailable",
+	"gateway timeout",
 	"overloaded",
 	"rate limit",
-	"\\b(?:408|429|50[0-4])\\b"
+	"\\b(?:408|429|50[0-4]|529)\\b"
 ].join("|"), "i");
+function structuredFailure(error) {
+	const obj = error;
+	const rawCode = obj?.failure?.code ?? obj?.code;
+	const rawStatus = obj?.failure?.status ?? obj?.status;
+	const code = typeof rawCode === "string" && rawCode.trim() ? rawCode.trim().toUpperCase() : void 0;
+	const status = typeof rawStatus === "number" && Number.isFinite(rawStatus) ? rawStatus : void 0;
+	return {
+		...code ? { code } : {},
+		...status !== void 0 ? { status } : {}
+	};
+}
+/** Formats an executor error while preserving structured DSH `LlmError` code/status and `PrepareFailed` marker. */
+function formatFailureSummary(error) {
+	if (error instanceof PrepareFailed) return `PrepareFailed: ${error.message}`;
+	const base = String(error);
+	const { code, status } = structuredFailure(error);
+	if (!code && status === void 0) return base;
+	const tag = `[${[code ? `code=${code}` : "", status !== void 0 ? `status=${status}` : ""].filter(Boolean).join(" ")}]`;
+	return base.includes(tag) ? base : `${tag} ${base}`;
+}
 /**
-* True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
-* connection that was refused, reset, timed out, or could not resolve its host.
+* True when an error represents a transient network or model-provider failure: reads structured DSH `LlmError.failure`
+* code/status first, then falls back to text classification, strictly rejecting prepare, auth, and quota failures.
 */
 function transient(error) {
-	const status = error?.status;
-	if (typeof status === "number") return status === 408 || status === 429 || status >= 500;
-	const text = error instanceof Error ? `${error.name} ${error.message} ${String(error.code ?? "")}` : String(error);
+	if (error instanceof PrepareFailed) return false;
+	const { code, status } = structuredFailure(error);
+	if (code && NON_TRANSIENT_CODES.has(code)) return false;
+	if (status !== void 0 && (status === 400 || status === 401 || status === 402 || status === 403 || status === 404 || status === 422)) return false;
+	const errObj = error;
+	const text = error instanceof Error ? `${error.name} ${error.message} ${String(errObj?.code ?? "")}` : errObj && typeof errObj === "object" ? `${String(errObj.name ?? "")} ${String(errObj.message ?? "")} ${String(errObj.code ?? "")}`.trim() || String(error) : String(error);
+	if (NON_TRANSIENT.test(text)) return false;
+	if (code && TRANSIENT_CODES.has(code)) return true;
+	if (status !== void 0) return status === 408 || status === 429 || status >= 500;
 	return PASSING.test(text);
 }
+const MISSING_REPORT_NUDGE = "Your turn ended without calling orchestrator_report. If you received a follow-up correction, acknowledge it with orchestrator_ack first; then report the verified outcome now with orchestrator_report (use state=\"ready\" with result_text if finished, state=\"waiting\" if awaiting external review, or state=\"blocked\" with human_action if owner input is needed). Do not redo already completed work.";
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name, id) => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`;
 /** Looks up a ticket's origin trigger in Store. */
@@ -5399,6 +5871,7 @@ function triggerMessage(trigger, link, note, repliesTo, limit = TRIGGER_CHARS) {
 		from: trigger.actor.id,
 		thread: threadKey(trigger.threads[0]),
 		at: trigger.at,
+		...trigger.parentTriggerId ? { parent_trigger_id: trigger.parentTriggerId } : {},
 		...capped(trigger.text, limit, `trigger/${trigger.id}`),
 		...link,
 		...note ? { routing_note: note } : {},
@@ -5520,6 +5993,8 @@ var DshExecutor = class {
 	left = /* @__PURE__ */ new Map();
 	/** When a person's message typed into a worker's Session last started a turn, by ticket. */
 	personal = /* @__PURE__ */ new Map();
+	/** Assignments that already received an automatic missing-report nudge after finishing a turn with text but no orchestrator_report. */
+	reportNudged = /* @__PURE__ */ new Set();
 	/** The timers of workers that go on after a passing failure, which dispose clears. */
 	timers = /* @__PURE__ */ new Set();
 	/** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
@@ -5660,6 +6135,7 @@ var DshExecutor = class {
 	stop(ticket, assignment, reason) {
 		this.transient.delete(assignment.id);
 		this.transient.delete(`launch:${assignment.id}`);
+		this.reportNudged.delete(assignment.id);
 		const report = assignment.report;
 		const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at;
 		const ownTurn = (report?.state === "ready" || report?.state === "dropped") && !busy;
@@ -5718,16 +6194,27 @@ var DshExecutor = class {
 	launchFailed(ticketId, assignmentId, error) {
 		const ticket = this.host.store.tickets.get(ticketId);
 		if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return;
-		this.failed(ticketId, String(error));
+		this.failed(ticketId, formatFailureSummary(error));
 	}
 	/** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
 	failed(ticketId, summary) {
 		this.host.store.atomic(() => {
+			const current = this.host.store.tickets.get(ticketId);
+			let pendingChatTriggerId;
+			if (current && liveTicket(current) && !current.attention) {
+				if (explicitMomoChat(current, this.host.store.triggers.get(current.origin.triggerId))) {
+					const targetId = resultTriggerId(current);
+					const trig = this.host.store.triggers.get(targetId);
+					if (trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
+				}
+			}
 			const updated = this.host.engine.report(ticketId, {
 				state: "failed",
-				summary
+				summary,
+				executorFailure: true,
+				...pendingChatTriggerId ? { answers: pendingChatTriggerId } : {}
 			});
-			this.relay(resultRelay(updated, "failed", summary));
+			this.relay(resultRelay(updated, "failed", summary, pendingChatTriggerId));
 		});
 	}
 	relay({ id, text }) {
@@ -5829,7 +6316,7 @@ var DshExecutor = class {
 				return;
 			}
 			this.background(Promise.resolve().then(() => {
-				this.failed(ticket.id, String(error));
+				this.failed(ticket.id, formatFailureSummary(error));
 			}));
 		}));
 	}
@@ -5919,6 +6406,46 @@ var DshExecutor = class {
 		};
 		this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go);
 	}
+	/** Sends a one-time wake prompt when a worker finishes an explicit MoMo chat turn with substantive text but forgot to call `orchestrator_report`. */
+	nudgeMissingReport(ticketId, assignmentId) {
+		this.reportNudged.add(assignmentId);
+		this.resuming.add(assignmentId);
+		const go = () => {
+			if (this.host.closing()) {
+				this.resuming.delete(assignmentId);
+				return;
+			}
+			const ticket = this.host.store.tickets.get(ticketId);
+			if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) {
+				this.resuming.delete(assignmentId);
+				return;
+			}
+			if (this.host.paused()) {
+				this.after(SLOT_WAIT_MS, go);
+				return;
+			}
+			const sessionId = workerSessionId(ticketId);
+			const waking = !this.running(ticket);
+			try {
+				if (waking) this.slots.reserve(ticketId, "wake");
+			} catch (failure) {
+				if (!(failure instanceof Later)) {
+					this.resuming.delete(assignmentId);
+					throw failure;
+				}
+				this.after(SLOT_WAIT_MS, go);
+				return;
+			}
+			const sent = this.host.sessions.prompt(sessionId, `missing-report:${assignmentId}`, MISSING_REPORT_NUDGE, "queue");
+			this.background(sent.finally(() => {
+				if (waking) this.slots.free(ticketId);
+				this.resuming.delete(assignmentId);
+			}).catch((failure) => {
+				this.failed(ticketId, String(failure));
+			}));
+		};
+		go();
+	}
 	/** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
 	after(ms, then) {
 		const timer = setTimeout(() => {
@@ -5960,7 +6487,7 @@ var DshExecutor = class {
 		const handedOff = (stored) => {
 			const assignment = runningAssignment(stored), report = assignment?.report;
 			const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at;
-			return (report?.state === "ready" || !!stored.attention) && !since || waitsForPerson(stored);
+			return (report?.state === "ready" || report?.state === "waiting" || !!stored.attention) && !since || waitsForPerson(stored);
 		};
 		const before = live();
 		if (!before || this.host.closing()) return;
@@ -5991,7 +6518,6 @@ var DshExecutor = class {
 		}
 		const current = live();
 		if (this.host.closing() || look.signal.aborted || !quiet && !limit.signal.aborted || !current || this.resuming.has(idle.id)) return;
-		if (quiet) this.host.engine.turnEnded(ticket.id, idle.id);
 		let stopped = "";
 		if (!quiet) {
 			const sessionId = workerSessionId(ticket.id), minutes = BACKGROUND_LIMIT_MS / 6e4;
@@ -6003,22 +6529,40 @@ var DshExecutor = class {
 			}
 			stopped = jobs.length ? `Background jobs ran ${minutes} minutes after the worker's turn ended and were killed: ${jobs.join(", ")}.` : `Subagents still ran ${minutes} minutes after the worker's turn ended.`;
 		}
-		if (handedOff(current)) return;
+		if (handedOff(current)) {
+			if (quiet) this.host.engine.turnEnded(ticket.id, idle.id);
+			return;
+		}
 		const last = agent.session.snapshotEvents().filter((event) => event.type === "assistant/message").at(-1);
-		const said = [last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "", stopped].filter(Boolean).join("\n\n");
+		const text = last?.type === "assistant/message" ? last.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim() : "";
+		const said = [text, stopped].filter(Boolean).join("\n\n");
+		if (quiet) {
+			const deliveredFollowups = current.inputs.filter((input) => input.kind === "trigger" && input.human && !input.context && input.deliveredTo === idle.id);
+			const hasUnresolvedLinked = current.inputs.some((input) => {
+				if (input.kind !== "trigger" || !input.parentTriggerId || input.acceptedSteer) return false;
+				const disposition = this.host.store.triggers.disposition(input.triggerId);
+				return !disposition?.acked?.includes(ticket.id) && !disposition?.handbacks?.some((item) => item.ticketId === ticket.id);
+			});
+			const followup = !!text && deliveredFollowups.some((input) => input.kind === "trigger" && !input.parentTriggerId);
+			const origin = this.host.store.triggers.get(current.origin.triggerId);
+			if ((!!text && !followup && !this.personal.has(ticket.id) && !current.undelivered.length && explicitMomoChat(current, origin) && !current.attention && !current.follows?.length && !runningAssignment(current)?.report || !!text && hasUnresolvedLinked && !current.undelivered.length && !this.personal.has(ticket.id)) && !this.reportNudged.has(idle.id)) {
+				this.nudgeMissingReport(ticket.id, idle.id);
+				return;
+			}
+			if (this.host.engine.turnEnded(ticket.id, idle.id, !followup && !this.personal.has(ticket.id))) return;
+		}
 		this.host.store.atomic(() => {
 			const before = latestReport(current)?.summary ?? "";
 			const summary = said || before;
 			let pendingChatTriggerId;
-			if (!current.attention && summary.trim()) {
+			if (!current.attention && text.trim()) {
 				const latestDelivered = [...current.inputs].reverse().find((input) => {
-					if (input.kind !== "trigger" || input.deliveredTo !== idle.id) return false;
+					if (input.kind !== "trigger" || input.deliveredTo !== idle.id || input.context) return false;
 					const trig = this.host.store.triggers.get(input.triggerId);
 					return !!trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && !!trig.channel;
 				});
-				const candidateId = latestDelivered?.kind === "trigger" ? latestDelivered.triggerId : current.origin.triggerId;
-				const trig = this.host.store.triggers.get(candidateId);
-				if (trig?.human && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
+				const trig = latestDelivered?.kind === "trigger" ? latestDelivered.readAt && !this.host.store.triggers.disposition(latestDelivered.triggerId)?.handbacks?.some((item) => item.ticketId === ticket.id) ? this.host.store.triggers.get(latestDelivered.triggerId) : void 0 : this.host.store.triggers.get(current.origin.triggerId);
+				if (trig?.human && !trig.parentTriggerId && trig.source === "momo" && trig.meta.stream === "chat" && trig.channel && !current.answers?.includes(trig.id) && !this.host.store.receipts.replied(trig.channel)) pendingChatTriggerId = trig.id;
 			}
 			const updated = this.host.engine.report(ticket.id, {
 				state: "waiting",
@@ -7033,7 +7577,9 @@ function storeReads(db) {
 		})),
 		droppedReplies: (limit = 20) => values("SELECT value FROM outbox WHERE dropped IS NOT NULL ORDER BY dropped DESC LIMIT ?", limit),
 		droppedSince: (since) => Number(db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE dropped >= ?").get(since)?.n ?? 0),
-		subscribedThreads: (source) => source ? values("SELECT value FROM thread WHERE subscribed = ? ORDER BY rowid", source) : values("SELECT value FROM thread INDEXED BY thread_subscribed WHERE subscribed IS NOT NULL ORDER BY rowid")
+		subscribedThreads: (source) => source ? values("SELECT value FROM thread WHERE subscribed = ? ORDER BY rowid", source) : values("SELECT value FROM thread INDEXED BY thread_subscribed WHERE subscribed IS NOT NULL ORDER BY rowid"),
+		/** Recently ended tickets ordered newest-first via the `ticket_ended_at` partial index without scanning full history. */
+		recentEndedTickets: (limit = 8, since) => since ? values("SELECT value FROM ticket WHERE ended_at IS NOT NULL AND ended_at >= ? ORDER BY ended_at DESC LIMIT ?", since, limit) : values("SELECT value FROM ticket WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT ?", limit)
 	};
 }
 //#endregion
@@ -7047,7 +7593,8 @@ const SETS = {
 	ticket: {
 		open: "INTEGER AS (CASE WHEN value -> '$.ended' IS NULL THEN 1 END)",
 		active: `INTEGER AS (CASE WHEN json_array_length(value, '$.undelivered') > 0
-      OR value ->> '$.assignments[#-1].state' IN ('pending', 'running') THEN 1 END)`
+      OR value ->> '$.assignments[#-1].state' IN ('pending', 'running') THEN 1 END)`,
+		ended_at: "TEXT AS (value ->> '$.ended.at')"
 	},
 	thread: {
 		active: "INTEGER AS (CASE WHEN json_array_length(value, '$.pending') > 0 OR value -> '$.evaluating' IS NOT NULL THEN 1 END)",
@@ -7099,12 +7646,11 @@ var Store = class {
             CREATE TABLE IF NOT EXISTS trigger_thread (thread TEXT NOT NULL, id TEXT NOT NULL, at TEXT NOT NULL, human INTEGER NOT NULL,
               PRIMARY KEY (thread, id));
             CREATE TABLE IF NOT EXISTS effect (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, seq INTEGER NOT NULL,
-              generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
+              generation INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
               since TEXT NOT NULL, PRIMARY KEY (kind, key));
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
-            CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
           `);
 					this.addColumns();
 					if (migrating) migrateTo11(this);
@@ -7137,6 +7683,10 @@ var Store = class {
 			}
 		}
 		if (!columns("effect").has("generation")) this.db.exec("ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0");
+		if (!columns("effect").has("priority")) this.db.exec("ALTER TABLE effect ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
+		this.db.exec("DROP INDEX IF EXISTS effect_due");
+		this.db.exec("DROP INDEX IF EXISTS effect_due_priority");
+		this.db.exec("CREATE INDEX IF NOT EXISTS effect_kind_priority_seq ON effect(kind, priority DESC, seq, due)");
 	}
 	/** Closes the underlying SQLite database connection. */
 	close() {
@@ -7366,14 +7916,10 @@ var Store = class {
 					reason: outcome
 				}
 			};
-			const { id, channel, text, kind, ticketId } = message;
+			const { id } = message;
 			const updated = this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'").run(JSON.stringify(settled), id);
 			if (!Number(updated.changes)) this.db.prepare("INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)").run(id, JSON.stringify({
-				id,
-				channel,
-				text,
-				kind,
-				...ticketId ? { ticketId } : {},
+				...message,
 				...settled
 			}));
 		},
@@ -7771,6 +8317,24 @@ const THREAD_FILTERS = [
 ];
 //#endregion
 //#region src/app/role-models.ts
+/** Failure codes that indicate a compaction call targeted a removed, unconfigured, or unusable prior model. */
+const COMPACTION_MODEL_FALLBACK_CODES = /* @__PURE__ */ new Set([
+	"UNKNOWN_MODEL",
+	"NO_ADAPTER",
+	"INVALID_CONFIG",
+	"MISSING_CREDENTIAL",
+	"INVALID_CREDENTIAL",
+	"MODEL_UNSUPPORTED",
+	"AUTH",
+	"QUOTA",
+	"ACCOUNT_QUOTA",
+	"ACCOUNT_SIGN_IN_REQUIRED",
+	"ACCOUNT_TOKEN_INVALID"
+]);
+const MAX_COMPACTION_OVERFLOW_TRIMS = 3;
+const MIN_COMPACTION_RETRY_MAX_TOKENS = 16384;
+const COMPACTION_OMISSION_NOTE = "[Earlier conversation messages were omitted to fit the compaction model context window.]";
+const MIN_TRUNCATED_BLOCK_CHARS = 512;
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 async function resolveRoleModel(ctx, model) {
 	const value = await ctx.llm.resolveCallConfig({
@@ -7804,6 +8368,10 @@ function currentSessionSelection(agent) {
 	return header?.provider && header?.model ? header : void 0;
 }
 const activeOverrides = /* @__PURE__ */ new WeakMap();
+/** Returns the pending or assembled role-model override installed on `agent`, if any. */
+function activeRoleSelection(agent) {
+	return activeOverrides.get(agent)?.current();
+}
 function installSelectionOverride(ctx, agent, initialSelection) {
 	const existing = activeOverrides.get(agent);
 	if (existing) {
@@ -7812,9 +8380,14 @@ function installSelectionOverride(ctx, agent, initialSelection) {
 	}
 	let pending = initialSelection;
 	let assembled;
-	activeOverrides.set(agent, { update(selection) {
-		pending = selection;
-	} });
+	activeOverrides.set(agent, {
+		update(selection) {
+			pending = selection;
+		},
+		current() {
+			return pending ?? assembled;
+		}
+	});
 	agent.ctx.effect(() => {
 		const disposers = [
 			agent.ctx.on("system-prompt/assemble", async (_assembly, _context, next) => {
@@ -7854,6 +8427,188 @@ function installSelectionOverride(ctx, agent, initialSelection) {
 			activeOverrides.delete(agent);
 			disposers.forEach((dispose) => dispose());
 		};
+	});
+}
+function messageCharWeight(message) {
+	if (!Array.isArray(message.content)) return 0;
+	let total = 0;
+	for (const block of message.content) if (block.type === "text" || block.type === "reasoning") total += block.text.length;
+	else if (block.type === "tool-call") total += block.name.length + block.arguments.length;
+	else total += 64;
+	return total;
+}
+function prependOmissionNotice(message) {
+	const noticeBlock = {
+		type: "text",
+		text: COMPACTION_OMISSION_NOTE
+	};
+	const content = message.content;
+	if (Array.isArray(content)) {
+		const first = content[0];
+		if (first && first.type === "text" && first.text === COMPACTION_OMISSION_NOTE) return message;
+		return {
+			...message,
+			content: [noticeBlock, ...content]
+		};
+	}
+	return message;
+}
+function shrinkOversizedMessageBlocks(messages) {
+	let shrunk = false;
+	const next = messages.map((message) => {
+		if (!Array.isArray(message.content)) return message;
+		let changed = false;
+		const content = message.content.map((block) => {
+			if ((block.type === "text" || block.type === "reasoning") && block.text.length > MIN_TRUNCATED_BLOCK_CHARS * 2) {
+				const keep = Math.max(MIN_TRUNCATED_BLOCK_CHARS, Math.floor(block.text.length / 2));
+				const head = Math.floor(keep * .65);
+				const tail = keep - head;
+				changed = true;
+				shrunk = true;
+				return {
+					...block,
+					text: `${block.text.slice(0, head)}\n...[truncated to fit compaction context window]...\n${block.text.slice(block.text.length - tail)}`
+				};
+			}
+			return block;
+		});
+		return changed ? {
+			...message,
+			content
+		} : message;
+	});
+	return shrunk ? next : null;
+}
+/**
+* Progressively trims the oldest middle messages of a compaction summarization request when the target
+* model's context window is smaller than the history accumulated under a previous wider-window model.
+* Preserves leading system messages, tool-call/result pairing by cutting on `user` turns, and the final
+* compaction instruction message. Returns `null` when no further reduction is possible.
+*/
+function trimCompactionMessagesForOverflow(messages) {
+	if (messages.length < 3) return null;
+	let headEnd = 0;
+	while (headEnd < messages.length - 1 && messages[headEnd].role === "system") headEnd += 1;
+	const tailIdx = messages.length - 1;
+	const middle = messages.slice(headEnd, tailIdx);
+	if (middle.length === 0) return null;
+	const head = messages.slice(0, headEnd);
+	const tail = messages[tailIdx];
+	if (middle.length >= 2) {
+		const weights = middle.map(messageCharWeight);
+		const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+		const targetDrop = Math.max(1, Math.floor(totalWeight * .45));
+		let dropped = 0;
+		let cutIdx = -1;
+		for (let i = 0; i < middle.length; i++) {
+			if (i > 0 && dropped >= targetDrop && middle[i].role === "user") {
+				cutIdx = i;
+				break;
+			}
+			dropped += weights[i];
+		}
+		if (cutIdx === -1) {
+			for (let i = middle.length - 1; i >= 1; i--) if (middle[i].role === "user") {
+				cutIdx = i;
+				break;
+			}
+		}
+		if (cutIdx > 0 && cutIdx < middle.length) {
+			const kept = middle.slice(cutIdx);
+			kept[0] = prependOmissionNotice(kept[0]);
+			return [
+				...head,
+				...kept,
+				tail
+			];
+		}
+	}
+	const shrunk = shrinkOversizedMessageBlocks(middle);
+	return shrunk ? [
+		...head,
+		...shrunk,
+		tail
+	] : null;
+}
+/**
+* Guards `purpose === 'compaction'` LLM stream calls against stale/removed previous models during model switches,
+* context-window overflow when switching from a wider-window model to a narrower one, and reasoning-model
+* `max-tokens` / no-text exhaustion where thinking tokens consume the summary budget before emitting text.
+* Buffers each attempt's stream chunks so failed or truncated attempts can be discarded and retried cleanly.
+*/
+function installCompactionModelFallback(ctx, resolveFallback) {
+	const internalCalls = /* @__PURE__ */ new WeakSet();
+	return ctx.on("llm/stream", (options, next) => {
+		if (options.purpose !== "compaction" || internalCalls.has(options)) return next();
+		return (async function* () {
+			let currentOptions = options;
+			let currentStream = next();
+			let switchedModel = false;
+			let overflowTrims = 0;
+			let relaxedBudgetOnce = false;
+			while (true) {
+				const buffered = [];
+				let hasText = false;
+				let finishChunk;
+				for await (const chunk of currentStream) {
+					buffered.push(chunk);
+					if (chunk.type === "text-delta" && chunk.text.trim().length > 0) hasText = true;
+					else if (chunk.type === "finish") finishChunk = chunk;
+				}
+				if (currentOptions.signal?.aborted || !finishChunk) {
+					for (const chunk of buffered) yield chunk;
+					return;
+				}
+				if (finishChunk.reason.kind === "stop" && hasText) {
+					for (const chunk of buffered) yield chunk;
+					return;
+				}
+				const failureCode = finishChunk.reason.kind === "error" ? String(finishChunk.reason.failure.code || "").trim().toUpperCase() : "";
+				if (!switchedModel && finishChunk.reason.kind === "error" && COMPACTION_MODEL_FALLBACK_CODES.has(failureCode)) {
+					const fallback = resolveFallback(currentOptions.sessionId);
+					if (fallback && (fallback.provider !== currentOptions.provider || fallback.model !== currentOptions.model)) {
+						switchedModel = true;
+						ctx.logger.warn("dsh-superagent compaction model %s/%s failed (%s); retrying with %s/%s", currentOptions.provider, currentOptions.model, failureCode, fallback.provider, fallback.model);
+						const { reasoningEffort: _staleEffort, ...rest } = currentOptions;
+						const nextOptions = {
+							...rest,
+							provider: fallback.provider,
+							model: fallback.model
+						};
+						internalCalls.add(nextOptions);
+						currentOptions = nextOptions;
+						currentStream = ctx.llm.stream(nextOptions);
+						continue;
+					}
+				}
+				const isTruncationOrEmpty = finishChunk.reason.kind === "max-tokens" || failureCode === "MAX_TOKENS" || finishChunk.reason.kind === "stop" && !hasText;
+				const isOverflow = failureCode === "CONTEXT_WINDOW_EXCEEDED";
+				if ((isOverflow || isTruncationOrEmpty) && overflowTrims < MAX_COMPACTION_OVERFLOW_TRIMS) {
+					const trimmed = trimCompactionMessagesForOverflow(currentOptions.messages);
+					const currentMaxTokens = typeof currentOptions.maxTokens === "number" && Number.isFinite(currentOptions.maxTokens) ? currentOptions.maxTokens : void 0;
+					const bumpedMaxTokens = isTruncationOrEmpty && (currentMaxTokens === void 0 || currentMaxTokens < MIN_COMPACTION_RETRY_MAX_TOKENS) ? MIN_COMPACTION_RETRY_MAX_TOKENS : currentMaxTokens;
+					const canRelaxWithoutTrim = !trimmed && isTruncationOrEmpty && !relaxedBudgetOnce && (currentOptions.reasoningEffort !== void 0 || bumpedMaxTokens !== currentMaxTokens);
+					if (trimmed || canRelaxWithoutTrim) {
+						if (trimmed) overflowTrims += 1;
+						else relaxedBudgetOnce = true;
+						const cause = isOverflow ? "context window exceeded" : finishChunk.reason.kind === "max-tokens" || failureCode === "MAX_TOKENS" ? "max-tokens truncation" : "empty summary text";
+						ctx.logger.warn("dsh-superagent compaction for %s/%s hit %s; retrying (%d -> %d messages, pass %d)", currentOptions.provider, currentOptions.model, cause, currentOptions.messages.length, trimmed ? trimmed.length : currentOptions.messages.length, overflowTrims);
+						const { reasoningEffort: _dropEffort, ...rest } = currentOptions;
+						const nextOptions = {
+							...rest,
+							messages: trimmed ?? currentOptions.messages,
+							...bumpedMaxTokens !== void 0 ? { maxTokens: bumpedMaxTokens } : {}
+						};
+						internalCalls.add(nextOptions);
+						currentOptions = nextOptions;
+						currentStream = ctx.llm.stream(nextOptions);
+						continue;
+					}
+				}
+				for (const chunk of buffered) yield chunk;
+				return;
+			}
+		})();
 	});
 }
 /** Actively align an existing or newly created session with its configured role model without mutating the global DSH default. */
@@ -8760,6 +9515,7 @@ function setupView(runtime) {
 function stateView(runtime) {
 	const settings = runtime.store.settings();
 	const orchestratorError = runtime.sessions.turnError(runtime.masterId) ?? null;
+	const masterSession = runtime.masterSession?.() ?? null;
 	return {
 		setup: setupView(runtime),
 		load: {
@@ -8769,7 +9525,8 @@ function stateView(runtime) {
 		masterId: runtime.masterId,
 		paused: settings.paused,
 		health: runtime.health,
-		orchestratorError
+		orchestratorError,
+		masterSession
 	};
 }
 const views = (runtime) => ({
@@ -8905,9 +9662,10 @@ function routes(runtime) {
 			const seen = z.object({
 				updatedAt: z.string().min(1),
 				assignments: z.number().int().positive(),
-				recover: z.boolean()
+				recover: z.boolean(),
+				graceMs: z.number().int().nonnegative().max(6e5).optional()
 			}).parse(await body());
-			return { outcome: runtime.engine.settleFailure(ticket(params.id), seen.updatedAt, seen.assignments, seen.recover) };
+			return { outcome: runtime.engine.settleFailure(ticket(params.id), seen.updatedAt, seen.assignments, seen.recover, seen.graceMs ?? 0) };
 		},
 		"POST tickets/:id/retry": ({ params }) => {
 			const id = ticket(params.id);
@@ -8918,6 +9676,27 @@ function routes(runtime) {
 			const id = ticket(params.id);
 			runtime.engine.stopTicket(id);
 			return { stopped: true };
+		},
+		"POST tickets/:id/close": async ({ params, body }) => {
+			const id = ticket(params.id);
+			const parsed = z.object({
+				outcome: z.enum([
+					"completed",
+					"stopped",
+					"dropped"
+				]),
+				reason: z.string().trim().min(1).max(500),
+				supersededBy: z.string().min(1).optional(),
+				expectedUpdatedAt: z.string().min(1).optional(),
+				notifyText: z.string().trim().min(1).max(4e3).optional()
+			}).parse(await body());
+			const result = runtime.engine.closeTicket(id, parsed);
+			runtime.requestPass();
+			return {
+				closed: result.closed,
+				...result.alreadyEnded ? { alreadyEnded: true } : {},
+				...result.unchanged ? { unchanged: true } : {}
+			};
 		},
 		"POST executor/pause": async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, "panel"),
 		"PUT settings/:block": async ({ params, body }) => {
@@ -9976,7 +10755,17 @@ var RetryHealth = class {
 			state.turnError = void 0;
 			state.turnClaimedMessage = false;
 			state.turnTriggers = [];
+			state.consecutiveMaxTokensTurns = 0;
 		}
+	}
+	/** Returns detached summary of the latest terminal turn reason and consecutive `max-tokens` truncation streak. */
+	turnSummary(sessionId) {
+		const state = this.sessions.get(sessionId);
+		if (!state) return { consecutiveMaxTokensTurns: 0 };
+		return {
+			...state.lastTurnEndReason ? { lastTurnEndReason: state.lastTurnEndReason } : {},
+			consecutiveMaxTokensTurns: state.consecutiveMaxTokensTurns
+		};
 	}
 	get(sessionId) {
 		const status = this.sessions.get(sessionId)?.active?.status;
@@ -10004,7 +10793,8 @@ var RetryHealth = class {
 				ended: false,
 				settled: false,
 				turnClaimedMessage: false,
-				turnTriggers: []
+				turnTriggers: [],
+				consecutiveMaxTokensTurns: 0
 			};
 			this.sessions.set(sessionId, state);
 		}
@@ -10044,8 +10834,15 @@ var RetryHealth = class {
 				state.active = void 0;
 				state.ended = true;
 				const reason = record(data.reason);
-				if (reason?.kind === "error") {
-					const parsed = extractTurnError(reason.error);
+				const reasonKind = typeof reason?.kind === "string" ? reason.kind.trim().slice(0, 40) : void 0;
+				if (reasonKind) state.lastTurnEndReason = reasonKind;
+				if (reasonKind === "error" || reasonKind === "max-tokens") {
+					const parsed = reasonKind === "error" ? extractTurnError(reason?.error) : {
+						code: "MAX_TOKENS",
+						message: "Model output was truncated at the token limit before completing the turn"
+					};
+					if (reasonKind === "max-tokens") state.consecutiveMaxTokensTurns += 1;
+					else state.consecutiveMaxTokensTurns = 0;
 					const priorTriggers = state.turnError?.triggerIds;
 					let triggerIds;
 					if (state.turnClaimedMessage || priorTriggers !== void 0) {
@@ -10061,7 +10858,10 @@ var RetryHealth = class {
 						...state.provider ? { provider: state.provider } : {},
 						...triggerIds !== void 0 ? { triggerIds } : {}
 					};
-				} else state.turnError = void 0;
+				} else {
+					state.turnError = void 0;
+					state.consecutiveMaxTokensTurns = 0;
+				}
 				state.turnClaimedMessage = false;
 				state.turnTriggers = [];
 			}
@@ -10120,6 +10920,51 @@ var RetryHealth = class {
 };
 //#endregion
 //#region src/app/sessions.ts
+/** Only count consecutive, completed observations within the same turn. */
+function momoWorkLimit(events, inferred) {
+	let previous;
+	let result;
+	let repeats = 0;
+	for (let i = events.length - 1; i >= 0; i--) {
+		const event = events[i];
+		if (event.type === "turn/start") break;
+		if (event.type === "user/message" && !["runtime-context", "skill-catalog"].includes(event.data.source.kind)) break;
+		if (event.type === "tool/result") {
+			if (result) break;
+			result = event.data.message;
+		}
+		if (event.type !== "tool/call") continue;
+		const call = event.data;
+		if (!result || result.toolCallId !== call.callId) break;
+		const connector = call.name === "bash";
+		if (connector) {
+			let command;
+			try {
+				command = JSON.parse(call.arguments)?.command;
+			} catch {
+				break;
+			}
+			if (typeof command !== "string" || !/^\s*"?\$DSH_SUPERAGENT_MOMO_CLI"?\s+connectors(?:\s+--action(?:=|\s+)status)?(?:\s+2>&1)?\s*$/.test(command)) break;
+		} else if (!inferred || ![
+			"read",
+			"glob",
+			"grep",
+			"search_memory",
+			"read_recording",
+			"search_recordings",
+			"read_memory_evidence"
+		].includes(call.name)) break;
+		const key = JSON.stringify([
+			call.name,
+			call.arguments,
+			result.content
+		]);
+		if (previous !== void 0 && previous !== key) break;
+		if (++repeats >= 3) return connector ? "连接器状态连续三次未变化，已停止自动查询。请确认当前授权进度后继续。" : "主动任务连续三次读取相同内容，已停止重复查询。";
+		previous = key;
+		result = void 0;
+	}
+}
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 const WORKER_PRESET = "dsh-superagent-worker";
 const ROUTER_PRESET = "dsh-superagent-router";
@@ -10213,6 +11058,52 @@ function orchestratorContextCap(contextWindow, env = process.env) {
 		cap,
 		retainTokens
 	};
+}
+const TELEMETRY_SAFE_EVENT_TYPES = /* @__PURE__ */ new Set([
+	"turn/start",
+	"turn/end",
+	"llm/retry",
+	"compaction/start",
+	"compaction/end",
+	"assistant/message",
+	"model/selection"
+]);
+function sanitizeTelemetryEvent(event) {
+	const raw = event;
+	const type = typeof raw.type === "string" ? raw.type : "";
+	if (!TELEMETRY_SAFE_EVENT_TYPES.has(type)) return void 0;
+	const seq = typeof raw.seq === "number" && Number.isSafeInteger(raw.seq) ? raw.seq : -1;
+	const at = typeof raw.time === "number" && Number.isFinite(raw.time) ? new Date(raw.time).toISOString() : void 0;
+	const data = raw.data && typeof raw.data === "object" ? raw.data : {};
+	const header = {
+		seq,
+		...at ? { at } : {},
+		type
+	};
+	if (type === "turn/end") {
+		const reason = data.reason && typeof data.reason === "object" ? data.reason : void 0;
+		if (typeof reason?.kind === "string") header.kind = reason.kind.slice(0, 40);
+		const err = reason?.error && typeof reason.error === "object" ? reason.error : void 0;
+		if (typeof err?.code === "string") header.code = err.code.slice(0, 64);
+		if (typeof err?.status === "number" && Number.isInteger(err.status)) header.status = err.status;
+	} else if (type === "llm/retry") {
+		if (typeof data.provider === "string") header.provider = data.provider.slice(0, 64);
+		if (typeof data.retry === "number" && Number.isInteger(data.retry)) header.retry = data.retry;
+		const failure = data.failure && typeof data.failure === "object" ? data.failure : void 0;
+		if (typeof failure?.code === "string") header.code = failure.code.slice(0, 64);
+		if (typeof failure?.status === "number" && Number.isInteger(failure.status)) header.status = failure.status;
+	} else if (type === "compaction/end") {
+		if (typeof data.status === "string") header.kind = data.status.slice(0, 40);
+	} else if (type === "assistant/message") {
+		const usage = data.usage && typeof data.usage === "object" ? data.usage : void 0;
+		if (typeof usage?.input === "number" && Number.isFinite(usage.input)) header.inputTokens = Math.round(usage.input);
+		if (typeof usage?.output === "number" && Number.isFinite(usage.output)) header.outputTokens = Math.round(usage.output);
+		const msg = data.message && typeof data.message === "object" ? data.message : void 0;
+		if (Array.isArray(msg?.content)) header.toolCalls = msg.content.filter((b) => b && typeof b === "object" && b.type === "tool-call").length;
+	} else if (type === "model/selection") {
+		if (typeof data.provider === "string") header.provider = data.provider.slice(0, 64);
+	}
+	return header;
 }
 function clampDensityScale(scale) {
 	if (!Number.isFinite(scale)) return MIN_COMPACTION_DENSITY_SCALE;
@@ -10342,9 +11233,29 @@ const MOMO_MEMORY_STATIC_GUIDANCE = [
 function momoMemoryGuidanceBlock() {
 	return process.env.MOMO_DATA_DIR?.trim() ? MOMO_MEMORY_STATIC_GUIDANCE : "";
 }
+const LEARNINGS_HOT_STOP_HEADINGS = [
+	"## 历史归档",
+	"## 观察池",
+	"## Archive",
+	"## Archived",
+	"## Observing"
+];
+function extractHotLearnings(raw, maxChars = 1200) {
+	const trimmed = raw.trim();
+	if (!trimmed) return "";
+	const kept = [];
+	for (const line of trimmed.split("\n")) {
+		const s = line.trim();
+		if (LEARNINGS_HOT_STOP_HEADINGS.some((h) => s.startsWith(h))) break;
+		kept.push(line);
+	}
+	const active = kept.join("\n").trim();
+	if (!active) return "";
+	return active.length <= maxChars ? active : `${active.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
 /**
 * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
-* Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, optional worker `BRIEFING.md`) and
+* Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, `LEARNINGS.md` active section, optional worker `BRIEFING.md`) and
 * the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
 * `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
 * note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
@@ -10352,7 +11263,7 @@ function momoMemoryGuidanceBlock() {
 function momoMemoryPromptBlock(options = {}) {
 	const dataDir = process.env.MOMO_DATA_DIR?.trim();
 	if (!dataDir) return "";
-	const memDir = existsSync(join(dataDir, "memories")) ? join(dataDir, "memories") : join(dataDir, "hermes/memories");
+	const memDir = existsSync(join(dataDir, "memories")) ? join(dataDir, "memories") : existsSync(join(dataDir, "profile/memories")) ? join(dataDir, "profile/memories") : join(dataDir, "hermes/memories");
 	if (!existsSync(memDir)) return "";
 	const readMd = (rel, maxChars = 3600) => {
 		try {
@@ -10367,8 +11278,10 @@ function momoMemoryPromptBlock(options = {}) {
 	if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`);
 	const memMd = readMd("MEMORY.md", 4e3);
 	if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`);
-	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 1800);
+	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 5e3);
 	if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`);
+	const learningsMd = extractHotLearnings(readMd("LEARNINGS.md", 8e3), 1200);
+	if (learningsMd) sections.push(`### LEARNINGS.md (已验证的偏好、纠偏与高频工作流规则)\n${learningsMd}`);
 	if (options.includeBriefing) {
 		const briefingMd = readMd("BRIEFING.md", 2400);
 		if (briefingMd) sections.push(`### BRIEFING.md (最新晨间简报)\n${briefingMd}`);
@@ -10388,7 +11301,8 @@ function momoMemoryPromptBlock(options = {}) {
 						"MEMORY.MD",
 						"USER.MD",
 						"BRIEFING.MD",
-						"PROACTIVE_PREFERENCES.MD"
+						"PROACTIVE_PREFERENCES.MD",
+						"LEARNINGS.MD"
 					].includes(entry.name.toUpperCase())) continue;
 					let mtimeMs = 0;
 					try {
@@ -10420,6 +11334,8 @@ function noWait({ name, arguments: input }, routed) {
 	}
 	if (name === "job_output" && args.wait === true && (typeof args.timeout_ms === "number" ? args.timeout_ms > 5e3 : !routed())) return NO_WAIT;
 }
+/** Internal signal thrown when main-Session rotation completes before an async delivery mutates the old inbox. */
+var MasterRotatedError = class extends Error {};
 /**
 * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
 * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -10432,13 +11348,20 @@ var Sessions = class {
 	bindings = /* @__PURE__ */ new Map();
 	retryHealth = new RetryHealth();
 	ctx;
+	pendingMasterId;
+	masterDeliveries = 0;
+	masterCompactionFailures = 0;
 	/** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
 	constructor(host) {
 		this.host = host;
 		this.ctx = host.context;
 		this.agentDelivery = new AgentDelivery(host.context);
-		host.effects.handle("relay", ({ text }, requestId) => this.prompt(host.masterId, requestId, text, "steer"), { ordered: true });
+		host.effects.handle("relay", ({ text }, requestId) => this.promptMaster(requestId, text, "steer"), { ordered: true });
 		host.effects.handle("notice", ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true });
+	}
+	/** True while an async delivery to the main Session is in flight (blocks rotation until drained). */
+	hasInFlightMasterDelivery() {
+		return this.masterDeliveries > 0;
 	}
 	/** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
 	install() {
@@ -10455,6 +11378,11 @@ var Sessions = class {
 			if (!agent || !binding || binding.subagent) return;
 			this.retryHealth.observe(agent.id, event);
 			this.updateModelHealth();
+			if (agent.id === this.host.masterId && event.type === "turn/end") {
+				const reason = event.data?.reason;
+				const kind = typeof reason?.kind === "string" ? reason.kind.trim() : "";
+				if (kind) this.host.onMasterTurnEnd?.(agent.id, kind);
+			}
 		});
 		ctx.on("agent/created", async ({ agent }) => {
 			await this.decorate(agent);
@@ -10473,6 +11401,42 @@ var Sessions = class {
 				this.updateModelHealth();
 			}
 		});
+		installCompactionModelFallback(ctx, (sessionId) => this.compactionFallbackTarget(sessionId));
+	}
+	compactionFallbackTarget(sessionId) {
+		if (sessionId) {
+			const agent = this.ctx.agents.get(sessionId);
+			const override = agent ? activeRoleSelection(agent) : void 0;
+			if (override) return {
+				provider: override.provider,
+				model: override.model
+			};
+			const role = sessionId === this.host.masterId ? "orchestrator" : ticketOfSession(sessionId) !== void 0 || isMemorySession(sessionId) ? "worker" : void 0;
+			const roleModel = role ? this.effectiveRoleModel(role) : null;
+			if (roleModel) return {
+				provider: roleModel.provider,
+				model: roleModel.model
+			};
+			if (agent) {
+				const events = agent.session.snapshotEvents();
+				for (let i = events.length - 1; i >= 0; i--) {
+					const event = events[i];
+					if (event.type === "model/selection" && event.data && typeof event.data === "object") {
+						const sel = event.data;
+						if (sel.provider && sel.model) return {
+							provider: sel.provider,
+							model: sel.model
+						};
+					}
+				}
+			}
+		}
+		const momoProvider = process.env.MOMO_LLM_PROVIDER?.trim();
+		const momoModel = process.env.MOMO_LLM_MODEL?.trim();
+		if (momoProvider && momoModel) return {
+			provider: momoProvider,
+			model: momoModel
+		};
 	}
 	workerPreset(ticketId) {
 		const ticket = ticketId ? this.host.store.tickets.get(ticketId) : void 0;
@@ -10505,25 +11469,30 @@ var Sessions = class {
 	/** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
 	async ensure(id, cwd, title, role) {
 		const ctx = this.ctx;
-		let result = await ctx.sessionController.resolveAgent(id);
-		if ("error" in result && result.error.code === "session/not-found") {
-			const workspace = await ctx.workspaceRegistry.create(cwd);
-			await ctx.sessionController.create({
+		if (role === "orchestrator") this.pendingMasterId = id;
+		try {
+			let result = await ctx.sessionController.resolveAgent(id);
+			if ("error" in result && result.error.code === "session/not-found") {
+				const workspace = await ctx.workspaceRegistry.create(cwd);
+				await ctx.sessionController.create({
+					sessionId: id,
+					workspaceId: workspace.id,
+					agentPreset: role === "worker" ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET
+				});
+				result = await ctx.sessionController.resolveAgent(id);
+			}
+			if ("error" in result) throw result.error;
+			await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role));
+			await this.decorate(result.agent);
+			ctx.permissionPresets.set(result.agent.session, "danger-full-access");
+			await ctx.sessionController.rename({
 				sessionId: id,
-				workspaceId: workspace.id,
-				agentPreset: role === "worker" ? this.workerPreset(ticketOfSession(id)) : ROUTER_PRESET
+				title
 			});
-			result = await ctx.sessionController.resolveAgent(id);
+			return result.agent;
+		} finally {
+			if (this.pendingMasterId === id) this.pendingMasterId = void 0;
 		}
-		if ("error" in result) throw result.error;
-		await initializeRoleModel(ctx, result.agent, this.effectiveRoleModel(role));
-		await this.decorate(result.agent);
-		ctx.permissionPresets.set(result.agent.session, "danger-full-access");
-		await ctx.sessionController.rename({
-			sessionId: id,
-			title
-		});
-		return result.agent;
 	}
 	/** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
 	async holds(sessionId, requestId) {
@@ -10539,6 +11508,30 @@ var Sessions = class {
 			if (role) await syncRoleModel(this.ctx, result.agent, this.effectiveRoleModel(role));
 		}
 		await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted);
+	}
+	/**
+	* Deliver a message to the current main Orchestrator session, synchronized against live session rotation:
+	* if `masterId` changes while agent resolution or history loading awaits, retries automatically against the new master.
+	*/
+	async promptMaster(requestId, text, mode) {
+		this.masterDeliveries++;
+		try {
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const targetId = this.host.masterId;
+				try {
+					await this.prompt(targetId, requestId, text, mode, () => {
+						if (targetId !== this.host.masterId) throw new MasterRotatedError("Main session rotated before delivery");
+					});
+					return;
+				} catch (error) {
+					if (error instanceof MasterRotatedError && !this.host.closing()) continue;
+					throw error;
+				}
+			}
+			throw new Error("Main session delivery exceeded rotation retry attempts");
+		} finally {
+			this.masterDeliveries--;
+		}
 	}
 	/** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
 	promptedId(requestId) {
@@ -10560,12 +11553,32 @@ var Sessions = class {
 		await this.host.effects.idle("notice");
 		return this.host.effects.pending("notice", name) ? "pending" : "injected";
 	}
-	/** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
+	/** Injects a notice into the current main Session without waking it; retries on concurrent rotation; no-op if absent. */
 	async inject(name, value, summary) {
-		const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId);
-		if ("error" in resolved) return;
-		const text = JSON.stringify(value);
-		await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime);
+		this.masterDeliveries++;
+		try {
+			const text = JSON.stringify(value);
+			const requestId = `notice:${name}:${key(text)}`;
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const targetId = this.host.masterId;
+				const resolved = await this.ctx.sessionController.resolveAgent(targetId);
+				if ("error" in resolved) {
+					if (targetId !== this.host.masterId && !this.host.closing()) continue;
+					return;
+				}
+				try {
+					await this.agentDelivery.send(resolved.agent, requestId, text, { inject: summary }, this.host.lifetime, () => {
+						if (targetId !== this.host.masterId) throw new MasterRotatedError("Main session rotated before notice injection");
+					});
+					return;
+				} catch (error) {
+					if (error instanceof MasterRotatedError && !this.host.closing()) continue;
+					throw error;
+				}
+			}
+		} finally {
+			this.masterDeliveries--;
+		}
 	}
 	/** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether the main Session still has a pending `'prompts'` notice. */
 	status() {
@@ -10629,6 +11642,85 @@ var Sessions = class {
 	turnError(sessionId) {
 		return sessionId ? this.retryHealth.turnError(sessionId) : void 0;
 	}
+	/** Returns `sessionId`'s latest terminal turn reason and consecutive `max-tokens` streak. */
+	turnSummary(sessionId) {
+		return sessionId ? this.retryHealth.turnSummary(sessionId) : { consecutiveMaxTokensTurns: 0 };
+	}
+	/** Resets tracked master-session compaction failure counters after a rotation. */
+	resetMasterHealth() {
+		this.masterCompactionFailures = 0;
+	}
+	/** Returns privacy-safe runtime telemetry for the main Orchestrator session (zero message contents). */
+	masterTelemetry(sessionId, stat) {
+		const agent = this.ctx.agents.get(sessionId);
+		const inbox = agent?.inbox;
+		const inboxPending = (inbox?.nextTurn?.length ?? 0) + (inbox?.nextStep?.length ?? 0);
+		const summary = this.retryHealth.turnSummary(sessionId);
+		let eventCount = stat?.eventCount ?? null;
+		let estimatedTokens = null;
+		let contextWindow = null;
+		let recentEvents = [];
+		if (agent) {
+			const events = agent.session.snapshotEvents();
+			eventCount = Math.max(eventCount ?? 0, events.length);
+			recentEvents = events.map(sanitizeTelemetryEvent).filter((item) => item !== void 0).slice(-12);
+			const requestContext = agent.session.requestContext?.();
+			if (typeof requestContext?.contextWindow === "number" && Number.isFinite(requestContext.contextWindow)) contextWindow = requestContext.contextWindow;
+			const meter = this.ctx.get("tokenMeter");
+			if (meter) try {
+				const measured = meter.measure(agent.session, agent.session.requestHeader());
+				if (typeof measured.totalTokens === "number" && Number.isFinite(measured.totalTokens)) estimatedTokens = Math.round(measured.totalTokens);
+			} catch {}
+		}
+		return {
+			sessionId,
+			status: agent ? agent.status === "running" ? "running" : "idle" : "unloaded",
+			inboxPending,
+			eventCount,
+			sizeBytes: stat?.sizeBytes ?? null,
+			estimatedTokens,
+			contextWindow,
+			lastTurnEndReason: summary.lastTurnEndReason ?? null,
+			consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
+			compactionFailures: this.masterCompactionFailures,
+			recentEvents
+		};
+	}
+	/** Evaluates whether the loaded main Session is already saturated or left in a `max-tokens` loop on startup. */
+	async checkMasterContextHealth(sessionId) {
+		const summary = this.retryHealth.turnSummary(sessionId);
+		const agent = this.ctx.agents.get(sessionId);
+		if (!agent) return {
+			saturated: false,
+			...summary.lastTurnEndReason ? { lastTurnEndReason: summary.lastTurnEndReason } : {},
+			consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns
+		};
+		const header = agent.session.requestHeader();
+		const selection = activeRoleSelection(agent);
+		const provider = selection?.provider ?? header?.config?.provider;
+		const model = selection?.model ?? header?.config?.model;
+		const requestContext = agent.session.requestContext?.();
+		let contextWindow = provider && model && requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
+		if (contextWindow === void 0 && provider && model) {
+			const llm = this.ctx.get("llm");
+			try {
+				contextWindow = (await llm?.resolveModelInfo?.(provider, model))?.context?.contextWindow;
+			} catch {}
+		}
+		let estimatedTokens;
+		const meter = this.ctx.get("tokenMeter");
+		if (meter) try {
+			const measured = meter.measure(agent.session, header);
+			if (typeof measured.totalTokens === "number" && Number.isFinite(measured.totalTokens)) estimatedTokens = Math.round(measured.totalTokens);
+		} catch {}
+		return {
+			saturated: Boolean(typeof contextWindow === "number" && contextWindow > 0 && typeof estimatedTokens === "number" && estimatedTokens >= Math.floor(contextWindow * .85)),
+			...summary.lastTurnEndReason ? { lastTurnEndReason: summary.lastTurnEndReason } : {},
+			consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
+			...estimatedTokens !== void 0 ? { estimatedTokens } : {},
+			...contextWindow !== void 0 ? { contextWindow } : {}
+		};
+	}
 	updateModelHealth() {
 		const retries = this.retryHealth.list();
 		this.host.health.set(retries.length ? {
@@ -10678,7 +11770,7 @@ var Sessions = class {
 	async decorate(agent) {
 		if (this.bindings.has(agent)) return;
 		const host = this.host;
-		const master = agent.id === host.masterId;
+		const master = agent.id === host.masterId || agent.id === this.pendingMasterId;
 		const memory = !master && isMemorySession(agent.id);
 		const ticket = master || memory ? void 0 : this.ticketOf(agent);
 		if (!master && !memory && !ticket) {
@@ -10732,14 +11824,22 @@ var Sessions = class {
 			},
 			...master ? { complete: true } : {}
 		}));
-		if (typeof agent.ctx.systemPrompt.context === "function") binding.disposers.push(agent.ctx.systemPrompt.context({
-			name: "momo-memory",
-			order: 300,
-			interpolate: false,
-			required: true,
-			text: () => momoMemoryPromptBlock({ includeBriefing: !master })
-		}));
-		else if (process.env.MOMO_DATA_DIR?.trim()) this.ctx.logger.warn("dsh-superagent cannot inject momo-memory for %s: host systemPrompt.context() is unavailable on this DSH version", agent.id);
+		if (typeof agent.ctx.systemPrompt.context === "function") {
+			binding.disposers.push(agent.ctx.systemPrompt.context({
+				name: "momo-memory",
+				order: 300,
+				interpolate: false,
+				required: true,
+				text: () => momoMemoryPromptBlock({ includeBriefing: !master })
+			}));
+			if (master && host.sessionBoard) binding.disposers.push(agent.ctx.systemPrompt.context({
+				name: "superagent-session-board",
+				order: 310,
+				interpolate: false,
+				required: false,
+				text: () => host.sessionBoard()
+			}));
+		} else if (process.env.MOMO_DATA_DIR?.trim()) this.ctx.logger.warn("dsh-superagent cannot inject momo-memory for %s: host systemPrompt.context() is unavailable on this DSH version", agent.id);
 		const skillScope = agent.ctx.inject(["skills"], (scope) => {
 			if (creator) {
 				const { name, description, content } = creatorSkill;
@@ -10763,16 +11863,31 @@ var Sessions = class {
 		if (this.bindings.get(agent) !== binding) return;
 		const register = this.registerTool(agent, binding);
 		for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute);
-		if (master) binding.disposers.push(agent.ctx.tools.restrict({ allow: [
-			"skill",
-			"bash",
-			"read",
-			"read_image",
-			"job_output",
-			"job_list",
-			"job_kill"
-		] }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))), this.installOrchestratorContextCap(agent));
-		else binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+		if (master) {
+			const parent = scopeParentOf(agent);
+			const masterAllowed = [
+				"skill",
+				"bash",
+				"read",
+				"read_image",
+				"glob",
+				"grep",
+				"job_output",
+				"job_list",
+				"job_kill"
+			].filter((name) => agent.ctx.tools.get(name, parent));
+			binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))), this.installOrchestratorContextCap(agent));
+		} else {
+			binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+			if (ticket && host.store.triggers.get(ticket.origin.triggerId)?.source === "momo") binding.disposers.push(agent.ctx.on("agent/pre-step", async ({ step, messages }, next) => {
+				if (step > 1 && !messages.length) {
+					const current = host.store.tickets.get(ticket.id);
+					const reason = momoWorkLimit(agent.session.snapshotEvents(), current?.mandate.strength === "inferred");
+					if (reason) throw new Error(reason);
+				}
+				return next();
+			}));
+		}
 	}
 	/**
 	* Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
@@ -10797,9 +11912,12 @@ var Sessions = class {
 			} catch (error) {
 				if (!signal.aborted) {
 					state.consecutiveFailures += 1;
+					this.masterCompactionFailures = state.consecutiveFailures;
+					const nearWindowLimit = Boolean(state.lastContextWindow && state.lastTokens !== void 0 && state.lastTokens >= Math.floor(state.lastContextWindow * .8));
 					const backoffSteps = Math.min(12, ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures);
 					state.backoffUntilStep = state.seenSteps + backoffSteps;
 					this.ctx.logger.warn("dsh-superagent orchestrator context-cap compaction failed: %s; backing off for %d steps", String(error), backoffSteps);
+					this.host.onMasterCompactionFailure?.(state.consecutiveFailures, nearWindowLimit);
 				}
 			}
 			return decision;
@@ -10810,19 +11928,22 @@ var Sessions = class {
 		const provider = modelSelection?.provider ?? header?.config?.provider;
 		const model = modelSelection?.model ?? header?.config?.model;
 		if (!provider || !model) return;
-		const meter = this.ctx.get("tokenMeter");
-		const compaction = this.ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? this.ctx.get("compaction");
-		if (!meter || !compaction || typeof compaction.compactRegion !== "function") return;
+		const services = this.compactionServices(agent);
+		if (!services) return;
+		const { meter, compaction } = services;
 		const requestContext = agent.session.requestContext?.();
-		let contextWindow = requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
+		let contextWindow = provider && model && requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
 		if (contextWindow === void 0) contextWindow = (await this.ctx.get("llm")?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow;
 		const limits = orchestratorContextCap(contextWindow);
 		if (!limits) return;
 		const { cap, retainTokens } = limits;
 		const measurement = meter.measure(agent.session, header);
+		state.lastContextWindow = contextWindow;
+		state.lastTokens = measurement.totalTokens;
 		if (measurement.totalTokens < cap) {
 			state.retryAtTokens = null;
 			state.consecutiveFailures = 0;
+			this.masterCompactionFailures = 0;
 			state.backoffUntilStep = 0;
 			return;
 		}
@@ -10830,9 +11951,11 @@ var Sessions = class {
 		const sessionView = agent.session;
 		const densityScale = calibrateCompactionDensityScale(sessionView, measurement, estTools);
 		const currentTokens = measurement.baseline?.kind === "usage" && typeof measurement.surfaceDeltaTokens === "number" && Number.isFinite(measurement.surfaceDeltaTokens) && measurement.surfaceDeltaTokens < 0 ? estimateScaledRealTokens(measurement, densityScale, estTools) : measurement.totalTokens;
+		state.lastTokens = currentTokens;
 		if (currentTokens < cap) {
 			state.retryAtTokens = null;
 			state.consecutiveFailures = 0;
+			this.masterCompactionFailures = 0;
 			state.backoffUntilStep = 0;
 			return;
 		}
@@ -10849,6 +11972,7 @@ var Sessions = class {
 		else if (estimatedAfterRealTokens >= cap) state.retryAtTokens = estimatedAfterRealTokens + retainTokens;
 		else state.retryAtTokens = null;
 		state.consecutiveFailures = 0;
+		this.masterCompactionFailures = 0;
 		state.backoffUntilStep = 0;
 	}
 	/**
@@ -10923,7 +12047,7 @@ var Sessions = class {
 			const body = version.config.skills[name] ?? "";
 			const description = bundled?.description ?? (body.replace(/\s+/g, " ").slice(0, 120) || "Custom dsh-superagent operational skill.");
 			disposers.push(scope.skills.register({
-				name: `${SKILL_PREFIX}${name}`,
+				name: skillName(name),
 				description,
 				content,
 				source: "runtime",
@@ -10952,6 +12076,54 @@ var Sessions = class {
 		if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound);
 		return version;
 	}
+	/** Resolves the token meter and compaction service for `agent`, or undefined when unavailable. */
+	compactionServices(agent) {
+		const meter = this.ctx.get("tokenMeter");
+		const compaction = this.ctx.get("agentPresets")?.serviceFor?.(agent, "compaction") ?? this.ctx.get("compaction");
+		if (!meter || !compaction || typeof compaction.compactRegion !== "function") return void 0;
+		return {
+			meter,
+			compaction
+		};
+	}
+	/** Releases prompt/tool/skill registrations for one specific agent (used when rotating the main Session). */
+	releaseAgent(agent) {
+		this.release(agent);
+	}
+	/** Runs one immediate balanced compaction pass on the main Orchestrator session when compaction services are available. */
+	async compactMain(signal) {
+		const agent = this.ctx.agents.get(this.host.masterId);
+		if (!agent) return {
+			compacted: false,
+			detail: "Main orchestrator session is not loaded"
+		};
+		const header = agent.session.requestHeader();
+		const services = this.compactionServices(agent);
+		if (!services) return {
+			compacted: false,
+			detail: "Compaction service is unavailable on this host"
+		};
+		const { meter, compaction } = services;
+		const before = meter.measure(agent.session, header);
+		const sessionView = agent.session;
+		const densityScale = calibrateCompactionDensityScale(sessionView, before, estimateHeaderToolsTokens(header));
+		const retain = Math.max(ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS, Math.floor(ORCHESTRATOR_RETAIN_TOKENS / densityScale));
+		const range = selectBalancedCompactionRange(sessionView, before.nodes, retain);
+		if (!range) return {
+			compacted: false,
+			before_tokens: before.totalTokens,
+			after_tokens: before.totalTokens,
+			detail: "Nothing compactable outside retained tail"
+		};
+		const result = await compaction.compactRegion(range.start, range.end, agent, signal);
+		const after = meter.measure(agent.session, header);
+		return {
+			compacted: result != null,
+			before_tokens: before.totalTokens,
+			after_tokens: after.totalTokens,
+			detail: result != null ? "Compacted main orchestrator session" : "Compaction returned no change"
+		};
+	}
 	/** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
 	release(agent) {
 		const binding = this.bindings.get(agent);
@@ -10967,6 +12139,572 @@ var Sessions = class {
 	/** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
 	dispose() {
 		for (const agent of [...this.bindings.keys()]) this.release(agent);
+	}
+};
+//#endregion
+//#region src/app/session-management.ts
+/** Active session board, live worker inspection, and safe main-Session rotation for dsh-superagent. */
+const DEFAULT_ROTATE_BYTES = 25165824;
+const DEFAULT_ROTATE_EVENTS = 2e4;
+const MIN_ROTATE_BYTES = 2097152;
+const MIN_ROTATE_EVENTS = 500;
+const DEFAULT_AUTO_RECOVERY_COOLDOWN_MS = 6e5;
+const BOARD_MAX_OPEN = 20;
+const BOARD_MAX_RECENT_ENDED = 5;
+const RECENT_ENDED_WINDOW_MS = 864e5;
+function autoRecoveryCooldownMs(env = process.env) {
+	const raw = env.MOMO_AUTO_RECOVERY_ROTATE_COOLDOWN_MS?.trim();
+	if (!raw || !/^\d+$/.test(raw)) return DEFAULT_AUTO_RECOVERY_COOLDOWN_MS;
+	const value = Number(raw);
+	return Number.isSafeInteger(value) && value >= 0 ? value : DEFAULT_AUTO_RECOVERY_COOLDOWN_MS;
+}
+function rotationThresholds(env = process.env) {
+	const parsePositive = (raw, fallback, floor) => {
+		const trimmed = raw?.trim();
+		if (!trimmed || !/^\d+$/.test(trimmed)) return fallback;
+		const value = Number(trimmed);
+		return Number.isSafeInteger(value) && value >= floor ? value : fallback;
+	};
+	return {
+		maxBytes: parsePositive(env.MOMO_ORCHESTRATOR_ROTATE_BYTES, DEFAULT_ROTATE_BYTES, MIN_ROTATE_BYTES),
+		maxEvents: parsePositive(env.MOMO_ORCHESTRATOR_ROTATE_EVENTS, DEFAULT_ROTATE_EVENTS, MIN_ROTATE_EVENTS)
+	};
+}
+function formatAge(iso, nowMs) {
+	if (!iso) return "?";
+	const parsed = Date.parse(iso);
+	if (!Number.isFinite(parsed)) return "?";
+	const secs = Math.max(0, Math.floor((nowMs - parsed) / 1e3));
+	if (secs < 60) return `${secs}s`;
+	if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+	if (secs < 86400) return `${(secs / 3600).toFixed(1)}h`;
+	return `${(secs / 86400).toFixed(1)}d`;
+}
+/** Compact UTC timestamp (`MM-DD HH:MMZ`) that stays byte-stable across steps until the ticket actually mutates. */
+function formatStamp(iso) {
+	if (!iso) return "?";
+	const parsed = Date.parse(iso);
+	if (!Number.isFinite(parsed)) return "?";
+	return `${new Date(parsed).toISOString().slice(5, 16).replace("T", " ")}Z`;
+}
+function boardPriority(ticket) {
+	const stage = ticketStage(ticket);
+	if (ticket.attention) return 0;
+	if (stage.stage === "person" && (stage.action === "failed" || stage.action === "blocked" || stage.action === "delivery")) return 1;
+	if (stage.stage === "idle") return 2;
+	if (stage.stage === "working") return 3;
+	return 4;
+}
+function isAgentBusy(agent) {
+	if (!agent) return false;
+	if (agent.status === "running") return true;
+	const inbox = agent.inbox;
+	return Boolean((inbox?.nextTurn?.length ?? 0) > 0 || (inbox?.nextStep?.length ?? 0) > 0);
+}
+function isOversized(stat, thresholds) {
+	return Boolean(stat.sizeBytes !== void 0 && stat.sizeBytes >= thresholds.maxBytes || stat.eventCount !== void 0 && stat.eventCount >= thresholds.maxEvents);
+}
+function summarizeEvent(event) {
+	const raw = event;
+	const type = raw.type ?? "";
+	const at = typeof raw.time === "number" && Number.isFinite(raw.time) ? new Date(raw.time).toISOString() : void 0;
+	const data = raw.data ?? {};
+	if (type === "tool/call") {
+		const name = String(data.name ?? "?");
+		return {
+			...at ? { at } : {},
+			type,
+			summary: `${name}(${preview$1(JSON.stringify(data.arguments ?? data.input ?? "")).slice(0, 100)})`
+		};
+	}
+	if (type === "tool/result") {
+		const msg = data.message ?? {};
+		const isError = Boolean(data.isError ?? msg.isError);
+		const content = Array.isArray(msg.content) ? msg.content.map((item) => item && typeof item === "object" && "text" in item ? String(item.text ?? "") : "").join(" ") : String(msg.content ?? data.output ?? data.result ?? "");
+		return {
+			...at ? { at } : {},
+			type,
+			summary: `${isError ? "ERROR " : ""}${preview$1(content).slice(0, 120)}`
+		};
+	}
+	if (type === "assistant/message") {
+		const msg = data.message ?? data;
+		const text = Array.isArray(msg.content) ? msg.content.filter((b) => b && typeof b === "object" && b.type === "text").map((b) => String(b.text ?? "")).join(" ") : "";
+		if (!text.trim()) return void 0;
+		return {
+			...at ? { at } : {},
+			type,
+			summary: preview$1(text).slice(0, 140)
+		};
+	}
+	if (type === "turn/end") return {
+		...at ? { at } : {},
+		type,
+		summary: preview$1(JSON.stringify(data.reason ?? data)).slice(0, 120)
+	};
+	if (type === "job/registered" || type === "job/settled") return {
+		...at ? { at } : {},
+		type,
+		summary: `${String(data.jobId ?? "")} ${preview$1(String(data.label ?? data.status ?? "")).slice(0, 100)}`.trim()
+	};
+}
+/**
+* Provides live active-session awareness, deep worker session inspection, and automatic/on-demand main-Session rotation.
+*/
+var SessionManager = class {
+	host;
+	disposers = [];
+	lastMainStat = {};
+	pendingRotation;
+	rotating;
+	rotationCounter = 0;
+	consecutiveMaxTokensTurns = 0;
+	consecutiveCompactionFailures = 0;
+	consecutiveEvalTimeouts = 0;
+	lastAutoRecoveryAt = 0;
+	constructor(host) {
+		this.host = host;
+	}
+	install() {
+		const ctx = this.host.context;
+		this.disposers.push(ctx.on("agent/status", ({ agent, status }) => {
+			if (status !== "idle" || this.host.closing() || agent.id !== this.host.masterId()) return;
+			this.onMainIdle(agent);
+		}));
+	}
+	dispose() {
+		for (const dispose of this.disposers.splice(0)) dispose();
+	}
+	/** Cold-checks session size/events via persistence metadata (falling back to local artifact stat when `sizeBytes` is absent). */
+	async statSession(sessionId) {
+		const persistence = this.host.context.sessionPersistence;
+		let sizeBytes;
+		let eventCount;
+		if (typeof persistence?.stat === "function") try {
+			const snap = await persistence.stat(sessionId);
+			if (snap) {
+				if (typeof snap.sizeBytes === "number" && Number.isFinite(snap.sizeBytes)) sizeBytes = snap.sizeBytes;
+				else if (typeof snap.location?.path === "string" && snap.location.path) try {
+					sizeBytes = statSync(snap.location.path).size;
+				} catch (err) {
+					this.host.context.logger.debug("dsh-superagent could not stat session artifact %s: %s", snap.location.path, String(err));
+				}
+				if (typeof snap.eventCount === "number" && Number.isFinite(snap.eventCount)) eventCount = snap.eventCount;
+			}
+		} catch (error) {
+			this.host.context.logger.debug("dsh-superagent sessionPersistence.stat(%s) unavailable: %s", sessionId, String(error));
+		}
+		const loaded = this.host.context.agents.get(sessionId);
+		if (loaded) {
+			const liveCount = loaded.session.snapshotEvents().length;
+			eventCount = Math.max(eventCount ?? 0, liveCount);
+		}
+		return {
+			...sizeBytes !== void 0 ? { sizeBytes } : {},
+			...eventCount !== void 0 ? { eventCount } : {}
+		};
+	}
+	/**
+	* Called during Runtime.initialize() BEFORE loading the existing main Session, so an oversized persisted session
+	* (e.g. > 24 MiB compressed or > 20k events) rotates immediately without blocking startup replay.
+	*/
+	async rotateMainIfOversizedOnStartup() {
+		const currentId = this.host.masterId();
+		const stat = await this.statSession(currentId);
+		this.lastMainStat = stat;
+		const thresholds = rotationThresholds();
+		if (!isOversized(stat, thresholds)) return false;
+		const detail = stat.sizeBytes !== void 0 && stat.sizeBytes >= thresholds.maxBytes ? `startup size ${(stat.sizeBytes / 1048576).toFixed(1)} MiB >= ${(thresholds.maxBytes / 1048576).toFixed(1)} MiB` : `startup events ${stat.eventCount} >= ${thresholds.maxEvents}`;
+		return (await this.rotateMainNow(`automatic startup rotation (${detail})`)).rotated;
+	}
+	/**
+	* Called during Runtime.initialize() AFTER loading the persisted main Session so a session left saturated or
+	* stuck in a `max-tokens` truncation loop on disk self-heals via compaction or rotation before serving new traffic.
+	*/
+	async recoverMainOnStartup() {
+		if (!this.host.checkMasterContextHealth) return false;
+		const currentId = this.host.masterId();
+		let health = await this.host.checkMasterContextHealth(currentId);
+		const truncated = health.lastTurnEndReason === "max-tokens" || health.consecutiveMaxTokensTurns >= 1;
+		if (!truncated && !health.saturated) return false;
+		if (health.saturated && !truncated) try {
+			if ((await this.host.compactMain()).compacted) {
+				health = await this.host.checkMasterContextHealth(currentId);
+				if (!health.saturated) return false;
+			}
+		} catch (error) {
+			this.host.context.logger.warn("dsh-superagent startup main compaction failed: %s", String(error));
+		}
+		const detail = truncated ? `startup last turn ended with max-tokens (streak=${health.consecutiveMaxTokensTurns})` : `startup context saturated (${health.estimatedTokens ?? "?"}/${health.contextWindow ?? "?"} tokens)`;
+		return (await this.rotateMainNow(`automatic recovery: ${detail}`)).rotated;
+	}
+	/** Tracks terminal main-Session turn outcomes to auto-recover from repeated `max-tokens` truncation deadlocks. */
+	observeMasterTurnEnd(sessionId, reasonKind) {
+		if (sessionId !== this.host.masterId() || this.host.closing()) return;
+		if (reasonKind === "max-tokens") {
+			this.consecutiveMaxTokensTurns += 1;
+			if (this.consecutiveMaxTokensTurns >= 2 || this.consecutiveMaxTokensTurns >= 1 && this.consecutiveCompactionFailures >= 2) this.scheduleAutoRecoveryRotation(`repeated max-tokens truncation (streak=${this.consecutiveMaxTokensTurns})`);
+			return;
+		}
+		if (reasonKind === "completed") {
+			this.consecutiveMaxTokensTurns = 0;
+			this.consecutiveEvalTimeouts = 0;
+		}
+	}
+	/** Tracks orchestrator context-cap compaction failures and schedules recovery rotation when pinned near window limits. */
+	observeMasterCompactionFailure(consecutiveFailures, nearWindowLimit) {
+		this.consecutiveCompactionFailures = consecutiveFailures;
+		if (this.host.closing()) return;
+		if (consecutiveFailures >= 3 && nearWindowLimit) this.scheduleAutoRecoveryRotation(`repeated compaction failures near context window (failures=${consecutiveFailures})`);
+	}
+	/** Tracks Engine evaluation decisions so consecutive timeout storms trigger automatic main-Session recovery rotation. */
+	observeDecision(kind, reasonCodes) {
+		if (this.host.closing()) return;
+		if (kind === "unavailable" && reasonCodes.includes("timeout")) {
+			this.consecutiveEvalTimeouts += 1;
+			if (this.consecutiveEvalTimeouts >= 2) this.scheduleAutoRecoveryRotation(`consecutive evaluation timeouts (streak=${this.consecutiveEvalTimeouts})`);
+			return;
+		}
+		if (kind !== "unavailable") this.consecutiveEvalTimeouts = 0;
+	}
+	/** Returns privacy-safe runtime telemetry for the current main Orchestrator session, when supported by the host. */
+	masterTelemetry() {
+		return this.host.masterTelemetry ? this.host.masterTelemetry(this.host.masterId(), this.lastMainStat) : null;
+	}
+	scheduleAutoRecoveryRotation(cause) {
+		const cooldown = autoRecoveryCooldownMs();
+		if (this.lastAutoRecoveryAt > 0 && cooldown > 0 && Date.now() - this.lastAutoRecoveryAt < cooldown) return;
+		const reason = `automatic recovery: ${cause}`;
+		if (!this.pendingRotation) this.host.context.logger.warn("dsh-superagent scheduling main session rotation (%s)", reason);
+		this.pendingRotation = {
+			reason,
+			requestedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			autoRecovery: true
+		};
+		const masterAgent = this.host.context.agents.get(this.host.masterId());
+		if (masterAgent && !isAgentBusy(masterAgent) && !this.host.hasInFlightMasterDelivery()) this.onMainIdle(masterAgent);
+	}
+	async onMainIdle(agent) {
+		const currentId = this.host.masterId();
+		if (agent.id !== currentId || this.host.closing() || isAgentBusy(agent)) return;
+		const stat = await this.statSession(currentId);
+		this.lastMainStat = stat;
+		if (isAgentBusy(agent) || this.host.closing() || agent.id !== this.host.masterId()) return;
+		if (this.pendingRotation) {
+			const requested = this.pendingRotation;
+			this.pendingRotation = void 0;
+			await this.rotateMainNow(requested.reason).catch((error) => {
+				this.host.context.logger.warn("dsh-superagent scheduled main session rotation failed: %s", String(error));
+			});
+			return;
+		}
+		const thresholds = rotationThresholds();
+		if (isOversized(stat, thresholds)) {
+			const reason = stat.sizeBytes !== void 0 && stat.sizeBytes >= thresholds.maxBytes ? `automatic idle rotation (${(stat.sizeBytes / 1048576).toFixed(1)} MiB)` : `automatic idle rotation (${stat.eventCount} events)`;
+			await this.rotateMainNow(reason).catch((error) => {
+				this.host.context.logger.warn("dsh-superagent automatic main session rotation failed: %s", String(error));
+			});
+		}
+	}
+	sortedOpenTickets() {
+		return [...this.host.store.tickets.open()].sort((a, b) => {
+			const prio = boardPriority(a) - boardPriority(b);
+			return prio !== 0 ? prio : a.updatedAt.localeCompare(b.updatedAt);
+		});
+	}
+	recentEndedTickets(limit, withinMs) {
+		const since = withinMs !== void 0 ? new Date(Date.now() - withinMs).toISOString() : void 0;
+		return this.host.store.read.recentEndedTickets(limit, since);
+	}
+	/**
+	* Renders a compact, turn-stable live session board for tail `systemPrompt.context(...)` injection on the main Session.
+	* Uses immutable ticket timestamps and coarse file size so repeated steps inside one turn do not churn context snapshots.
+	*/
+	sessionBoardPrompt() {
+		const masterId = this.host.masterId();
+		const thresholds = rotationThresholds();
+		const sizeMb = this.lastMainStat.sizeBytes !== void 0 ? Math.round(this.lastMainStat.sizeBytes / 1048576) : void 0;
+		const maxMb = Math.round(thresholds.maxBytes / 1048576);
+		const needsRotation = Boolean(this.pendingRotation || isOversized(this.lastMainStat, thresholds));
+		const settings = this.host.store.settings();
+		const openTickets = this.sortedOpenTickets();
+		const lines = [
+			"## Active Sessions & Tickets Board (Live Runtime Ground Truth)",
+			`- Main session: \`${masterId}\` | health=${needsRotation ? "oversized" : "ok"}${sizeMb !== void 0 ? ` | file=~${sizeMb}MiB (rotate>=${maxMb}MiB)` : ""}${needsRotation ? " | WARNING: rotation recommended (`orchestrator_session` op=rotate_main)" : ""}`,
+			`- Worker slots: ${this.host.activeWorkerCount()}/${settings.executor.maxWorkers}${this.host.paused() ? " (PAUSED)" : ""} | open_tickets=${openTickets.length}`
+		];
+		if (openTickets.length) {
+			lines.push("### Open Tickets / Worker Sessions");
+			for (const ticket of openTickets.slice(0, BOARD_MAX_OPEN)) {
+				const card = ticketCard(ticket);
+				const sessionId = workerSessionId(ticket.id);
+				const worker = this.host.context.agents.get(sessionId);
+				const workerStatus = worker ? worker.status : "unloaded";
+				const jobs = worker ? runningJobs(this.host.context, sessionId).length : 0;
+				const latest = latestAssignment(ticket);
+				const idleStr = latest?.idleAt ? ` idle_since=${formatStamp(latest.idleAt)}` : "";
+				const follows = ticket.follows?.filter((f) => !f.closed).map((f) => f.thread) ?? [];
+				const followsStr = follows.length ? ` follows=[${follows.join(",")}]` : "";
+				const attStr = ticket.attention ? ` attention="${preview$1(ticket.attention.question).slice(0, 80)}"` : "";
+				const err = this.host.turnError(sessionId);
+				const errStr = err ? ` last_error="${preview$1(err.message).slice(0, 70)}"` : "";
+				lines.push(`- \`${ticket.id}\` [${card.state}] worker=${workerStatus}${jobs ? ` jobs=${jobs}` : ""} created=${formatStamp(ticket.createdAt)} upd=${formatStamp(ticket.updatedAt)}${idleStr}${followsStr} | ${preview$1(ticket.title).slice(0, 70)}${attStr}${errStr}`);
+			}
+			if (openTickets.length > BOARD_MAX_OPEN) lines.push(`- ... and ${openTickets.length - BOARD_MAX_OPEN} more open ticket(s); call \`orchestrator_session(op="inspect")\` (top 50) or \`orchestrator_read("tickets")\` to page through all.`);
+		}
+		const recentEnded = this.recentEndedTickets(BOARD_MAX_RECENT_ENDED, RECENT_ENDED_WINDOW_MS);
+		if (recentEnded.length) {
+			lines.push("### Recently Ended (Last 24h)");
+			for (const ticket of recentEnded) lines.push(`- \`${ticket.id}\` [ended:${ticket.ended.outcome}] at=${formatStamp(ticket.ended.at)} | ${preview$1(ticket.title).slice(0, 70)}${ticket.ended.reason ? ` (${preview$1(ticket.ended.reason).slice(0, 60)})` : ""}`);
+		}
+		return lines.join("\n");
+	}
+	/** Deep live inspection of all active sessions (omitting `ticketId`) or one specific ticket's worker session. */
+	async inspect(ticketId) {
+		const nowMs = Date.now();
+		const masterId = this.host.masterId();
+		const mainStat = await this.statSession(masterId);
+		this.lastMainStat = mainStat;
+		const thresholds = rotationThresholds();
+		if (ticketId) {
+			const ticket = this.host.store.tickets.get(ticketId);
+			if (!ticket) throw new UserError("unknownTicket");
+			const sessionId = workerSessionId(ticket.id);
+			const worker = this.host.context.agents.get(sessionId);
+			const stat = await this.statSession(sessionId);
+			const jobs = runningJobs(this.host.context, sessionId).map((job) => ({
+				id: job.id,
+				name: job.name
+			}));
+			const recentActivity = worker ? worker.session.snapshotEvents().map(summarizeEvent).filter((item) => Boolean(item)).slice(-10) : [];
+			const latest = latestAssignment(ticket);
+			const stage = ticketStage(ticket);
+			return {
+				ticket: {
+					...ticketCard(ticket),
+					stage: stage.stage,
+					action: "action" in stage ? stage.action : null,
+					origin_trigger_id: ticket.origin.triggerId,
+					created_at: ticket.createdAt,
+					updated_at: ticket.updatedAt,
+					age: formatAge(ticket.createdAt, nowMs),
+					updated_age: formatAge(ticket.updatedAt, nowMs),
+					undelivered_count: ticket.undelivered.length,
+					pending_answers: ticket.answers ?? [],
+					attention: ticket.attention ?? null,
+					follows: ticket.follows ?? [],
+					delivery_error: ticket.delivery ?? null,
+					latest_assignment: latest ? {
+						id: latest.id,
+						state: latest.state,
+						started_at: latest.startedAt ?? null,
+						idle_at: latest.idleAt ?? null,
+						report_state: latest.report?.state ?? null,
+						report_at: latest.report?.at ?? null,
+						report_preview: latest.report ? preview$1(latest.report.summary).slice(0, 200) : null
+					} : null
+				},
+				worker_session: {
+					session_id: sessionId,
+					status: worker ? worker.status : "unloaded",
+					file_bytes: stat.sizeBytes ?? null,
+					event_count: stat.eventCount ?? null,
+					active_jobs: jobs,
+					recent_activity: recentActivity,
+					...this.host.modelRetry(sessionId),
+					...this.host.turnError(sessionId) ? { turn_error: this.host.turnError(sessionId) } : {}
+				}
+			};
+		}
+		const settings = this.host.store.settings();
+		const masterAgent = this.host.context.agents.get(masterId);
+		const openTickets = this.sortedOpenTickets().slice(0, 50).map((ticket) => {
+			const sessionId = workerSessionId(ticket.id);
+			const worker = this.host.context.agents.get(sessionId);
+			const latest = latestAssignment(ticket);
+			const stage = ticketStage(ticket);
+			const report = latestReport(ticket);
+			return {
+				ticket_id: ticket.id,
+				title: ticket.title,
+				state: ticketCard(ticket).state,
+				stage: stage.stage,
+				action: "action" in stage ? stage.action : null,
+				created_at: ticket.createdAt,
+				updated_at: ticket.updatedAt,
+				age: formatAge(ticket.createdAt, nowMs),
+				updated_age: formatAge(ticket.updatedAt, nowMs),
+				idle_at: latest?.idleAt ?? null,
+				worker_session_id: sessionId,
+				worker_status: worker ? worker.status : "unloaded",
+				active_jobs: runningJobs(this.host.context, sessionId).length,
+				undelivered_count: ticket.undelivered.length,
+				pending_answers: ticket.answers ?? [],
+				attention: ticket.attention ? {
+					id: ticket.attention.id,
+					preview: preview$1(ticket.attention.question).slice(0, 140)
+				} : null,
+				follows: ticket.follows?.filter((f) => !f.closed).map((f) => f.thread) ?? [],
+				last_report: report ? {
+					state: report.state,
+					at: report.at,
+					preview: preview$1(report.summary).slice(0, 140)
+				} : null,
+				...this.host.modelRetry(sessionId),
+				...this.host.turnError(sessionId) ? { turn_error: this.host.turnError(sessionId) } : {}
+			};
+		});
+		const recentEnded = this.recentEndedTickets(8).map((ticket) => ({
+			ticket_id: ticket.id,
+			title: ticket.title,
+			outcome: ticket.ended.outcome,
+			ended_at: ticket.ended.at,
+			reason: ticket.ended.reason ?? null
+		}));
+		return {
+			main_session: {
+				session_id: masterId,
+				status: masterAgent ? masterAgent.status : "unloaded",
+				file_bytes: mainStat.sizeBytes ?? null,
+				file_mb: mainStat.sizeBytes !== void 0 ? Number((mainStat.sizeBytes / 1048576).toFixed(2)) : null,
+				event_count: mainStat.eventCount ?? null,
+				rotate_threshold_mb: Number((thresholds.maxBytes / 1048576).toFixed(1)),
+				rotate_threshold_events: thresholds.maxEvents,
+				rotation_recommended: isOversized(mainStat, thresholds),
+				rotation_pending: this.pendingRotation ?? null,
+				...this.host.modelRetry(masterId),
+				...this.host.turnError(masterId) ? { turn_error: this.host.turnError(masterId) } : {}
+			},
+			executor: {
+				paused: this.host.paused(),
+				active_slots: this.host.activeWorkerCount(),
+				max_workers: settings.executor.maxWorkers
+			},
+			open_tickets: openTickets,
+			recent_ended: recentEnded
+		};
+	}
+	/** Performs session maintenance requested by the main Orchestrator (`compact_main` or `rotate_main`). */
+	async maintain(options, signal) {
+		if (options.action === "compact_main") return {
+			action: "compact_main",
+			...await this.host.compactMain(signal)
+		};
+		const reason = options.reason?.trim() || "requested by orchestrator";
+		const masterId = this.host.masterId();
+		if (isAgentBusy(this.host.context.agents.get(masterId)) || this.host.hasInFlightMasterDelivery()) {
+			this.pendingRotation = {
+				reason,
+				requestedAt: (/* @__PURE__ */ new Date()).toISOString()
+			};
+			return {
+				action: "rotate_main",
+				status: "scheduled",
+				current_session_id: masterId,
+				reason,
+				detail: "Main session rotation scheduled; it will execute cleanly once the current turn and inbox drain."
+			};
+		}
+		const rotated = await this.rotateMainNow(reason);
+		return {
+			action: "rotate_main",
+			status: rotated.rotated ? "rotated" : "scheduled",
+			...rotated
+		};
+	}
+	/**
+	* Creates and seeds a fresh main Orchestrator session BEFORE atomically switching `masterId` via `Runtime.setMasterId`,
+	* preserving any concurrent in-flight turn or queued inbox messages on the old session.
+	*/
+	async rotateMainNow(reason) {
+		if (this.rotating) return this.rotating;
+		const run = async () => {
+			const previousId = this.host.masterId();
+			const oldAgent = this.host.context.agents.get(previousId);
+			if (isAgentBusy(oldAgent) || this.host.hasInFlightMasterDelivery()) {
+				this.pendingRotation = {
+					reason,
+					requestedAt: (/* @__PURE__ */ new Date()).toISOString()
+				};
+				return {
+					rotated: false,
+					previous_session_id: previousId,
+					session_id: previousId,
+					reason
+				};
+			}
+			const nextId = `orchestrator-${key(this.host.stateDir, String(Date.now()), String(++this.rotationCounter))}`;
+			const handoff = this.buildHandoffSummary(previousId, reason);
+			const nextAgent = await this.host.ensureOrchestrator(nextId);
+			await this.host.injectOrchestrator(nextId, `handoff:${nextId}`, handoff, "Orchestrator session rotated");
+			if (isAgentBusy(oldAgent) || this.host.hasInFlightMasterDelivery() || this.host.masterId() !== previousId || this.host.closing()) {
+				this.host.releaseAgent(nextAgent);
+				this.pendingRotation = {
+					reason,
+					requestedAt: (/* @__PURE__ */ new Date()).toISOString()
+				};
+				return {
+					rotated: false,
+					previous_session_id: previousId,
+					session_id: previousId,
+					reason
+				};
+			}
+			this.host.setMasterId(nextId);
+			if (oldAgent) this.host.releaseAgent(oldAgent);
+			this.lastMainStat = await this.statSession(nextId);
+			const wasAutoRecovery = Boolean(this.pendingRotation?.autoRecovery || reason.startsWith("automatic recovery:"));
+			this.pendingRotation = void 0;
+			this.consecutiveMaxTokensTurns = 0;
+			this.consecutiveCompactionFailures = 0;
+			this.consecutiveEvalTimeouts = 0;
+			if (wasAutoRecovery) this.lastAutoRecoveryAt = Date.now();
+			this.host.resetMasterHealth?.();
+			this.host.onRotated?.(previousId, nextId, reason);
+			return {
+				rotated: true,
+				previous_session_id: previousId,
+				session_id: nextId,
+				reason
+			};
+		};
+		this.rotating = run().finally(() => {
+			this.rotating = void 0;
+		});
+		return this.rotating;
+	}
+	buildHandoffSummary(previousId, reason) {
+		const open = this.sortedOpenTickets().map((ticket) => {
+			const report = latestReport(ticket);
+			return {
+				ticket_id: ticket.id,
+				title: ticket.title,
+				state: ticketCard(ticket).state,
+				updated_at: ticket.updatedAt,
+				attention: ticket.attention?.question ? preview$1(ticket.attention.question).slice(0, 200) : void 0,
+				follows: ticket.follows?.filter((f) => !f.closed).map((f) => f.thread),
+				last_report: report ? {
+					state: report.state,
+					at: report.at,
+					preview: preview$1(report.summary).slice(0, 200)
+				} : void 0
+			};
+		});
+		const recentEnded = this.recentEndedTickets(8).map((ticket) => ({
+			ticket_id: ticket.id,
+			title: ticket.title,
+			outcome: ticket.ended.outcome,
+			ended_at: ticket.ended.at,
+			reason: ticket.ended.reason
+		}));
+		return JSON.stringify({
+			kind: "orchestrator_session_handoff",
+			previous_session_id: previousId,
+			rotated_at: (/* @__PURE__ */ new Date()).toISOString(),
+			reason,
+			open_tickets: open,
+			recent_ended: recentEnded
+		});
 	}
 };
 //#endregion
@@ -11068,7 +12806,9 @@ const RouteItemSchema = z.object({
 	worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ""}`),
 	acknowledgement: z.string().nullish().describe(`accept and MoMo chat attach: one brief sentence of at most 100 words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
 	note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ""}`),
-	reason: z.string().nullish().describe("ignore and stop: why, at most 500 characters; an ignore needs it.")
+	supersedes_ticket_ids: z.array(z.string().min(1)).max(10).nullish().describe("accept: optional open ticket IDs superseded and dropped."),
+	reason: z.string().nullish().describe("ignore and stop: why, at most 500 characters; an ignore needs it."),
+	covered_by_trigger_id: z.string().min(1).nullish().describe("ignore (MoMo chat only): sibling trigger_id of a recent replied/accepted MoMo chat message that already covered this same-batch greeting or duplicate.")
 }).strict();
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS = {
@@ -11097,10 +12837,20 @@ const FIELDS = {
 		reads: ["accept", "attach"],
 		needs: []
 	},
+	supersedes_ticket_ids: {
+		check: z.array(z.string().min(1)).max(10),
+		reads: ["accept"],
+		needs: []
+	},
 	reason: {
 		check: z.string().max(500),
 		reads: ["ignore", "stop"],
 		needs: ["ignore"]
+	},
+	covered_by_trigger_id: {
+		check: z.string().min(1),
+		reads: ["ignore"],
+		needs: []
 	}
 };
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
@@ -11108,7 +12858,7 @@ function invalid(item) {
 	for (const [field, { check, reads, needs }] of Object.entries(FIELDS)) {
 		const value = item[field];
 		if (!reads.includes(item.kind)) continue;
-		if (value === void 0 || value === null || value.trim() === "") {
+		if (value === void 0 || value === null || typeof value === "string" && value.trim() === "" || Array.isArray(value) && value.length === 0) {
 			if (needs.includes(item.kind)) return `${item.kind} needs ${field}`;
 			continue;
 		}
@@ -11125,8 +12875,10 @@ function route(host, item, decided) {
 	const earlier = decided.get(item.trigger_id);
 	if (earlier && item.kind === "ignore") return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` };
 	switch (item.kind) {
-		case "accept": {
+		case "accept": return host.store.atomic(() => {
 			const before = host.store.triggers.disposition(item.trigger_id)?.decisionId;
+			const trigger = host.store.triggers.get(item.trigger_id);
+			const existingDecisionIds = /* @__PURE__ */ new Set([...before ? [before] : [], ...trigger?.threads[0] ? host.store.decisions.byThread(threadKey(trigger.threads[0])).filter((d) => d.kind === "accept" && d.triggerIds.includes(trigger.id)).map((d) => d.id) : []]);
 			const decision = host.engine.decide(item.trigger_id, {
 				kind: "accept",
 				title: item.title,
@@ -11137,16 +12889,32 @@ function route(host, item, decided) {
 				...note
 			});
 			if (decision.kind !== "accept" || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` };
-			if (decision.id === before) return {
+			if (existingDecisionIds.has(decision.id)) return {
 				decision: "accept",
 				reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
 				ticketId: decision.ticketId
 			};
+			const superseded = [];
+			const skippedSupersedes = [];
+			if (item.supersedes_ticket_ids?.length) for (const oldId of item.supersedes_ticket_ids) {
+				if (oldId === decision.ticketId) continue;
+				if (!host.store.tickets.get(oldId)) {
+					skippedSupersedes.push(oldId);
+					continue;
+				}
+				if (host.quietly(() => host.engine.closeTicket(oldId, {
+					outcome: "dropped",
+					reason: "Superseded by replacement ticket",
+					supersededBy: decision.ticketId
+				})).closed) superseded.push(oldId);
+			}
 			return {
 				...fromDecision(decision),
-				triggerIds: decision.triggerIds
+				triggerIds: decision.triggerIds,
+				...superseded.length ? { superseded } : {},
+				...skippedSupersedes.length ? { skipped_supersedes: skippedSupersedes } : {}
 			};
-		}
+		});
 		case "attach": {
 			const destination = host.store.tickets.get(item.ticket_id);
 			const incoming = host.store.triggers.get(item.trigger_id);
@@ -11170,6 +12938,27 @@ function route(host, item, decided) {
 			};
 		}
 		case "ignore": {
+			const incoming = host.store.triggers.get(item.trigger_id);
+			if (Boolean(incoming?.source === "momo" && incoming.meta.stream === "chat" && incoming.human && incoming.addressed === "direct" && incoming.channel) && incoming?.channel && !host.store.receipts.replied(incoming.channel)) {
+				const coveredById = item.covered_by_trigger_id?.trim();
+				if (!coveredById) return { refused: "Direct MoMo chat messages cannot be ignored without a reply: call orchestrator_reply(purpose=\"answer\", trigger_id=...) first, accept/attach it to a ticket, or pass covered_by_trigger_id naming a recent replied/accepted MoMo chat message that already covered it." };
+				if (coveredById === incoming.id) return { refused: "covered_by_trigger_id must name a different sibling MoMo chat trigger." };
+				const sibling = host.store.triggers.get(coveredById);
+				const siblingIsMomoChat = Boolean(sibling?.source === "momo" && sibling.meta.stream === "chat" && sibling.human && sibling.addressed === "direct" && sibling.channel);
+				const deltaMs = sibling ? Math.abs(Date.parse(incoming.at) - Date.parse(sibling.at)) : Number.POSITIVE_INFINITY;
+				if (!Boolean(sibling && siblingIsMomoChat && Number.isFinite(deltaMs) && deltaMs <= 12e4 && (sibling.channel && host.store.receipts.replied(sibling.channel) || host.store.tickets.list().some((t) => t.origin.triggerId === sibling.id || t.origin.triggerIds.includes(sibling.id) || t.inputs.some((input) => input.kind === "trigger" && input.triggerId === sibling.id))))) return { refused: "covered_by_trigger_id must name a recent MoMo chat user trigger (within 120s) that already has a reply or accepted ticket." };
+				const decision = host.engine.decide(item.trigger_id, {
+					kind: "ignore",
+					reason: {
+						code: "coveredBy",
+						values: { trigger: coveredById }
+					}
+				});
+				return {
+					...fromDecision(decision),
+					triggerIds: decision.triggerIds
+				};
+			}
 			const decision = host.engine.decide(item.trigger_id, {
 				kind: "ignore",
 				reason: item.reason
@@ -11214,6 +13003,8 @@ function routeTool(host) {
 						...head,
 						...result.decision ? { decision: result.decision } : {},
 						reason: result.reason,
+						...result.superseded ? { superseded: result.superseded } : {},
+						...result.skipped_supersedes ? { skipped_supersedes: result.skipped_supersedes } : {},
 						...ticket ? { ticket: ticketCard(ticket) } : {}
 					};
 				} catch (error) {
@@ -11238,11 +13029,104 @@ function mainTools(host, agent) {
 	const resources = {
 		...host.resources,
 		sessions: host.sessions,
+		sessionManager: host.sessionManager,
 		settings: host.settings
 	};
 	return [
-		readTool("Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.", false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, void 0, signal)),
+		readTool("Read one page of a resource the resource parameter lists, such as sessions, the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.", false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, void 0, signal)),
 		routeTool(host),
+		tool({
+			name: "orchestrator_session",
+			description: "Inspect or maintain DSH sessions: inspect overview or one ticket, or compact/rotate the main session.",
+			schema: z.object({
+				op: z.enum([
+					"inspect",
+					"compact_main",
+					"rotate_main"
+				]),
+				ticket_id: z.string().min(1).optional().describe("Optional for inspect."),
+				reason: z.string().trim().min(1).max(300).optional()
+			}).strict(),
+			execute: async (args, signal) => {
+				if (args.op === "inspect") return host.sessionManager.inspect(args.ticket_id);
+				return host.sessionManager.maintain({
+					action: args.op,
+					...args.reason ? { reason: args.reason } : {}
+				}, signal);
+			}
+		}),
+		tool({
+			name: "orchestrator_ticket_manage",
+			description: "Actively manage an open ticket: request status, resume or steer its worker (optionally clearing pending attention), or close duplicate, obsolete or cancelled work.",
+			schema: z.object({
+				op: z.enum([
+					"status",
+					"resume",
+					"steer",
+					"close"
+				]),
+				ticket_id: z.string().min(1),
+				instruction: z.string().trim().min(1).max(1e3).optional().describe("Required for steer; optional for status or resume."),
+				clear_attention: z.boolean().optional().describe("Clear pending attention before waking."),
+				outcome: z.enum([
+					"completed",
+					"stopped",
+					"dropped"
+				]).optional().describe("Required for close."),
+				reason: z.string().trim().min(1).max(500).optional().describe("Required for close."),
+				superseded_by: z.string().min(1).optional().describe("close: replacement ticket ID."),
+				notify_text: z.string().trim().min(1).max(4e3).optional().describe("close: optional closing chat note.")
+			}).strict().superRefine((args, ctx) => {
+				if (args.op === "steer" && !args.instruction) ctx.addIssue({
+					code: "custom",
+					path: ["instruction"],
+					message: "steer requires instruction"
+				});
+				if (args.op === "close") {
+					if (!args.outcome) ctx.addIssue({
+						code: "custom",
+						path: ["outcome"],
+						message: "close requires outcome"
+					});
+					if (!args.reason) ctx.addIssue({
+						code: "custom",
+						path: ["reason"],
+						message: "close requires reason"
+					});
+				}
+			}),
+			execute: async (args) => {
+				if (args.op === "close") {
+					const result = host.quietly(() => host.engine.closeTicket(args.ticket_id, {
+						outcome: args.outcome,
+						reason: args.reason,
+						...args.superseded_by ? { supersededBy: args.superseded_by } : {},
+						...args.notify_text ? { notifyText: args.notify_text } : {}
+					}));
+					host.requestPass();
+					if (args.notify_text) await host.sendReplies();
+					return {
+						closed: result.closed,
+						...result.alreadyEnded ? { already_ended: true } : {},
+						ticket: ticketCard(result.ticket)
+					};
+				}
+				const mode = args.op;
+				const result = host.quietly(() => host.engine.nudgeTicket(args.ticket_id, {
+					mode,
+					...args.instruction ? { instruction: args.instruction } : {},
+					...args.clear_attention ? { clearAttention: true } : {}
+				}));
+				host.requestPass();
+				return {
+					nudged: true,
+					op: args.op,
+					action: result.action,
+					cleared_attention: result.clearedAttention,
+					ticket: ticketCard(result.ticket)
+				};
+			}
+		}),
 		tool({
 			name: "orchestrator_ticket_retry",
 			description: "Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.",
@@ -11519,7 +13403,7 @@ function executorTools(host, ticket) {
 		readTool("Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.", true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
 		tool({
 			name: "orchestrator_ack",
-			description: "Acknowledge one original human request before substantial work, as the replies section says; it posts as a reply to that message.",
+			description: "Acknowledge an original request or a linked owner correction you have read and accepted. For a question use reply_to_trigger_id in your report. This posts to the named message.",
 			schema: z.object({
 				trigger_id: z.string(),
 				text: AcknowledgementSchema.describe(`At most 100 words; Markdown is supported.`)
@@ -11589,16 +13473,18 @@ function executorTools(host, ticket) {
 		}),
 		tool({
 			name: "orchestrator_report",
-			description: "Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.",
+			description: "Report progress, waiting, ready, blocked, failed or dropped, as the work and handoff sections say.",
 			schema: z.object({
 				state: z.enum([
 					"progress",
+					"waiting",
 					"ready",
 					"blocked",
 					"failed",
 					"dropped"
-				]),
+				]).describe("Use waiting on explicit MoMo chat when the requested outcome depends on a pending external review."),
 				summary: z.string().min(1),
+				result_text: z.string().trim().min(1).max(8e3).optional().describe("For explicit MoMo chat: required for ready, optional for a final failed report without an open question. This is the final message the owner sees; include verified actions, limitations, and any choice card, but no internal paths, diagnostics, or secrets."),
 				human_action: z.string().trim().min(1).max(1e3).nullish().describe("One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it."),
 				question_for_trigger_id: z.string().optional().describe("With human_action: the human message that raised the question, which is asked where that person wrote."),
 				pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
@@ -11607,22 +13493,57 @@ function executorTools(host, ticket) {
 			execute: async (args, signal) => {
 				const current = host.store.tickets.get(ticketId);
 				if (!current || !liveTicket(current)) throw new Error("Ticket ended (PR was closed or work finished); do not resume it");
-				if (current.mandate.strength === "explicit" && (args.state === "blocked" || args.state === "failed") && !args.human_action && !(current.attention && args.human_action === void 0) && !args.reply_to_trigger_id) {
-					const origin = host.store.triggers.get(current.origin.triggerId);
-					if (origin?.human && origin.channel?.source === "momo" && origin.channel.address.stream === "chat") throw new Error(`The person is waiting in chat. Diagnose what you can. If you need their input, put one question they can answer here in human_action. If no input is needed, give the verified partial result and blocker in summary with reply_to_trigger_id=${origin.id}.`);
-				}
+				const explicitChat = explicitMomoChat(current, host.store.triggers.get(current.origin.triggerId));
+				if (args.state === "waiting" && !explicitChat) throw new Error("waiting requires an explicit MoMo chat ticket");
+				const waiting = args.human_action || current.attention && args.human_action === void 0;
+				const chatResult = explicitChat && (args.state === "ready" || args.state === "failed" && !waiting && !!args.result_text);
+				if (chatResult && !args.result_text) throw new Error("The task is not closed yet. Report ready again with result_text for the owner; do not repeat the work.");
+				if (args.result_text && !chatResult) throw new Error("result_text is only for ready or final failed on explicit MoMo chat tickets");
+				if (explicitChat && !chatResult && (args.state === "blocked" || args.state === "failed") && !waiting && !args.reply_to_trigger_id) throw new Error(`The person is waiting in chat. Diagnose what you can. If you need their input, put one question they can answer here in human_action. If no input is needed, give the verified partial result and blocker in summary with reply_to_trigger_id=${current.origin.triggerId}.`);
 				const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : void 0;
 				return host.store.atomic(() => {
 					const refused = pull && claimPull(host.github, ticketId, pull);
 					if (refused) throw new Error(refused);
+					const active = host.store.tickets.get(ticketId);
+					const answer = args.reply_to_trigger_id;
+					const followup = explicitChat && answer && answer !== resultTriggerId(active);
+					const separate = chatResult && followup;
+					if (explicitChat && args.state === "ready" && active.attention && args.human_action !== null) throw new Error("Approval is still pending. Resolve the question explicitly before reporting ready.");
+					if (explicitChat && args.state === "failed" && !waiting && !chatResult && answer !== resultTriggerId(active)) throw new Error("Use result_text for the original task failure and reply_to_trigger_id for the follow-up.");
+					if (followup && (!active.inputs.some((input) => input.kind === "trigger" && input.triggerId === answer && input.human && !input.context && input.readAt) || host.store.triggers.disposition(answer)?.handbacks?.some((item) => item.ticketId === ticketId))) throw new Error("reply_to_trigger_id must identify a follow-up read by this worker");
+					const autoWaitingAnswer = explicitChat && args.state === "waiting" && !waiting && !answer ? resultTriggerId(active) : void 0;
+					const effectiveAnswer = answer ?? autoWaitingAnswer;
 					const report = {
 						state: args.state,
 						summary: args.summary,
 						...args.human_action !== void 0 ? { question: args.human_action } : {},
+						...chatResult && args.state === "failed" ? { finalFailure: true } : {},
 						...args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {},
-						...args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}
+						...effectiveAnswer && (!chatResult || separate) ? { answers: effectiveAnswer } : {}
 					};
 					const updated = host.engine.report(ticketId, report);
+					if (args.result_text) {
+						if (!updated.ended) throw new Error("Review is still pending. Report progress until the task is finished.");
+						const reply = host.engine.reply({
+							purpose: "result",
+							ticketId,
+							text: args.result_text,
+							durableChatResult: true
+						});
+						const saved = host.store.tickets.get(ticketId) ?? updated;
+						if (separate) {
+							const relay = reportRelay(saved, {
+								...report,
+								summary: args.result_text
+							});
+							if (relay) host.sessions.relay(relay.id, relay.text);
+						}
+						return {
+							reported: true,
+							notification: "chat_outbox",
+							delivery: reply.status
+						};
+					}
 					const relay = reportRelay(updated, report);
 					if (relay) host.sessions.relay(relay.id, relay.text);
 					return {
@@ -11653,6 +13574,7 @@ var Runtime = class extends Service {
 	sources;
 	commands;
 	sessions;
+	sessionManager;
 	settings;
 	executor;
 	assessor;
@@ -11665,12 +13587,16 @@ var Runtime = class extends Service {
 		state: "starting",
 		detail: ""
 	});
-	masterId;
+	_masterId;
+	get masterId() {
+		return this._masterId;
+	}
 	sourceLinks = new TextCache(2e5);
 	stopped = new AbortController();
 	disposers = [];
 	releaseLock;
 	closingFlag = false;
+	initializedFlag = false;
 	stopping;
 	sourceDeps;
 	toolHost;
@@ -11717,7 +13643,7 @@ var Runtime = class extends Service {
 			}) : void 0;
 			const feishu = () => setup.configured() && !!setup.deployment.feishu;
 			const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu);
-			const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`;
+			const masterId = this._masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`;
 			store.set(KV.runtime.masterId, masterId);
 			const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime);
 			const board = this.board;
@@ -11740,7 +13666,9 @@ var Runtime = class extends Service {
 				pages: new TextCache(4e6),
 				prompts,
 				commands,
-				masterId,
+				get masterId() {
+					return runtime.masterId;
+				},
 				context: ctx,
 				promptVersion: (id) => this.sessions.promptVersion(id),
 				mayRead: (id, revision) => this.sessions.mayRead(id, revision),
@@ -11753,12 +13681,49 @@ var Runtime = class extends Service {
 				prompts,
 				effects,
 				health: board.claim("models"),
-				masterId,
+				get masterId() {
+					return runtime.masterId;
+				},
 				stateDir: machine.stateDir,
 				lifetime: this.lifetime,
 				closing: () => this.closing(),
+				sessionBoard: () => this.sessionManager.sessionBoardPrompt(),
+				onMasterTurnEnd: (sessionId, reasonKind) => {
+					this.sessionManager.observeMasterTurnEnd(sessionId, reasonKind);
+				},
+				onMasterCompactionFailure: (failures, nearLimit) => {
+					this.sessionManager.observeMasterCompactionFailure(failures, nearLimit);
+				},
 				environment,
 				tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent)
+			});
+			this.sessionManager = new SessionManager({
+				context: ctx,
+				store,
+				stateDir: machine.stateDir,
+				masterId: () => runtime.masterId,
+				setMasterId: (nextId) => {
+					store.set(KV.runtime.masterId, nextId);
+					runtime._masterId = nextId;
+				},
+				closing: () => runtime.closing(),
+				paused: () => runtime.paused(),
+				activeWorkerCount: () => runtime.executor.activeCount(),
+				hasInFlightMasterDelivery: () => sessions.hasInFlightMasterDelivery(),
+				ensureOrchestrator: (sessionId) => sessions.ensure(sessionId, machine.stateDir, "dsh-superagent orchestrator", "orchestrator"),
+				injectOrchestrator: (sessionId, requestId, text, summary) => sessions.prompt(sessionId, requestId, text, { inject: summary }),
+				releaseAgent: (agent) => sessions.releaseAgent(agent),
+				compactMain: (signal) => sessions.compactMain(signal),
+				modelRetry: (sessionId) => sessions.modelRetry(sessionId),
+				turnError: (sessionId) => sessions.turnError(sessionId),
+				masterTelemetry: (sessionId, stat) => sessions.masterTelemetry(sessionId, stat),
+				checkMasterContextHealth: (sessionId) => sessions.checkMasterContextHealth(sessionId),
+				resetMasterHealth: () => sessions.resetMasterHealth(),
+				onRotated: () => {
+					if (!runtime.initializedFlag || runtime.closing()) return;
+					runtime.engine.requeueInFlightEvals();
+					runtime.passes.request();
+				}
 			});
 			const policyChanged = (from, to, effects) => {
 				this.engine.policyChanged(from, to, effects);
@@ -11809,7 +13774,7 @@ var Runtime = class extends Service {
 				settings: () => store.settings(),
 				paused: () => this.paused(),
 				threadContext: (trigger) => sources.threadContext(trigger),
-				deliver: (id, text) => sessions.prompt(masterId, id, text, "steer"),
+				deliver: (id, text) => sessions.promptMaster(id, text, "steer"),
 				candidateCard: (candidate) => candidateCard(links, candidate)
 			});
 			const outbox = this.outbox = new Outbox({
@@ -11838,6 +13803,11 @@ var Runtime = class extends Service {
 					if (ended && setup.configured() && setup.deployment.repository) {
 						const request = store.triggers.get(ended.origin.triggerId)?.text ?? "";
 						for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message);
+					}
+					if (event.type === "decision.recorded") {
+						const decision = store.decisions.get(event.data.decisionId);
+						const codes = decision ? decision.reason.flatMap((item) => "code" in item && typeof item.code === "string" ? [item.code] : []) : [];
+						this.sessionManager.observeDecision(event.data.kind, codes);
 					}
 				}
 			});
@@ -11887,6 +13857,7 @@ var Runtime = class extends Service {
 				store,
 				prompts,
 				sessions,
+				sessionManager: this.sessionManager,
 				settings: this.settings,
 				assessor,
 				resources,
@@ -11994,8 +13965,16 @@ var Runtime = class extends Service {
 			return;
 		}
 		this.sessions.install();
+		this.sessionManager.install();
 		this.executor.install();
-		await this.sessions.ensure(this.masterId, this.machine.stateDir, "dsh-superagent orchestrator", "orchestrator");
+		let rotated = await this.sessionManager.rotateMainIfOversizedOnStartup();
+		if (rotated) this.engine.requeueInFlightEvals();
+		else {
+			await this.sessions.ensure(this.masterId, this.machine.stateDir, "dsh-superagent orchestrator", "orchestrator");
+			rotated = await this.sessionManager.recoverMainOnStartup();
+			if (rotated) this.engine.requeueInFlightEvals();
+		}
+		this.initializedFlag = true;
 		for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => {});
 		if (this.closing()) return;
 		this.executor.resume();
@@ -12009,7 +13988,7 @@ var Runtime = class extends Service {
 	}
 	httpHost() {
 		const runtime = this;
-		const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this;
+		const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this;
 		return {
 			store,
 			sources,
@@ -12020,7 +13999,9 @@ var Runtime = class extends Service {
 			executor,
 			health,
 			machine,
-			masterId,
+			get masterId() {
+				return runtime.masterId;
+			},
 			ready,
 			sourceLinks,
 			get deployment() {
@@ -12032,6 +14013,7 @@ var Runtime = class extends Service {
 			get feishuProblem() {
 				return setup.feishuProblem;
 			},
+			masterSession: () => runtime.sessionManager.masterTelemetry(),
 			configured: () => setup.configured(),
 			links: () => runtime.links(),
 			ticketEnvironment: (ticket) => runtime.ticketEnvironment(ticket),
@@ -12063,6 +14045,7 @@ var Runtime = class extends Service {
 			]);
 			await this.executor.shutdown();
 			this.executor.dispose();
+			this.sessionManager.dispose();
 			this.sessions.dispose();
 			for (const dispose of this.disposers.reverse()) dispose();
 			await this.ctx.sessionPersistence.flush();
@@ -12115,4 +14098,4 @@ async function apply(ctx, config) {
 	ctx.logger.info(runtime.configured() ? "dsh-superagent ready; the Superagent sidebar entry opens the management panel" : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ""}`);
 }
 //#endregion
-export { Config, Engine, MemoryRepositories, REASONS, USER_ERRORS, UserError, apply, canRetry, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };
+export { Config, Engine, MemoryRepositories, REASONS, USER_ERRORS, UserError, apply, canRetry, explicitMomoChat, followupOwners, inject, isoTime, key, latestAssignment, latestReport, liveTicket, name, reached, readUntil, reasonText, resultTriggerId, runningAssignment, said, settled, threadKey, ticketOutcome, ticketStage, waitsForPerson };

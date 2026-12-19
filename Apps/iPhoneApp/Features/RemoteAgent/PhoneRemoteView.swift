@@ -6,6 +6,7 @@ import MoMoArchive
 struct PhoneRemoteView: View {
     let agent: PhoneRemoteAgent
     let openSettings: () -> Void
+    var updater: PhoneUpdater? = nil
     var library: LibraryModel? = nil
     var watchStatus: WatchStatusObservation? = nil
     var requestWatchStatus: ((Bool) -> Void)?
@@ -23,6 +24,7 @@ struct PhoneRemoteView: View {
     @State private var tasksSheetDetent: PresentationDetent = .medium
     @State private var showingDesktop = false
     @State private var reconnecting = false
+    @State private var pendingPrefillPrompt: String?
 
     var body: some View {
         Group {
@@ -61,8 +63,20 @@ struct PhoneRemoteView: View {
         }
         .onChange(of: showingDesktop) { _, value in agent.notifications.desktopVisible = value }
         .onChange(of: agent.notifications.navigationRevision) { _, _ in showingDesktop = false; showingTasks = false }
-        .sheet(isPresented: $showingTasks, onDismiss: { tasksSheetDetent = .medium }) {
-            AgentActiveTasksSheet(store: agent.store) { isDetail in
+        .sheet(isPresented: $showingTasks, onDismiss: {
+            tasksSheetDetent = .medium
+            if let prompt = pendingPrefillPrompt {
+                pendingPrefillPrompt = nil
+                agent.store?.prefillDraftAndFocus(prompt)
+            }
+        }) {
+            AgentActiveTasksSheet(
+                store: agent.store,
+                onPrefillChat: { prompt in
+                    pendingPrefillPrompt = prompt
+                    showingTasks = false
+                }
+            ) { isDetail in
                 if isDetail { tasksSheetDetent = .large }
             }
             .presentationDetents([.medium, .large], selection: $tasksSheetDetent)
@@ -75,6 +89,9 @@ struct PhoneRemoteView: View {
     private var headerActions: some View {
         HStack(spacing: 10) {
             headerButton("设置", icon: "gearshape", id: "remote.settings", action: openSettings)
+                .overlay(alignment: .topTrailing) {
+                    PhoneSettingsUpdateDot(updater: updater)
+                }
             Spacer()
             PhoneTasksHeaderButton(store: agent.store, reduceTransparency: reduceTransparency) {
                 showingTasks = true
@@ -317,7 +334,7 @@ private struct RemoteConversationView: View {
             }
             .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: isEmpty)
         }
-        .onChange(of: composerFocusToken, initial: true) { _, token in
+        .onChange(of: composerFocusToken &+ store.composerFocusRevision, initial: true) { _, token in
             if composerBridge.focusRequestToken != token {
                 composerBridge.focusRequestToken = token
             }
@@ -514,6 +531,15 @@ private struct PhoneTranscriptHost: View {
                 } catch {
                     onError(error.localizedDescription)
                 }
+            },
+            onMessageFeedback: { messageID, reaction in
+                Task { await store.setMessageFeedback(messageID: messageID, reaction: reaction) }
+            },
+            onChoiceDecision: { decision in
+                if decision.disposition == "proceed" {
+                    onSentQuickReply()
+                }
+                Task { _ = await store.respondToChoice(decision) }
             },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }

@@ -46,9 +46,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal fun recoveredDurationMs(file: File): Long? = try {
+    val reader = MediaMetadataRetriever()
+    try {
+        reader.setDataSource(file.absolutePath)
+        if (reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != "yes") null
+        else reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.takeIf { it > 0 }
+    } finally {
+        reader.release()
+    }
+} catch (error: CancellationException) {
+    throw error
+} catch (_: RuntimeException) {
+    null
+} catch (_: IOException) {
+    null
+}
+
 data class CaptureLiveState(
     val isRecording: Boolean = false,
-    val pausedForCall: Boolean = false,
     val sessionID: String? = null,
     val sessionStartedAtMs: Long = 0L,
     val chunksSealed: Int = 0,
@@ -89,7 +105,7 @@ object CaptureController {
 
     internal fun failed(context: Context, error: Exception) {
         val message = if (error is SecurityException) R.string.chat_voice_permission_denied else R.string.task_hint_failed
-        update { it.copy(isRecording = false, pausedForCall = false, error = context.getString(message)) }
+        update { it.copy(isRecording = false, error = context.getString(message)) }
     }
 
     internal fun accepts(token: String) = requested == token
@@ -102,7 +118,7 @@ object CaptureController {
         if (requested == token) requested = null
         update {
             if (it.sessionID != token) it else it.copy(
-                isRecording = false, pausedForCall = false, sessionID = null, sessionStartedAtMs = 0L,
+                isRecording = false, sessionID = null, sessionStartedAtMs = 0L,
             )
         }
     }
@@ -241,14 +257,9 @@ class CaptureForegroundService : Service() {
                         stopCapture()
                         stopSelf()
                     }
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                        paused.value = true
-                        CaptureController.update { it.copy(pausedForCall = true) }
-                    }
-                    AudioManager.AUDIOFOCUS_GAIN -> {
-                        paused.value = false
-                        CaptureController.update { it.copy(pausedForCall = false) }
-                    }
+                    // Focus loss includes our own dictation and playback, not just calls.
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> paused.value = true
+                    AudioManager.AUDIOFOCUS_GAIN -> paused.value = false
                 }
             }.build()
         focusRequest = request
@@ -286,7 +297,7 @@ class CaptureForegroundService : Service() {
             startedAt = System.currentTimeMillis()
             withContext(Dispatchers.Main.immediate) {
                 if (CaptureController.accepts(token)) CaptureController.update {
-                    if (it.sessionID == token) it else CaptureLiveState(true, paused.value, token, startedAt)
+                    if (it.sessionID == token) it else CaptureLiveState(isRecording = true, sessionID = token, sessionStartedAtMs = startedAt)
                 }
             }
             withTimeoutOrNull(CHUNK_DURATION_MS) { CaptureController.microphone.awaitInterruption(paused) }
@@ -349,20 +360,6 @@ class CaptureForegroundService : Service() {
                 val duration = recoveredDurationMs(file) ?: continue
                 finalizeChunkOnDisk(file, dir.name, seq, file.lastModified() - duration, duration / 1_000.0)
             }
-        }
-    }
-
-    private fun recoveredDurationMs(file: File): Long? {
-        val reader = MediaMetadataRetriever()
-        return try {
-            reader.setDataSource(file.absolutePath)
-            reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.takeIf { it > 0 }
-        } catch (_: RuntimeException) {
-            null
-        } catch (_: IOException) {
-            null
-        } finally {
-            reader.release()
         }
     }
 

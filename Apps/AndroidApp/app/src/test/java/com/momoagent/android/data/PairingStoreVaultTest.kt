@@ -47,6 +47,18 @@ class PairingStoreVaultTest {
     )
 
     @Test
+    fun restoredPairingRequiresSameContextOrigin() {
+        val store = PairingStore(InMemoryVault())
+        val paired = baseConnection("https://mac.example.org", "lan")
+        for (url in listOf("", "https://other.example.org/context", "https://mac.example.org:8443/context")) {
+            store.save(paired.copy(dataURL = url), "token")
+            assertNull(store.load())
+        }
+        store.save(paired.copy(dataURL = "https://mac.example.org:443/context"), "token")
+        assertEquals("token", store.load()?.credential)
+    }
+
+    @Test
     fun checkpointSendSurvivesRoutePromotionWithSameIdentity() {
         val store = PairingStore(InMemoryVault())
         val relayConn = baseConnection("https://relay.momoagent.ai", "relay")

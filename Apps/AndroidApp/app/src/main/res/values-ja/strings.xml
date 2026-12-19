@@ -186,8 +186,6 @@
     <string name="today_todos_empty">今日の ToDo はまだありません。</string>
     <string name="today_todo_work">仕事</string>
     <string name="today_todo_life">生活</string>
-    <string name="today_todos_aging">過去の未完了 · %1$d</string>
-    <string name="today_todo_renew">今日へ移動</string>
     <string name="today_todo_delegate">MoMo に任せる</string>
     <string name="today_todo_hint_complete">%1$s · 完了にする</string>
     <string name="today_todo_add">ToDo を追加</string>
@@ -483,4 +481,20 @@
     <string name="transcripts_share_range_title">文字起こしを共有</string>
     <string name="transcripts_share_start">開始</string>
     <string name="transcripts_summary_card_title">要約</string>
+    <string name="learned_preferences_title">学習した好み</string>
+    <string name="learned_pref_remember">記憶する</string>
+    <string name="learned_pref_ignore">無視</string>
+    <string name="learned_pref_filter_all">すべて</string>
+    <string name="learned_pref_filter_decision">行動の範囲</string>
+    <string name="learned_pref_filter_thumb">返信スタイル</string>
+    <string name="learned_pref_filter_observing">観察中</string>
+    <string name="learned_pref_source">情報源</string>
+    <string name="learned_pref_edit">編集</string>
+    <string name="learned_pref_forget">忘れる</string>
+    <string name="learned_pref_undo">元に戻す</string>
+    <string name="learned_pref_save">保存</string>
+    <string name="learned_pref_reload">再読み込み</string>
+    <string name="learned_pref_empty">学習した好みはまだありません</string>
+    <string name="learned_pref_filter_empty">このカテゴリに好みはありません</string>
+    <string name="learned_pref_action_failed">操作を完了できませんでした</string>
 </resources>
