@@ -13,6 +13,27 @@ from aiohttp.test_utils import TestClient, TestServer
 
 
 class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_self_revoke_only_revokes_the_bearer_device(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = object.__new__(AccessService)
+            service.data = Path(directory)
+            (service.data / 'access').mkdir()
+            service.tunnel = Mock(enabled=True)
+            service.rtc = AsyncMock()
+            service.store = Mock()
+            service.store.authorized.side_effect = lambda token: token == 'valid'
+            service.store.device_id.return_value = 'caller'
+            async with TestClient(TestServer(public_application(service))) as client:
+                response = await client.post('/pair/revoke')
+                self.assertEqual(401, response.status)
+                service.store.revoke.assert_not_called()
+                response = await client.post('/pair/revoke', headers={'Authorization': 'Bearer valid'},
+                                             json={'id': 'another-device'})
+                self.assertEqual({'revoked': True}, await response.json())
+                service.store.device_id.assert_called_once_with('valid')
+                service.store.revoke.assert_called_once_with('caller')
+                service.rtc.prune.assert_awaited_once()
+
     async def test_phone_attempt_is_recorded_on_arrival_and_at_headers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

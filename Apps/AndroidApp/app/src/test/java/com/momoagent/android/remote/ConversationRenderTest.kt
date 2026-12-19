@@ -1,0 +1,91 @@
+package com.momoagent.android.remote
+
+import com.momoagent.android.data.AgentApi
+import com.momoagent.android.data.AgentConnection
+import com.momoagent.android.data.AgentRun
+import com.momoagent.android.data.ConversationMessage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConversationRenderTest {
+    private val store = ConversationStore(
+        AgentApi(), CoroutineScope(Dispatchers.Unconfined),
+        AgentConnection("w", "a", "i", "https://example.test", "https://example.test"),
+        "token", { null }, {},
+    )
+    private val user = ConversationMessage("u", 1, "user", "hello", runID = "r", deliveryState = "applied")
+
+    private fun render(state: ConversationState): ChatRenderPayload {
+        val frame = store.renderFrame(false, 1.0, true, current = state)
+        return Json.decodeFromString(ChatRenderPayload.serializer(), frame.fullPayload)
+    }
+
+    @Test
+    fun terminalNonRepliesHaveOneNoticeEvenWithAnUnrelatedBusyRun() {
+        for (status in listOf("cancelled", "interrupted", "failed")) {
+            val run = AgentRun("r", status = status, executionGeneration = 1, deliveryState = "applied")
+            val state = ConversationState(
+                messages = listOf(user),
+                runs = mapOf("r" to run, "other" to AgentRun("other", status = "running")),
+            )
+            val payload = render(state)
+            assertTrue(payload.busy)
+            assertEquals(false, payload.waitingForReply)
+            assertNull(payload.messages.first().delivery)
+            val notice = payload.messages.single { it.role == "system" }
+            assertEquals(if (status == "failed") "Did not finish" else "Stopped", notice.blocks.single().text)
+            val reply = ConversationMessage("a", 2, "assistant", "answer", runID = "r")
+            assertFalse(render(state.copy(messages = listOf(user, reply))).messages.any { it.role == "system" })
+        }
+    }
+
+    @Test
+    fun waitingRequiresTheActualReadRunToBeActive() {
+        val state = ConversationState(messages = listOf(user))
+        assertEquals(false, render(state).waitingForReply)
+        val run = AgentRun("r", status = "running", executionGeneration = 1)
+        assertEquals(true, render(state.copy(runs = mapOf("r" to run))).waitingForReply)
+        val queued = state.copy(messages = listOf(user.copy(deliveryState = null)), runs = mapOf("r" to run.copy(status = "queued")))
+        assertEquals(false, render(queued).waitingForReply)
+        assertEquals(false, render(state.copy(runs = mapOf("r" to run.copy(status = "completed")))).waitingForReply)
+        val local = OutgoingMessage("op", "hello", emptyList(), runID = "r")
+        val stopped = render(ConversationState(outgoing = listOf(local), runs = mapOf("r" to run.copy(status = "cancelled"))))
+        assertEquals(false, stopped.waitingForReply)
+        assertEquals("system", stopped.messages.last().role)
+    }
+
+    @Test
+    fun restoredErrorsNeverReachTheWebView() {
+        val failed = OutgoingMessage("op", "hello", emptyList(), failed = true, failure = "UnknownHostException: internal")
+        val row = render(ConversationState(outgoing = listOf(failed))).messages.single()
+        assertEquals("failed", row.delivery)
+        assertNull(row.deliveryError)
+    }
+
+    @Test
+    fun typingDoesNotEmitNewScreenStates() = runBlocking {
+        val states = mutableListOf<ConversationState>()
+        val collector = store.screenState.onEach { states += it }.launchIn(this)
+        try {
+            yield()
+            store.setDraft("a")
+            yield()
+            store.setDraft("ab")
+            yield()
+            assertEquals("ab", store.state.value.draft)
+            assertEquals(listOf(ConversationState()), states)
+        } finally {
+            collector.cancel()
+        }
+    }
+}

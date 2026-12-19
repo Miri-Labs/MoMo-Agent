@@ -116,7 +116,7 @@ class AgentApiTest {
 
         val request = server.takeRequest(2, TimeUnit.SECONDS)!!
         assertEquals("/momo/v1/conversation/snapshot", request.path)
-        assertEquals("momo:a", request.getHeader("X-Hermes-Session-Key"))
+        assertEquals("momo:a", request.getHeader("X-MoMo-Session-Key"))
     }
 
     @Test

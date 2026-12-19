@@ -2,6 +2,12 @@ package com.momoagent.android.remote
 
 import com.momoagent.android.data.AgentApi
 import com.momoagent.android.data.AgentConnection
+import com.momoagent.android.data.ContextSource
+import com.momoagent.android.data.ContextSpan
+import com.momoagent.android.data.ContextWindow
+import com.momoagent.android.data.VoiceprintRejectRequest
+import java.time.LocalDateTime
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -45,6 +51,122 @@ class ContextStoreTest {
     private fun source(id: String, revision: String = "r-$id"): String =
         """{"id":"$id","revision":"$revision","recorded_at":1794540000.0,"total_characters":10,"preview":"preview $id","windows":[{"id":"w-$id","source_id":"$id","source_revision":"$revision","recorded_at":1794540000.0,"end_at":1794540060.0,"offset":0,"end":5,"total_characters":5,"preview":"window $id","summary":"summary $id"}]}"""
 
+    private fun summaryDetail() = TranscriptDetail(
+        source = ContextSource("95c8544c-d3ec-481c-a192-2571b07184f6/session", revision = "unrelated"),
+        window = ContextWindow("session#span", recordedAt = 1000.75, timezoneOffset = -18000, offset = 2, end = 12),
+        spans = listOf(
+            ContextSpan("a", text = "\uD800\uDC00"), ContextSpan("b", text = "alpha"),
+            ContextSpan("c", text = "beta"), ContextSpan("d", text = "excluded"),
+        ),
+        text = "Never send the whole source",
+        complete = true,
+    )
+
+    @Test
+    fun summariesUseMacWindowFingerprintAndStopPollingOnCompletion() = runBlocking {
+        val fingerprint = "67c7f39a47ef6ce0009b2dfe644d6f1625530f95a7a030d05ce8e5eb90921566"
+        val detail = summaryDetail()
+        val store = ContextStore(api, this, connection(), "token")
+        server.enqueue(MockResponse().setBody("""{"$fingerprint":{"id":"job","text":"cached"}}"""))
+        store.lookupWindowSummary(detail.copy(complete = false))
+        store.lookupWindowSummary(detail)
+        withTimeout(5000) { store.state.first { it.windowSummaries[detail.summaryKey] == "cached" } }
+        assertTrue(server.takeRequest().body.readUtf8().contains("\"$fingerprint\":\"$fingerprint\""))
+        server.enqueue(MockResponse().setBody("""{"id":"job","state":"pending"}"""))
+        server.enqueue(MockResponse().setBody("""{"id":"job","state":"done","text":"done"}"""))
+        server.enqueue(MockResponse().setBody("""{"items":[]}"""))
+        assertEquals("done", withTimeout(5000) { store.requestWindowSummary(detail).getOrThrow() })
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(body.contains("\"window_id\":\"1000--18000\""))
+        assertTrue(body.contains("\"revision\":\"$fingerprint\""))
+        assertTrue(body.contains("\"text\":\"alpha\\n\\nbeta\""))
+        assertEquals("/v1/summaries?id=job", server.takeRequest().path)
+    }
+
+    @Test
+    fun terminalSummaryFailuresNeverPoll() = runBlocking {
+        val store = ContextStore(api, this, connection(), "token")
+        for (state in listOf("needs_review", "superseded")) {
+            server.enqueue(MockResponse().setBody("""{"id":"job","state":"$state"}"""))
+            assertTrue(withTimeout(1500) { store.requestWindowSummary(summaryDetail()).isFailure })
+        }
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun forgetUsesItemRevisionAndKeepsCachedListOnConflict() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"revision":900,"items":[{"id":"m","text":"note","revision":7}]}"""))
+        server.enqueue(MockResponse().setResponseCode(409))
+        val store = ContextStore(api, this, connection(), "token")
+        store.loadMemories()
+        val memory = withTimeout(5000) { store.state.first { !it.memoriesLoading }.memories.single() }
+        store.forgetMemory(memory)
+        val state = withTimeout(5000) { store.state.first { it.memoriesFailure == ContextFailure.Mutation } }
+        assertEquals(memory, state.memories.single())
+        server.takeRequest()
+        assertTrue(server.takeRequest().body.readUtf8().contains("\"base_revision\":7"))
+    }
+
+    @Test
+    fun everyDeltaPageUsesOriginalManifestRevision() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"revision":42,"items":[{"id":"old","text":"remove"}]}"""))
+        server.enqueue(MockResponse().setBody("""{"revision":43,"base_revision":42,"items":[{"id":"a","text":"a"}],"next_cursor":"a"}"""))
+        server.enqueue(MockResponse().setBody("""{"revision":43,"base_revision":42,"removed_ids":["old"],"items":[{"id":"b","text":"b"}]}"""))
+        val store = ContextStore(api, this, connection(), "token")
+        store.loadMemories()
+        withTimeout(5000) { store.state.first { it.memoriesRevision == 42L } }
+        store.loadMemories()
+        val state = withTimeout(5000) { store.state.first { it.memoriesRevision == 43L } }
+        assertEquals(listOf("a", "b"), state.memories.map { it.id })
+        server.takeRequest()
+        repeat(2) { assertEquals("42", server.takeRequest().requestUrl?.queryParameter("since_revision")) }
+    }
+
+    @Test
+    fun rejectingSpeakerReopensFreshRevisionAfterManifestRefresh() = runBlocking {
+        val store = ContextStore(api, this, connection(), "token")
+        server.enqueue(MockResponse().setBody("""{"source_id":"s","source_revision":"r1","text":"old"}"""))
+        server.enqueue(MockResponse().setBody("""{"success":true}"""))
+        server.enqueue(MockResponse().setBody("""{"items":[${source("s", "r2")}]}"""))
+        server.enqueue(MockResponse().setBody("""{"source_id":"s","source_revision":"r2","text":"fresh"}"""))
+        store.openSource(ContextSource("s", "r1"), ContextWindow("w-s"))
+        withTimeout(5000) { store.state.first { it.detail?.complete == true } }
+        store.rejectTranscriptSpeaker(VoiceprintRejectRequest("s")).getOrThrow()
+        val detail = withTimeout(5000) { store.state.first { it.detail?.text == "fresh" }.detail!! }
+        assertEquals("r2", detail.source.revision)
+        assertEquals("r2", detail.window?.sourceRevision)
+    }
+
+    @Test
+    fun stickerRequestsCoalesceAndIntervalsMatchMac() = runBlocking {
+        assertEquals(listOf(2, 3, 4, 6), illustrationIntervals)
+        val store = ContextStore(api, this, connection(), "token")
+        server.enqueue(MockResponse().setBody("asset"))
+        val requests = List(2) { async { store.loadIllustrationImage("a".repeat(64)) } }
+        requests.forEach { assertEquals("asset", it.await()?.decodeToString()) }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun exportUsesLocalWindowClockAndRejectsPreviewFallback() = runBlocking {
+        val store = ContextStore(api, this, connection(), "token")
+        val source = ContextSource("s", "r", preview = "partial", windows = listOf(
+            ContextWindow("w", recordedAt = 0.0, endAt = 60.0, timezoneOffset = 3600, end = 100),
+        ))
+        server.enqueue(MockResponse().setBody("""{"source_id":"s","source_revision":"r","spans":[
+            {"id":"a","recorded_at":0,"text":"!!!"},
+            {"id":"b","recorded_at":59.9,"text":"yes"},
+            {"id":"c","recorded_at":60,"text":"outside"},
+            {"id":"d","recorded_at":0,"timezone_offset":0,"text":"different zone"}]}"""))
+        val start = LocalDateTime.of(1970, 1, 1, 1, 0)
+        val markdown = store.buildRangeTranscriptMarkdown("range", null, null, listOf(source), "Me", start, start.plusMinutes(1))
+        assertTrue(markdown.contains("01:00:59` yes"))
+        assertTrue(listOf("!!!", "outside", "different zone").none { markdown.contains(it) })
+        server.enqueue(MockResponse().setResponseCode(404))
+        val failure = runCatching { store.buildRangeTranscriptMarkdown("range", null, null, listOf(source.copy(id = "missing")), "Me") }
+        assertTrue(failure.isFailure)
+    }
+
     @Test
     fun sourcesConsumeEveryCursorPage() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"revision":1,"items":[${source("s1")}],"next_cursor":"s1"}"""))
@@ -56,7 +178,7 @@ class ContextStoreTest {
         assertEquals("w-s1", state.sources.first().windows.single().id)
         val first = server.takeRequest()
         val second = server.takeRequest()
-        assertTrue(first.path.orEmpty().contains("/v1/sources?limit=200&summarize=1"))
+        assertTrue(first.path.orEmpty().contains("/v1/sources?limit=200"))
         assertTrue(second.path.orEmpty().contains("after=s1"))
     }
 

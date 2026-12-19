@@ -12,7 +12,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 
 @Composable
-fun MoMoApp(viewModel: AppViewModel = viewModel()) {
+fun MoMoApp(
+    viewModel: AppViewModel = viewModel(),
+    pendingLink: String? = null,
+    onLinkConsumed: (String) -> Unit = {},
+) {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -30,7 +34,7 @@ fun MoMoApp(viewModel: AppViewModel = viewModel()) {
         when (viewModel.setup) {
             SetupStep.Welcome -> WelcomeScreen(onFinish = { viewModel.advance(SetupStep.Connect) })
             SetupStep.Connect -> ConnectionScreen(viewModel)
-            SetupStep.Completed, SetupStep.Deferred -> MainScreen(viewModel)
+            SetupStep.Completed, SetupStep.Deferred -> MainScreen(viewModel, pendingLink, onLinkConsumed)
         }
     }
 }

@@ -1351,7 +1351,7 @@
         if (jumpMotion) {
           // Use the current bottom on every frame so streaming and viewport resizes
           // share the button's scroll instead of issuing a competing jump.
-          jumpMotion.start ??= now;
+          if (jumpMotion.start == null) jumpMotion.start = now;
           const progress = reduced || motionPreference.matches ? 1 : Math.min(1,(now - jumpMotion.start) / jumpMotion.duration);
           const eased = progress * progress * (3 - 2 * progress);
           top = jumpMotion.from + (top - jumpMotion.from) * eased;

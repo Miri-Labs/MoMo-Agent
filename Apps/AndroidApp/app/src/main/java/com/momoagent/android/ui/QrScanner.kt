@@ -143,6 +143,7 @@ private fun CameraScanner(onResult: (String) -> Unit, onCameraError: () -> Unit)
         PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
     }
     val handled = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val scanner = remember {
         BarcodeScanning.getClient(
@@ -154,9 +155,13 @@ private fun CameraScanner(onResult: (String) -> Unit, onCameraError: () -> Unit)
     var provider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     LaunchedEffect(lifecycleOwner, previewView) {
-        val cameraProvider = runCatching {
+        val cameraProvider = try {
             withContext(Dispatchers.IO) { ProcessCameraProvider.getInstance(context).get() }
-        }.getOrNull()
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
         if (cameraProvider == null) {
             onCameraError()
             return@LaunchedEffect
@@ -168,20 +173,29 @@ private fun CameraScanner(onResult: (String) -> Unit, onCameraError: () -> Unit)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
         analysis.setAnalyzer(executor) { imageProxy ->
+            if (disposed.get() || handled.get()) {
+                imageProxy.close()
+                return@setAnalyzer
+            }
             val media = imageProxy.image
             if (media == null) {
                 imageProxy.close()
                 return@setAnalyzer
             }
             val input = InputImage.fromMediaImage(media, imageProxy.imageInfo.rotationDegrees)
-            scanner.process(input)
-                .addOnSuccessListener { barcodes ->
-                    val value = barcodes.firstOrNull()?.rawValue
-                    if (!value.isNullOrEmpty() && handled.compareAndSet(false, true)) {
-                        onResult(value)
+            runCatching {
+                scanner.process(input)
+                    .addOnSuccessListener { barcodes ->
+                        if (disposed.get()) return@addOnSuccessListener
+                        val value = barcodes.firstOrNull()?.rawValue
+                        if (!value.isNullOrEmpty() && handled.compareAndSet(false, true)) {
+                            onResult(value)
+                        }
                     }
-                }
-                .addOnCompleteListener { imageProxy.close() }
+                    .addOnCompleteListener { imageProxy.close() }
+            }.onFailure {
+                imageProxy.close()
+            }
         }
         val bound = runCatching {
             cameraProvider.unbindAll()
@@ -201,9 +215,10 @@ private fun CameraScanner(onResult: (String) -> Unit, onCameraError: () -> Unit)
 
     DisposableEffect(Unit) {
         onDispose {
+            disposed.set(true)
             provider?.unbindAll()
+            runCatching { executor.execute { runCatching { scanner.close() } } }
             executor.shutdown()
-            scanner.close()
         }
     }
 

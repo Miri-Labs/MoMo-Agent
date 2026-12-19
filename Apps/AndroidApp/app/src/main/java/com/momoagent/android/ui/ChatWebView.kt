@@ -5,30 +5,84 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.webkit.WebViewAssetLoader
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.momoagent.android.remote.ConversationStore
 import org.json.JSONObject
 
+data class PressedBubbleInfo(
+    val messageID: String,
+    val copyText: String,
+    val codeText: String?,
+)
+
 /**
- * Hosts the iPhone chat renderer (assets/chat) unchanged apart from a tiny
- * window.webkit shim that forwards its messages to AndroidChat.
+ * Hosts the iPhone v0.8.38 chat renderer (assets/chat) unchanged apart from the
+ * `android-bridge.js` window.webkit shim and Chrome 83 polyfills.
+ * Supports streaming `patchTailMessage` fast-path and `setSuspended` lifecycle pausing.
  */
 @Composable
 fun ChatWebView(
-    payload: String,
+    frame: ConversationStore.RenderFrame,
     onEvent: (type: String, value: JSONObject) -> Unit,
+    onLongPressBubble: (PressedBubbleInfo) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    var generation by remember { mutableIntStateOf(0) }
+    key(generation) {
+        ChatRenderer(frame, onEvent, onLongPressBubble, modifier) { generation++ }
+    }
+}
+
+@Composable
+private fun ChatRenderer(
+    frame: ConversationStore.RenderFrame,
+    onEvent: (String, JSONObject) -> Unit,
+    onLongPressBubble: (PressedBubbleInfo) -> Unit,
+    modifier: Modifier,
+    onRendererGone: () -> Unit,
+) {
     val currentEvent = rememberUpdatedState(onEvent)
+    val currentLongPress = rememberUpdatedState(onLongPressBubble)
     val controller = remember { ChatWebController() }
-    SideEffect { controller.onEvent = { type, value -> currentEvent.value(type, value) } }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    SideEffect {
+        controller.onEvent = { type, value -> currentEvent.value(type, value) }
+        controller.onLongPressBubble = { info -> currentLongPress.value(info) }
+    }
+
+    DisposableEffect(lifecycleOwner, controller) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> controller.setSuspended(true)
+                Lifecycle.Event.ON_RESUME -> controller.setSuspended(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     AndroidView(
         factory = { context ->
@@ -37,11 +91,7 @@ fun ChatWebView(
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
-                settings.javaScriptEnabled = true
-                settings.allowFileAccess = true
-                settings.allowContentAccess = false
-                settings.blockNetworkLoads = true
-                settings.domStorageEnabled = false
+                configureSandbox(enableScripts = true)
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.setSupportZoom(false)
                 settings.builtInZoomControls = false
@@ -50,20 +100,61 @@ fun ChatWebView(
                 settings.loadWithOverviewMode = true
                 settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
                 addJavascriptInterface(AndroidChatBridge(controller), "AndroidChat")
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = true
+                setOnLongClickListener {
+                    controller.triggerLongPress()
                 }
                 controller.web = this
-                loadUrl("file:///android_asset/chat/index.html")
+                loadChatAsset("index.html") {
+                    controller.web = null
+                    onRendererGone()
+                }
             }
         },
-        update = { controller.render(payload) },
+        update = { controller.render(frame) },
+        onRelease = { view ->
+            if (controller.web === view) {
+                controller.web = null
+                view.removeJavascriptInterface("AndroidChat")
+                view.stopLoading()
+            }
+            view.destroy()
+        },
         modifier = modifier,
     )
+}
 
-    DisposableEffect(controller) {
-        onDispose { controller.destroy() }
+internal fun WebView.configureSandbox(enableScripts: Boolean) {
+    settings.javaScriptEnabled = enableScripts
+    settings.allowFileAccess = false
+    settings.allowContentAccess = false
+    settings.blockNetworkLoads = true
+    settings.domStorageEnabled = false
+}
+
+internal fun WebView.loadChatAsset(
+    page: String,
+    onLoaded: ((WebView) -> Unit)? = null,
+    onRendererGone: () -> Unit,
+) {
+    val loader = WebViewAssetLoader.Builder()
+        .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context.applicationContext))
+        .build()
+    webViewClient = object : WebViewClient() {
+        override fun onPageFinished(view: WebView, url: String) {
+            onLoaded?.invoke(view)
+        }
+
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
+            loader.shouldInterceptRequest(request.url) ?: WebResourceResponse(null, null, null)
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            onRendererGone()
+            return true
+        }
     }
+    loadUrl("https://${WebViewAssetLoader.DEFAULT_DOMAIN}/assets/chat/$page")
 }
 
 private class AndroidChatBridge(private val controller: ChatWebController) {
@@ -74,13 +165,51 @@ private class AndroidChatBridge(private val controller: ChatWebController) {
 private class ChatWebController {
     var web: WebView? = null
     var onEvent: ((String, JSONObject) -> Unit)? = null
+    var onLongPressBubble: ((PressedBubbleInfo) -> Unit)? = null
     private var ready = false
-    private var pending: String? = null
-    private var lastSent: String? = null
+    private var opened = false
+    private var suspended = false
+    private var pendingFrame: ConversationStore.RenderFrame? = null
+    private var renderedStructureKey: String? = null
+    private var lastFullPayload: String? = null
+    @Volatile
+    private var lastPressed: PressedBubbleInfo? = null
 
-    fun render(payload: String) {
-        pending = payload
-        if (ready && payload != lastSent) flush()
+    fun render(frame: ConversationStore.RenderFrame) {
+        if (frame.fullPayload == lastFullPayload && ready) return
+        pendingFrame = frame
+        if (ready) flush()
+    }
+
+    fun setSuspended(value: Boolean) {
+        if (suspended == value) return
+        suspended = value
+        val w = web ?: return
+        if (value) {
+            if (ready) {
+                w.evaluateJavascript(
+                    "window.MoMoChat && window.MoMoChat.setSuspended && window.MoMoChat.setSuspended(true)",
+                    null,
+                )
+            }
+            w.onPause()
+        } else {
+            w.onResume()
+            if (ready) {
+                w.evaluateJavascript(
+                    "window.MoMoChat && window.MoMoChat.setSuspended && window.MoMoChat.setSuspended(false)",
+                    null,
+                )
+                flush()
+            }
+        }
+    }
+
+    fun triggerLongPress(): Boolean {
+        val info = lastPressed ?: return false
+        if (info.copyText.isBlank() && info.codeText.isNullOrBlank()) return false
+        onLongPressBubble?.invoke(info)
+        return true
     }
 
     fun receive(raw: String) {
@@ -89,32 +218,77 @@ private class ChatWebController {
         if (type == "ready") {
             Handler(Looper.getMainLooper()).post {
                 ready = true
-                lastSent = null
-                flush()
+                flush(forceFull = true)
+                if (!opened) {
+                    opened = true
+                    web?.evaluateJavascript(
+                        "window.MoMoChat && window.MoMoChat.openChat && window.MoMoChat.openChat()",
+                        null,
+                    )
+                }
+                if (suspended) {
+                    web?.evaluateJavascript(
+                        "window.MoMoChat && window.MoMoChat.setSuspended && window.MoMoChat.setSuspended(true)",
+                        null,
+                    )
+                }
             }
             return
         }
         val rawValue = message.opt("value")
         val value = rawValue as? JSONObject ?: JSONObject().put("value", rawValue)
-        Handler(Looper.getMainLooper()).post { onEvent?.invoke(type, value) }
+        if (type == "androidCopyTarget") {
+            lastPressed = if (value.optBoolean("hit", false)) {
+                PressedBubbleInfo(
+                    messageID = value.optString("messageID"),
+                    copyText = value.optString("copyText"),
+                    codeText = value.optString("codeText").takeIf { it.isNotBlank() },
+                )
+            } else {
+                null
+            }
+            return
+        }
+        if (type in setOf("bubbleRegions", "syncEntryScroll", "cancelEntryScroll")) {
+            return
+        }
+        Handler(Looper.getMainLooper()).post { if (web != null) onEvent?.invoke(type, value) }
     }
 
-    private fun flush() {
-        val payload = pending ?: return
-        if (payload == lastSent) return
-        lastSent = payload
+    private fun flush(forceFull: Boolean = false) {
+        val frame = pendingFrame ?: return
+        val w = web ?: return
+        if (!forceFull &&
+            renderedStructureKey != null &&
+            renderedStructureKey == frame.structureKey &&
+            frame.tailPatch != null
+        ) {
+            val tail = jsonArgument(frame.tailPatch)
+            val fallbackFull = frame.fullPayload
+            lastFullPayload = fallbackFull
+            w.evaluateJavascript(
+                "window.MoMoChat && window.MoMoChat.patchTailMessage ? window.MoMoChat.patchTailMessage($tail) : false",
+            ) { result ->
+                if (web === w && pendingFrame === frame && result != "true") {
+                    renderedStructureKey = frame.structureKey
+                    renderFull(w, fallbackFull)
+                }
+            }
+            return
+        }
+        renderedStructureKey = frame.structureKey
+        lastFullPayload = frame.fullPayload
+        renderFull(w, frame.fullPayload)
+    }
+
+    private fun renderFull(view: WebView, payload: String) {
+        view.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(${jsonArgument(payload)})", null)
+    }
+
+    private fun jsonArgument(payload: String): String {
         val quoted = JSONObject.quote(payload)
             .replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029")
-        web?.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(JSON.parse($quoted))", null)
-    }
-
-    fun destroy() {
-        web?.removeJavascriptInterface("AndroidChat")
-        web?.stopLoading()
-        web?.destroy()
-        web = null
-        ready = false
-        lastSent = null
+        return "JSON.parse($quoted)"
     }
 }

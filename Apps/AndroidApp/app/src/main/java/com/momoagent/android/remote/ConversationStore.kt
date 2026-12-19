@@ -1,20 +1,26 @@
 package com.momoagent.android.remote
 
-import android.util.Base64
+import com.momoagent.android.R
 import com.momoagent.android.data.AgentApi
 import com.momoagent.android.data.AgentAttachment
 import com.momoagent.android.data.AgentConnection
+import com.momoagent.android.data.AgentControl
 import com.momoagent.android.data.AgentHttpException
 import com.momoagent.android.data.AgentRun
 import com.momoagent.android.data.AgentRunEvent
+import com.momoagent.android.data.ConnectionMetadata
+import com.momoagent.android.data.ConnectionRouteCatalog
 import com.momoagent.android.data.ChatChoiceState
 import com.momoagent.android.data.ChoiceRespondBody
 import com.momoagent.android.data.ConversationEvent
 import com.momoagent.android.data.ConversationMessage
-import com.momoagent.android.data.ConversationSnapshot
 import com.momoagent.android.data.ConversationWork
+import com.momoagent.android.data.ConversationWorkDetail
+import com.momoagent.android.data.ConversationWorkOverview
+import com.momoagent.android.data.HostEventLoopStall
 import com.momoagent.android.data.ProviderServiceNotice
 import com.momoagent.android.data.normalizeMessageReaction
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.min
@@ -25,15 +31,26 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+
+internal fun AgentConnection.learnedRoutes(meta: ConnectionMetadata): AgentConnection? {
+    if (meta.directEndpoints.isNullOrEmpty() && meta.backupRelayEnabled != false) return null
+    val catalog = ConnectionRouteCatalog(primaryRoute() ?: return null, alternateRoutes.orEmpty())
+    if (!catalog.learn(meta.directEndpoints.orEmpty(), meta.backupRelayEnabled)) return null
+    return copy(alternateRoutes = catalog.alternates())
+}
 
 enum class ConnectionState { Connecting, Ready, Retrying, AuthenticationRequired, Unavailable }
 
@@ -56,7 +73,14 @@ data class ConversationState(
     val outgoing: List<OutgoingMessage> = emptyList(),
     val runs: Map<String, AgentRun> = emptyMap(),
     val streaming: Map<String, String> = emptyMap(),
+    val streamingTools: Map<String, List<RenderTool>> = emptyMap(),
+    val controlsInFlight: Set<String> = emptySet(),
     val works: List<ConversationWork> = emptyList(),
+    val workOverview: ConversationWorkOverview? = null,
+    val workOverviewLoading: Boolean = false,
+    val workDetail: ConversationWorkDetail? = null,
+    val workDetailLoading: Boolean = false,
+    val workDetailError: Int? = null,
     val messageStates: Map<String, String> = emptyMap(),
     val messageFeedback: Map<String, String> = emptyMap(),
     val choiceStates: Map<String, ChatChoiceState> = emptyMap(),
@@ -66,13 +90,18 @@ data class ConversationState(
     val cursor: Int = 0,
     val olderMessagesBefore: Int? = null,
     val loadingOlderMessages: Boolean = false,
-    val olderMessagesError: String? = null,
+    val olderMessagesError: Int? = null,
+    val chatMode: String = "standard",
+    val chatModeSupported: Boolean = true,
+    val dictating: Boolean = false,
     val loading: Boolean = true,
-    val failure: String? = null,
+    val failure: Int? = null,
     val connection: ConnectionState = ConnectionState.Connecting,
     val draft: String = "",
     val attachments: List<AgentAttachment> = emptyList(),
     val recordingReferenceFailure: Boolean = false,
+    val runtimeEpoch: String? = null,
+    val lastStall: HostEventLoopStall? = null,
 ) {
     val hasOlderMessages: Boolean
         get() = olderMessagesBefore != null
@@ -83,20 +112,28 @@ data class ConversationState(
 }
 
 /**
- * Mirrors the parts of the iPhone RemoteTaskStore the Android client consumes:
- * snapshot + conversation subscription, optimistic sends, receipts and streaming.
+ * Mirrors the iPhone RemoteTaskStore contract against Mac v0.8.38:
+ * snapshot + `domains=1` SSE subscription, older-message pagination, read cursors,
+ * optimistic sends, `momo-choices` quick replies, works overview/detail/cancel,
+ * chat mode, and Mac CoreML voice dictation.
  */
 class ConversationStore(
     private val api: AgentApi,
     private val scope: CoroutineScope,
-    val connection: AgentConnection,
+    connection: AgentConnection,
     private val credential: String,
     private val loadReadingPosition: () -> String?,
     private val saveReadingPosition: (String?) -> Unit,
     private val pendingSends: () -> List<String> = { emptyList() },
     private val checkpointSend: (String, String?) -> Unit = { _, _ -> },
-    private val onResourceInvalidated: (String) -> Unit = {},
+    private val onDomainInvalidation: ((String) -> Unit)? = null,
+    private val onConnectionUpdated: ((AgentConnection) -> Unit)? = null,
+    private val onFailoverRequested: (suspend () -> AgentConnection?)? = null,
 ) {
+    @Volatile
+    var connection: AgentConnection = connection
+        private set
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -105,8 +142,12 @@ class ConversationStore(
     }
     private val _state = MutableStateFlow(ConversationState())
     val state: StateFlow<ConversationState> = _state
+    val screenState = state.map { it.copy(draft = "") }.distinctUntilChanged()
+    val draft = state.map { it.draft }.distinctUntilChanged()
 
     private var job: Job? = null
+    private var readSyncJob: Job? = null
+    private var readingPositionSaveJob: Job? = null
     private var feedbackRefreshJob: Job? = null
     private var feedbackRefreshPending = false
     private var olderPageJob: Job? = null
@@ -117,23 +158,59 @@ class ConversationStore(
     private val pendingChoiceMutations = mutableMapOf<String, Long>()
     private var subscriptionStarted = false
     private var restoredOutbox = false
-    private var savingDraft = false
+    private val enqueueMutex = Mutex()
+    private var lastReportedReadSeq = 0
+    private var lastRuntimeEpoch: String? = null
     private val dispatching = mutableSetOf<String>()
+    @Volatile
+    private var cachedReadingPositionLoaded = false
+    @Volatile
+    private var cachedReadingPosition: JsonObject? = null
+
+    fun updateConnection(next: AgentConnection) {
+        val routeChanged = next.baseURL != connection.baseURL || next.network != connection.network
+        connection = next
+        onConnectionUpdated?.invoke(next)
+        if (routeChanged && job?.isActive == true) {
+            stop()
+            start()
+        }
+    }
 
     fun start() {
         if (job?.isActive == true) return
         job = scope.launch {
+            if (!cachedReadingPositionLoaded) {
+                val raw = withContext(Dispatchers.IO) { runCatching { loadReadingPosition() }.getOrNull() }
+                cachedReadingPosition = raw?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
+                cachedReadingPositionLoaded = true
+            }
             if (!restoredOutbox) {
                 try {
-                    val saved = withContext(Dispatchers.IO) { pendingSends().map { json.decodeFromString<OutgoingMessage>(it) } }
+                    val saved = withContext(Dispatchers.IO) {
+                        pendingSends().map { json.decodeFromString<OutgoingMessage>(it) }
+                    }
                     _state.update { state ->
                         state.copy(outgoing = (state.outgoing + saved).distinctBy { it.operationID }.sortedBy { it.createdAt })
                     }
                     restoredOutbox = true
-                } catch (error: CancellationException) { throw error }
-                catch (error: Exception) { _state.update { it.copy(failure = error.message) }; return@launch }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    _state.update { it.copy(failure = friendlyError(error)) }
+                    return@launch
+                }
             }
+            val reconnecting = chatFeedbackCapabilityChecked
             loadSnapshot()
+            launch {
+                // Route discovery still needs metadata when feedback support came from the snapshot.
+                if (reconnecting || (feedbackServerTs != null && onConnectionUpdated != null)) {
+                    probeCapabilitiesAndMode()
+                } else {
+                    probeMode()
+                }
+            }
             subscribeLoop()
         }
     }
@@ -141,6 +218,8 @@ class ConversationStore(
     fun stop() {
         job?.cancel()
         job = null
+        readSyncJob?.cancel()
+        _state.update { it.copy(loadingOlderMessages = false) }
         feedbackRefreshJob?.cancel()
         feedbackRefreshJob = null
         feedbackRefreshPending = false
@@ -154,13 +233,26 @@ class ConversationStore(
             start()
             return
         }
-        scope.launch { loadSnapshot() }
+        scope.launch {
+            loadSnapshot()
+            probeCapabilitiesAndMode()
+        }
     }
 
-    fun newDesktopSession(): DesktopStore = DesktopStore(api, connection, credential)
+    fun newDesktopSession(context: android.content.Context? = null): DesktopStore =
+        DesktopStore(api, { connection }, credential, context)
 
     fun setDraft(value: String) {
         _state.update { it.copy(draft = value) }
+    }
+
+    fun prefillDraft(value: String) {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return
+        _state.update { current ->
+            val next = if (current.draft.isBlank()) trimmed else "${current.draft.trimEnd()}\n$trimmed"
+            current.copy(draft = next)
+        }
     }
 
     fun addAttachment(value: AgentAttachment) {
@@ -180,6 +272,93 @@ class ConversationStore(
 
     fun dismissFailure() {
         _state.update { it.copy(failure = null) }
+    }
+
+    fun dismissHostStall() {
+        _state.update { it.copy(lastStall = null) }
+    }
+
+    fun respondControl(run: AgentRun, control: AgentControl, answer: String) {
+        val key = "${run.runID}:${control.promptID}"
+        if (key in _state.value.controlsInFlight) return
+        _state.update { it.copy(controlsInFlight = it.controlsInFlight + key, failure = null) }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.respondControl(
+                        connection = connection,
+                        credential = credential,
+                        runID = run.runID,
+                        control = control,
+                        executionGeneration = run.executionGeneration ?: 1,
+                        answer = answer,
+                    )
+                }
+                _state.update { current ->
+                    val existing = current.runs[run.runID]
+                    val updatedRuns = if (existing != null) {
+                        val remaining = existing.pendingControls.orEmpty().filterNot { it.promptID == control.promptID }
+                        current.runs + (run.runID to existing.copy(pendingControls = remaining.takeIf { it.isNotEmpty() }))
+                    } else {
+                        current.runs
+                    }
+                    current.copy(runs = updatedRuns, controlsInFlight = current.controlsInFlight - key)
+                }
+            } catch (error: CancellationException) {
+                _state.update { it.copy(controlsInFlight = it.controlsInFlight - key) }
+                throw error
+            } catch (error: Exception) {
+                _state.update {
+                    it.copy(
+                        controlsInFlight = it.controlsInFlight - key,
+                        failure = friendlyError(error),
+                    )
+                }
+            }
+        }
+    }
+
+    fun resolveUnknown(run: AgentRun) {
+        val admission = run.admissionID ?: return
+        val generation = run.executionGeneration ?: return
+        val key = "resolve:${run.runID}"
+        if (key in _state.value.controlsInFlight) return
+        _state.update { it.copy(controlsInFlight = it.controlsInFlight + key, failure = null) }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.resolveUnknownRun(connection, credential, run.runID, admission, generation)
+                }
+                loadSnapshot()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(failure = friendlyError(error)) }
+            } finally {
+                _state.update { it.copy(controlsInFlight = it.controlsInFlight - key) }
+            }
+        }
+    }
+
+    fun retryWorkReport(work: ConversationWork) {
+        val key = "retry:${work.id}"
+        if (key in _state.value.controlsInFlight) return
+        _state.update { it.copy(controlsInFlight = it.controlsInFlight + key, failure = null) }
+        scope.launch {
+            try {
+                val opID = UUID.randomUUID().toString().lowercase()
+                withContext(Dispatchers.IO) {
+                    api.retryWorkReport(connection, credential, work.id, opID)
+                }
+                loadWorksOverview()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(failure = friendlyError(error)) }
+            } finally {
+                _state.update { it.copy(controlsInFlight = it.controlsInFlight - key) }
+            }
+        }
     }
 
     fun dismissRecordingReferenceFailure() {
@@ -204,32 +383,79 @@ class ConversationStore(
         return true
     }
 
+    /**
+     * Restores the text and non-recording attachments from a failed message whose
+     * recording reference changed, then removes the failed outbox row.
+     */
+    fun reselectRecording(operationID: String): Boolean {
+        val failed = _state.value.outgoing.firstOrNull { it.operationID == operationID } ?: return false
+        val isRefFailure = failed.failure?.contains("recording_reference_changed") == true
+        if (!isRefFailure) return false
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching { checkpointSend(operationID, null) } }
+        }
+        val keptAttachments = failed.attachments.filterNot { it.recording != null }
+        _state.update { current ->
+            current.copy(
+                outgoing = current.outgoing.filterNot { it.operationID == operationID },
+                draft = if (current.draft.isBlank()) failed.content else current.draft,
+                attachments = (current.attachments.filterNot { it.recording != null } + keptAttachments)
+                    .distinctBy { it.id }
+                    .take(4),
+                recordingReferenceFailure = false,
+            )
+        }
+        return true
+    }
+
     fun send() {
         val current = _state.value
         val content = current.draft.trim()
         if (content.isEmpty() && current.attachments.isEmpty()) return
-        val operationID = UUID.randomUUID().toString().lowercase()
-        val anchorSeq = current.messages.maxOfOrNull { it.seq }
-            ?: if (!current.loading) 0 else null
-        val outgoing = OutgoingMessage(operationID, content, current.attachments, afterMessageSeq = anchorSeq)
-        if (savingDraft) return
-        savingDraft = true
+        enqueueMessage(content = content, attachments = current.attachments, clearDraftSnapshot = current.draft)
+    }
+
+    /** Submits a `momo-choices` quick reply as an independent message without touching the user's draft. */
+    fun sendQuickReply(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.length > 2_000) return
+        enqueueMessage(content = trimmed, attachments = emptyList(), clearDraftSnapshot = null)
+    }
+
+    private fun enqueueMessage(
+        content: String,
+        attachments: List<AgentAttachment>,
+        clearDraftSnapshot: String?,
+    ) {
         scope.launch {
-            try {
-                withContext(Dispatchers.IO) { checkpointSend(operationID, json.encodeToString(outgoing)) }
-                _state.update { state ->
-                    state.copy(
-                        outgoing = (state.outgoing + outgoing).distinctBy { it.operationID },
-                        draft = if (state.draft == current.draft) "" else state.draft,
-                        attachments = state.attachments.filterNot { it in current.attachments },
-                        failure = null,
-                        recordingReferenceFailure = false,
-                    )
+            enqueueMutex.withLock {
+                val current = _state.value
+                val operationID = UUID.randomUUID().toString().lowercase()
+                val anchorSeq = current.messages.maxOfOrNull { it.seq }
+                    ?: if (!current.loading) 0 else null
+                val outgoing = OutgoingMessage(operationID, content, attachments, afterMessageSeq = anchorSeq)
+                try {
+                    withContext(Dispatchers.IO) { checkpointSend(operationID, json.encodeToString(outgoing)) }
+                    _state.update { state ->
+                        state.copy(
+                            outgoing = (state.outgoing + outgoing).distinctBy { it.operationID },
+                            draft = if (clearDraftSnapshot != null && state.draft == clearDraftSnapshot) "" else state.draft,
+                            attachments = if (clearDraftSnapshot != null) {
+                                state.attachments.filterNot { it in attachments }
+                            } else {
+                                state.attachments
+                            },
+                            failure = null,
+                            recordingReferenceFailure = false,
+                        )
+                    }
+                    dispatch(outgoing)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    _state.update { it.copy(failure = friendlyError(error)) }
                 }
-                dispatch(outgoing)
-            } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { _state.update { it.copy(failure = error.message) } }
-            finally { savingDraft = false }
+            }
         }
     }
 
@@ -247,31 +473,7 @@ class ConversationStore(
         dispatch(outgoing.copy(failed = false, failure = null))
     }
 
-    fun sendQuickReply(text: String) {
-        val content = text.trim()
-        if (content.isEmpty()) return
-        val current = _state.value
-        val operationID = UUID.randomUUID().toString().lowercase()
-        val anchorSeq = current.messages.maxOfOrNull { it.seq }
-            ?: if (!current.loading) 0 else null
-        val outgoing = OutgoingMessage(operationID, content, emptyList(), afterMessageSeq = anchorSeq)
-        scope.launch {
-            try {
-                withContext(Dispatchers.IO) { checkpointSend(operationID, json.encodeToString(outgoing)) }
-                _state.update { state ->
-                    state.copy(
-                        outgoing = (state.outgoing + outgoing).distinctBy { it.operationID },
-                        failure = null,
-                    )
-                }
-                dispatch(outgoing)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                _state.update { it.copy(failure = error.message) }
-            }
-        }
-    }
+    fun loadOlderMessages() = loadOlderPage()
 
     fun setMessageFeedback(messageID: String, reaction: String?) {
         val trimmedID = messageID.trim()
@@ -499,10 +701,33 @@ class ConversationStore(
                 throw error
             } catch (error: Exception) {
                 _state.update {
-                    it.copy(loadingOlderMessages = false, olderMessagesError = error.message ?: "load failed")
+                    it.copy(
+                        loadingOlderMessages = false,
+                        olderMessagesError = friendlyError(error),
+                    )
                 }
-            } finally {
-                olderPageJob = null
+            }
+        }
+    }
+
+    fun markVisibleMessagesRead(visibleMessageIDs: List<String>) {
+        if (visibleMessageIDs.isEmpty()) return
+        val idSet = visibleMessageIDs.toSet()
+        val maxSeq = _state.value.messages
+            .filter { it.id in idSet }
+            .maxOfOrNull { it.seq } ?: return
+        if (maxSeq <= lastReportedReadSeq) return
+        readSyncJob?.cancel()
+        readSyncJob = scope.launch {
+            delay(400)
+            if (maxSeq <= lastReportedReadSeq) return@launch
+            try {
+                withContext(Dispatchers.IO) { api.markConversationRead(connection, credential, maxSeq) }
+                lastReportedReadSeq = maxOf(lastReportedReadSeq, maxSeq)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Non-critical read receipt; retried on next scroll update.
             }
         }
     }
@@ -521,6 +746,166 @@ class ConversationStore(
             } finally {
                 feedbackRefreshJob = null
                 feedbackRefreshPending = false
+            }
+        }
+    }
+
+    fun loadWorksOverview() {
+        scope.launch {
+            _state.update { it.copy(workOverviewLoading = true) }
+            try {
+                val overview = withContext(Dispatchers.IO) { api.conversationWorks(connection, credential) }
+                _state.update {
+                    it.copy(
+                        workOverview = overview,
+                        works = overview.active,
+                        workOverviewLoading = false,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                _state.update { it.copy(workOverviewLoading = false) }
+            }
+        }
+    }
+
+    fun openWorkDetail(workID: String) {
+        scope.launch {
+            _state.update { it.copy(workDetailLoading = true, workDetailError = null) }
+            try {
+                val detail = withContext(Dispatchers.IO) { api.conversationWorkDetail(connection, credential, workID) }
+                _state.update { it.copy(workDetail = detail, workDetailLoading = false, workDetailError = null) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(workDetailLoading = false, workDetailError = friendlyError(error)) }
+            }
+        }
+    }
+
+    fun closeWorkDetail() {
+        _state.update { it.copy(workDetail = null, workDetailLoading = false, workDetailError = null) }
+    }
+
+    fun cancelWork(work: ConversationWork) {
+        scope.launch {
+            try {
+                val opID = UUID.randomUUID().toString().lowercase()
+                withContext(Dispatchers.IO) {
+                    api.cancelConversationWork(
+                        connection = connection,
+                        credential = credential,
+                        workID = work.id,
+                        operationID = opID,
+                        executionGeneration = work.executionGeneration ?: 1,
+                        targetRunID = work.originRunID,
+                    )
+                }
+                loadWorksOverview()
+                if (_state.value.workDetail?.id == work.id) {
+                    openWorkDetail(work.id)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(failure = friendlyError(error)) }
+            }
+        }
+    }
+
+    fun setChatMode(mode: String) {
+        if (mode !in setOf("standard", "creator")) return
+        val previous = _state.value.chatMode
+        _state.update { it.copy(chatMode = mode) }
+        scope.launch {
+            try {
+                val updated = withContext(Dispatchers.IO) { api.setConversationMode(connection, credential, mode) }
+                _state.update { it.copy(chatMode = updated.mode, chatModeSupported = true) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: AgentHttpException) {
+                _state.update {
+                    it.copy(
+                        chatMode = previous,
+                        chatModeSupported = error.status != 404,
+                        failure = if (error.status == 404) null else friendlyError(error),
+                    )
+                }
+            } catch (error: Exception) {
+                _state.update { it.copy(chatMode = previous, failure = friendlyError(error)) }
+            }
+        }
+    }
+
+    /** Sends recorded 16 kHz mono audio bytes to Mac CoreML speech dictation and appends text to draft. */
+    suspend fun dictateAudio(
+        audioBytes: ByteArray,
+        filename: String = "dictate.m4a",
+        contentType: String = "audio/mp4",
+    ): Result<String> {
+        _state.update { it.copy(dictating = true) }
+        return try {
+            val hashPrefix = MessageDigest.getInstance("SHA-256")
+                .digest(audioBytes)
+                .take(12)
+                .joinToString("") { "%02x".format(it) }
+            val response = withContext(Dispatchers.IO) {
+                api.dictateAudio(
+                    connection = connection,
+                    credential = credential,
+                    audioBytes = audioBytes,
+                    filename = filename,
+                    contentType = contentType,
+                    idempotencyKey = "dictate-$hashPrefix",
+                )
+            }
+            val text = response.text.trim()
+            if (text.isNotEmpty()) {
+                _state.update { current ->
+                    val separator = if (current.draft.isBlank() || current.draft.endsWith(" ")) "" else " "
+                    current.copy(draft = current.draft + separator + text, dictating = false)
+                }
+            } else {
+                _state.update { it.copy(dictating = false) }
+            }
+            Result.success(text)
+        } catch (error: CancellationException) {
+            _state.update { it.copy(dictating = false) }
+            throw error
+        } catch (error: Exception) {
+            _state.update { it.copy(dictating = false) }
+            Result.failure(error)
+        }
+    }
+
+    private suspend fun probeCapabilitiesAndMode() {
+        try {
+            val caps = withContext(Dispatchers.IO) { api.capabilities(connection, credential) }
+            caps.momoConnection?.let { applyMetadata(it) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Non-fatal metadata probe.
+        }
+        probeMode()
+    }
+
+    private suspend fun applyMetadata(meta: ConnectionMetadata) {
+        val epoch = meta.runtimeEpoch
+        val epochChanged = epoch != null && lastRuntimeEpoch != null && epoch != lastRuntimeEpoch
+        if (epoch != null) lastRuntimeEpoch = epoch
+        _state.update {
+            it.copy(
+                runtimeEpoch = epoch ?: it.runtimeEpoch,
+                lastStall = meta.lastStall ?: it.lastStall,
+            )
+        }
+        connection.learnedRoutes(meta)?.let(::updateConnection)
+        if (epochChanged) {
+            loadSnapshot()
+            listOf("today", "memories", "transcripts", "illustrations").forEach {
+                onDomainInvalidation?.invoke(it)
             }
         }
     }
@@ -561,6 +946,21 @@ class ConversationStore(
         }
     }
 
+    private suspend fun probeMode() {
+        try {
+            val mode = withContext(Dispatchers.IO) { api.conversationMode(connection, credential) }
+            _state.update { it.copy(chatMode = mode.mode, chatModeSupported = true) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: AgentHttpException) {
+            if (error.status == 404) {
+                _state.update { it.copy(chatModeSupported = false) }
+            }
+        } catch (_: Exception) {
+            // Non-fatal mode probe.
+        }
+    }
+
     private fun dispatch(outgoing: OutgoingMessage) {
         if (!dispatching.add(outgoing.operationID)) return
         scope.launch {
@@ -568,7 +968,6 @@ class ConversationStore(
                 val run = withContext(Dispatchers.IO) {
                     api.sendMessage(connection, credential, outgoing.content, outgoing.operationID, outgoing.attachments)
                 }
-                // The Mac durably accepted this operation. A lost response replays the same ID.
                 withContext(Dispatchers.IO) { checkpointSend(outgoing.operationID, null) }
                 _state.update { current ->
                     current.copy(
@@ -581,10 +980,10 @@ class ConversationStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                val message = error.message ?: "send failed"
-                val referenceChanged = message.contains("recording_reference_changed")
+                val referenceChanged = error.message?.contains("recording_reference_changed") == true
+                val message = if (referenceChanged) "recording_reference_changed" else "send_failed"
                 val retryOnReconnect = error !is AgentHttpException || error.status in setOf(408, 429) || error.status >= 500
-                var checkpointFailure: String? = null
+                var checkpointFailure: Int? = null
                 if (!retryOnReconnect) {
                     try {
                         withContext(Dispatchers.IO) {
@@ -594,7 +993,7 @@ class ConversationStore(
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
-                        checkpointFailure = error.message ?: message
+                        checkpointFailure = friendlyError(error)
                     }
                 }
                 _state.update { current ->
@@ -602,14 +1001,27 @@ class ConversationStore(
                         outgoing = current.outgoing.map {
                             if (it.operationID == outgoing.operationID) {
                                 it.copy(failed = true, failure = message, retryOnReconnect = retryOnReconnect)
-                            } else it
+                            } else {
+                                it
+                            }
                         },
-                        failure = checkpointFailure ?: if (referenceChanged) current.failure else message,
+                        failure = checkpointFailure ?: if (referenceChanged) current.failure else R.string.chat_send_failed,
                         recordingReferenceFailure = current.recordingReferenceFailure || referenceChanged,
                     )
                 }
-            } finally { dispatching.remove(outgoing.operationID) }
+            } finally {
+                dispatching.remove(outgoing.operationID)
+            }
         }
+    }
+
+    private suspend fun attemptFailover(failover: suspend () -> AgentConnection?): AgentConnection? = try {
+        failover()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        // The caller reports the original network failure and controls the retry cadence.
+        null
     }
 
     private suspend fun loadSnapshot() {
@@ -624,11 +1036,18 @@ class ConversationStore(
                     resolvedFeedbackCap = true
                 } else {
                     val caps = withContext(Dispatchers.IO) {
-                        runCatching { api.capabilities(connection, credential) }.getOrNull()
+                        try {
+                            api.capabilities(connection, credential)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            null
+                        }
                     }
                     if (caps != null) {
                         chatFeedbackCapabilityChecked = true
                         resolvedFeedbackCap = caps.features.chatFeedback == true
+                        caps.momoConnection?.let { applyMetadata(it) }
                     }
                 }
             }
@@ -639,23 +1058,37 @@ class ConversationStore(
             val acknowledged = _state.value.outgoing.filter { it.operationID in echoed }
             withContext(Dispatchers.IO) { acknowledged.forEach { checkpointSend(it.operationID, null) } }
             _state.update { current ->
-                val sortedMessages = snapshot.messages.data.sortedBy { it.seq }
+                val incoming = snapshot.messages.data
+                val oldestIncoming = incoming.minOfOrNull { it.seq }
+                val retainedOlder = if (oldestIncoming != null) {
+                    current.messages.filter { it.seq < oldestIncoming }
+                } else {
+                    emptyList()
+                }
+                val merged = (retainedOlder + incoming).distinctBy { it.id }.sortedBy { it.seq }
+                val retainedIDs = retainedOlder.mapTo(mutableSetOf()) { it.id }
+                val activeRunIDs = snapshot.runs.filterNot { it.isTerminal }.map { it.runID }.toSet()
+                val confirmedAssistantRuns = merged.filter { it.role == "assistant" }.mapNotNull { it.runID }.toSet()
                 val incomingFeedback = snapshot.messageFeedback.ifEmpty { snapshot.messages.messageFeedback }
                 val incomingChoices = snapshot.choiceStates.ifEmpty { snapshot.messages.choiceStates }
-                val mergedFeedback = incomingFeedback.toMutableMap()
+                val mergedFeedback = current.messageFeedback.filterKeys { it in retainedIDs }.toMutableMap()
+                mergedFeedback.putAll(incomingFeedback)
                 pendingFeedbackMutations.keys.forEach { id ->
                     val localVal = current.messageFeedback[id]
                     if (localVal != null) mergedFeedback[id] = localVal else mergedFeedback.remove(id)
                 }
-                val mergedChoices = incomingChoices.toMutableMap()
+                val mergedChoices = current.choiceStates.filterValues { it.messageID in retainedIDs }.toMutableMap()
+                mergedChoices.putAll(incomingChoices)
                 pendingChoiceMutations.keys.forEach { key ->
                     val localVal = current.choiceStates[key]
                     if (localVal != null) mergedChoices[key] = localVal else mergedChoices.remove(key)
                 }
                 current.copy(
                     conversationID = snapshot.conversationID,
-                    messages = sortedMessages,
+                    messages = merged,
                     runs = snapshot.runs.associateBy { it.runID },
+                    streaming = current.streaming.filterKeys { it in activeRunIDs && it !in confirmedAssistantRuns },
+                    streamingTools = current.streamingTools.filterKeys { it in activeRunIDs && it !in confirmedAssistantRuns },
                     works = snapshot.backgroundWork,
                     messageStates = snapshot.messageStates,
                     messageFeedback = mergedFeedback,
@@ -663,8 +1096,11 @@ class ConversationStore(
                     chatFeedbackSupported = resolvedFeedbackCap ?: current.chatFeedbackSupported,
                     providerNotice = snapshot.providerNotice ?: current.providerNotice,
                     cursor = maxOf(current.cursor, snapshot.cursor),
-                    olderMessagesBefore = if (snapshot.messages.hasMore) sortedMessages.minOfOrNull { it.seq } else null,
-                    loadingOlderMessages = false,
+                    olderMessagesBefore = when {
+                        retainedOlder.isNotEmpty() -> current.olderMessagesBefore
+                        snapshot.messages.hasMore -> oldestIncoming?.takeIf { it > 1 }
+                        else -> null
+                    },
                     olderMessagesError = null,
                     outgoing = current.outgoing.filterNot { it.operationID in echoed },
                     loading = false,
@@ -677,11 +1113,20 @@ class ConversationStore(
             throw error
         } catch (error: Exception) {
             val auth = (error as? AgentHttpException)?.status == 401
+            val failover = onFailoverRequested
+            if (!auth && failover != null) {
+                val switched = attemptFailover(failover)
+                if (switched != null) {
+                    updateConnection(switched)
+                    loadSnapshot()
+                    return
+                }
+            }
             _state.update {
                 it.copy(
                     loading = false,
                     connection = if (auth) ConnectionState.AuthenticationRequired else ConnectionState.Unavailable,
-                    failure = error.message,
+                    failure = friendlyError(error),
                 )
             }
         }
@@ -690,11 +1135,19 @@ class ConversationStore(
     private suspend fun subscribeLoop() {
         var backoff = 250L
         while (scope.isActive) {
-            if (subscriptionStarted.not()) subscriptionStarted = true
+            if (!subscriptionStarted) subscriptionStarted = true
             try {
                 api.subscribe(connection, credential, _state.value.cursor).collect { event ->
-                    if (event.kind == "ready" && _state.value.connection in setOf(ConnectionState.Retrying, ConnectionState.Unavailable)) {
-                        loadSnapshot()
+                    backoff = 250L
+                    if (event.kind == "ready") {
+                        val wasOffline = _state.value.connection in setOf(
+                            ConnectionState.Retrying,
+                            ConnectionState.Unavailable,
+                        )
+                        if (wasOffline) {
+                            loadSnapshot()
+                            probeCapabilitiesAndMode()
+                        }
                     }
                     apply(event)
                 }
@@ -702,17 +1155,36 @@ class ConversationStore(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                val status = (error as? AgentHttpException)?.status
                 val message = error.message.orEmpty()
-                if (message.contains("401")) {
+                if (status == 401 || message.contains("401")) {
                     _state.update { it.copy(connection = ConnectionState.AuthenticationRequired) }
                     return
+                }
+                if (status == 409 || message.contains("event_cursor_invalid")) {
+                    _state.update { it.copy(cursor = 0) }
+                    loadSnapshot()
+                    delay(250)
+                    continue
                 }
                 _state.update {
                     it.copy(
                         connection = if (it.connection == ConnectionState.AuthenticationRequired) {
                             it.connection
-                        } else ConnectionState.Retrying,
+                        } else {
+                            ConnectionState.Retrying
+                        },
                     )
+                }
+                val failover = onFailoverRequested
+                if (backoff >= 2_000L && failover != null) {
+                    val switched = attemptFailover(failover)
+                    if (switched != null) {
+                        updateConnection(switched)
+                        backoff = 250L
+                        loadSnapshot()
+                        continue
+                    }
                 }
                 delay(backoff)
                 backoff = min(5_000L, backoff * 2)
@@ -721,6 +1193,15 @@ class ConversationStore(
     }
 
     private suspend fun apply(event: ConversationEvent) {
+        if (event.kind == "resource.changed") {
+            val resource = event.resource?.trim().orEmpty()
+            if (resource == "chat_feedback") scheduleIncrementalFeedbackRefresh()
+            if (resource.isNotEmpty()) {
+                onDomainInvalidation?.invoke(resource)
+            }
+            _state.update { it.copy(connection = ConnectionState.Ready) }
+            return
+        }
         if (event.kind == "message.created") {
             val echoed = event.message?.operationID
             if (echoed != null && _state.value.outgoing.any { it.operationID == echoed }) {
@@ -728,17 +1209,11 @@ class ConversationStore(
             }
         }
         if (event.kind == "ready" || event.kind == "heartbeat") {
-            _state.update { it.copy(connection = ConnectionState.Ready) }
-            return
-        }
-        if (event.kind == "resource.changed") {
-            _state.update { it.copy(connection = ConnectionState.Ready) }
-            val resource = event.resource
-            if (resource == "chat_feedback") {
-                scheduleIncrementalFeedbackRefresh()
-            }
-            if (!resource.isNullOrBlank()) {
-                onResourceInvalidated(resource)
+            _state.update { current ->
+                current.copy(
+                    cursor = maxOf(current.cursor, event.headCursor ?: current.cursor),
+                    connection = ConnectionState.Ready,
+                )
             }
             return
         }
@@ -757,11 +1232,18 @@ class ConversationStore(
                         .sortedBy { it.seq }
                     next = next.copy(messages = messages, outgoing = outgoing)
                     if (message.role == "assistant" && message.runID != null) {
-                        next = next.copy(streaming = next.streaming - message.runID)
+                        next = next.copy(
+                            streaming = next.streaming - message.runID,
+                            streamingTools = next.streamingTools - message.runID,
+                        )
                     }
                 }
                 "run.updated" -> event.run?.let { run ->
-                    next = next.copy(runs = next.runs + (run.runID to run))
+                    next = next.copy(
+                        runs = next.runs + (run.runID to run),
+                        streaming = if (run.isTerminal) next.streaming - run.runID else next.streaming,
+                        streamingTools = if (run.isTerminal) next.streamingTools - run.runID else next.streamingTools,
+                    )
                 }
                 "run.event" -> event.runEvent?.let { value -> next = applyRunEvent(next, value) }
             }
@@ -778,6 +1260,44 @@ class ConversationStore(
             "message.interim" -> event.text ?: previous
             else -> previous
         }
+        val toolName = event.tool?.takeIf { it.isNotBlank() }
+        val existingTools = current.streamingTools[runID].orEmpty()
+        val updatedTools = when (event.event) {
+            "tool.started", "tool.call" -> if (toolName != null) {
+                val id = event.toolCallID?.takeIf { it.isNotBlank() } ?: "$runID:${existingTools.size}"
+                val entry = RenderTool(id = id, name = toolName, state = "running", output = event.text)
+                existingTools.filterNot { it.id == id } + entry
+            } else {
+                existingTools
+            }
+            "tool.completed", "tool.finished", "tool.result" -> if (toolName != null || !event.toolCallID.isNullOrBlank()) {
+                val id = event.toolCallID?.takeIf { it.isNotBlank() }
+                val idx = existingTools.indexOfLast { (id != null && it.id == id) || (id == null && it.name == toolName && it.state == "running") }
+                if (idx >= 0) {
+                    existingTools.toMutableList().apply {
+                        this[idx] = this[idx].copy(state = "complete", output = event.text ?: this[idx].output)
+                    }
+                } else {
+                    existingTools
+                }
+            } else {
+                existingTools
+            }
+            "tool.failed", "tool.error" -> if (toolName != null || !event.toolCallID.isNullOrBlank()) {
+                val id = event.toolCallID?.takeIf { it.isNotBlank() }
+                val idx = existingTools.indexOfLast { (id != null && it.id == id) || (id == null && it.name == toolName && it.state == "running") }
+                if (idx >= 0) {
+                    existingTools.toMutableList().apply {
+                        this[idx] = this[idx].copy(state = "failed", output = event.text ?: this[idx].output)
+                    }
+                } else {
+                    existingTools
+                }
+            } else {
+                existingTools
+            }
+            else -> existingTools
+        }
         val run = current.runs[runID]
         val terminal = event.event in setOf("run.completed", "run.failed", "run.cancelled", "run.interrupted")
         val updatedRun = when {
@@ -785,8 +1305,19 @@ class ConversationStore(
             run != null && terminal -> run.copy(status = terminalStatus(event.event))
             else -> run
         }
+        val nextStreaming = when {
+            terminal -> current.streaming - runID
+            text.isNotEmpty() -> current.streaming + (runID to text)
+            else -> current.streaming
+        }
+        val nextTools = when {
+            terminal -> current.streamingTools - runID
+            updatedTools.isNotEmpty() -> current.streamingTools + (runID to updatedTools)
+            else -> current.streamingTools
+        }
         return current.copy(
-            streaming = if (text.isNotEmpty()) current.streaming + (runID to text) else current.streaming,
+            streaming = nextStreaming,
+            streamingTools = nextTools,
             runs = if (updatedRun != null) current.runs + (runID to updatedRun) else current.runs,
         )
     }
@@ -799,8 +1330,30 @@ class ConversationStore(
         else -> "running"
     }
 
-    fun renderPayload(dark: Boolean, scale: Double, reduceMotion: Boolean, headerInset: Double = 0.0): String {
-        val current = _state.value
+    data class RenderFrame(
+        val fullPayload: String,
+        val structureKey: String,
+        val tailPatch: String? = null,
+    )
+
+    fun renderPayload(dark: Boolean, scale: Double, reduceMotion: Boolean, headerInset: Double = 0.0): String =
+        renderFrame(dark, scale, reduceMotion, headerInset).fullPayload
+
+    fun renderFrame(
+        dark: Boolean,
+        scale: Double,
+        reduceMotion: Boolean,
+        headerInset: Double = 0.0,
+        current: ConversationState = _state.value,
+        localize: (Int) -> String = { id ->
+            when (id) {
+                R.string.task_hint_stopped -> "Stopped"
+                R.string.task_hint_failed -> "Did not finish"
+                R.string.link_open_transcripts -> "View transcripts"
+                else -> "Could not load the conversation."
+            }
+        },
+    ): RenderFrame {
         val remoteRows = mutableListOf<RenderMessage>()
         val remoteAnchors = mutableListOf<Pair<Int, Double?>>()
         val confirmedAssistantRuns = current.messages
@@ -818,7 +1371,9 @@ class ConversationStore(
                 state = "complete",
                 blocks = blocks,
                 sentAtMs = sentAtMs,
-                delivery = if (message.role == "user") receipt(message) else null,
+                delivery = if (message.role == "user") {
+                    receipt(message.runID?.let(current.runs::get), current.messageStates[message.id] ?: message.deliveryState)
+                } else null,
                 reaction = if (message.role == "assistant") current.messageFeedback[message.id] else null,
             )
             remoteAnchors += message.seq to sentAtMs
@@ -833,6 +1388,11 @@ class ConversationStore(
                     add(RenderBlock(id = "${outgoing.operationID}:text", type = "text", text = outgoing.content))
                 }
             }
+            val action = if (outgoing.failed && outgoing.failure?.contains("recording_reference_changed") == true) {
+                localize(R.string.link_open_transcripts)
+            } else {
+                null
+            }
             val row = RenderMessage(
                 id = "local-${outgoing.operationID}",
                 turnID = outgoing.operationID,
@@ -840,8 +1400,9 @@ class ConversationStore(
                 state = "complete",
                 blocks = blocks,
                 sentAtMs = outgoing.createdAt * 1_000,
-                delivery = if (outgoing.failed) "failed" else receipt(outgoing),
-                deliveryError = outgoing.failure,
+                delivery = if (outgoing.failed) "failed" else receipt(outgoing.runID?.let(current.runs::get), null),
+                // Let the renderer localize failures, including legacy persisted transport diagnostics.
+                deliveryAction = action,
             )
             if (outgoing.failed) {
                 val anchorSeq = outgoing.afterMessageSeq
@@ -862,27 +1423,61 @@ class ConversationStore(
                 tailOutgoing += row
             }
         }
-        val rendered = mutableListOf<RenderMessage>()
-        for (index in remoteRows.indices) {
-            insertedFailedBuckets[index]?.let { rendered += it }
-            rendered += remoteRows[index]
+        val runByRow = buildMap {
+            current.messages.forEach { message -> message.runID?.let { put(message.id, it) } }
+            current.outgoing.forEach { outgoing -> outgoing.runID?.let { put("local-${outgoing.operationID}", it) } }
         }
-        rendered += tailOutgoing
+        val lastUserByRun = (remoteRows + tailOutgoing).filter { it.role == "user" }.associateBy { runByRow[it.id] }
+        val rendered = mutableListOf<RenderMessage>()
+        fun appendRow(row: RenderMessage) {
+            rendered += row
+            val runID = runByRow[row.id] ?: return
+            if (runID in confirmedAssistantRuns || lastUserByRun[runID] !== row) return
+            val status = current.runs[runID]?.status
+            val notice = when (status) {
+                "failed" -> R.string.task_hint_failed
+                "cancelled", "interrupted" -> R.string.task_hint_stopped
+                else -> return
+            }
+            rendered += RenderMessage(
+                id = "$runID:notice:$status",
+                turnID = runID,
+                role = "system",
+                state = "complete",
+                blocks = listOf(RenderBlock(id = "$runID:status", type = "text", text = localize(notice))),
+            )
+        }
+        for (index in remoteRows.indices) {
+            insertedFailedBuckets[index]?.forEach(::appendRow)
+            appendRow(remoteRows[index])
+        }
+        tailOutgoing.forEach(::appendRow)
         for (run in current.runs.values) {
             val text = current.streaming[run.runID].orEmpty()
-            if (text.isEmpty() || run.runID in confirmedAssistantRuns) continue
+            val tools = current.streamingTools[run.runID].orEmpty()
+            if ((text.isEmpty() && tools.isEmpty()) || run.runID in confirmedAssistantRuns) continue
+            val blocks = buildList {
+                tools.forEach { tool ->
+                    add(RenderBlock(id = "${run.runID}:tool:${tool.id}", type = "tool", tool = tool))
+                }
+                if (text.isNotEmpty()) {
+                    add(RenderBlock(id = "${run.runID}:text", type = "text", text = text))
+                }
+            }
             rendered += RenderMessage(
                 id = "${run.runID}:streaming",
                 turnID = run.runID,
                 role = "assistant",
                 state = if (run.isTerminal) "complete" else "streaming",
-                blocks = listOf(RenderBlock(id = "${run.runID}:text", type = "text", text = text)),
+                blocks = blocks,
                 sentAtMs = run.createdAt?.times(1_000),
             )
         }
+        // Per v0.8.38 ChatRenderSnapshot: show three-dot waiting bubble only once receipt is "read".
         val lastUser = rendered.indexOfLast { it.role == "user" }
-        val waiting = lastUser >= 0 &&
-            rendered[lastUser].delivery in setOf("delivered", "read") &&
+        val lastRun = rendered.getOrNull(lastUser)?.let { runByRow[it.id] }?.let(current.runs::get)
+        val waiting = current.busy && lastRun != null && !lastRun.isTerminal &&
+            rendered[lastUser].delivery == "read" &&
             rendered.drop(lastUser + 1).none { it.role == "assistant" }
         val payload = ChatRenderPayload(
             sessionID = connection.assistantID,
@@ -890,9 +1485,10 @@ class ConversationStore(
             messages = rendered,
             busy = current.busy,
             waitingForReply = waiting,
+            chatEntryReady = !current.loading,
             hasOlderMessages = current.hasOlderMessages,
             loadingOlderMessages = current.loadingOlderMessages,
-            olderMessagesError = current.olderMessagesError,
+            olderMessagesError = current.olderMessagesError?.let(localize),
             messageFeedback = current.messageFeedback,
             choiceStates = current.choiceStates,
             chatFeedbackSupported = current.chatFeedbackSupported,
@@ -906,7 +1502,33 @@ class ConversationStore(
                 platform = "android",
             ),
         )
-        return json.encodeToString(ChatRenderPayload.serializer(), payload)
+        val full = json.encodeToString(ChatRenderPayload.serializer(), payload)
+        val lastMsg = rendered.lastOrNull()
+        val canTailPatch = lastMsg != null && lastMsg.role == "assistant" && lastMsg.state == "streaming"
+        val structureKey = buildString {
+            append(connection.assistantID).append('|')
+            append(dark).append('|').append(scale).append('|').append(reduceMotion).append('|').append(headerInset.toInt()).append('|')
+            append(current.busy).append('|').append(waiting).append('|').append(current.loading).append('|')
+            append(current.hasOlderMessages).append('|').append(current.loadingOlderMessages).append('|')
+            append(current.olderMessagesError).append('|').append(current.chatFeedbackSupported).append('|')
+            append(current.feedbackSyncEpoch).append('|').append(current.messageFeedback.hashCode()).append('|')
+            append(current.choiceStates.hashCode()).append('|')
+            append(rendered.size).append('|')
+            val prefixCount = if (canTailPatch) rendered.size - 1 else rendered.size
+            for (i in 0 until prefixCount) {
+                val m = rendered[i]
+                append(m.id).append(':').append(m.delivery).append(':').append(m.state).append(',')
+            }
+            if (canTailPatch) {
+                append("tail:").append(lastMsg.id).append(':').append(lastMsg.turnID)
+            }
+        }
+        val tailPatch = if (canTailPatch) {
+            json.encodeToString(RenderMessage.serializer(), lastMsg)
+        } else {
+            null
+        }
+        return RenderFrame(fullPayload = full, structureKey = structureKey, tailPatch = tailPatch)
     }
 
     private fun renderBlocks(message: ConversationMessage): List<RenderBlock> = buildList {
@@ -931,9 +1553,19 @@ class ConversationStore(
     }
 
     private fun displayFormat(item: AgentAttachment): String {
-        val subtype = item.mediaType.substringAfter('/', "").uppercase(Locale.ROOT)
-        if (subtype.isNotEmpty()) return subtype
-        return item.name.substringAfterLast('.', "").uppercase(Locale.ROOT)
+        val zh = renderLocale() == "zh-Hans"
+        return when {
+            item.recording != null -> if (zh) "录音引用" else "RECORDING"
+            item.kind == "image" -> if (zh) "照片" else "IMAGE"
+            item.isImmersiveStory -> if (item.name.contains("周记")) "周记" else "STORY"
+            item.isHTMLDocument -> "HTML"
+            item.isMarkdownDocument -> "MD"
+            else -> {
+                val ext = item.name.substringAfterLast('.', "").uppercase(Locale.ROOT)
+                if (ext.isNotEmpty() && ext != item.name.uppercase(Locale.ROOT)) ext
+                else item.mediaType.substringAfter('/', "").uppercase(Locale.ROOT)
+            }
+        }
     }
 
     private fun displaySize(bytes: Int): String = when {
@@ -942,33 +1574,17 @@ class ConversationStore(
         else -> "$bytes B"
     }
 
-    private fun receipt(message: ConversationMessage): String? {
-        val state = currentState(message.id) ?: message.deliveryState
-        if (state == "not_applied") return "failed"
-        if (state == "applied") return "read"
-        val run = message.runID?.let { _state.value.runs[it] }
-        if (run != null) return receipt(run, state)
-        return when (state) {
-            "read" -> "read"
-            "delivered" -> "delivered"
-            else -> null
-        }
-    }
-
-    private fun receipt(outgoing: OutgoingMessage): String? {
-        if (outgoing.failed) return "failed"
-        val run = outgoing.runID?.let { _state.value.runs[it] } ?: return null
-        return receipt(run, null)
-    }
-
-    private fun receipt(run: AgentRun, messageState: String?): String? {
-        if (run.deliveryState == "not_applied" || run.status == "not_applied" || messageState == "not_applied") {
+    private fun receipt(run: AgentRun?, messageState: String?): String? {
+        if (run?.deliveryState == "not_applied" || run?.status == "not_applied" || messageState == "not_applied") {
             return "failed"
         }
-        if (run.deliveryState == "applied") return "read"
+        // A stopped execution is not a failed send. Never offer a retry that could duplicate it.
+        if (run != null && run.isTerminal && run.status != "completed") return null
+        if (messageState == "applied" || run?.deliveryState == "applied") return "read"
+        if (run == null) return messageState?.takeIf { it == "read" || it == "delivered" }
         if (run.deliveryState in setOf("pending", "steering")) return "delivered"
         if (messageState in setOf("pending", "steering")) return "delivered"
-        if (run.executionGeneration != null ||
+        if (messageState == "read" || run.deliveryState == "read" ||
             run.status in setOf(
                 "running", "waiting_for_approval", "waiting_for_input",
                 "waiting_for_computer", "stopping", "completed",
@@ -979,15 +1595,29 @@ class ConversationStore(
         return "delivered"
     }
 
-    private fun currentState(messageID: String): String? = _state.value.messageStates[messageID]
-
     private fun readingPosition(): JsonObject? {
-        val raw = loadReadingPosition() ?: return null
-        return runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+        if (!cachedReadingPositionLoaded) {
+            val raw = runCatching { loadReadingPosition() }.getOrNull()
+            cachedReadingPosition = raw?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
+            cachedReadingPositionLoaded = true
+        }
+        return cachedReadingPosition
     }
 
     fun saveReadingPosition(value: String?) {
-        saveReadingPosition.invoke(value)
+        cachedReadingPositionLoaded = true
+        cachedReadingPosition = value?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
+        readingPositionSaveJob?.cancel()
+        readingPositionSaveJob = scope.launch(Dispatchers.IO) {
+            delay(350L)
+            runCatching { saveReadingPosition.invoke(value) }
+        }
+    }
+
+    private fun friendlyError(error: Exception): Int = when {
+        error is AgentHttpException && error.status == 401 -> R.string.chat_status_auth
+        error is java.io.IOException -> R.string.connect_unavailable
+        else -> R.string.chat_load_failed
     }
 
     private fun renderLocale(): String = when (Locale.getDefault().language) {
@@ -997,6 +1627,3 @@ class ConversationStore(
         else -> "en"
     }
 }
-
-private fun Base64.decodeOrNull(value: String): ByteArray? =
-    runCatching { Base64.decode(value, Base64.DEFAULT) }.getOrNull()

@@ -115,11 +115,23 @@ class PairingCodeTest {
 
     @Test
     fun relayCodeIsAccepted() {
+        val validCode = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
         val invitation = PairingCode.parse(
-            code(endpoint = "https://relay.example.com", network = "relay", relay = "abc"),
+            code(endpoint = "https://relay.example.com", network = "relay", relay = validCode),
             now,
         )
-        assertEquals("abc", invitation.relayCode)
+        assertEquals(validCode, invitation.relayCode)
+    }
+
+    @Test
+    fun relayRejectsShortInvalidCode() {
+        val error = assertThrows(PairingCodeException::class.java) {
+            PairingCode.parse(
+                code(endpoint = "https://relay.example.com", network = "relay", relay = "abc"),
+                now,
+            )
+        }
+        assertEquals(PairingFailure.InvalidCode, error.failure)
     }
 
     @Test

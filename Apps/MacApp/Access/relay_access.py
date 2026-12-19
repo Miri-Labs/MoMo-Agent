@@ -343,7 +343,7 @@ class RelayTunnel:
 
         try:
             method, path = request.get('method'), request.get('path')
-            pair = isinstance(path, str) and ((method == 'POST' and path == '/pair/requests') or
+            pair = isinstance(path, str) and ((method == 'POST' and path in ('/pair/requests', '/pair/revoke')) or
                    (method == 'GET' and (path == '/pair/identity' or re.fullmatch(r'/pair/requests/[a-f0-9-]{36}', path))))
             if not isinstance(path, str) or not path.startswith('/') or path.startswith('//') or '#' in path or '\\' in path:
                 raise ValueError('Invalid path')
@@ -361,7 +361,7 @@ class RelayTunnel:
             if not isinstance(source, dict): raise ValueError('Invalid headers')
             allowed = {
                 'authorization', 'content-type', 'accept', 'last-event-id', 'idempotency-key',
-                'range', 'x-momo-chunk-meta', 'x-momo-filename', 'x-momo-device-kind',
+                'range', 'x-momo-chunk-meta', 'x-momo-filename', 'x-momo-device-kind', 'x-momo-connection-attempt',
             }
             headers = {k: v for k, v in source.items() if k.lower() in allowed}
             headers['Accept-Encoding'] = 'identity'

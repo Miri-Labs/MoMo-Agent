@@ -3915,6 +3915,7 @@ class SuperAgentGateway:
             title,
             detail=str(payload.get("detail") or ""),
             due=str(payload.get("due") or ""),
+            idempotency_key=request.headers.get("Idempotency-Key", ""),
         )
         self._notify_today_changed()
         return web.json_response({"ok": True, "item": created})
