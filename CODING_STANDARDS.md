@@ -34,6 +34,7 @@ Engineering invariants enforced across Swift (`Apps/`, `Packages/`) and Python (
 - **Never Block Upload Wake-Up on Remote Sync**: Background/foreground polling loops (`AudioUploadCoordinator.pollTask`) must not synchronously `await` slow remote transcript sync ahead of upload retry checks; launch deduplicated transcript sync asynchronously so expired upload backoffs wake immediately.
 - **Preserve Errors Across Partial Failures**: In batch upload loops, only clear `lastError = nil` when `hitTransportOutage == false && firstBlockingError == nil`.
 - **Honest Sync Indicator**: Show an active spinner only while an upload pass is actually in flight (`isUploading`); when pending work is waiting in backoff or offline, display waiting state and an explicit retry/sync action.
+- **Single-Flight Offline Retry Queues & Terminal-Error Termination**: Serialize manual submit, manual retry, and reconnect/background auto-flush (`onRestored` / `contextDelivery.deliver`) behind one single-flight guard so a reconnect callback cannot race the triggering submit with duplicate uploads or stale state clobbering; ignore genuine task cancellation (`Task.isCancelled && AgentTransportFailure.isCancelled(error)`) without mutating retry counters, forward HTTP `401` to `store.recordConnectionFailure(error)`, and stop background auto-retries on permanent client/auth/quota failures (`400`/`401`/`404`/`413`/`429`).
 
 ## 4. End-to-End Observability (Privacy-Safe)
 

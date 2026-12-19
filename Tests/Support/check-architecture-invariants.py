@@ -2637,6 +2637,459 @@ def _find_agent_runtime_test_runner_violations(root: Path) -> list[str]:
     return violations
 
 
+def _strip_c_style_comments(source: str) -> str:
+    """Replace // and /* ... */ (nested) comments with spaces while keeping string literals intact."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if source.startswith('"""', i):
+            out.append('"""')
+            i += 3
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                if source.startswith('"""', i):
+                    out.append('"""')
+                    i += 3
+                    break
+                out.append(source[i])
+                i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append(source[i : i + 2])
+                    i += 2
+                    continue
+                out.append(source[i])
+                i += 1
+                if source[i - 1] == '"':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_balanced_parens(source: str, open_paren_idx: int) -> tuple[str, int] | None:
+    """Return `(paren_text, close_paren_idx)` starting at `(`, assuming comments/strings stripped."""
+    if open_paren_idx < 0 or open_paren_idx >= len(source) or source[open_paren_idx] != "(":
+        return None
+    depth = 0
+    for i in range(open_paren_idx, len(source)):
+        ch = source[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return source[open_paren_idx : i + 1], i
+    return None
+
+
+def _split_top_level_or_clauses(expr: str) -> list[str]:
+    """Split a Swift boolean expression on top-level `||` outside nested parens/braces/brackets."""
+    clauses: list[str] = []
+    start = 0
+    paren = 0
+    brace = 0
+    bracket = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif paren == 0 and brace == 0 and bracket == 0 and expr.startswith("||", i):
+            clauses.append(expr[start:i])
+            i += 2
+            start = i
+            continue
+        i += 1
+    clauses.append(expr[start:])
+    return [c.strip() for c in clauses if c.strip()]
+
+
+def _extract_swift_top_level_returns(block: str) -> list[str]:
+    """Extract expressions returned at brace-depth 0 inside a `{ ... }` Swift block."""
+    if not (block.startswith("{") and block.endswith("}")):
+        return []
+    inner = block[1:-1]
+    returns: list[str] = []
+    brace = 0
+    paren = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "{":
+            brace += 1
+            i += 1
+            continue
+        if ch == "}":
+            brace = max(0, brace - 1)
+            i += 1
+            continue
+        if ch == "(":
+            paren += 1
+            i += 1
+            continue
+        if ch == ")":
+            paren = max(0, paren - 1)
+            i += 1
+            continue
+        if (
+            brace == 0
+            and paren == 0
+            and inner.startswith("return", i)
+            and (i == 0 or not (inner[i - 1].isalnum() or inner[i - 1] == "_"))
+            and (i + 6 >= n or not (inner[i + 6].isalnum() or inner[i + 6] == "_"))
+        ):
+            expr_start = i + 6
+            j = expr_start
+            eb = 0
+            ep = 0
+            while j < n:
+                c = inner[j]
+                if c == "{":
+                    eb += 1
+                elif c == "}":
+                    if eb == 0:
+                        break
+                    eb -= 1
+                elif c == "(":
+                    ep += 1
+                elif c == ")":
+                    ep = max(0, ep - 1)
+                elif eb == 0 and ep == 0 and c == ";":
+                    break
+                j += 1
+            expr = inner[expr_start:j].strip()
+            if expr:
+                returns.append(expr)
+            i = j + 1
+            continue
+        i += 1
+    return returns
+
+
+_PHONE_BG_FOREGROUND_GATE_RE = re.compile(
+    r"\bconnectionManager\s*\.\s*(?:state\s*==\s*\.ready|permitsForegroundTransfers|permitsTransfers)\b"
+)
+_PHONE_BG_OVERRIDE_RE = re.compile(r"\b(?:permitsBackgroundDelivery|contextDelivery\s*\.\s*isActive)\b")
+
+
+def _find_phone_background_delivery_violations(source: str) -> list[str]:
+    """Verify PhoneRemoteAgent background delivery never gates on foreground-only `.ready`
+    and keeps `leavingForeground()`'s `wasOffline` pending check aligned with `contextDelivery.needsDelivery`.
+    """
+    violations: list[str] = []
+    cleaned = _strip_swift_comments_and_strings(source)
+
+    cd_match = re.search(r"\bPhoneContextDelivery\s*\(", cleaned)
+    if not cd_match:
+        return ["PhoneRemoteAgent.swift: missing PhoneContextDelivery(...) initialization"]
+    cd_extracted = _extract_balanced_parens(cleaned, cd_match.end() - 1)
+    if not cd_extracted:
+        return ["PhoneRemoteAgent.swift: unbalanced PhoneContextDelivery(...) arguments"]
+    cd_args, _ = cd_extracted
+
+    needs_match = re.search(r"\bneedsDelivery\s*:\s*\{", cd_args)
+    deliver_match = re.search(r"\bdeliver\s*:\s*\{", cd_args)
+    if not needs_match or not deliver_match:
+        return ["PhoneRemoteAgent.swift: PhoneContextDelivery must define needsDelivery and deliver closures"]
+    needs_extracted = _extract_brace_block(cd_args, needs_match.end() - 1)
+    deliver_extracted = _extract_brace_block(cd_args, deliver_match.end() - 1)
+    if not needs_extracted or not deliver_extracted:
+        return ["PhoneRemoteAgent.swift: failed to parse needsDelivery/deliver closures"]
+    needs_body, _ = needs_extracted
+    deliver_body, _ = deliver_extracted
+
+    # 1. Background `deliver` (and transitive PhoneRemoteAgent helpers it invokes) must not gate on
+    #    foreground-only `connectionManager.state == .ready` / `permitsForegroundTransfers` / `permitsTransfers`.
+    if _PHONE_BG_FOREGROUND_GATE_RE.search(deliver_body) and not _PHONE_BG_OVERRIDE_RE.search(deliver_body):
+        violations.append(
+            "PhoneRemoteAgent.swift: contextDelivery.deliver gates on foreground-only connectionManager readiness "
+            "(leavingForeground() resets state to .idle; use permitsBackgroundDelivery)"
+        )
+
+    funcs_by_name: dict[str, list[tuple[str, str]]] = {}
+    for name, params, body in _extract_swift_functions(source):
+        funcs_by_name.setdefault(name, []).append((params, body))
+
+    call_re = re.compile(r"(?<![\w.])(?:self\s*\??\.\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+    worklist: list[tuple[str, str]] = [("contextDelivery.deliver", deliver_body)]
+    visited: set[tuple[str, bool]] = set()
+    reported_helpers: set[str] = set()
+
+    while worklist:
+        caller_label, block = worklist.pop()
+        for cm in call_re.finditer(block):
+            fn_name = cm.group(1)
+            if fn_name not in funcs_by_name:
+                continue
+            args_ext = _extract_balanced_parens(block, cm.end() - 1)
+            call_args = args_ext[0] if args_ext else "()"
+            empty_args = call_args.strip() == "()"
+            visit_key = (fn_name, empty_args)
+            if visit_key in visited:
+                continue
+            visited.add(visit_key)
+            for params, fn_body in funcs_by_name[fn_name]:
+                if _PHONE_BG_FOREGROUND_GATE_RE.search(fn_body):
+                    has_bg_override = bool(_PHONE_BG_OVERRIDE_RE.search(fn_body))
+                    has_context_active = bool(re.search(r"\bcontextDelivery\s*\.\s*isActive\b", fn_body))
+                    default_false_bools = re.findall(
+                        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Bool\s*=\s*false\b", params
+                    )
+                    if not has_bg_override:
+                        if fn_name not in reported_helpers:
+                            reported_helpers.add(fn_name)
+                            violations.append(
+                                f"PhoneRemoteAgent.swift: {caller_label} calls {fn_name}(...) which gates on "
+                                "foreground-only connectionManager readiness without permitsBackgroundDelivery / "
+                                "contextDelivery.isActive (dead code in background)"
+                            )
+                    elif default_false_bools and not has_context_active:
+                        explicitly_false = any(
+                            re.search(rf"\b{re.escape(p)}\s*:\s*false\b", call_args)
+                            for p in default_false_bools
+                        )
+                        if empty_args or explicitly_false:
+                            if fn_name not in reported_helpers:
+                                reported_helpers.add(fn_name)
+                                violations.append(
+                                    f"PhoneRemoteAgent.swift: {caller_label} invokes {fn_name}{call_args} with "
+                                    "foreground-only default arguments instead of enabling background delivery"
+                                )
+                worklist.append((fn_name, fn_body))
+
+    # 2. `leavingForeground()`'s `if wasOffline` pending check must cover every pending clause in `needsDelivery`.
+    leaving_entries = funcs_by_name.get("leavingForeground", [])
+    if not leaving_entries:
+        violations.append("PhoneRemoteAgent.swift: missing leavingForeground() method")
+        return violations
+    leaving_body = leaving_entries[0][1]
+    offline_match = re.search(r"\bif\s+wasOffline\b[^{]*\{", leaving_body)
+    if not offline_match:
+        violations.append("PhoneRemoteAgent.swift: leavingForeground() missing `if wasOffline { ... }` block")
+        return violations
+    offline_extracted = _extract_brace_block(leaving_body, offline_match.end() - 1)
+    if not offline_extracted:
+        violations.append("PhoneRemoteAgent.swift: failed to parse `if wasOffline` block in leavingForeground()")
+        return violations
+    offline_body, _ = offline_extracted
+
+    def _norm(expr: str) -> str:
+        s = re.sub(r"\bself\s*\??\.", "", expr)
+        return re.sub(r"\s+", " ", s).strip()
+
+    norm_offline = _norm(offline_body)
+    if not re.search(r"\bcontextDelivery\s*\.\s*needsDelivery\b", norm_offline):
+        ret_exprs = [e for e in _extract_swift_top_level_returns(needs_body) if e not in ("false", "true")]
+        if not ret_exprs:
+            violations.append("PhoneRemoteAgent.swift: could not parse return expression in contextDelivery.needsDelivery")
+        else:
+            for clause in _split_top_level_or_clauses(ret_exprs[-1]):
+                norm_clause = _norm(clause)
+                if norm_clause and norm_clause not in norm_offline:
+                    violations.append(
+                        f"PhoneRemoteAgent.swift: leavingForeground() `if wasOffline` pending check omits "
+                        f"`{norm_clause}` from contextDelivery.needsDelivery (offline queue would never schedule BGTask)"
+                    )
+
+    return violations
+
+
+def _find_transient_transport_error_misuse_violations(source: str, rel_path: str) -> list[str]:
+    """Reject Swift type-checks or casts on `TransientTransportError` that skip `.isTransientTransportFailure`."""
+    if "TransientTransportError" not in source:
+        return []
+    cleaned = _strip_swift_comments_and_strings(source)
+    if "TransientTransportError" not in cleaned:
+        return []
+    violations: list[str] = []
+
+    for m in re.finditer(r"\bis\s+(?:any\s+)?TransientTransportError\b", cleaned):
+        lineno = cleaned.count("\n", 0, m.start()) + 1
+        violations.append(
+            f"{rel_path}:{lineno}: avoid `is TransientTransportError` — conformance does not imply every case "
+            "is transient (cast via `as? any TransientTransportError` and inspect `.isTransientTransportFailure`)"
+        )
+
+    for m in re.finditer(r"\bas[?!]\s+(?:any\s+)?TransientTransportError\b", cleaned):
+        lineno = cleaned.count("\n", 0, m.start()) + 1
+        line_start = cleaned.rfind("\n", 0, m.start()) + 1
+        prefix = cleaned[line_start : m.start()]
+        suffix = cleaned[m.end() : m.end() + 600]
+        discarded = bool(re.search(r"\blet\s+_\s*=|\bcase\s+_\s+$", prefix))
+        nil_checked = bool(re.match(r"\s*\)*\s*[!=]=\s*nil\b", suffix))
+        reads_predicate = "isTransientTransportFailure" in suffix
+        if discarded or nil_checked or not reads_predicate:
+            violations.append(
+                f"{rel_path}:{lineno}: cast to `TransientTransportError` must inspect `.isTransientTransportFailure` "
+                "(permanent auth/config/size errors conform to the protocol and return false)"
+            )
+
+    return violations
+
+
+_HTTP_STATUS_LITERAL_RE = re.compile(r"\b(?:400|401|403|404|408|413|429|500|502|503|504)\b")
+
+
+def _find_unscoped_access_denied_violations(source: str, rel_path: str) -> list[str]:
+    """Require client checks on `\"access_denied\"` to constrain HTTP status (e.g. 503).
+
+    `Apps/MacApp/Access/access_server.py` emits `code == \"access_denied\"` for every `web.HTTPException`
+    (401, 404, 413, 503), so matching `\"access_denied\"` without a status check misreports auth/not-found/too-large
+    failures as Mac remote-access-disabled.
+    """
+    if '"access_denied"' not in source:
+        return []
+    cleaned = _strip_c_style_comments(source)
+    if '"access_denied"' not in cleaned:
+        return []
+    violations: list[str] = []
+
+    for m in re.finditer(r'"access_denied"', cleaned):
+        pos = m.start()
+        lineno = cleaned.count("\n", 0, pos) + 1
+
+        # 1. Inspect the immediate condition/statement containing `"access_denied"`,
+        #    stopping at statement/branch boundaries (`;`, `{`, `}`, top-level `:`, top-level `->`)
+        #    so an earlier sibling `case 503:` / `503 ->` cannot bleed into a later branch.
+        stmt_start = pos
+        pdepth = 0
+        while stmt_start > 0:
+            prev = cleaned[stmt_start - 1]
+            if prev == ")":
+                pdepth += 1
+            elif prev == "(":
+                pdepth = max(0, pdepth - 1)
+            elif pdepth == 0 and prev in ";{}:":
+                break
+            elif pdepth == 0 and stmt_start >= 2 and cleaned[stmt_start - 2 : stmt_start] == "->":
+                break
+            stmt_start -= 1
+        stmt_end = m.end()
+        while stmt_end < len(cleaned) and cleaned[stmt_end] not in "{;":
+            if cleaned[stmt_end] == "\n":
+                # Allow multi-line `if status == 503,\n   code == "access_denied"` conditions,
+                # stopping once we reach the opening `{` or next line after a `:` / `->`.
+                prev_chunk = cleaned[m.end() : stmt_end]
+                if ":" in prev_chunk or "->" in prev_chunk:
+                    break
+            stmt_end += 1
+        stmt = cleaned[stmt_start:stmt_end]
+        if _HTTP_STATUS_LITERAL_RE.search(stmt):
+            continue
+
+        # 2. Walk backward to check an enclosing switch/when branch (`case 503:` / `503 ->`)
+        #    or up to 2 enclosing block headers (`if status == 503 { ... }`), stopping at `func`/`fun`.
+        scoped = False
+        depth = 0
+        checked_case_at_depth0 = False
+        enclosing_headers = 0
+        i = stmt_start - 1
+        while i >= 0:
+            ch = cleaned[i]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                if depth > 0:
+                    depth -= 1
+                else:
+                    # Before stepping out of this `{`, inspect the nearest `case ...:` / `... ->`
+                    # inside this block between `i + 1` and `stmt_start`.
+                    if not checked_case_at_depth0:
+                        checked_case_at_depth0 = True
+                        # Strip inner `{...}` blocks so sibling nested blocks don't confuse case matching.
+                        inner_slice = cleaned[i + 1 : stmt_start]
+                        flat_chars: list[str] = []
+                        b = 0
+                        for c in inner_slice:
+                            if c == "{":
+                                b += 1
+                            elif c == "}":
+                                b = max(0, b - 1)
+                            elif b == 0:
+                                flat_chars.append(c)
+                        flat_inner = "".join(flat_chars)
+                        case_matches = list(
+                            re.finditer(
+                                r"\bcase\b[^:\n]*:|\bdefault\s*:|^\s*[^\n]*->",
+                                flat_inner,
+                                flags=re.MULTILINE,
+                            )
+                        )
+                        if case_matches and _HTTP_STATUS_LITERAL_RE.search(case_matches[-1].group(0)):
+                            scoped = True
+                            break
+
+                    # Check the enclosing block's header preceding `{`.
+                    hdr_start = i
+                    while hdr_start > 0 and cleaned[hdr_start - 1] not in ";{}":
+                        hdr_start -= 1
+                    header = cleaned[hdr_start:i]
+                    if re.search(r"\b(?:func|fun)\s+", header):
+                        break
+                    if _HTTP_STATUS_LITERAL_RE.search(header):
+                        scoped = True
+                        break
+                    enclosing_headers += 1
+                    if enclosing_headers >= 2:
+                        break
+            i -= 1
+
+        if not scoped:
+            violations.append(
+                f"{rel_path}:{lineno}: unscoped `\"access_denied\"` check without HTTP status guard "
+                "(access_server.py emits code='access_denied' for 401/404/413/503 alike; pair with status == 503)"
+            )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -4882,22 +5335,38 @@ def main() -> int:
     except SyntaxError as exc:
         FAILURES.append(f"gateway capabilities AST invariant check failed with syntax error: {exc}")
 
-    # 53. Dual-side diagnostics upload resilience & cross-runtime contract invariants (PR #407)
-    diag_models_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/DiagnosticsModels.swift")
-    phone_remote_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
+    # 53. PhoneRemoteAgent background delivery gate & offline-schedule parity (prevents dead `.ready` checks in BGTask)
+    for violation in _find_phone_background_delivery_violations(phone_remote):
+        FAILURES.append(f"Phone background delivery contract: {violation}")
+
+    # 54. Repo-wide Swift `TransientTransportError` predicate check & Swift/Kotlin scoped `"access_denied"` check
+    for client_root, ext in (
+        (ROOT / "Apps", "*.swift"),
+        (ROOT / "Packages", "*.swift"),
+        (ROOT / "Apps" / "AndroidApp" / "app" / "src" / "main", "*.kt"),
+    ):
+        if not client_root.is_dir():
+            continue
+        for src_file in sorted(client_root.rglob(ext)):
+            if ".build" in src_file.parts or "Tests" in src_file.parts:
+                continue
+            rel_path = src_file.relative_to(ROOT).as_posix()
+            text = src_file.read_text(encoding="utf-8")
+            if ext == "*.swift":
+                for violation in _find_transient_transport_error_misuse_violations(text, rel_path):
+                    FAILURES.append(f"TransientTransportError misuse: {violation}")
+            for violation in _find_unscoped_access_denied_violations(text, rel_path):
+                FAILURES.append(f"Cross-runtime access_denied status guard: {violation}")
+
+    # 55. Diagnostics upload lane isolation & direct network_mode honesty (PR #407)
     phone_settings_swift = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
     tailnet_transport_swift = read("Apps/ClientUI/Network/EmbeddedTailnetTransport.swift")
     check(
-        'status == 503 && code == "access_denied"' in diag_models_swift
-        and 'if code == "access_denied"' not in diag_models_swift
-        and "if error is any TransientTransportError" not in diag_models_swift
-        and 'path == "/momo/v1/diagnostics/upload"' in tailnet_transport_swift
+        'path == "/momo/v1/diagnostics/upload"' in tailnet_transport_swift
         and '(path == "/momo/v1/conversation/messages" || path == "/momo/v1/diagnostics/upload")' not in tailnet_transport_swift
-        and "flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)" in phone_remote_swift
-        and "|| hasPendingDiagnosticsUpload" in phone_remote_swift
-        and 'connection?.network ?? "unpaired"' not in phone_remote_swift
+        and 'connection?.network ?? "unpaired"' not in phone_remote
         and 'connection?.network ?? "unpaired"' not in phone_settings_swift,
-        "Dual-side diagnostics invariants: gate access_denied remote-access copy on status==503, respect TransientTransportError.isTransientTransportFailure, route /momo/v1/diagnostics/upload unconditionally to .attachments, enable background flush + offline leavingForeground scheduling, and never report paired direct connections as 'unpaired'",
+        "Diagnostics upload invariants: route /momo/v1/diagnostics/upload unconditionally to .attachments and never report paired direct connections as 'unpaired'",
     )
 
     if FAILURES:
