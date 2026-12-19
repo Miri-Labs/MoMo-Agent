@@ -2,6 +2,7 @@ package com.momoagent.android.data
 
 import java.io.IOException
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -274,7 +275,12 @@ class AgentApi {
             .writeTimeout(180, TimeUnit.SECONDS)
             .readTimeout(180, TimeUnit.SECONDS)
             .build()
-        return execute(request, uploadClient)
+        val receipt: UploadedAttachmentReceipt = execute(request, uploadClient)
+        val expectedSha256 = sha256Hex(bytes)
+        if (receipt.byteCount != bytes.size || receipt.assetSha256 != expectedSha256) {
+            throw IOException("Uploaded attachment integrity check failed")
+        }
+        return receipt
     }
 
     fun downloadConversationAttachment(
@@ -302,6 +308,7 @@ class AgentApi {
             if (contentLength > AgentAttachment.MAX_ATTACHMENT_BYTES) {
                 throw IOException("Attachment exceeds 50 MiB limit")
             }
+            val digest = MessageDigest.getInstance("SHA-256")
             val stream = body.byteStream()
             val out = java.io.ByteArrayOutputStream()
             val buffer = ByteArray(32 * 1024)
@@ -311,11 +318,19 @@ class AgentApi {
                 if (out.size() + read > AgentAttachment.MAX_ATTACHMENT_BYTES) {
                     throw IOException("Attachment exceeds 50 MiB limit")
                 }
+                digest.update(buffer, 0, read)
                 out.write(buffer, 0, read)
+            }
+            val actualSha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+            if (actualSha256 != sha256) {
+                throw IOException("Downloaded attachment integrity check failed")
             }
             return out.toByteArray()
         }
     }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(Locale.ROOT, it) }
 
     fun sendMessage(
         connection: AgentConnection,

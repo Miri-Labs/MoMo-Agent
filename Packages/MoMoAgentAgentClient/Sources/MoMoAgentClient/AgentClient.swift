@@ -249,14 +249,16 @@ public struct AgentClient: Sendable {
         return try await request(
             path: ["momo", "v1", "conversation", "attachments", sha256],
             timeout: timeout,
-            maxResponseBytes: Self.maxAttachmentDownloadBytes
+            maxResponseBytes: Self.maxAttachmentDownloadBytes,
+            bypassDataChannel: true
         )
     }
 
     func request(
         path: [String], method: String = "GET", body: Data? = nil, operationID: UUID? = nil,
         query: [URLQueryItem] = [], timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:],
-        maxResponseBytes: Int = 8 * 1024 * 1024
+        maxResponseBytes: Int = 8 * 1024 * 1024,
+        bypassDataChannel: Bool = false
     ) async throws -> Data {
         let activeRoute = endpoint.route
         var request = try makeRequest(baseURL: activeRoute.baseURL, path: path, method: method, body: body, operationID: operationID, query: query)
@@ -264,10 +266,16 @@ public struct AgentClient: Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
         if let timeout { request.timeoutInterval = timeout }
+        let useTransport: Bool
+        if let activeTransport = activeRoute.transport {
+            useTransport = activeTransport.requiresExclusiveRouting || !bypassDataChannel
+        } else {
+            useTransport = false
+        }
         let data: Data
         let status: Int
         let retryAfter: String?
-        if let stream = try await activeRoute.transport?.open(request) {
+        if useTransport, let stream = try await activeRoute.transport?.open(request) {
             var received = Data()
             for try await chunk in stream.chunks {
                 try Task.checkCancellation()

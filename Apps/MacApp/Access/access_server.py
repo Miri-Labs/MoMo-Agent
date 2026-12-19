@@ -13,7 +13,7 @@ import secrets
 import sys
 import time
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientConnectorError, ClientError, ClientSession, ClientTimeout, web
 # Isolated Python omits the script directory; import siblings from this signed bundle.
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -280,23 +280,32 @@ class AccessService:
                 max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
                 actual_size=request.content_length,
             )
-        request[UPLOAD_STAGE] = 'receive-body'
+        request[UPLOAD_STAGE] = 'await-mac-headers'
         overflow = False
+        body_read_error = False
 
         async def _bounded_chunks():
-            nonlocal overflow
+            nonlocal overflow, body_read_error
             total = 0
-            async for chunk in request.content.iter_chunked(64 * 1024):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > MAX_ATTACHMENT_UPLOAD_BYTES:
-                    overflow = True
-                    raise web.HTTPRequestEntityTooLarge(
-                        max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
-                        actual_size=total,
-                    )
-                yield chunk
+            request[UPLOAD_STAGE] = 'receive-body'
+            try:
+                async for chunk in request.content.iter_chunked(64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_ATTACHMENT_UPLOAD_BYTES:
+                        overflow = True
+                        raise web.HTTPRequestEntityTooLarge(
+                            max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
+                            actual_size=total,
+                        )
+                    yield chunk
+            except web.HTTPRequestEntityTooLarge:
+                raise
+            except (OSError, ClientError, asyncio.TimeoutError):
+                body_read_error = True
+                raise
+            request[UPLOAD_STAGE] = 'await-mac-headers'
 
         try:
             async with await self.upstream('POST', target, _bounded_chunks(), False, headers, streaming=True) as response:
@@ -315,12 +324,17 @@ class AccessService:
                 )
         except web.HTTPRequestEntityTooLarge:
             raise
-        except ClientError:
+        except ClientConnectorError:
+            request[UPLOAD_STAGE] = 'await-mac-headers'
+            raise
+        except (OSError, ClientError, asyncio.TimeoutError):
             if overflow:
                 raise web.HTTPRequestEntityTooLarge(
                     max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
                     actual_size=MAX_ATTACHMENT_UPLOAD_BYTES + 1,
                 )
+            if not body_read_error:
+                request[UPLOAD_STAGE] = 'await-mac-headers'
             raise
 
     async def _proxy_attachment_download(self, request, target, headers):

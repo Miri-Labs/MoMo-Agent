@@ -104,6 +104,7 @@ import com.momoagent.android.remote.ConversationStore
 import com.momoagent.android.remote.MemoryLinkResult
 import com.momoagent.android.remote.RecordingLinkResult
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
@@ -1049,27 +1050,41 @@ private fun AttachmentPreviewDialog(
     onClose: () -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
-    var remoteBytes by remember(item.id, item.assetSha256) { mutableStateOf<ByteArray?>(null) }
-    LaunchedEffect(item.id, item.assetSha256) {
+    var image by remember(item.id, item.assetSha256, item.data, item.preview) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(item.id, item.assetSha256, item.data, item.preview) {
+        if (item.kind != "image") {
+            image = null
+            return@LaunchedEffect
+        }
+        val inlineSource = item.data ?: item.preview
+        if (inlineSource != null) {
+            image = withContext(Dispatchers.Default) {
+                runCatching {
+                    val bytes = Base64.decode(inlineSource, Base64.NO_WRAP)
+                    decodeBoundedBitmap(bytes, maxSide = 2048)
+                }.getOrNull()
+            }
+        }
         if (item.data == null && item.assetSha256 != null) {
-            remoteBytes = loadRemoteBytes(item)
-        }
-    }
-    val image = remember(item.data, item.preview, remoteBytes) {
-        val raw = remoteBytes ?: (item.data ?: item.preview)?.let { value ->
-            runCatching { Base64.decode(value, Base64.NO_WRAP) }.getOrNull()
-        }
-        raw?.let { bytes ->
-            runCatching { decodeBoundedBitmap(bytes, maxSide = 2048) }.getOrNull()
+            val remoteBytes = loadRemoteBytes(item)
+            if (remoteBytes != null) {
+                val decoded = withContext(Dispatchers.Default) {
+                    runCatching { decodeBoundedBitmap(remoteBytes, maxSide = 2048) }.getOrNull()
+                }
+                if (decoded != null) {
+                    image = decoded
+                }
+            }
         }
     }
     GlassDialog(
         onDismiss = onClose,
         title = stringResource(R.string.attachment_preview),
     ) {
-        if (image != null) {
+        val previewImage = image
+        if (previewImage != null) {
             Image(
-                bitmap = image.asImageBitmap(),
+                bitmap = previewImage.asImageBitmap(),
                 contentDescription = item.name,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
@@ -1097,13 +1112,38 @@ private fun copyText(context: Context, value: String) {
     clipboard.setPrimaryClip(ClipData.newPlainText("MoMo", value))
 }
 
+internal fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(64 * 1024)
+    var total = 0
+    while (true) {
+        val read = stream.read(buffer)
+        if (read <= 0) break
+        total += read
+        if (total > maxBytes) throw IllegalArgumentException("attachment too large")
+        output.write(buffer, 0, read)
+    }
+    return output.toByteArray()
+}
+
+private fun declaredSize(context: Context, uri: Uri): Long? = runCatching {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+    }
+}.getOrNull()
+
 private fun imageAttachment(context: Context, uri: Uri): AgentAttachment {
     val resolver = context.contentResolver
     val mime = (resolver.getType(uri) ?: throw IllegalArgumentException("unknown type")).lowercase()
     if (mime !in AgentAttachment.SUPPORTED_IMAGE_MEDIA_TYPES) throw IllegalArgumentException("unsupported image")
-    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-        ?: throw IllegalArgumentException("cannot read image")
-    if (bytes.isEmpty() || bytes.size > AgentAttachment.MAX_ATTACHMENT_BYTES) throw IllegalArgumentException("image too large")
+    val knownSize = declaredSize(context, uri)
+    if (knownSize != null && knownSize > AgentAttachment.MAX_ATTACHMENT_BYTES) {
+        throw IllegalArgumentException("image too large")
+    }
+    val bytes = resolver.openInputStream(uri)?.use { stream ->
+        readBoundedBytes(stream, AgentAttachment.MAX_ATTACHMENT_BYTES)
+    } ?: throw IllegalArgumentException("cannot read image")
+    if (bytes.isEmpty()) throw IllegalArgumentException("image too large")
     val bitmap = decodeBoundedBitmap(bytes, maxSide = 512)
         ?: throw IllegalArgumentException("cannot decode image")
     val preview = previewJpeg(bitmap) ?: throw IllegalArgumentException("cannot preview image")
@@ -1142,10 +1182,14 @@ private fun documentAttachment(context: Context, uri: Uri): AgentAttachment {
     ) {
         throw IllegalArgumentException("unsupported document")
     }
-    val text = resolver.openInputStream(uri)?.use { it.readBytes() }?.toString(Charsets.UTF_8)
-        ?: throw IllegalArgumentException("cannot read document")
+    val knownSize = declaredSize(context, uri)
+    if (knownSize != null && knownSize > 256_000L) throw IllegalArgumentException("document too large")
+    val bytes = resolver.openInputStream(uri)?.use { stream ->
+        readBoundedBytes(stream, 256_000)
+    } ?: throw IllegalArgumentException("cannot read document")
+    val text = bytes.toString(Charsets.UTF_8)
     if (text.isBlank()) throw IllegalArgumentException("empty document")
-    val byteCount = text.toByteArray(Charsets.UTF_8).size
+    val byteCount = bytes.size
     if (byteCount > 256_000) throw IllegalArgumentException("document too large")
     return AgentAttachment(
         id = UUID.randomUUID().toString().lowercase(),

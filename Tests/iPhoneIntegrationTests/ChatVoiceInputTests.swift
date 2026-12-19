@@ -1,5 +1,7 @@
+import ImageIO
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 import CoreMotion
 import Security
@@ -2730,6 +2732,20 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(imported.data, imgData)
         XCTAssertNotNil(imported.preview)
         XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, 64_000)
+
+        // Verify exotic image fallback transcoding updates the file extension to match the transcoded mediaType.
+        if let cgImage = UIImage(data: imgData)?.cgImage {
+            let tiffData = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(tiffData, UTType.tiff.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImage, nil)
+                XCTAssertTrue(CGImageDestinationFinalize(dest))
+                let transcoded = try ClientAttachmentImporter.image(tiffData as Data, name: "scan.tiff")
+                XCTAssertEqual(transcoded.kind, .image)
+                XCTAssertTrue(["image/jpeg", "image/png"].contains(transcoded.mediaType))
+                let expectedExt = transcoded.mediaType == "image/png" ? "png" : "jpg"
+                XCTAssertEqual(transcoded.name, "scan.\(expectedExt)")
+            }
+        }
     }
 
     func testPhoneSourcesSyncCoalescesPerKindChangesAndSkipsUnchangedDigestUploads() async throws {
