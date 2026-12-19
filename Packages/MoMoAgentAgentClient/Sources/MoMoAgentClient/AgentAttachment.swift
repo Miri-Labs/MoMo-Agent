@@ -2,8 +2,15 @@ import Foundation
 
 /// A locally prepared attachment. Only explicit send admits its content to the selected provider.
 public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
-    public static let maxUploadImageBytes = 4 * 1_048_576
-    public static let maxUploadTotalImageBytes = 5 * 1_048_576
+    public static let maxAttachmentBytes = 50 * 1_048_576
+    public static let maxTotalAttachmentBytes = 100 * 1_048_576
+    public static let maxInlineLegacyImageBytes = 4 * 1_048_576
+    public static let maxInlineLegacyTotalImageBytes = 5 * 1_048_576
+    public static let maxUploadImageBytes = maxAttachmentBytes
+    public static let maxUploadTotalImageBytes = maxTotalAttachmentBytes
+    public static let supportedImageMediaTypes: Set<String> = [
+        "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/gif",
+    ]
     public enum Kind: String, Codable, Sendable { case image, document }
     public struct RecordingReference: Codable, Equatable, Sendable {
         public struct Session: Codable, Equatable, Sendable {
@@ -108,7 +115,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     public static func validate(_ attachments: [Self]) throws {
         guard attachments.count <= 4, Set(attachments.map(\.id)).count == attachments.count,
               attachments.compactMap(\.recording).count <= 1 else { throw AttachmentError.invalid }
-        var totalImageBytes = 0
+        var totalAttachmentBytes = 0
         for item in attachments {
             guard !item.name.isEmpty, item.name.utf8.count <= 256,
                   !item.name.contains(where: { $0.isNewline || $0 == "\0" }),
@@ -116,21 +123,51 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
                   (item.preview?.count ?? 0) <= 64_000 else { throw AttachmentError.invalid }
             if let recording = item.recording {
                 guard item.kind == .document, item.data == nil, item.text == nil, item.preview == nil,
-                      recording.isValid else { throw AttachmentError.invalid }
+                      item.assetSHA256 == nil, recording.isValid else { throw AttachmentError.invalid }
+                continue
+            }
+            if let sha = item.assetSHA256 {
+                guard sha.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                      item.data == nil, item.text == nil,
+                      item.byteCount <= Self.maxAttachmentBytes else { throw AttachmentError.invalid }
+                if item.kind == .image {
+                    guard Self.supportedImageMediaTypes.contains(item.mediaType.lowercased()) else {
+                        throw AttachmentError.invalid
+                    }
+                }
+                totalAttachmentBytes += item.byteCount
+                guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
                 continue
             }
             switch item.kind {
             case .image:
-                guard ["image/jpeg", "image/png"].contains(item.mediaType), let data = item.data,
-                      !data.isEmpty, data.count <= Self.maxUploadImageBytes, item.text == nil else { throw AttachmentError.invalid }
-                totalImageBytes += data.count
-                guard totalImageBytes <= Self.maxUploadTotalImageBytes else { throw AttachmentError.invalid }
+                guard Self.supportedImageMediaTypes.contains(item.mediaType.lowercased()), let data = item.data,
+                      !data.isEmpty, data.count <= Self.maxAttachmentBytes,
+                      item.byteCount == data.count, item.text == nil else { throw AttachmentError.invalid }
+                totalAttachmentBytes += data.count
+                guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
             case .document:
-                guard item.data == nil, let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      text.utf8.count <= 256_000 else { throw AttachmentError.invalid }
+                if let text = item.text {
+                    guard item.data == nil, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          text.utf8.count <= 256_000 else { throw AttachmentError.invalid }
+                    totalAttachmentBytes += text.utf8.count
+                    guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
+                } else if let data = item.data {
+                    guard !data.isEmpty, data.count <= Self.maxAttachmentBytes,
+                          item.byteCount == data.count else { throw AttachmentError.invalid }
+                    totalAttachmentBytes += data.count
+                    guard totalAttachmentBytes <= Self.maxTotalAttachmentBytes else { throw AttachmentError.invalid }
+                } else {
+                    throw AttachmentError.invalid
+                }
             }
         }
         guard attachments.reduce(0, { $0 + ($1.text?.utf8.count ?? 0) }) <= 256_000 else { throw AttachmentError.invalid }
+    }
+
+    public func withUploadedAsset(sha256: String) -> Self {
+        Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
+             data: nil, text: text, preview: preview, recording: recording, assetSHA256: sha256)
     }
 
     public var needsRemotePayload: Bool {

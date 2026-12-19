@@ -12,7 +12,8 @@ enum TailnetLane: String, CaseIterable {
             self = ["frame", "frames"].contains(url.lastPathComponent) ? .desktopMedia : .desktopControl
         } else if path == "/momo/v1/conversation/subscribe" || (path.hasPrefix("/v1/runs/") && path.hasSuffix("/events")) {
             self = .events
-        } else if path.hasPrefix("/momo/v1/conversation/attachments/")
+        } else if path == "/momo/v1/conversation/attachments"
+                    || path.hasPrefix("/momo/v1/conversation/attachments/")
                     || (path == "/momo/v1/conversation/messages" && (request.httpBody?.count ?? 0) > 32 * 1024) {
             // Isolate large photo/file chat uploads and binary attachment downloads onto their own h2c lane
             // so they neither head-of-line block lightweight interactive RPCs/probes nor get killed when
@@ -159,7 +160,7 @@ struct EmbeddedTailnetTransport: AgentTransport {
 }
 
 final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let maximumBufferedBytes = 24 * 1024 * 1024
+    private static let maximumBufferedBytes = 56 * 1024 * 1024
 
     private let lock = NSLock()
     private let originalRequest: URLRequest

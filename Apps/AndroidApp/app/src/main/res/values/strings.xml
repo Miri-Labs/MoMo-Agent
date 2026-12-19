@@ -67,7 +67,7 @@
     <string name="chat_dismiss">Dismiss</string>
     <string name="chat_retry">Retry</string>
     <string name="chat_notice_ok">OK</string>
-    <string name="chat_attachment_invalid">Only JPEG/PNG images up to 1 MB and plain text files up to 256 KB are supported.</string>
+    <string name="chat_attachment_invalid">Only images up to 50 MB (100 MB total per message) and plain text files up to 256 KB are supported.</string>
     <string name="chat_attachment_limit">You can attach up to 4 items.</string>
     <string name="chat_desktop">Desktop</string>
     <string name="desktop_close">Close desktop</string>

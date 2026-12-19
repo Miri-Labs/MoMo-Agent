@@ -191,9 +191,58 @@ public struct AgentClient: Sendable {
         _ = try await request(path: ["v1", "runs", runID, "stop"], method: "POST", body: Data("{}".utf8))
     }
 
-    public static let maxAttachmentDownloadBytes = 20 * 1024 * 1024
+    public static let maxAttachmentDownloadBytes = 50 * 1024 * 1024
+    public static let maxAttachmentUploadBytes = 50 * 1024 * 1024
 
-    public func conversationAttachment(sha256: String, timeout: TimeInterval = 90) async throws -> Data {
+    public struct UploadedAttachmentReceipt: Codable, Sendable, Equatable {
+        public let assetSHA256: String
+        public let byteCount: Int
+        public let mediaType: String
+
+        enum CodingKeys: String, CodingKey {
+            case assetSHA256 = "asset_sha256"
+            case byteCount = "byte_count"
+            case mediaType = "media_type"
+        }
+    }
+
+    public func uploadConversationAttachment(
+        _ data: Data,
+        mediaType: String,
+        filename: String,
+        operationID: UUID,
+        timeout: TimeInterval? = nil
+    ) async throws -> UploadedAttachmentReceipt {
+        guard !data.isEmpty, data.count <= Self.maxAttachmentUploadBytes,
+              !mediaType.isEmpty, !mediaType.unicodeScalars.contains(where: { $0.value < 32 }) else {
+            throw AgentClientError.invalidInput
+        }
+        let resolvedTimeout = timeout ?? min(300, max(60, 30 + TimeInterval(data.count) / (64 * 1024)))
+        let safeFilename = filename
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "attachment"
+        let response = try await rawRequest(
+            path: ["momo", "v1", "conversation", "attachments"],
+            method: "POST",
+            body: data,
+            contentType: mediaType,
+            extraHeaders: [
+                "Idempotency-Key": operationID.uuidString.lowercased(),
+                "X-MoMo-Filename": String(safeFilename.prefix(256)),
+            ],
+            timeout: resolvedTimeout,
+            bypassDataChannel: true
+        )
+        let receipt = try JSONDecoder().decode(UploadedAttachmentReceipt.self, from: response)
+        guard receipt.assetSHA256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              receipt.byteCount == data.count else {
+            throw AgentClientError.invalidResponse
+        }
+        return receipt
+    }
+
+    public func conversationAttachment(sha256: String, timeout: TimeInterval = 180) async throws -> Data {
         guard sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
             throw AgentClientError.invalidInput
         }

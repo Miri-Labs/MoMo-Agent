@@ -2594,10 +2594,10 @@ final class NativeChatComposerBarView: UIView,
                     continuation.resume(throwing: error ?? ClientAttachmentImportError.unreadable)
                     return
                 }
-                // Downscale directly from the temporary file URL via CGImageSourceCreateWithURL
-                // before returning from the completion handler (Photos deletes the temp file on return).
+                // Read the original image bytes and generate a 320px thumbnail before returning from
+                // the completion handler (Photos deletes the temporary file on return).
                 do {
-                    let attachment = try ClientAttachmentImporter.image(at: url)
+                    let attachment = try ClientAttachmentImporter.image(at: url, name: provider.suggestedName)
                     continuation.resume(returning: attachment)
                 } catch {
                     continuation.resume(throwing: error)

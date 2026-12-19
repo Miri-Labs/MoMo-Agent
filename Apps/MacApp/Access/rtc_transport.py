@@ -15,7 +15,7 @@ PROTOCOL = 'momo-rpc-v1'
 MAX_FRAME = 32_768
 CHUNK_BYTES = 12_000
 MAX_RESPONSE = 8 * 1024 * 1024
-MAX_ATTACHMENT_RESPONSE = 20 * 1024 * 1024
+MAX_ATTACHMENT_RESPONSE = 50 * 1024 * 1024
 
 
 def rtc_backend():
@@ -120,6 +120,7 @@ def permitted_route(method, path):
     if not context and target.startswith('/momo/v1/conversation'):
         suffix = target[len('/momo/v1/conversation'):]
         if method == 'GET' and re.fullmatch(r'/attachments/[a-f0-9]{64}', suffix) and not parts.query: return path, False, False
+        if method == 'POST' and suffix == '/attachments' and not parts.query: return path, False, False
         if method == 'POST' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry)', suffix) and '..' not in suffix and not parts.query: return path, False, False
         if method == 'GET' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suffix) and '..' not in suffix and not parts.query: return path, False, False
         query = parse_qs(parts.query, keep_blank_values=True)

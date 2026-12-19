@@ -526,4 +526,76 @@ class ConversationStoreAttachmentTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun uploadsImageViaBinaryEndpointAndSendsAssetSha256Reference() = runBlocking {
+        val rawBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val digest = "a".repeat(64)
+        val uploadedBodies = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
+        val messageBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path?.substringBefore('?').orEmpty()
+                return when {
+                    path == "/momo/v1/conversation/snapshot" -> MockResponse().setBody("""{"conversation_id":"c"}""")
+                    path == "/momo/v1/conversation/attachments" && request.method == "POST" -> {
+                        uploadedBodies.add(request.body.readByteArray())
+                        MockResponse().setBody(
+                            """{"asset_sha256":"$digest","byte_count":${rawBytes.size},"media_type":"image/png"}""",
+                        )
+                    }
+                    path == "/momo/v1/conversation/messages" && request.method == "POST" -> {
+                        messageBodies.add(request.body.readUtf8())
+                        MockResponse().setBody("""{"run_id":"run-bin","status":"queued"}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            val photo = AgentAttachment(
+                id = "11111111-1111-1111-1111-111111111111",
+                name = "retina.png",
+                kind = "image",
+                mediaType = "image/png",
+                byteCount = rawBytes.size,
+                data = java.util.Base64.getEncoder().encodeToString(rawBytes),
+                preview = java.util.Base64.getEncoder().encodeToString(byteArrayOf(9, 8, 7)),
+            )
+            assertTrue(store.addAttachment(photo))
+            store.setDraft("check screenshot")
+            store.send()
+            withTimeout(5_000) { store.state.first { it.outgoing.singleOrNull()?.runID == "run-bin" } }
+            assertEquals(1, uploadedBodies.size)
+            assertTrue(uploadedBodies[0].contentEquals(rawBytes))
+            assertEquals(1, messageBodies.size)
+            assertTrue(messageBodies[0].contains(digest))
+            assertFalse(messageBodies[0].contains("\"data\":"))
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun enforces100MiBTotalAttachmentLimit() {
+        val store = store()
+        val fortyMiB = 40 * 1_048_576
+        val a = AgentAttachment(id = "a1", name = "a.png", kind = "image", mediaType = "image/png", byteCount = fortyMiB)
+        val b = AgentAttachment(id = "a2", name = "b.png", kind = "image", mediaType = "image/png", byteCount = fortyMiB)
+        val c = AgentAttachment(id = "a3", name = "c.png", kind = "image", mediaType = "image/png", byteCount = fortyMiB)
+        assertTrue(store.addAttachment(a))
+        assertTrue(store.addAttachment(b))
+        assertFalse(store.addAttachment(c))
+        assertEquals(2, store.state.value.attachments.size)
+    }
 }

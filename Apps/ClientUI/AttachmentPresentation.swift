@@ -59,8 +59,8 @@ enum ClientAttachmentImportError: LocalizedError {
     case tooLarge, imageTooLarge, unreadable, unsupported, noText, tooMuchText
     var errorDescription: String? {
         switch self {
-        case .tooLarge: String(localized: "这个文件超过 20 MB，请选择较小的文件。")
-        case .imageTooLarge: String(localized: "照片压缩后仍然过大，请裁剪后再添加。")
+        case .tooLarge: String(localized: "这个文件超过 50 MB，请选择较小的文件。")
+        case .imageTooLarge: String(localized: "图片超过 50 MB 上限，请选择较小的图片。")
         case .unreadable: String(localized: "无法读取这个文件，请重新选择。")
         case .unsupported: String(localized: "目前支持照片、PDF、HTML、Markdown 和文本文件，请选择这些格式。")
         case .noText: String(localized: "这个 PDF 没有可提取的文字。请将需要阅读的页面作为照片添加。")
@@ -83,12 +83,12 @@ enum ClientAttachmentImporter {
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         let properties = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
         guard properties.isRegularFile == true, let size = properties.fileSize, size > 0 else { throw ClientAttachmentImportError.unreadable }
-        guard size <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
+        guard size <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
         let ext = url.pathExtension.lowercased()
         let type = properties.contentType ?? UTType(filenameExtension: ext)
         if type?.conforms(to: .image) == true { return try image(at: url, name: url.lastPathComponent) }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
+        guard data.count <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
         let text: String
         if type?.conforms(to: .pdf) == true {
             guard let document = PDFDocument(data: data), !document.isLocked else { throw ClientAttachmentImportError.unreadable }
@@ -123,37 +123,112 @@ enum ClientAttachmentImporter {
         return AgentAttachment(name: url.lastPathComponent, kind: .document, mediaType: mediaType, byteCount: data.count, text: text)
     }
 
-    nonisolated static func image(at url: URL, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
+    nonisolated static func image(at url: URL, name: String? = nil) throws -> AgentAttachment {
         let properties = try? url.resourceValues(forKeys: [.fileSizeKey])
-        if let size = properties?.fileSize, size > 20 * 1_048_576 {
-            throw ClientAttachmentImportError.tooLarge
+        if let size = properties?.fileSize {
+            guard size > 0 else { throw ClientAttachmentImportError.unreadable }
+            guard size <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        let rawData = try Data(contentsOf: url, options: .mappedIfSafe)
+        let resolvedName = name ?? (url.lastPathComponent.isEmpty ? nil : url.lastPathComponent)
+        return try image(rawData, name: resolvedName)
+    }
+
+    nonisolated static func image(_ data: Data, name: String? = nil) throws -> AgentAttachment {
+        guard !data.isEmpty else { throw ClientAttachmentImportError.unreadable }
+        guard data.count <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.imageTooLarge }
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0 else {
             throw ClientAttachmentImportError.unreadable
         }
-        let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
-        return try attachment(encoded, name: name)
-    }
-
-    nonisolated static func image(_ data: Data, name: String = String(localized: "照片.jpg")) throws -> AgentAttachment {
-        guard data.count <= 20 * 1_048_576 else { throw ClientAttachmentImportError.tooLarge }
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw ClientAttachmentImportError.unreadable }
-        let encoded = try jpeg(source, maximumPixels: 1_536, quality: 0.72)
-        return try attachment(encoded, name: name)
-    }
-
-    nonisolated private static func attachment(_ encoded: Data, name: String) throws -> AgentAttachment {
-        guard encoded.count <= AgentAttachment.maxUploadImageBytes else { throw ClientAttachmentImportError.imageTooLarge }
-        // Derive the 160px preview from the already-downscaled 1536px JPEG instead of decoding
-        // a 48MP HEIC/ProRAW source a second time.
-        let preview: Data
-        if let encodedSource = CGImageSourceCreateWithData(encoded as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
-            preview = try jpeg(encodedSource, maximumPixels: 160, quality: 0.6)
+        let payload: Data
+        let mediaType: String
+        let defaultExt: String
+        if let passthrough = passthroughFormat(for: source) {
+            // Preserve the original image bytes untouched (no forced downscale or lossy re-encode).
+            payload = data
+            mediaType = passthrough.mediaType
+            defaultExt = passthrough.ext
         } else {
-            preview = encoded
+            // Exotic format (e.g. TIFF/BMP/RAW): convert at full native resolution without downscaling.
+            let converted = try fullResolutionFallback(from: source)
+            guard converted.data.count <= AgentAttachment.maxAttachmentBytes else {
+                throw ClientAttachmentImportError.imageTooLarge
+            }
+            payload = converted.data
+            mediaType = converted.mediaType
+            defaultExt = converted.ext
         }
-        return AgentAttachment(name: name, kind: .image, mediaType: "image/jpeg", byteCount: encoded.count,
-            data: encoded, preview: preview)
+        let finalName: String
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (trimmed as NSString).pathExtension.isEmpty {
+                finalName = "\(trimmed).\(defaultExt)"
+            } else {
+                finalName = trimmed
+            }
+        } else {
+            finalName = String(localized: "照片") + ".\(defaultExt)"
+        }
+        let preview = try makePreviewThumbnail(from: source)
+        return AgentAttachment(
+            name: finalName,
+            kind: .image,
+            mediaType: mediaType,
+            byteCount: payload.count,
+            data: payload,
+            preview: preview
+        )
+    }
+
+    nonisolated private static func passthroughFormat(for source: CGImageSource) -> (mediaType: String, ext: String)? {
+        guard let rawType = CGImageSourceGetType(source) as String?,
+              let utType = UTType(rawType) else { return nil }
+        if utType.conforms(to: .jpeg) { return ("image/jpeg", "jpg") }
+        if utType.conforms(to: .png) { return ("image/png", "png") }
+        if utType.conforms(to: .webP) { return ("image/webp", "webp") }
+        if utType.conforms(to: .heic) { return ("image/heic", "heic") }
+        if utType.conforms(to: .heif) { return ("image/heif", "heif") }
+        if utType.conforms(to: .gif) { return ("image/gif", "gif") }
+        return nil
+    }
+
+    nonisolated private static func fullResolutionFallback(from source: CGImageSource) throws -> (data: Data, mediaType: String, ext: String) {
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let height = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let maxSide = max(width, height)
+        let hasAlpha = (props?[kCGImagePropertyHasAlpha] as? Bool) == true
+        let targetType: UTType = hasAlpha ? .png : .jpeg
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxSide > 0 ? maxSide : 16_384),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw ClientAttachmentImportError.unreadable
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, targetType.identifier as CFString, 1, nil) else {
+            throw ClientAttachmentImportError.unreadable
+        }
+        let destOptions: CFDictionary? = targetType == .jpeg
+            ? [kCGImageDestinationLossyCompressionQuality: 0.92] as CFDictionary
+            : nil
+        CGImageDestinationAddImage(destination, image, destOptions)
+        guard CGImageDestinationFinalize(destination) else { throw ClientAttachmentImportError.unreadable }
+        return (output as Data, targetType == .png ? "image/png" : "image/jpeg", targetType == .png ? "png" : "jpg")
+    }
+
+    nonisolated private static func makePreviewThumbnail(from source: CGImageSource) throws -> Data {
+        for (pixels, quality) in [(320, 0.72), (240, 0.60), (160, 0.55)] {
+            let thumb = try jpeg(source, maximumPixels: pixels, quality: quality)
+            if thumb.count <= 64_000 {
+                return thumb
+            }
+        }
+        return try jpeg(source, maximumPixels: 120, quality: 0.45)
     }
 
     nonisolated private static func jpeg(_ source: CGImageSource, maximumPixels: Int, quality: Double) throws -> Data {

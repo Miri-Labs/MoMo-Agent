@@ -77,10 +77,12 @@ _EXPLICIT_ONLY = _DELIVERABLE_EXTENSIONS - _AUTO_SCAN_PRIORITY.keys() - {'.json'
 _MESSAGE_PAGE_BYTES = 6 * 1024 * 1024
 _DELIVERABLE_WIRE_BYTES = _MESSAGE_PAGE_BYTES - 256 * 1024
 # Raw binaries up to 4 MiB (~5.33 MiB base64) stay inline for 0-RTT & older-client compatibility;
-# larger deliverables up to 20 MiB offload to content-addressed /momo/v1/conversation/attachments/<sha256>.
+# larger deliverables up to 50 MiB (100 MiB total per message) offload to content-addressed
+# /momo/v1/conversation/attachments/<sha256>.
 _INLINE_FILE_BYTES = 4 * 1024 * 1024
-_BINARY_FILE_BYTES = 20 * 1024 * 1024
+_BINARY_FILE_BYTES = 50 * 1024 * 1024
 _IMAGE_FILE_BYTES = _BINARY_FILE_BYTES
+_MESSAGE_TOTAL_ATTACHMENT_BYTES = 100 * 1024 * 1024
 _IGNORED_FILENAMES = frozenset({
     'memory.md', 'user.md', 'package.json', 'pnpm-lock.yaml', 'package-lock.json',
     'tsconfig.json', 'cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml',
@@ -438,6 +440,7 @@ def collect_deliverable_attachments(
     max_inline_bytes: int = _INLINE_FILE_BYTES,
     max_image_bytes: int | None = None,
     max_binary_bytes: int | None = None,
+    max_total_bytes: int = _MESSAGE_TOTAL_ATTACHMENT_BYTES,
     delivery_errors: list[str] | None = None,
     delivery_cwd: Path | None = None,
     legacy_since_ns: int | None = None,
@@ -627,6 +630,7 @@ def collect_deliverable_attachments(
 
     attachments: list[dict] = []
     total_text_bytes = 0
+    total_attachment_bytes = 0
     wire_bytes = 2  # []
     wire_limit = min(_DELIVERABLE_WIRE_BYTES, _MESSAGE_PAGE_BYTES - 64 * 1024 - len(json.dumps(text)))
 
@@ -684,6 +688,9 @@ def collect_deliverable_attachments(
         if st.st_size > limit or (is_text and asset_directory is None and total_text_bytes + st.st_size > max_text_bytes * 2):
             _file_failure(rp, too_large)
             continue
+        if asset_directory is not None and total_attachment_bytes + st.st_size > max_total_bytes:
+            _file_failure(rp, f"本条消息的附件总量超过 {max_total_bytes / 1048576:g} MiB 上限，请拆开发送。")
+            continue
         try:
             with rp.open('rb') as stream:
                 raw_bytes = stream.read(limit + 1)
@@ -692,6 +699,9 @@ def collect_deliverable_attachments(
             continue
         if not raw_bytes or len(raw_bytes) > limit:
             _file_failure(rp, too_large if raw_bytes else "文件为空。")
+            continue
+        if asset_directory is not None and total_attachment_bytes + len(raw_bytes) > max_total_bytes:
+            _file_failure(rp, f"本条消息的附件总量超过 {max_total_bytes / 1048576:g} MiB 上限，请拆开发送。")
             continue
         if is_text:
             try:
@@ -715,6 +725,7 @@ def collect_deliverable_attachments(
                 }
                 if _append(item):
                     total_text_bytes += encoded_bytes
+                    total_attachment_bytes += encoded_bytes
                     continue
             if asset_directory is not None:
                 try:
@@ -730,7 +741,9 @@ def collect_deliverable_attachments(
                     "byte_count": encoded_bytes,
                     "asset_sha256": digest,
                 }
-                if not _append(item):
+                if _append(item):
+                    total_attachment_bytes += encoded_bytes
+                else:
                     _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
             elif not can_inline_text:
                 _file_failure(rp, too_large)
@@ -756,6 +769,8 @@ def collect_deliverable_attachments(
                 if preview_b64 is not None:
                     item["preview"] = preview_b64
                 inlined = _append(item)
+                if inlined:
+                    total_attachment_bytes += len(raw_bytes)
             if not inlined:
                 if asset_directory is not None:
                     try:
@@ -773,7 +788,9 @@ def collect_deliverable_attachments(
                     }
                     if preview_b64 is not None:
                         item["preview"] = preview_b64
-                    if not _append(item):
+                    if _append(item):
+                        total_attachment_bytes += len(raw_bytes)
+                    else:
                         _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
                 else:
                     _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")

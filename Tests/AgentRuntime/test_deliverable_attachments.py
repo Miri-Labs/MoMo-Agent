@@ -214,11 +214,11 @@ class DeliverableAttachmentTests(unittest.TestCase):
         self.assertEqual(four_item['byte_count'], len(four_mib_png))
         self.assertEqual(base64.b64decode(four_item['data'], validate=True), four_mib_png)
 
-    def test_asset_directory_offloads_large_files_and_multi_file_overflow_up_to_20_mib(self):
+    def test_asset_directory_offloads_large_files_and_multi_file_overflow_up_to_50_mib(self):
         assets = self.root / 'assets'
         large_png = b'\x89PNG\r\n\x1a\n' + (b'x' * (5 * 1024 * 1024))
-        max_zip = b'z' * (20 * 1024 * 1024)
-        too_big = b'o' * (20 * 1024 * 1024 + 1)
+        max_zip = b'z' * (50 * 1024 * 1024)
+        too_big = b'o' * (50 * 1024 * 1024 + 1)
         large_html = ('<!doctype html><html><body>' + ('a' * 600_000) + '</body></html>').encode('utf-8')
         self.file('poster.png', large_png)
         self.file('bundle.zip', max_zip)
@@ -232,7 +232,7 @@ class DeliverableAttachmentTests(unittest.TestCase):
         )
         self.assertEqual([item['name'] for item in items], ['poster.png', 'bundle.zip', 'report.html'])
         self.assertEqual(len(errors), 1)
-        self.assertIn('20 MiB', errors[0])
+        self.assertIn('50 MiB', errors[0])
         self.assertIn('huge.mp4', errors[0])
         for item, expected in zip(items, (large_png, max_zip, large_html)):
             self.assertNotIn('data', item)
@@ -240,6 +240,24 @@ class DeliverableAttachmentTests(unittest.TestCase):
             digest = item['asset_sha256']
             self.assertEqual(len(digest), 64)
             self.assertEqual((assets / digest).read_bytes(), expected)
+
+        # Two 40 MiB files + one 30 MiB file in one message: first two succeed (80 MiB), third hits 100 MiB total limit.
+        forty_a = b'A' * (40 * 1024 * 1024)
+        forty_b = b'B' * (40 * 1024 * 1024)
+        thirty_c = b'C' * (30 * 1024 * 1024)
+        self.file('part-a.zip', forty_a)
+        self.file('part-b.zip', forty_b)
+        self.file('part-c.zip', thirty_c)
+        total_errors = []
+        total_items = self.collect(
+            '附件：`part-a.zip`\n附件：`part-b.zip`\n附件：`part-c.zip`',
+            asset_directory=assets,
+            delivery_errors=total_errors,
+        )
+        self.assertEqual([item['name'] for item in total_items], ['part-a.zip', 'part-b.zip'])
+        self.assertEqual(len(total_errors), 1)
+        self.assertIn('100 MiB', total_errors[0])
+        self.assertIn('part-c.zip', total_errors[0])
 
         # Two 3.5 MiB images in one message: first fits inline, second spills to asset_sha256 cleanly.
         part_a = b'\x89PNG\r\n\x1a\n' + (b'1' * (3_500_000 - 8))

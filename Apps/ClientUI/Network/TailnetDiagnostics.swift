@@ -226,6 +226,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         guard let path = url?.path else { return nil }
         switch path {
         case "/momo/v1/conversation/messages": return "messages"
+        case "/momo/v1/conversation/attachments": return "conversation-attachment"
         case "/momo/v1/conversation/works": return "work-overview"
         case "/momo/v1/scheduled-tasks": return "scheduled-tasks"
         case "/momo/v1/conversation/runs": return "runs"

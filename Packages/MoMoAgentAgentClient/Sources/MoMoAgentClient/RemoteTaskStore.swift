@@ -2832,15 +2832,66 @@ public final class RemoteTaskStore {
                 if original.backgroundMessageIDs != nil { failures[.delivery] = StoreError.expiredReceipt.localizedDescription }
                 return
             }
+            var submissionAttachments = current.attachments
+            if original.sessionID == sharedSessionID,
+               let pendingAttachments = submissionAttachments,
+               pendingAttachments.contains(where: { $0.data != nil && $0.assetSHA256 == nil }) {
+                let inlineImageTotal = pendingAttachments
+                    .filter { $0.kind == .image && $0.assetSHA256 == nil }
+                    .reduce(0) { $0 + ($1.data?.count ?? 0) }
+                let requiresBinary = pendingAttachments.contains(where: { item in
+                    guard let raw = item.data, item.assetSHA256 == nil else { return false }
+                    if item.kind != .image { return true }
+                    return raw.count > AgentAttachment.maxInlineLegacyImageBytes
+                        || !["image/jpeg", "image/png"].contains(item.mediaType.lowercased())
+                }) || inlineImageTotal > AgentAttachment.maxInlineLegacyTotalImageBytes
+                var supportsBinary = conversation?.capabilities.binaryAttachmentUpload == true
+                if requiresBinary && !supportsBinary {
+                    await discoverConversation(refreshContract: true)
+                    supportsBinary = conversation?.capabilities.binaryAttachmentUpload == true
+                }
+                if requiresBinary && !supportsBinary {
+                    guard connectionState == .ready, !refreshConversationOnRecovery else { return }
+                    throw StoreError.unsupportedBinaryAttachmentUpload
+                }
+                if supportsBinary {
+                    var resolvedList = pendingAttachments
+                    var changed = false
+                    for index in resolvedList.indices {
+                        let item = resolvedList[index]
+                        guard let raw = item.data, item.assetSHA256 == nil else { continue }
+                        let expectedDigest = Self.sha256Hex(raw)
+                        let receipt = try await request {
+                            try await client.uploadConversationAttachment(
+                                raw,
+                                mediaType: item.mediaType,
+                                filename: item.name,
+                                operationID: item.id
+                            )
+                        }
+                        guard receipt.assetSHA256 == expectedDigest else {
+                            throw StoreError.invalidResponse
+                        }
+                        await Self.writeCachedAttachment(raw, sha256: receipt.assetSHA256)
+                        resolvedList[index] = item.withUploadedAsset(sha256: receipt.assetSHA256)
+                        changed = true
+                    }
+                    if changed {
+                        try update(id) { $0.attachments = resolvedList }
+                        submissionAttachments = resolvedList
+                    }
+                }
+            }
             let receipt: AgentRun
             var events: AsyncThrowingStream<AgentRunEvent, Error>?
             if conversation?.capabilities.conversationEvents != true && conversation?.capabilities.messageStreaming == true && original.sessionID == sharedSessionID {
-                let feed = try await request { try await client.submitMessageFeed(input: original.input, operationID: id, targetRunID: original.targetRunID, generation: original.targetGeneration, workID: original.targetWorkID, attachments: original.attachments) }
+                let feed = try await request { try await client.submitMessageFeed(input: original.input, operationID: id, targetRunID: original.targetRunID, generation: original.targetGeneration, workID: original.targetWorkID, attachments: submissionAttachments) }
                 receipt = feed.receipt; events = feed.events
             } else if conversation != nil && original.sessionID == sharedSessionID {
+                let attachmentsForPost = submissionAttachments
                 let post = Task { [client] in
                     try await client.submitMessage(input: original.input, operationID: id, targetRunID: original.targetRunID,
-                        generation: original.targetGeneration, workID: original.targetWorkID, attachments: original.attachments)
+                        generation: original.targetGeneration, workID: original.targetWorkID, attachments: attachmentsForPost)
                 }
                 pendingMessagePosts[id] = post
                 defer { pendingMessagePosts.removeValue(forKey: id) }
@@ -3035,14 +3086,14 @@ public final class RemoteTaskStore {
                 $0.lastError = error.localizedDescription
                 $0.retryableDeliveryError = Self.isTransientConnectionFailure(error)
                 switch error {
-                case StoreError.unsupportedRecordingReferences:
+                case StoreError.unsupportedRecordingReferences, StoreError.unsupportedBinaryAttachmentUpload:
                     $0.deliveryFailure = .macUpgradeRequired
                     $0.needsReview = true
                 case StoreError.recordingReferenceChanged, AgentClientError.http(409, "recording_reference_changed", _, _):
                     $0.deliveryFailure = .recordingReferenceChanged
                     $0.lastError = StoreError.recordingReferenceChanged.localizedDescription
                     $0.needsReview = true
-                case AgentClientError.http(let status, _, _, _) where [400, 403, 404, 409, 410, 422].contains(status):
+                case AgentClientError.http(let status, _, _, _) where [400, 403, 404, 409, 410, 413, 422].contains(status):
                     $0.needsReview = true
                 case is StoreError:
                     $0.needsReview = true
@@ -4023,13 +4074,14 @@ public final class RemoteTaskStore {
     }
 
     public enum StoreError: Error, LocalizedError {
-        case invalidJournal, invalidSubmission, unsupportedServer, unsupportedRecordingReferences, recordingReferenceChanged, draftOccupied, invalidResponse, expiredReceipt, unknownOutcome
+        case invalidJournal, invalidSubmission, unsupportedServer, unsupportedRecordingReferences, unsupportedBinaryAttachmentUpload, recordingReferenceChanged, draftOccupied, invalidResponse, expiredReceipt, unknownOutcome
         public var errorDescription: String? {
             switch self {
             case .invalidJournal: "任务记录无法读取或属于另一台 Mac，原文件已保留。"
             case .invalidSubmission: "请输入不超过 16 KB 的文字。"
             case .unsupportedServer: "Mac 尚不支持持久任务投递，请检查运行版本。"
             case .unsupportedRecordingReferences: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。"
+            case .unsupportedBinaryAttachmentUpload: "Mac 端尚不支持高清原图独立上传，请更新 Mac 上的 MoMo Agent 后重试。"
             case .recordingReferenceChanged: "引用的录音已变化或被删除"
             case .draftOccupied: "请先处理当前聊天草稿，再重新选择录音。"
             case .invalidResponse: "Mac 返回的任务身份不一致，需要核对原任务。"

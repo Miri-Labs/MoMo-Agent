@@ -17,11 +17,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -110,8 +112,17 @@ CAPABILITIES = dict(
     conversation_events=True,
     domain_events=True,
     recording_references=True,
+    binary_attachment_upload=True,
     proactive_agent=True,
     chat_feedback=True,
+)
+
+MAX_ATTACHMENT_ASSET_BYTES = 50 * 1024 * 1024
+MAX_MESSAGE_ATTACHMENTS_BYTES = 100 * 1024 * 1024
+MAX_INLINE_USER_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_INLINE_USER_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024
+_SUPPORTED_UPLOAD_IMAGE_TYPES = frozenset(
+    {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "image/gif"}
 )
 
 ALLOWED_INVALIDATION_RESOURCES = frozenset(
@@ -5976,6 +5987,21 @@ class SuperAgentGateway:
 
     # ── Shared Conversation Endpoints (/momo/v1/conversation*) ──────────────────
 
+    def _resolve_attachment_asset(self, digest: str) -> Path:
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Invalid attachment digest")
+        assets_root = self.attachment_assets.resolve()
+        candidate = self.attachment_assets / digest
+        if not candidate.exists() or candidate.is_symlink():
+            raise ValueError("Uploaded attachment asset not found")
+        resolved = candidate.resolve()
+        if resolved.parent != assets_root or not resolved.is_file():
+            raise ValueError("Uploaded attachment asset not found")
+        size = resolved.stat().st_size
+        if size <= 0 or size > MAX_ATTACHMENT_ASSET_BYTES:
+            raise ValueError("Uploaded attachment asset size invalid")
+        return resolved
+
     def _validate_attachments(self, raw):
         if raw is None:
             return None
@@ -5983,7 +6009,8 @@ class SuperAgentGateway:
             raise ValueError("Invalid attachments")
         seen = set()
         total_text = 0
-        total_image = 0
+        total_inline_image = 0
+        total_attachment_bytes = 0
         result = []
         for item in raw:
             if not isinstance(item, dict):
@@ -5996,6 +6023,7 @@ class SuperAgentGateway:
             kind = item.get("kind", "")
             media_type = item.get("media_type") or item.get("mediaType") or ""
             byte_count = item.get("byte_count") if "byte_count" in item else item.get("byteCount")
+            asset_sha256 = item.get("asset_sha256") if "asset_sha256" in item else item.get("assetSHA256")
             if (
                 not isinstance(name, str)
                 or not name
@@ -6003,6 +6031,7 @@ class SuperAgentGateway:
                 or any(c in name for c in ("\n", "\r", "\0"))
                 or kind not in ("image", "document")
                 or not isinstance(media_type, str)
+                or not media_type
                 or type(byte_count) is not int
                 or (byte_count != 0 if "recording" in item else byte_count <= 0)
             ):
@@ -6020,18 +6049,39 @@ class SuperAgentGateway:
                     raise ValueError("Invalid attachment preview")
                 normalized["preview"] = preview
             if "recording" in item:
-                if kind != "document" or any(item.get(key) is not None for key in ("text", "data", "preview")):
+                if kind != "document" or any(
+                    item.get(key) is not None for key in ("text", "data", "preview", "asset_sha256", "assetSHA256")
+                ):
                     raise ValueError("Invalid recording attachment")
                 if any("recording" in other for other in result):
                     raise ValueError("Only one recording selection can be attached")
                 normalized["recording"] = self._validate_recording_reference(item["recording"])
+            elif asset_sha256 is not None:
+                if item.get("data") is not None or item.get("text") is not None:
+                    raise ValueError("Uploaded attachment reference cannot include inline payload")
+                if kind == "image" and media_type.lower() not in _SUPPORTED_UPLOAD_IMAGE_TYPES:
+                    raise ValueError("Invalid image attachment")
+                resolved = self._resolve_attachment_asset(asset_sha256)
+                actual_size = resolved.stat().st_size
+                if byte_count != actual_size:
+                    raise ValueError("Attachment byte count mismatch")
+                total_attachment_bytes += actual_size
+                if total_attachment_bytes > MAX_MESSAGE_ATTACHMENTS_BYTES:
+                    raise ValueError("Total attachments exceed 100 MiB limit")
+                normalized["asset_sha256"] = asset_sha256
             elif kind == "image":
                 data = item.get("data")
-                if media_type not in ("image/jpeg", "image/png") or not isinstance(data, str) or item.get("text") is not None:
+                if media_type.lower() not in _SUPPORTED_UPLOAD_IMAGE_TYPES or not isinstance(data, str) or item.get("text") is not None:
                     raise ValueError("Invalid image attachment")
                 decoded = base64.b64decode(data, validate=True)
-                total_image += len(decoded)
-                if not decoded or len(decoded) > 4 * 1_048_576 or total_image > 5 * 1_048_576:
+                total_inline_image += len(decoded)
+                total_attachment_bytes += len(decoded)
+                if (
+                    not decoded
+                    or len(decoded) > MAX_INLINE_USER_IMAGE_BYTES
+                    or total_inline_image > MAX_INLINE_USER_TOTAL_IMAGE_BYTES
+                    or total_attachment_bytes > MAX_MESSAGE_ATTACHMENTS_BYTES
+                ):
                     raise ValueError("Image attachment too large")
                 normalized["data"] = data
             else:
@@ -6040,7 +6090,8 @@ class SuperAgentGateway:
                     raise ValueError("Invalid document attachment")
                 encoded_len = len(text.encode())
                 total_text += encoded_len
-                if encoded_len > 256_000 or total_text > 256_000:
+                total_attachment_bytes += encoded_len
+                if encoded_len > 256_000 or total_text > 256_000 or total_attachment_bytes > MAX_MESSAGE_ATTACHMENTS_BYTES:
                     raise ValueError("Document attachment text too large")
                 normalized["text"] = text
             result.append(normalized)
@@ -7049,6 +7100,59 @@ class SuperAgentGateway:
                         "latest_seq": self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0],
                     }
                 )
+            if request.method == "POST" and suffix == "/attachments":
+                if request.query:
+                    raise ValueError("Invalid attachment query")
+                if request.content_length is not None and request.content_length > MAX_ATTACHMENT_ASSET_BYTES:
+                    return web.json_response(
+                        {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
+                        status=413,
+                        dumps=self.store.wire_json,
+                    )
+                raw_content_type = (request.content_type or "application/octet-stream").strip().lower()
+                media_type = raw_content_type if raw_content_type and len(raw_content_type) <= 128 else "application/octet-stream"
+                self.attachment_assets.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=".upload-", dir=self.attachment_assets)
+                hasher = hashlib.sha256()
+                total = 0
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "wb") as handle:
+                        async for chunk in request.content.iter_chunked(64 * 1024):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > MAX_ATTACHMENT_ASSET_BYTES:
+                                raise web.HTTPRequestEntityTooLarge(
+                                    max_size=MAX_ATTACHMENT_ASSET_BYTES,
+                                    actual_size=total,
+                                )
+                            hasher.update(chunk)
+                            handle.write(chunk)
+                    if total <= 0:
+                        raise ValueError("Empty attachment upload")
+                    digest = hasher.hexdigest()
+                    target = self.attachment_assets / digest
+                    if target.is_file() and not target.is_symlink():
+                        os.unlink(tmp_name)
+                    else:
+                        os.replace(tmp_name, target)
+                except web.HTTPRequestEntityTooLarge:
+                    with suppress(OSError):
+                        os.unlink(tmp_name)
+                    return web.json_response(
+                        {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
+                        status=413,
+                        dumps=self.store.wire_json,
+                    )
+                except BaseException:
+                    with suppress(OSError):
+                        os.unlink(tmp_name)
+                    raise
+                return web.json_response(
+                    {"asset_sha256": digest, "byte_count": total, "media_type": media_type},
+                    dumps=self.store.wire_json,
+                )
             if request.method == "GET" and suffix.startswith("/attachments/"):
                 if request.query:
                     raise ValueError("Invalid attachment query")
@@ -7062,7 +7166,7 @@ class SuperAgentGateway:
                 resolved = candidate.resolve()
                 if resolved.parent != assets_root or not resolved.is_file():
                     raise web.HTTPNotFound()
-                if resolved.stat().st_size > 20 * 1024 * 1024:
+                if resolved.stat().st_size > MAX_ATTACHMENT_ASSET_BYTES:
                     raise web.HTTPNotFound()
                 return web.FileResponse(
                     resolved,
@@ -7549,6 +7653,28 @@ class SuperAgentGateway:
             for item in attachments or ():
                 if item.get("kind") == "document" and item.get("text"):
                     prompt_text += f"\n\n[附件文件: {item['name']}]\n{item['text']}"
+                elif item.get("asset_sha256"):
+                    asset_source = self._resolve_attachment_asset(item["asset_sha256"])
+                    attach_dir = self.data / "workspace/attachments"
+                    attach_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    fallback_name = "image.bin" if item.get("kind") == "image" else "attachment.bin"
+                    safe_name = "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in Path(item["name"]).name) or fallback_name
+                    saved_path = attach_dir / f"{item['id'][:8]}_{safe_name}"
+                    if not saved_path.exists():
+                        fd, tmp_copy = tempfile.mkstemp(prefix=".att-", dir=attach_dir)
+                        try:
+                            os.fchmod(fd, 0o600)
+                            with os.fdopen(fd, "wb") as dst, asset_source.open("rb") as src:
+                                shutil.copyfileobj(src, dst, length=64 * 1024)
+                            os.replace(tmp_copy, saved_path)
+                        except BaseException:
+                            with suppress(OSError):
+                                os.unlink(tmp_copy)
+                            raise
+                    if item.get("kind") == "image":
+                        prompt_text += f"\n\n[用户附带图片: {item['name']} (本地路径: {saved_path})]"
+                    else:
+                        prompt_text += f"\n\n[附件文件: {item['name']} (本地路径: {saved_path})]"
                 elif item.get("kind") == "image" and item.get("data"):
                     attach_dir = self.data / "workspace/attachments"
                     attach_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
