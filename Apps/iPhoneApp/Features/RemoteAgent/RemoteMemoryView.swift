@@ -73,24 +73,8 @@ private struct MemoryV2Palette {
         dark ? Color.white.opacity(0.065) : .clear
     }
 
-    var stoneSoft: Color {
-        dark ? Self.rgb(0x252527) : Self.rgb(0xF2F0EC)
-    }
-
     var slateInk: Color {
-        dark ? Self.rgb(0x8FA7BE) : Self.rgb(0x566D82)
-    }
-
-    var slateSoft: Color {
-        dark
-            ? Color(.sRGB, red: 143.0 / 255, green: 167.0 / 255, blue: 190.0 / 255, opacity: 0.16)
-            : Color(.sRGB, red: 86.0 / 255, green: 109.0 / 255, blue: 130.0 / 255, opacity: 0.11)
-    }
-
-    var slateBorder: Color {
-        dark
-            ? Color(.sRGB, red: 143.0 / 255, green: 167.0 / 255, blue: 190.0 / 255, opacity: 0.34)
-            : Color(.sRGB, red: 86.0 / 255, green: 109.0 / 255, blue: 130.0 / 255, opacity: 0.26)
+        MemoryCategoryVisualTone.tone(for: .projects).tokens(dark: dark).accentInk.swiftUIColor
     }
 
     var dotEmpty: Color {
@@ -115,23 +99,33 @@ private struct MemoryV2Palette {
     }
 }
 
+private extension MemorySRGBColorToken {
+    var swiftUIColor: Color {
+        Color(.sRGB, red: red, green: green, blue: blue, opacity: opacity)
+    }
+}
+
 private struct MemoryV2SheetModifier: ViewModifier {
     let cornerRadius: CGFloat
     let palette: MemoryV2Palette
+    var fillOverride: Color? = nil
+    var borderOverride: Color? = nil
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let resolvedFill = fillOverride ?? palette.sheet
+        let resolvedBorder = borderOverride ?? palette.sheetBorder
         content
             .background {
                 // Keep the ambient shadow strictly on the static sheet backdrop shape.
                 shape
-                    .fill(palette.sheet)
+                    .fill(resolvedFill)
                     .shadow(color: palette.sheetShadow, radius: 10, x: 0, y: 2)
             }
             .overlay {
-                if palette.sheetBorder != .clear {
+                if resolvedBorder != .clear {
                     shape
-                        .strokeBorder(palette.sheetBorder, lineWidth: 0.5)
+                        .strokeBorder(resolvedBorder, lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
             }
@@ -139,8 +133,20 @@ private struct MemoryV2SheetModifier: ViewModifier {
 }
 
 private extension View {
-    func memoryV2Sheet(cornerRadius: CGFloat = 20, palette: MemoryV2Palette) -> some View {
-        modifier(MemoryV2SheetModifier(cornerRadius: cornerRadius, palette: palette))
+    func memoryV2Sheet(
+        cornerRadius: CGFloat = 20,
+        palette: MemoryV2Palette,
+        fill: Color? = nil,
+        border: Color? = nil
+    ) -> some View {
+        modifier(
+            MemoryV2SheetModifier(
+                cornerRadius: cornerRadius,
+                palette: palette,
+                fillOverride: fill,
+                borderOverride: border
+            )
+        )
     }
 }
 
@@ -747,6 +753,7 @@ struct RemoteMemoryView: View {
         let title = categoryDisplayTitle(for: card)
         let unit = categoryDisplayUnit(for: card.kind, count: card.totalCount)
         let symbol = categorySymbol(for: card.kind)
+        let tone = card.visualTone.tokens(dark: scheme == .dark)
         let activeChip: MemoryOverviewSnapshot.CategoryCard.Chip? = {
             guard let selectedChip, selectedChip.categoryID == card.id else { return nil }
             return card.chips.first(where: { $0.id == selectedChip.chipID })
@@ -759,12 +766,16 @@ struct RemoteMemoryView: View {
                 HStack(spacing: 6) {
                     Image(systemName: symbol)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(colors.secondaryInk)
+                        .foregroundStyle(tone.accentInk.swiftUIColor)
                         .accessibilityHidden(true)
                     Text(title)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(colors.secondaryInk)
+                        .foregroundStyle(tone.labelInk.swiftUIColor)
                     Spacer(minLength: 8)
+                    Circle()
+                        .fill(tone.indicatorDot.swiftUIColor)
+                        .frame(width: 5, height: 5)
+                        .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
@@ -802,15 +813,18 @@ struct RemoteMemoryView: View {
                             } label: {
                                 Text(chip.label)
                                     .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? v2.slateInk : colors.ink.opacity(0.84))
+                                    .foregroundStyle(isSelected ? tone.chipSelectedInk.swiftUIColor : colors.ink.opacity(0.84))
                                     .lineLimit(1)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 5.5)
-                                    .background(isSelected ? v2.slateSoft : v2.stoneSoft, in: Capsule())
+                                    .background(
+                                        isSelected ? tone.chipSelectedFill.swiftUIColor : tone.chipFill.swiftUIColor,
+                                        in: Capsule()
+                                    )
                                     .overlay {
                                         if isSelected {
                                             Capsule()
-                                                .strokeBorder(v2.slateBorder, lineWidth: 0.6)
+                                                .strokeBorder(tone.chipSelectedBorder.swiftUIColor, lineWidth: 0.6)
                                         }
                                     }
                             }
@@ -826,7 +840,7 @@ struct RemoteMemoryView: View {
             if let chip = activeChip {
                 VStack(alignment: .leading, spacing: 0) {
                     Divider()
-                        .overlay(colors.line.opacity(0.45))
+                        .overlay(tone.border.swiftUIColor)
                         .padding(.bottom, 9)
 
                     NavigationLink {
@@ -859,7 +873,7 @@ struct RemoteMemoryView: View {
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 10, weight: .semibold))
                             }
-                            .foregroundStyle(v2.slateInk)
+                            .foregroundStyle(tone.accentInk.swiftUIColor)
                             .padding(.top, 1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -874,7 +888,12 @@ struct RemoteMemoryView: View {
         .padding(.horizontal, 17)
         .padding(.top, 14)
         .padding(.bottom, 15)
-        .memoryV2Sheet(cornerRadius: 20, palette: v2)
+        .memoryV2Sheet(
+            cornerRadius: 20,
+            palette: v2,
+            fill: tone.surface.swiftUIColor,
+            border: tone.border.swiftUIColor
+        )
         .accessibilityIdentifier("remote.memoryOverviewCard.\(card.id)")
     }
 
@@ -952,8 +971,15 @@ struct RemoteMemoryView: View {
         colors: MemoryNotebookPalette,
         v2: MemoryV2Palette
     ) -> some View {
-        HStack(spacing: 10) {
+        let folderKind = MemoryOverviewSnapshot.categoryKind(forRootSegment: folder.id)
+        let tone = MemoryCategoryVisualTone.tone(for: folderKind).tokens(dark: scheme == .dark)
+
+        return HStack(spacing: 10) {
             HStack(spacing: 6) {
+                Circle()
+                    .fill(tone.accentInk.swiftUIColor)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
                 Text(folder.name)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(colors.ink)
@@ -974,10 +1000,10 @@ struct RemoteMemoryView: View {
                     Text("返回全部")
                         .font(.system(size: 12.5, weight: .medium))
                 }
-                .foregroundStyle(v2.slateInk)
+                .foregroundStyle(tone.chipSelectedInk.swiftUIColor)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
-                .background(v2.slateSoft, in: Capsule())
+                .background(tone.chipSelectedFill.swiftUIColor, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("remote.memoryCategoryFilterClear")

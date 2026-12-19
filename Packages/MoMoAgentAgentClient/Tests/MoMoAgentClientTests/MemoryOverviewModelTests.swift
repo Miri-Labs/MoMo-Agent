@@ -443,4 +443,90 @@ final class MemoryOverviewModelTests: XCTestCase {
         XCTAssertEqual(dec20.recencyThreads.first?.activeDays[12], true)
         XCTAssertEqual(dec20.recencyThreads.first?.activeDays[13], false)
     }
+
+    func testCategoryVisualTonesDifferentiatePrimaryCategoriesInLightAndDarkModes() {
+        let primaryKinds: [MemoryOverviewSnapshot.CategoryCard.Kind] = [.projects, .people, .life, .topics]
+        let tones = primaryKinds.map(MemoryCategoryVisualTone.tone(for:))
+
+        // Every primary category has its own distinct surface, idle chip, and accent color in both appearances.
+        XCTAssertEqual(Set(tones.map(\.light.surface.hex)).count, primaryKinds.count)
+        XCTAssertEqual(Set(tones.map(\.light.chipFill.hex)).count, primaryKinds.count)
+        XCTAssertEqual(Set(tones.map(\.light.accentInk.hex)).count, primaryKinds.count)
+
+        XCTAssertEqual(Set(tones.map(\.dark.surface.hex)).count, primaryKinds.count)
+        XCTAssertEqual(Set(tones.map(\.dark.chipFill.hex)).count, primaryKinds.count)
+        XCTAssertEqual(Set(tones.map(\.dark.accentInk.hex)).count, primaryKinds.count)
+
+        // CategoryCard exposes the matching semantic tone directly.
+        let peopleCard = MemoryOverviewSnapshot.CategoryCard(
+            id: "people",
+            kind: .people,
+            rawFolderSegment: "people",
+            totalCount: 12,
+            chips: []
+        )
+        XCTAssertEqual(peopleCard.visualTone, MemoryCategoryVisualTone.tone(for: .people))
+        XCTAssertEqual(peopleCard.visualTone.tokens(dark: false), peopleCard.visualTone.light)
+        XCTAssertEqual(peopleCard.visualTone.tokens(dark: true), peopleCard.visualTone.dark)
+    }
+
+    func testCategoryVisualTonesStayRestrainedLowSaturationAndHighContrast() {
+        let allKinds: [MemoryOverviewSnapshot.CategoryCard.Kind] = [
+            .projects, .people, .life, .topics, .journal, .core, .custom
+        ]
+        let lightCanvas = MemorySRGBColorToken(hex: 0xF6F6F4)
+
+        for kind in allKinds {
+            let tone = MemoryCategoryVisualTone.tone(for: kind)
+            XCTAssertEqual(tone.kind, kind)
+
+            // Light surfaces stay brighter than the warm rice-paper canvas with whisper-low saturation.
+            XCTAssertGreaterThan(
+                tone.light.surface.relativeLuminance,
+                lightCanvas.relativeLuminance,
+                "Light surface for \(kind) should remain luminous above the #F6F6F4 canvas"
+            )
+            XCTAssertLessThanOrEqual(
+                tone.light.surface.hsvSaturation,
+                0.08,
+                "Light surface for \(kind) should stay restrained (<= 8% saturation)"
+            )
+            XCTAssertLessThanOrEqual(
+                tone.light.chipFill.hsvSaturation,
+                0.10,
+                "Idle chip fill for \(kind) should stay soft and paper-like"
+            )
+            XCTAssertLessThanOrEqual(tone.light.border.opacity, 0.20)
+            XCTAssertLessThanOrEqual(tone.light.chipSelectedFill.opacity, 0.22)
+            XCTAssertLessThanOrEqual(tone.light.chipSelectedBorder.opacity, 0.40)
+
+            // Dark surfaces stay deep charcoal with soft desaturated accent contrast.
+            XCTAssertLessThanOrEqual(tone.dark.surface.relativeLuminance, 0.03)
+            XCTAssertLessThanOrEqual(tone.dark.border.opacity, 0.24)
+            XCTAssertLessThanOrEqual(tone.dark.chipSelectedFill.opacity, 0.25)
+
+            // Legibility contrast for icon/label/selected chip ink against its own surface.
+            XCTAssertGreaterThanOrEqual(
+                tone.light.accentInk.contrastRatio(against: tone.light.surface),
+                4.5,
+                "Light accent ink for \(kind) must maintain >= 4.5:1 contrast"
+            )
+            XCTAssertGreaterThanOrEqual(
+                tone.light.labelInk.contrastRatio(against: tone.light.surface),
+                5.0,
+                "Light category label for \(kind) must remain crisp"
+            )
+            XCTAssertGreaterThanOrEqual(
+                tone.dark.accentInk.contrastRatio(against: tone.dark.surface),
+                6.0,
+                "Dark accent ink for \(kind) must maintain clear readability"
+            )
+        }
+    }
+
+    func testProjectsCategoryRetainsMoMoSignatureSlateBlue() {
+        let projects = MemoryCategoryVisualTone.tone(for: .projects)
+        XCTAssertEqual(projects.light.accentInk.hex, 0x566D82)
+        XCTAssertEqual(projects.dark.accentInk.hex, 0x8FA7BE)
+    }
 }

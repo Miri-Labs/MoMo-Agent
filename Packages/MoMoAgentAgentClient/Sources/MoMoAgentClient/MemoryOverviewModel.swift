@@ -46,6 +46,10 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         public let totalCount: Int
         public let chips: [Chip]
 
+        public var visualTone: MemoryCategoryVisualTone {
+            MemoryCategoryVisualTone.tone(for: kind)
+        }
+
         public init(
             id: String,
             kind: Kind,
@@ -908,5 +912,303 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
         }
         return s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•")))
+    }
+}
+
+/// Pure, Foundation-only sRGB color token with optional alpha so category palettes
+/// can be verified deterministically in unit tests without importing SwiftUI.
+public struct MemorySRGBColorToken: Equatable, Sendable {
+    public let hex: UInt32
+    public let opacity: Double
+
+    public init(hex: UInt32, opacity: Double = 1.0) {
+        self.hex = hex
+        self.opacity = opacity
+    }
+
+    public var red: Double { Double((hex >> 16) & 0xFF) / 255.0 }
+    public var green: Double { Double((hex >> 8) & 0xFF) / 255.0 }
+    public var blue: Double { Double(hex & 0xFF) / 255.0 }
+
+    /// Relative luminance (ITU-R BT.709 / WCAG 2.1) of the base RGB color in [0, 1].
+    public var relativeLuminance: Double {
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.03928 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(red) + 0.7152 * linearize(green) + 0.0722 * linearize(blue)
+    }
+
+    /// HSV saturation in [0, 1] of the base RGB color.
+    public var hsvSaturation: Double {
+        let maxChannel = max(red, max(green, blue))
+        let minChannel = min(red, min(green, blue))
+        guard maxChannel > 0 else { return 0 }
+        return (maxChannel - minChannel) / maxChannel
+    }
+
+    /// WCAG contrast ratio between two opaque base RGB tokens.
+    public func contrastRatio(against other: MemorySRGBColorToken) -> Double {
+        let l1 = max(relativeLuminance, other.relativeLuminance)
+        let l2 = min(relativeLuminance, other.relativeLuminance)
+        return (l1 + 0.05) / (l2 + 0.05)
+    }
+}
+
+/// Restrained "ink-on-tinted-xuan-paper" semantic palette for Memory overview category cards.
+///
+/// Each primary category carries a subtle, mineral-pigment wash (low saturation in light mode,
+/// deep muted charcoal wash in dark mode) while leaving headline counts in pure ink so the
+/// overview reads with natural differentiation and editorial calm.
+public struct MemoryCategoryVisualTone: Equatable, Sendable {
+    public struct ModeTokens: Equatable, Sendable {
+        public let surface: MemorySRGBColorToken
+        public let border: MemorySRGBColorToken
+        public let accentInk: MemorySRGBColorToken
+        public let labelInk: MemorySRGBColorToken
+        public let indicatorDot: MemorySRGBColorToken
+        public let chipFill: MemorySRGBColorToken
+        public let chipSelectedFill: MemorySRGBColorToken
+        public let chipSelectedBorder: MemorySRGBColorToken
+        public let chipSelectedInk: MemorySRGBColorToken
+
+        public init(
+            surface: MemorySRGBColorToken,
+            border: MemorySRGBColorToken,
+            accentInk: MemorySRGBColorToken,
+            labelInk: MemorySRGBColorToken,
+            indicatorDot: MemorySRGBColorToken,
+            chipFill: MemorySRGBColorToken,
+            chipSelectedFill: MemorySRGBColorToken,
+            chipSelectedBorder: MemorySRGBColorToken,
+            chipSelectedInk: MemorySRGBColorToken
+        ) {
+            self.surface = surface
+            self.border = border
+            self.accentInk = accentInk
+            self.labelInk = labelInk
+            self.indicatorDot = indicatorDot
+            self.chipFill = chipFill
+            self.chipSelectedFill = chipSelectedFill
+            self.chipSelectedBorder = chipSelectedBorder
+            self.chipSelectedInk = chipSelectedInk
+        }
+    }
+
+    public let kind: MemoryOverviewSnapshot.CategoryCard.Kind
+    public let light: ModeTokens
+    public let dark: ModeTokens
+
+    public init(
+        kind: MemoryOverviewSnapshot.CategoryCard.Kind,
+        light: ModeTokens,
+        dark: ModeTokens
+    ) {
+        self.kind = kind
+        self.light = light
+        self.dark = dark
+    }
+
+    public func tokens(dark isDark: Bool) -> ModeTokens {
+        isDark ? dark : light
+    }
+
+    public static func tone(for kind: MemoryOverviewSnapshot.CategoryCard.Kind) -> MemoryCategoryVisualTone {
+        switch kind {
+        case .projects:
+            // MoMo signature sticker slate blue (#566D82 family)
+            return MemoryCategoryVisualTone(
+                kind: .projects,
+                light: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0xF3F7FC),
+                    border: MemorySRGBColorToken(hex: 0x566D82, opacity: 0.14),
+                    accentInk: MemorySRGBColorToken(hex: 0x566D82),
+                    labelInk: MemorySRGBColorToken(hex: 0x4B6073),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x566D82, opacity: 0.48),
+                    chipFill: MemorySRGBColorToken(hex: 0xE7EFF7),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x566D82, opacity: 0.14),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x566D82, opacity: 0.34),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0x425669)
+                ),
+                dark: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0x181D24),
+                    border: MemorySRGBColorToken(hex: 0x8FA7BE, opacity: 0.18),
+                    accentInk: MemorySRGBColorToken(hex: 0x8FA7BE),
+                    labelInk: MemorySRGBColorToken(hex: 0x9CB2C7),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x8FA7BE, opacity: 0.56),
+                    chipFill: MemorySRGBColorToken(hex: 0x222B35),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x8FA7BE, opacity: 0.20),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x8FA7BE, opacity: 0.42),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0xACC2D6)
+                )
+            )
+
+        case .people:
+            // Warm terracotta / soft apricot xuan paper
+            return MemoryCategoryVisualTone(
+                kind: .people,
+                light: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0xFDF6F1),
+                    border: MemorySRGBColorToken(hex: 0x965E4D, opacity: 0.14),
+                    accentInk: MemorySRGBColorToken(hex: 0x965E4D),
+                    labelInk: MemorySRGBColorToken(hex: 0x7F5143),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x965E4D, opacity: 0.48),
+                    chipFill: MemorySRGBColorToken(hex: 0xF5E9E0),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x965E4D, opacity: 0.13),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x965E4D, opacity: 0.34),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0x78493B)
+                ),
+                dark: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0x221B18),
+                    border: MemorySRGBColorToken(hex: 0xCFA08E, opacity: 0.18),
+                    accentInk: MemorySRGBColorToken(hex: 0xCFA08E),
+                    labelInk: MemorySRGBColorToken(hex: 0xD4ABA0),
+                    indicatorDot: MemorySRGBColorToken(hex: 0xCFA08E, opacity: 0.56),
+                    chipFill: MemorySRGBColorToken(hex: 0x2E241F),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0xCFA08E, opacity: 0.20),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0xCFA08E, opacity: 0.42),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0xE2BAAB)
+                )
+            )
+
+        case .life:
+            // Warm oat-moss / pale botanical linen
+            return MemoryCategoryVisualTone(
+                kind: .life,
+                light: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0xF7F9F0),
+                    border: MemorySRGBColorToken(hex: 0x62734E, opacity: 0.14),
+                    accentInk: MemorySRGBColorToken(hex: 0x62734E),
+                    labelInk: MemorySRGBColorToken(hex: 0x526142),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x62734E, opacity: 0.48),
+                    chipFill: MemorySRGBColorToken(hex: 0xECF1E2),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x62734E, opacity: 0.14),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x62734E, opacity: 0.34),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0x465537)
+                ),
+                dark: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0x1A2018),
+                    border: MemorySRGBColorToken(hex: 0x9CB388, opacity: 0.18),
+                    accentInk: MemorySRGBColorToken(hex: 0x9CB388),
+                    labelInk: MemorySRGBColorToken(hex: 0xA8BD96),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x9CB388, opacity: 0.56),
+                    chipFill: MemorySRGBColorToken(hex: 0x252D22),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x9CB388, opacity: 0.20),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x9CB388, opacity: 0.42),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0xB8CCA7)
+                )
+            )
+
+        case .topics:
+            // Misty celadon / sage-slate stone
+            return MemoryCategoryVisualTone(
+                kind: .topics,
+                light: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0xF1F8F7),
+                    border: MemorySRGBColorToken(hex: 0x4C706D, opacity: 0.14),
+                    accentInk: MemorySRGBColorToken(hex: 0x4C706D),
+                    labelInk: MemorySRGBColorToken(hex: 0x42615F),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x4C706D, opacity: 0.48),
+                    chipFill: MemorySRGBColorToken(hex: 0xE5F0EE),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x4C706D, opacity: 0.14),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x4C706D, opacity: 0.34),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0x385754)
+                ),
+                dark: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0x161F1F),
+                    border: MemorySRGBColorToken(hex: 0x89B0AD, opacity: 0.18),
+                    accentInk: MemorySRGBColorToken(hex: 0x89B0AD),
+                    labelInk: MemorySRGBColorToken(hex: 0x97BBB8),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x89B0AD, opacity: 0.56),
+                    chipFill: MemorySRGBColorToken(hex: 0x202C2C),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x89B0AD, opacity: 0.20),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x89B0AD, opacity: 0.42),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0xA8CAC7)
+                )
+            )
+
+        case .journal:
+            // Warm sepia-parchment fallback
+            return MemoryCategoryVisualTone(
+                kind: .journal,
+                light: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0xFAF8F3),
+                    border: MemorySRGBColorToken(hex: 0x7A6D5B, opacity: 0.14),
+                    accentInk: MemorySRGBColorToken(hex: 0x7A6D5B),
+                    labelInk: MemorySRGBColorToken(hex: 0x695E4F),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x7A6D5B, opacity: 0.46),
+                    chipFill: MemorySRGBColorToken(hex: 0xF1EDE3),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x7A6D5B, opacity: 0.14),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x7A6D5B, opacity: 0.34),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0x5C5244)
+                ),
+                dark: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0x1E1C19),
+                    border: MemorySRGBColorToken(hex: 0xB8AA97, opacity: 0.18),
+                    accentInk: MemorySRGBColorToken(hex: 0xB8AA97),
+                    labelInk: MemorySRGBColorToken(hex: 0xC2B6A6),
+                    indicatorDot: MemorySRGBColorToken(hex: 0xB8AA97, opacity: 0.54),
+                    chipFill: MemorySRGBColorToken(hex: 0x292622),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0xB8AA97, opacity: 0.20),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0xB8AA97, opacity: 0.40),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0xD2C6B7)
+                )
+            )
+
+        case .core:
+            // Quiet ink-stone neutral fallback
+            return MemoryCategoryVisualTone(
+                kind: .core,
+                light: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0xF7F7F8),
+                    border: MemorySRGBColorToken(hex: 0x5F646D, opacity: 0.14),
+                    accentInk: MemorySRGBColorToken(hex: 0x5F646D),
+                    labelInk: MemorySRGBColorToken(hex: 0x525760),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x5F646D, opacity: 0.45),
+                    chipFill: MemorySRGBColorToken(hex: 0xECECEE),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x5F646D, opacity: 0.13),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x5F646D, opacity: 0.32),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0x464B54)
+                ),
+                dark: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0x1B1C1E),
+                    border: MemorySRGBColorToken(hex: 0xA0A6B0, opacity: 0.18),
+                    accentInk: MemorySRGBColorToken(hex: 0xA0A6B0),
+                    labelInk: MemorySRGBColorToken(hex: 0xACB2BC),
+                    indicatorDot: MemorySRGBColorToken(hex: 0xA0A6B0, opacity: 0.52),
+                    chipFill: MemorySRGBColorToken(hex: 0x25272A),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0xA0A6B0, opacity: 0.20),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0xA0A6B0, opacity: 0.40),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0xBCC2CC)
+                )
+            )
+
+        case .custom:
+            // Neutral warm paper fallback
+            return MemoryCategoryVisualTone(
+                kind: .custom,
+                light: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0xF9F8F6),
+                    border: MemorySRGBColorToken(hex: 0x6A6760, opacity: 0.14),
+                    accentInk: MemorySRGBColorToken(hex: 0x6A6760),
+                    labelInk: MemorySRGBColorToken(hex: 0x5B5852),
+                    indicatorDot: MemorySRGBColorToken(hex: 0x6A6760, opacity: 0.45),
+                    chipFill: MemorySRGBColorToken(hex: 0xF0EEEA),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0x6A6760, opacity: 0.13),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0x6A6760, opacity: 0.32),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0x4E4B46)
+                ),
+                dark: ModeTokens(
+                    surface: MemorySRGBColorToken(hex: 0x1C1C1B),
+                    border: MemorySRGBColorToken(hex: 0xA9A59D, opacity: 0.18),
+                    accentInk: MemorySRGBColorToken(hex: 0xA9A59D),
+                    labelInk: MemorySRGBColorToken(hex: 0xB5B1AA),
+                    indicatorDot: MemorySRGBColorToken(hex: 0xA9A59D, opacity: 0.52),
+                    chipFill: MemorySRGBColorToken(hex: 0x262624),
+                    chipSelectedFill: MemorySRGBColorToken(hex: 0xA9A59D, opacity: 0.20),
+                    chipSelectedBorder: MemorySRGBColorToken(hex: 0xA9A59D, opacity: 0.40),
+                    chipSelectedInk: MemorySRGBColorToken(hex: 0xC5C1BA)
+                )
+            )
+        }
     }
 }
