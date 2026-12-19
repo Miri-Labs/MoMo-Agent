@@ -6,6 +6,7 @@ Runs in <100ms with zero external dependencies. Intended for local verification 
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import re
 import shutil
@@ -193,8 +194,105 @@ def _find_android_strings_violations(res_root: Path) -> list[str]:
     return violations
 
 
+_APPLE_PRINTF_RE = re.compile(
+    r"%(?:(\d+)\$)?[-+#0 ,(]*\d*(?:\.\d+)?(?:ll|l|h|hh|z|j|t)?[@dDuUxXoOfeEgGcCsSpaAF]"
+)
+
+
+def _extract_apple_printf_specs(text: str) -> list[str]:
+    return sorted(m.group(0) for m in _APPLE_PRINTF_RE.finditer(text.replace("%%", "")))
+
+
+def _find_apple_xcstrings_violations(root: Path) -> list[str]:
+    """Validate Apple *.xcstrings JSON integrity, English coverage, non-empty values, and printf placeholder parity."""
+    catalogs = [
+        p
+        for p in sorted(root.rglob("*.xcstrings"))
+        if not ({".build", "DerivedData", "node_modules"} & set(p.parts))
+    ]
+    if not catalogs:
+        return ["Missing Apple *.xcstrings localization catalogs"]
+
+    violations: list[str] = []
+    for path in catalogs:
+        rel = path.relative_to(root).as_posix()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            violations.append(f"{rel}: invalid JSON ({exc})")
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("strings"), dict):
+            violations.append(f"{rel}: missing top-level 'strings' object")
+            continue
+        source_lang = data.get("sourceLanguage")
+        if not isinstance(source_lang, str) or not source_lang:
+            violations.append(f"{rel}: missing 'sourceLanguage'")
+            continue
+
+        missing_en: list[str] = []
+        empty_vals: list[str] = []
+        placeholder_mismatches: list[str] = []
+
+        for key, entry in data["strings"].items():
+            if not isinstance(entry, dict) or entry.get("shouldTranslate") is False:
+                continue
+            locs = entry.get("localizations")
+            if not isinstance(locs, dict) or not locs:
+                continue
+            if source_lang != "en" and "en" not in locs:
+                missing_en.append(key)
+
+            src_loc = locs.get(source_lang)
+            src_unit = src_loc.get("stringUnit") if isinstance(src_loc, dict) else None
+            ref_text = src_unit["value"] if isinstance(src_unit, dict) and isinstance(src_unit.get("value"), str) else key
+            ref_specs = _extract_apple_printf_specs(ref_text)
+            ref_spec_set = set(ref_specs)
+
+            for lang, loc_obj in locs.items():
+                if not isinstance(loc_obj, dict):
+                    continue
+                if "stringUnit" in loc_obj:
+                    su = loc_obj["stringUnit"]
+                    val = su.get("value") if isinstance(su, dict) else None
+                    if not isinstance(val, str) or (key != "" and val == ""):
+                        empty_vals.append(f"{key} [{lang}]")
+                    elif _extract_apple_printf_specs(val) != ref_specs:
+                        placeholder_mismatches.append(f"{key} [{lang}]")
+                variations = loc_obj.get("variations")
+                if isinstance(variations, dict):
+                    plural = variations.get("plural")
+                    if isinstance(plural, dict):
+                        for form, form_obj in plural.items():
+                            su = form_obj.get("stringUnit") if isinstance(form_obj, dict) else None
+                            val = su.get("value") if isinstance(su, dict) else None
+                            if not isinstance(val, str) or (key != "" and val == ""):
+                                empty_vals.append(f"{key} [{lang}.plural.{form}]")
+                                continue
+                            form_specs = _extract_apple_printf_specs(val)
+                            if form == "other":
+                                if form_specs != ref_specs:
+                                    placeholder_mismatches.append(f"{key} [{lang}.plural.{form}]")
+                            elif not set(form_specs).issubset(ref_spec_set):
+                                placeholder_mismatches.append(f"{key} [{lang}.plural.{form}]")
+
+        if missing_en:
+            violations.append(
+                f"{rel}: missing 'en' localization on {len(missing_en)} key(s) (e.g. {missing_en[:5]})"
+            )
+        if empty_vals:
+            violations.append(
+                f"{rel}: empty stringUnit value on {len(empty_vals)} entry(ies) (e.g. {empty_vals[:5]})"
+            )
+        if placeholder_mismatches:
+            violations.append(
+                f"{rel}: printf placeholder mismatch on {len(placeholder_mismatches)} entry(ies) "
+                f"(e.g. {placeholder_mismatches[:5]})"
+            )
+    return violations
+
+
 def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: str) -> list[str]:
-    """Verify Android WebView onRenderProcessGone remounts via Compose key() and DOMPurify allows emitted momoagent:// links."""
+    """Verify Android WebView crash recovery, DOMPurify momoagent:// parity, JS-bridge teardown, and render payload escaping."""
     violations: list[str] = []
     uri_re_match = re.search(r"ALLOWED_URI_REGEXP\s*:\s*/(.+)/([a-z]*)", markdown_doc_js)
     compiled_uri_re: re.Pattern[str] | None = None
@@ -210,10 +308,44 @@ def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: s
 
     if not android_java_root.is_dir():
         return violations
+    kt_files: list[tuple[Path, str, str, str]] = []
     for kt_file in sorted(android_java_root.rglob("*.kt")):
         rel = str(kt_file.relative_to(android_java_root.parent.parent))
         text = kt_file.read_text(encoding="utf-8")
-        if "override fun onRenderProcessGone(" in text and not re.search(r"\bkey\s*\(", text):
+        kt_files.append((kt_file, rel, text, _strip_c_comments(text)))
+
+    def _has_safe_js_quote_escape(src: str) -> bool:
+        return (
+            "JSON.parse(" in src
+            and "JSONObject.quote(" in src
+            and (r"\u2028" in src or "\u2028" in src)
+            and (r"\u2029" in src or "\u2029" in src)
+        )
+
+    safe_js_quote_helpers: set[str] = set()
+    for _, _, _, cleaned_src in kt_files:
+        for fn_match in re.finditer(r"\bfun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", cleaned_src):
+            fn_name = fn_match.group(1)
+            sig_end = _extract_balanced_parens(cleaned_src, fn_match.end() - 1)
+            if not sig_end:
+                continue
+            after = cleaned_src[sig_end[1] + 1 :]
+            brace_or_eq = re.match(r"[^={\n]*([={])", after)
+            if not brace_or_eq:
+                continue
+            if brace_or_eq.group(1) == "{":
+                body_ext = _extract_brace_block(after, brace_or_eq.end() - 1)
+                fn_body = body_ext[0] if body_ext else ""
+            else:
+                # Single-expression Kotlin function (`fun foo(...) = ...`) up to next top-level `fun`/`class`/`}`
+                expr_start = brace_or_eq.end()
+                next_decl = re.search(r"\n\s*(?:private\s+|internal\s+|public\s+)?(?:fun|class|object|interface)\b", after[expr_start:])
+                fn_body = after[expr_start : expr_start + next_decl.start()] if next_decl else after[expr_start:]
+            if _has_safe_js_quote_escape(fn_body):
+                safe_js_quote_helpers.add(fn_name)
+
+    for _, rel, text, cleaned in kt_files:
+        if "override fun onRenderProcessGone(" in cleaned and not re.search(r"\bkey\s*\(", cleaned):
             violations.append(
                 f"{rel}: implements onRenderProcessGone without Compose key(...) remounting (crashed WebViews stay blank)"
             )
@@ -224,6 +356,39 @@ def _find_android_webview_violations(android_java_root: Path, markdown_doc_js: s
                     violations.append(
                         f"{rel}: emits markdown link '{probe}' that markdown-document.js ALLOWED_URI_REGEXP strips"
                     )
+        bridge_names = sorted(set(re.findall(r'\baddJavascriptInterface\s*\([^,\n]+,\s*"([^"]+)"\s*\)', cleaned)))
+        if bridge_names and re.search(r"\.\s*destroy\s*\(\s*\)", cleaned):
+            for bridge_name in bridge_names:
+                if not re.search(rf'\bremoveJavascriptInterface\s*\(\s*"{re.escape(bridge_name)}"\s*\)', cleaned):
+                    violations.append(
+                        f"{rel}: registers addJavascriptInterface(\"{bridge_name}\") without matching "
+                        f"removeJavascriptInterface(\"{bridge_name}\") during WebView teardown"
+                    )
+            if not re.search(r"\bstopLoading\s*\(\s*\)", cleaned):
+                violations.append(
+                    f"{rel}: calls addJavascriptInterface(...) and destroy() without stopLoading() during WebView teardown"
+                )
+        for eval_match in re.finditer(r"\bevaluateJavascript\s*\(", cleaned):
+            extracted = _extract_balanced_parens(cleaned, eval_match.end() - 1)
+            if not extracted:
+                continue
+            call_args, _ = extracted
+            for render_match in re.finditer(r"\.render\s*\(", call_args):
+                render_ext = _extract_balanced_parens(call_args, render_match.end() - 1)
+                if not render_ext:
+                    continue
+                render_arg = render_ext[0]
+                if "$" not in render_arg:
+                    continue
+                inline_safe = "JSON.parse(" in render_arg and _has_safe_js_quote_escape(cleaned)
+                helper_calls = re.findall(r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(", render_arg)
+                helper_safe = bool(helper_calls) and all(h in safe_js_quote_helpers for h in helper_calls)
+                if not (inline_safe or helper_safe):
+                    violations.append(
+                        f"{rel}: evaluateJavascript(.render(...)) interpolates raw payload without "
+                        "JSON.parse(JSONObject.quote(...)) and \\u2028/\\u2029 escaping"
+                    )
+                    break
     return violations
 
 
@@ -2241,8 +2406,14 @@ def _extract_str_literal_collection(node: ast.AST) -> set[str] | None:
     return None
 
 
-def _find_relay_host_parity_violations(relay_access_py: str, native_relay_swift: str) -> list[str]:
-    """Verify Python RelayTunnel and Swift NativeRelayHost enforce identical header allowlists and limits."""
+def _find_relay_host_parity_violations(
+    relay_access_py: str,
+    native_relay_swift: str,
+    *,
+    swift_client_relay: str | None = None,
+    android_client_relay: str | None = None,
+) -> list[str]:
+    """Verify Python RelayTunnel, Swift NativeRelayHost, and client RelayTransports enforce identical allowlists and limits."""
     violations: list[str] = []
     try:
         py_tree = ast.parse(relay_access_py, filename="relay_access.py")
@@ -2305,11 +2476,22 @@ def _find_relay_host_parity_violations(relay_access_py: str, native_relay_swift:
             return None
         return {s.lower() for s in re.findall(r'"([^"]+)"', m.group(1))}
 
-    def _extract_swift_int(ident: str) -> int | None:
-        m = re.search(rf"\bstatic\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", swift_clean)
+    def _extract_swift_int(ident: str, src: str = swift_clean) -> int | None:
+        m = re.search(rf"\b(?:public\s+|internal\s+|private\s+|fileprivate\s+)?static\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", src)
         if not m:
             return None
         expr_text = m.group(1).strip().replace("_", "")
+        try:
+            expr_ast = ast.parse(expr_text, mode="eval").body
+        except SyntaxError:
+            return None
+        return _eval_int_ast(expr_ast)
+
+    def _extract_kotlin_int(ident: str, src: str) -> int | None:
+        m = re.search(rf"\b(?:const\s+)?val\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", src)
+        if not m:
+            return None
+        expr_text = re.sub(r"(\d)[lL]\b", r"\1", m.group(1).strip().replace("_", ""))
         try:
             expr_ast = ast.parse(expr_text, mode="eval").body
         except SyntaxError:
@@ -2353,6 +2535,45 @@ def _find_relay_host_parity_violations(relay_access_py: str, native_relay_swift:
         elif py_val != sw_val:
             violations.append(
                 f"Relay limit drift: relay_access.py {py_name}={py_val} != NativeRelayHost.swift {sw_name}={sw_val}"
+            )
+
+    if swift_client_relay is not None:
+        sw_client_clean = _strip_c_comments(swift_client_relay)
+        for py_name, sw_name in (
+            ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
+            ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes"),
+        ):
+            py_val = py_limits.get(py_name)
+            cl_val = _extract_swift_int(sw_name, sw_client_clean)
+            if py_val is None or cl_val is None:
+                violations.append(
+                    f"Relay client limit extraction failed for {py_name}={py_val!r} vs RelayTransport.swift {sw_name}={cl_val!r}"
+                )
+            elif py_val != cl_val:
+                violations.append(
+                    f"Relay client limit drift: relay_access.py {py_name}={py_val} != RelayTransport.swift {sw_name}={cl_val}"
+                )
+        if '"/momo/v1/conversation/attachments"' not in sw_client_clean:
+            violations.append(
+                "RelayTransport.swift: missing /momo/v1/conversation/attachments exception for maxAttachmentRequestBodyBytes"
+            )
+
+    if android_client_relay is not None:
+        kt_client_clean = _strip_c_comments(android_client_relay)
+        for py_name in ("MAX_REQUEST_BODY_BYTES", "MAX_ATTACHMENT_REQUEST_BODY_BYTES"):
+            py_val = py_limits.get(py_name)
+            kt_val = _extract_kotlin_int(py_name, kt_client_clean)
+            if py_val is None or kt_val is None:
+                violations.append(
+                    f"Relay client limit extraction failed for {py_name}={py_val!r} vs RelayTransport.kt {py_name}={kt_val!r}"
+                )
+            elif py_val != kt_val:
+                violations.append(
+                    f"Relay client limit drift: relay_access.py {py_name}={py_val} != RelayTransport.kt {py_name}={kt_val}"
+                )
+        if '"/momo/v1/conversation/attachments"' not in kt_client_clean:
+            violations.append(
+                "RelayTransport.kt: missing /momo/v1/conversation/attachments exception for MAX_ATTACHMENT_REQUEST_BODY_BYTES"
             )
 
     return violations
@@ -2913,12 +3134,24 @@ def _find_phone_background_delivery_violations(source: str) -> list[str]:
                             re.search(rf"\b{re.escape(p)}\s*:\s*false\b", call_args)
                             for p in default_false_bools
                         )
+                        explicitly_true = any(
+                            re.search(rf"\b{re.escape(p)}\s*:\s*true\b", call_args)
+                            for p in default_false_bools
+                        )
                         if empty_args or explicitly_false:
                             if fn_name not in reported_helpers:
                                 reported_helpers.add(fn_name)
                                 violations.append(
                                     f"PhoneRemoteAgent.swift: {caller_label} invokes {fn_name}{call_args} with "
                                     "foreground-only default arguments instead of enabling background delivery"
+                                )
+                        elif explicitly_true:
+                            if fn_name not in reported_helpers:
+                                reported_helpers.add(fn_name)
+                                violations.append(
+                                    f"PhoneRemoteAgent.swift: {caller_label} passes hardcoded `true` to "
+                                    f"{fn_name}{call_args}; pass dynamic background state (e.g. `!self.active`) "
+                                    "because contextDelivery.request() also executes in foreground"
                                 )
                 worklist.append((fn_name, fn_body))
 
@@ -5190,11 +5423,19 @@ def main() -> int:
         f"TailscaleKit / EmbeddedTailnet: must keep tailscale.com >= v1.106.6 (got v{'.'.join(map(str, ts_ver))}), bounded cgo callback/proxy/DNS concurrency, debug.SetCrashOutput capture, and suspended NWPathMonitor gating",
     )
 
-    # 46. Python RelayTunnel <-> Swift NativeRelayHost wire-protocol parity (headers & body/chunk/upload limits)
+    # 46. Python RelayTunnel <-> Swift NativeRelayHost <-> Client RelayTransport wire-protocol parity (headers & body/chunk/upload limits)
     relay_access_py = read("Apps/MacApp/Access/relay_access.py")
     native_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
-    for violation in _find_relay_host_parity_violations(relay_access_py, native_relay_swift):
-        FAILURES.append(f"Relay host parity: {violation}")
+    client_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayTransport.swift")
+    android_relay_path = ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/RelayTransport.kt"
+    android_client_relay = android_relay_path.read_text(encoding="utf-8") if android_relay_path.is_file() else None
+    for violation in _find_relay_host_parity_violations(
+        relay_access_py,
+        native_relay_swift,
+        swift_client_relay=client_relay_swift,
+        android_client_relay=android_client_relay,
+    ):
+        FAILURES.append(f"Relay host/client parity: {violation}")
 
     # 47. Life Pulse proactive engagement producer <-> aggregator exhaustiveness guard
     life_pulse_py = read("Apps/MacApp/Context/life_pulse.py")
@@ -5396,6 +5637,10 @@ def main() -> int:
     ):
         for violation in _find_notification_focus_unguarded_violations(read(rel_chat_js), rel_chat_js):
             FAILURES.append(f"Notification focus entry guard: {violation}")
+
+    # 56. Apple *.xcstrings localization catalog integrity, English coverage & printf placeholder parity
+    for violation in _find_apple_xcstrings_violations(ROOT):
+        FAILURES.append(f"Apple xcstrings parity: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

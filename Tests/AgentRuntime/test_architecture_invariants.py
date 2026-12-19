@@ -681,6 +681,50 @@ public actor NativeRelayHost {
         self.assertEqual(len(v_lim), 1, v_lim)
         self.assertIn("MAX_REQUEST_BODY_BYTES", v_lim[0])
 
+        # Positive control: 4-way host + iOS + Android client RelayTransport parity
+        base_ios_client = """
+public struct RelayTransport {
+    public static let maxRequestBodyBytes = 8 * 1024 * 1024
+    public static let maxAttachmentRequestBodyBytes = 50 * 1024 * 1024
+    static func limit(path: String) -> Int {
+        path == "/momo/v1/conversation/attachments" ? maxAttachmentRequestBodyBytes : maxRequestBodyBytes
+    }
+}
+"""
+        base_android_client = """
+object RelayTransport {
+    private const val MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+    private const val MAX_ATTACHMENT_REQUEST_BODY_BYTES = 50 * 1024 * 1024
+    fun limit(path: String) = if (path == "/momo/v1/conversation/attachments") MAX_ATTACHMENT_REQUEST_BODY_BYTES else MAX_REQUEST_BODY_BYTES
+}
+"""
+        self.assertEqual(
+            INV._find_relay_host_parity_violations(
+                base_py,
+                base_swift,
+                swift_client_relay=base_ios_client,
+                android_client_relay=base_android_client,
+            ),
+            [],
+        )
+
+        # Mutation 4: iOS client attachment ceiling drifts below 50 MiB
+        bad_ios_client = base_ios_client.replace("50 * 1024 * 1024", "8 * 1024 * 1024")
+        v_ios = INV._find_relay_host_parity_violations(base_py, base_swift, swift_client_relay=bad_ios_client)
+        self.assertEqual(len(v_ios), 1, v_ios)
+        self.assertIn("RelayTransport.swift", v_ios[0])
+
+        # Mutation 5 (PR #317 shape): Android RelayTransport omits 50 MiB attachment ceiling
+        bad_android_client = """
+object RelayTransport {
+    private const val MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+}
+"""
+        v_and = INV._find_relay_host_parity_violations(base_py, base_swift, android_client_relay=bad_android_client)
+        self.assertEqual(len(v_and), 2, v_and)
+        self.assertIn("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "\n".join(v_and))
+        self.assertIn("/momo/v1/conversation/attachments", "\n".join(v_and))
+
     def test_life_pulse_engagement_exhaustiveness_guard_is_falsifiable(self) -> None:
         compliant = """
 def compute_proactive_engagement_records(data_dir):
@@ -1139,7 +1183,7 @@ final class PhoneRemoteAgent {
                 || self.hasPendingDiagnosticsUpload
         }, deliver: { [weak self] in
             guard let self else { throw CancellationError() }
-            await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)
+            await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: !self.active)
         })
 
     func flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: Bool = false) async {
@@ -1161,7 +1205,7 @@ final class PhoneRemoteAgent {
     }
 }
 """
-        # Positive control 1: explicit allowBackgroundDelivery: true + matching wasOffline clause
+        # Positive control 1: dynamic allowBackgroundDelivery: !self.active + matching wasOffline clause
         self.assertEqual(INV._find_phone_background_delivery_violations(base), [])
 
         # Positive control 2: leavingForeground delegates directly to contextDelivery.needsDelivery
@@ -1173,7 +1217,7 @@ final class PhoneRemoteAgent {
 
         # Mutation 1 (PR #407 B1a): helper called from deliver checks connectionManager.state == .ready without background path
         mut_dead_ready = base.replace(
-            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)",
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: !self.active)",
             "await self.flushPendingDiagnosticsUploadIfNeeded()",
         ).replace(
             "let allowed = allowBackgroundDelivery\n"
@@ -1188,7 +1232,7 @@ final class PhoneRemoteAgent {
 
         # Mutation 2: helper supports allowBackgroundDelivery = false, but deliver omits the argument
         mut_default_false = base.replace(
-            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)",
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: !self.active)",
             "await self.flushPendingDiagnosticsUploadIfNeeded()",
         )
         v_default = INV._find_phone_background_delivery_violations(mut_default_false)
@@ -1206,12 +1250,21 @@ final class PhoneRemoteAgent {
 
         # Mutation 4: direct foreground-only guard inside `deliver` closure
         mut_direct_deliver = base.replace(
-            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)",
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: !self.active)",
             "guard self.connectionManager.state == .ready else { return }",
         )
         v_direct = INV._find_phone_background_delivery_violations(mut_direct_deliver)
         self.assertEqual(len(v_direct), 1, v_direct)
         self.assertIn("contextDelivery.deliver", v_direct[0])
+
+        # Mutation 5 (PR #407 second-order B1): hardcoded `allowBackgroundDelivery: true` bypasses foreground readiness
+        mut_hardcoded_true = base.replace(
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: !self.active)",
+            "await self.flushPendingDiagnosticsUploadIfNeeded(allowBackgroundDelivery: true)",
+        )
+        v_true = INV._find_phone_background_delivery_violations(mut_hardcoded_true)
+        self.assertEqual(len(v_true), 1, v_true)
+        self.assertIn("hardcoded `true`", v_true[0])
 
     def test_transient_transport_error_misuse_guard_is_falsifiable(self) -> None:
         # Positive controls: proper predicate access + comment/string ignored
@@ -1357,6 +1410,140 @@ fun format(status: Int, code: String?): String = when (status) {
         violations = INV._find_notification_focus_unguarded_violations(bad_js, "chat.js")
         self.assertEqual(len(violations), 1, violations)
         self.assertIn("showMessage(target.messageID, true)", violations[0])
+
+    def test_android_webview_escaping_and_teardown_guards_are_falsifiable(self) -> None:
+        good_markdown_js = "const opts = { ALLOWED_URI_REGEXP: /^(?:https?:|momoagent:\\/\\/(?:source|memory)\\/)/i };"
+        with tempfile.TemporaryDirectory() as tmp:
+            java_root = Path(tmp) / "app/src/main/java/com/momoagent/android/ui"
+            java_root.mkdir(parents=True)
+            good_kt = """
+fun render(web: WebView, payload: String) {
+    web.addJavascriptInterface(Bridge(), "AndroidDoc")
+    val quoted = JSONObject.quote(payload)
+        .replace("\\u2028", "\\\\u2028")
+        .replace("\\u2029", "\\\\u2029")
+    web.evaluateJavascript("window.MoMoMarkdownDocument.render(JSON.parse($quoted))", null)
+    web.removeJavascriptInterface("AndroidDoc")
+    web.stopLoading()
+    web.destroy()
+}
+"""
+            (java_root / "GoodWebView.kt").write_text(good_kt, encoding="utf-8")
+            helper_kt = """
+internal fun jsonArgument(payload: String): String {
+    val quoted = JSONObject.quote(payload)
+        .replace("\\u2028", "\\\\u2028")
+        .replace("\\u2029", "\\\\u2029")
+    return "JSON.parse($quoted)"
+}
+
+fun renderViaHelper(web: WebView, payload: String) {
+    web.evaluateJavascript("window.MoMoChat.render(${jsonArgument(payload)})", null)
+}
+"""
+            (java_root / "HelperWebView.kt").write_text(helper_kt, encoding="utf-8")
+            self.assertEqual(
+                INV._find_android_webview_violations(Path(tmp) / "app/src/main/java", good_markdown_js),
+                [],
+            )
+
+            # Mutation 1 (PR #317 AttachmentViewer shape): raw $payload interpolation + missing bridge teardown
+            bad_kt = """
+fun render(web: WebView, payload: String) {
+    web.addJavascriptInterface(Bridge(), "AndroidStory")
+    web.evaluateJavascript("window.MoMoMarkdownDocument.render($payload)", null)
+    web.destroy()
+}
+"""
+            (java_root / "BadWebView.kt").write_text(bad_kt, encoding="utf-8")
+            violations = INV._find_android_webview_violations(Path(tmp) / "app/src/main/java", good_markdown_js)
+            joined = "\n".join(violations)
+            self.assertIn('removeJavascriptInterface("AndroidStory")', joined)
+            self.assertIn("stopLoading()", joined)
+            self.assertIn("JSON.parse(JSONObject.quote(...))", joined)
+
+            # Mutation 2: helper omits \u2028/\u2029 escaping -> must still fail
+            (java_root / "BadWebView.kt").unlink()
+            unsafe_helper_kt = """
+internal fun rawQuote(payload: String): String = "JSON.parse(${JSONObject.quote(payload)})"
+fun renderViaUnsafe(web: WebView, payload: String) {
+    web.evaluateJavascript("window.MoMoChat.render(${rawQuote(payload)})", null)
+}
+"""
+            (java_root / "UnsafeHelperWebView.kt").write_text(unsafe_helper_kt, encoding="utf-8")
+            v_helper = INV._find_android_webview_violations(Path(tmp) / "app/src/main/java", good_markdown_js)
+            self.assertEqual(len(v_helper), 1, v_helper)
+            self.assertIn("UnsafeHelperWebView.kt", v_helper[0])
+
+    def test_apple_xcstrings_guard_is_falsifiable(self) -> None:
+        self.assertEqual(INV._find_apple_xcstrings_violations(ROOT), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cat = root / "Packages/MoMoAgentKit/Resources/Localizable.xcstrings"
+            cat.parent.mkdir(parents=True)
+
+            good = """{
+  "sourceLanguage": "zh-Hans",
+  "strings": {
+    "共 %lld 篇": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld notes" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "%lld 件" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "%lld개" } }
+      }
+    },
+    "items.count": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 项" } },
+        "en": {
+          "variations": {
+            "plural": {
+              "zero": { "stringUnit": { "state": "translated", "value": "No items" } },
+              "one": { "stringUnit": { "state": "translated", "value": "%lld item" } },
+              "other": { "stringUnit": { "state": "translated", "value": "%lld items" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
+            cat.write_text(good, encoding="utf-8")
+            self.assertEqual(INV._find_apple_xcstrings_violations(root), [])
+
+            # Mutation 1: missing 'en', empty value, and printf specifier mismatch
+            bad = """{
+  "sourceLanguage": "zh-Hans",
+  "strings": {
+    "缺失英文": {
+      "localizations": {
+        "ja": { "stringUnit": { "state": "translated", "value": "日本語のみ" } }
+      }
+    },
+    "空翻译": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "" } }
+      }
+    },
+    "共 %lld 篇": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ notes" } }
+      }
+    }
+  }
+}"""
+            cat.write_text(bad, encoding="utf-8")
+            violations = INV._find_apple_xcstrings_violations(root)
+            joined = "\n".join(violations)
+            self.assertIn("missing 'en' localization", joined)
+            self.assertIn("empty stringUnit value", joined)
+            self.assertIn("printf placeholder mismatch", joined)
+
+            # Mutation 2: invalid JSON
+            cat.write_text("{not-json", encoding="utf-8")
+            v_json = INV._find_apple_xcstrings_violations(root)
+            self.assertEqual(len(v_json), 1, v_json)
+            self.assertIn("invalid JSON", v_json[0])
 
 
 if __name__ == "__main__":
