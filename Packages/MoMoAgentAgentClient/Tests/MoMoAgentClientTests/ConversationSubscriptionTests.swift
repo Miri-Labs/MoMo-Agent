@@ -709,6 +709,135 @@ import XCTest
         XCTAssertTrue(store.messages.contains { $0.id == target && $0.content == "same-cursor tail reply" })
     }
 
+    func testNotificationCatchUpAutoRetriesAfterTransientHTTP503WithoutWaitingForHeartbeat() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+
+        await wire.appendMessage("reply after transient 503", broadcast: false)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.rejectNextSnapshot(status: 503)
+
+        var reportedFailures: [Error] = []
+        store.onNotificationCatchUpLinkFailure = { reportedFailures.append($0) }
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target && $0.content == "reply after transient 503" })
+        XCTAssertEqual(reportedFailures.count, 1, "Transient HTTP 503 on notification snapshot must notify supervisor")
+    }
+
+    func testNotificationCatchUpAutoRetriesAfterTransientSocketFailureWithoutHeartbeat() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("reply after transient socket blip", broadcast: false)
+        let rawTarget = await wire.lastMessageID()
+        let target = try XCTUnwrap(rawTarget)
+        await wire.failNextSnapshot(with: .networkConnectionLost)
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target) { outcomes.append($0) }
+        try await eventually { await wire.snapshots == 2 }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(outcomes.isEmpty, "Initial transient failure should not settle immediately before bounded retry")
+
+        // Without any external heartbeat or manual retryPendingNotificationCatchUp(), bounded retry must self-heal.
+        try await eventually { outcomes == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target && $0.content == "reply after transient socket blip" })
+    }
+
+    func testNotificationSupersedePreservesPostRecoverySnapshotWhileSupersedingPreRecoverySnapshot() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        await wire.appendMessage("post-recovery reply")
+        let rawTarget1 = await wire.lastMessageID()
+        let target1 = try XCTUnwrap(rawTarget1)
+        await wire.holdSnapshots([2])
+
+        // Transport recovery happened BEFORE snapshot #2 started: recovery confirmation must NOT abort it.
+        store.noteTransportRecovery()
+        var outcomes1: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target1) { outcomes1.append($0) }
+        try await eventually { await wire.snapshots == 2 }
+        store.retryPendingNotificationCatchUp(queueIfInFlight: true, supersedeInFlight: true)
+        try await Task.sleep(for: .milliseconds(30))
+        let snapshotsWhileHeld = await wire.snapshots
+        XCTAssertEqual(snapshotsWhileHeld, 2, "Healthy post-recovery snapshot must not be cancelled and duplicated when SSE/capabilities confirms first")
+        await wire.holdSnapshots([])
+        try await eventually { outcomes1 == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target1 })
+
+        // Now start snapshot #3, then perform a NEW transport recovery (e.g. silent-socket rotation):
+        // recovery confirmation MUST immediately supersede the pre-recovery hung snapshot #3.
+        await wire.appendMessage("after silent socket rotation")
+        let rawTarget2 = await wire.lastMessageID()
+        let target2 = try XCTUnwrap(rawTarget2)
+        await wire.holdSnapshots([3])
+        var outcomes2: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationCatchUp(throughMessageID: target2) { outcomes2.append($0) }
+        try await eventually { await wire.snapshots == 3 }
+        store.noteTransportRecovery()
+        store.retryPendingNotificationCatchUp(queueIfInFlight: true, supersedeInFlight: true)
+        try await eventually { outcomes2 == [.satisfied] }
+        XCTAssertTrue(store.messages.contains { $0.id == target2 })
+        let finalSnapshots = await wire.snapshots
+        XCTAssertEqual(finalSnapshots, 4)
+        await wire.holdSnapshots([])
+    }
+
+    func testMarkCurrentSubscriptionStalePreservesFreshPostRecoverySSEAndReplacesStalePreRecoverySSE() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+
+        // Calling markCurrentSubscriptionStale before store.foreground() must NOT kill the brand-new SSE #1.
+        store.markCurrentSubscriptionStale()
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+        await store.retryConnection(ifNeeded: true)
+        try await Task.sleep(for: .milliseconds(30))
+        let subsAfterFresh = await wire.subscriptions.count
+        let detachedAfterFresh = await wire.detached
+        XCTAssertEqual(subsAfterFresh, 1, "Fresh post-recovery SSE #1 that already received ready must not be killed by retryConnection(ifNeeded: true)")
+        XCTAssertEqual(detachedAfterFresh, 0)
+
+        // Marking an ALREADY-connected old SSE stale (e.g. kept alive across backgrounding or Mac runtimeEpoch change)
+        // MUST replace it on retryConnection(ifNeeded: true).
+        store.markCurrentSubscriptionStale()
+        await store.retryConnection(ifNeeded: true)
+        try await eventually {
+            let subs = await wire.subscriptions.count
+            let detached = await wire.detached
+            return subs == 2 && detached >= 1
+        }
+    }
+
+    func testNotificationSnapshotCatchUpFetchesRunsForNonFinalNotificationEvenWithoutUnsettledLocalRuns() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.appendMessage("cached")
+        try await store.refreshInboxInBackground()
+        let root = await wire.root
+        await wire.pushRun(["run_id": "failed-bg-run", "session_id": root, "status": "failed", "error": "tool failed", "execution_generation": 1])
+        await wire.pushRun(["run_id": "control-bg-run", "session_id": root, "status": "waiting_for_input", "execution_generation": 1, "pending_controls": [["prompt_id": "p1", "kind": "approval", "title": "Allow?"]]])
+        let snapshotsBefore = await wire.snapshots
+
+        var outcomes: [RemoteTaskStore.NotificationCatchUpOutcome] = []
+        store.requestNotificationSnapshotCatchUp { outcomes.append($0) }
+        try await eventually { outcomes == [.satisfied] }
+        let snapshotsAfter = await wire.snapshots
+        XCTAssertEqual(snapshotsAfter, snapshotsBefore + 1, "Non-final notification catch-up must fetch /conversation/snapshot even when local store has no unsettled runs")
+        XCTAssertTrue(store.sharedRuns.contains { $0.runID == "failed-bg-run" && $0.status == "failed" })
+        XCTAssertTrue(store.sharedRuns.contains { $0.runID == "control-bg-run" && $0.status == "waiting_for_input" })
+    }
+
     func testBackgroundInboxRefreshFailureDoesNotBackOffForegroundConnection() async throws {
         let (wire, store, _, _) = try fixture()
         await wire.appendMessage("cached")
@@ -1601,6 +1730,8 @@ private actor LiveWire: AgentTransport {
     func failNextInboxRead(with code: URLError.Code) { inboxReadFailure = code }
     private var snapshotFailure: URLError.Code?
     func failNextSnapshot(with code: URLError.Code) { snapshotFailure = code }
+    private var snapshotStatusFailure: Int?
+    func rejectNextSnapshot(status: Int) { snapshotStatusFailure = status }
     var linkDown = false
     var badSubscriptionContentType = false
     private var delayResponses = false
@@ -1679,6 +1810,7 @@ private actor LiveWire: AgentTransport {
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
             if let code = snapshotFailure { snapshotFailure = nil; throw URLError(code) }
+            if let status = snapshotStatusFailure { snapshotStatusFailure = nil; return try json(["error": "temporary"], status: status) }
             let number = snapshots
             let continuation = request.url?.query == "runs_before=2"
             let tail = continuation ? [] : Array(messages.suffix(50))

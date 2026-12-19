@@ -1337,6 +1337,27 @@ fun format(status: Int, code: String?): String = when (status) {
         v_kt = INV._find_unscoped_access_denied_violations(bad_kotlin, "Bad.kt")
         self.assertEqual(len(v_kt), 1, v_kt)
 
+    def test_notification_focus_unguarded_guard_is_falsifiable(self) -> None:
+        good_js = """
+        function focusNotification(target) {
+          if (!target || target.requestID === focusedRequest) return;
+          openingChat = false;
+          if (showMessage(target.messageID, true)) focusedRequest = target.requestID;
+        }
+        """
+        self.assertEqual(INV._find_notification_focus_unguarded_violations(good_js, "chat.js"), [])
+
+        bad_js = """
+        function focusNotification(target) {
+          if (!target || target.requestID === focusedRequest) return;
+          openingChat = false;
+          if (showMessage(target.messageID)) focusedRequest = target.requestID;
+        }
+        """
+        violations = INV._find_notification_focus_unguarded_violations(bad_js, "chat.js")
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn("showMessage(target.messageID, true)", violations[0])
+
 
 if __name__ == "__main__":
     unittest.main()

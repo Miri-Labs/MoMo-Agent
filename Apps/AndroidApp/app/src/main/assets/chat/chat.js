@@ -1434,7 +1434,7 @@
   function focusNotification(target) {
     if (!target || target.requestID === focusedRequest) return;
     openingChat = false;
-    if (showMessage(target.messageID)) focusedRequest = target.requestID;
+    if (showMessage(target.messageID, true)) focusedRequest = target.requestID;
   }
   function openChat() {
     // A tab return (or a recreated WebView with a session bookmark) resumes

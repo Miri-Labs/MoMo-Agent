@@ -90,7 +90,6 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var hasCompletedInitialColdAncillary = false
     @ObservationIgnored var isChatTabPreferredForColdStart = false
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
-    @ObservationIgnored private var requiresForceStreamResync = false
     @ObservationIgnored private var notificationOpeningUntil: ContinuousClock.Instant?
     @ObservationIgnored private var needsRelayForegroundReset = false
     @ObservationIgnored private var notificationSilentSocketWatchdog: Task<Void, Never>?
@@ -109,6 +108,9 @@ final class PhoneRemoteAgent {
         },
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
         onRestored: { [weak self] in self?.startConnectedServices() },
+        onProbeConfirmed: { [weak self] in
+            self?.store?.retryPendingNotificationCatchUp(queueIfInFlight: false)
+        },
         onPathUpdate: { [weak self] path in
             await self?.handleNetworkPathUpdate(path)
         },
@@ -460,20 +462,22 @@ final class PhoneRemoteAgent {
             // A single data request or passive liveness check can run against the live session before waking the tunnel.
             if trigger != .requestFailure && trigger != .liveness {
                 let shouldBreakDERP = trigger == .longForeground || trigger == .manual
-                if shouldBreakDERP {
-                    requiresForceStreamResync = true
-                }
-                await tailnet.ensureForegroundReady(
+                let armedFreshBreakDERP = await tailnet.ensureForegroundReady(
                     peer: connection.baseURL.host,
                     breakDERP: trigger == .longForeground || trigger == .manual,
                     forceWake: trigger == .manual
                 )
+                if shouldBreakDERP && armedFreshBreakDERP {
+                    store.markCurrentSubscriptionStale()
+                    store.noteTransportRecovery()
+                }
             }
             try Task.checkCancellation()
         } else if connection.network == "relay" {
             if (trigger == .longForeground && needsRelayForegroundReset) || trigger == .manual {
                 needsRelayForegroundReset = false
-                requiresForceStreamResync = true
+                store.markCurrentSubscriptionStale()
+                store.noteTransportRecovery()
                 await relayTransport?.resetConnection()
                 try Task.checkCancellation()
             }
@@ -502,7 +506,8 @@ final class PhoneRemoteAgent {
             } else if connection.network == "relay", !Task.isCancelled,
                       AgentTransportFailure.isSocketOrLinkFailure(effectiveError) {
                 needsRelayForegroundReset = false
-                requiresForceStreamResync = true
+                store.markCurrentSubscriptionStale()
+                store.noteTransportRecovery()
                 await relayTransport?.resetConnection()
             }
             if !Task.isCancelled,
@@ -528,7 +533,7 @@ final class PhoneRemoteAgent {
         guard let meta else { return }
         connectionManager.recordHostStall(meta.lastStall)
         if connectionManager.recordRuntimeEpoch(meta.runtimeEpoch) {
-            requiresForceStreamResync = true
+            store?.markCurrentSubscriptionStale()
             tailnet.diagnostics.recordLink("recovery", "runtime-epoch-changed", details: connectionManager.traceIDs)
         }
         let reported = meta.directEndpoints ?? []
@@ -604,7 +609,8 @@ final class PhoneRemoteAgent {
         routeCatalog?.resetSilentBackoff()
         let routeChanged = tailnet.handleNetworkPathUpdate(path)
         if routeChanged {
-            requiresForceStreamResync = true
+            store?.markCurrentSubscriptionStale()
+            store?.noteTransportRecovery()
             needsRelayForegroundReset = false
             if let relay = relayTransport {
                 await relay.handleNetworkPathChange(shouldReset: true)
@@ -613,7 +619,8 @@ final class PhoneRemoteAgent {
     }
 
     private func handleSilentSocketDetected() async {
-        requiresForceStreamResync = true
+        store?.markCurrentSubscriptionStale()
+        store?.noteTransportRecovery()
         tailnet.diagnostics.recordLink("recovery", "silent-socket-detected", details: connectionManager.traceIDs)
         if connection?.network == "tailscale" {
             await tailnet.rotatePoolsForSilentSocket(peer: connection?.baseURL.host)
@@ -1117,11 +1124,9 @@ final class PhoneRemoteAgent {
 
     private func refreshChatContent() {
         contentRefresh?.cancel()
-        let forceResync = requiresForceStreamResync
-        requiresForceStreamResync = false
         contentRefresh = Task { [weak store] in
             guard let store, !Task.isCancelled else { return }
-            await store.retryConnection(ifNeeded: !forceResync)
+            await store.retryConnection(ifNeeded: true)
         }
     }
 
@@ -1216,9 +1221,11 @@ final class PhoneRemoteAgent {
         switch connection.network {
         case "tailscale":
             if tailnet.node != nil {
-                requiresForceStreamResync = true
+                store?.markCurrentSubscriptionStale()
             }
-            tailnet.prepareForNotificationWake(peer: connection.baseURL.host)
+            if tailnet.prepareForNotificationWake(peer: connection.baseURL.host) {
+                store?.noteTransportRecovery()
+            }
         case "relay":
             if !needsRelayForegroundReset {
                 relayTransport?.prewarm()
@@ -1233,20 +1240,26 @@ final class PhoneRemoteAgent {
     func resetStaleRelayForNotificationOpenIfNeeded() async {
         guard needsStaleRelayResetForNotificationOpen, let relay = relayTransport else { return }
         needsRelayForegroundReset = false
-        requiresForceStreamResync = true
+        store?.markCurrentSubscriptionStale()
+        store?.noteTransportRecovery()
         await relay.resetConnection()
         relay.prewarm()
     }
 
-    /// Detects a silently dead foreground `.ready` socket when a tapped notification's snapshot
-    /// gets zero response within 2.5s, triggering `PhoneMacConnectionManager`'s fresh-probe check.
+    /// Detects a silently dead foreground `.ready` socket (or a warm non-`breakDERP` `.foreground`
+    /// probe that raced ahead of `didReceive`) when a tapped notification's snapshot gets zero
+    /// response within 2.5s, triggering `PhoneMacConnectionManager`'s fresh-probe check.
     func armNotificationSilentSocketWatchdog() {
         notificationSilentSocketWatchdog?.cancel()
         notificationSilentSocketWatchdog = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(2_500)) } catch { return }
             guard let self, !Task.isCancelled else { return }
             self.notificationSilentSocketWatchdog = nil
-            guard self.active, self.connectionManager.state == .ready,
+            let canDetectSilentSocket = self.connectionManager.state == .ready
+                || (self.connectionManager.state == .checking
+                    && self.connectionManager.lastTrigger == .foreground
+                    && (self.connection?.network != "tailscale" || self.tailnet.state == "Running"))
+            guard self.active, canDetectSilentSocket,
                   self.store?.hasActiveNotificationCatchUp == true else { return }
             self.connectionManager.reportUnansweredRequest()
         }
@@ -1321,8 +1334,9 @@ final class PhoneRemoteAgent {
         ancillaryStarted = false
         if store?.isObserving == true {
             // `PhoneReplyContinuation` or `contextDelivery` kept the previous observation alive
-            // across backgrounding; force SSE resync once foreground reachability is confirmed.
-            requiresForceStreamResync = true
+            // across backgrounding; mark that pre-sleep stream stale so it resyncs once foreground
+            // reachability is confirmed (unless it already reconnected and received a fresh `ready`).
+            store?.markCurrentSubscriptionStale()
         }
         replyContinuation.foreground()
         connectionManager.foreground()

@@ -312,13 +312,29 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var catchingUpInbox: Task<Bool, Never>?
     @ObservationIgnored private var catchingUpInboxID: UUID?
     @ObservationIgnored private var catchingUpNotificationInbox: Task<Bool, Never>?
+    private enum PendingNotificationTarget: Equatable {
+        case message(String)
+        case latestSnapshot
+    }
     @ObservationIgnored private var catchingUpNotificationInboxID: UUID?
-    @ObservationIgnored private var pendingNotificationMessageID: String?
+    @ObservationIgnored private var pendingNotificationTarget: PendingNotificationTarget?
     @ObservationIgnored private var pendingNotificationSettled: ((NotificationCatchUpOutcome) -> Void)?
     @ObservationIgnored private var notificationCatchUp: Task<Void, Never>?
     @ObservationIgnored private var notificationCatchUpID: UUID?
+    @ObservationIgnored private var notificationRetryTimer: Task<Void, Never>?
+    @ObservationIgnored private var notificationRetryAttempt = 0
+    @ObservationIgnored private static let notificationRetryDelays: [Duration] = [
+        .milliseconds(600), .milliseconds(1_500), .seconds(3), .seconds(6)
+    ]
     @ObservationIgnored private var retryNotificationAfterRead = false
     @ObservationIgnored private var inNotificationSnapshotConfirmation = false
+    @ObservationIgnored private var transportRecoveryGeneration: UInt64 = 0
+    @ObservationIgnored private var activeNotificationCatchUpGeneration: UInt64 = 0
+    @ObservationIgnored private var subscriptionReadyEpoch: UInt64 = 0
+    @ObservationIgnored private var staleSubscriptionEpoch: UInt64?
+    public var hasPendingNotificationCatchUp: Bool {
+        pendingNotificationTarget != nil
+    }
     public var hasActiveNotificationCatchUp: Bool {
         notificationCatchUp != nil || catchingUpNotificationInbox != nil || loadingOlderMessagesForNotification
     }
@@ -1526,18 +1542,23 @@ public final class RemoteTaskStore {
 
     private func settlePendingNotification(_ outcome: NotificationCatchUpOutcome) {
         let callback = pendingNotificationSettled
-        pendingNotificationMessageID = nil
+        pendingNotificationTarget = nil
         pendingNotificationSettled = nil
         retryNotificationAfterRead = false
+        notificationRetryTimer?.cancel()
+        notificationRetryTimer = nil
+        notificationRetryAttempt = 0
         callback?(outcome)
     }
 
     private func clearPendingNotificationIfSatisfied() {
-        guard let id = pendingNotificationMessageID, notificationMessageIsReady(id) else { return }
+        guard case .message(let id) = pendingNotificationTarget, notificationMessageIsReady(id) else { return }
         settlePendingNotification(.satisfied)
     }
 
     private func cancelActiveNotificationCatchUpWork() {
+        notificationRetryTimer?.cancel()
+        notificationRetryTimer = nil
         notificationCatchUp?.cancel()
         notificationCatchUp = nil
         notificationCatchUpID = nil
@@ -1556,19 +1577,65 @@ public final class RemoteTaskStore {
         retryNotificationAfterRead = false
     }
 
+    private func schedulePendingNotificationRetry(generation: UUID, target: PendingNotificationTarget) {
+        guard notificationRetryTimer == nil,
+              notificationRetryAttempt < Self.notificationRetryDelays.count,
+              canContactServer, !serverIsThrottling else { return }
+        let delay = Self.notificationRetryDelays[notificationRetryAttempt]
+        notificationRetryAttempt += 1
+        notificationRetryTimer = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !Task.isCancelled, self.lifetime == generation,
+                  self.pendingNotificationTarget == target else { return }
+            self.notificationRetryTimer = nil
+            self.retryPendingNotificationCatchUp(queueIfInFlight: false)
+        }
+    }
+
+    /// Advances the transport recovery generation when a transport reset, silent-socket rotation,
+    /// or route switch occurs so `supersedeInFlight: true` only cancels snapshots started before
+    /// that recovery instead of aborting a healthy post-recovery snapshot mid-flight.
+    public func noteTransportRecovery() {
+        transportRecoveryGeneration &+= 1
+    }
+
+    /// Marks any currently active SSE subscription as predating a transport/server boundary so
+    /// `retryConnection(ifNeeded: true)` replaces it once reachability is confirmed, while leaving
+    /// a brand-new post-recovery stream that already received `ready` untouched.
+    public func markCurrentSubscriptionStale() {
+        guard subscription != nil || observing != nil else { return }
+        staleSubscriptionEpoch = subscriptionReadyEpoch
+    }
+
     /// Keeps the latest tap pending across a failed read, suspension, or same-Mac route change.
     public func requestNotificationCatchUp(
         throughMessageID id: String,
         onSettled: ((NotificationCatchUpOutcome) -> Void)? = nil
     ) {
-        if pendingNotificationMessageID != id {
+        let target = PendingNotificationTarget.message(id)
+        if pendingNotificationTarget != target {
             cancelActiveNotificationCatchUpWork()
-            pendingNotificationMessageID = id
+            pendingNotificationTarget = target
             pendingNotificationSettled = onSettled
+            notificationRetryAttempt = 0
         } else {
             if let onSettled { pendingNotificationSettled = onSettled }
+            notificationRetryAttempt = 0
             if notificationCatchUp != nil { return }
         }
+        retryPendingNotificationCatchUp(queueIfInFlight: false)
+    }
+
+    /// Fetches an authoritative `/conversation/snapshot` on the `.notification` lane for non-`final`
+    /// push taps (`failed` / `needs_input`) so updated run states and pending controls always sync
+    /// with bounded timeout, link-failure escalation, and automatic retry.
+    public func requestNotificationSnapshotCatchUp(
+        onSettled: ((NotificationCatchUpOutcome) -> Void)? = nil
+    ) {
+        cancelActiveNotificationCatchUpWork()
+        pendingNotificationTarget = .latestSnapshot
+        pendingNotificationSettled = onSettled
+        notificationRetryAttempt = 0
         retryPendingNotificationCatchUp(queueIfInFlight: false)
     }
 
@@ -1579,15 +1646,19 @@ public final class RemoteTaskStore {
         queueIfInFlight: Bool = true,
         supersedeInFlight: Bool = false
     ) {
-        guard let id = pendingNotificationMessageID else { return }
-        if notificationMessageIsReady(id) {
+        guard let target = pendingNotificationTarget else { return }
+        if case .message(let id) = target, notificationMessageIsReady(id) {
             cancelActiveNotificationCatchUpWork()
             settlePendingNotification(.satisfied)
             return
         }
         guard canContactServer, !serverIsThrottling else { return }
+        notificationRetryTimer?.cancel()
+        notificationRetryTimer = nil
         if hasActiveNotificationCatchUp {
-            if supersedeInFlight, !inNotificationSnapshotConfirmation {
+            let catchUpPredatesRecovery = transportRecoveryGeneration == 0
+                || activeNotificationCatchUpGeneration < transportRecoveryGeneration
+            if supersedeInFlight, !inNotificationSnapshotConfirmation, catchUpPredatesRecovery {
                 cancelActiveNotificationCatchUpWork()
             } else {
                 if queueIfInFlight { retryNotificationAfterRead = true }
@@ -1597,6 +1668,7 @@ public final class RemoteTaskStore {
         let generation = lifetime
         let taskID = UUID()
         notificationCatchUpID = taskID
+        activeNotificationCatchUpGeneration = transportRecoveryGeneration
         notificationCatchUp = Task { [weak self] in
             defer {
                 if let self, self.lifetime == generation, self.notificationCatchUpID == taskID {
@@ -1608,18 +1680,25 @@ public final class RemoteTaskStore {
             repeat {
                 retryNotificationAfterRead = false
                 let outcome: NotificationCatchUpOutcome
-                if notificationMessageIsReady(id) {
-                    outcome = .satisfied
-                } else {
-                    outcome = await performNotificationCatchUp(throughMessageID: id)
+                switch target {
+                case .message(let id):
+                    if notificationMessageIsReady(id) {
+                        outcome = .satisfied
+                    } else {
+                        outcome = await performNotificationCatchUp(throughMessageID: id)
+                    }
+                case .latestSnapshot:
+                    outcome = await readInbox(lane: .notification) ? .satisfied : .needsRetry
                 }
-                guard !Task.isCancelled, lifetime == generation, pendingNotificationMessageID == id else { return }
+                guard !Task.isCancelled, lifetime == generation, pendingNotificationTarget == target else { return }
                 switch outcome {
                 case .satisfied, .exhausted:
                     settlePendingNotification(outcome)
                     return
                 case .needsRetry:
-                    break
+                    if !retryNotificationAfterRead {
+                        schedulePendingNotificationRetry(generation: generation, target: target)
+                    }
                 }
             } while retryNotificationAfterRead && canContactServer && !serverIsThrottling
         }
@@ -1686,7 +1765,7 @@ public final class RemoteTaskStore {
         if snapshot.messages.data.contains(where: { !knownIDs.contains($0.id) }) {
             return true
         }
-        if let targetID = pendingNotificationMessageID,
+        if case .message(let targetID) = pendingNotificationTarget,
            !notificationMessageIsReady(targetID),
            snapshot.messages.data.contains(where: { $0.id == targetID }) {
             return true
@@ -1786,8 +1865,15 @@ public final class RemoteTaskStore {
             } catch {
                 // Best effort: keep cached rows and let the existing connection/replay logic recover.
                 if error is StoreError { failures[.synchronization] = connectionErrorDescription(error) }
+                let isTransientNotificationFailure: Bool = {
+                    if case AgentClientError.http(let status, _, _, let retryAfter) = error {
+                        return retryAfter == nil && [408, 500, 502, 503, 504].contains(status)
+                    }
+                    if case AgentClientError.invalidResponse = error { return true }
+                    return AgentTransportFailure.isSocketOrLinkFailure(error)
+                }()
                 if lane == .notification, !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
-                   AgentTransportFailure.isSocketOrLinkFailure(error) {
+                   isTransientNotificationFailure {
                     onNotificationCatchUpLinkFailure?(error)
                 }
                 return false
@@ -1831,11 +1917,13 @@ public final class RemoteTaskStore {
         absorbedInitialStreamSocketFailure = false
         confirmedInCurrentForeground = false
         subscription?.stop(); subscription = nil
+        staleSubscriptionEpoch = nil
         loadingOlderMessages?.cancel(); loadingOlderMessages = nil
         loadingOlderMessagesID = nil
         loadingOlderMessagesForNotification = false
         catchingUpInbox?.cancel(); catchingUpInbox = nil; catchingUpInboxID = nil
         catchingUpNotificationInbox?.cancel(); catchingUpNotificationInbox = nil; catchingUpNotificationInboxID = nil
+        notificationRetryTimer?.cancel(); notificationRetryTimer = nil
         notificationCatchUp?.cancel(); notificationCatchUp = nil; notificationCatchUpID = nil
         retryNotificationAfterRead = false
         snapshotRunHistory?.cancel(); snapshotRunHistory = nil
@@ -1864,8 +1952,10 @@ public final class RemoteTaskStore {
     public func rebindConnection(_ updated: AgentConnection, client updatedClient: AgentClient) throws {
         guard connection.hasSameIdentity(as: updated) else { throw StoreError.invalidJournal }
         let wasObserving = observing != nil
-        let hadActiveNotificationCatchUp = notificationCatchUp != nil || catchingUpNotificationInbox != nil
+        let hadActiveNotificationCatchUp = notificationCatchUp != nil || catchingUpNotificationInbox != nil || notificationRetryTimer != nil
         stopActiveNetworkTasks(cancelInFlightPost: true)
+        noteTransportRecovery()
+        notificationRetryAttempt = 0
         connection = updated
         client = updatedClient
         cachedCapabilities = nil
@@ -1891,8 +1981,9 @@ public final class RemoteTaskStore {
     /// ensuring no detached `.utility` write from this instance can ever overwrite the new store.
     public func retire() {
         background()
-        pendingNotificationMessageID = nil
+        pendingNotificationTarget = nil
         pendingNotificationSettled = nil
+        notificationRetryAttempt = 0
         journalWriter.invalidate()
         draftWriter.invalidate()
         outboxWriter.invalidate()
@@ -1907,12 +1998,15 @@ public final class RemoteTaskStore {
 
     public func retryConnection(ifNeeded: Bool = false) async {
         guard canContactServer, !serverIsThrottling else { return }
+        let subscriptionIsStale = staleSubscriptionEpoch.map { subscriptionReadyEpoch <= $0 } ?? false
         // Path changes can arrive during the handshake or while the peer is sending.
-        if ifNeeded, connectionState != .unavailable, let subscription, subscription.isRunning, !subscription.isBackingOff {
+        if ifNeeded, !subscriptionIsStale, connectionState != .unavailable,
+           let subscription, subscription.isRunning, !subscription.isBackingOff {
             nextConnectionAttempt = nil
             await refresh()
             return
         }
+        staleSubscriptionEpoch = nil
         subscription?.stop(); subscription = nil
         if connectionState == .unavailable { connectionState = .retrying }
         startConversationSubscription()
@@ -3247,7 +3341,8 @@ public final class RemoteTaskStore {
         markConnectionReady()
         failures[.synchronization] = nil
         if olderMessagesError != nil { olderMessagesError = nil }
-        if pendingNotificationMessageID != nil, notificationCatchUp == nil {
+        if pendingNotificationTarget != nil, notificationCatchUp == nil {
+            notificationRetryAttempt = 0
             retryPendingNotificationCatchUp(queueIfInFlight: false)
         }
     }
@@ -3441,6 +3536,10 @@ public final class RemoteTaskStore {
     private func applyConversationEvent(_ value: ConversationEvent) throws {
         guard value.conversationID == conversation?.conversationID else { throw StoreError.invalidResponse }
         if value.kind == "ready" {
+            subscriptionReadyEpoch &+= 1
+            if let staleEpoch = staleSubscriptionEpoch, subscriptionReadyEpoch > staleEpoch {
+                staleSubscriptionEpoch = nil
+            }
             replayHead = value.headCursor
             initialMessagesSynced = (eventCursor ?? 0) >= (value.headCursor ?? 0)
             liveConnectionConfirmed()
