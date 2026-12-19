@@ -240,6 +240,10 @@ final class MemoryOverviewModelTests: XCTestCase {
             trip.activeDays,
             [false, false, false, false, true, false, false, false, false, false, false, false, true, false]
         )
+
+        // Future milestone 2027-02-05 in proj-hot must never leak into chip dateBadge.
+        let projectsCard = snapshot.categories.first { $0.kind == .projects }
+        XCTAssertEqual(projectsCard?.chips.first(where: { $0.id == "proj-hot" })?.dateBadge, "2026-12-19")
     }
 
     func testRecencyThreadsEmptyWhenNoRecentActivityExists() {
@@ -303,5 +307,140 @@ final class MemoryOverviewModelTests: XCTestCase {
         XCTAssertEqual(snapshot.recencyThreads.map(\.id), ["stamp-1"])
         XCTAssertEqual(snapshot.recencyThreads[0].daysSinceLastActive, 2)
         XCTAssertTrue(snapshot.recencyThreads[0].activeDays[11])
+    }
+
+    func testFutureAndInvalidDatesDoNotPolluteDateBadgeOrFallbackRanking() throws {
+        let ref = makeDate(2026, 12, 19)
+        let memories = [
+            makeMemory(
+                id: "proj-future-milestone",
+                text: """
+                # 远期规划项目
+                - 2026-10-10 启动调研，计划 2027-02-05 交付，无效日期 2026-02-31 忽略。
+                """,
+                kind: "project",
+                path: "projects/future-plan.md"
+            ),
+            makeMemory(
+                id: "proj-more-recent",
+                text: """
+                # 近期推进项目
+                - 2026-11-20 完成复盘。
+                """,
+                kind: "project",
+                path: "projects/recent-work.md"
+            ),
+            makeMemory(
+                id: "proj-only-future-invalid",
+                text: """
+                # 纯未来与非法日期笔记
+                - 预计 2027-06-01 发布，或 2026-04-31 试跑。
+                """,
+                kind: "project",
+                path: "projects/only-future.md"
+            ),
+        ]
+
+        let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
+        let projectsCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .projects })
+
+        // Outside the 14-day window, fallback ranking must sort by valid past/today latestISODate:
+        // proj-more-recent (2026-11-20) > proj-future-milestone (2026-10-10) > proj-only-future-invalid (none).
+        XCTAssertEqual(
+            projectsCard.chips.map(\.id),
+            ["proj-more-recent", "proj-future-milestone", "proj-only-future-invalid"]
+        )
+        XCTAssertEqual(projectsCard.chips[0].dateBadge, "2026-11-20")
+        XCTAssertEqual(projectsCard.chips[1].dateBadge, "2026-10-10")
+        XCTAssertNil(projectsCard.chips[2].dateBadge)
+    }
+
+    func testPathQualifiedBrokenJournalLinkDoesNotFallbackToOtherFolderBasename() {
+        let ref = makeDate(2026, 12, 19)
+        let memories = [
+            makeMemory(
+                id: "topic-overview",
+                text: "# 专题总览\n- 未在近期活跃的专题文件。",
+                kind: "topic",
+                path: "topics/overview.md"
+            ),
+            makeMemory(
+                id: "life-unique",
+                text: "# 独特生活条目\n- 没有日期，但被日志用裸文件名反链。",
+                kind: "note",
+                path: "life/unique-note.md"
+            ),
+            makeMemory(
+                id: "journal-1218",
+                text: "# 2026-12-18 · 日志\n- 引用已归档的 [[projects/archived/overview.md]] 和裸链 [[unique-note]]。",
+                kind: "journal",
+                path: "journal/2026-12/2026-12-18.md"
+            ),
+        ]
+
+        let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
+        // Broken path-qualified link projects/archived/overview.md must NOT light up topics/overview.md,
+        // while path-less basename link [[unique-note]] still resolves to life/unique-note.md.
+        XCTAssertEqual(snapshot.recencyThreads.map(\.id), ["life-unique"])
+        XCTAssertTrue(snapshot.recencyThreads[0].activeDays[12])
+    }
+
+    func testConciseChipLabelHandlesParenthesesAndEnglishVisualWidth() {
+        XCTAssertEqual(
+            MemoryOverviewSnapshot.conciseChipLabel(
+                from: "Deep Interview v2（GPT-Live 1.2 + GPT-6 Sol 双脑架构）实测与工程落地",
+                categoryKind: .projects
+            ),
+            "Deep Interview v2"
+        )
+        XCTAssertEqual(
+            MemoryOverviewSnapshot.conciseChipLabel(
+                from: "Deep Interview Architecture Design Guidelines",
+                categoryKind: .projects
+            ),
+            "Deep Interview…"
+        )
+        XCTAssertEqual(
+            MemoryOverviewSnapshot.conciseChipLabel(
+                from: "日记法与访谈模式发布",
+                categoryKind: .topics
+            ),
+            "日记法与访谈模式发布"
+        )
+        XCTAssertEqual(
+            MemoryOverviewSnapshot.conciseChipLabel(
+                from: "AI访谈与用研平台 · 产研总览",
+                categoryKind: .projects
+            ),
+            "AI访谈与用研平台"
+        )
+    }
+
+    func testReferenceDateRolloverUpdates14DayWindowAndDaysSinceLastActive() {
+        let memories = [
+            makeMemory(
+                id: "proj-rollover",
+                text: "# 跨零点测试项目\n## 2026-12-19\n- 完成当日校验。",
+                kind: "project",
+                path: "projects/rollover.md"
+            )
+        ]
+
+        let dec19 = MemoryOverviewSnapshot.build(
+            from: memories,
+            referenceDate: makeDate(2026, 12, 19),
+            calendar: shanghaiCalendar
+        )
+        XCTAssertEqual(dec19.recencyThreads.first?.daysSinceLastActive, 0)
+        XCTAssertEqual(dec19.recencyThreads.first?.activeDays.last, true)
+
+        let dec20 = MemoryOverviewSnapshot.build(
+            from: memories,
+            referenceDate: makeDate(2026, 12, 20),
+            calendar: shanghaiCalendar
+        )
+        XCTAssertEqual(dec20.recencyThreads.first?.daysSinceLastActive, 1)
+        XCTAssertEqual(dec20.recencyThreads.first?.activeDays[12], true)
+        XCTAssertEqual(dec20.recencyThreads.first?.activeDays[13], false)
     }
 }

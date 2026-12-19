@@ -7,6 +7,7 @@ final class RemoteMemoryProjection {
     struct Input: Equatable, Sendable {
         let memories: [ContextMemory]
         let query: String
+        let referenceDay: Date
     }
 
     private(set) var tree: MemoryVaultTree = .empty
@@ -23,14 +24,18 @@ final class RemoteMemoryProjection {
         isLoading = true
         defer { if generation == owner { isLoading = false } }
         let sameMemories = loadedInput?.memories == input.memories
+        let sameReferenceDay = loadedInput?.referenceDay == input.referenceDay
         let cachedTree = sameMemories ? tree : nil
-        let cachedOverview = sameMemories ? overview : nil
+        let cachedOverview = (sameMemories && sameReferenceDay) ? overview : nil
         // Sorting, overview aggregation, and searching can parse every notebook; never do this in View.body.
         let worker = Task.detached(priority: .userInitiated) { () -> (MemoryVaultTree, MemoryVaultTree, MemoryOverviewSnapshot)? in
             guard !Task.isCancelled else { return nil }
             let tree = cachedTree ?? MemoryVaultTree.build(from: input.memories)
             guard !Task.isCancelled else { return nil }
-            let overview = cachedOverview ?? MemoryOverviewSnapshot.build(from: input.memories)
+            let overview = cachedOverview ?? MemoryOverviewSnapshot.build(
+                from: input.memories,
+                referenceDate: input.referenceDay
+            )
             guard !Task.isCancelled else { return nil }
             let visible = tree.filtered(matching: input.query)
             return Task.isCancelled ? nil : (tree, visible, overview)
@@ -90,6 +95,14 @@ private struct MemoryV2Palette {
 
     var dotEmpty: Color {
         dark ? Self.rgb(0x2A2A2D) : Self.rgb(0xE7E6E2)
+    }
+
+    var searchSurface: Color {
+        dark ? Self.rgb(0x1E1E21) : Self.rgb(0xECEBE7)
+    }
+
+    var searchBorder: Color {
+        dark ? Color.white.opacity(0.085) : Color.black.opacity(0.055)
     }
 
     private static func rgb(_ value: UInt32) -> Color {
@@ -244,7 +257,10 @@ struct RemoteMemoryView: View {
     @State private var selectedChip: ChipSelection? = nil
     @State private var projection = RemoteMemoryProjection()
     @State private var learnedPreferencesActiveCount: Int? = nil
+    @State private var referenceDay: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+    @FocusState private var searchFieldFocused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var vaultTree: MemoryVaultTree {
@@ -359,7 +375,21 @@ struct RemoteMemoryView: View {
         }
     }
 
-    private func categoryDisplayUnit(for kind: MemoryOverviewSnapshot.CategoryCard.Kind) -> String {
+    private func refreshReferenceDayIfNeeded() {
+        let today = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+        if referenceDay != today {
+            referenceDay = today
+        }
+    }
+
+    private func categoryDisplayUnit(for kind: MemoryOverviewSnapshot.CategoryCard.Kind, count: Int) -> String {
+        if count == 1 {
+            switch kind {
+            case .people: return String(localized: "memory.unit.person.singular", defaultValue: "位")
+            case .core: return String(localized: "memory.unit.item.singular", defaultValue: "条")
+            default: return String(localized: "memory.unit.note.singular", defaultValue: "篇")
+            }
+        }
         switch kind {
         case .people: return String(localized: "位")
         case .core: return String(localized: "条")
@@ -412,6 +442,10 @@ struct RemoteMemoryView: View {
 
         ScrollView {
             LazyVStack(alignment: .leading, spacing: visibleTree.isEmpty ? 16 : 12) {
+                if !vaultTree.isEmpty || !searchQuery.isEmpty {
+                    memorySearchBar(colors: colors, v2: v2)
+                }
+
                 if sync.hasLegacyChanges {
                     Text("旧版待同步修改已保留，请核对当前记忆后重新修改。")
                         .phoneText(.metadata)
@@ -501,9 +535,9 @@ struct RemoteMemoryView: View {
                     }
 
                     ForEach(displayedRootFolders) { rootFolder in
-                        let showHeader = !showsSingleFlatCoreOnly
+                        let showHeader = !showsSingleFlatCoreOnly && activeFilteredFolder == nil
                         let expanded = !showHeader || isFolderExpanded(rootFolder.id)
-                        let childRows = expanded ? flattenedSubtreeRows(under: rootFolder, baseDepth: showHeader ? 1 : 0) : []
+                        let childRows = expanded ? flattenedSubtreeRows(under: rootFolder, baseDepth: (showHeader || activeFilteredFolder != nil) ? 1 : 0) : []
                         let showLearnedHere = taskStore != nil && showsLearnedPreferencesRow && rootFolder.id == "core"
 
                         VStack(alignment: .leading, spacing: 0) {
@@ -584,11 +618,6 @@ struct RemoteMemoryView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(v2.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .searchable(
-            text: $searchQuery,
-            placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: "搜索笔记、项目、人物…"
-        )
         .toolbar {
             if !showsSingleFlatCoreOnly && !vaultTree.allFolderIDs.isEmpty && trimmedQuery.isEmpty && activeFilteredFolder == nil {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -616,8 +645,16 @@ struct RemoteMemoryView: View {
             guard allowsAutoRefresh() else { return }
             await sync.refreshMemories(minimumInterval: 10)
         }
-        .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery)) {
-            await projection.update(.init(memories: sync.memories, query: trimmedQuery))
+        .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay)) {
+            await projection.update(.init(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            refreshReferenceDayIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                refreshReferenceDayIfNeeded()
+            }
         }
         .onChange(of: projection.tree) { _, updatedTree in
             if let selectedCategoryID,
@@ -638,13 +675,77 @@ struct RemoteMemoryView: View {
     }
 
     @ViewBuilder
+    private func memorySearchBar(
+        colors: MemoryNotebookPalette,
+        v2: MemoryV2Palette
+    ) -> some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(colors.secondaryInk.opacity(0.85))
+                    .accessibilityHidden(true)
+
+                TextField(
+                    "",
+                    text: $searchQuery,
+                    prompt: Text("搜索笔记、项目、人物…")
+                        .foregroundStyle(colors.secondaryInk.opacity(0.78))
+                )
+                .font(.system(size: 14.5))
+                .foregroundStyle(colors.ink)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .submitLabel(.search)
+                .focused($searchFieldFocused)
+                .accessibilityIdentifier("remote.memorySearchField")
+
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(colors.secondaryInk.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                    .accessibilityIdentifier("remote.memorySearchClear")
+                }
+            }
+            .padding(.horizontal, 13)
+            .frame(height: 38)
+            .background(v2.searchSurface, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(v2.searchBorder, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+
+            if searchFieldFocused || !searchQuery.isEmpty {
+                Button("取消") {
+                    searchQuery = ""
+                    searchFieldFocused = false
+                }
+                .font(.system(size: 14.5, weight: .regular))
+                .foregroundStyle(v2.slateInk)
+                .buttonStyle(.plain)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: searchFieldFocused || !searchQuery.isEmpty)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("remote.memorySearchBar")
+    }
+
+    @ViewBuilder
     private func overviewCategoryCard(
         _ card: MemoryOverviewSnapshot.CategoryCard,
         colors: MemoryNotebookPalette,
         v2: MemoryV2Palette
     ) -> some View {
         let title = categoryDisplayTitle(for: card)
-        let unit = categoryDisplayUnit(for: card.kind)
+        let unit = categoryDisplayUnit(for: card.kind, count: card.totalCount)
         let symbol = categorySymbol(for: card.kind)
         let activeChip: MemoryOverviewSnapshot.CategoryCard.Chip? = {
             guard let selectedChip, selectedChip.categoryID == card.id else { return nil }
@@ -883,6 +984,7 @@ struct RemoteMemoryView: View {
         }
         .padding(.horizontal, 4)
         .padding(.bottom, 2)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote.memoryCategoryFilterBar")
     }
 

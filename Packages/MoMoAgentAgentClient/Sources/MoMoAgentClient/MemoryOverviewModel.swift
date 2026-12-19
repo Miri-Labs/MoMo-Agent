@@ -183,7 +183,12 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         for memory in active {
             let rootSegment = rootFolderSegment(for: memory)
             let kind = rootSegment.map(categoryKind(forRootSegment:))
-            let summary = summarize(memory: memory, categoryKind: kind)
+            let summary = summarize(
+                memory: memory,
+                categoryKind: kind,
+                endDay: endDay,
+                calendar: calendar
+            )
             var slots = extractActivitySlots(
                 for: memory,
                 windowStartDay: windowStartDay,
@@ -232,13 +237,12 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     targetID = direct
                 } else if let directNoExt = byPathWithoutExt[noExt] {
                     targetID = directNoExt
+                } else if !noExt.contains("/"),
+                          let resolved = byUniqueBasename[noExt],
+                          let uniqueID = resolved {
+                    targetID = uniqueID
                 } else {
-                    let base = (noExt as NSString).lastPathComponent
-                    if let resolved = byUniqueBasename[base], let uniqueID = resolved {
-                        targetID = uniqueID
-                    } else {
-                        targetID = nil
-                    }
+                    targetID = nil
                 }
                 if let targetID, targetID != id {
                     analyzedByID[targetID]?.activeSlots.insert(slot)
@@ -512,10 +516,14 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
     }
 
     private static func extractISODates(in text: String, calendar: Calendar) -> [Date] {
+        extractValidatedISODates(in: text, calendar: calendar).map(\.date)
+    }
+
+    private static func extractValidatedISODates(in text: String, calendar: Calendar) -> [(date: Date, iso: String)] {
         guard let regex = isoDateRegex, !text.isEmpty else { return [] }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        var results: [Date] = []
+        var results: [(date: Date, iso: String)] = []
         results.reserveCapacity(matches.count)
         for match in matches {
             guard match.numberOfRanges == 4,
@@ -529,16 +537,32 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             if let date = calendar.date(from: comps) {
                 let verified = calendar.dateComponents([.year, .month, .day], from: date)
                 if verified.year == y && verified.month == m && verified.day == d {
-                    results.append(calendar.startOfDay(for: date))
+                    results.append((calendar.startOfDay(for: date), ns.substring(with: match.range)))
                 }
             }
         }
         return results
     }
 
+    private static func extractPastOrTodayISOStrings(
+        in text: String,
+        endDay: Date,
+        calendar: Calendar
+    ) -> [String] {
+        extractValidatedISODates(in: text, calendar: calendar)
+            .filter { $0.date <= endDay }
+            .map(\.iso)
+    }
+
+    private static func formatISODate(_ date: Date, calendar: Calendar) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        guard let y = comps.year, let m = comps.month, let d = comps.day else { return "" }
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
     private static func parseFlexibleDate(_ raw: String, endDay: Date, calendar: Calendar) -> Date? {
         if let exact = extractISODates(in: raw, calendar: calendar).first {
-            return exact
+            return exact <= endDay ? exact : nil
         }
         let parts = raw.split(separator: "/")
         guard parts.count >= 2,
@@ -620,13 +644,16 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
 
     private static func summarize(
         memory: ContextMemory,
-        categoryKind: CategoryCard.Kind?
+        categoryKind: CategoryCard.Kind?,
+        endDay: Date,
+        calendar: Calendar
     ) -> SummarizedMemory {
         let trimmed = memory.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let isNotebook = ["briefing", "project", "journal", "person", "topic", "note"].contains(memory.kind)
             || (memory.path?.lowercased().hasSuffix(".md") == true)
 
         var dateBadge: String? = nil
+        var parsedBadgeISO: String? = nil
         var working = trimmed
 
         if let regex = stampRegex,
@@ -635,14 +662,24 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
            let dRange = Range(m.range(at: 1), in: working) {
             let rem = String(working[fullRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !rem.isEmpty {
-                dateBadge = String(working[dRange])
+                let candidate = String(working[dRange])
+                if let validDay = parseFlexibleDate(candidate, endDay: endDay, calendar: calendar) {
+                    dateBadge = candidate
+                    parsedBadgeISO = formatISODate(validDay, calendar: calendar)
+                }
                 working = rem
             }
         }
 
-        let allISOStrings = extractISODateStrings(in: working)
-        let pathISOStrings = memory.path.map(extractISODateStrings(in:)) ?? []
-        let latestISO = (allISOStrings + pathISOStrings).max() ?? ""
+        let allISOStrings = extractPastOrTodayISOStrings(in: working, endDay: endDay, calendar: calendar)
+        let pathISOStrings = memory.path.map {
+            extractPastOrTodayISOStrings(in: $0, endDay: endDay, calendar: calendar)
+        } ?? []
+        var candidateISOs = allISOStrings + pathISOStrings
+        if let parsedBadgeISO, !parsedBadgeISO.isEmpty {
+            candidateISOs.append(parsedBadgeISO)
+        }
+        let latestISO = candidateISOs.max() ?? ""
 
         let fullTitle: String
         let excerpt: String
@@ -676,7 +713,8 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             }
 
             var resolved = rawHeading ?? humanizedPath(memory.path) ?? memory.id
-            if dateBadge == nil, let headingISO = extractISODateStrings(in: resolved).first {
+            if dateBadge == nil,
+               let headingISO = extractPastOrTodayISOStrings(in: resolved, endDay: endDay, calendar: calendar).first {
                 dateBadge = headingISO
                 let stripped = resolved
                     .replacingOccurrences(of: headingISO, with: "")
@@ -697,7 +735,10 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                let tRange = Range(m.range(at: 1), in: working) {
                 fullTitle = cleanText(String(working[tRange]))
                 if dateBadge == nil, let dRange = Range(m.range(at: 2), in: working) {
-                    dateBadge = String(working[dRange])
+                    let candidate = String(working[dRange])
+                    if parseFlexibleDate(candidate, endDay: endDay, calendar: calendar) != nil {
+                        dateBadge = candidate
+                    }
                 }
                 excerpt = cleanText(String(working[fullRange.upperBound...]))
             } else {
@@ -743,32 +784,88 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             }
         }
 
-        if categoryKind == .people {
-            for open in ["（", "("] {
-                if let range = label.range(of: open) {
-                    let base = String(label[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if base.count >= 2 {
-                        label = base
-                        break
-                    }
+        for open in ["（", "("] {
+            if let range = label.range(of: open) {
+                let base = String(label[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let isMeaningfulPrefix = categoryKind == .people
+                    ? base.count >= 2
+                    : visualWidth(of: base) >= 4
+                if isMeaningfulPrefix {
+                    label = base
+                    break
                 }
             }
         }
 
-        let maxChars = 14
-        if label.count > maxChars {
-            let idx = label.index(label.startIndex, offsetBy: maxChars - 1)
-            label = String(label[..<idx]).trimmingCharacters(in: .whitespaces) + "…"
+        let maxVisualWidth = 22
+        guard visualWidth(of: label) > maxVisualWidth else {
+            return label
         }
-        return label
+
+        let budget = maxVisualWidth - 1
+        var usedWidth = 0
+        var keptChars: [Character] = []
+        var firstDropped: Character?
+
+        for ch in label {
+            let w = characterVisualWidth(ch)
+            if usedWidth + w > budget {
+                firstDropped = ch
+                break
+            }
+            keptChars.append(ch)
+            usedWidth += w
+        }
+
+        // Avoid slicing an English/ASCII word mid-word when a clean word boundary keeps enough context.
+        if let lastKept = keptChars.last,
+           let nextDropped = firstDropped,
+           isASCIIWordCharacter(lastKept),
+           isASCIIWordCharacter(nextDropped),
+           let lastSpaceIndex = keptChars.lastIndex(where: { $0.isWhitespace }) {
+            let candidatePrefix = Array(keptChars[..<lastSpaceIndex])
+            let candidateString = String(candidatePrefix).trimmingCharacters(in: .whitespacesAndNewlines)
+            if visualWidth(of: candidateString) >= maxVisualWidth / 2 {
+                keptChars = Array(candidateString)
+            }
+        }
+
+        let trailingTrim = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "-–—·•,，、/:："))
+        let prefix = String(keptChars).trimmingCharacters(in: trailingTrim)
+        return (prefix.isEmpty ? String(keptChars) : prefix) + "…"
     }
 
-    private static func extractISODateStrings(in text: String) -> [String] {
-        guard let regex = isoDateRegex, !text.isEmpty else { return [] }
-        let ns = text as NSString
-        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map {
-            ns.substring(with: $0.range)
+    private static func visualWidth(of text: String) -> Int {
+        text.reduce(0) { $0 + characterVisualWidth($1) }
+    }
+
+    private static func characterVisualWidth(_ character: Character) -> Int {
+        for scalar in character.unicodeScalars {
+            let v = scalar.value
+            if (0x1100...0x115F).contains(v)
+                || (0x2E80...0x303E).contains(v)
+                || (0x3040...0x33FF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+                || (0x4E00...0x9FFF).contains(v)
+                || (0xA000...0xA4CF).contains(v)
+                || (0xAC00...0xD7A3).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0xFE10...0xFE6F).contains(v)
+                || (0xFF00...0xFF60).contains(v)
+                || (0xFFE0...0xFFE6).contains(v)
+                || v >= 0x1F300 {
+                return 2
+            }
         }
+        return 1
+    }
+
+    private static func isASCIIWordCharacter(_ character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else {
+            return false
+        }
+        return CharacterSet.alphanumerics.contains(scalar) && scalar.isASCII
     }
 
     private static func humanizedPath(_ rawPath: String?) -> String? {
