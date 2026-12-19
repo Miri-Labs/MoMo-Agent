@@ -1,4 +1,5 @@
 """MoMo source replica and delivery checkpoints. Legacy fact tables are retained, inactive."""
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 import datetime as _dt
 import hashlib
@@ -15,7 +16,7 @@ from transcript_speakers import classify_transcript_span
 DEFAULT_DAY_START_HOUR = 8
 _CACHE_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[tuple[str, int, int]] = set()
-_SOURCE_SKELETON_CACHE: dict[tuple, dict] = {}
+_SOURCE_SKELETON_CACHE: OrderedDict[tuple, tuple[str, float, dict]] = OrderedDict()
 _DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str], tuple[str, str | None, int | None, str]] = {}
 
 
@@ -558,17 +559,25 @@ class ContextStore:
             for batch_start in range(0, len(missing_ids), 400):
                 chunk_ids = missing_ids[batch_start:batch_start + 400]
                 placeholders = ",".join("?" for _ in chunk_ids)
-                for drow in self.db.execute(
-                    f"SELECT id, fingerprint, input, result FROM recording_summaries WHERE id IN ({placeholders})",
+                cursor = self.db.execute(
+                    f"""SELECT id, fingerprint, result,
+                               CASE WHEN result IS NOT NULL AND result != '' AND json_valid(input)
+                                    THEN json_extract(input, '$.library_id') END AS library_id,
+                               CASE WHEN result IS NOT NULL AND result != '' AND json_valid(input)
+                                    THEN json_extract(input, '$.window_id') END AS window_id
+                        FROM recording_summaries WHERE id IN ({placeholders})""",
                     chunk_ids,
-                ).fetchall():
+                )
+                for drow in cursor:
                     res = drow["result"]
                     lib, w_start = None, None
                     if res:
                         try:
-                            info = json.loads(drow["input"])
-                            lib = str(uuid.UUID(info["library_id"]))
-                            w_start = int(info["window_id"].rsplit("-", 1)[0])
+                            raw_lib = drow["library_id"]
+                            raw_win = drow["window_id"]
+                            if raw_lib and raw_win:
+                                lib = str(uuid.UUID(str(raw_lib)))
+                                w_start = int(str(raw_win).rsplit("-", 1)[0])
                         except Exception:
                             lib, w_start = None, None
                     fetched_entries[drow["id"]] = (drow["fingerprint"], lib, w_start, res or "")
@@ -579,6 +588,10 @@ class ContextStore:
                     for sid, entry in fetched_entries.items():
                         _DONE_SUMMARY_CACHE[(*db_id, sid)] = entry
             cached_entries.update(fetched_entries)
+            try:
+                self.db.execute("PRAGMA shrink_memory")
+            except sqlite3.Error:
+                pass
         done_by_fp, done_by_window = {}, {}
         for sid in done_ids:
             entry = cached_entries.get(sid)
@@ -658,52 +671,49 @@ class ContextStore:
             with _CACHE_LOCK:
                 for hrow in page_rows:
                     sid, rev = hrow["id"], hrow["revision"]
-                    # Text revision deliberately survives clock/owner enrichment. The
-                    # monotonic payload stamp also survives reopened store connections.
-                    cached = _SOURCE_SKELETON_CACHE.get((*db_id, sid, rev, hrow["updated"], day_start_hour, local_zone))
-                    if cached is not None:
-                        skeletons[(sid, rev)] = cached
+                    # Key per source so live recording updates overwrite in-place instead of leaking stale revisions.
+                    cache_key = (*db_id, sid, day_start_hour, local_zone)
+                    cached = _SOURCE_SKELETON_CACHE.get(cache_key)
+                    if cached is not None and cached[0] == rev and cached[1] == hrow["updated"]:
+                        _SOURCE_SKELETON_CACHE.move_to_end(cache_key)
+                        skeletons[(sid, rev)] = cached[2]
                     else:
                         missing_source_ids.append(sid)
         else:
             missing_source_ids = [hrow["id"] for hrow in page_rows]
 
-        loaded_payloads = {}
         if missing_source_ids:
-            placeholders = ",".join("?" for _ in missing_source_ids)
-            full_rows = {
-                r["id"]: r
-                for r in self.db.execute(
-                    f"SELECT id, revision, updated, LENGTH(text) AS total_characters, SUBSTR(text,1,256) AS preview, payload FROM sources WHERE id IN ({placeholders})",
-                    missing_source_ids,
-                ).fetchall()
-            }
             built = {}
+            # Stream one source payload at a time instead of loading all payloads into RAM simultaneously.
             for hrow in page_rows:
                 sid, rev = hrow["id"], hrow["revision"]
                 if (sid, rev) in skeletons:
                     continue
-                frow = full_rows.get(sid)
-                if frow is None or frow["revision"] != rev:
-                    frow = self.db.execute(
-                        "SELECT id, revision, updated, LENGTH(text) AS total_characters, SUBSTR(text,1,256) AS preview, payload FROM sources WHERE id=?",
-                        (sid,),
-                    ).fetchone()
+                frow = self.db.execute(
+                    "SELECT id, revision, updated, LENGTH(text) AS total_characters, SUBSTR(text,1,256) AS preview, payload FROM sources WHERE id=?",
+                    (sid,),
+                ).fetchone()
                 if frow is None:
                     continue
                 payload = json.loads(frow["payload"])
-                loaded_payloads[sid] = payload
                 skel = self._build_source_skeleton(sid, frow["total_characters"], frow["preview"], payload, day_start_hour)
+                del payload
                 skeletons[(sid, frow["revision"])] = skel
-                # Key the loaded payload, not the earlier header: a concurrent sync
-                # must never poison the cache with a different payload's stamp.
-                built[(sid, frow["revision"], frow["updated"])] = skel
+                # Record the loaded payload's revision/updated stamp rather than the earlier header.
+                built[sid] = (frow["revision"], frow["updated"], skel)
+                del frow
             if db_id is not None and built:
                 with _CACHE_LOCK:
-                    if len(_SOURCE_SKELETON_CACHE) >= 1_024:
-                        _SOURCE_SKELETON_CACHE.clear()
-                    for (sid, rev, updated), skel in built.items():
-                        _SOURCE_SKELETON_CACHE[(*db_id, sid, rev, updated, day_start_hour, local_zone)] = skel
+                    for sid, entry in built.items():
+                        cache_key = (*db_id, sid, day_start_hour, local_zone)
+                        _SOURCE_SKELETON_CACHE[cache_key] = entry
+                        _SOURCE_SKELETON_CACHE.move_to_end(cache_key)
+                    while len(_SOURCE_SKELETON_CACHE) > 1_024:
+                        _SOURCE_SKELETON_CACHE.popitem(last=False)
+            try:
+                self.db.execute("PRAGMA shrink_memory")
+            except sqlite3.Error:
+                pass
 
         done_by_fp, done_by_window, active_fps = self._load_summary_index()
         page_ids = [hrow["id"] for hrow in page_rows]
@@ -733,6 +743,7 @@ class ContextStore:
                 continue
             excluded = sid in excluded_ids
             library_id = skel["library_id"]
+            current_payload = None
             windows = []
             for w in skel["windows"]:
                 fp = w["fp"]
@@ -748,12 +759,10 @@ class ContextStore:
                         and library_id is not None
                     ):
                         import recording_summary
-                        payload = loaded_payloads.get(sid)
-                        if payload is None:
+                        if current_payload is None:
                             prow = self.db.execute("SELECT payload FROM sources WHERE id=?", (sid,)).fetchone()
-                            payload = json.loads(prow["payload"]) if prow else {}
-                            loaded_payloads[sid] = payload
-                        w_spans = (payload.get("spans") or [])[w["span_start_idx"]:w["span_end_idx"]]
+                            current_payload = json.loads(prow["payload"]) if prow else {}
+                        w_spans = (current_payload.get("spans") or [])[w["span_start_idx"]:w["span_end_idx"]]
                         w_text = "\n\n".join(s["text"] for s in w_spans)
                         tz_offset = int(_dt.datetime.fromtimestamp(w["recorded_at"]).astimezone().utcoffset().total_seconds())
                         win_key = f"{int(w['recorded_at'])}-{tz_offset}"

@@ -347,6 +347,8 @@ class BridgeStore:
                 run_id TEXT,
                 polled_at REAL
             );
+            CREATE INDEX IF NOT EXISTS triggers_unpolled_seq ON triggers(seq, kind, source_id)
+                WHERE polled_at IS NULL;
             CREATE TABLE IF NOT EXISTS chat_runs(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 run_id TEXT UNIQUE NOT NULL,

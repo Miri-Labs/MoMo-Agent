@@ -73,6 +73,9 @@ MAX_PROACTIVE_SESSION_TURNS = 24
 MAX_CONCURRENT_PROACTIVE_WORKERS = 3
 MAX_PROACTIVE_RETRIES = 3
 PROACTIVE_RETRY_BACKOFFS: tuple[float, ...] = (8.0, 25.0, 60.0)
+DEFAULT_WARM_CHAT_IDLE_SECONDS = 600.0
+DEFAULT_WARM_PROACTIVE_IDLE_SECONDS = 300.0
+WARM_CLIENT_REAP_INTERVAL_SECONDS = 15.0
 THREAD_WINDOW_MAX_CHUNKS = 4
 THREAD_WINDOW_MAX_CHARS = 2400
 _THREAD_ROTATION_SUFFIX_RE = re.compile(r":r\d+$")
@@ -209,6 +212,8 @@ class AgyGateway(SuperAgentGateway):
         self._chat_client: AgyAcpClient | None = None
         self._chat_client_guard = threading.Lock()
         self._chat_client_model: str = ""
+        self._chat_client_last_used_at: float = 0.0
+        self._warm_chat_idle_timeout: float | None = DEFAULT_WARM_CHAT_IDLE_SECONDS
         self._main_chat_session_id: str = ""
         self._main_chat_mode: str = "standard"
         self._main_mem_fingerprint: str = ""
@@ -228,6 +233,9 @@ class AgyGateway(SuperAgentGateway):
         self._proactive_client: AgyAcpClient | None = None
         self._proactive_client_guard = threading.Lock()
         self._proactive_client_model: str = ""
+        self._proactive_client_last_used_at: float = 0.0
+        self._warm_proactive_idle_timeout: float | None = DEFAULT_WARM_PROACTIVE_IDLE_SECONDS
+        self._last_warm_reap_at: float = 0.0
         self._proactive_session_id: str = ""
         self._proactive_turns_in_session: int = 0
         self._proactive_mem_fingerprint: str = ""
@@ -638,6 +646,7 @@ class AgyGateway(SuperAgentGateway):
         """Return `(client, freshly_started)` reusing one warm restricted ACP process for the Chat Router."""
         router_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self._chat_client_guard:
+            self._chat_client_last_used_at = time.monotonic()
             if self._chat_client is not None and self._chat_client.alive:
                 return self._chat_client, False
             if self._chat_client is not None:
@@ -649,6 +658,7 @@ class AgyGateway(SuperAgentGateway):
             client.start()
             self._chat_client = client
             self._chat_client_model = ""
+            self._chat_client_last_used_at = time.monotonic()
             return client, True
 
     def _reset_warm_chat_client(self, *, drop_session: bool = False) -> None:
@@ -666,6 +676,7 @@ class AgyGateway(SuperAgentGateway):
     def _ensure_warm_proactive_client(self, triage_dir: Path) -> tuple[AgyAcpClient, bool]:
         """Return `(client, freshly_started)` reusing one warm ACP process for the Proactive Orchestrator."""
         with self._proactive_client_guard:
+            self._proactive_client_last_used_at = time.monotonic()
             if self._proactive_client is not None and self._proactive_client.alive:
                 return self._proactive_client, False
             if self._proactive_client is not None:
@@ -675,6 +686,7 @@ class AgyGateway(SuperAgentGateway):
             client.start()
             self._proactive_client = client
             self._proactive_client_model = ""
+            self._proactive_client_last_used_at = time.monotonic()
             return client, True
 
     def _reset_warm_proactive_client(self, *, drop_session: bool = False) -> None:
@@ -688,6 +700,58 @@ class AgyGateway(SuperAgentGateway):
         if client is not None:
             with suppress(Exception):
                 client.close()
+
+    async def _reap_idle_warm_clients(self) -> int:
+        """Close idle warm Chat Router / Proactive Orchestrator ACP subprocesses while preserving session IDs."""
+        now = time.monotonic()
+        detached: list[AgyAcpClient] = []
+
+        chat_timeout = self._warm_chat_idle_timeout
+        if (
+            chat_timeout is not None
+            and chat_timeout > 0
+            and self._chat_client is not None
+            and not self._main_session_lock.locked()
+            and self._active_router_turn is None
+            and not any(not t.done() for t in self._chat_tasks)
+            and (now - self._chat_client_last_used_at) >= chat_timeout
+        ):
+            async with self._main_session_lock:
+                if (
+                    self._active_router_turn is None
+                    and not any(not t.done() for t in self._chat_tasks)
+                    and (time.monotonic() - self._chat_client_last_used_at) >= chat_timeout
+                ):
+                    with self._chat_client_guard:
+                        if self._chat_client is not None:
+                            detached.append(self._chat_client)
+                            self._chat_client = None
+                            self._chat_client_model = ""
+
+        pro_timeout = self._warm_proactive_idle_timeout
+        if (
+            pro_timeout is not None
+            and pro_timeout > 0
+            and self._proactive_client is not None
+            and not self._proactive_session_lock.locked()
+            and not any(not t.done() for t in self._proactive_tasks)
+            and (now - self._proactive_client_last_used_at) >= pro_timeout
+        ):
+            async with self._proactive_session_lock:
+                if (
+                    not any(not t.done() for t in self._proactive_tasks)
+                    and (time.monotonic() - self._proactive_client_last_used_at) >= pro_timeout
+                ):
+                    with self._proactive_client_guard:
+                        if self._proactive_client is not None:
+                            detached.append(self._proactive_client)
+                            self._proactive_client = None
+                            self._proactive_client_model = ""
+
+        for client in detached:
+            with suppress(Exception):
+                await asyncio.to_thread(client.close)
+        return len(detached)
 
     def _persist_chat_sessions_on_loop(self) -> None:
         """Persist main chat router session ID, prompt hash, turn count & unseen-seq watermark on the event loop."""
@@ -1990,6 +2054,11 @@ class AgyGateway(SuperAgentGateway):
                             log.exception("AGY failed scheduling proactive trigger seq=%s: %s", next_proactive.get("seq"), exc)
 
             if not did_work:
+                now_mono = time.monotonic()
+                if (now_mono - self._last_warm_reap_at) >= WARM_CLIENT_REAP_INTERVAL_SECONDS:
+                    self._last_warm_reap_at = now_mono
+                    with suppress(Exception):
+                        await self._reap_idle_warm_clients()
                 wait_timeout = 1.0
                 if earliest_retry is not None:
                     wait_timeout = max(0.05, min(1.0, earliest_retry - time.time()))
@@ -2405,6 +2474,7 @@ class AgyGateway(SuperAgentGateway):
                         self._finish_run_stream(run_id, "failed")
                     self.publish_live_state()
                 finally:
+                    self._chat_client_last_used_at = time.monotonic()
                     if self._active_router_turn is router_turn_ctx:
                         self._active_router_turn = None
         except asyncio.CancelledError:
@@ -3034,6 +3104,7 @@ class AgyGateway(SuperAgentGateway):
                     self._proactive_mem_fingerprint = mem_fp
                     self._proactive_mem_section_fps = dict(mem_parts.get("section_fps") or {})
         finally:
+            self._proactive_client_last_used_at = time.monotonic()
             self._active_stops.pop(trig_id, None)
             self._trigger_wakeup.set()
 

@@ -4582,6 +4582,168 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
 
+    def test_bridge_triggers_unpolled_queries_use_partial_index(self):
+        from superagent_gateway import BridgeStore
+
+        db_path = self.data / "superagent" / "bridge_index_check.sqlite"
+        bridge = BridgeStore(db_path)
+        try:
+            now = time.time()
+            for i in range(200):
+                bridge.db.execute(
+                    """INSERT INTO triggers(id,kind,thread_id,message_id,source_id,title,actor_id,actor_name,
+                                            addressed,human,observed,text,at_iso,run_id,polled_at)
+                       VALUES(?,?,?,?,?,?,?,?,1,1,0,?,?,?,?)""",
+                    (
+                        f"momo:polled-{i}",
+                        "transcripts" if i % 2 == 0 else "chat",
+                        f"thread-{i % 5}",
+                        f"msg-{i}",
+                        f"src-{i % 3}",
+                        "title",
+                        "user",
+                        "User",
+                        "x" * 2048,
+                        "2026-12-19T00:00:00Z",
+                        None,
+                        now - 60,
+                    ),
+                )
+            bridge.db.execute(
+                """INSERT INTO triggers(id,kind,thread_id,message_id,source_id,title,actor_id,actor_name,
+                                        addressed,human,observed,text,at_iso,run_id,polled_at)
+                   VALUES('momo:live-chat','chat','t1','m1',NULL,NULL,'user','User',1,1,0,'hi','2026-12-19T00:01:00Z','run-1',NULL)"""
+            )
+            bridge.db.commit()
+
+            queries = [
+                (
+                    "coalesce_unpolled_transcripts",
+                    "SELECT seq, thread_id, source_id, actor_id, title, text FROM triggers "
+                    "WHERE polled_at IS NULL AND kind='transcripts' AND source_id IS NOT NULL ORDER BY seq ASC",
+                ),
+                (
+                    "poll_chat",
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind='chat' ORDER BY seq ASC LIMIT 20",
+                ),
+                (
+                    "poll_proactive",
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind != 'chat' ORDER BY seq ASC LIMIT 20",
+                ),
+                (
+                    "min_unpolled_seq",
+                    "SELECT MIN(seq) FROM triggers WHERE polled_at IS NULL",
+                ),
+            ]
+            for label, sql in queries:
+                plan_rows = bridge.db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+                plan_text = " | ".join(str(r[3]) for r in plan_rows)
+                self.assertRegex(
+                    plan_text,
+                    r"USING (?:COVERING )?INDEX triggers_unpolled_seq",
+                    f"{label} did not use partial index triggers_unpolled_seq: {plan_text}",
+                )
+                self.assertNotIn(
+                    "USE TEMP B-TREE",
+                    plan_text,
+                    f"{label} unexpectedly created a temp B-tree: {plan_text}",
+                )
+        finally:
+            bridge.db.close()
+
+    def test_agy_acp_pool_evicts_idle_client_after_timeout(self):
+        spawned = []
+
+        class _FakeClient:
+            def __init__(self, cwd: Path):
+                self.cwd = cwd
+                self.alive = False
+                self.closed = False
+                self.sessions = 0
+                spawned.append(self)
+
+            def start(self):
+                self.alive = True
+
+            def new_session(self, **_kwargs):
+                self.sessions += 1
+                return f"sid-{self.sessions}"
+
+            def close_session(self, _sid, timeout=3.0):
+                pass
+
+            def close(self):
+                self.alive = False
+                self.closed = True
+
+        pool = AgyAcpPool(client_factory=_FakeClient, max_clients=1, idle_timeout=0.12)
+        try:
+            r1 = pool.run_ephemeral(lambda _c, sid: sid)
+            r2 = pool.run_ephemeral(lambda _c, sid: sid)
+            self.assertEqual((r1, r2), ("sid-1", "sid-2"))
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(spawned[0].alive)
+
+            deadline = time.monotonic() + 1.5
+            while spawned[0].alive and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertFalse(spawned[0].alive, "Idle pooled ACP client was not evicted after idle_timeout")
+            self.assertTrue(spawned[0].closed)
+
+            r3 = pool.run_ephemeral(lambda _c, sid: sid)
+            self.assertEqual(r3, "sid-1")
+            self.assertEqual(len(spawned), 2)
+            self.assertTrue(spawned[1].alive)
+        finally:
+            pool.close()
+
+    async def test_agy_gateway_reaps_idle_warm_clients_preserving_sessions_and_skipping_active(self):
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+        try:
+            chat_cli = Mock()
+            chat_cli.alive = True
+            pro_cli = Mock()
+            pro_cli.alive = True
+
+            gw._chat_client = chat_cli
+            gw._main_chat_session_id = "sess-chat-keep"
+            gw._chat_client_last_used_at = time.monotonic() - 100.0
+            gw._warm_chat_idle_timeout = 0.05
+
+            gw._proactive_client = pro_cli
+            gw._proactive_session_id = "sess-pro-keep"
+            gw._proactive_client_last_used_at = time.monotonic() - 100.0
+            gw._warm_proactive_idle_timeout = 0.05
+
+            # Positive control: while chat turn lock is held, chat client must NOT be evicted; idle proactive client IS evicted.
+            async with gw._main_session_lock:
+                reaped = await gw._reap_idle_warm_clients()
+                self.assertEqual(reaped, 1)
+                self.assertIs(gw._chat_client, chat_cli)
+                chat_cli.close.assert_not_called()
+                self.assertIsNone(gw._proactive_client)
+                pro_cli.close.assert_called_once()
+                self.assertEqual(gw._proactive_session_id, "sess-pro-keep")
+
+            # Once idle and unlocked, chat client IS evicted while preserving its persisted session ID for resume_session.
+            reaped2 = await gw._reap_idle_warm_clients()
+            self.assertEqual(reaped2, 1)
+            self.assertIsNone(gw._chat_client)
+            chat_cli.close.assert_called_once()
+            self.assertEqual(gw._main_chat_session_id, "sess-chat-keep")
+        finally:
+            gw._close_acp_resources()
+
 
 if __name__ == "__main__":
     unittest.main()
