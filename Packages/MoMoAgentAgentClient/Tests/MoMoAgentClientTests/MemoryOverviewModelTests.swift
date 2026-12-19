@@ -54,7 +54,6 @@ final class MemoryOverviewModelTests: XCTestCase {
         let snapshot = MemoryOverviewSnapshot.build(from: excluded, referenceDate: ref, calendar: shanghaiCalendar)
         XCTAssertEqual(snapshot.totalActiveCount, 0)
         XCTAssertTrue(snapshot.categories.isEmpty)
-        XCTAssertTrue(snapshot.recencyThreads.isEmpty)
     }
 
     func testSingleFlatCoreVaultOmitsOverviewCategories() {
@@ -66,9 +65,6 @@ final class MemoryOverviewModelTests: XCTestCase {
         let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
         XCTAssertEqual(snapshot.totalActiveCount, 2)
         XCTAssertTrue(snapshot.categories.isEmpty, "Flat legacy core-only vaults should stay uncluttered")
-        // Core item with real recent date still surfaces honestly in recency if dated.
-        XCTAssertEqual(snapshot.recencyThreads.map(\.id), ["c1"])
-        XCTAssertEqual(snapshot.recencyThreads.first?.daysSinceLastActive, 1)
     }
 
     func testCategoryCountsOrderingChipRankingAndConciseLabels() {
@@ -154,14 +150,12 @@ final class MemoryOverviewModelTests: XCTestCase {
         XCTAssertTrue(peopleCard.chips.map(\.label).contains("陈默"))
     }
 
-    func testRecency14DayDotMatrixCombinesTextDatesEvidenceAndJournalBacklinks() {
+    func testChipRankingCombinesTextDatesEvidenceAndJournalBacklinks() throws {
         let ref = makeDate(2026, 12, 19)
-        // Window of 14 days ending 2026-12-19:
-        // slot 0 = 2026-12-06 ... slot 10 = 2026-12-16, slot 11 = 2026-12-17, slot 12 = 2026-12-18, slot 13 = 2026-12-19
-        let evidenceDec10 = makeDate(2026, 12, 10, hour: 15).timeIntervalSince1970 // slot 4
+        let evidenceDec15 = makeDate(2026, 12, 15, hour: 15).timeIntervalSince1970
 
         let memories = [
-            // Active via markdown ISO dates (Dec 16, 17, 18, 19) + future date 2027-02-05 (ignored) + old date 2026-11-01 (ignored)
+            // Active via markdown ISO dates (Dec 16, 17, 18, 19) + future date 2027-02-05 (ignored)
             makeMemory(
                 id: "proj-hot",
                 text: """
@@ -169,17 +163,13 @@ final class MemoryOverviewModelTests: XCTestCase {
                 - 历史起点 2026-11-01，目标节点 2027-02-05。
                 ## 2026-12-16
                 - 对齐方案边界。
-                ## 2026-12-17
-                - 完成初版原型验证。
-                ## 2026-12-18
-                - 复核边界用例。
                 ## 2026-12-19
                 - 准备合入主线。
                 """,
                 kind: "project",
                 path: "projects/core-rnd.md"
             ),
-            // Active via evidence timestamp (Dec 10 -> slot 4) + journal backlink (Dec 18 -> slot 12)
+            // Active via evidence timestamp (Dec 15) + journal backlink (Dec 18)
             makeMemory(
                 id: "life-trip",
                 text: "# 跨年出行计划\n- 整理航班与酒店清单。",
@@ -190,71 +180,43 @@ final class MemoryOverviewModelTests: XCTestCase {
                         sourceId: "src-1",
                         sourceRevision: "1",
                         quote: "确认出行日期",
-                        recordedAt: evidenceDec10
+                        recordedAt: evidenceDec15
                     )
                 ]
             ),
-            // Undated note: must NOT appear in recencyThreads (never fabricate dots)
+            // Older life note (Dec 10)
             makeMemory(
-                id: "topic-undated",
-                text: "# 通用原则\n- 长期不变的参考笔记。",
-                kind: "topic",
-                path: "topics/principles.md"
+                id: "life-older",
+                text: "# 家居维护\n## 2026-12-10\n- 更换滤芯。",
+                kind: "note",
+                path: "life/home-care.md"
             ),
-            // Dated journal referencing life/year-end-trip.md on Dec 18 (slot 12)
+            // Undated life note: ranks behind dated peers without fabricating a dateBadge
+            makeMemory(
+                id: "life-undated",
+                text: "# 长期备忘\n- 长期不变的参考笔记。",
+                kind: "note",
+                path: "life/evergreen.md"
+            ),
+            // Dated journal referencing life/year-end-trip.md on Dec 18
             makeMemory(
                 id: "journal-1218",
                 text: "# 2026-12-18 · 晚间安排\n- 确认了 [[life/year-end-trip.md|跨年出行]] 细节。",
                 kind: "journal",
                 path: "journal/2026-12/2026-12-18.md"
             ),
-            // Out-of-window journal (Dec 1): must NOT light up any slot
-            makeMemory(
-                id: "journal-1201",
-                text: "# 2026-12-01 · 早期记录\n- 提及了 `topics/principles.md`。",
-                kind: "journal",
-                path: "journal/2026-12/2026-12-01.md"
-            ),
         ]
 
         let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
-        XCTAssertEqual(snapshot.activeDaysWindow, 14)
-        XCTAssertEqual(snapshot.recencyThreads.map(\.id), ["proj-hot", "life-trip"])
-
-        let hot = snapshot.recencyThreads[0]
-        XCTAssertEqual(hot.activeDays.count, 14)
-        XCTAssertEqual(hot.activeDayCount, 4)
-        XCTAssertEqual(hot.daysSinceLastActive, 0)
-        XCTAssertEqual(hot.accent, .slate)
-        XCTAssertEqual(
-            hot.activeDays,
-            [false, false, false, false, false, false, false, false, false, false, true, true, true, true]
-        )
-
-        let trip = snapshot.recencyThreads[1]
-        XCTAssertEqual(trip.activeDays.count, 14)
-        XCTAssertEqual(trip.activeDayCount, 2)
-        XCTAssertEqual(trip.daysSinceLastActive, 1)
-        XCTAssertEqual(trip.accent, .ink)
-        XCTAssertEqual(
-            trip.activeDays,
-            [false, false, false, false, true, false, false, false, false, false, false, false, true, false]
-        )
 
         // Future milestone 2027-02-05 in proj-hot must never leak into chip dateBadge.
-        let projectsCard = snapshot.categories.first { $0.kind == .projects }
-        XCTAssertEqual(projectsCard?.chips.first(where: { $0.id == "proj-hot" })?.dateBadge, "2026-12-19")
-    }
+        let projectsCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .projects })
+        XCTAssertEqual(projectsCard.chips.first(where: { $0.id == "proj-hot" })?.dateBadge, "2026-12-19")
 
-    func testRecencyThreadsEmptyWhenNoRecentActivityExists() {
-        let ref = makeDate(2026, 12, 19)
-        let memories = [
-            makeMemory(id: "old-1", text: "# 早期项目\n## 2026-10-01\n- 已归档。", kind: "project", path: "projects/old.md"),
-            makeMemory(id: "undated-1", text: "# 备忘\n- 无日期记录。", kind: "topic", path: "topics/memo.md"),
-        ]
-        let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
-        XCTAssertEqual(snapshot.categories.count, 2)
-        XCTAssertTrue(snapshot.recencyThreads.isEmpty, "Never fabricate 14-day dots when no memory has recent activity")
+        // Journal backlink (Dec 18) + evidence (Dec 15) ranks life-trip above Dec 10 and undated notes.
+        let lifeCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .life })
+        XCTAssertEqual(lifeCard.chips.map(\.id), ["life-trip", "life-older", "life-undated"])
+        XCTAssertNil(lifeCard.chips.first(where: { $0.id == "life-undated" })?.dateBadge)
     }
 
     func testConciseChipLabelTruncatesVeryLongUnseparatedTitle() {
@@ -286,27 +248,28 @@ final class MemoryOverviewModelTests: XCTestCase {
         XCTAssertEqual(snapshot.categories.map(\.totalCount), [1, 1])
     }
 
-    func testLeadingShortDateStampResolvesWithinRecentWindow() {
+    func testLeadingShortDateStampResolvesRelativeToReferenceDate() throws {
         let ref = makeDate(2026, 12, 19)
         let memories = [
             makeMemory(
-                id: "stamp-1",
-                text: "12/17 录音 0fcdf941-b14c-4087-ad0e-a3eab9495fe2 v12：讨论语音情绪门控与低延迟方案。",
-                kind: "topic",
-                path: "topics/voice-latency.md"
-            ),
-            makeMemory(
-                id: "stamp-2",
+                id: "stamp-last-year",
                 text: "12/25 录音 1fcdf941-b14c-4087-ad0e-a3eab9495fe2 v1：去年圣诞旧记录。",
                 kind: "topic",
                 path: "topics/last-year.md"
             ),
+            makeMemory(
+                id: "stamp-recent",
+                text: "12/17 录音 0fcdf941-b14c-4087-ad0e-a3eab9495fe2 v12：讨论语音情绪门控与低延迟方案。",
+                kind: "topic",
+                path: "topics/voice-latency.md"
+            ),
         ]
         let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
-        // Dec 17 is 2 days before Dec 19 -> slot 11 lit; Dec 25 resolves to 2025-12-25 (outside 14-day window).
-        XCTAssertEqual(snapshot.recencyThreads.map(\.id), ["stamp-1"])
-        XCTAssertEqual(snapshot.recencyThreads[0].daysSinceLastActive, 2)
-        XCTAssertTrue(snapshot.recencyThreads[0].activeDays[11])
+        let topicsCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .topics })
+        // 12/17 resolves to 2026-12-17 while 12/25 resolves to 2025-12-25 (past-only), so stamp-recent ranks first.
+        XCTAssertEqual(topicsCard.chips.map(\.id), ["stamp-recent", "stamp-last-year"])
+        XCTAssertEqual(topicsCard.chips[0].dateBadge, "12/17")
+        XCTAssertEqual(topicsCard.chips[1].dateBadge, "12/25")
     }
 
     func testFutureAndInvalidDatesDoNotPolluteDateBadgeOrFallbackRanking() throws {
@@ -355,14 +318,26 @@ final class MemoryOverviewModelTests: XCTestCase {
         XCTAssertNil(projectsCard.chips[2].dateBadge)
     }
 
-    func testPathQualifiedBrokenJournalLinkDoesNotFallbackToOtherFolderBasename() {
+    func testPathQualifiedBrokenJournalLinkDoesNotFallbackToOtherFolderBasename() throws {
         let ref = makeDate(2026, 12, 19)
         let memories = [
             makeMemory(
-                id: "topic-overview",
-                text: "# 专题总览\n- 未在近期活跃的专题文件。",
+                id: "topic-target",
+                text: "# 专题参考\n- 未在近期活跃的专题文件。",
                 kind: "topic",
-                path: "topics/overview.md"
+                path: "topics/target-guide.md"
+            ),
+            makeMemory(
+                id: "topic-dated",
+                text: "# 近期专题\n## 2026-12-10\n- 有真实日期的专题。",
+                kind: "topic",
+                path: "topics/dated-topic.md"
+            ),
+            makeMemory(
+                id: "life-dated",
+                text: "# 较早生活条目\n## 2026-12-10\n- 较早记录。",
+                kind: "note",
+                path: "life/older-life.md"
             ),
             makeMemory(
                 id: "life-unique",
@@ -372,17 +347,20 @@ final class MemoryOverviewModelTests: XCTestCase {
             ),
             makeMemory(
                 id: "journal-1218",
-                text: "# 2026-12-18 · 日志\n- 引用已归档的 [[projects/archived/overview.md]] 和裸链 [[unique-note]]。",
+                text: "# 2026-12-18 · 日志\n- 引用已归档的 [[projects/archived/target-guide.md]] 和裸链 [[unique-note]]。",
                 kind: "journal",
                 path: "journal/2026-12/2026-12-18.md"
             ),
         ]
 
         let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
-        // Broken path-qualified link projects/archived/overview.md must NOT light up topics/overview.md,
-        // while path-less basename link [[unique-note]] still resolves to life/unique-note.md.
-        XCTAssertEqual(snapshot.recencyThreads.map(\.id), ["life-unique"])
-        XCTAssertTrue(snapshot.recencyThreads[0].activeDays[12])
+        // Broken path-qualified link projects/archived/target-guide.md must NOT boost topics/target-guide.md above topic-dated.
+        let topicsCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .topics })
+        XCTAssertEqual(topicsCard.chips.map(\.id), ["topic-dated", "topic-target"])
+
+        // Path-less unique basename link [[unique-note]] resolves to life/unique-note.md and boosts it above life-dated.
+        let lifeCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .life })
+        XCTAssertEqual(lifeCard.chips.map(\.id), ["life-unique", "life-dated"])
     }
 
     func testConciseChipLabelHandlesParenthesesAndEnglishVisualWidth() {
@@ -416,14 +394,20 @@ final class MemoryOverviewModelTests: XCTestCase {
         )
     }
 
-    func testReferenceDateRolloverUpdates14DayWindowAndDaysSinceLastActive() {
+    func testReferenceDateRolloverUnlocksNewlyCurrentDateInChipRankingAndBadge() throws {
         let memories = [
             makeMemory(
-                id: "proj-rollover",
-                text: "# 跨零点测试项目\n## 2026-12-19\n- 完成当日校验。",
+                id: "proj-dec19",
+                text: "# 前一日项目\n## 2026-12-19\n- 完成当日校验。",
                 kind: "project",
-                path: "projects/rollover.md"
-            )
+                path: "projects/dec19.md"
+            ),
+            makeMemory(
+                id: "proj-dec20",
+                text: "# 跨零点项目\n## 2026-12-20\n- 次日生效。",
+                kind: "project",
+                path: "projects/dec20.md"
+            ),
         ]
 
         let dec19 = MemoryOverviewSnapshot.build(
@@ -431,17 +415,18 @@ final class MemoryOverviewModelTests: XCTestCase {
             referenceDate: makeDate(2026, 12, 19),
             calendar: shanghaiCalendar
         )
-        XCTAssertEqual(dec19.recencyThreads.first?.daysSinceLastActive, 0)
-        XCTAssertEqual(dec19.recencyThreads.first?.activeDays.last, true)
+        let dec19Projects = try XCTUnwrap(dec19.categories.first { $0.kind == .projects })
+        XCTAssertEqual(dec19Projects.chips.map(\.id), ["proj-dec19", "proj-dec20"])
+        XCTAssertNil(dec19Projects.chips.first(where: { $0.id == "proj-dec20" })?.dateBadge)
 
         let dec20 = MemoryOverviewSnapshot.build(
             from: memories,
             referenceDate: makeDate(2026, 12, 20),
             calendar: shanghaiCalendar
         )
-        XCTAssertEqual(dec20.recencyThreads.first?.daysSinceLastActive, 1)
-        XCTAssertEqual(dec20.recencyThreads.first?.activeDays[12], true)
-        XCTAssertEqual(dec20.recencyThreads.first?.activeDays[13], false)
+        let dec20Projects = try XCTUnwrap(dec20.categories.first { $0.kind == .projects })
+        XCTAssertEqual(dec20Projects.chips.map(\.id), ["proj-dec20", "proj-dec19"])
+        XCTAssertEqual(dec20Projects.chips.first(where: { $0.id == "proj-dec20" })?.dateBadge, "2026-12-20")
     }
 
     func testCategoryVisualTonesDifferentiatePrimaryCategoriesInLightAndDarkModes() {

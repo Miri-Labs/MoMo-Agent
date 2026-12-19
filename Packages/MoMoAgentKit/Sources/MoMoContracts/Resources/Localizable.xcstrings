@@ -73889,35 +73889,6 @@
         }
       }
     },
-    "近期在意": {
-      "extractionState": "manual",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "近期在意"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Recently Active"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最近の関心事"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "최근 관심사"
-          }
-        }
-      }
-    },
     "全部目录": {
       "extractionState": "manual",
       "localizations": {
@@ -74005,64 +73976,6 @@
         }
       }
     },
-    "活跃 %lld 天": {
-      "extractionState": "manual",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "活跃 %lld 天"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld active days"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld日アクティブ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld일 활성"
-          }
-        }
-      }
-    },
-    "%lld 天前": {
-      "extractionState": "manual",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 天前"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lldd ago"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld日前"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld일 전"
-          }
-        }
-      }
-    },
     "%@，共 %lld %@": {
       "extractionState": "manual",
       "localizations": {
@@ -74088,35 +74001,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$@, 총 %2$lld %3$@"
-          }
-        }
-      }
-    },
-    "%@，近 %lld 天内活跃 %lld 天": {
-      "extractionState": "manual",
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@，近 %2$lld 天内活跃 %3$lld 天"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@, active %3$lld of the last %2$lld days"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@、直近%2$lld日間のうち%3$lld日アクティブ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@, 최근 %2$lld일 중 %3$lld일 활성"
           }
         }
       }

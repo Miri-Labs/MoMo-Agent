@@ -1,9 +1,9 @@
 import Foundation
 
 /// Pure, Foundation-only snapshot powering the iOS Memory tab's v2 overview cards
-/// (real category counts + top highlight chips) and 14-day recency dot matrix.
+/// (real category counts + top highlight chips).
 ///
-/// All statistics, chips, and activity dots are derived strictly from real
+/// All statistics, chips, and recency ranking are derived strictly from real
 /// `ContextMemory` records (`path`, `kind`, `text`, `evidence`, and journal
 /// cross-references) without fabricating placeholder counts or timestamps.
 public struct MemoryOverviewSnapshot: Equatable, Sendable {
@@ -65,85 +65,35 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         }
     }
 
-    public struct RecencyThread: Identifiable, Equatable, Sendable {
-        public enum AccentTone: Equatable, Sendable {
-            case slate
-            case ink
-        }
-
-        public let id: String
-        public let title: String
-        public let subtitle: String
-        public let activeDays: [Bool]
-        public let activeDayCount: Int
-        public let daysSinceLastActive: Int
-        public let accent: AccentTone
-
-        public init(
-            id: String,
-            title: String,
-            subtitle: String,
-            activeDays: [Bool],
-            activeDayCount: Int,
-            daysSinceLastActive: Int,
-            accent: AccentTone
-        ) {
-            self.id = id
-            self.title = title
-            self.subtitle = subtitle
-            self.activeDays = activeDays
-            self.activeDayCount = activeDayCount
-            self.daysSinceLastActive = daysSinceLastActive
-            self.accent = accent
-        }
-    }
-
     public let categories: [CategoryCard]
-    public let recencyThreads: [RecencyThread]
     public let totalActiveCount: Int
-    public let activeDaysWindow: Int
 
     public init(
         categories: [CategoryCard],
-        recencyThreads: [RecencyThread],
-        totalActiveCount: Int,
-        activeDaysWindow: Int = 14
+        totalActiveCount: Int
     ) {
         self.categories = categories
-        self.recencyThreads = recencyThreads
         self.totalActiveCount = totalActiveCount
-        self.activeDaysWindow = activeDaysWindow
     }
 
     public static let empty = MemoryOverviewSnapshot(
         categories: [],
-        recencyThreads: [],
-        totalActiveCount: 0,
-        activeDaysWindow: 14
+        totalActiveCount: 0
     )
 
     public static func build(
         from memories: [ContextMemory],
         referenceDate: Date = Date(),
         calendar: Calendar = .autoupdatingCurrent,
-        windowDays: Int = 14,
         maxOverviewCategories: Int = 4,
-        maxChipsPerCategory: Int = 4,
-        maxRecencyThreads: Int = 3
+        maxChipsPerCategory: Int = 4
     ) -> MemoryOverviewSnapshot {
-        let clampedWindow = max(1, windowDays)
         let active = memories.filter { $0.status != "forgotten" && $0.kind != "briefing" }
         guard !active.isEmpty else {
-            return MemoryOverviewSnapshot(
-                categories: [],
-                recencyThreads: [],
-                totalActiveCount: 0,
-                activeDaysWindow: clampedWindow
-            )
+            return .empty
         }
 
         let endDay = calendar.startOfDay(for: referenceDate)
-        let windowStartDay = calendar.date(byAdding: .day, value: -(clampedWindow - 1), to: endDay) ?? endDay
 
         // Build lookup tables for cross-referencing journal links back to target notebooks.
         var byNormalizedPath: [String: String] = [:]
@@ -174,9 +124,8 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             let chipLabel: String
             let excerpt: String
             let dateBadge: String?
-            let latestISODate: String
             let isIndexDocument: Bool
-            var activeSlots: Set<Int>
+            var activityDays: Set<Date>
         }
 
         var analyzedByID: [String: AnalyzedItem] = [:]
@@ -193,17 +142,14 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                 endDay: endDay,
                 calendar: calendar
             )
-            var slots = extractActivitySlots(
+            var days = extractActivityDays(
                 for: memory,
-                windowStartDay: windowStartDay,
                 endDay: endDay,
-                windowDays: clampedWindow,
                 calendar: calendar
             )
             if let badge = summary.dateBadge,
-               let badgeDay = parseFlexibleDate(badge, endDay: endDay, calendar: calendar),
-               let slot = slotIndex(for: badgeDay, windowStartDay: windowStartDay, windowDays: clampedWindow, calendar: calendar) {
-                slots.insert(slot)
+               let badgeDay = parseFlexibleDate(badge, endDay: endDay, calendar: calendar) {
+                days.insert(badgeDay)
             }
 
             let fileName = (memory.path as NSString?)?.lastPathComponent.lowercased() ?? ""
@@ -217,9 +163,8 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                 chipLabel: summary.chipLabel,
                 excerpt: summary.excerpt,
                 dateBadge: summary.dateBadge,
-                latestISODate: summary.latestISODate,
                 isIndexDocument: isIndex,
-                activeSlots: slots
+                activityDays: days
             )
             analyzedOrder.append(memory.id)
         }
@@ -228,7 +173,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         for id in analyzedOrder {
             guard let item = analyzedByID[id], item.categoryKind == .journal else { continue }
             guard let journalDay = primaryJournalDate(for: item.memory, calendar: calendar),
-                  let slot = slotIndex(for: journalDay, windowStartDay: windowStartDay, windowDays: clampedWindow, calendar: calendar) else {
+                  journalDay <= endDay else {
                 continue
             }
             for ref in extractLinkedPaths(from: item.memory.text) {
@@ -249,7 +194,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     targetID = nil
                 }
                 if let targetID, targetID != id {
-                    analyzedByID[targetID]?.activeSlots.insert(slot)
+                    analyzedByID[targetID]?.activityDays.insert(journalDay)
                 }
             }
         }
@@ -297,14 +242,18 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     if hasNonIndex && lhs.isIndexDocument != rhs.isIndexDocument {
                         return !lhs.isIndexDocument
                     }
-                    let lLast = lhs.activeSlots.max() ?? -1
-                    let rLast = rhs.activeSlots.max() ?? -1
-                    if lLast != rLast { return lLast > rLast }
-                    if lhs.activeSlots.count != rhs.activeSlots.count {
-                        return lhs.activeSlots.count > rhs.activeSlots.count
+                    let lLast = lhs.activityDays.max()
+                    let rLast = rhs.activityDays.max()
+                    if lLast != rLast {
+                        switch (lLast, rLast) {
+                        case let (l?, r?): return l > r
+                        case (_?, nil): return true
+                        case (nil, _?): return false
+                        case (nil, nil): break
+                        }
                     }
-                    if lhs.latestISODate != rhs.latestISODate {
-                        return lhs.latestISODate > rhs.latestISODate
+                    if lhs.activityDays.count != rhs.activityDays.count {
+                        return lhs.activityDays.count > rhs.activityDays.count
                     }
                     let titleOrder = lhs.fullTitle.localizedStandardCompare(rhs.fullTitle)
                     if titleOrder != .orderedSame { return titleOrder == .orderedAscending }
@@ -329,60 +278,9 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             }
         }
 
-        // Build 14-day recency threads strictly from real active days in [windowStartDay, endDay].
-        let recencyThreads: [RecencyThread]
-        if maxRecencyThreads <= 0 {
-            recencyThreads = []
-        } else {
-            let allDated = analyzedOrder.compactMap { analyzedByID[$0] }.filter { !$0.activeSlots.isEmpty }
-            let nonJournal = allDated.filter { $0.categoryKind != .journal }
-            let topicalPool = nonJournal.filter { $0.categoryKind != .core }
-            let candidatePool = topicalPool.isEmpty ? nonJournal : topicalPool
-            let hasNonIndexCandidate = candidatePool.contains { !$0.isIndexDocument }
-            let filteredPool = hasNonIndexCandidate
-                ? candidatePool.filter { !$0.isIndexDocument }
-                : candidatePool
-
-            let ranked = filteredPool.sorted { lhs, rhs in
-                let lLast = lhs.activeSlots.max() ?? -1
-                let rLast = rhs.activeSlots.max() ?? -1
-                let lScore = lhs.activeSlots.count * 3 + lLast
-                let rScore = rhs.activeSlots.count * 3 + rLast
-                if lScore != rScore { return lScore > rScore }
-                if lLast != rLast { return lLast > rLast }
-                if lhs.activeSlots.count != rhs.activeSlots.count {
-                    return lhs.activeSlots.count > rhs.activeSlots.count
-                }
-                let lr = recencyKindPriority(lhs.categoryKind)
-                let rr = recencyKindPriority(rhs.categoryKind)
-                if lr != rr { return lr < rr }
-                return lhs.memory.id < rhs.memory.id
-            }
-
-            recencyThreads = ranked.prefix(maxRecencyThreads).enumerated().map { idx, item in
-                var dots = Array(repeating: false, count: clampedWindow)
-                for slot in item.activeSlots where slot >= 0 && slot < clampedWindow {
-                    dots[slot] = true
-                }
-                let lastSlot = item.activeSlots.max() ?? (clampedWindow - 1)
-                let daysSinceLast = max(0, (clampedWindow - 1) - lastSlot)
-                return RecencyThread(
-                    id: item.memory.id,
-                    title: item.fullTitle,
-                    subtitle: item.excerpt,
-                    activeDays: dots,
-                    activeDayCount: item.activeSlots.count,
-                    daysSinceLastActive: daysSinceLast,
-                    accent: idx.isMultiple(of: 2) ? .slate : .ink
-                )
-            }
-        }
-
         return MemoryOverviewSnapshot(
             categories: categories,
-            recencyThreads: recencyThreads,
-            totalActiveCount: active.count,
-            activeDaysWindow: clampedWindow
+            totalActiveCount: active.count
         )
     }
 
@@ -433,18 +331,6 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         }
     }
 
-    private static func recencyKindPriority(_ kind: CategoryCard.Kind?) -> Int {
-        switch kind {
-        case .projects: return 0
-        case .topics: return 1
-        case .life: return 2
-        case .custom: return 3
-        case .people: return 4
-        case .core, .none: return 5
-        case .journal: return 6
-        }
-    }
-
     // MARK: - Date & Activity Extraction
 
     private static let isoDateRegex = try? NSRegularExpression(
@@ -474,39 +360,33 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
     )
     private static let multiSpaceRegex = try? NSRegularExpression(pattern: #"\s{2,}"#)
 
-    private static func extractActivitySlots(
+    private static func extractActivityDays(
         for memory: ContextMemory,
-        windowStartDay: Date,
         endDay: Date,
-        windowDays: Int,
         calendar: Calendar
-    ) -> Set<Int> {
-        var slots: Set<Int> = []
+    ) -> Set<Date> {
+        var days: Set<Date> = []
 
         for ev in memory.evidence {
             if let recordedAt = ev.recordedAt, recordedAt.isFinite {
                 let day = calendar.startOfDay(for: Date(timeIntervalSince1970: recordedAt))
-                if let slot = slotIndex(for: day, windowStartDay: windowStartDay, windowDays: windowDays, calendar: calendar) {
-                    slots.insert(slot)
+                if day <= endDay {
+                    days.insert(day)
                 }
             }
         }
 
         if let path = memory.path {
-            for day in extractISODates(in: path, calendar: calendar) {
-                if let slot = slotIndex(for: day, windowStartDay: windowStartDay, windowDays: windowDays, calendar: calendar) {
-                    slots.insert(slot)
-                }
+            for day in extractISODates(in: path, calendar: calendar) where day <= endDay {
+                days.insert(day)
             }
         }
 
-        for day in extractISODates(in: memory.text, calendar: calendar) {
-            if let slot = slotIndex(for: day, windowStartDay: windowStartDay, windowDays: windowDays, calendar: calendar) {
-                slots.insert(slot)
-            }
+        for day in extractISODates(in: memory.text, calendar: calendar) where day <= endDay {
+            days.insert(day)
         }
 
-        return slots
+        return days
     }
 
     private static func primaryJournalDate(for memory: ContextMemory, calendar: Calendar) -> Date? {
@@ -592,17 +472,6 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         return nil
     }
 
-    private static func slotIndex(
-        for day: Date,
-        windowStartDay: Date,
-        windowDays: Int,
-        calendar: Calendar
-    ) -> Int? {
-        let diff = calendar.dateComponents([.day], from: windowStartDay, to: day).day
-        guard let diff, diff >= 0, diff < windowDays else { return nil }
-        return diff
-    }
-
     private static func extractLinkedPaths(from text: String) -> [String] {
         guard !text.isEmpty else { return [] }
         let ns = text as NSString
@@ -643,7 +512,6 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         let chipLabel: String
         let excerpt: String
         let dateBadge: String?
-        let latestISODate: String
     }
 
     private static func summarize(
@@ -766,8 +634,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             fullTitle: fullTitle,
             chipLabel: chipLabel,
             excerpt: excerpt,
-            dateBadge: dateBadge,
-            latestISODate: latestISO
+            dateBadge: dateBadge
         )
     }
 

@@ -77,10 +77,6 @@ private struct MemoryV2Palette {
         MemoryCategoryVisualTone.tone(for: .projects).tokens(dark: dark).accentInk.swiftUIColor
     }
 
-    var dotEmpty: Color {
-        dark ? Self.rgb(0x2A2A2D) : Self.rgb(0xE7E6E2)
-    }
-
     var searchSurface: Color {
         dark ? Self.rgb(0x1E1E21) : Self.rgb(0xECEBE7)
     }
@@ -309,7 +305,7 @@ struct RemoteMemoryView: View {
     private var showsOverviewSections: Bool {
         trimmedQuery.isEmpty
             && activeFilteredFolder == nil
-            && (!overview.categories.isEmpty || !overview.recencyThreads.isEmpty)
+            && !overview.categories.isEmpty
     }
 
     private var allFoldersExpanded: Bool {
@@ -415,19 +411,6 @@ struct RemoteMemoryView: View {
         }
     }
 
-    private func recencyBadgeText(for thread: MemoryOverviewSnapshot.RecencyThread) -> String {
-        if thread.activeDayCount > 1 {
-            return String(localized: "活跃 \(thread.activeDayCount) 天")
-        }
-        if thread.daysSinceLastActive == 0 {
-            return String(localized: "今天")
-        }
-        if thread.daysSinceLastActive == 1 {
-            return String(localized: "昨天")
-        }
-        return String(localized: "\(thread.daysSinceLastActive) 天前")
-    }
-
     private func searchSnippet(for memory: ContextMemory, query: String) -> String? {
         guard !query.isEmpty else { return nil }
         for rawLine in memory.text.components(separatedBy: .newlines) {
@@ -489,23 +472,9 @@ struct RemoteMemoryView: View {
                     if let filteredFolder = activeFilteredFolder {
                         categoryFilterBar(for: filteredFolder, colors: colors, v2: v2)
                     } else if showsOverviewSections {
-                        if !overview.categories.isEmpty {
-                            VStack(alignment: .leading, spacing: 11) {
-                                ForEach(overview.categories) { card in
-                                    overviewCategoryCard(card, colors: colors, v2: v2)
-                                }
-                            }
-                        }
-
-                        if !overview.recencyThreads.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("近期在意")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(colors.secondaryInk)
-                                    .padding(.horizontal, 4)
-                                    .padding(.top, overview.categories.isEmpty ? 0 : 6)
-
-                                recencyThreadsCard(overview.recencyThreads, colors: colors, v2: v2)
+                        VStack(alignment: .leading, spacing: 11) {
+                            ForEach(overview.categories) { card in
+                                overviewCategoryCard(card, colors: colors, v2: v2)
                             }
                         }
 
@@ -895,75 +864,6 @@ struct RemoteMemoryView: View {
             border: tone.border.swiftUIColor
         )
         .accessibilityIdentifier("remote.memoryOverviewCard.\(card.id)")
-    }
-
-    @ViewBuilder
-    private func recencyThreadsCard(
-        _ threads: [MemoryOverviewSnapshot.RecencyThread],
-        colors: MemoryNotebookPalette,
-        v2: MemoryV2Palette
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(threads.enumerated()), id: \.element.id) { idx, thread in
-                if idx > 0 {
-                    Divider()
-                        .overlay(colors.line.opacity(0.45))
-                }
-                NavigationLink {
-                    RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: thread.id)
-                } label: {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(thread.title)
-                                .font(.system(size: 14.5, weight: .medium))
-                                .foregroundStyle(colors.ink)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            HStack(spacing: 3) {
-                                Text(recencyBadgeText(for: thread))
-                                    .font(.system(size: 11.5, weight: .regular))
-                                    .monospacedDigit()
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 9.5, weight: .medium))
-                            }
-                            .foregroundStyle(colors.secondaryInk.opacity(0.76))
-                        }
-
-                        if !thread.subtitle.isEmpty {
-                            Text(thread.subtitle)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(colors.secondaryInk)
-                                .lineLimit(1)
-                                .padding(.top, 4)
-                        }
-
-                        HStack(spacing: 5) {
-                            ForEach(Array(thread.activeDays.enumerated()), id: \.offset) { _, isActive in
-                                Circle()
-                                    .fill(
-                                        isActive
-                                            ? (thread.accent == .slate ? v2.slateInk : colors.ink.opacity(0.72))
-                                            : v2.dotEmpty
-                                    )
-                                    .frame(width: 7, height: 7)
-                            }
-                        }
-                        .padding(.top, 9)
-                        .accessibilityHidden(true)
-                    }
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(thread.title)，近 \(overview.activeDaysWindow) 天内活跃 \(thread.activeDayCount) 天")
-                .accessibilityIdentifier("remote.memoryRecencyRow.\(thread.id)")
-            }
-        }
-        .padding(.horizontal, 17)
-        .padding(.vertical, 6)
-        .memoryV2Sheet(cornerRadius: 20, palette: v2)
-        .accessibilityIdentifier("remote.memoryRecencyCard")
     }
 
     private func categoryFilterBar(
