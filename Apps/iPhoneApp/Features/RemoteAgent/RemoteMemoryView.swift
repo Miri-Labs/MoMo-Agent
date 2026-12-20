@@ -7,10 +7,22 @@ final class RemoteMemoryProjection {
     struct Input: Equatable, Sendable {
         let memories: [ContextMemory]
         let query: String
+        let referenceDay: Date
+
+        init(
+            memories: [ContextMemory],
+            query: String,
+            referenceDay: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+        ) {
+            self.memories = memories
+            self.query = query
+            self.referenceDay = referenceDay
+        }
     }
 
     private(set) var tree: MemoryVaultTree = .empty
     private(set) var visibleTree: MemoryVaultTree = .empty
+    private(set) var overview: MemoryOverviewSnapshot = .empty
     private(set) var isLoading = false
     @ObservationIgnored private var loadedInput: Input?
     @ObservationIgnored private var generation = UUID()
@@ -21,14 +33,22 @@ final class RemoteMemoryProjection {
         guard loadedInput != input else { isLoading = false; return }
         isLoading = true
         defer { if generation == owner { isLoading = false } }
-        let cachedTree = loadedInput?.memories == input.memories ? tree : nil
-        // Sorting and searching can parse every notebook; never do this in View.body.
-        let worker = Task.detached(priority: .userInitiated) { () -> (MemoryVaultTree, MemoryVaultTree)? in
+        let sameMemories = loadedInput?.memories == input.memories
+        let sameReferenceDay = loadedInput?.referenceDay == input.referenceDay
+        let cachedTree = sameMemories ? tree : nil
+        let cachedOverview = (sameMemories && sameReferenceDay) ? overview : nil
+        // Sorting, overview aggregation, and searching can parse every notebook; never do this in View.body.
+        let worker = Task.detached(priority: .userInitiated) { () -> (MemoryVaultTree, MemoryVaultTree, MemoryOverviewSnapshot)? in
             guard !Task.isCancelled else { return nil }
             let tree = cachedTree ?? MemoryVaultTree.build(from: input.memories)
             guard !Task.isCancelled else { return nil }
+            let overview = cachedOverview ?? MemoryOverviewSnapshot.build(
+                from: input.memories,
+                referenceDate: input.referenceDay
+            )
+            guard !Task.isCancelled else { return nil }
             let visible = tree.filtered(matching: input.query)
-            return Task.isCancelled ? nil : (tree, visible)
+            return Task.isCancelled ? nil : (tree, visible, overview)
         }
         let result = await withTaskCancellationHandler {
             await worker.value
@@ -38,11 +58,206 @@ final class RemoteMemoryProjection {
         guard let result, !Task.isCancelled, generation == owner else { return }
         tree = result.0
         visibleTree = result.1
+        overview = result.2
         loadedInput = input
     }
 }
 
+private struct MemoryV2Palette {
+    let scheme: ColorScheme
+    private var dark: Bool { scheme == .dark }
+
+    var canvas: Color {
+        dark ? Self.rgb(0x111112) : Self.rgb(0xF6F6F4)
+    }
+
+    var sheet: Color {
+        dark ? Self.rgb(0x1A1A1C) : Color.white
+    }
+
+    var sheetShadow: Color {
+        dark ? .clear : Color(.sRGB, red: 24.0 / 255, green: 24.0 / 255, blue: 22.0 / 255, opacity: 0.042)
+    }
+
+    var sheetBorder: Color {
+        dark ? Color.white.opacity(0.065) : .clear
+    }
+
+    var slateInk: Color {
+        MemoryCategoryVisualTone.tone(for: .projects).tokens(dark: dark).accentInk.swiftUIColor
+    }
+
+    var searchSurface: Color {
+        dark ? Self.rgb(0x1E1E21) : Self.rgb(0xEEEDE9)
+    }
+
+    var searchBorder: Color {
+        dark ? Color.white.opacity(0.085) : Color.black.opacity(0.055)
+    }
+
+    private static func rgb(_ value: UInt32) -> Color {
+        Color(
+            .sRGB,
+            red: Double((value >> 16) & 255) / 255,
+            green: Double((value >> 8) & 255) / 255,
+            blue: Double(value & 255) / 255
+        )
+    }
+}
+
+private extension MemorySRGBColorToken {
+    var swiftUIColor: Color {
+        Color(.sRGB, red: red, green: green, blue: blue, opacity: opacity)
+    }
+}
+
+private struct MemoryV2SheetModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let palette: MemoryV2Palette
+    var fillOverride: Color? = nil
+    var borderOverride: Color? = nil
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let resolvedFill = fillOverride ?? palette.sheet
+        let resolvedBorder = borderOverride ?? palette.sheetBorder
+        content
+            .background {
+                // Keep the ambient shadow strictly on the static sheet backdrop shape.
+                shape
+                    .fill(resolvedFill)
+                    .shadow(color: palette.sheetShadow, radius: 10, x: 0, y: 2)
+            }
+            .overlay {
+                if resolvedBorder != .clear {
+                    shape
+                        .strokeBorder(resolvedBorder, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+private extension View {
+    func memoryV2Sheet(
+        cornerRadius: CGFloat = 20,
+        palette: MemoryV2Palette,
+        fill: Color? = nil,
+        border: Color? = nil
+    ) -> some View {
+        modifier(
+            MemoryV2SheetModifier(
+                cornerRadius: cornerRadius,
+                palette: palette,
+                fillOverride: fill,
+                borderOverride: border
+            )
+        )
+    }
+}
+
+private struct MemoryChipFlowLayout: Layout {
+    let horizontalAlignment: HorizontalAlignment
+    let horizontalSpacing: CGFloat
+    let verticalSpacing: CGFloat
+
+    init(
+        horizontalAlignment: HorizontalAlignment = .trailing,
+        horizontalSpacing: CGFloat = 6,
+        verticalSpacing: CGFloat = 6
+    ) {
+        self.horizontalAlignment = horizontalAlignment
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let proposedWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        let maxWidth = proposedWidth ?? .greatestFiniteMagnitude
+        let rows = arrangeRows(maxWidth: maxWidth, subviews: subviews)
+        let width = rows.map(\.width).max() ?? 0
+        let totalHeight = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
+            acc + pair.element.height + (pair.offset > 0 ? verticalSpacing : 0)
+        }
+        return CGSize(
+            width: proposedWidth ?? width,
+            height: totalHeight
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width.isFinite ? bounds.width : .greatestFiniteMagnitude
+        let rows = arrangeRows(maxWidth: maxWidth, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            let startX: CGFloat
+            switch horizontalAlignment {
+            case .trailing:
+                startX = bounds.maxX - row.width
+            case .center:
+                startX = bounds.minX + (bounds.width - row.width) / 2
+            default:
+                startX = bounds.minX
+            }
+            var x = max(bounds.minX, startX)
+            for item in row.items {
+                let yOffset = (row.height - item.size.height) / 2
+                item.subview.place(
+                    at: CGPoint(x: x, y: y + yOffset),
+                    proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
+                )
+                x += item.size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+
+    private struct RowItem {
+        let subview: LayoutSubview
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [RowItem]
+        var width: CGFloat
+        var height: CGFloat
+    }
+
+    private func arrangeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var currentItems: [RowItem] = []
+        var currentWidth: CGFloat = 0
+        var currentHeight: CGFloat = 0
+
+        for subview in subviews {
+            let measured = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let clampedWidth = min(measured.width, maxWidth)
+            let size = CGSize(width: clampedWidth, height: measured.height)
+            let nextWidth = currentItems.isEmpty ? size.width : currentWidth + horizontalSpacing + size.width
+            if !currentItems.isEmpty && nextWidth > maxWidth {
+                rows.append(Row(items: currentItems, width: currentWidth, height: currentHeight))
+                currentItems = [RowItem(subview: subview, size: size)]
+                currentWidth = size.width
+                currentHeight = size.height
+            } else {
+                currentItems.append(RowItem(subview: subview, size: size))
+                currentWidth = nextWidth
+                currentHeight = max(currentHeight, size.height)
+            }
+        }
+        if !currentItems.isEmpty {
+            rows.append(Row(items: currentItems, width: currentWidth, height: currentHeight))
+        }
+        return rows
+    }
+}
+
 struct RemoteMemoryView: View {
+    private struct ChipSelection: Equatable {
+        let categoryID: String
+        let chipID: String
+    }
+
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
     var learnedPreferencesRefreshToken: Int = 0
@@ -52,12 +267,22 @@ struct RemoteMemoryView: View {
     @State private var forgetting: ContextMemory?
     @State private var searchQuery = ""
     @State private var expandedFolderIDs: Set<String>? = nil
+    @State private var selectedCategoryID: String? = nil
+    @State private var selectedChip: ChipSelection? = nil
     @State private var projection = RemoteMemoryProjection()
     @State private var learnedPreferencesActiveCount: Int? = nil
+    @State private var referenceDay: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+    @FocusState private var searchFieldFocused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var vaultTree: MemoryVaultTree {
         projection.tree
+    }
+
+    private var overview: MemoryOverviewSnapshot {
+        projection.overview
     }
 
     private var trimmedQuery: String {
@@ -68,11 +293,31 @@ struct RemoteMemoryView: View {
         projection.visibleTree
     }
 
+    private var activeFilteredFolder: MemoryVaultFolderNode? {
+        guard trimmedQuery.isEmpty, let selectedCategoryID else { return nil }
+        return visibleTree.rootFolders.first {
+            $0.id.caseInsensitiveCompare(selectedCategoryID) == .orderedSame
+        }
+    }
+
+    private var displayedRootFolders: [MemoryVaultFolderNode] {
+        if let activeFilteredFolder {
+            return [activeFilteredFolder]
+        }
+        return visibleTree.rootFolders
+    }
+
     private var showsSingleFlatCoreOnly: Bool {
         visibleTree.rootItems.isEmpty
             && visibleTree.rootFolders.count == 1
             && visibleTree.rootFolders[0].id == "core"
             && visibleTree.rootFolders[0].subfolders.isEmpty
+    }
+
+    private var showsOverviewSections: Bool {
+        trimmedQuery.isEmpty
+            && activeFilteredFolder == nil
+            && !overview.categories.isEmpty
     }
 
     private var allFoldersExpanded: Bool {
@@ -81,7 +326,7 @@ struct RemoteMemoryView: View {
     }
 
     private func toggleAllFolders() {
-        withAnimation(.easeInOut(duration: 0.16)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
             if allFoldersExpanded {
                 expandedFolderIDs = []
             } else {
@@ -105,8 +350,72 @@ struct RemoteMemoryView: View {
         } else {
             current.insert(folderID)
         }
-        withAnimation(.easeInOut(duration: 0.16)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
             expandedFolderIDs = current
+        }
+    }
+
+    private func toggleCategoryFilter(_ categoryID: String) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            if selectedCategoryID?.caseInsensitiveCompare(categoryID) == .orderedSame {
+                selectedCategoryID = nil
+            } else {
+                selectedCategoryID = categoryID
+                selectedChip = nil
+            }
+        }
+    }
+
+    private func toggleChipSelection(categoryID: String, chipID: String) {
+        let candidate = ChipSelection(categoryID: categoryID, chipID: chipID)
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            selectedChip = selectedChip == candidate ? nil : candidate
+        }
+    }
+
+    private func categoryDisplayTitle(for card: MemoryOverviewSnapshot.CategoryCard) -> String {
+        switch card.kind {
+        case .projects: return String(localized: "项目")
+        case .people: return String(localized: "人物")
+        case .life: return String(localized: "生活")
+        case .topics: return String(localized: "专题")
+        case .journal: return String(localized: "每日日志")
+        case .core: return String(localized: "核心记忆")
+        case .custom: return card.rawFolderSegment
+        }
+    }
+
+    private func refreshReferenceDayIfNeeded() {
+        let today = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+        if referenceDay != today {
+            referenceDay = today
+        }
+    }
+
+    private func categoryDisplayUnit(for kind: MemoryOverviewSnapshot.CategoryCard.Kind, count: Int) -> String {
+        if count == 1 {
+            switch kind {
+            case .people: return String(localized: "memory.unit.person.singular", defaultValue: "位")
+            case .core: return String(localized: "memory.unit.item.singular", defaultValue: "条")
+            default: return String(localized: "memory.unit.note.singular", defaultValue: "篇")
+            }
+        }
+        switch kind {
+        case .people: return String(localized: "位")
+        case .core: return String(localized: "条")
+        default: return String(localized: "篇")
+        }
+    }
+
+    private func categorySymbol(for kind: MemoryOverviewSnapshot.CategoryCard.Kind) -> String {
+        switch kind {
+        case .projects: return "folder"
+        case .people: return "person"
+        case .life: return "heart"
+        case .topics: return "book.closed"
+        case .journal: return "calendar"
+        case .core: return "brain"
+        case .custom: return "folder"
         }
     }
 
@@ -126,8 +435,14 @@ struct RemoteMemoryView: View {
 
     var body: some View {
         let colors = MemoryNotebookPalette(scheme: scheme)
+        let v2 = MemoryV2Palette(scheme: scheme)
+
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: visibleTree.isEmpty ? 16 : 20) {
+            LazyVStack(alignment: .leading, spacing: visibleTree.isEmpty ? 16 : 12) {
+                if !vaultTree.isEmpty || !searchQuery.isEmpty {
+                    memorySearchBar(colors: colors, v2: v2)
+                }
+
                 if sync.hasLegacyChanges {
                     Text("旧版待同步修改已保留，请核对当前记忆后重新修改。")
                         .phoneText(.metadata)
@@ -144,6 +459,7 @@ struct RemoteMemoryView: View {
                 if visibleTree.isEmpty {
                     if taskStore != nil && showsLearnedPreferencesRow {
                         learnedPreferencesDirectoryRow(colors: colors)
+                            .memoryV2Sheet(cornerRadius: 20, palette: v2)
                     }
                     ContentUnavailableView {
                         Label(
@@ -161,58 +477,76 @@ struct RemoteMemoryView: View {
                     syncStatusFooter
                         .padding(.horizontal, 4)
                 } else {
-                    if !visibleTree.rootItems.isEmpty {
-                        LazyVStack(alignment: .leading, spacing: 2) {
+                    if let filteredFolder = activeFilteredFolder {
+                        categoryFilterBar(for: filteredFolder, colors: colors)
+                    } else if showsOverviewSections {
+                        VStack(alignment: .leading, spacing: 11) {
+                            ForEach(overview.categories) { card in
+                                overviewCategoryCard(card, colors: colors, v2: v2)
+                            }
+                        }
+
+                        Text("全部目录")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(colors.secondaryInk)
+                            .padding(.horizontal, 4)
+                            .padding(.top, 8)
+                    }
+
+                    if activeFilteredFolder == nil && !visibleTree.rootItems.isEmpty {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(visibleTree.rootItems.enumerated()), id: \.element.id) { idx, memory in
                                 VStack(alignment: .leading, spacing: 0) {
                                     if idx > 0 {
                                         Divider()
                                             .overlay(colors.line.opacity(0.45))
-                                            .padding(.horizontal, 12)
+                                            .padding(.horizontal, 16)
                                     }
                                     directoryNoteRow(memory, colors: colors)
                                 }
                             }
                         }
+                        .padding(.vertical, 4)
+                        .memoryV2Sheet(cornerRadius: 20, palette: v2)
                     }
 
-                    let hasCoreFolder = visibleTree.rootFolders.contains(where: { $0.id == "core" })
-                    if taskStore != nil && showsLearnedPreferencesRow && !hasCoreFolder {
+                    let hasCoreFolder = displayedRootFolders.contains(where: { $0.id == "core" })
+                    if activeFilteredFolder == nil && taskStore != nil && showsLearnedPreferencesRow && !hasCoreFolder {
                         learnedPreferencesDirectoryRow(colors: colors)
+                            .padding(.vertical, 2)
+                            .memoryV2Sheet(cornerRadius: 20, palette: v2)
                     }
 
-                    ForEach(visibleTree.rootFolders) { rootFolder in
-                        let showHeader = !showsSingleFlatCoreOnly
+                    ForEach(displayedRootFolders) { rootFolder in
+                        let showHeader = !showsSingleFlatCoreOnly && activeFilteredFolder == nil
                         let expanded = !showHeader || isFolderExpanded(rootFolder.id)
-                        let childRows = expanded ? flattenedSubtreeRows(under: rootFolder, baseDepth: showHeader ? 1 : 0) : []
+                        let childRows = expanded ? flattenedSubtreeRows(under: rootFolder, baseDepth: (showHeader || activeFilteredFolder != nil) ? 1 : 0) : []
                         let showLearnedHere = taskStore != nil && showsLearnedPreferencesRow && rootFolder.id == "core"
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 0) {
                             if showHeader {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    VaultFolderHeaderRow(
-                                        node: rootFolder,
-                                        isExpanded: expanded,
-                                        onToggle: { toggleFolder(rootFolder.id) }
-                                    )
-                                    if expanded && (!childRows.isEmpty || showLearnedHere) {
-                                        Divider()
-                                            .overlay(colors.line.opacity(0.6))
-                                            .padding(.horizontal, 12)
-                                    }
+                                VaultFolderHeaderRow(
+                                    node: rootFolder,
+                                    isExpanded: expanded,
+                                    onToggle: { toggleFolder(rootFolder.id) }
+                                )
+                                if expanded && (!childRows.isEmpty || showLearnedHere) {
+                                    Divider()
+                                        .overlay(colors.line.opacity(0.55))
+                                        .padding(.horizontal, 16)
                                 }
                             }
 
                             if expanded {
-                                LazyVStack(alignment: .leading, spacing: 2) {
+                                LazyVStack(alignment: .leading, spacing: 0) {
                                     if showLearnedHere {
                                         learnedPreferencesDirectoryRow(colors: colors)
-                                            .padding(.leading, showHeader ? 14 : 0)
+                                            .padding(.leading, showHeader ? 10 : 0)
                                         if !childRows.isEmpty {
                                             Divider()
                                                 .overlay(colors.line.opacity(0.45))
-                                                .padding(.leading, 12 + (showHeader ? 14 : 0))
-                                                .padding(.trailing, 12)
+                                                .padding(.leading, 16 + (showHeader ? 10 : 0))
+                                                .padding(.trailing, 16)
                                         }
                                     }
                                     ForEach(Array(childRows.enumerated()), id: \.element.id) { idx, row in
@@ -224,50 +558,51 @@ struct RemoteMemoryView: View {
                                                     isExpanded: expandedSub,
                                                     onToggle: { toggleFolder(subNode.id) }
                                                 )
-                                                .padding(.top, idx > 0 ? 10 : 4)
-                                                .padding(.leading, CGFloat(indentLevel) * 14)
+                                                .padding(.top, idx > 0 ? 8 : 4)
+                                                .padding(.leading, CGFloat(max(0, indentLevel - 1)) * 12 + (showHeader ? 8 : 0))
 
                                             case let .note(memory, indentLevel, isFirstInGroup):
                                                 if idx > 0 && !isFirstInGroup {
                                                     Divider()
                                                         .overlay(colors.line.opacity(0.45))
-                                                        .padding(.leading, 12 + CGFloat(indentLevel) * 14)
-                                                        .padding(.trailing, 12)
+                                                        .padding(.leading, 16 + CGFloat(max(0, indentLevel - 1)) * 12 + (showHeader ? 8 : 0))
+                                                        .padding(.trailing, 16)
                                                 }
                                                 directoryNoteRow(memory, colors: colors)
-                                                    .padding(.leading, CGFloat(indentLevel) * 14)
+                                                    .padding(.leading, CGFloat(max(0, indentLevel - 1)) * 12 + (showHeader ? 8 : 0))
                                             }
                                         }
                                     }
                                 }
+                                .padding(.bottom, 4)
                             }
                         }
+                        .padding(.vertical, showHeader ? 4 : 6)
+                        .memoryV2Sheet(cornerRadius: 20, palette: v2)
                     }
+
                     syncStatusFooter
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 6)
+                        .padding(.top, 2)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
             .padding(.top, 8)
-            .padding(.bottom, 24)
+            .padding(.bottom, 28)
         }
         .scrollDismissesKeyboard(.immediately)
+        .phoneSoftTopEdge()
         .refreshable {
             await sync.refreshMemories()
         }
-        .background(colors.paper.ignoresSafeArea())
+        .background(v2.canvas.ignoresSafeArea())
         .tint(colors.ink)
         .navigationTitle("记忆")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(colors.paper, for: .navigationBar)
+        .toolbarBackground(v2.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .searchable(
-            text: $searchQuery,
-            placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: "搜索笔记、项目、人物…"
-        )
         .toolbar {
-            if !showsSingleFlatCoreOnly && !vaultTree.allFolderIDs.isEmpty && trimmedQuery.isEmpty {
+            if !showsSingleFlatCoreOnly && !vaultTree.allFolderIDs.isEmpty && trimmedQuery.isEmpty && activeFilteredFolder == nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(allFoldersExpanded ? String(localized: "全部折叠") : String(localized: "全部展开"),
                            systemImage: allFoldersExpanded ? "rectangle.compress.vertical" : "rectangle.expand.vertical") {
@@ -293,8 +628,26 @@ struct RemoteMemoryView: View {
             guard allowsAutoRefresh() else { return }
             await sync.refreshMemories(minimumInterval: 10)
         }
-        .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery)) {
-            await projection.update(.init(memories: sync.memories, query: trimmedQuery))
+        .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay)) {
+            await projection.update(.init(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            refreshReferenceDayIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                refreshReferenceDayIfNeeded()
+            }
+        }
+        .onChange(of: projection.tree) { _, updatedTree in
+            if let selectedCategoryID,
+               !updatedTree.rootFolders.contains(where: { $0.id.caseInsensitiveCompare(selectedCategoryID) == .orderedSame }) {
+                self.selectedCategoryID = nil
+            }
+            if let selectedChip,
+               !updatedTree.flatOrderedItems.contains(where: { $0.id == selectedChip.chipID }) {
+                self.selectedChip = nil
+            }
         }
         .task(id: "\(taskStore.map { ObjectIdentifier($0).debugDescription } ?? "none")|\(learnedPreferencesRefreshToken)") {
             guard allowsAutoRefresh(), let store = taskStore else { return }
@@ -302,6 +655,271 @@ struct RemoteMemoryView: View {
                 learnedPreferencesActiveCount = fetched.counts.active
             }
         }
+    }
+
+    @ViewBuilder
+    private func memorySearchBar(
+        colors: MemoryNotebookPalette,
+        v2: MemoryV2Palette
+    ) -> some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(colors.secondaryInk.opacity(0.85))
+                    .accessibilityHidden(true)
+
+                TextField(
+                    "",
+                    text: $searchQuery,
+                    prompt: Text("搜索笔记、项目、人物…")
+                        .foregroundStyle(colors.secondaryInk)
+                )
+                .font(.system(size: 14.5))
+                .foregroundStyle(colors.ink)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .submitLabel(.search)
+                .focused($searchFieldFocused)
+                .accessibilityIdentifier("remote.memorySearchField")
+
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(colors.secondaryInk.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                    .accessibilityIdentifier("remote.memorySearchClear")
+                }
+            }
+            .padding(.horizontal, 13)
+            .frame(height: 38)
+            .background(v2.searchSurface, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(v2.searchBorder, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+
+            if searchFieldFocused || !searchQuery.isEmpty {
+                Button("取消") {
+                    searchQuery = ""
+                    searchFieldFocused = false
+                }
+                .font(.system(size: 14.5, weight: .regular))
+                .foregroundStyle(v2.slateInk)
+                .buttonStyle(.plain)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: searchFieldFocused || !searchQuery.isEmpty)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("remote.memorySearchBar")
+    }
+
+    @ViewBuilder
+    private func overviewCategoryCard(
+        _ card: MemoryOverviewSnapshot.CategoryCard,
+        colors: MemoryNotebookPalette,
+        v2: MemoryV2Palette
+    ) -> some View {
+        let title = categoryDisplayTitle(for: card)
+        let unit = categoryDisplayUnit(for: card.kind, count: card.totalCount)
+        let symbol = categorySymbol(for: card.kind)
+        let tone = card.visualTone.tokens(dark: scheme == .dark)
+        let activeChip: MemoryOverviewSnapshot.CategoryCard.Chip? = {
+            guard let selectedChip, selectedChip.categoryID == card.id else { return nil }
+            return card.chips.first(where: { $0.id == selectedChip.chipID })
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                toggleCategoryFilter(card.id)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(tone.accentInk.swiftUIColor)
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(tone.labelInk.swiftUIColor)
+                    Spacer(minLength: 8)
+                    Circle()
+                        .fill(tone.indicatorDot.swiftUIColor)
+                        .frame(width: 5, height: 5)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
+
+            HStack(alignment: .bottom, spacing: 12) {
+                Button {
+                    toggleCategoryFilter(card.id)
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text("\(card.totalCount)")
+                            .font(.system(size: 25, weight: .semibold))
+                            .tracking(-0.5)
+                            .monospacedDigit()
+                            .foregroundStyle(colors.ink)
+                        Text("\(unit) ›")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(colors.secondaryInk)
+                    }
+                    .frame(minHeight: 32, alignment: .bottomLeading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(title)，共 \(card.totalCount) \(unit)")
+                .accessibilityHint(String(localized: "筛选查看该分类"))
+
+                Spacer(minLength: 4)
+
+                if !card.chips.isEmpty {
+                    MemoryChipFlowLayout(horizontalAlignment: .trailing, horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(card.chips) { chip in
+                            let isSelected = activeChip?.id == chip.id
+                            Button {
+                                toggleChipSelection(categoryID: card.id, chipID: chip.id)
+                            } label: {
+                                Text(chip.label)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? tone.chipSelectedInk.swiftUIColor : colors.ink.opacity(0.84))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5.5)
+                                    .background(
+                                        isSelected ? tone.chipSelectedFill.swiftUIColor : tone.chipFill.swiftUIColor,
+                                        in: Capsule()
+                                    )
+                                    .overlay {
+                                        if isSelected {
+                                            Capsule()
+                                                .strokeBorder(tone.chipSelectedBorder.swiftUIColor, lineWidth: 0.6)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .accessibilityIdentifier("remote.memoryOverviewChip.\(chip.id)")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+
+            if let chip = activeChip {
+                VStack(alignment: .leading, spacing: 0) {
+                    Divider()
+                        .overlay(tone.border.swiftUIColor)
+                        .padding(.bottom, 9)
+
+                    NavigationLink {
+                        RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: chip.id)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(chip.fullTitle)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(colors.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                if let date = chip.dateBadge, !date.isEmpty {
+                                    Text(date)
+                                        .font(.system(size: 11, weight: .regular))
+                                        .monospacedDigit()
+                                        .foregroundStyle(colors.secondaryInk)
+                                }
+                            }
+                            if !chip.excerpt.isEmpty {
+                                Text(chip.excerpt)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(colors.secondaryInk)
+                                    .lineLimit(2)
+                                    .lineSpacing(2)
+                            }
+                            HStack(spacing: 3) {
+                                Text("查看全文")
+                                    .font(.system(size: 12, weight: .medium))
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            .foregroundStyle(tone.accentInk.swiftUIColor)
+                            .padding(.top, 1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("remote.memoryOverviewPreview.\(chip.id)")
+                }
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 17)
+        .padding(.top, 14)
+        .padding(.bottom, 15)
+        .memoryV2Sheet(
+            cornerRadius: 20,
+            palette: v2,
+            fill: tone.surface.swiftUIColor,
+            border: tone.border.swiftUIColor
+        )
+        .accessibilityIdentifier("remote.memoryOverviewCard.\(card.id)")
+    }
+
+    private func categoryFilterBar(
+        for folder: MemoryVaultFolderNode,
+        colors: MemoryNotebookPalette
+    ) -> some View {
+        let folderKind = MemoryOverviewSnapshot.categoryKind(forRootSegment: folder.id)
+        let tone = MemoryCategoryVisualTone.tone(for: folderKind).tokens(dark: scheme == .dark)
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(tone.accentInk.swiftUIColor)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(folder.name)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(colors.ink)
+                Text("\(folder.totalItemCount)")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(colors.secondaryInk)
+            }
+            Spacer(minLength: 8)
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                    selectedCategoryID = nil
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("返回全部")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .foregroundStyle(tone.chipSelectedInk.swiftUIColor)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(tone.chipSelectedFill.swiftUIColor, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("remote.memoryCategoryFilterClear")
+        }
+        .padding(.horizontal, 4)
+        .padding(.bottom, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("remote.memoryCategoryFilterBar")
     }
 
     private var showsLearnedPreferencesRow: Bool {
@@ -337,7 +955,7 @@ struct RemoteMemoryView: View {
                     .foregroundStyle(colors.secondaryInk.opacity(0.5))
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
             .contentShape(Rectangle())
@@ -400,7 +1018,7 @@ struct RemoteMemoryView: View {
                         .lineSpacing(2)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
             .contentShape(Rectangle())
@@ -520,19 +1138,19 @@ private struct VaultFolderHeaderRow: View {
                 }
 
                 Text(node.name)
-                    .font(.system(size: isRoot ? 20 : 15.5, weight: isRoot ? .bold : .semibold))
-                    .tracking(isRoot ? -0.3 : -0.1)
-                    .foregroundStyle(isRoot ? colors.ink : colors.ink.opacity(0.82))
+                    .font(.system(size: isRoot ? 17 : 14.5, weight: .semibold))
+                    .tracking(isRoot ? -0.2 : -0.1)
+                    .foregroundStyle(isRoot ? colors.ink : colors.ink.opacity(0.84))
                     .lineLimit(1)
 
                 Spacer(minLength: 6)
 
                 Text("\(node.totalItemCount)")
-                    .font(.system(size: isRoot ? 13 : 12, weight: isRoot ? .medium : .regular))
+                    .font(.system(size: isRoot ? 12.5 : 12, weight: isRoot ? .medium : .regular))
                     .monospacedDigit()
                     .foregroundStyle(colors.secondaryInk.opacity(isRoot ? 0.8 : 0.65))
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
             .padding(.vertical, isRoot ? 9 : 6)
             .frame(maxWidth: .infinity, minHeight: isRoot ? 44 : 34, alignment: .leading)
             .contentShape(Rectangle())

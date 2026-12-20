@@ -919,6 +919,7 @@ struct MemoryVaultTree: Equatable, Sendable {
             case "journal", "journals": return String(localized: "每日日志")
             case "people", "person": return String(localized: "人物档案")
             case "topics", "topic": return String(localized: "专题活页")
+            case "life": return String(localized: "生活")
             case "core": return String(localized: "核心记忆")
             case "briefing": return String(localized: "晨间简报")
             default: break
