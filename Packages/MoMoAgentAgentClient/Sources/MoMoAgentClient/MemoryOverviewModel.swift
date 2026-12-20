@@ -66,20 +66,12 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
     }
 
     public let categories: [CategoryCard]
-    public let totalActiveCount: Int
 
-    public init(
-        categories: [CategoryCard],
-        totalActiveCount: Int
-    ) {
+    public init(categories: [CategoryCard]) {
         self.categories = categories
-        self.totalActiveCount = totalActiveCount
     }
 
-    public static let empty = MemoryOverviewSnapshot(
-        categories: [],
-        totalActiveCount: 0
-    )
+    public static let empty = MemoryOverviewSnapshot(categories: [])
 
     public static func build(
         from memories: [ContextMemory],
@@ -110,7 +102,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             if !base.isEmpty {
                 if byUniqueBasename[base] == nil {
                     byUniqueBasename[base] = item.id
-                } else {
+                } else if byUniqueBasename[base] != item.id {
                     byUniqueBasename[base] = .some(nil) // Ambiguous basename
                 }
             }
@@ -155,6 +147,9 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             let fileName = (memory.path as NSString?)?.lastPathComponent.lowercased() ?? ""
             let isIndex = fileName == "overview.md" || fileName == "index.md" || fileName == "readme.md"
 
+            if analyzedByID[memory.id] == nil {
+                analyzedOrder.append(memory.id)
+            }
             analyzedByID[memory.id] = AnalyzedItem(
                 memory: memory,
                 rootSegment: rootSegment,
@@ -166,7 +161,6 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                 isIndexDocument: isIndex,
                 activityDays: days
             )
-            analyzedOrder.append(memory.id)
         }
 
         // Propagate real activity days from dated journal notebooks to the notebooks they reference.
@@ -278,10 +272,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             }
         }
 
-        return MemoryOverviewSnapshot(
-            categories: categories,
-            totalActiveCount: active.count
-        )
+        return MemoryOverviewSnapshot(categories: categories)
     }
 
     // MARK: - Classification & Ordering Helpers
@@ -438,12 +429,6 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             .map(\.iso)
     }
 
-    private static func formatISODate(_ date: Date, calendar: Calendar) -> String {
-        let comps = calendar.dateComponents([.year, .month, .day], from: date)
-        guard let y = comps.year, let m = comps.month, let d = comps.day else { return "" }
-        return String(format: "%04d-%02d-%02d", y, m, d)
-    }
-
     private static func parseFlexibleDate(_ raw: String, endDay: Date, calendar: Calendar) -> Date? {
         if let exact = extractISODates(in: raw, calendar: calendar).first {
             return exact <= endDay ? exact : nil
@@ -525,7 +510,6 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             || (memory.path?.lowercased().hasSuffix(".md") == true)
 
         var dateBadge: String? = nil
-        var parsedBadgeISO: String? = nil
         var working = trimmed
 
         if let regex = stampRegex,
@@ -535,23 +519,12 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             let rem = String(working[fullRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !rem.isEmpty {
                 let candidate = String(working[dRange])
-                if let validDay = parseFlexibleDate(candidate, endDay: endDay, calendar: calendar) {
+                if parseFlexibleDate(candidate, endDay: endDay, calendar: calendar) != nil {
                     dateBadge = candidate
-                    parsedBadgeISO = formatISODate(validDay, calendar: calendar)
                 }
                 working = rem
             }
         }
-
-        let allISOStrings = extractPastOrTodayISOStrings(in: working, endDay: endDay, calendar: calendar)
-        let pathISOStrings = memory.path.map {
-            extractPastOrTodayISOStrings(in: $0, endDay: endDay, calendar: calendar)
-        } ?? []
-        var candidateISOs = allISOStrings + pathISOStrings
-        if let parsedBadgeISO, !parsedBadgeISO.isEmpty {
-            candidateISOs.append(parsedBadgeISO)
-        }
-        let latestISO = candidateISOs.max() ?? ""
 
         let fullTitle: String
         let excerpt: String
@@ -561,9 +534,14 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             var firstBullet: String? = nil
             var firstParagraph: String? = nil
 
-            for rawLine in working.components(separatedBy: .newlines) {
+            let lines = stripLeadingFrontmatter(working.components(separatedBy: .newlines))
+            for rawLine in lines {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty, !line.hasPrefix("```") else { continue }
+                guard !line.isEmpty,
+                      !line.hasPrefix("```"),
+                      !isMarkdownThematicBreak(line) else {
+                    continue
+                }
                 if line.hasPrefix("# ") && rawHeading == nil {
                     rawHeading = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
                     continue
@@ -579,7 +557,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     let cleaned = cleanText(line)
                     if !cleaned.isEmpty { firstParagraph = cleaned }
                 }
-                if rawHeading != nil && (firstBullet != nil || firstParagraph != nil) {
+                if rawHeading != nil && firstBullet != nil {
                     break
                 }
             }
@@ -595,8 +573,14 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     resolved = stripped
                 }
             }
-            if dateBadge == nil && !latestISO.isEmpty {
-                dateBadge = latestISO
+            if dateBadge == nil {
+                let bodyISOs = extractPastOrTodayISOStrings(in: working, endDay: endDay, calendar: calendar)
+                let pathISOs = memory.path.map {
+                    extractPastOrTodayISOStrings(in: $0, endDay: endDay, calendar: calendar)
+                } ?? []
+                if let latestISO = (bodyISOs + pathISOs).max(), !latestISO.isEmpty {
+                    dateBadge = latestISO
+                }
             }
             fullTitle = cleanText(resolved)
             excerpt = firstBullet ?? firstParagraph ?? ""
@@ -737,6 +721,35 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             return false
         }
         return CharacterSet.alphanumerics.contains(scalar) && scalar.isASCII
+    }
+
+    private static func stripLeadingFrontmatter(_ lines: [String]) -> ArraySlice<String> {
+        guard let firstNonEmpty = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
+              lines[firstNonEmpty].trimmingCharacters(in: .whitespaces) == "---" else {
+            return lines[...]
+        }
+        var index = lines.index(after: firstNonEmpty)
+        while index < lines.endIndex {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            if trimmed == "---" || trimmed == "..." {
+                return lines[lines.index(after: index)...]
+            }
+            if trimmed.hasPrefix("# ") {
+                // Not valid YAML frontmatter — fall back to treating the leading --- as a thematic break.
+                return lines[...]
+            }
+            index = lines.index(after: index)
+        }
+        return lines[...]
+    }
+
+    private static func isMarkdownThematicBreak(_ line: String) -> Bool {
+        let stripped = line.filter { $0 != " " && $0 != "\t" }
+        guard stripped.count >= 3, let marker = stripped.first,
+              marker == "-" || marker == "*" || marker == "_" else {
+            return false
+        }
+        return stripped.allSatisfy { $0 == marker }
     }
 
     private static func humanizedPath(_ rawPath: String?) -> String? {

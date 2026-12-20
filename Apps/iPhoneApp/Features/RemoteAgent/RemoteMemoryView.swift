@@ -8,6 +8,16 @@ final class RemoteMemoryProjection {
         let memories: [ContextMemory]
         let query: String
         let referenceDay: Date
+
+        init(
+            memories: [ContextMemory],
+            query: String,
+            referenceDay: Date = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+        ) {
+            self.memories = memories
+            self.query = query
+            self.referenceDay = referenceDay
+        }
     }
 
     private(set) var tree: MemoryVaultTree = .empty
@@ -78,7 +88,7 @@ private struct MemoryV2Palette {
     }
 
     var searchSurface: Color {
-        dark ? Self.rgb(0x1E1E21) : Self.rgb(0xECEBE7)
+        dark ? Self.rgb(0x1E1E21) : Self.rgb(0xEEEDE9)
     }
 
     var searchBorder: Color {
@@ -162,20 +172,22 @@ private struct MemoryChipFlowLayout: Layout {
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        let proposedWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        let maxWidth = proposedWidth ?? .greatestFiniteMagnitude
         let rows = arrangeRows(maxWidth: maxWidth, subviews: subviews)
         let width = rows.map(\.width).max() ?? 0
         let totalHeight = rows.enumerated().reduce(CGFloat(0)) { acc, pair in
             acc + pair.element.height + (pair.offset > 0 ? verticalSpacing : 0)
         }
         return CGSize(
-            width: proposal.width ?? width,
+            width: proposedWidth ?? width,
             height: totalHeight
         )
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let rows = arrangeRows(maxWidth: bounds.width, subviews: subviews)
+        let maxWidth = bounds.width.isFinite ? bounds.width : .greatestFiniteMagnitude
+        let rows = arrangeRows(maxWidth: maxWidth, subviews: subviews)
         var y = bounds.minY
         for row in rows {
             let startX: CGFloat
@@ -327,10 +339,6 @@ struct RemoteMemoryView: View {
         if !trimmedQuery.isEmpty {
             return true
         }
-        if let activeFilteredFolder,
-           folderID.caseInsensitiveCompare(activeFilteredFolder.id) == .orderedSame {
-            return true
-        }
         let current = expandedFolderIDs ?? vaultTree.defaultExpandedFolderIDs
         return current.contains(folderID)
     }
@@ -470,7 +478,7 @@ struct RemoteMemoryView: View {
                         .padding(.horizontal, 4)
                 } else {
                     if let filteredFolder = activeFilteredFolder {
-                        categoryFilterBar(for: filteredFolder, colors: colors, v2: v2)
+                        categoryFilterBar(for: filteredFolder, colors: colors)
                     } else if showsOverviewSections {
                         VStack(alignment: .leading, spacing: 11) {
                             ForEach(overview.categories) { card in
@@ -665,7 +673,7 @@ struct RemoteMemoryView: View {
                     "",
                     text: $searchQuery,
                     prompt: Text("搜索笔记、项目、人物…")
-                        .foregroundStyle(colors.secondaryInk.opacity(0.78))
+                        .foregroundStyle(colors.secondaryInk)
                 )
                 .font(.system(size: 14.5))
                 .foregroundStyle(colors.ink)
@@ -749,6 +757,7 @@ struct RemoteMemoryView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHidden(true)
 
             HStack(alignment: .bottom, spacing: 12) {
                 Button {
@@ -762,7 +771,7 @@ struct RemoteMemoryView: View {
                             .foregroundStyle(colors.ink)
                         Text("\(unit) ›")
                             .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(colors.secondaryInk.opacity(0.76))
+                            .foregroundStyle(colors.secondaryInk)
                     }
                     .frame(minHeight: 32, alignment: .bottomLeading)
                     .contentShape(Rectangle())
@@ -826,7 +835,7 @@ struct RemoteMemoryView: View {
                                     Text(date)
                                         .font(.system(size: 11, weight: .regular))
                                         .monospacedDigit()
-                                        .foregroundStyle(colors.secondaryInk.opacity(0.75))
+                                        .foregroundStyle(colors.secondaryInk)
                                 }
                             }
                             if !chip.excerpt.isEmpty {
@@ -868,8 +877,7 @@ struct RemoteMemoryView: View {
 
     private func categoryFilterBar(
         for folder: MemoryVaultFolderNode,
-        colors: MemoryNotebookPalette,
-        v2: MemoryV2Palette
+        colors: MemoryNotebookPalette
     ) -> some View {
         let folderKind = MemoryOverviewSnapshot.categoryKind(forRootSegment: folder.id)
         let tone = MemoryCategoryVisualTone.tone(for: folderKind).tokens(dark: scheme == .dark)

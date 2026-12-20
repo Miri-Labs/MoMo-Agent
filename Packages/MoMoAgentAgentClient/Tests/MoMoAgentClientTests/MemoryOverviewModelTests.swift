@@ -52,8 +52,7 @@ final class MemoryOverviewModelTests: XCTestCase {
             makeMemory(id: "f1", text: "# 已遗忘项目\n2026-12-19", kind: "project", status: "forgotten", path: "projects/old.md"),
         ]
         let snapshot = MemoryOverviewSnapshot.build(from: excluded, referenceDate: ref, calendar: shanghaiCalendar)
-        XCTAssertEqual(snapshot.totalActiveCount, 0)
-        XCTAssertTrue(snapshot.categories.isEmpty)
+        XCTAssertEqual(snapshot, .empty)
     }
 
     func testSingleFlatCoreVaultOmitsOverviewCategories() {
@@ -63,7 +62,6 @@ final class MemoryOverviewModelTests: XCTestCase {
             makeMemory(id: "c2", text: "**【工作习惯】**：先看结论再看细节。", kind: "user"),
         ]
         let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
-        XCTAssertEqual(snapshot.totalActiveCount, 2)
         XCTAssertTrue(snapshot.categories.isEmpty, "Flat legacy core-only vaults should stay uncluttered")
     }
 
@@ -131,7 +129,6 @@ final class MemoryOverviewModelTests: XCTestCase {
         ]
 
         let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
-        XCTAssertEqual(snapshot.totalActiveCount, memories.count)
         XCTAssertEqual(snapshot.categories.map(\.kind), [.projects, .people, .life, .topics])
         XCTAssertEqual(snapshot.categories.map(\.totalCount), [3, 2, 1, 1])
 
@@ -307,7 +304,7 @@ final class MemoryOverviewModelTests: XCTestCase {
         let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
         let projectsCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .projects })
 
-        // Outside the 14-day window, fallback ranking must sort by valid past/today latestISODate:
+        // Chip ranking and dateBadge must use only valid past/today dates:
         // proj-more-recent (2026-11-20) > proj-future-milestone (2026-10-10) > proj-only-future-invalid (none).
         XCTAssertEqual(
             projectsCard.chips.map(\.id),
@@ -513,5 +510,94 @@ final class MemoryOverviewModelTests: XCTestCase {
         let projects = MemoryCategoryVisualTone.tone(for: .projects)
         XCTAssertEqual(projects.light.accentInk.hex, 0x566D82)
         XCTAssertEqual(projects.dark.accentInk.hex, 0x8FA7BE)
+    }
+
+    func testExcerptSkipsYAMLFrontmatterThematicBreaksAndPrefersBullets() throws {
+        let ref = makeDate(2026, 12, 19)
+        let memories = [
+            makeMemory(
+                id: "p-frontmatter",
+                text: """
+                ---
+                title: frontmatter-only
+                tags: [work]
+                ---
+                # 视觉打磨方案
+                ***
+                这是一段背景说明。
+                - 核心目标是提升轻纸感层级。
+                """,
+                kind: "project",
+                path: "projects/visual-polish.md"
+            ),
+            makeMemory(
+                id: "p-thematic",
+                text: """
+                # 架构拆分
+                ---
+                _ _ _
+                - 保持 Model 层纯 Foundation。
+                """,
+                kind: "project",
+                path: "projects/arch-split.md"
+            ),
+            makeMemory(
+                id: "p-para-only",
+                text: """
+                # 纯段落笔记
+                ---
+                只有一段正文，没有列表项。
+                """,
+                kind: "project",
+                path: "projects/para-only.md"
+            ),
+        ]
+
+        let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
+        let projectsCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .projects })
+        let byID = Dictionary(uniqueKeysWithValues: projectsCard.chips.map { ($0.id, $0) })
+
+        XCTAssertEqual(byID["p-frontmatter"]?.fullTitle, "视觉打磨方案")
+        XCTAssertEqual(byID["p-frontmatter"]?.excerpt, "核心目标是提升轻纸感层级。")
+        XCTAssertEqual(byID["p-thematic"]?.excerpt, "保持 Model 层纯 Foundation。")
+        XCTAssertEqual(byID["p-para-only"]?.excerpt, "只有一段正文，没有列表项。")
+    }
+
+    func testDuplicateMemoryIDDoesNotDoubleCountOrEmitDuplicateChips() throws {
+        let ref = makeDate(2026, 12, 19)
+        let memories = [
+            makeMemory(
+                id: "dup-1",
+                text: "# 旧版本标题\n## 2026-12-10\n- 旧摘要。",
+                kind: "project",
+                path: "projects/dup.md"
+            ),
+            makeMemory(
+                id: "dup-1",
+                text: "# 最新版本标题\n## 2026-12-18\n- 最新摘要。",
+                kind: "project",
+                path: "projects/dup.md"
+            ),
+            makeMemory(
+                id: "other-1",
+                text: "# 另一个项目\n## 2026-12-12\n- 正常条目。",
+                kind: "project",
+                path: "projects/other.md"
+            ),
+            makeMemory(
+                id: "journal-1219",
+                text: "# 2026-12-19 · 日志\n- 跟进 [[dup]] 进展。",
+                kind: "journal",
+                path: "journal/2026-12/2026-12-19.md"
+            ),
+        ]
+
+        let snapshot = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
+        let projectsCard = try XCTUnwrap(snapshot.categories.first { $0.kind == .projects })
+
+        XCTAssertEqual(projectsCard.totalCount, 2)
+        XCTAssertEqual(projectsCard.chips.map(\.id), ["dup-1", "other-1"])
+        XCTAssertEqual(projectsCard.chips.first?.fullTitle, "最新版本标题")
+        XCTAssertEqual(projectsCard.chips.first?.excerpt, "最新摘要。")
     }
 }
