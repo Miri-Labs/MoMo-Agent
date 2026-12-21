@@ -178,8 +178,9 @@ final class PhoneMacConnectionManager {
         }
     }
 
-    func foreground(monitor: NWPathMonitor? = NWPathMonitor()) {
-        guard !active else { return }
+    @discardableResult
+    func foreground(monitor: NWPathMonitor? = NWPathMonitor()) -> Bool {
+        guard !active else { return false }
         active = true
         pathSessionID = UUID()
         let wasLongSuspension: Bool
@@ -191,7 +192,7 @@ final class PhoneMacConnectionManager {
         backgroundedAt = nil
         request(wasLongSuspension ? .longForeground : .foreground)
         startBetterRouteLoopIfNeeded()
-        guard let monitor else { return }
+        guard let monitor else { return wasLongSuspension }
         self.monitor = monitor
         monitor.pathUpdateHandler = { [weak self, weak monitor] path in
             let satisfied = path.status == .satisfied
@@ -206,6 +207,7 @@ final class PhoneMacConnectionManager {
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.momoagent.remote.path"))
+        return wasLongSuspension
     }
 
     /// Serializes `NWPathMonitor` updates on `@MainActor` so async transport resets (`onPathUpdate`, e.g.

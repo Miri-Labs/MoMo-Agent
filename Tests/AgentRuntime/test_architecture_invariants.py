@@ -1545,6 +1545,44 @@ fun renderViaUnsafe(web: WebView, payload: String) {
             self.assertEqual(len(v_json), 1, v_json)
             self.assertIn("invalid JSON", v_json[0])
 
+    def test_attachment_count_limit_parity_guard_is_falsifiable(self) -> None:
+        self.assertEqual(INV._find_attachment_count_limit_parity_violations(ROOT), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "Apps/MacApp/Runtime/superagent_gateway.py": "MAX_MESSAGE_ATTACHMENT_COUNT = 9\n",
+                "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift": "public static let maxAttachmentCount = 9\n",
+                "Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentModels.kt": "const val MAX_ATTACHMENT_COUNT: Int = 9\n",
+                "Apps/ClientUI/ClientControls.swift": "let ok = attachments.count < AgentAttachment.maxAttachmentCount\n",
+                "Apps/ClientUI/ComposerSurface.swift": "let ok = attachments.count < AgentAttachment.maxAttachmentCount\n",
+                "Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt": "val ok = list.size < AgentAttachment.MAX_ATTACHMENT_COUNT\n",
+                "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt": "val ok = list.size < AgentAttachment.MAX_ATTACHMENT_COUNT\n",
+            }
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            self.assertEqual(INV._find_attachment_count_limit_parity_violations(root), [])
+
+            # Mutation 1: Python drifts back to 4 while clients stay at 9
+            (root / "Apps/MacApp/Runtime/superagent_gateway.py").write_text(
+                "MAX_MESSAGE_ATTACHMENT_COUNT = 4\n", encoding="utf-8"
+            )
+            v_drift = INV._find_attachment_count_limit_parity_violations(root)
+            self.assertEqual(len(v_drift), 1, v_drift)
+            self.assertIn("drift or regression", v_drift[0])
+
+            # Mutation 2: UI hardcodes 4 instead of shared constant
+            (root / "Apps/MacApp/Runtime/superagent_gateway.py").write_text(
+                "MAX_MESSAGE_ATTACHMENT_COUNT = 9\n", encoding="utf-8"
+            )
+            (root / "Apps/ClientUI/ComposerSurface.swift").write_text(
+                "let ok = attachments.count < 4\n", encoding="utf-8"
+            )
+            v_ui = INV._find_attachment_count_limit_parity_violations(root)
+            self.assertEqual(len(v_ui), 1, v_ui)
+            self.assertIn("ComposerSurface.swift", v_ui[0])
+
 
 if __name__ == "__main__":
     unittest.main()

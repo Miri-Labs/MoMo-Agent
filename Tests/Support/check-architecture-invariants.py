@@ -3192,6 +3192,49 @@ def _find_phone_background_delivery_violations(source: str) -> list[str]:
     return violations
 
 
+def _find_attachment_count_limit_parity_violations(root: Path) -> list[str]:
+    """Verify per-message attachment count limit stays aligned across Mac Python gateway,
+    Swift AgentAttachment, Kotlin AgentAttachment, and Apple/Android composer UI call sites.
+    """
+    violations: list[str] = []
+    targets = (
+        ("Apps/MacApp/Runtime/superagent_gateway.py", r"\bMAX_MESSAGE_ATTACHMENT_COUNT\s*=\s*(\d+)\b", "Python MAX_MESSAGE_ATTACHMENT_COUNT"),
+        ("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift", r"\bpublic\s+static\s+let\s+maxAttachmentCount\s*=\s*(\d+)\b", "Swift AgentAttachment.maxAttachmentCount"),
+        ("Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentModels.kt", r"\bconst\s+val\s+MAX_ATTACHMENT_COUNT\s*:\s*Int\s*=\s*(\d+)\b", "Kotlin AgentAttachment.MAX_ATTACHMENT_COUNT"),
+    )
+    limits: dict[str, int] = {}
+    for rel_path, pattern, label in targets:
+        path = root / rel_path
+        if not path.is_file():
+            violations.append(f"{rel_path}: missing file for {label}")
+            continue
+        text = path.read_text(encoding="utf-8")
+        m = re.search(pattern, text)
+        if not m:
+            violations.append(f"{rel_path}: missing {label} constant definition")
+            continue
+        limits[label] = int(m.group(1))
+    if len(limits) == len(targets):
+        unique_values = set(limits.values())
+        if len(unique_values) != 1 or next(iter(unique_values)) < 9:
+            summary = ", ".join(f"{k}={v}" for k, v in limits.items())
+            violations.append(f"Per-message attachment count limit drift or regression (< 9): {summary}")
+
+    ui_checks = (
+        ("Apps/ClientUI/ClientControls.swift", "AgentAttachment.maxAttachmentCount"),
+        ("Apps/ClientUI/ComposerSurface.swift", "AgentAttachment.maxAttachmentCount"),
+        ("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt", "AgentAttachment.MAX_ATTACHMENT_COUNT"),
+        ("Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt", "AgentAttachment.MAX_ATTACHMENT_COUNT"),
+    )
+    for rel_path, token in ui_checks:
+        path = root / rel_path
+        if path.is_file():
+            text = path.read_text(encoding="utf-8")
+            if token not in text:
+                violations.append(f"{rel_path}: must reference shared {token} instead of a hardcoded attachment count limit")
+    return violations
+
+
 def _find_transient_transport_error_misuse_violations(source: str, rel_path: str) -> list[str]:
     """Reject Swift type-checks or casts on `TransientTransportError` that skip `.isTransientTransportFailure`."""
     if "TransientTransportError" not in source:
@@ -5641,6 +5684,30 @@ def main() -> int:
     # 56. Apple *.xcstrings localization catalog integrity, English coverage & printf placeholder parity
     for violation in _find_apple_xcstrings_violations(ROOT):
         FAILURES.append(f"Apple xcstrings parity: {violation}")
+
+    # 57. Cross-platform per-message attachment count limit parity (Mac Python == Swift == Kotlin == 9)
+    for violation in _find_attachment_count_limit_parity_violations(ROOT):
+        FAILURES.append(f"Attachment count limit parity: {violation}")
+
+    # 58. Chat outbox disconnect recovery: cancellable attachment uploads, background outbox draining,
+    #     long-foreground breakDERP coalescing, and privacy-safe outbox diagnostics summary
+    settings_view = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
+    desktop_conn = read("Apps/MacApp/Desktop/DesktopModelConnection.swift")
+    check(
+        "pendingAttachmentUploads" in remote_store
+        and "cancelPendingAttachmentUploads(" in remote_store
+        and "public var hasPendingOutboxDelivery: Bool" in remote_store
+        and "public func deliverPendingInBackground()" in remote_store
+        and "public func outboxDiagnosticsSummary(" in remote_store
+        and "AgentClientError.http(408," in remote_store
+        and "hasPendingOutboxDelivery" in phone_remote
+        and "deliverPendingInBackground()" in phone_remote
+        and "prepareForLongForegroundWake(" in phone_remote
+        and "func prepareForLongForegroundWake(" in embedded_tailnet
+        and "outboxDiagnosticsSummary()" in settings_view
+        and "outboxDiagnosticsSummary()" in desktop_conn,
+        "Chat outbox disconnect recovery: must track/cancel pendingAttachmentUploads across background/rebind/recovery, isolate single 408 on healthy SSE, wire hasPendingOutboxDelivery + deliverPendingInBackground into PhoneRemoteAgent, arm prepareForLongForegroundWake synchronously, and export outboxDiagnosticsSummary in iOS/Mac diagnostics",
+    )
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

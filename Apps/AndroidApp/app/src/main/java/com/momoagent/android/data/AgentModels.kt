@@ -53,6 +53,7 @@ data class AgentAttachment(
     @SerialName("asset_sha256") val assetSha256: String? = null,
 ) {
     companion object {
+        const val MAX_ATTACHMENT_COUNT: Int = 9
         const val MAX_ATTACHMENT_BYTES: Int = 50 * 1_048_576
         const val MAX_TOTAL_ATTACHMENT_BYTES: Long = 100L * 1_048_576L
         const val MAX_INLINE_LEGACY_IMAGE_BYTES: Int = 4 * 1_048_576

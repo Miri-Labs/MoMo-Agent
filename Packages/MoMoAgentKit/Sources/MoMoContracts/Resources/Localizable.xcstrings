@@ -4022,62 +4022,62 @@
         }
       }
     },
-    "一次最多添加 4 个附件": {
+    "一次最多添加 9 个附件": {
       "extractionState": "manual",
       "generatesSymbol": false,
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You can add up to 4 attachments at a time"
+            "value": "You can add up to 9 attachments at a time"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "一度に追加できる添付ファイルは 4 件までです"
+            "value": "一度に追加できる添付ファイルは 9 件までです"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "한 번에 최대 4개의 첨부 파일을 추가할 수 있어요"
+            "value": "한 번에 최대 9개의 첨부 파일을 추가할 수 있어요"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一次最多添加 4 个附件"
+            "value": "一次最多添加 9 个附件"
           }
         }
       }
     },
-    "一次最多添加 4 个附件。": {
+    "一次最多添加 9 个附件。": {
       "extractionState": "manual",
       "generatesSymbol": false,
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add up to 4 attachments at a time."
+            "value": "Add up to 9 attachments at a time."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "添付ファイルは一度に 4 つまで追加できます。"
+            "value": "添付ファイルは一度に 9 つまで追加できます。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "한 번에 최대 4개의 첨부 파일을 추가하세요."
+            "value": "한 번에 최대 9개의 첨부 파일을 추가하세요."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一次最多添加 4 个附件。"
+            "value": "一次最多添加 9 个附件。"
           }
         }
       }

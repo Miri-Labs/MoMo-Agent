@@ -368,6 +368,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private let draftWriter: DraftWriter
     @ObservationIgnored private let outboxWriter: OutboxWriter
     @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:]
+    @ObservationIgnored private var pendingAttachmentUploads: [UUID: (generation: UInt64, task: Task<AgentClient.UploadedAttachmentReceipt, Error>)] = [:]
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     /// Invoked when the Mac SSE stream pushes an ephemeral domain invalidation (`resource.changed`)
     /// so illustrations, memories, summaries, Today, transcripts, and voiceprints refresh immediately.
@@ -1592,11 +1593,46 @@ public final class RemoteTaskStore {
         }
     }
 
+    /// True when at least one local outbox message has not yet been admitted by the Mac
+    /// and remains eligible for automatic delivery (not permanently failed or needing review).
+    public var hasPendingOutboxDelivery: Bool {
+        tasks.contains { Self.isEligibleForOutboxDelivery($0) }
+    }
+
+    private static func isEligibleForOutboxDelivery(_ task: RemoteTask) -> Bool {
+        task.run == nil
+            && task.steeringRecovered != true
+            && !task.needsReview
+            && (!task.deliveryFailed || task.backgroundMessageIDs != nil)
+            && (task.backgroundMessageIDs == nil || task.firstAttemptAt != nil)
+    }
+
+    /// Cancels any in-flight background attachment uploads when an OS background task grant expires.
+    public func cancelBackgroundOutboxDelivery() {
+        guard observing == nil else { return }
+        cancelPendingAttachmentUploads()
+    }
+
+    private func cancelPendingAttachmentUploads(onlyBeforeGeneration generation: UInt64? = nil) {
+        if let generation {
+            for (taskID, entry) in pendingAttachmentUploads where entry.generation < generation {
+                entry.task.cancel()
+                pendingAttachmentUploads.removeValue(forKey: taskID)
+            }
+        } else {
+            for entry in pendingAttachmentUploads.values { entry.task.cancel() }
+            pendingAttachmentUploads.removeAll()
+        }
+    }
+
     /// Advances the transport recovery generation when a transport reset, silent-socket rotation,
     /// or route switch occurs so `supersedeInFlight: true` only cancels snapshots started before
     /// that recovery instead of aborting a healthy post-recovery snapshot mid-flight.
+    /// Also cancels any pre-recovery attachment uploads wedged on the old socket so outbox delivery
+    /// resumes promptly on the recovered link.
     public func noteTransportRecovery() {
         transportRecoveryGeneration &+= 1
+        cancelPendingAttachmentUploads(onlyBeforeGeneration: transportRecoveryGeneration)
     }
 
     /// Marks any currently active SSE subscription as predating a transport/server boundary so
@@ -1907,6 +1943,48 @@ public final class RemoteTaskStore {
         return eventCursor != previous
     }
 
+    /// Drains pending local outbox messages during a bounded OS background wake (`PhoneContextDelivery`
+    /// or `PhoneInboxRefresh`) without starting a foreground SSE subscription or putting foreground
+    /// connection state into backoff on transient wake failures.
+    @discardableResult public func deliverPendingInBackground() async throws -> Bool {
+        guard hasPendingOutboxDelivery else { return false }
+        guard canContactServer, !serverIsThrottling else { throw URLError(.resourceUnavailable) }
+        let previousConnectionState = connectionState
+        let previousConnectionFailures = connectionFailures
+        let previousNextAttempt = nextConnectionAttempt
+        if conversation == nil {
+            await discoverConversation(bestEffort: true, timeout: 12)
+            try Task.checkCancellation()
+        }
+        guard canContactServer, !serverIsThrottling else { throw URLError(.resourceUnavailable) }
+        // Background wakes own their own OS retry schedule; never inherit a stale foreground
+        // backoff deadline or poison foreground `connectionState` on a transient wake failure.
+        if nextConnectionAttempt != nil, !serverIsThrottling {
+            nextConnectionAttempt = nil
+        }
+        let pendingBefore = Set(tasks.filter { Self.isEligibleForOutboxDelivery($0) }.map(\.id))
+        guard !pendingBefore.isEmpty else { return false }
+        await deliverPending(userInitiated: false)
+        if observing == nil && !serverIsThrottling && connectionState == .retrying {
+            connectionState = previousConnectionState == .ready ? .ready : previousConnectionState
+            connectionFailures = previousConnectionFailures
+            nextConnectionAttempt = previousNextAttempt
+        }
+        if connectionState == .authenticationRequired {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let stillPending = tasks.filter {
+            pendingBefore.contains($0.id) && Self.isEligibleForOutboxDelivery($0)
+        }
+        if !stillPending.isEmpty {
+            if stillPending.allSatisfy({ inFlightSubmissions.contains($0.id) }) {
+                return false
+            }
+            throw URLError(.networkConnectionLost)
+        }
+        return true
+    }
+
     public func background() {
         flushPendingPersistence()
         stopActiveNetworkTasks(cancelInFlightPost: false)
@@ -1936,6 +2014,10 @@ public final class RemoteTaskStore {
         observing?.cancel(); observing = nil
         loadingCapabilities?.cancel()
         loadingCapabilities = nil
+        // Attachment uploads are content-addressed idempotent transfers that cannot survive
+        // transport suspension or route rebinding; always cancel them so `serialSubmissionInFlight`
+        // is never left wedged across background/foreground or route failover.
+        cancelPendingAttachmentUploads()
         if cancelInFlightPost {
             for post in pendingMessagePosts.values { post.cancel() }
         }
@@ -2289,6 +2371,54 @@ public final class RemoteTaskStore {
     /// Triggers the paired Mac gateway to build and upload a redacted diagnostics `.zip` bundle.
     public func uploadDiagnostics(_ payload: DiagnosticsUploadPayload) async throws -> DiagnosticsUploadResult {
         try await client.uploadDiagnostics(payload)
+    }
+
+    /// Returns a privacy-safe summary of local outbox state (counts, ages, and transport flags only;
+    /// never user text or attachment filenames) for inclusion in `logs/client-diagnostics.json`.
+    public func outboxDiagnosticsSummary(now currentDate: Date? = nil) -> [String: String] {
+        let referenceDate = currentDate ?? now()
+        var pendingCount = 0
+        var retryingCount = 0
+        var failedCount = 0
+        var needsReviewCount = 0
+        var pendingAttachmentsRemaining = 0
+        var pendingAttachmentsTotal = 0
+        var oldestPendingCreatedAt: Date?
+        for task in tasks {
+            if task.needsReview { needsReviewCount += 1 }
+            if task.deliveryFailed { failedCount += 1 }
+            if Self.isEligibleForOutboxDelivery(task) {
+                pendingCount += 1
+                if task.lastError != nil && task.retryableDeliveryError == true {
+                    retryingCount += 1
+                }
+                if let attachments = task.attachments, !attachments.isEmpty {
+                    pendingAttachmentsTotal += attachments.count
+                    pendingAttachmentsRemaining += attachments.filter { $0.data != nil && $0.assetSHA256 == nil }.count
+                }
+                if oldestPendingCreatedAt.map({ task.createdAt < $0 }) ?? true {
+                    oldestPendingCreatedAt = task.createdAt
+                }
+            }
+        }
+        var summary: [String: String] = [
+            "outbox_total_tasks": String(tasks.count),
+            "outbox_pending_count": String(pendingCount),
+            "outbox_retrying_count": String(retryingCount),
+            "outbox_failed_count": String(failedCount),
+            "outbox_needs_review_count": String(needsReviewCount),
+            "outbox_pending_attachments": "\(pendingAttachmentsRemaining)/\(pendingAttachmentsTotal)",
+            "outbox_in_flight_count": String(inFlightSubmissions.count),
+            "outbox_serial_in_flight": serialSubmissionInFlight ? "true" : "false",
+            "outbox_pending_uploads": String(pendingAttachmentUploads.count),
+            "outbox_store_connection_state": connectionState.rawValue,
+            "outbox_has_backoff": nextConnectionAttempt != nil ? "true" : "false",
+        ]
+        if let oldestPendingCreatedAt {
+            let ageSeconds = max(0, Int(referenceDate.timeIntervalSince(oldestPendingCreatedAt)))
+            summary["outbox_oldest_pending_age_s"] = String(ageSeconds)
+        }
+        return summary
     }
 
     /// Triggers the Mac gateway to export a redacted diagnostics `.zip` locally.
@@ -2884,6 +3014,12 @@ public final class RemoteTaskStore {
         // never silently bypass its durable inbox through the legacy /v1/runs door.
         guard original.sessionID != sharedSessionID || conversation != nil else { return }
         do {
+            if original.retryableDeliveryError == true, original.lastError != nil {
+                try? update(id, persistImmediately: false) {
+                    $0.lastError = nil
+                    $0.retryableDeliveryError = nil
+                }
+            }
             if original.firstAttemptAt == nil {
                 if original.attachments?.contains(where: { $0.recording != nil }) == true {
                     if conversation?.capabilities.recordingReferences != true {
@@ -2954,13 +3090,27 @@ public final class RemoteTaskStore {
                         let item = resolvedList[index]
                         guard let raw = item.data, item.assetSHA256 == nil else { continue }
                         let expectedDigest = Self.sha256Hex(raw)
-                        let receipt = try await request {
+                        let uploadGeneration = transportRecoveryGeneration
+                        let uploadTask = Task { [client] in
                             try await client.uploadConversationAttachment(
                                 raw,
                                 mediaType: item.mediaType,
                                 filename: item.name,
                                 operationID: item.id
                             )
+                        }
+                        pendingAttachmentUploads[id] = (generation: uploadGeneration, task: uploadTask)
+                        defer {
+                            if pendingAttachmentUploads[id]?.task == uploadTask {
+                                pendingAttachmentUploads.removeValue(forKey: id)
+                            }
+                        }
+                        let receipt = try await request {
+                            try await withTaskCancellationHandler {
+                                try await uploadTask.value
+                            } onCancel: {
+                                uploadTask.cancel()
+                            }
                         }
                         guard receipt.assetSHA256 == expectedDigest else {
                             throw StoreError.invalidResponse
@@ -2969,6 +3119,8 @@ public final class RemoteTaskStore {
                         let updated = item.withUploadedAsset(sha256: receipt.assetSHA256)
                         resolvedList[index] = updated
                         try update(id) { task in
+                            task.lastError = nil
+                            task.retryableDeliveryError = nil
                             if var current = task.attachments,
                                let matchIndex = current.firstIndex(where: { $0.id == item.id }) {
                                 current[matchIndex] = updated
@@ -4100,7 +4252,11 @@ public final class RemoteTaskStore {
             // a single slow RPC timeout (e.g. large attachment POST or read receipt) must
             // retry per-operation without flipping global chat connectionState to "disconnected".
             let liveStreamHealthy = subscription?.isConnected == true && confirmedInCurrentForeground
-            let isSingleRequestTimeout = (error as? URLError)?.code == .timedOut
+            let isSingleRequestTimeout: Bool = {
+                if (error as? URLError)?.code == .timedOut { return true }
+                if case AgentClientError.http(408, _, _, _) = error { return true }
+                return false
+            }()
             if !(liveStreamHealthy && isSingleRequestTimeout),
                (!AgentTransportFailure.isSocketOrLinkFailure(error) || confirmation == connectionConfirmation) {
                 recordConnectionFailure(error, operation: source)
@@ -4122,6 +4278,9 @@ public final class RemoteTaskStore {
     private static func isRepairableSocketFailure(_ error: Error) -> Bool {
         if let transportError = error as? URLError {
             return [URLError.badURL, .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(transportError.code)
+        }
+        if case AgentClientError.http(408, _, _, _) = error {
+            return true
         }
         return AgentTransportFailure.isSocketOrLinkFailure(error)
     }

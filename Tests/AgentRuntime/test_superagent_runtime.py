@@ -3658,6 +3658,38 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     forty_path.unlink(missing_ok=True)
 
+                # Per-message attachment count limit allows up to 9 items and rejects 10.
+                tiny_sha = hashlib.sha256(b"tiny-png").hexdigest()
+                tiny_path = gateway.attachment_assets / tiny_sha
+                tiny_path.write_bytes(b"tiny-png")
+                try:
+                    nine_items = [
+                        {
+                            "id": f"88888888-8888-8888-8888-88888888880{idx}",
+                            "name": f"img-{idx}.png",
+                            "kind": "image",
+                            "media_type": "image/png",
+                            "byte_count": 8,
+                            "asset_sha256": tiny_sha,
+                        }
+                        for idx in range(1, 10)
+                    ]
+                    self.assertEqual(len(gateway._validate_attachments(nine_items)), 9)
+                    ten_items = nine_items + [
+                        {
+                            "id": "88888888-8888-8888-8888-888888888810",
+                            "name": "img-10.png",
+                            "kind": "image",
+                            "media_type": "image/png",
+                            "byte_count": 8,
+                            "asset_sha256": tiny_sha,
+                        }
+                    ]
+                    with self.assertRaises(ValueError):
+                        gateway._validate_attachments(ten_items)
+                finally:
+                    tiny_path.unlink(missing_ok=True)
+
                 # Legacy inline user-uploaded image validation still allows up to 4 MiB single and 5 MiB total.
                 ok_img = _b64.b64encode(b"i" * (2 * 1024 * 1024)).decode("ascii")
                 validated = gateway._validate_attachments([

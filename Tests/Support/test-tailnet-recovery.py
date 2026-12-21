@@ -1397,6 +1397,33 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.setWakeDelay(nil)
         await raceNet.close()
         print("PASS: Notification-tap concurrent lane reset race, duplicate statusJSON, and 3s breakDERP coalescing verified")
+
+        // 9. Verify prepareForLongForegroundWake arms breakDERP synchronously before attachment uploads start
+        //    so a concurrent longForeground ensureForegroundReady(breakDERP: true) coalesces instead of
+        //    killing an already-started .attachments upload with a second bridge.resetUpstream().
+        let fgDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fgDir) }
+        try FileManager.default.createDirectory(at: fgDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"], health: [])
+        let fgNet = EmbeddedTailnet(directory: fgDir, device: "long-fg-wake")
+        try await fgNet.start()
+        fgNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.setWakeDelay(.milliseconds(100))
+        let armedLongFG = fgNet.prepareForLongForegroundWake(peer: "100.118.16.18")
+        precondition(armedLongFG, "prepareForLongForegroundWake must arm fresh breakDERP after suspension")
+        let attReq = URLRequest(url: URL(string: "http://100.118.16.18:8767/momo/v1/conversation/attachments")!)
+        let attTask = Task { try await fgNet.openDirectByteStream(attReq, lane: .attachments) }
+        try await Task.sleep(for: .milliseconds(25))
+        let longFGReArmed = await fgNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        let attStream = try await attTask.value
+        attStream.cancel()
+        precondition(!longFGReArmed, "Concurrent longForeground probe must coalesce with prepareForLongForegroundWake instead of firing a second breakDERP")
+        precondition(Probe.wakes == [true], "Long foreground wake + attachment upload must execute exactly one breakDERP=true wake; got \(Probe.wakes)")
+        Probe.setWakeDelay(nil)
+        await fgNet.close()
+        print("PASS: Long-foreground breakDERP coalescing before .attachments upload verified")
     }
 }
 

@@ -1324,13 +1324,25 @@ final class EmbeddedTailnet {
     /// first request never races ahead on a half-open background socket or a `breakDERP: false` prewarm.
     @discardableResult
     func prepareForNotificationWake(peer: String?) -> Bool {
+        prepareBreakDERPWake(peer: peer, activity: "notification-wake")
+    }
+
+    /// Arms a fresh DERP + Go h2c lane reset synchronously when returning from a long suspension
+    /// before `RemoteTaskStore.foreground()` starts outbox/attachment uploads, so uploads share the
+    /// single `breakDERP` wake instead of being killed mid-body by a racing `longForeground` probe.
+    @discardableResult
+    func prepareForLongForegroundWake(peer: String?) -> Bool {
+        prepareBreakDERPWake(peer: peer, activity: "long-foreground-wake")
+    }
+
+    private func prepareBreakDERPWake(peer: String?, activity: String) -> Bool {
         guard !signingOut, !signedOut, proxySettingsError == nil else { return false }
         guard let existing = node else {
             prewarm(peer: peer)
             return false
         }
         isSuspended = false
-        diagnostics.recordLink("activity", "notification-wake")
+        diagnostics.recordLink("activity", activity)
         let checkLoopbackBridge = !usesDirectInMemoryStream || clientProxy != nil
         let coveredByInFlightBreakDERP = proxyCheck != nil && activeProxyCheckWakeLevel >= .breakDERP
         let coveredByRecentBreakDERP = !checkLoopbackBridge
