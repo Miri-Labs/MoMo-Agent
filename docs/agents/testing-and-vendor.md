@@ -54,6 +54,10 @@ node Tests/Support/brand-motion.test.cjs
   ln -s <primary-checkout>/Vendor/SherpaOnnx/Binaries Vendor/SherpaOnnx/Binaries
   swift test --package-path Packages/MoMoAgentKit --filter MoMoRecordingTests
   ```
+- **Tailnet lifecycle & transport recovery (`EmbeddedTailnet` / `EmbeddedTailnetTransport`)** runs standalone against an offline `TailscaleKit` SDK double inside a self-cleaning temp directory:
+  ```sh
+  python3 -B Tests/Support/test-tailnet-recovery.py
+  ```
 - **Standalone macOS Desktop checks (`Tests/MacDesktop/`)** compile and run inside a self-cleaning temp scratch directory (reusing SwiftPM cache, leaving zero `.build` artifacts):
   ```sh
   python3 -B Tests/Support/run-mac-desktop-checks.py
