@@ -426,6 +426,11 @@ def advance(store, job, request):
                 if issue in ('quota', 'rate_limit', 'unavailable', 'auth'):
                     store.db.execute("""UPDATE recording_summaries SET state='waiting_provider',error=?,
                         resume_failed_at=?,defer_until=0 WHERE id=?""", (issue, run['updated_at'], job['id']))
+                elif run.get('non_retryable') or run.get('error') in ('content_rejected', 'unprocessable_entity'):
+                    store.db.execute(
+                        "UPDATE recording_summaries SET state='needs_review',error='content_rejected' WHERE id=?",
+                        (job['id'],),
+                    )
                 else:
                     retry_failed(store, job)
             elif run['status'] not in {'started', 'queued', 'running', 'stopping'}:

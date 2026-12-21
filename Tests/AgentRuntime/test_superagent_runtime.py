@@ -369,6 +369,94 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.triage.status()["pending"], 0)
         self.assertIn("先到的承诺", self.gateway.bridge.list_triggers(0)[0][-1]["text"])
 
+    async def test_truncated_screen_backs_off_instead_of_failing_open(self):
+        self.ingest("会议继续讨论方案细节")
+        self.ingest("另一段讨论预算")
+        with patch("recording_triage._prior_evidence") as lookup, patch(
+            "recording_triage._screen",
+            side_effect=[
+                Mock(text="", finish_reason="length", usage={"total_tokens": 1024}),
+                Mock(text="<think>正在反复思考这段录音是否重要但还没想完", finish_reason="", usage=None),
+            ],
+        ):
+            self.assertEqual(await self.triage.step(), 0)
+            self.assertGreater(await self.triage.step(), 0)
+            lookup.assert_not_called()
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        status = self.triage.status()
+        self.assertEqual(status["handoffs"], 0)
+        self.assertEqual(status["failures"], 2)
+        self.assertEqual(status["pending"], 2)
+        self.assertEqual(status["tokens"], 1024 + status["tokens"] - 1024)
+        self.assertEqual(status["estimated_calls"], 1)
+
+    async def test_fast_slow_defer_coalesces_piggybacks_and_applies_same_source_backpressure(self):
+        from recording_triage import DEFER_SILENCE_FLUSH_SECONDS
+
+        payload = make_source_payload("产品讨论", [])
+        start = time.time() - 600
+        self.append_window(payload, start, "大家先聊聊 Q3 的几个备选方向。")
+        self.append_window(payload, start + 60, "方向 A 偏向稳定性，方向 B 偏向速度。")
+
+        # 1. DEFER chunks buffer & coalesce into recording_deferred without waking Master immediately.
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage={"total_tokens": 200})):
+            await self.triage.step()
+            await self.triage.step()
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        self.assertEqual(self.triage.status()["deferred"], 2)
+        self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+
+        # 2. Silence >= DEFER_SILENCE_FLUSH_SECONDS flushes ONE merged card.
+        flushed = self.triage.flush_deferred(now=time.time() + DEFER_SILENCE_FLUSH_SECONDS + 1.0)
+        self.assertEqual(flushed, 1)
+        triggers = self.gateway.bridge.list_triggers(0)[0]
+        self.assertEqual(len(triggers), 1)
+        self.assertIn("方向 A 偏向稳定性", triggers[0]["text"])
+        self.assertIn("Q3 的几个备选方向", triggers[0]["text"])
+
+        # 3. NOW breaks through immediately and piggybacks another deferred recording onto the warm Master wake.
+        sid_other = self.ingest("长远规划的零散想法")
+        sid_urgent = self.ingest("等下三点会改到四点了，赶紧改日历")
+        with patch(
+            "recording_triage._screen",
+            side_effect=[Mock(text="DEFER", usage=None), Mock(text="NOW", usage=None)],
+        ):
+            await self.triage.step()
+            self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["deferred_buffered"], 0)
+        texts = "\n".join(ev["text"] for ev in self.gateway.bridge.list_triggers(0)[0])
+        self.assertIn("三点会改到四点", texts)
+        self.assertIn("长远规划的零散想法", texts)
+        self.assertTrue(sid_other and sid_urgent)
+
+        # 4. Same-source backpressure: an active inferred ticket on source_id defers KEEP, while NOW still passes.
+        bp_payload = make_source_payload("同场评审", [])
+        self.append_window(bp_payload, start + 120, "补充一条背景说明。")
+        bp_sid = f"{bp_payload['library_id']}/{bp_payload['session_id']}"
+        self.gateway._cached_tickets = [
+            {
+                "id": "tk-active",
+                "state": "running",
+                "strength": "inferred",
+                "threads": [f"momo:transcript:{bp_sid}:s0"],
+            }
+        ]
+        # New session segment (different thread, same source_id) triggers triage while tk-active is open.
+        self.append_window(bp_payload, start + 2200, "这里有个非紧急的顺带补充。")
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage=None)):
+            await self.triage.step()  # earlier segment
+            await self.triage.step()  # second segment under active inferred ticket -> backpressured
+        self.assertGreaterEqual(self.triage.status()["deferred_buffered"], 1)
+
+        self.append_window(bp_payload, start + 3500, "等等，线上刚刚报警了，立刻回滚！")
+        before_count = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage._screen", return_value=Mock(text="NOW", usage=None)):
+            await self.triage.step()
+        after_triggers = self.gateway.bridge.list_triggers(0)[0]
+        self.assertEqual(len(after_triggers), before_count + 1)
+        self.assertIn("线上刚刚报警了", after_triggers[-1]["text"])
+
 
 class RuntimeEngineConfigTests(unittest.TestCase):
     def test_upgrades_stock_prompt_parts_without_overwriting_custom_parts(self) -> None:
@@ -599,8 +687,10 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
         from backends.protocols import OneshotRequest
         from model_catalog import resolve_custom_model_profile
 
-        # 1. Legacy DesktopModel stamp `context_length: 128000` on MiniMax-M3.1-Flash auto-upgrades to 1,000,000.
+        # 1. Direct MiniMax `/v1` auto-upgrades to native `anthropic-messages` (`/anthropic`) with 1M context and 65,536 maxTokens cap.
         with tempfile.TemporaryDirectory() as tmp:
+            from provider_notice import provider_scope
+
             data = self._init_profile(
                 tmp,
                 {
@@ -612,12 +702,68 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             )
             llm = resolve_superagent_llm(data)
             self.assertEqual(llm["dsh_provider"], "momo-custom")
-            self.assertEqual(llm["wire_api"], "openai-completions")
+            self.assertEqual(llm["wire_api"], "anthropic-messages")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/anthropic")
             self.assertEqual(llm["context_window"], 1_000_000)
             provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["api"], "anthropic-messages")
+            self.assertEqual(provider_cfg["baseURL"], "https://api.minimaxi.com/anthropic")
             self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
+            self.assertEqual(provider_cfg["defaultMaxTokens"], 65_536)
+
+            # Provider scope hashes `/v1`, `/anthropic`, and `/anthropic/v1` identically (no split-brain holds).
+            scope_cfg = provider_scope(data)
+            scope_v1 = provider_scope(data, "custom", base_url="https://api.minimaxi.com/v1")
+            scope_ant = provider_scope(data, "custom", base_url="https://api.minimaxi.com/anthropic")
+            scope_ant_v1 = provider_scope(data, "custom", base_url="https://api.minimaxi.com/anthropic/v1")
+            self.assertEqual(scope_cfg, scope_v1)
+            self.assertEqual(scope_v1, scope_ant)
+            self.assertEqual(scope_ant, scope_ant_v1)
+
+            # Overseas `api.minimax.io/v1` also upgrades to `https://api.minimax.io/anthropic`.
+            io_profile = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimax.io/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+            )
+            self.assertEqual(io_profile.wire_api, "anthropic-messages")
+            self.assertEqual(io_profile.dsh_base_url, "https://api.minimax.io/anthropic")
+            self.assertEqual(io_profile.default_max_tokens, 65_536)
+
+        # 1b. Explicit `api: "openai-completions"` opt-out stays on OpenAI Chat Completions and honors maxTokens cap.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "api": "openai-completions",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["wire_api"], "openai-completions")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/v1")
+            provider_cfg = llm["providers_config"]["momo-custom"]
             self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
-            self.assertGreaterEqual(provider_cfg["defaultMaxTokens"], 131_072)
+            self.assertEqual(provider_cfg["defaultMaxTokens"], 65_536)
+
+            # OpenAI Chat Completions oneshot always forwards max_tokens (even >= 4096) and captures finish_reason.
+            fake_openai_resp = Mock(
+                choices=[Mock(message=Mock(content="DONE"), finish_reason="length")],
+                usage=Mock(prompt_tokens=100, completion_tokens=4096, total_tokens=4196, prompt_tokens_details=None),
+            )
+            fake_openai_client = Mock()
+            fake_openai_client.__enter__ = Mock(return_value=fake_openai_client)
+            fake_openai_client.__exit__ = Mock(return_value=False)
+            fake_openai_client.chat.completions.create.return_value = fake_openai_resp
+            with patch("openai.OpenAI", return_value=fake_openai_client):
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="summarize", max_tokens=4096, usage_source="summary"))
+            self.assertEqual(res.text, "DONE")
+            self.assertEqual(res.finish_reason, "length")
+            self.assertEqual(fake_openai_client.chat.completions.create.call_args.kwargs["max_tokens"], 4096)
 
         # 2. Explicit `context_length_explicit: True` honors 128000 without upgrading.
         with tempfile.TemporaryDirectory() as tmp:
@@ -634,7 +780,7 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             llm = resolve_superagent_llm(data)
             self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 128_000)
 
-        # 3. Custom `/anthropic` endpoints detect `anthropic-messages`, strip trailing `/v1`, and route direct_http via Anthropic SDK.
+        # 3. Custom `/anthropic` endpoints detect `anthropic-messages`, strip trailing `/v1`, skip thinking blocks, and capture stop_reason.
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(
                 tmp,
@@ -655,15 +801,20 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
             self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
 
-            fake_resp = Mock(content=[Mock(text="OK")], usage=Mock(input_tokens=10, output_tokens=2, cache_read_input_tokens=0, cache_creation_input_tokens=0))
+            fake_resp = Mock(
+                content=[Mock(type="thinking", thinking="internal chain"), Mock(type="text", text="OK")],
+                stop_reason="end_turn",
+                usage=Mock(input_tokens=10, output_tokens=2, cache_read_input_tokens=80, cache_creation_input_tokens=0),
+            )
             fake_client = Mock()
             fake_client.__enter__ = Mock(return_value=fake_client)
             fake_client.__exit__ = Mock(return_value=False)
             fake_client.messages.create.return_value = fake_resp
             with patch("anthropic_transport.build_anthropic_client", return_value=fake_client) as mock_client, \
                  patch("anthropic_transport.build_anthropic_kwargs", return_value={"model": "MiniMax-M3.1-Flash", "messages": [], "max_tokens": 256}):
-                res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256))
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256, usage_source="triage"))
             self.assertEqual(res.text, "OK")
+            self.assertEqual(res.finish_reason, "end_turn")
             mock_client.assert_called_once()
             self.assertEqual(mock_client.call_args.args[1], "https://api.minimaxi.com/anthropic")
             self.assertEqual(mock_client.call_args.kwargs["timeout"], 90.0)
@@ -699,7 +850,7 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
                 catalog_dirs=[cat_dir],
             )
             self.assertEqual(resolved.context_window, 1_000_000)
-            self.assertEqual(resolved.default_max_tokens, 131_072)
+            self.assertEqual(resolved.default_max_tokens, 65_536)
             self.assertEqual(resolved.compat, {
                 "supportsStore": False,
                 "maxTokensField": "max_tokens",

@@ -29,6 +29,7 @@ import urllib.request
 import uuid
 import zipfile
 
+from llm_usage_ledger import summarize_llm_usage
 from runtime_logging import (
     read_app_version_info,
     redact_paths,
@@ -431,7 +432,7 @@ def _sanitize_master_session(raw: Any) -> dict[str, Any] | None:
             if not isinstance(item, dict):
                 continue
             clean_ev: dict[str, Any] = {}
-            for k in ("seq", "status", "retry", "inputTokens", "outputTokens", "toolCalls"):
+            for k in ("seq", "status", "retry", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "toolCalls"):
                 v = item.get(k)
                 if isinstance(v, int) and not isinstance(v, bool):
                     clean_ev[k] = v
@@ -442,6 +443,21 @@ def _sanitize_master_session(raw: Any) -> dict[str, Any] | None:
             if clean_ev:
                 events.append(clean_ev)
         out["recent_events"] = events
+    raw_usage = raw.get("sessionUsage")
+    if isinstance(raw_usage, dict):
+        clean_usage: dict[str, dict[str, int]] = {}
+        for role in ("master", "worker", "memory"):
+            bucket = raw_usage.get(role)
+            if isinstance(bucket, dict):
+                clean_bucket = {
+                    k: v
+                    for k in ("calls", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalTokens")
+                    if isinstance((v := bucket.get(k)), int) and not isinstance(v, bool) and v >= 0
+                }
+                if clean_bucket:
+                    clean_usage[role] = clean_bucket
+        if clean_usage:
+            out["session_usage"] = clean_usage
     return out or None
 
 
@@ -573,6 +589,9 @@ def build_diagnostics_summary(
         "bridge": _read_bridge_metadata(data),
         "context_db": _read_context_db_stats(data),
     }
+    llm_usage = summarize_llm_usage(data, hours=48)
+    if llm_usage is not None:
+        summary["llm_usage_48h"] = llm_usage
     dsh_snap = _sanitize_dsh_snapshot(gw)
     if dsh_snap:
         summary["live_orchestrator"] = dsh_snap

@@ -5,6 +5,7 @@ import asyncio
 import base64
 from collections.abc import Callable
 from contextlib import closing, suppress
+import contextvars
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -60,11 +61,13 @@ from provider_notice import (
     classify_provider_issue,
     clear_provider_notice,
     clear_verified_provider,
+    is_non_retryable_content_error,
     looks_like_provider_issue_line,
     provider_display_label,
     read_provider_notice,
     record_provider_issue,
 )
+from llm_usage_ledger import extract_usage_breakdown, record_llm_usage
 from provider_quota import QuotaCache
 import scheduled_tasks as scheduled_tasks_mod
 from superagent_computer import SuperAgentComputer
@@ -101,6 +104,7 @@ from superagent_runtime import (
 )
 
 log = logging.getLogger("momo.superagent_gateway")
+_ONESHOT_USAGE_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("_ONESHOT_USAGE_SOURCE", default="")
 
 CAPABILITIES = dict(
     shared_conversation=True,
@@ -720,7 +724,17 @@ class SuperAgentGateway:
         self.dsh_work_dir = self.data / "superagent/work"
         self._trigger_wakeup = asyncio.Event()
         # AGY runs its own isolated triage. The DSH source otherwise wakes the full router.
-        self.recording_triage = RecordingTriage(self.data, self.bridge, self._trigger_wakeup) if manage_dsh else None
+        self.recording_triage = (
+            RecordingTriage(
+                self.data,
+                self.bridge,
+                self._trigger_wakeup,
+                has_active_source_ticket=self._has_active_inferred_source_ticket,
+            )
+            if manage_dsh
+            else None
+        )
+        self._last_dsh_session_usage: dict[str, dict[str, int]] = {}
         self._run_streams: dict[str, list[asyncio.Queue]] = {}
         self._tasks: list[asyncio.Task] = []
         self._cached_tickets: list[dict] = []
@@ -2257,6 +2271,7 @@ class SuperAgentGateway:
         self._cached_state = state
         self._cached_tickets = tickets
         self._cached_decisions = decisions
+        self._sync_dsh_session_usage(state)
         orch_error, orch_notice, orch_checked = self._inspect_dsh_provider_health(state, tickets, decisions)
 
         decisions_by_trigger = self._decisions_by_trigger(decisions)
@@ -2878,6 +2893,67 @@ class SuperAgentGateway:
 
     # ── Proactive Context Watcher ───────────────────────────────────────────────
 
+    def _has_active_inferred_source_ticket(self, source_id: str) -> bool:
+        if not source_id:
+            return False
+        prefix = f"momo:transcript:{source_id}"
+        for ticket in getattr(self, "_cached_tickets", ()):
+            if not isinstance(ticket, dict) or ticket.get("ended") or ticket.get("state") == "ended":
+                continue
+            if ticket_strength(ticket) != "inferred":
+                continue
+            for th in self._thread_keys(ticket.get("threads")):
+                if th == prefix or th.startswith(prefix + ":"):
+                    return True
+        return False
+
+    def _sync_dsh_session_usage(self, state: dict) -> None:
+        master_sess = state.get("masterSession") if isinstance(state, dict) else None
+        session_usage = master_sess.get("sessionUsage") if isinstance(master_sess, dict) else None
+        if not isinstance(session_usage, dict):
+            return
+        if not hasattr(self, "_last_dsh_session_usage"):
+            self._last_dsh_session_usage = {}
+        model = str(getattr(self, "model_name", "") or "")
+        wire_api = str(getattr(self, "dsh_wire_api", "") or "")
+        for role in ("master", "worker", "memory"):
+            cur = session_usage.get(role)
+            if not isinstance(cur, dict):
+                continue
+            prev = self._last_dsh_session_usage.get(role) or {}
+            cur_calls = int(cur.get("calls") or 0)
+            prev_calls = int(prev.get("calls") or 0)
+            if cur_calls < prev_calls:
+                prev = {}
+                prev_calls = 0
+            d_calls = cur_calls - prev_calls
+            d_in = max(0, int(cur.get("inputTokens") or 0) - int(prev.get("inputTokens") or 0))
+            d_out = max(0, int(cur.get("outputTokens") or 0) - int(prev.get("outputTokens") or 0))
+            d_cr = max(0, int(cur.get("cacheReadTokens") or 0) - int(prev.get("cacheReadTokens") or 0))
+            d_cw = max(0, int(cur.get("cacheWriteTokens") or 0) - int(prev.get("cacheWriteTokens") or 0))
+            d_tot = max(0, int(cur.get("totalTokens") or 0) - int(prev.get("totalTokens") or 0))
+            if d_calls > 0 or d_tot > 0:
+                record_llm_usage(
+                    self.data,
+                    source=role,
+                    model=model,
+                    wire_api=wire_api,
+                    input_tokens=d_in,
+                    output_tokens=d_out,
+                    cache_read_tokens=d_cr,
+                    cache_write_tokens=d_cw,
+                    total_tokens=d_tot,
+                    calls=d_calls,
+                )
+            self._last_dsh_session_usage[role] = {
+                "calls": cur_calls,
+                "inputTokens": int(cur.get("inputTokens") or 0),
+                "outputTokens": int(cur.get("outputTokens") or 0),
+                "cacheReadTokens": int(cur.get("cacheReadTokens") or 0),
+                "cacheWriteTokens": int(cur.get("cacheWriteTokens") or 0),
+                "totalTokens": int(cur.get("totalTokens") or 0),
+            }
+
     async def _morning_briefings(self) -> None:
         while not self._stopping:
             try:
@@ -2954,7 +3030,7 @@ class SuperAgentGateway:
             # During automatic silent daytime updates, keep existing reading calm (only fill if absent).
             self._schedule_interest_reading(day, force=(force and not silent))
         with suppress(Exception):
-            self._schedule_today_todos(day, force=(force or silent))
+            self._schedule_today_todos(day, force=(force and not silent), refresh_if_changed=silent)
 
         note = self.data / "memories/BRIEFING.md"
         if not note.is_file():
@@ -2982,10 +3058,14 @@ class SuperAgentGateway:
                     local_time=now_dt.strftime("%H:%M"),
                 )
                 try:
-                    generated = await asyncio.wait_for(
-                        asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
-                        timeout=90 if bundle.get("has_rich_context") else 60,
-                    )
+                    usage_token = _ONESHOT_USAGE_SOURCE.set("today_briefing")
+                    try:
+                        generated = await asyncio.wait_for(
+                            asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
+                            timeout=90 if bundle.get("has_rich_context") else 60,
+                        )
+                    finally:
+                        _ONESHOT_USAGE_SOURCE.reset(usage_token)
                     normalized = morning_briefing.normalize_generated_briefing(day, generated)
                     if normalized:
                         markdown = normalized
@@ -3158,22 +3238,26 @@ class SuperAgentGateway:
         prompt = weekly_wrapped.build_weekly_wrapped_prompt(facts, recent_ledgers)
 
         try:
-            raw_output = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._call_configured_llm_oneshot,
-                    prompt,
-                    stop,
-                    timeout=320.0,
-                    reasoning_effort="low",
-                    max_tokens=16384,
-                    instructions=(
-                        "Strictly honor MoMo's flat high-contrast visual design kit while crafting a genuinely "
-                        "distinct, non-repetitive editorial narrative tailored to this specific week's real data "
-                        "and anti-repetition ledger."
+            usage_token = _ONESHOT_USAGE_SOURCE.set("weekly_wrapped")
+            try:
+                raw_output = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._call_configured_llm_oneshot,
+                        prompt,
+                        stop,
+                        timeout=320.0,
+                        reasoning_effort="low",
+                        max_tokens=16384,
+                        instructions=(
+                            "Strictly honor MoMo's flat high-contrast visual design kit while crafting a genuinely "
+                            "distinct, non-repetitive editorial narrative tailored to this specific week's real data "
+                            "and anti-repetition ledger."
+                        ),
                     ),
-                ),
-                timeout=360.0,
-            )
+                    timeout=360.0,
+                )
+            finally:
+                _ONESHOT_USAGE_SOURCE.reset(usage_token)
         except Exception as exc:
             self._record_provider_issue(exc)
             log.warning("Weekly wrapped LLM generation failed for %s: %s", resolved_edition, type(exc).__name__)
@@ -3497,9 +3581,9 @@ class SuperAgentGateway:
     def _is_today_dynamic_refresh_running(self) -> bool:
         return self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done()
 
-    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 1800.0) -> asyncio.Task | None:
+    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 5400.0) -> asyncio.Task | None:
         """Silently refresh today's briefing & Work/Life todos during the day when meaningful new context arrives."""
-        if self._stopping or self._is_today_dynamic_refresh_running():
+        if self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
             return None
         now_dt = datetime.now()
         if now_dt.hour < read_day_start_hour(self.data):
@@ -3565,7 +3649,13 @@ class SuperAgentGateway:
         except Exception:
             log.debug("Skipping background interest reading / todos check", exc_info=True)
 
-    def _schedule_today_todos(self, day: str, *, force: bool = False) -> asyncio.Task | None:
+    def _schedule_today_todos(
+        self,
+        day: str,
+        *,
+        force: bool = False,
+        refresh_if_changed: bool = False,
+    ) -> asyncio.Task | None:
         if self._background_hold():
             return None
         if self._stopping:
@@ -3574,7 +3664,7 @@ class SuperAgentGateway:
             return self._today_todos_task
         import interest_reading
 
-        if not force and interest_reading.InterestReadingStore(self.data).has_todos_for_day(day):
+        if not force and not refresh_if_changed and interest_reading.InterestReadingStore(self.data).has_todos_for_day(day):
             return None
 
         self._today_todos_last_attempt[day] = time.time()
@@ -3582,7 +3672,7 @@ class SuperAgentGateway:
         async def _runner() -> list | None:
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day),
+                    asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day, force=force),
                     timeout=90,
                 )
                 if result is not None:
@@ -3814,6 +3904,11 @@ class SuperAgentGateway:
             generating=self._is_interest_reading_running(),
             todos_generating=self._is_today_todos_running(),
         )
+        # Non-blocking on-demand lazy refresh when the user actively opens today's edition
+        # and new context has arrived (> 30m stale), keeping GET single-RTT (< 300ms).
+        if query_day is None or query_day == interest_reading.logical_today_day(self.data):
+            with suppress(Exception):
+                self._maybe_dynamic_refresh_today(min_interval_seconds=1800.0)
         return web.json_response(payload)
 
     async def handle_confirm_today_todo(self, request: web.Request) -> web.Response:
@@ -4868,6 +4963,7 @@ class SuperAgentGateway:
                     "output": row["output_text"],
                     "error": err_text,
                     "provider_issue": (row["provider_issue"] or background_issue_kind(err_text)) if status == "failed" else None,
+                    "non_retryable": bool(status == "failed" and err_text == "content_rejected"),
                 }
             )
         chat_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -4972,10 +5068,15 @@ class SuperAgentGateway:
                             self._call_configured_llm_memory_review, session_id, prompt, stop_review, hb_cb,
                         )
             else:
-                text = await asyncio.wait_for(
-                    asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review),
-                    timeout=300.0,
-                )
+                usage_source = "summary" if session_id.startswith("momo-summary-") else "api_run"
+                usage_token = _ONESHOT_USAGE_SOURCE.set(usage_source)
+                try:
+                    text = await asyncio.wait_for(
+                        asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review),
+                        timeout=300.0,
+                    )
+                finally:
+                    _ONESHOT_USAGE_SOURCE.reset(usage_token)
             with self.bridge.db:
                 self.bridge.db.execute(
                     "UPDATE api_runs SET status='completed', output_text=?, updated_at=? WHERE run_id=?",
@@ -4990,6 +5091,8 @@ class SuperAgentGateway:
                             "unavailable": "model_unavailable", "auth": "登录状态已过期"}[exc.hold["kind"]]
             elif notice:
                 err_code = notice["short_error"]
+            elif is_non_retryable_content_error(exc):
+                err_code = "content_rejected"
             else:
                 err_code = "model_unavailable" if background_issue_kind(exc) == "unavailable" else "execution_failed"
             if isinstance(exc, RepeatedToolRead):
@@ -5698,17 +5801,20 @@ class SuperAgentGateway:
                 return None
             return output
 
-        if provider == "anthropic":
+        wire_api = str(llm.get("wire_api") or "").strip().lower()
+        if provider == "anthropic" or wire_api == "anthropic-messages":
             from anthropic_transport import (
                 build_anthropic_client,
                 build_anthropic_kwargs,
                 create_anthropic_message,
                 is_oauth_token,
             )
+            from model_catalog import normalize_anthropic_base_url
 
             token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
+            anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
             is_oauth = is_oauth_token(token)
-            with background_provider_request(self.data, scope), build_anthropic_client(token, llm["base_url"], timeout=120) as client:
+            with background_provider_request(self.data, scope), build_anthropic_client(token, anthropic_base, timeout=120) as client:
                 while True:
                     check_round()
                     kwargs = build_anthropic_kwargs(
@@ -5718,9 +5824,22 @@ class SuperAgentGateway:
                         max_tokens=8192,
                         reasoning_config={"enabled": False},
                         is_oauth=is_oauth,
-                        base_url=llm["base_url"],
+                        base_url=anthropic_base,
                     )
                     resp = create_anthropic_message(client, kwargs)
+                    breakdown = extract_usage_breakdown(resp)
+                    record_llm_usage(
+                        self.data,
+                        source="memory_review",
+                        model=model_id,
+                        wire_api="anthropic-messages",
+                        input_tokens=breakdown.get("input_tokens", 0),
+                        output_tokens=breakdown.get("output_tokens", 0),
+                        cache_read_tokens=breakdown.get("cache_read_tokens", 0),
+                        cache_write_tokens=breakdown.get("cache_write_tokens", 0),
+                        total_tokens=breakdown.get("total_tokens", 0),
+                        calls=1,
+                    )
                     text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"]
                     tool_uses = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
                     if not tool_uses:
@@ -5787,6 +5906,19 @@ class SuperAgentGateway:
             while True:
                 check_round()
                 resp = completions.create(model=model_id, messages=messages, tools=openai_tools, timeout=120)
+                breakdown = extract_usage_breakdown(resp)
+                record_llm_usage(
+                    self.data,
+                    source="memory_review",
+                    model=model_id,
+                    wire_api=wire_api or ("openai-codex-responses" if provider == "openai-codex" else "openai-completions"),
+                    input_tokens=breakdown.get("input_tokens", 0),
+                    output_tokens=breakdown.get("output_tokens", 0),
+                    cache_read_tokens=breakdown.get("cache_read_tokens", 0),
+                    cache_write_tokens=breakdown.get("cache_write_tokens", 0),
+                    total_tokens=breakdown.get("total_tokens", 0),
+                    calls=1,
+                )
                 msg = resp.choices[0].message
                 tool_calls = getattr(msg, "tool_calls", None) or []
                 if not tool_calls:
@@ -5832,10 +5964,11 @@ class SuperAgentGateway:
         prompt: str,
         stop: threading.Event | None = None,
         *,
-        timeout: float = 60.0,
+        timeout: float = 90.0,
         reasoning_effort: str | None = None,
         max_tokens: int = 4096,
         instructions: str = "Follow the user prompt accurately.",
+        usage_source: str = "",
     ) -> str:
         from backends import AutoBackend, OneshotRequest
 
@@ -5848,6 +5981,7 @@ class SuperAgentGateway:
                 timeout_seconds=timeout,
                 reasoning_effort=reasoning_effort,
                 stop=stop,
+                usage_source=usage_source or _ONESHOT_USAGE_SOURCE.get(),
             )
         ).text
 
@@ -7731,6 +7865,9 @@ class SuperAgentGateway:
                         parent_id=parent_id,
                     )
             if speaker_decision is None:
+                if self.dsh_ready and self.recording_triage is not None:
+                    with suppress(Exception):
+                        self.recording_triage.flush_deferred(piggyback=True)
                 self._trigger_wakeup.set()
                 log.info(
                     "chat_run.submitted run_id=%s work_id=%s trigger_id=%s intent=%s mode=%s dsh_ready=%s",

@@ -515,6 +515,71 @@ class DiagnosticsBundleTests(unittest.TestCase):
             self.assertEqual(live["master_session"]["estimatedTokens"], 124_000)
             self.assertEqual(live["master_session"]["recent_events"][0]["outputTokens"], 1)
 
+    def test_llm_usage_ledger_aggregates_by_source_and_exports_privacy_safe_summary(self) -> None:
+        from types import SimpleNamespace
+        import llm_usage_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+            now = time.time()
+            # Anthropic usage (input excludes cache reads/writes)
+            ant_bk = llm_usage_ledger.extract_usage_breakdown(
+                SimpleNamespace(usage=SimpleNamespace(
+                    input_tokens=200, output_tokens=80,
+                    cache_read_input_tokens=1800, cache_creation_input_tokens=0,
+                ))
+            )
+            self.assertEqual(ant_bk, {
+                "input_tokens": 200,
+                "output_tokens": 80,
+                "cache_read_tokens": 1800,
+                "cache_write_tokens": 0,
+                "total_tokens": 2080,
+            })
+            # OpenAI usage (prompt_tokens includes cached_tokens -> normalized to uncached input)
+            oai_bk = llm_usage_ledger.extract_usage_breakdown(
+                SimpleNamespace(usage=SimpleNamespace(
+                    prompt_tokens=1000, completion_tokens=50, total_tokens=1050,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=700),
+                ))
+            )
+            self.assertEqual(oai_bk["input_tokens"], 300)
+            self.assertEqual(oai_bk["cache_read_tokens"], 700)
+
+            llm_usage_ledger.record_llm_usage(
+                data,
+                source="master",
+                model="MiniMax-M3.1-Flash",
+                wire_api="anthropic-messages",
+                input_tokens=2000,
+                output_tokens=500,
+                cache_read_tokens=18000,
+                cache_write_tokens=0,
+                calls=4,
+                now=now,
+            )
+            llm_usage_ledger.record_llm_usage(
+                data,
+                source="triage",
+                model="MiniMax-M3.1-Flash",
+                wire_api="anthropic-messages",
+                input_tokens=5000,
+                output_tokens=100,
+                calls=5,
+                timeout=True,
+                error=True,
+                now=now,
+            )
+            summary = diagnostics_bundle.build_diagnostics_summary(data, repo_root=ROOT)
+            usage = summary.get("llm_usage_48h")
+            self.assertIsNotNone(usage)
+            self.assertEqual(usage["totals"]["calls"], 9)
+            self.assertEqual(usage["totals"]["timeouts"], 1)
+            self.assertEqual(usage["totals"]["errors"], 1)
+            self.assertEqual(usage["by_source"]["master"]["cache_hit_ratio"], 0.9)
+            self.assertEqual(usage["by_source"]["triage"]["calls"], 5)
+            self.assertEqual(usage["by_model_protocol"][0]["wire_api"], "anthropic-messages")
+
 
 if __name__ == "__main__":
     unittest.main()

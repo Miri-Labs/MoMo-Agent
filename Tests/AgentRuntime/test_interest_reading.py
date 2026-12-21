@@ -751,6 +751,21 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         ).fetchone()[0]
         self.assertEqual(before_msgs, after_msgs)
 
+        # Default background dynamic refresh interval is 90m (5400s), while GET /momo/v1/briefing/edition
+        # triggers a non-blocking lazy refresh when >30m stale with newer context activity.
+        import inspect
+        sig = inspect.signature(self.gateway._maybe_dynamic_refresh_today)
+        self.assertEqual(sig.parameters["min_interval_seconds"].default, 5400.0)
+        lazy_calls: list[float] = []
+        orig_maybe = self.gateway._maybe_dynamic_refresh_today
+        self.gateway._maybe_dynamic_refresh_today = lambda *, min_interval_seconds=5400.0: (lazy_calls.append(min_interval_seconds), None)[1]
+        try:
+            resp_today = await self.client.get("/momo/v1/briefing/edition", headers=headers)
+            self.assertEqual(resp_today.status, 200)
+        finally:
+            self.gateway._maybe_dynamic_refresh_today = orig_maybe
+        self.assertEqual(lazy_calls, [1800.0])
+
     async def test_todo_tiered_rollover_cross_day_mutations_and_renew_route(self) -> None:
         headers = {"Authorization": f"Bearer {self.gateway.api_key}"}
         store = ir.InterestReadingStore(self.data_dir)
@@ -2579,6 +2594,49 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
         self.assertFalse(res.get("success"))
         self.assertIn("upstream 503", str(res.get("error") or ""))
         self.assertTrue(any("exhausted all providers" in line for line in captured.output))
+
+    def test_generate_today_todos_skips_llm_when_evidence_fingerprint_unchanged(self) -> None:
+        from conversation_store import ProductStore
+        import momo_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(base, 19899)
+            day = "2026-12-19"
+            journal = base / "memories/journal/2026-12-19.md"
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text("# 2026-12-19\n上午对齐了测试计划，明天交稿。\n", encoding="utf-8")
+            conv = ProductStore(base / "runtime/conversation.sqlite", conn)
+            db = conv.db
+            calls: list[str] = []
+
+            def fake_llm(prompt: str) -> str:
+                calls.append(prompt)
+                return json.dumps({
+                    "work": [{"title": "提交测试计划稿件", "detail": "明天交稿", "due": "明天", "source": "今日日志"}],
+                    "life": [],
+                    "completion_hints": [],
+                }, ensure_ascii=False)
+
+            t0 = 1_797_650_000.0
+            first = ir.generate_today_todos(base, day=day, chat_db=db, now=t0, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(first), 1)
+
+            # Same evidence + force=False skips LLM call completely.
+            second = ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 600, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([it["title"] for it in second], ["提交测试计划稿件"])
+
+            # Explicit force=True re-runs LLM even with identical evidence.
+            ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 900, llm_fn=fake_llm, force=True)
+            self.assertEqual(len(calls), 2)
+
+            # Updated evidence + force=False re-runs LLM.
+            journal.write_text("# 2026-12-19\n上午对齐了测试计划，下午新增预约牙医。\n", encoding="utf-8")
+            ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 1200, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 3)
+            db.close()
 
 
 if __name__ == "__main__":

@@ -329,5 +329,30 @@ class RecordingSummaryTests(unittest.TestCase):
                 self.store.db.execute("UPDATE recording_summaries SET state='done',result='ok' WHERE id=?", (job['id'],))
         self.assertEqual([explicit['id'], in_prog['id'], new_auto['id'], old_auto['id']], order)
 
+    def test_non_retryable_content_rejection_circuit_breaks_without_burning_retries(self):
+        sys.path.insert(0, str(ROOT / 'Apps/MacApp/Runtime'))
+        from provider_notice import is_non_retryable_content_error
+
+        self.assertTrue(is_non_retryable_content_error("Error code: 422 - {'error': {'type': 'unprocessable_entity_error', 'message': 'input new_sensitive (1026)'}}"))
+        self.assertTrue(is_non_retryable_content_error("output new_sensitive (1027)"))
+        self.assertTrue(is_non_retryable_content_error("data_inspection_failed"))
+        self.assertFalse(is_non_retryable_content_error("Error code: 429 - rate_limit_exceeded"))
+        self.assertFalse(is_non_retryable_content_error("TimeoutError: read timed out"))
+
+        receipt = summary.enqueue(self.store, self.body)
+
+        def reject_request(path, body=None, operation=None):
+            res = self.native(path, body, operation)
+            if path.startswith('/v1/runs/'):
+                res = {**res, 'status': 'failed', 'error': 'content_rejected', 'non_retryable': True}
+            return res
+
+        summary.advance(self.store, summary.next_job(self.store), reject_request)
+        self.assertEqual(1, len(self.native.runs))
+        row = summary.read(self.store, receipt['id'])
+        self.assertEqual('needs_review', row['state'])
+        self.assertEqual('content_rejected', row['error'])
+        self.assertIsNone(summary.next_job(self.store))
+
 
 if __name__ == '__main__': unittest.main()
