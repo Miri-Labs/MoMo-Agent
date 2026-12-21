@@ -15,7 +15,7 @@ from typing import Any
 import urllib.parse
 
 from backends.protocols import OneshotRequest, OneshotResponse
-from llm_usage_ledger import extract_usage_breakdown, record_llm_usage
+from llm_usage_ledger import record_llm_usage, record_response_usage
 from runtime_logging import safe_endpoint_host
 
 log = logging.getLogger("momo.direct_http")
@@ -30,6 +30,17 @@ def _is_timeout_exc(exc: BaseException) -> bool:
     return isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
 
 
+def _resolve_wire_api(llm: dict[str, Any], provider: str) -> str:
+    explicit = str(llm.get("wire_api") or "").strip().lower()
+    if explicit:
+        return explicit
+    if provider == "openai-codex":
+        return "openai-codex-responses"
+    if provider == "anthropic":
+        return "anthropic-messages"
+    return "openai-completions"
+
+
 def _usage(response) -> dict[str, int] | None:
     """Normalize optional provider usage. OpenAI total_tokens already includes cache hits."""
     usage = getattr(response, "usage", None)
@@ -41,29 +52,6 @@ def _usage(response) -> dict[str, int] | None:
             "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
         ))
     return {"total_tokens": total} if isinstance(total, int) and total > 0 else None
-
-
-def _record_response_usage(
-    data: Path,
-    *,
-    source: str,
-    model_id: str,
-    wire_api: str,
-    response: Any,
-) -> None:
-    breakdown = extract_usage_breakdown(response)
-    record_llm_usage(
-        data,
-        source=source,
-        model=model_id,
-        wire_api=wire_api,
-        input_tokens=breakdown.get("input_tokens", 0),
-        output_tokens=breakdown.get("output_tokens", 0),
-        cache_read_tokens=breakdown.get("cache_read_tokens", 0),
-        cache_write_tokens=breakdown.get("cache_write_tokens", 0),
-        total_tokens=breakdown.get("total_tokens", 0),
-        calls=1,
-    )
 
 
 def run_direct_http_oneshot(
@@ -88,7 +76,7 @@ def run_direct_http_oneshot(
     timeout = float(request.timeout_seconds or 90.0)
     instructions = request.instructions or request.system_prompt or "Follow the user prompt accurately."
     endpoint_host = safe_endpoint_host(llm.get("base_url")) or "-"
-    wire_api = str(llm.get("wire_api") or ("anthropic-messages" if provider == "anthropic" else "openai-completions")).strip().lower()
+    wire_api = _resolve_wire_api(llm, provider)
     usage_source = request.usage_source or "oneshot"
     t0 = time.monotonic()
 
@@ -191,10 +179,10 @@ def _execute_direct_http_oneshot(
                             finish_reason = _str_attr(completed_resp, "status")
                     if event.type == "response.output_text.delta":
                         chunks.append(event.delta)
-                _record_response_usage(
+                record_response_usage(
                     data,
                     source=usage_source,
-                    model_id=model_id,
+                    model=model_id,
                     wire_api=wire_api,
                     response=completed_resp,
                 )
@@ -226,10 +214,10 @@ def _execute_direct_http_oneshot(
         )
         with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=timeout) as client:
             resp = client.messages.create(**kwargs)
-        _record_response_usage(
+        record_response_usage(
             data,
             source=usage_source,
-            model_id=model_id,
+            model=model_id,
             wire_api="anthropic-messages",
             response=resp,
         )
@@ -269,10 +257,10 @@ def _execute_direct_http_oneshot(
         max_retries=0,
     ) as client:
         resp = client.chat.completions.create(**chat_kwargs)
-        _record_response_usage(
+        record_response_usage(
             data,
             source=usage_source,
-            model_id=model_id,
+            model=model_id,
             wire_api=wire_api,
             response=resp,
         )
@@ -425,10 +413,10 @@ def run_direct_http_curator_loop(
                     base_url=anthropic_base,
                 )
                 resp = create_anthropic_message(client, kwargs)
-                _record_response_usage(
+                record_response_usage(
                     data,
                     source="curator",
-                    model_id=model_id,
+                    model=model_id,
                     wire_api="anthropic-messages",
                     response=resp,
                 )
@@ -495,11 +483,11 @@ def run_direct_http_curator_loop(
             if tools_for_turn:
                 create_kwargs["tools"] = tools_for_turn
             resp = completions.create(**create_kwargs)
-            _record_response_usage(
+            record_response_usage(
                 data,
                 source="curator",
-                model_id=model_id,
-                wire_api=wire_api or ("openai-codex-responses" if provider == "openai-codex" else "openai-completions"),
+                model=model_id,
+                wire_api=_resolve_wire_api(llm, provider),
                 response=resp,
             )
             msg = resp.choices[0].message

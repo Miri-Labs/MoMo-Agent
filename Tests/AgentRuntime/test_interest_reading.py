@@ -752,18 +752,18 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
         self.assertEqual(before_msgs, after_msgs)
 
         # Default background dynamic refresh interval is 90m (5400s), while GET /momo/v1/briefing/edition
-        # triggers a non-blocking lazy refresh when >30m stale with newer context activity.
+        # schedules a non-blocking background probe (>30m stale) without touching SQLite on the GET hot path.
         import inspect
         sig = inspect.signature(self.gateway._maybe_dynamic_refresh_today)
         self.assertEqual(sig.parameters["min_interval_seconds"].default, 5400.0)
         lazy_calls: list[float] = []
-        orig_maybe = self.gateway._maybe_dynamic_refresh_today
-        self.gateway._maybe_dynamic_refresh_today = lambda *, min_interval_seconds=5400.0: (lazy_calls.append(min_interval_seconds), None)[1]
+        orig_lazy = self.gateway._schedule_lazy_today_refresh
+        self.gateway._schedule_lazy_today_refresh = lambda *, min_interval_seconds=1800.0: (lazy_calls.append(min_interval_seconds), None)[1]
         try:
             resp_today = await self.client.get("/momo/v1/briefing/edition", headers=headers)
             self.assertEqual(resp_today.status, 200)
         finally:
-            self.gateway._maybe_dynamic_refresh_today = orig_maybe
+            self.gateway._schedule_lazy_today_refresh = orig_lazy
         self.assertEqual(lazy_calls, [1800.0])
 
     async def test_todo_tiered_rollover_cross_day_mutations_and_renew_route(self) -> None:
@@ -2636,6 +2636,42 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
             journal.write_text("# 2026-12-19\n上午对齐了测试计划，下午新增预约牙医。\n", encoding="utf-8")
             ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 1200, llm_fn=fake_llm, force=False)
             self.assertEqual(len(calls), 3)
+
+            # Volatile wall-clock / countdown / pending_hours / telemetry fields must NOT bust evidence_sha256.
+            pack_a = {
+                "situation_and_schedule": {
+                    "clock": {"timestamp": 1797650000, "time": "10:00"},
+                    "concise_summary": "10:00 距离开会还有 45 分钟",
+                    "upcoming_events": [{"title": "需求评审", "starts_in_minutes": 45}],
+                    "due_reminders": [{"title": "寄合同", "due_in_hours": 3.5}],
+                    "device_status": {"mac_battery": 90},
+                    "age_seconds": 12,
+                },
+                "recent_connector_updates": [{"title": "客户私聊", "awaiting_reply": True, "pending_hours": 1.2}],
+            }
+            pack_b = {
+                "situation_and_schedule": {
+                    "clock": {"timestamp": 1797653600, "time": "11:00"},
+                    "concise_summary": "11:00 距离开会还有 15 分钟",
+                    "upcoming_events": [{"title": "需求评审", "starts_in_minutes": 15}],
+                    "due_reminders": [{"title": "寄合同", "due_in_hours": 2.5}],
+                    "device_status": {"mac_battery": 82},
+                    "age_seconds": 72,
+                },
+                "recent_connector_updates": [{"title": "客户私聊", "awaiting_reply": True, "pending_hours": 2.2}],
+            }
+            sha_a = ir._compute_today_todos_evidence_sha256(
+                day, pack_a, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            sha_b = ir._compute_today_todos_evidence_sha256(
+                day, pack_b, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            self.assertEqual(sha_a, sha_b)
+            pack_c = {**pack_b, "recent_connector_updates": [{"title": "新飞书需求", "awaiting_reply": True, "pending_hours": 0.1}]}
+            sha_c = ir._compute_today_todos_evidence_sha256(
+                day, pack_c, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            self.assertNotEqual(sha_a, sha_c)
             db.close()
 
 

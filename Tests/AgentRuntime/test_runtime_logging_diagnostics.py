@@ -546,30 +546,48 @@ class DiagnosticsBundleTests(unittest.TestCase):
             self.assertEqual(oai_bk["input_tokens"], 300)
             self.assertEqual(oai_bk["cache_read_tokens"], 700)
 
-            llm_usage_ledger.record_llm_usage(
-                data,
-                source="master",
-                model="MiniMax-M3.1-Flash",
-                wire_api="anthropic-messages",
-                input_tokens=2000,
-                output_tokens=500,
-                cache_read_tokens=18000,
-                cache_write_tokens=0,
-                calls=4,
-                now=now,
+            # DeepSeek usage (`prompt_cache_hit_tokens` -> normalized to uncached input + cache_read)
+            ds_bk = llm_usage_ledger.extract_usage_breakdown(
+                SimpleNamespace(usage=SimpleNamespace(
+                    prompt_tokens=1000, completion_tokens=100, total_tokens=1100,
+                    prompt_cache_hit_tokens=800,
+                ))
             )
-            llm_usage_ledger.record_llm_usage(
-                data,
-                source="triage",
-                model="MiniMax-M3.1-Flash",
-                wire_api="anthropic-messages",
-                input_tokens=5000,
-                output_tokens=100,
-                calls=5,
-                timeout=True,
-                error=True,
-                now=now,
-            )
+            self.assertEqual(ds_bk["input_tokens"], 200)
+            self.assertEqual(ds_bk["cache_read_tokens"], 800)
+
+            # Batch write reusing an existing SQLite connection works in one transaction.
+            bridge = superagent_gateway.BridgeStore(data / "superagent/bridge.sqlite")
+            try:
+                llm_usage_ledger.record_llm_usage_batch(
+                    data,
+                    [
+                        {
+                            "source": "master",
+                            "model": "MiniMax-M3.1-Flash",
+                            "wire_api": "anthropic-messages",
+                            "input_tokens": 2000,
+                            "output_tokens": 500,
+                            "cache_read_tokens": 18000,
+                            "cache_write_tokens": 0,
+                            "calls": 4,
+                        },
+                        {
+                            "source": "triage",
+                            "model": "MiniMax-M3.1-Flash",
+                            "wire_api": "anthropic-messages",
+                            "input_tokens": 5000,
+                            "output_tokens": 100,
+                            "calls": 5,
+                            "timeout": True,
+                            "error": True,
+                        },
+                    ],
+                    conn=bridge.db,
+                    now=now,
+                )
+            finally:
+                bridge.close()
             summary = diagnostics_bundle.build_diagnostics_summary(data, repo_root=ROOT)
             usage = summary.get("llm_usage_48h")
             self.assertIsNotNone(usage)

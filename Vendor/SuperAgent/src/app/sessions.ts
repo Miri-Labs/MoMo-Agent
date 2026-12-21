@@ -187,14 +187,20 @@ export const DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 120_000
 export const MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 16_000
 export const MIN_ORCHESTRATOR_CAP_CONTEXT_WINDOW = 64_000
 export const ORCHESTRATOR_RETAIN_TOKENS = 16_000
-/** Default worker working-set context cap for ultra-long-window models (e.g. 1M) so multi-step loops compact cleanly around 200K. */
+/** Default worker working-set context cap for ultra-long-window models (e.g. 400K / 1M) so multi-step loops compact cleanly around 200K. */
 export const DEFAULT_WORKER_MAX_CONTEXT_TOKENS = 200_000
 export const MIN_WORKER_MAX_CONTEXT_TOKENS = 32_000
 export const WORKER_RETAIN_TOKENS = 24_000
 const ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS = 2_000
 const MIN_COMPACTION_DENSITY_SCALE = 1.0
 const MAX_COMPACTION_DENSITY_SCALE = 4.0
-const ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS = 3
+const CONTEXT_CAP_FAILURE_BACKOFF_STEPS = 3
+
+function parseBoundedIntEnv(raw: string | undefined, min: number, fallback: number): number {
+  const trimmed = raw?.trim()
+  const parsed = trimmed && /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN
+  return Number.isSafeInteger(parsed) && parsed >= min ? parsed : fallback
+}
 
 /**
  * Compute the effective orchestrator context compaction cap and real-token verbatim retention target for a model's context window.
@@ -205,11 +211,11 @@ export function orchestratorContextCap(
   contextWindow?: number,
   env: NodeJS.ProcessEnv = process.env,
 ): { cap: number; retainTokens: number } | null {
-  const raw = env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS?.trim()
-  const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN
-  const configured = Number.isSafeInteger(parsed) && parsed >= MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS
-    ? parsed
-    : DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS
+  const configured = parseBoundedIntEnv(
+    env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS,
+    MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS,
+    DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS,
+  )
   let cap = configured
   if (typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0) {
     if (contextWindow <= MIN_ORCHESTRATOR_CAP_CONTEXT_WINDOW) return null
@@ -221,9 +227,9 @@ export function orchestratorContextCap(
 
 /**
  * Compute the effective worker working-set context cap and real-token verbatim retention target for a model's context window.
- * Only activates when `contextWindow` exceeds the configured cap (e.g. 1M -> 200K, 262K -> 183.5K), returning `null` for
- * standard `<= 200K` windows or when explicitly disabled (`MOMO_WORKER_MAX_CONTEXT_TOKENS=0|off`) so <= 200K models continue
- * using DSH's built-in pressure compaction threshold.
+ * Only activates when `contextWindow` genuinely exceeds the cap's 70% band (`> ceil(cap / 0.7)`, e.g. 400K / 1M -> 200K),
+ * returning `null` for standard `<= 262K` windows (avoiding a cliff on 204.8K models like MiniMax-M2.5/2.7) or when disabled
+ * via `MOMO_WORKER_MAX_CONTEXT_TOKENS=0|off`, so standard windows defer to DSH's built-in pressure compaction threshold.
  */
 export function workerContextCap(
   contextWindow?: number,
@@ -231,15 +237,12 @@ export function workerContextCap(
 ): { cap: number; retainTokens: number } | null {
   const raw = env.MOMO_WORKER_MAX_CONTEXT_TOKENS?.trim()
   if (raw === '0' || raw?.toLowerCase() === 'off') return null
-  const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN
-  const configured = Number.isSafeInteger(parsed) && parsed >= MIN_WORKER_MAX_CONTEXT_TOKENS
-    ? parsed
-    : DEFAULT_WORKER_MAX_CONTEXT_TOKENS
+  const configured = parseBoundedIntEnv(raw, MIN_WORKER_MAX_CONTEXT_TOKENS, DEFAULT_WORKER_MAX_CONTEXT_TOKENS)
   if (typeof contextWindow !== 'number' || !Number.isFinite(contextWindow) || contextWindow <= 0) {
     return null
   }
-  if (contextWindow <= configured) return null
-  const cap = Math.min(configured, Math.floor(contextWindow * 0.7))
+  if (contextWindow <= Math.ceil(configured / 0.7)) return null
+  const cap = configured
   const retainTokens = Math.min(WORKER_RETAIN_TOKENS, Math.floor(cap * 0.15))
   return { cap, retainTokens }
 }
@@ -1247,7 +1250,7 @@ export class Sessions {
             && state.lastTokens !== undefined
             && state.lastTokens >= Math.floor(state.lastContextWindow * 0.8),
           )
-          const backoffSteps = Math.min(12, ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures)
+          const backoffSteps = Math.min(12, CONTEXT_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures)
           state.backoffUntilStep = state.seenSteps + backoffSteps
           this.ctx.logger.warn(
             'dsh-superagent %s context-cap compaction failed: %s; backing off for %d steps',

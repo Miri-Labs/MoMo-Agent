@@ -11034,23 +11034,28 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
 */
 /** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and real-token retention target. */
 const DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 12e4;
+const MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 16e3;
 const ORCHESTRATOR_RETAIN_TOKENS = 16e3;
-/** Default worker working-set context cap for ultra-long-window models (e.g. 1M) so multi-step loops compact cleanly around 200K. */
+/** Default worker working-set context cap for ultra-long-window models (e.g. 400K / 1M) so multi-step loops compact cleanly around 200K. */
 const DEFAULT_WORKER_MAX_CONTEXT_TOKENS = 2e5;
+const MIN_WORKER_MAX_CONTEXT_TOKENS = 32e3;
 const WORKER_RETAIN_TOKENS = 24e3;
 const ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS = 2e3;
 const MIN_COMPACTION_DENSITY_SCALE = 1;
 const MAX_COMPACTION_DENSITY_SCALE = 4;
-const ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS = 3;
+const CONTEXT_CAP_FAILURE_BACKOFF_STEPS = 3;
+function parseBoundedIntEnv(raw, min, fallback) {
+	const trimmed = raw?.trim();
+	const parsed = trimmed && /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+	return Number.isSafeInteger(parsed) && parsed >= min ? parsed : fallback;
+}
 /**
 * Compute the effective orchestrator context compaction cap and real-token verbatim retention target for a model's context window.
 * Keeps long-context models (e.g. 1M Gemini) below 120K while scaling safely for medium windows (e.g. 128K -> 89,600),
 * and returns `null` for small windows (`<= 64_000`) so the custom hook defers to DSH's built-in threshold instead of thrashing.
 */
 function orchestratorContextCap(contextWindow, env = process.env) {
-	const raw = env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS?.trim();
-	const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
-	const configured = Number.isSafeInteger(parsed) && parsed >= 16e3 ? parsed : DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS;
+	const configured = parseBoundedIntEnv(env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS, MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS, DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS);
 	let cap = configured;
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
 		if (contextWindow <= 64e3) return null;
@@ -11064,18 +11069,17 @@ function orchestratorContextCap(contextWindow, env = process.env) {
 }
 /**
 * Compute the effective worker working-set context cap and real-token verbatim retention target for a model's context window.
-* Only activates when `contextWindow` exceeds the configured cap (e.g. 1M -> 200K, 262K -> 183.5K), returning `null` for
-* standard `<= 200K` windows or when explicitly disabled (`MOMO_WORKER_MAX_CONTEXT_TOKENS=0|off`) so <= 200K models continue
-* using DSH's built-in pressure compaction threshold.
+* Only activates when `contextWindow` genuinely exceeds the cap's 70% band (`> ceil(cap / 0.7)`, e.g. 400K / 1M -> 200K),
+* returning `null` for standard `<= 262K` windows (avoiding a cliff on 204.8K models like MiniMax-M2.5/2.7) or when disabled
+* via `MOMO_WORKER_MAX_CONTEXT_TOKENS=0|off`, so standard windows defer to DSH's built-in pressure compaction threshold.
 */
 function workerContextCap(contextWindow, env = process.env) {
 	const raw = env.MOMO_WORKER_MAX_CONTEXT_TOKENS?.trim();
 	if (raw === "0" || raw?.toLowerCase() === "off") return null;
-	const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
-	const configured = Number.isSafeInteger(parsed) && parsed >= 32e3 ? parsed : DEFAULT_WORKER_MAX_CONTEXT_TOKENS;
+	const configured = parseBoundedIntEnv(raw, MIN_WORKER_MAX_CONTEXT_TOKENS, DEFAULT_WORKER_MAX_CONTEXT_TOKENS);
 	if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) return null;
-	if (contextWindow <= configured) return null;
-	const cap = Math.min(configured, Math.floor(contextWindow * .7));
+	if (contextWindow <= Math.ceil(configured / .7)) return null;
+	const cap = configured;
 	return {
 		cap,
 		retainTokens: Math.min(WORKER_RETAIN_TOKENS, Math.floor(cap * .15))
@@ -12012,7 +12016,7 @@ var Sessions = class {
 					state.consecutiveFailures += 1;
 					if (role === "orchestrator") this.masterCompactionFailures = state.consecutiveFailures;
 					const nearWindowLimit = Boolean(state.lastContextWindow && state.lastTokens !== void 0 && state.lastTokens >= Math.floor(state.lastContextWindow * .8));
-					const backoffSteps = Math.min(12, ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures);
+					const backoffSteps = Math.min(12, CONTEXT_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures);
 					state.backoffUntilStep = state.seenSteps + backoffSteps;
 					this.ctx.logger.warn("dsh-superagent %s context-cap compaction failed: %s; backing off for %d steps", role, String(error), backoffSteps);
 					if (role === "orchestrator") this.host.onMasterCompactionFailure?.(state.consecutiveFailures, nearWindowLimit);

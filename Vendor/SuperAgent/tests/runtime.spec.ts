@@ -2234,9 +2234,12 @@ it('enforces the orchestrator-only 120K context cap with strict env parsing, sma
   expect(compactRegion).toHaveBeenCalledTimes(6)
   master.session.requestContext = undefined
 
-  // Worker working-set cap (200K) activates only on ultra-long (> 200K) windows while deferring <= 200K models to DSH.
+  // Worker working-set cap (200K) activates only on ultra-long (> ceil(200K / 0.7) ~ 286K) windows,
+  // avoiding any cliff on 204.8K/262K models (e.g. MiniMax-M2.5/2.7, Kimi K2) while capping 400K/1M cleanly at 200K.
   expect(workerContextCap(1_000_000, {})).toEqual({ cap: 200_000, retainTokens: 24_000 })
-  expect(workerContextCap(262_144, {})).toEqual({ cap: 183_500, retainTokens: 24_000 })
+  expect(workerContextCap(400_000, {})).toEqual({ cap: 200_000, retainTokens: 24_000 })
+  expect(workerContextCap(262_144, {})).toBeNull()
+  expect(workerContextCap(204_800, {})).toBeNull()
   expect(workerContextCap(200_000, {})).toBeNull()
   expect(workerContextCap(128_000, {})).toBeNull()
   expect(workerContextCap(undefined, {})).toBeNull()

@@ -831,7 +831,13 @@ STALLED_REVIEW = "review_read_loop"
 
 def handle_failed_run(store, table, job, snapshot):
     error = snapshot.get("error") or "Native review failed"
-    if error in (STALLED_REVIEW, InvalidReviewReceipt.code) or not retry_completed(store, table, job, error):
+    non_retryable = bool(snapshot.get("non_retryable")) or error in (
+        STALLED_REVIEW,
+        InvalidReviewReceipt.code,
+        "content_rejected",
+        "unprocessable_entity",
+    )
+    if non_retryable or not retry_completed(store, table, job, error):
         raise Conflict(str(error))
 
 

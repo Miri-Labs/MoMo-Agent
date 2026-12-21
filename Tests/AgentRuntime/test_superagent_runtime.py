@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -387,8 +388,99 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["handoffs"], 0)
         self.assertEqual(status["failures"], 2)
         self.assertEqual(status["pending"], 2)
-        self.assertEqual(status["tokens"], 1024 + status["tokens"] - 1024)
+        self.assertGreater(status["tokens"], 1024)
         self.assertEqual(status["estimated_calls"], 1)
+
+    async def test_triage_run_wakes_immediately_for_now_while_defer_buffered_and_handles_422_and_multipart_defer(self):
+        from recording_triage import DEFER_FLUSH_CHARS, READ_HISTORY, _merge_deferred_events
+
+        # 1. _merge_deferred_events preserves old + new metadata notes cleanly.
+        m1 = {"trigger_id": "t1", "text": "[MoMo 同步录音转写 | source_id=s1 | 标题=会议]\n第一句\n[日期参考：2026-12-21]"}
+        m2 = {"trigger_id": "t2", "text": "[MoMo 同步录音转写 | source_id=s1 | 标题=会议]\n第二句\n[近期相关工单：tk-1]"}
+        merged = _merge_deferred_events(m1, m2)
+        self.assertIn("第一句", merged["text"])
+        self.assertIn("第二句", merged["text"])
+        self.assertIn("[日期参考：2026-12-21]", merged["text"])
+        self.assertIn("[近期相关工单：tk-1]", merged["text"])
+
+        # 2. run() does NOT blind-sleep 30s when a DEFER item is buffered and an urgent NOW arrives.
+        self.ingest("先聊聊长期想法")
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage=None)):
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+
+        loop = asyncio.get_running_loop()
+        woke = asyncio.Event()
+        def fast_screen(_data, _prompt):
+            loop.call_soon_threadsafe(woke.set)
+            return Mock(text="NOW", usage=None)
+
+        with patch("recording_triage._screen", side_effect=fast_screen):
+            task = asyncio.create_task(self.triage.run(lambda: False))
+            try:
+                await asyncio.sleep(0.05)  # enter deferred timer wait
+                self.ingest("紧急通知：会议提前到十分钟后！")
+                await asyncio.wait_for(woke.wait(), timeout=2.0)
+                for _ in range(40):
+                    if self.triage.status()["pending"] == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(self.triage.status()["pending"], 0)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        # 3. Deterministic 422 content rejection drops poisoned item without retrying or blocking.
+        self.ingest("触发内容安全审核的敏感片段")
+        with patch(
+            "recording_triage._screen",
+            side_effect=RuntimeError("Error code: 422 - {'error': {'type': 'unprocessable_entity_error', 'message': 'input new_sensitive (1026)'}}"),
+        ):
+            self.assertEqual(await self.triage.step(), 0)
+        self.assertEqual(self.triage.status()["pending"], 0)
+        self.assertEqual(self.triage.status()["failures"], 0)
+
+        # 4. Backpressure overflow does NOT bypass active inferred ticket; stays bounded <= DEFER_FLUSH_CHARS.
+        bp_payload = make_source_payload("长会背压", [])
+        bp_sid = f"{bp_payload['library_id']}/{bp_payload['session_id']}"
+        self.gateway._cached_tickets = [
+            {"id": "tk-bp", "state": "running", "strength": "inferred", "threads": [f"momo:transcript:{bp_sid}:s0"]}
+        ]
+        base_ts = time.time() - 4000
+        self.append_window(bp_payload, base_ts, "背景讨论" * 350)
+        self.append_window(bp_payload, base_ts + 1200, "第二段很长的补充内容" * 200)
+        before_trigs = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage=None)):
+            await self.triage.step()
+            await self.triage.step()
+        self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), before_trigs)
+        buf_row = self.triage.db.execute("SELECT payload FROM recording_deferred WHERE source_id=?", (bp_sid,)).fetchone()
+        self.assertIsNotNone(buf_row)
+        self.assertLessEqual(len(json.loads(buf_row["payload"])["text"]), DEFER_FLUSH_CHARS)
+
+        # 5. Multi-part long recording with DEFER on chunk 0 still screens chunk 1 and promotes NOW.
+        self.gateway._cached_tickets = []
+        long_speech = ("平淡讨论" * 1800) + "\n紧接着线上告警，马上回滚！"
+        self.ingest(long_speech)
+        seen_parts: list[str] = []
+
+        def screen_parts(_data, prompt):
+            part = json.loads(prompt)["recording"]
+            seen_parts.append(part)
+            return Mock(text="NOW" if "线上告警" in part else "DEFER", usage=None)
+
+        before_now = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage.load_config", return_value={"model": {"context_length": 8192}}), patch(
+            "recording_triage._screen", side_effect=screen_parts
+        ):
+            while self.triage.status()["pending"]:
+                await self.triage.step()
+        self.assertGreaterEqual(len(seen_parts), 2)
+        new_triggers = self.gateway.bridge.list_triggers(0)[0][before_now:]
+        self.assertGreater(len(new_triggers), 0)
+        self.assertTrue(any("线上告警" in ev["text"] for ev in new_triggers))
+        _ = READ_HISTORY
 
     async def test_fast_slow_defer_coalesces_piggybacks_and_applies_same_source_backpressure(self):
         from recording_triage import DEFER_SILENCE_FLUSH_SECONDS

@@ -67,14 +67,14 @@ from provider_notice import (
     read_provider_notice,
     record_provider_issue,
 )
-from llm_usage_ledger import extract_usage_breakdown, record_llm_usage
+from llm_usage_ledger import record_llm_usage_batch, record_response_usage
 from provider_quota import QuotaCache
 import scheduled_tasks as scheduled_tasks_mod
 from superagent_computer import SuperAgentComputer
 from push_notifications import DEFAULT_GATEWAY_URL, PushOutbox, load_provider
 from recording_triage import (
     READ_HISTORY, REFERENCE_MARKER, TRANSCRIPT_CARD_CHARS, TRANSCRIPT_SESSION_GAP_SECONDS,
-    RecordingTriage, transcript_session_start,
+    RecordingTriage, split_transcript_card, transcript_session_start,
 )
 from diagnostics_bundle import (
     DiagnosticsUploadError,
@@ -171,41 +171,7 @@ class _TranscriptWindowConfig:
         )
 
 
-def _split_transcript_trigger_text(raw_text: str) -> tuple[str, list[str], list[str], list[str]]:
-    """Split a transcript trigger into (header, new_body_lines, meta_notes, prior_context_lines)."""
-    hdr: list[str] = []
-    body_lines: list[str] = []
-    meta_notes: list[str] = []
-    prior_lines: list[str] = []
-    in_prior = False
-    saw_body = False
-    for line in raw_text.strip().splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("[MoMo 同步录音转写 |") and not saw_body and not hdr:
-            hdr.append(stripped)
-            continue
-        if (
-            stripped.startswith("[⚠️")
-            or stripped.startswith("[日期参考：")
-            or stripped.startswith("[近期相关工单：")
-            or stripped.startswith("[说话人归属提醒：")
-        ):
-            meta_notes.append(stripped)
-            continue
-        if stripped == "[近期前文参考]":
-            in_prior = True
-            continue
-        if stripped == "[本次新增转写]":
-            in_prior = False
-            continue
-        if in_prior:
-            prior_lines.append(stripped)
-        else:
-            saw_body = True
-            body_lines.append(stripped)
-    return "\n".join(hdr), body_lines, meta_notes, prior_lines
+_split_transcript_trigger_text = split_transcript_card
 
 
 _EVIDENCE_READS = frozenset({
@@ -735,6 +701,7 @@ class SuperAgentGateway:
             else None
         )
         self._last_dsh_session_usage: dict[str, dict[str, int]] = {}
+        self._today_lazy_probe_task: asyncio.Task | None = None
         self._run_streams: dict[str, list[asyncio.Queue]] = {}
         self._tasks: list[asyncio.Task] = []
         self._cached_tickets: list[dict] = []
@@ -2916,6 +2883,7 @@ class SuperAgentGateway:
             self._last_dsh_session_usage = {}
         model = str(getattr(self, "model_name", "") or "")
         wire_api = str(getattr(self, "dsh_wire_api", "") or "")
+        entries: list[dict[str, Any]] = []
         for role in ("master", "worker", "memory"):
             cur = session_usage.get(role)
             if not isinstance(cur, dict):
@@ -2933,17 +2901,18 @@ class SuperAgentGateway:
             d_cw = max(0, int(cur.get("cacheWriteTokens") or 0) - int(prev.get("cacheWriteTokens") or 0))
             d_tot = max(0, int(cur.get("totalTokens") or 0) - int(prev.get("totalTokens") or 0))
             if d_calls > 0 or d_tot > 0:
-                record_llm_usage(
-                    self.data,
-                    source=role,
-                    model=model,
-                    wire_api=wire_api,
-                    input_tokens=d_in,
-                    output_tokens=d_out,
-                    cache_read_tokens=d_cr,
-                    cache_write_tokens=d_cw,
-                    total_tokens=d_tot,
-                    calls=d_calls,
+                entries.append(
+                    {
+                        "source": role,
+                        "model": model,
+                        "wire_api": wire_api,
+                        "input_tokens": d_in,
+                        "output_tokens": d_out,
+                        "cache_read_tokens": d_cr,
+                        "cache_write_tokens": d_cw,
+                        "total_tokens": d_tot,
+                        "calls": d_calls,
+                    }
                 )
             self._last_dsh_session_usage[role] = {
                 "calls": cur_calls,
@@ -2953,6 +2922,8 @@ class SuperAgentGateway:
                 "cacheWriteTokens": int(cur.get("cacheWriteTokens") or 0),
                 "totalTokens": int(cur.get("totalTokens") or 0),
             }
+        if entries:
+            record_llm_usage_batch(self.data, entries, conn=self.bridge.db)
 
     async def _morning_briefings(self) -> None:
         while not self._stopping:
@@ -3062,7 +3033,7 @@ class SuperAgentGateway:
                     try:
                         generated = await asyncio.wait_for(
                             asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
-                            timeout=90 if bundle.get("has_rich_context") else 60,
+                            timeout=110 if bundle.get("has_rich_context") else 105,
                         )
                     finally:
                         _ONESHOT_USAGE_SOURCE.reset(usage_token)
@@ -3581,28 +3552,74 @@ class SuperAgentGateway:
     def _is_today_dynamic_refresh_running(self) -> bool:
         return self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done()
 
-    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 5400.0) -> asyncio.Task | None:
-        """Silently refresh today's briefing & Work/Life todos during the day when meaningful new context arrives."""
-        if self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
-            return None
+    def _probe_today_dynamic_refresh_due(
+        self,
+        *,
+        min_interval_seconds: float,
+        off_thread: bool = False,
+    ) -> tuple[str, float] | None:
+        """Pure freshness probe suitable for running off the event loop via `asyncio.to_thread`."""
         now_dt = datetime.now()
         if now_dt.hour < read_day_start_hour(self.data):
             return None
         day = now_dt.date().isoformat()
         now_ts = time.time()
-        try:
-            import interest_reading
+        import interest_reading
 
-            store = interest_reading.InterestReadingStore(self.data)
-            briefing_ts = store.get_briefing_generated_at(day)
-            if briefing_ts is None:
+        store = interest_reading.InterestReadingStore(self.data)
+        briefing_ts = store.get_briefing_generated_at(day)
+        if briefing_ts is None:
+            return None
+        last_baseline = max(briefing_ts, self._today_dynamic_refresh_last_attempt.get(day, 0.0))
+        if now_ts - last_baseline < min_interval_seconds:
+            return None
+        latest_activity = interest_reading.latest_context_activity_ts(
+            self.data,
+            chat_db=None if off_thread else self.store.db,
+        )
+        if latest_activity <= briefing_ts + 90.0:
+            return None
+        return day, now_ts
+
+    def _schedule_lazy_today_refresh(self, *, min_interval_seconds: float = 1800.0) -> asyncio.Task | None:
+        """Non-blocking background freshness probe triggered when the user opens today's edition."""
+        if self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
+            return None
+        existing = getattr(self, "_today_lazy_probe_task", None)
+        if existing is not None and not existing.done():
+            return existing
+
+        async def _probe() -> None:
+            try:
+                due = await asyncio.to_thread(
+                    self._probe_today_dynamic_refresh_due,
+                    min_interval_seconds=min_interval_seconds,
+                    off_thread=True,
+                )
+                if due is None or self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
+                    return
+                day, now_ts = due
+                self._today_dynamic_refresh_last_attempt[day] = now_ts
+                self._today_dynamic_refresh_task = asyncio.create_task(
+                    self._deliver_morning_briefing(force=True, silent=True, daytime_update=True),
+                    name=f"today-dynamic-refresh:{day}",
+                )
+            except Exception:
+                log.debug("Skipping lazy Today dynamic refresh check", exc_info=True)
+
+        task = asyncio.create_task(_probe(), name="today-lazy-refresh-probe")
+        self._today_lazy_probe_task = task
+        return task
+
+    def _maybe_dynamic_refresh_today(self, *, min_interval_seconds: float = 5400.0) -> asyncio.Task | None:
+        """Silently refresh today's briefing & Work/Life todos during the day when meaningful new context arrives."""
+        if self._stopping or self._is_today_dynamic_refresh_running() or self._background_hold():
+            return None
+        try:
+            due = self._probe_today_dynamic_refresh_due(min_interval_seconds=min_interval_seconds)
+            if due is None:
                 return None
-            last_baseline = max(briefing_ts, self._today_dynamic_refresh_last_attempt.get(day, 0.0))
-            if now_ts - last_baseline < min_interval_seconds:
-                return None
-            latest_activity = interest_reading.latest_context_activity_ts(self.data, chat_db=self.store.db)
-            if latest_activity <= briefing_ts + 90.0:
-                return None
+            day, now_ts = due
             self._today_dynamic_refresh_last_attempt[day] = now_ts
             task = asyncio.create_task(
                 self._deliver_morning_briefing(force=True, silent=True, daytime_update=True),
@@ -3673,7 +3690,7 @@ class SuperAgentGateway:
             try:
                 result = await asyncio.wait_for(
                     asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day, force=force),
-                    timeout=90,
+                    timeout=110,
                 )
                 if result is not None:
                     self._notify_today_changed()
@@ -3904,11 +3921,11 @@ class SuperAgentGateway:
             generating=self._is_interest_reading_running(),
             todos_generating=self._is_today_todos_running(),
         )
-        # Non-blocking on-demand lazy refresh when the user actively opens today's edition
-        # and new context has arrived (> 30m stale), keeping GET single-RTT (< 300ms).
+        # Non-blocking background freshness probe when the user actively opens today's edition
+        # (>30m stale with new context), keeping GET /momo/v1/briefing/edition strictly single-RTT.
         if query_day is None or query_day == interest_reading.logical_today_day(self.data):
             with suppress(Exception):
-                self._maybe_dynamic_refresh_today(min_interval_seconds=1800.0)
+                self._schedule_lazy_today_refresh(min_interval_seconds=1800.0)
         return web.json_response(payload)
 
     async def handle_confirm_today_todo(self, request: web.Request) -> web.Response:
@@ -5827,18 +5844,12 @@ class SuperAgentGateway:
                         base_url=anthropic_base,
                     )
                     resp = create_anthropic_message(client, kwargs)
-                    breakdown = extract_usage_breakdown(resp)
-                    record_llm_usage(
+                    record_response_usage(
                         self.data,
                         source="memory_review",
                         model=model_id,
                         wire_api="anthropic-messages",
-                        input_tokens=breakdown.get("input_tokens", 0),
-                        output_tokens=breakdown.get("output_tokens", 0),
-                        cache_read_tokens=breakdown.get("cache_read_tokens", 0),
-                        cache_write_tokens=breakdown.get("cache_write_tokens", 0),
-                        total_tokens=breakdown.get("total_tokens", 0),
-                        calls=1,
+                        response=resp,
                     )
                     text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"]
                     tool_uses = [b for b in resp.content if getattr(b, "type", None) == "tool_use"]
@@ -5906,18 +5917,12 @@ class SuperAgentGateway:
             while True:
                 check_round()
                 resp = completions.create(model=model_id, messages=messages, tools=openai_tools, timeout=120)
-                breakdown = extract_usage_breakdown(resp)
-                record_llm_usage(
+                record_response_usage(
                     self.data,
                     source="memory_review",
                     model=model_id,
                     wire_api=wire_api or ("openai-codex-responses" if provider == "openai-codex" else "openai-completions"),
-                    input_tokens=breakdown.get("input_tokens", 0),
-                    output_tokens=breakdown.get("output_tokens", 0),
-                    cache_read_tokens=breakdown.get("cache_read_tokens", 0),
-                    cache_write_tokens=breakdown.get("cache_write_tokens", 0),
-                    total_tokens=breakdown.get("total_tokens", 0),
-                    calls=1,
+                    response=resp,
                 )
                 msg = resp.choices[0].message
                 tool_calls = getattr(msg, "tool_calls", None) or []

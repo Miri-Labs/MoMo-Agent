@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 import json
 import logging
 import re
@@ -13,10 +13,11 @@ from pathlib import Path
 
 from backends import AutoBackend, OneshotRequest
 from context_store import ContextStore
-from superagent_runtime import format_transcript_span_line, model_context_window
-from model_setup import load_config
 from life_pulse import _read_proactive_preferences, read_pulse_config
+from model_setup import load_config
+from provider_notice import is_non_retryable_content_error
 from runtime_engine import read_engine_config
+from superagent_runtime import format_transcript_span_line, model_context_window
 
 log = logging.getLogger(__name__)
 DAY = 86400
@@ -60,8 +61,8 @@ def _is_truncated_response(response) -> bool:
     return False
 
 
-def _split_card_text(raw_text: str) -> tuple[str, list[str], list[str], list[str]]:
-    """Split a transcript trigger into (header, body_lines, meta_notes, prior_lines)."""
+def split_transcript_card(raw_text: str) -> tuple[str, list[str], list[str], list[str]]:
+    """Split a transcript trigger card into `(header, new_body_lines, meta_notes, prior_context_lines)`."""
     hdr: list[str] = []
     body_lines: list[str] = []
     meta_notes: list[str] = []
@@ -75,6 +76,15 @@ def _split_card_text(raw_text: str) -> tuple[str, list[str], list[str], list[str
         if stripped.startswith("[MoMo 同步录音转写 |") and not saw_body and not hdr:
             hdr.append(stripped)
             continue
+        if stripped == "[近期前文参考]":
+            in_prior = True
+            continue
+        if stripped == "[本次新增转写]":
+            in_prior = False
+            continue
+        if stripped in (READ_HISTORY, REFERENCE_MARKER):
+            prior_lines.append(stripped)
+            continue
         if (
             stripped.startswith("[⚠️")
             or stripped.startswith("[日期参考：")
@@ -82,12 +92,6 @@ def _split_card_text(raw_text: str) -> tuple[str, list[str], list[str], list[str
             or stripped.startswith("[说话人归属提醒：")
         ):
             meta_notes.append(stripped)
-            continue
-        if stripped == "[近期前文参考]":
-            in_prior = True
-            continue
-        if stripped == "[本次新增转写]":
-            in_prior = False
             continue
         if in_prior:
             prior_lines.append(stripped)
@@ -97,30 +101,68 @@ def _split_card_text(raw_text: str) -> tuple[str, list[str], list[str], list[str
     return "\n".join(hdr), body_lines, meta_notes, prior_lines
 
 
-def _merge_deferred_events(existing: dict, incoming: dict) -> dict:
-    """Coalesce two deferred transcript triggers for the same thread while preserving chronology."""
-    old_hdr, old_body, _, old_prior = _split_card_text(existing.get("text", ""))
-    new_hdr, new_body, new_meta, new_prior = _split_card_text(incoming.get("text", ""))
-    hdr_block = new_hdr or old_hdr
-    merged_body_lines = list(old_body)
-    seen_body = set(merged_body_lines)
-    for line in new_body:
-        if line not in seen_body:
-            merged_body_lines.append(line)
-            seen_body.add(line)
-    merged_prior = list(old_prior)
-    for line in new_prior:
-        if line not in merged_prior and line not in seen_body:
-            merged_prior.append(line)
+def _dedupe_lines(lines: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        if line and line not in seen:
+            seen.add(line)
+            out.append(line)
+    return out
+
+
+def merge_transcript_cards(
+    existing_text: str,
+    incoming_text: str,
+    *,
+    fallback_header: str = "",
+) -> str:
+    """Coalesce two transcript trigger cards while preserving chronology, metadata notes, and prior context."""
+    old_hdr, old_body, old_meta, old_prior = split_transcript_card(existing_text)
+    new_hdr, new_body, new_meta, new_prior = split_transcript_card(incoming_text)
+    hdr_block = new_hdr or old_hdr or fallback_header
+    merged_body_lines = _dedupe_lines([*old_body, *new_body])
+    body_set = set(merged_body_lines)
+    merged_meta = _dedupe_lines([*old_meta, *new_meta])
+    merged_prior = [line for line in _dedupe_lines([*old_prior, *new_prior]) if line not in body_set]
     merged_body = "\n".join(merged_body_lines)
     body_block = f"[本次新增转写]\n{merged_body}" if merged_prior else merged_body
-    trailing = list(new_meta)
+    trailing = list(merged_meta)
     if merged_prior:
         trailing.append("[近期前文参考]\n" + "\n".join(merged_prior))
     parts = [p for p in (hdr_block, body_block, *trailing) if p]
+    return "\n".join(parts)
+
+
+def _merge_deferred_events(existing: dict, incoming: dict) -> dict:
+    """Coalesce two deferred transcript triggers for the same thread while preserving metadata and chronology."""
     merged = dict(incoming)
-    merged["text"] = "\n".join(parts)
+    merged["text"] = merge_transcript_cards(existing.get("text", ""), incoming.get("text", ""))
     return merged
+
+
+def _cap_deferred_event(event: dict, max_chars: int) -> dict:
+    """Bound a backpressured deferred card to `max_chars`, keeping newest utterances and paging marker."""
+    text = str(event.get("text") or "")
+    if len(text) <= max_chars:
+        return event
+    hdr, body_lines, meta_notes, _ = split_transcript_card(text)
+    trailing = _dedupe_lines([*meta_notes, REFERENCE_MARKER, READ_HISTORY])
+    overhead = len(hdr) + sum(len(m) + 1 for m in trailing) + 4
+    budget = max(200, max_chars - overhead)
+    kept_rev: list[str] = []
+    used = 0
+    for line in reversed(body_lines):
+        step = len(line) + (1 if kept_rev else 0)
+        if kept_rev and used + step > budget:
+            break
+        kept_rev.append(line if len(line) <= budget else line[-budget:])
+        used += step
+    kept_body = "\n".join(reversed(kept_rev))
+    parts = [p for p in (hdr, kept_body, *trailing) if p]
+    capped = dict(event)
+    capped["text"] = "\n".join(parts)
+    return capped
 
 
 def transcript_session_start(spans: list[dict], index: int) -> int:
@@ -233,14 +275,25 @@ class RecordingTriage:
         return (read_engine_config(self.data)["proactive_mode"] != "off"
                 and read_pulse_config(self.data)["recording_token_limit"] != 0)
 
+    def _existing_source_ids(self, source_ids: set[str]) -> set[str]:
+        if not source_ids:
+            return set()
+        path = (self.data / "context/context.sqlite").resolve()
+        if not path.is_file():
+            return set()
+        ordered = sorted(source_ids)
+        placeholders = ",".join("?" for _ in ordered)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as store:
+            rows = store.execute(
+                f"SELECT id FROM sources WHERE deleted=0 AND id IN ({placeholders})",
+                ordered,
+            ).fetchall()
+        return {str(r[0]) for r in rows}
+
     def _source_exists(self, event: dict) -> bool:
         if event.get("actor_id") != "recorder" or not event.get("source_id"):
             return True
-        path = (self.data / "context/context.sqlite").resolve()
-        if not path.is_file():
-            return False
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as store:
-            return store.execute("SELECT 1 FROM sources WHERE id=? AND deleted=0", (event["source_id"],)).fetchone() is not None
+        return str(event["source_id"]) in self._existing_source_ids({str(event["source_id"])})
 
     def _source_has_active_ticket(self, source_id: str) -> bool:
         if not source_id or self._has_active_source_ticket is None:
@@ -254,28 +307,37 @@ class RecordingTriage:
         """Buffer a non-urgent event into `recording_deferred`. Returns True if a full card flushed."""
         thread_key = str(event.get("thread_id") or event.get("source_id") or event["trigger_id"])
         source_id = str(event.get("source_id") or "")
+        active_ticket = self._source_has_active_ticket(source_id)
         existing_row = self.db.execute(
             "SELECT payload, first_at, count FROM recording_deferred WHERE thread_key=?",
             (thread_key,),
         ).fetchone()
-        flushed = False
         if existing_row is None:
-            if len(str(event.get("text") or "")) >= DEFER_FLUSH_CHARS and not self._source_has_active_ticket(source_id):
+            if len(str(event.get("text") or "")) >= DEFER_FLUSH_CHARS and not active_ticket:
                 self.bridge.insert_trigger_in_transaction(**event)
                 return True
+            stored = _cap_deferred_event(event, DEFER_FLUSH_CHARS) if active_ticket else event
             self.db.execute(
                 "INSERT INTO recording_deferred(thread_key, source_id, payload, first_at, last_at, count) VALUES(?,?,?,?,?,1)",
-                (thread_key, source_id, json.dumps(event, ensure_ascii=False), now, now),
+                (thread_key, source_id, json.dumps(stored, ensure_ascii=False), now, now),
             )
             return False
 
         existing_event = json.loads(existing_row["payload"])
         merged = _merge_deferred_events(existing_event, event)
         if len(merged["text"]) > DEFER_FLUSH_CHARS:
+            if active_ticket:
+                # Never bypass same-source backpressure on card overflow; keep newest lines bounded
+                # while preserving `first_at` so the 15m ceiling still guarantees delivery.
+                capped = _cap_deferred_event(merged, DEFER_FLUSH_CHARS)
+                self.db.execute(
+                    "UPDATE recording_deferred SET source_id=?, payload=?, last_at=?, count=count+1 WHERE thread_key=?",
+                    (source_id, json.dumps(capped, ensure_ascii=False), now, thread_key),
+                )
+                return False
             # Flush the already-accumulated card cleanly instead of exceeding TRANSCRIPT_CARD_CHARS.
             self.bridge.insert_trigger_in_transaction(**existing_event)
-            flushed = True
-            if len(str(event.get("text") or "")) >= DEFER_FLUSH_CHARS and not self._source_has_active_ticket(source_id):
+            if len(str(event.get("text") or "")) >= DEFER_FLUSH_CHARS:
                 self.bridge.insert_trigger_in_transaction(**event)
                 self.db.execute("DELETE FROM recording_deferred WHERE thread_key=?", (thread_key,))
             else:
@@ -283,7 +345,7 @@ class RecordingTriage:
                     "UPDATE recording_deferred SET source_id=?, payload=?, first_at=?, last_at=?, count=1 WHERE thread_key=?",
                     (source_id, json.dumps(event, ensure_ascii=False), now, now, thread_key),
                 )
-            return flushed
+            return True
 
         self.db.execute(
             "UPDATE recording_deferred SET source_id=?, payload=?, last_at=?, count=count+1 WHERE thread_key=?",
@@ -317,13 +379,22 @@ class RecordingTriage:
         if not rows:
             return 0
 
+        parsed_rows = [(row, json.loads(row["payload"])) for row in rows]
+        # Batch-verify source existence in one read-only query BEFORE acquiring bridge.sqlite's write lock.
+        recorder_sids = {
+            str(ev["source_id"])
+            for _, ev in parsed_rows
+            if ev.get("actor_id") == "recorder" and ev.get("source_id")
+        }
+        existing_sids = self._existing_source_ids(recorder_sids)
+
         flushed = 0
         with self.db:
-            for row in rows:
-                event = json.loads(row["payload"])
-                if not self._source_exists(event):
-                    self.db.execute("DELETE FROM recording_deferred WHERE thread_key=?", (row["thread_key"],))
-                    continue
+            for row, event in parsed_rows:
+                if event.get("actor_id") == "recorder" and event.get("source_id"):
+                    if str(event["source_id"]) not in existing_sids:
+                        self.db.execute("DELETE FROM recording_deferred WHERE thread_key=?", (row["thread_key"],))
+                        continue
                 age = ref_now - float(row["first_at"])
                 silence = ref_now - float(row["last_at"])
                 active_ticket = self._source_has_active_ticket(str(row["source_id"] or ""))
@@ -391,6 +462,7 @@ class RecordingTriage:
         if usage["paused"]:
             return 60
         legacy = event.pop("_speech", None)
+        was_deferred = bool(event.pop("_deferred", False))
         first_id = event.pop("_first_span_id", "") or (legacy["ids"][0] if legacy else "")
         text = re.sub(r"(?m)^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] ", "", event["text"])
         # Old offsets counted numbered lines. Recheck a partially processed legacy
@@ -442,6 +514,16 @@ class RecordingTriage:
                 )
             result = re.sub(r"^<think>.*?</think>", "", response.text.strip(), flags=re.S).strip().upper()
         except Exception as exc:
+            # Deterministic 422 / content-moderation rejections will never succeed on retry.
+            if is_non_retryable_content_error(exc):
+                log.warning("Recording screening rejected as non-retryable content error (%s); dropping from inbox", type(exc).__name__)
+                with self.db:
+                    if isinstance(total, int) and total > 0:
+                        self.db.execute("UPDATE recording_usage SET tokens=?,estimated=0,outcome='rejected' WHERE rowid=?", (total, charge))
+                    else:
+                        self.db.execute("UPDATE recording_usage SET outcome='rejected' WHERE rowid=?", (charge,))
+                    self.db.execute("DELETE FROM recording_inbox WHERE id=?", (row["id"],))
+                return 0
             # SDKs raise provider-specific errors, and reasoning models may truncate before answering.
             # Preserve the part, rate-limit retries, and never fail open into a full-agent call.
             if isinstance(exc, _TruncatedScreenError):
@@ -479,6 +561,7 @@ class RecordingTriage:
 
         source_id = str(event.get("source_id") or "")
         backpressured = result != "NOW" and result != "PASS" and self._source_has_active_ticket(source_id)
+        has_more_parts = end < len(text)
         flushed_on_defer = False
         with self.db:
             if isinstance(total, int) and total > 0:
@@ -486,17 +569,41 @@ class RecordingTriage:
             # An ambiguous model answer is not evidence that the user had no actionable intent.
             if not self._enabled() or not self._source_exists(event):
                 outcome = "cancelled"
+                keep_scanning = False
             elif result == "PASS":
-                outcome = "pass"
+                if has_more_parts:
+                    outcome = "pass"
+                    keep_scanning = True
+                elif was_deferred:
+                    flushed_on_defer = self._defer_in_transaction(event, time.time())
+                    outcome = "handoff" if flushed_on_defer else "deferred"
+                    keep_scanning = False
+                else:
+                    outcome = "pass"
+                    keep_scanning = False
             elif result == "DEFER" or backpressured:
-                flushed_on_defer = self._defer_in_transaction(event, time.time())
-                outcome = "handoff" if flushed_on_defer else "deferred"
+                if has_more_parts:
+                    # Keep scanning remaining parts so a later urgent NOW utterance can still break through.
+                    was_deferred = True
+                    outcome = "deferred"
+                    keep_scanning = True
+                else:
+                    flushed_on_defer = self._defer_in_transaction(event, time.time())
+                    outcome = "handoff" if flushed_on_defer else "deferred"
+                    keep_scanning = False
             else:
                 self.bridge.insert_trigger_in_transaction(**event)
                 outcome = "handoff"
-            if outcome == "pass" and end < len(text):
-                self.db.execute("UPDATE recording_inbox SET failures=0, retry_at=0, offset=?, payload=? WHERE id=?",
-                                (end, json.dumps(dict(event, _first_span_id=first_id), ensure_ascii=False), row["id"]))
+                keep_scanning = False
+
+            if keep_scanning:
+                next_payload = dict(event, _first_span_id=first_id)
+                if was_deferred:
+                    next_payload["_deferred"] = True
+                self.db.execute(
+                    "UPDATE recording_inbox SET failures=0, retry_at=0, offset=?, payload=? WHERE id=?",
+                    (end, json.dumps(next_payload, ensure_ascii=False), row["id"]),
+                )
             else:
                 self.db.execute("DELETE FROM recording_inbox WHERE id=?", (row["id"],))
             self.db.execute("UPDATE recording_usage SET outcome=? WHERE rowid=?", (outcome, charge))
@@ -510,12 +617,18 @@ class RecordingTriage:
     async def run(self, held) -> None:
         while True:
             self.ready.clear()
+            if held():
+                await asyncio.sleep(30)
+                continue
             try:
-                delay = 30 if held() else await self.step()
+                delay = await self.step()
             except (sqlite3.Error, OSError, ValueError) as exc:
                 log.warning("Recording queue unavailable (%s)", type(exc).__name__)
-                delay = 30
+                await asyncio.sleep(30)
+                continue
             if delay is None:
                 await self.ready.wait()
-            else:
-                await asyncio.sleep(delay)
+            elif delay > 0 and not self.ready.is_set():
+                # Interruptible wait so incoming urgent NOW recordings never block behind a DEFER timer.
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.ready.wait(), timeout=delay)

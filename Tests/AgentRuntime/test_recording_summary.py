@@ -354,5 +354,15 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertEqual('content_rejected', row['error'])
         self.assertIsNone(summary.next_job(self.store))
 
+        # Sibling memory_review consumer also fails terminally on content_rejected without retrying.
+        import memory_review
+        with self.assertRaises(Conflict):
+            memory_review.handle_failed_run(
+                self.store,
+                'memory_reviews',
+                {'id': 'mr-1', 'attempt': 0},
+                {'error': 'content_rejected', 'non_retryable': True},
+            )
+
 
 if __name__ == '__main__': unittest.main()
