@@ -60,24 +60,30 @@ extension View {
 /// never re-evaluate the chat transcript on every animation frame.
 struct PhoneHeaderViewport<Content: View>: View {
     @ViewBuilder var content: (CGFloat) -> Content
-    @State private var visibleMinY: CGFloat = 0
-    @State private var drawingMinY: CGFloat = 0
+    @State private var visibleMinY: CGFloat?
+    @State private var drawingMinY: CGFloat?
+
+    // The floating avatar/header can cover up to this much while its first geometry callback is pending.
+    private static var initialInset: CGFloat { 160 }
 
     var body: some View {
         if #available(iOS 26, *) {
             Color.clear
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in
-                    if abs(visibleMinY - value) > 0.5 { visibleMinY = value }
+                    if visibleMinY.map({ abs($0 - value) > 0.5 }) ?? true { visibleMinY = value }
                 }
                 .overlay {
-                    content(max(0, visibleMinY - drawingMinY))
+                    let measuredInset = visibleMinY.flatMap { visibleMinY in
+                        drawingMinY.map { max(0, visibleMinY - $0) }
+                    }
+                    content(measuredInset.flatMap { $0 > 0.5 ? $0 : nil } ?? Self.initialInset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         // Measure inside `ignoresSafeArea` so `drawingMinY` reflects the expanded top
                         // edge under the status bar & `safeAreaBar`; placing `onGeometryChange` outside
                         // `ignoresSafeArea` reads the safe-area-clamped frame (`drawingMinY == visibleMinY`)
                         // and collapses `headerInset` to 0.
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in
-                            if abs(drawingMinY - value) > 0.5 { drawingMinY = value }
+                            if drawingMinY.map({ abs($0 - value) > 0.5 }) ?? true { drawingMinY = value }
                         }
                         .ignoresSafeArea(.container, edges: .top)
                 }

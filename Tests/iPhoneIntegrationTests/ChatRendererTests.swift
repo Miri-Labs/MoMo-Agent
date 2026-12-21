@@ -1072,6 +1072,29 @@ final class ChatRendererTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(bubbleTop, headerInset, "First short message must start cleanly below the top safeAreaBar soft-edge blur mask")
     }
 
+    func testPhoneHeaderViewportDoesNotExposeInitialZeroInset() async throws {
+        guard #available(iOS 26, *) else { return }
+        @MainActor final class Recorder {
+            var values: [CGFloat] = []
+        }
+        let recorder = Recorder()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let host = UIHostingController(rootView: PhoneHeaderViewport { inset in
+            Color.clear.onAppear { recorder.values.append(inset) }
+        })
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(20))
+        let firstInset = try XCTUnwrap(recorder.values.first)
+        XCTAssertGreaterThanOrEqual(firstInset, 98, "The first transcript frame must already reserve the floating header")
+    }
+
     func testReadingPositionRestoresOnlyItsSessionAcrossRendererRecreation() async throws {
         let first = UUID(), second = UUID()
         let body = (1...80).map { "第\($0)段：这是已保存的长会话内容。" }.joined(separator: "\n\n")
