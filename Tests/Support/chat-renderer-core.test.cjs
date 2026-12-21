@@ -792,4 +792,168 @@ test('focusNotification arms guarded message entry scroll on iOS and Android cha
       `${filePath}: focusNotification must delegate scroll placement to armEntryGuard instead of one-shot unguarded internalScrollTo`);
   }
 });
+
+test('positionReactionPopover flips up and clamps within [visTop, visBottom] for bottom long/short messages across iOS and Android chat.js', () => {
+  function extractFunction(src, name) {
+    const start = src.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `missing function ${name}`);
+    let i = src.indexOf('{', start);
+    assert.ok(i >= 0, `missing body for ${name}`);
+    let depth = 0;
+    for (; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return src.slice(start, i + 1);
+      }
+    }
+    throw new Error(`unterminated function ${name}`);
+  }
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add(c) { set.add(c); },
+      remove(c) { set.delete(c); },
+      contains(c) { return set.has(c); },
+      toggle(c, force) {
+        const next = force === undefined ? !set.has(c) : Boolean(force);
+        if (next) set.add(c); else set.delete(c);
+        return next;
+      }
+    };
+  }
+  function makeStack({ width = 192, height = 87, hasActionCard = true } = {}) {
+    return {
+      classList: makeClassList(),
+      style: { bottom: '' },
+      offsetWidth: width,
+      offsetHeight: height,
+      getBoundingClientRect: () => ({ width, height }),
+      querySelector: sel => (sel === '.momo-action-card' && hasActionCard ? {} : null)
+    };
+  }
+  function placedBounds(stack, wrapRect, stackHeight = 87) {
+    if (stack.classList.contains('flip-up')) {
+      const bottomOffset = stack.style.bottom ? parseFloat(stack.style.bottom) : 8;
+      const bottom = wrapRect.bottom - bottomOffset;
+      return { top: bottom - stackHeight, bottom, bottomOffset };
+    }
+    const top = wrapRect.bottom - 10;
+    return { top, bottom: top + stackHeight, bottomOffset: null };
+  }
+
+  const files = [
+    path.join(web, 'chat.js'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js')
+  ];
+  for (const filePath of files) {
+    const src = fs.readFileSync(filePath, 'utf8');
+    let curInnerHeight = 680;
+    let curHeaderInset = 12;
+    let curBottomInset = 0;
+    const harness = vm.createContext({
+      window: { get innerHeight() { return curInnerHeight; } },
+      headerInset: () => curHeaderInset,
+      visibleViewportBottom: () => Math.max(curHeaderInset, curInnerHeight - curBottomInset)
+    });
+    const positionReactionPopover = vm.runInContext(
+      `${extractFunction(src, 'positionReactionPopover')}\npositionReactionPopover`,
+      harness,
+      { filename: path.basename(filePath) }
+    );
+
+    // 1. Exact screenshot repro: latest long morning briefing scrolled to bottom (42px below bubble, 50px above bubble top).
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 656, top: 60, bottom: 638, width: 620, height: 578 };
+      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: bottom long briefing must flip up`);
+      assert.equal(stack.classList.contains('align-left'), false);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.bottom <= 680 - 10, `${filePath}: copy card bottom (${bounds.bottom}) must stay inside visible bottom`);
+      assert.ok(bounds.top >= 12 + 8, `${filePath}: pill top (${bounds.top}) must stay below header`);
+    }
+
+    // 2. Extra-long message extending past viewport top (wrapRect.top < 0) at bottom of chat.
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 656, top: -420, bottom: 638, width: 620, height: 1058 };
+      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: tall message with negative top must still flip up`);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.bottom <= 680 - 10 && bounds.top >= 20, `${filePath}: tall message bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 3. Latest 1-line short message ("好的") at bottom of normal desktop viewport.
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 100, top: 592, bottom: 638, width: 64, height: 46 };
+      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true, `${filePath}: bottom short message must flip up`);
+      assert.equal(stack.classList.contains('align-left'), true, `${filePath}: narrow short bubble must align-left`);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.bottom <= 680 - 10 && bounds.top >= 20, `${filePath}: short message bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 4. Short message in compact viewport where default bottom:8px flip-up would clip above header.
+    {
+      curInnerHeight = 160; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 100, top: 56, bottom: 102, width: 64, height: 46 };
+      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.top >= 20, `${filePath}: compact viewport flip-up must clamp top >= visTop, got ${bounds.top}`);
+      assert.ok(bounds.bottom <= 150, `${filePath}: compact viewport flip-up must clamp bottom <= safeBottom, got ${bounds.bottom}`);
+    }
+
+    // 5. Short & tall messages partially scrolled below visBottom (old wrapRect.height-44 cap failed for short bubble).
+    for (const wrapRect of [
+      { left: 36, right: 100, top: 654, bottom: 700, width: 64, height: 46 },
+      { left: 36, right: 656, top: -120, bottom: 840, width: 620, height: 960 }
+    ]) {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.bottom <= 670 && bounds.top >= 20, `${filePath}: partial-below bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 6. Android headerInset + non-zero bottomInsetPx overlay clearance.
+    {
+      curInnerHeight = 760; curHeaderInset = 116; curBottomInset = 280;
+      const wrapRect = { left: 28, right: 110, top: 392, bottom: 438, width: 82, height: 46 };
+      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), true);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.bottom <= 470 && bounds.top >= 124, `${filePath}: android/inset bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 7. Positive control & idempotent resize reset: ample room below opens downward cleanly.
+    {
+      curInnerHeight = 680; curHeaderInset = 12; curBottomInset = 0;
+      const wrapRect = { left: 36, right: 500, top: 180, bottom: 280, width: 464, height: 100 };
+      const stack = makeStack({ width: 192, height: 87, hasActionCard: true });
+      stack.classList.add('flip-up');
+      stack.style.bottom = '24px';
+      positionReactionPopover(stack, { getBoundingClientRect: () => wrapRect });
+      assert.equal(stack.classList.contains('flip-up'), false, `${filePath}: mid-viewport message with room below opens downward`);
+      assert.equal(stack.style.bottom, '', `${filePath}: downward reset clears inline bottom offset`);
+      const bounds = placedBounds(stack, wrapRect, 87);
+      assert.ok(bounds.top >= 20 && bounds.bottom <= 670, `${filePath}: mid-viewport bounds=${JSON.stringify(bounds)}`);
+    }
+
+    // 8. Reposition open popover on resize, bottom-inset updates, and follow() frames.
+    assert.ok(src.includes('if (openReactionPopover) {\n      positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);\n    }'),
+      `${filePath}: setBottomInset and handleViewportResize must reposition an open reaction popover`);
+    assert.ok(src.includes('if (openReactionPopover) {\n        positionReactionPopover(openReactionPopover.node, openReactionPopover.wrap);\n      }\n      updateJump();'),
+      `${filePath}: follow() rAF must reposition an open reaction popover when ResizeObserver coalesces resize frames`);
+  }
+});
 console.log(`${passed} renderer core tests passed`);
