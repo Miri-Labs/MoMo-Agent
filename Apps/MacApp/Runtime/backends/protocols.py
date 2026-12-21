@@ -124,6 +124,7 @@ class OneshotRequest:
     json_schema: dict[str, Any] | None = None
     stop: threading.Event | None = None
     model: str = ""
+    usage_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,7 @@ class OneshotResponse:
     structured: dict[str, Any] | list[Any] | None = None
     model: str = ""
     usage: dict[str, int] | None = None
+    finish_reason: str = ""
 
 
 @runtime_checkable

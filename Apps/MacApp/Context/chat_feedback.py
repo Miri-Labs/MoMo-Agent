@@ -489,6 +489,7 @@ class FeedbackConsolidator:
             timeout_seconds=90.0,
             json_schema=CONSOLIDATION_JSON_SCHEMA,
             stop=stop,
+            usage_source="chat_feedback",
         )
         try:
             resp = runner.complete(req)

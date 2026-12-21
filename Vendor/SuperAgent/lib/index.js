@@ -11034,20 +11034,28 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
 */
 /** Default orchestrator-only context cap (kept safely below Gemini's 200K 2x pricing cliff) and real-token retention target. */
 const DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 12e4;
+const MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS = 16e3;
 const ORCHESTRATOR_RETAIN_TOKENS = 16e3;
+/** Default worker working-set context cap for ultra-long-window models (e.g. 400K / 1M) so multi-step loops compact cleanly around 200K. */
+const DEFAULT_WORKER_MAX_CONTEXT_TOKENS = 2e5;
+const MIN_WORKER_MAX_CONTEXT_TOKENS = 32e3;
+const WORKER_RETAIN_TOKENS = 24e3;
 const ORCHESTRATOR_MIN_HEURISTIC_RETAIN_TOKENS = 2e3;
 const MIN_COMPACTION_DENSITY_SCALE = 1;
 const MAX_COMPACTION_DENSITY_SCALE = 4;
-const ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS = 3;
+const CONTEXT_CAP_FAILURE_BACKOFF_STEPS = 3;
+function parseBoundedIntEnv(raw, min, fallback) {
+	const trimmed = raw?.trim();
+	const parsed = trimmed && /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+	return Number.isSafeInteger(parsed) && parsed >= min ? parsed : fallback;
+}
 /**
 * Compute the effective orchestrator context compaction cap and real-token verbatim retention target for a model's context window.
 * Keeps long-context models (e.g. 1M Gemini) below 120K while scaling safely for medium windows (e.g. 128K -> 89,600),
 * and returns `null` for small windows (`<= 64_000`) so the custom hook defers to DSH's built-in threshold instead of thrashing.
 */
 function orchestratorContextCap(contextWindow, env = process.env) {
-	const raw = env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS?.trim();
-	const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
-	const configured = Number.isSafeInteger(parsed) && parsed >= 16e3 ? parsed : DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS;
+	const configured = parseBoundedIntEnv(env.MOMO_ORCHESTRATOR_MAX_CONTEXT_TOKENS, MIN_ORCHESTRATOR_MAX_CONTEXT_TOKENS, DEFAULT_ORCHESTRATOR_MAX_CONTEXT_TOKENS);
 	let cap = configured;
 	if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
 		if (contextWindow <= 64e3) return null;
@@ -11059,6 +11067,24 @@ function orchestratorContextCap(contextWindow, env = process.env) {
 		retainTokens
 	};
 }
+/**
+* Compute the effective worker working-set context cap and real-token verbatim retention target for a model's context window.
+* Only activates when `contextWindow` genuinely exceeds the cap's 70% band (`> ceil(cap / 0.7)`, e.g. 400K / 1M -> 200K),
+* returning `null` for standard `<= 262K` windows (avoiding a cliff on 204.8K models like MiniMax-M2.5/2.7) or when disabled
+* via `MOMO_WORKER_MAX_CONTEXT_TOKENS=0|off`, so standard windows defer to DSH's built-in pressure compaction threshold.
+*/
+function workerContextCap(contextWindow, env = process.env) {
+	const raw = env.MOMO_WORKER_MAX_CONTEXT_TOKENS?.trim();
+	if (raw === "0" || raw?.toLowerCase() === "off") return null;
+	const configured = parseBoundedIntEnv(raw, MIN_WORKER_MAX_CONTEXT_TOKENS, DEFAULT_WORKER_MAX_CONTEXT_TOKENS);
+	if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) return null;
+	if (contextWindow <= Math.ceil(configured / .7)) return null;
+	const cap = configured;
+	return {
+		cap,
+		retainTokens: Math.min(WORKER_RETAIN_TOKENS, Math.floor(cap * .15))
+	};
+}
 const TELEMETRY_SAFE_EVENT_TYPES = /* @__PURE__ */ new Set([
 	"turn/start",
 	"turn/end",
@@ -11068,6 +11094,37 @@ const TELEMETRY_SAFE_EVENT_TYPES = /* @__PURE__ */ new Set([
 	"assistant/message",
 	"model/selection"
 ]);
+function extractEventUsage(usage) {
+	if (!usage) return {};
+	const readNum = (...keys) => {
+		for (const k of keys) {
+			const val = usage[k];
+			if (typeof val === "number" && Number.isFinite(val) && val >= 0) return Math.round(val);
+		}
+	};
+	const inputTokens = readNum("inputTokens", "input");
+	const outputTokens = readNum("outputTokens", "output");
+	const cacheReadTokens = readNum("cacheReadTokens", "cacheRead");
+	const cacheWriteTokens = readNum("cacheWriteTokens", "cacheWrite");
+	const totalTokens = readNum("totalTokens", "total");
+	return {
+		...inputTokens !== void 0 ? { inputTokens } : {},
+		...outputTokens !== void 0 ? { outputTokens } : {},
+		...cacheReadTokens !== void 0 ? { cacheReadTokens } : {},
+		...cacheWriteTokens !== void 0 ? { cacheWriteTokens } : {},
+		...totalTokens !== void 0 ? { totalTokens } : {}
+	};
+}
+function emptyUsageTotals() {
+	return {
+		calls: 0,
+		inputTokens: 0,
+		outputTokens: 0,
+		cacheReadTokens: 0,
+		cacheWriteTokens: 0,
+		totalTokens: 0
+	};
+}
 function sanitizeTelemetryEvent(event) {
 	const raw = event;
 	const type = typeof raw.type === "string" ? raw.type : "";
@@ -11095,9 +11152,11 @@ function sanitizeTelemetryEvent(event) {
 	} else if (type === "compaction/end") {
 		if (typeof data.status === "string") header.kind = data.status.slice(0, 40);
 	} else if (type === "assistant/message") {
-		const usage = data.usage && typeof data.usage === "object" ? data.usage : void 0;
-		if (typeof usage?.input === "number" && Number.isFinite(usage.input)) header.inputTokens = Math.round(usage.input);
-		if (typeof usage?.output === "number" && Number.isFinite(usage.output)) header.outputTokens = Math.round(usage.output);
+		const parsed = extractEventUsage(data.usage && typeof data.usage === "object" ? data.usage : void 0);
+		if (parsed.inputTokens !== void 0) header.inputTokens = parsed.inputTokens;
+		if (parsed.outputTokens !== void 0) header.outputTokens = parsed.outputTokens;
+		if (parsed.cacheReadTokens !== void 0) header.cacheReadTokens = parsed.cacheReadTokens;
+		if (parsed.cacheWriteTokens !== void 0) header.cacheWriteTokens = parsed.cacheWriteTokens;
 		const msg = data.message && typeof data.message === "object" ? data.message : void 0;
 		if (Array.isArray(msg?.content)) header.toolCalls = msg.content.filter((b) => b && typeof b === "object" && b.type === "tool-call").length;
 	} else if (type === "model/selection") {
@@ -11347,6 +11406,11 @@ var Sessions = class {
 	/** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
 	bindings = /* @__PURE__ */ new Map();
 	retryHealth = new RetryHealth();
+	sessionUsage = {
+		master: emptyUsageTotals(),
+		worker: emptyUsageTotals(),
+		memory: emptyUsageTotals()
+	};
 	ctx;
 	pendingMasterId;
 	masterDeliveries = 0;
@@ -11375,7 +11439,9 @@ var Sessions = class {
 		ctx.on("session/event", (session, event) => {
 			const agent = ctx.agents.get(session.id);
 			const binding = agent && agent.session === session ? this.bindings.get(agent) : void 0;
-			if (!agent || !binding || binding.subagent) return;
+			if (!agent || !binding) return;
+			if (event.type === "assistant/message") this.recordAssistantUsage(agent, event);
+			if (binding.subagent) return;
 			this.retryHealth.observe(agent.id, event);
 			this.updateModelHealth();
 			if (agent.id === this.host.masterId && event.type === "turn/end") {
@@ -11646,6 +11712,35 @@ var Sessions = class {
 	turnSummary(sessionId) {
 		return sessionId ? this.retryHealth.turnSummary(sessionId) : { consecutiveMaxTokensTurns: 0 };
 	}
+	recordAssistantUsage(agent, event) {
+		const data = event.data;
+		const parsed = extractEventUsage(data?.usage);
+		let role = "worker";
+		if (agent.id === this.host.masterId) role = "master";
+		else if (isMemorySession(agent.id)) role = "memory";
+		else {
+			let parent = agent.session.header.parentSession;
+			for (let depth = 0; parent !== void 0 && depth < 8; depth++) {
+				if (isMemorySession(parent)) {
+					role = "memory";
+					break;
+				}
+				parent = this.ctx.agents.get(parent)?.session.header.parentSession;
+			}
+		}
+		const bucket = this.sessionUsage[role];
+		const inTok = parsed.inputTokens ?? 0;
+		const outTok = parsed.outputTokens ?? 0;
+		const crTok = parsed.cacheReadTokens ?? 0;
+		const cwTok = parsed.cacheWriteTokens ?? 0;
+		const totTok = parsed.totalTokens ?? inTok + outTok + crTok + cwTok;
+		bucket.calls += 1;
+		bucket.inputTokens += inTok;
+		bucket.outputTokens += outTok;
+		bucket.cacheReadTokens += crTok;
+		bucket.cacheWriteTokens += cwTok;
+		bucket.totalTokens += totTok;
+	}
 	/** Resets tracked master-session compaction failure counters after a rotation. */
 	resetMasterHealth() {
 		this.masterCompactionFailures = 0;
@@ -11683,7 +11778,12 @@ var Sessions = class {
 			lastTurnEndReason: summary.lastTurnEndReason ?? null,
 			consecutiveMaxTokensTurns: summary.consecutiveMaxTokensTurns,
 			compactionFailures: this.masterCompactionFailures,
-			recentEvents
+			recentEvents,
+			sessionUsage: {
+				master: { ...this.sessionUsage.master },
+				worker: { ...this.sessionUsage.worker },
+				memory: { ...this.sessionUsage.memory }
+			}
 		};
 	}
 	/** Evaluates whether the loaded main Session is already saturated or left in a `max-tokens` loop on startup. */
@@ -11799,7 +11899,7 @@ var Sessions = class {
 			for (const tool of momoMemorySessionTools(agent.id, false)) register(tool.name, tool.description, tool.schema, tool.execute);
 			const parent = scopeParentOf(agent);
 			const allow = MEMORY_PRESET_TOOLS.filter((name) => agent.ctx.tools.get(name, parent));
-			binding.disposers.push(agent.ctx.tools.restrict({ allow }));
+			binding.disposers.push(agent.ctx.tools.restrict({ allow }), this.installContextCap(agent, "worker"));
 			return;
 		}
 		const creator = ticket !== void 0 && this.workerPreset(ticket.id) === "cordis";
@@ -11876,9 +11976,9 @@ var Sessions = class {
 				"job_list",
 				"job_kill"
 			].filter((name) => agent.ctx.tools.get(name, parent));
-			binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))), this.installOrchestratorContextCap(agent));
+			binding.disposers.push(agent.ctx.tools.restrict({ allow: masterAllowed }), agent.ctx.tools.guard((execution) => noWait(execution, () => this.routed(agent))), this.installContextCap(agent, "orchestrator"));
 		} else {
-			binding.disposers.push(...this.workOnly(agent, ticket.id, creator));
+			binding.disposers.push(...this.workOnly(agent, ticket.id, creator), this.installContextCap(agent, "worker"));
 			if (ticket && host.store.triggers.get(ticket.origin.triggerId)?.source === "momo") binding.disposers.push(agent.ctx.on("agent/pre-step", async ({ step, messages }, next) => {
 				if (step > 1 && !messages.length) {
 					const current = host.store.tickets.get(ticket.id);
@@ -11890,12 +11990,14 @@ var Sessions = class {
 		}
 	}
 	/**
-	* Enforce an Orchestrator-only absolute context cap before each step so long-context models (e.g. 1M Gemini)
-	* summarize cleanly back to calibrated real-token retention (~16K) instead of crossing 200K pricing cliffs;
-	* Worker sessions keep their full model window. Re-measures after compaction in consistent scaled units to
-	* latch a high-water threshold only on real non-convergence/no-ops and backs off on failures.
+	* Enforce role-appropriate absolute context caps before each step:
+	* - Orchestrator: 120K cap (scaled for medium windows, bypassed <= 64K) with ~16K real-token retention.
+	* - Worker / memory consolidation: 200K working-set cap on ultra-long-window models (> 200K, e.g. 1M) with ~24K
+	*   real-token retention, while standard <= 200K models defer to DSH's built-in pressure compaction.
+	* Re-measures after compaction in consistent scaled units to latch a high-water threshold only on real
+	* non-convergence/no-ops and backs off on failures.
 	*/
-	installOrchestratorContextCap(agent) {
+	installContextCap(agent, role) {
 		const state = {
 			seenSteps: 0,
 			retryAtTokens: null,
@@ -11908,22 +12010,22 @@ var Sessions = class {
 			state.seenSteps += 1;
 			if (state.seenSteps < state.backoffUntilStep) return decision;
 			try {
-				await this.compactOrchestratorIfOverCap(agent, signal, state, modelSelection);
+				await this.compactIfOverCap(agent, role, signal, state, modelSelection);
 			} catch (error) {
 				if (!signal.aborted) {
 					state.consecutiveFailures += 1;
-					this.masterCompactionFailures = state.consecutiveFailures;
+					if (role === "orchestrator") this.masterCompactionFailures = state.consecutiveFailures;
 					const nearWindowLimit = Boolean(state.lastContextWindow && state.lastTokens !== void 0 && state.lastTokens >= Math.floor(state.lastContextWindow * .8));
-					const backoffSteps = Math.min(12, ORCHESTRATOR_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures);
+					const backoffSteps = Math.min(12, CONTEXT_CAP_FAILURE_BACKOFF_STEPS * state.consecutiveFailures);
 					state.backoffUntilStep = state.seenSteps + backoffSteps;
-					this.ctx.logger.warn("dsh-superagent orchestrator context-cap compaction failed: %s; backing off for %d steps", String(error), backoffSteps);
-					this.host.onMasterCompactionFailure?.(state.consecutiveFailures, nearWindowLimit);
+					this.ctx.logger.warn("dsh-superagent %s context-cap compaction failed: %s; backing off for %d steps", role, String(error), backoffSteps);
+					if (role === "orchestrator") this.host.onMasterCompactionFailure?.(state.consecutiveFailures, nearWindowLimit);
 				}
 			}
 			return decision;
 		}, { prepend: true });
 	}
-	async compactOrchestratorIfOverCap(agent, signal, state, modelSelection) {
+	async compactIfOverCap(agent, role, signal, state, modelSelection) {
 		const header = agent.session.requestHeader();
 		const provider = modelSelection?.provider ?? header?.config?.provider;
 		const model = modelSelection?.model ?? header?.config?.model;
@@ -11934,7 +12036,7 @@ var Sessions = class {
 		const requestContext = agent.session.requestContext?.();
 		let contextWindow = provider && model && requestContext?.provider === provider && requestContext?.model === model ? requestContext.contextWindow : void 0;
 		if (contextWindow === void 0) contextWindow = (await this.ctx.get("llm")?.resolveModelInfo?.(provider, model, signal))?.context?.contextWindow;
-		const limits = orchestratorContextCap(contextWindow);
+		const limits = role === "orchestrator" ? orchestratorContextCap(contextWindow) : workerContextCap(contextWindow);
 		if (!limits) return;
 		const { cap, retainTokens } = limits;
 		const measurement = meter.measure(agent.session, header);
@@ -11943,7 +12045,7 @@ var Sessions = class {
 		if (measurement.totalTokens < cap) {
 			state.retryAtTokens = null;
 			state.consecutiveFailures = 0;
-			this.masterCompactionFailures = 0;
+			if (role === "orchestrator") this.masterCompactionFailures = 0;
 			state.backoffUntilStep = 0;
 			return;
 		}
@@ -11955,7 +12057,7 @@ var Sessions = class {
 		if (currentTokens < cap) {
 			state.retryAtTokens = null;
 			state.consecutiveFailures = 0;
-			this.masterCompactionFailures = 0;
+			if (role === "orchestrator") this.masterCompactionFailures = 0;
 			state.backoffUntilStep = 0;
 			return;
 		}
@@ -11972,7 +12074,7 @@ var Sessions = class {
 		else if (estimatedAfterRealTokens >= cap) state.retryAtTokens = estimatedAfterRealTokens + retainTokens;
 		else state.retryAtTokens = null;
 		state.consecutiveFailures = 0;
-		this.masterCompactionFailures = 0;
+		if (role === "orchestrator") this.masterCompactionFailures = 0;
 		state.backoffUntilStep = 0;
 	}
 	/**

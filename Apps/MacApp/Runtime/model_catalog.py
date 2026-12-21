@@ -28,7 +28,16 @@ MIN_CUSTOM_CONTEXT_WINDOW = 4_096
 MAX_CUSTOM_CONTEXT_WINDOW = 10_000_000
 LEGACY_DESKTOP_DEFAULT_CONTEXT_LENGTH = 128_000
 DEFAULT_DEEPSEEK_CONTEXT_WINDOW = 128_000
+DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS_CAP = 65_536
 DEFAULT_CUSTOM_STREAM_IDLE_TIMEOUT_MS = 120_000
+
+_MINIMAX_DIRECT_HOSTS = frozenset({"api.minimaxi.com", "api.minimax.io"})
+_MINIMAX_DEFAULT_OPENAI_PATHS = frozenset({
+    "",
+    "/v1",
+    "/v1/chat/completions",
+    "/v1/text/chatcompletion_v2",
+})
 
 SUPPORTED_WIRE_APIS = frozenset({
     "openai-completions",
@@ -205,18 +214,41 @@ def is_anthropic_compatible_url(base_url: str) -> bool:
     return "anthropic" in segments
 
 
+def _is_minimax_direct_anthropic_upgrade(base_url: str) -> bool:
+    """Return True for direct MiniMax OpenAI-compat URLs that support native Anthropic Messages + prompt caching."""
+    text = str(base_url or "").strip()
+    if not text:
+        return False
+    parsed = urlsplit(text)
+    host = (parsed.hostname or "").lower()
+    if host not in _MINIMAX_DIRECT_HOSTS:
+        return False
+    path = parsed.path.rstrip("/").lower()
+    return path in _MINIMAX_DEFAULT_OPENAI_PATHS
+
+
 def normalize_anthropic_base_url(base_url: str) -> str:
-    """Normalize an Anthropic Messages base URL so SDKs appending `/v1/messages` never double `/v1`."""
+    """Normalize an Anthropic Messages base URL so SDKs appending `/v1/messages` never double `/v1`.
+
+    For direct MiniMax hosts (`api.minimaxi.com`, `api.minimax.io`), maps default OpenAI paths
+    such as `/v1` onto `/anthropic` so both DSH (`pi-ai`) and direct Anthropic SDK calls target
+    MiniMax's native Anthropic-compatible endpoint with explicit `cache_control` prompt caching.
+    """
     text = str(base_url or "").strip()
     if not text:
         return ""
     parsed = urlsplit(text)
+    host = (parsed.hostname or "").lower()
     path = parsed.path.rstrip("/")
     lower = path.lower()
-    for suffix in ("/v1/messages", "/messages", "/v1"):
+    for suffix in ("/v1/messages", "/messages", "/v1/chat/completions", "/v1/text/chatcompletion_v2", "/v1"):
         if lower.endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
             break
+    if host in _MINIMAX_DIRECT_HOSTS:
+        segments = [seg.lower() for seg in path.split("/") if seg]
+        if "anthropic" not in segments:
+            path = f"{path}/anthropic" if path else "/anthropic"
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
@@ -241,11 +273,24 @@ def detect_custom_wire_api(base_url: str, model_cfg: dict[str, Any] | None = Non
     host = (parsed.hostname or "").lower()
     if host == "generativelanguage.googleapis.com":
         return "google-generative-ai"
-    if is_anthropic_compatible_url(base_url):
+    if is_anthropic_compatible_url(base_url) or _is_minimax_direct_anthropic_upgrade(base_url):
         return "anthropic-messages"
     if host == "api.openai.com":
         return "openai-responses"
     return "openai-completions"
+
+
+def canonical_custom_endpoint_url(base_url: str, model_cfg: dict[str, Any] | None = None) -> str:
+    """Return the canonical effective endpoint URL shared by protocol routing and provider scoping."""
+    cleaned = str(base_url or "").strip()
+    if not cleaned:
+        return ""
+    wire_api = detect_custom_wire_api(cleaned, model_cfg)
+    if wire_api == "google-generative-ai":
+        return normalize_google_gemini_base_url(cleaned)
+    if wire_api == "anthropic-messages":
+        return normalize_anthropic_base_url(cleaned)
+    return cleaned
 
 
 def filter_offered_compat(wire_api: str, raw_compat: dict[str, Any] | None) -> dict[str, Any]:
@@ -475,18 +520,12 @@ def resolve_custom_model_profile(
 ) -> ResolvedCustomProfile:
     """Resolve wire protocol, normalized base URL, capacities, and DSH-safe compat switches."""
     wire_api = detect_custom_wire_api(base_url, model_cfg)
-    host = (urlsplit(str(base_url or "")).hostname or "").lower()
-
-    if wire_api == "google-generative-ai":
-        dsh_base_url = normalize_google_gemini_base_url(base_url)
-    elif wire_api == "anthropic-messages":
-        dsh_base_url = normalize_anthropic_base_url(base_url)
-    else:
-        dsh_base_url = str(base_url).strip()
+    dsh_base_url = canonical_custom_endpoint_url(base_url, model_cfg)
+    host = (urlsplit(dsh_base_url).hostname or "").lower()
 
     spec = lookup_model_spec(
         model_id,
-        base_url=base_url,
+        base_url=dsh_base_url,
         wire_api=wire_api,
         catalog_dirs=catalog_dirs,
     )
@@ -510,8 +549,11 @@ def resolve_custom_model_profile(
         compat["supportsStore"] = False
 
     default_max_tokens = spec.max_tokens if spec is not None else None
-    if default_max_tokens is not None and context_window is not None and default_max_tokens > context_window:
-        default_max_tokens = context_window
+    if default_max_tokens is not None:
+        if default_max_tokens > DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS_CAP:
+            default_max_tokens = DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS_CAP
+        if context_window is not None and default_max_tokens > context_window:
+            default_max_tokens = context_window
 
     return ResolvedCustomProfile(
         wire_api=wire_api,

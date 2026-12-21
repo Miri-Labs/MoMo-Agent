@@ -177,6 +177,11 @@
       "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/index.js",
       "reason": "Hot-inject LEARNINGS.md active rules (<=1200 chars, excluding cold archive/observing sections) inside tail systemPrompt.context('momo-memory') without touching surface-0 prefix cache, align PROACTIVE_PREFERENCES.md read budget to 5000 chars, exclude LEARNINGS.md from Top-80 vault index duplication, and fix memories directory fallback order to prefer memories -> profile/memories -> hermes/memories.",
       "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1270 passed / 1 opt-in skipped, and tsdown build updating lib/index.js)."
+    },
+    {
+      "file": "src/app/sessions.ts, tests/runtime.spec.ts, lib/index.js",
+      "reason": "Add a 200K worker/memory working-set context cap (`workerContextCap`, retain 24K, env `MOMO_WORKER_MAX_CONTEXT_TOKENS` with `0|off` escape hatch) for ultra-long-window (`> ceil(cap / 0.7)`, e.g. 400K/1M) models while keeping the 120K orchestrator cap unchanged and letting <=262K models (including 204.8K MiniMax-M2.5/2.7) defer to DSH built-in compaction; fix DSH 0.2.2 TokenUsage (`inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheWriteTokens`) extraction in `sanitizeTelemetryEvent` and expose privacy-safe cumulative `sessionUsage` counters by role (`master`/`worker`/`memory`) on `masterTelemetry()`.",
+      "validation": "LC_ALL=C pnpm --dir Vendor/SuperAgent check passed (tsc --noEmit, 63/63 active test files / 1270 passed / 1 opt-in skipped, and tsdown build updating lib/index.js)."
     }
   ]
 }

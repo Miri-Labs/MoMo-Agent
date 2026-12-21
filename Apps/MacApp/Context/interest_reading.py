@@ -420,7 +420,8 @@ class InterestReadingStore:
                     CREATE TABLE IF NOT EXISTS todo_editions (
                         day TEXT PRIMARY KEY,
                         generated_at REAL NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'ready'
+                        status TEXT NOT NULL DEFAULT 'ready',
+                        evidence_sha256 TEXT NOT NULL DEFAULT ''
                     );
                     CREATE TABLE IF NOT EXISTS today_todos (
                         id TEXT PRIMARY KEY,
@@ -468,6 +469,9 @@ class InterestReadingStore:
                 if "origin_day" not in cols:
                     conn.execute("ALTER TABLE today_todos ADD COLUMN origin_day TEXT NOT NULL DEFAULT ''")
                     conn.execute("UPDATE today_todos SET origin_day=day WHERE origin_day=''")
+                te_cols = {r[1] for r in conn.execute("PRAGMA table_info(todo_editions)").fetchall()}
+                if "evidence_sha256" not in te_cols:
+                    conn.execute("ALTER TABLE todo_editions ADD COLUMN evidence_sha256 TEXT NOT NULL DEFAULT ''")
                 if "carried_from_day" not in cols:
                     conn.execute("ALTER TABLE today_todos ADD COLUMN carried_from_day TEXT NOT NULL DEFAULT ''")
                 if "carried_reset_day" not in cols:
@@ -861,6 +865,17 @@ class InterestReadingStore:
                 return None
             return float(row["generated_at"])
 
+    def get_todos_evidence_sha256(self, day: str, *, conn: sqlite3.Connection | None = None) -> str:
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
+            row = active_conn.execute(
+                "SELECT evidence_sha256 FROM todo_editions WHERE day=?",
+                (day,),
+            ).fetchone()
+            if row is None or not row["evidence_sha256"]:
+                return ""
+            return str(row["evidence_sha256"])
+
     def get_briefing_generated_at(self, day: str) -> float | None:
         briefings = self._collect_briefing_archive()
         entry = briefings.get(str(day or "").strip())
@@ -1248,6 +1263,7 @@ class InterestReadingStore:
         items: list[dict[str, Any]],
         *,
         now: float | None = None,
+        evidence_sha256: str = "",
     ) -> list[dict[str, Any]]:
         ts = time.time() if now is None else float(now)
         clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
@@ -1317,10 +1333,16 @@ class InterestReadingStore:
                 )
 
             conn.execute(
-                """INSERT INTO todo_editions(day, generated_at, status)
-                   VALUES (?, ?, 'ready')
-                   ON CONFLICT(day) DO UPDATE SET generated_at=excluded.generated_at, status='ready'""",
-                (clean_day, ts),
+                """INSERT INTO todo_editions(day, generated_at, status, evidence_sha256)
+                   VALUES (?, ?, 'ready', ?)
+                   ON CONFLICT(day) DO UPDATE SET
+                       generated_at=excluded.generated_at,
+                       status='ready',
+                       evidence_sha256=CASE
+                           WHEN excluded.evidence_sha256 != '' THEN excluded.evidence_sha256
+                           ELSE todo_editions.evidence_sha256
+                       END""",
+                (clean_day, ts, str(evidence_sha256 or "")),
             )
             conn.commit()
         return self.load_todos(clean_day)
@@ -3678,6 +3700,75 @@ def build_today_todos_prompt(
     )
 
 
+_VOLATILE_TODO_EVIDENCE_KEYS = frozenset({
+    "clock",
+    "concise_summary",
+    "age_seconds",
+    "snapshot_age_seconds",
+    "starts_in_minutes",
+    "starts_in_hours",
+    "ends_in_minutes",
+    "due_in_hours",
+    "due_in_minutes",
+    "pending_hours",
+    "device_status",
+    "devices",
+    "battery",
+    "generated_at",
+})
+
+
+def _strip_volatile_todo_evidence(obj: Any) -> Any:
+    """Strip wall-clock/countdown/telemetry fields so `evidence_sha256` changes only on semantic updates."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_volatile_todo_evidence(v)
+            for k, v in obj.items()
+            if k not in _VOLATILE_TODO_EVIDENCE_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_volatile_todo_evidence(item) for item in obj]
+    return obj
+
+
+def _compute_today_todos_evidence_sha256(
+    day: str,
+    pack: dict[str, Any],
+    *,
+    dismissed_or_done: list[str],
+    active_carried_todos: list[dict[str, Any]],
+    prior_auto_candidates: list[dict[str, Any]],
+    feedback_block: str,
+) -> str:
+    canonical = {
+        "day": day,
+        "pack": _strip_volatile_todo_evidence(pack),
+        "dismissed_or_done": dismissed_or_done,
+        "active_carried_todos": [
+            {
+                "id": str(it.get("id") or ""),
+                "category": str(it.get("category") or ""),
+                "title": str(it.get("title") or ""),
+                "detail": str(it.get("detail") or ""),
+                "carried_days": int(it.get("carried_days") or 0),
+            }
+            for it in active_carried_todos[:24]
+        ],
+        "prior_auto_candidates": [
+            {
+                "day": str(it.get("day") or ""),
+                "category": str(it.get("category") or ""),
+                "title": str(it.get("title") or ""),
+                "detail": str(it.get("detail") or ""),
+            }
+            for it in prior_auto_candidates[:10]
+        ],
+        "feedback_block": feedback_block,
+    }
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
     """Single-turn LLM completion reusing MoMo's configured runtime backend."""
     _ensure_runtime_path()
@@ -3689,7 +3780,8 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
             prompt=prompt,
             instructions="Follow the user prompt accurately and output strict JSON only.",
             max_tokens=2048,
-            timeout_seconds=60.0,
+            timeout_seconds=90.0,
+            usage_source="today_todos",
         )
     ).text
 
@@ -3701,6 +3793,7 @@ def generate_today_todos(
     chat_db: sqlite3.Connection | None = None,
     now: float | None = None,
     llm_fn: Callable[[str], str] | None = None,
+    force: bool = True,
 ) -> list[dict[str, Any]]:
     """Extract and persist today's structured Work & Life todos with tiered rollover & semantic dedup."""
     import morning_briefing
@@ -3761,6 +3854,16 @@ def generate_today_todos(
     closed_titles = store.load_recent_closed_titles(target_day, lookback_days=2)
     prior_auto_candidates = store.load_prior_auto_candidates(target_day)
     feedback_block = store.build_todo_feedback_prompt_block(TODO_FEEDBACK_DAYS, now=now_ts)
+    evidence_sha256 = _compute_today_todos_evidence_sha256(
+        target_day,
+        pack,
+        dismissed_or_done=closed_titles,
+        active_carried_todos=active_carried,
+        prior_auto_candidates=prior_auto_candidates,
+        feedback_block=feedback_block,
+    )
+    if not force and store.has_todos_for_day(target_day) and store.get_todos_evidence_sha256(target_day) == evidence_sha256:
+        return store.load_todos(target_day)
     prompt = build_today_todos_prompt(
         target_day,
         pack,
@@ -3799,7 +3902,7 @@ def generate_today_todos(
             if tid in active_carried_ids and hint:
                 hints_map[tid] = hint
 
-    store.save_auto_todos(target_day, flattened, now=now_ts)
+    store.save_auto_todos(target_day, flattened, now=now_ts, evidence_sha256=evidence_sha256)
     store.apply_completion_hints(target_day, hints_map)
     return store.load_todos(target_day)
 
