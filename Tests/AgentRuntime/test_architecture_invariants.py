@@ -5,6 +5,7 @@ mutations (must go RED) and compliant code (must stay GREEN).
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -1266,6 +1267,65 @@ final class PhoneRemoteAgent {
         self.assertEqual(len(v_true), 1, v_true)
         self.assertIn("hardcoded `true`", v_true[0])
 
+        # Positive control 3: cold-wake guard checking `store?.isObserving != true` gates both Tailscale breakDERP and Relay reset
+        cold_guarded = base.replace(
+            "guard let self else { throw CancellationError() }",
+            "guard let self else { throw CancellationError() }\n"
+            "            let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive\n"
+            "            if self.connection?.network == \"tailscale\" {\n"
+            "                await self.tailnet.ensureForegroundReady(peer: self.connection?.baseURL.host, breakDERP: isColdBackgroundWake)\n"
+            "            } else if isColdBackgroundWake && self.needsRelayForegroundReset {\n"
+            "                self.needsRelayForegroundReset = false\n"
+            "                await self.relayTransport?.resetConnection()\n"
+            "            }",
+        )
+        self.assertEqual(INV._find_phone_background_delivery_violations(cold_guarded), [])
+
+        # Mutation 6 (PR #421 B3): bare `breakDERP: !self.active` + unguarded `needsRelayForegroundReset` tears down warm leavingForeground
+        mut_warm_teardown = base.replace(
+            "guard let self else { throw CancellationError() }",
+            "guard let self else { throw CancellationError() }\n"
+            "            if self.connection?.network == \"tailscale\" {\n"
+            "                await self.tailnet.ensureForegroundReady(peer: self.connection?.baseURL.host, breakDERP: !self.active)\n"
+            "            } else if self.connection?.network == \"relay\" {\n"
+            "                if self.needsRelayForegroundReset {\n"
+            "                    self.needsRelayForegroundReset = false\n"
+            "                    await self.relayTransport?.resetConnection()\n"
+            "                }\n"
+            "            }",
+        )
+        v_warm = INV._find_phone_background_delivery_violations(mut_warm_teardown)
+        self.assertEqual(len(v_warm), 2, v_warm)
+        self.assertIn("breakDERP: !self.active", "\n".join(v_warm))
+        self.assertIn("relayTransport?.resetConnection()", "\n".join(v_warm))
+
+        # Mutation 7: partial cold-wake check omitting `isObserving` still breaks warm audio-only leavingForeground
+        mut_partial_cold = cold_guarded.replace(
+            "let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive",
+            "let isColdBackgroundWake = !self.active && !self.replyContinuation.isActive",
+        )
+        v_partial = INV._find_phone_background_delivery_violations(mut_partial_cold)
+        self.assertEqual(len(v_partial), 2, v_partial)
+
+        # Mutation 8: Tailscale properly checks `isObserving` but Relay branch forgets `isColdBackgroundWake`
+        mut_relay_leak = cold_guarded.replace(
+            "else if isColdBackgroundWake && self.needsRelayForegroundReset {",
+            "else if self.needsRelayForegroundReset {",
+        )
+        v_relay_leak = INV._find_phone_background_delivery_violations(mut_relay_leak)
+        self.assertEqual(len(v_relay_leak), 1, v_relay_leak)
+        self.assertIn("relayTransport?.resetConnection()", v_relay_leak[0])
+
+        # Mutation 9: unconditional `breakDERP: true`
+        mut_break_true = base.replace(
+            "guard let self else { throw CancellationError() }",
+            "guard let self else { throw CancellationError() }\n"
+            "            await self.tailnet.ensureForegroundReady(peer: self.connection?.baseURL.host, breakDERP: true)",
+        )
+        v_break_true = INV._find_phone_background_delivery_violations(mut_break_true)
+        self.assertEqual(len(v_break_true), 1, v_break_true)
+        self.assertIn("breakDERP: true", v_break_true[0])
+
     def test_transient_transport_error_misuse_guard_is_falsifiable(self) -> None:
         # Positive controls: proper predicate access + comment/string ignored
         clean_swift = """
@@ -1544,6 +1604,183 @@ fun renderViaUnsafe(web: WebView, payload: String) {
             v_json = INV._find_apple_xcstrings_violations(root)
             self.assertEqual(len(v_json), 1, v_json)
             self.assertIn("invalid JSON", v_json[0])
+
+    def test_phone_header_viewport_guard_is_falsifiable(self) -> None:
+        real_src = (ROOT / "Apps/ClientUI/ClientPageSurface.swift").read_text(encoding="utf-8")
+        self.assertEqual(INV._find_phone_header_viewport_violations(real_src), [])
+
+        # Positive control: optional measuredInset with nil-only initialInset fallback (valid PR #420 shape)
+        optional_good = """
+struct PhoneHeaderViewport<Content: View>: View {
+    private static var initialInset: CGFloat { 160 }
+    @ViewBuilder var content: (CGFloat) -> Content
+    @State private var visibleMinY: CGFloat?
+    @State private var drawingMinY: CGFloat?
+
+    private var measuredInset: CGFloat? {
+        guard let visibleMinY, let drawingMinY else { return nil }
+        return max(0, visibleMinY - drawingMinY)
+    }
+
+    var body: some View {
+        Color.clear
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in
+                if visibleMinY.map({ abs($0 - value) > 0.5 }) ?? true { visibleMinY = value }
+            }
+            .overlay {
+                content(measuredInset ?? Self.initialInset)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in
+                        if drawingMinY.map({ abs($0 - value) > 0.5 }) ?? true { drawingMinY = value }
+                    }
+                    .ignoresSafeArea(.container, edges: .top)
+            }
+    }
+}
+"""
+        self.assertEqual(INV._find_phone_header_viewport_violations(optional_good), [])
+
+        # Mutation 1 (PR #420 B1): silent `<= 0.5` flatMap fallback masks `drawingMinY == visibleMinY` regressions
+        mut_flatmap = optional_good.replace(
+            "content(measuredInset ?? Self.initialInset)",
+            "content(measuredInset.flatMap { $0 > 0.5 ? $0 : nil } ?? Self.initialInset)",
+        )
+        v_flatmap = INV._find_phone_header_viewport_violations(mut_flatmap)
+        self.assertEqual(len(v_flatmap), 1, v_flatmap)
+        self.assertIn("silently suppress", v_flatmap[0])
+
+        # Mutation 2: ternary silent zero suppression
+        mut_ternary = optional_good.replace(
+            "content(measuredInset ?? Self.initialInset)",
+            "content((measuredInset ?? 0) > 0.5 ? (measuredInset ?? 0) : Self.initialInset)",
+        )
+        v_ternary = INV._find_phone_header_viewport_violations(mut_ternary)
+        self.assertEqual(len(v_ternary), 1, v_ternary)
+
+        # Mutation 3 (3ff6911): `.ignoresSafeArea` placed before `drawingMinY = value`
+        mut_order = optional_good.replace(
+            ".onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in\n"
+            "                        if drawingMinY.map({ abs($0 - value) > 0.5 }) ?? true { drawingMinY = value }\n"
+            "                    }\n"
+            "                    .ignoresSafeArea(.container, edges: .top)",
+            ".ignoresSafeArea(.container, edges: .top)\n"
+            "                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { value in\n"
+            "                        if drawingMinY.map({ abs($0 - value) > 0.5 }) ?? true { drawingMinY = value }\n"
+            "                    }",
+        )
+        v_order = INV._find_phone_header_viewport_violations(mut_order)
+        self.assertEqual(len(v_order), 1, v_order)
+        self.assertIn("BEFORE", v_order[0])
+
+        # Mutation 4: GeometryReader regression
+        mut_geo = optional_good.replace("Color.clear", "GeometryReader { _ in Color.clear }")
+        v_geo = INV._find_phone_header_viewport_violations(mut_geo)
+        self.assertEqual(len(v_geo), 1, v_geo)
+        self.assertIn("GeometryReader", v_geo[0])
+
+    def test_core_memory_mcp_schema_guard_is_falsifiable(self) -> None:
+        real_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/mcp_bridge.py").read_text(encoding="utf-8")
+        self.assertEqual(INV._find_core_memory_mcp_schema_violations(real_src), [])
+
+        good_mcp = """
+TOOLS = [
+    {
+        "name": "momo_update_core_memory",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "patch", "remove"]},
+                "operations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["add", "patch", "remove"]},
+                        },
+                    },
+                },
+            },
+        },
+    }
+]
+"""
+        self.assertEqual(INV._find_core_memory_mcp_schema_violations(good_mcp), [])
+        bad_nested = good_mcp.replace(
+            '"action": {"type": "string", "enum": ["add", "patch", "remove"]},\n                        }',
+            '"action": {"type": "string", "enum": ["add", "remove"]},\n                        }',
+        )
+        v_nested = INV._find_core_memory_mcp_schema_violations(bad_nested)
+        self.assertEqual(len(v_nested), 1, v_nested)
+        self.assertIn("operations.items.properties.action.enum", v_nested[0])
+
+    def test_architecture_invariant_helpers_are_wired_tested_and_ratcheted(self) -> None:
+        """Enforce CODING_STANDARDS.md §6 mechanically: every `_find_*_violations` helper must be
+        wired into `main()` and exercised in this test module, and inline raw-substring `check("..." in ...)`
+        calls in `main()` must not grow beyond the frozen legacy baseline.
+        """
+        inv_path = ROOT / "Tests/Support/check-architecture-invariants.py"
+        inv_src = inv_path.read_text(encoding="utf-8")
+        test_src = Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(inv_src, filename=str(inv_path))
+
+        helpers = [
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name.startswith("_find_")
+            and node.name.endswith("_violations")
+        ]
+        self.assertGreaterEqual(len(helpers), 25)
+
+        main_fn = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
+        )
+        main_calls = {
+            node.func.id
+            for node in ast.walk(main_fn)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        unwired = [name for name in helpers if name not in main_calls]
+        self.assertEqual(unwired, [], f"Unwired invariant helper(s) in check-architecture-invariants.py: {unwired}")
+
+        test_tree = ast.parse(test_src, filename=str(Path(__file__)))
+        tested_attrs = {
+            node.attr
+            for node in ast.walk(test_tree)
+            if isinstance(node, ast.Attribute)
+        }
+        untested = [name for name in helpers if name not in tested_attrs]
+        self.assertEqual(
+            untested,
+            [],
+            f"Invariant helper(s) missing falsifiable mutation tests in test_architecture_invariants.py: {untested}",
+        )
+
+        # Ratchet legacy whole-file substring `check("..." in ...)` calls in `main()`:
+        # new invariants must be implemented as testable `_find_*_violations(...)` helpers (CODING_STANDARDS.md §6).
+        raw_substring_checks = 0
+        for node in ast.walk(main_fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "check"
+                and node.args
+            ):
+                has_str_in = any(
+                    isinstance(cmp_node, ast.Compare)
+                    and any(isinstance(op, (ast.In, ast.NotIn)) for op in cmp_node.ops)
+                    and isinstance(cmp_node.left, ast.Constant)
+                    and isinstance(cmp_node.left.value, str)
+                    for cmp_node in ast.walk(node.args[0])
+                )
+                if has_str_in:
+                    raw_substring_checks += 1
+        self.assertLessEqual(
+            raw_substring_checks,
+            192,
+            f"main() has {raw_substring_checks} inline raw-substring check() calls (frozen baseline: 192). "
+            "Write new architecture invariants as testable `_find_*_violations(...)` helpers with mutation tests "
+            "per CODING_STANDARDS.md §6 instead of appending whole-file substring checks.",
+        )
 
 
 if __name__ == "__main__":

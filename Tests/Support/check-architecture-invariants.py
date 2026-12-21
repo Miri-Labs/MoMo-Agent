@@ -3151,7 +3151,7 @@ def _find_phone_background_delivery_violations(source: str) -> list[str]:
                                 violations.append(
                                     f"PhoneRemoteAgent.swift: {caller_label} passes hardcoded `true` to "
                                     f"{fn_name}{call_args}; pass dynamic background state (e.g. `!self.active`) "
-                                    "because contextDelivery.request() also executes in foreground"
+                                    "for readiness gating because contextDelivery.request() also executes in foreground"
                                 )
                 worklist.append((fn_name, fn_body))
 
@@ -3188,6 +3188,155 @@ def _find_phone_background_delivery_violations(source: str) -> list[str]:
                         f"PhoneRemoteAgent.swift: leavingForeground() `if wasOffline` pending check omits "
                         f"`{norm_clause}` from contextDelivery.needsDelivery (offline queue would never schedule BGTask)"
                     )
+
+    # 3. Warm `leavingForeground()` vs cold BGTask wake boundary: `contextDelivery.deliver` also runs
+    #    during foreground and warm grace-period transitions where `active == false` while `store.isObserving`
+    #    still keeps live uploads and SSE open. Destructive transport resets (`breakDERP:` != `false` or
+    #    `relayTransport?.resetConnection()`) must be gated by a cold-wake predicate checking `isObserving`.
+    cold_wake_vars: set[str] = set()
+    for decl in re.finditer(r"\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\n;]+)", deliver_body):
+        if re.search(r"\bisObserving\b", decl.group(2)):
+            cold_wake_vars.add(decl.group(1))
+    cold_wake_tokens = [r"\bisObserving\b"] + [rf"\b{re.escape(v)}\b" for v in sorted(cold_wake_vars)]
+    cold_wake_re = re.compile("|".join(cold_wake_tokens))
+
+    def _position_gated_by_cold_wake(block: str, pos: int) -> bool:
+        prefix = block[:pos]
+        # Preceding `guard ... else { ... return/throw ... }` containing a cold-wake token.
+        for gm in re.finditer(r"\bguard\b", prefix):
+            else_m = re.search(r"\belse\s*\{", prefix[gm.end() :])
+            if not else_m:
+                continue
+            cond = prefix[gm.end() : gm.end() + else_m.start()]
+            if not cold_wake_re.search(cond):
+                continue
+            body_ext = _extract_brace_block(prefix, gm.end() + else_m.end() - 1)
+            if body_ext and re.search(r"\b(?:return|throw)\b", body_ext[0]):
+                return True
+        # Enclosing `if ... { ... }` whose header checks a cold-wake token.
+        for im in re.finditer(r"\bif\b", prefix):
+            brace_idx = prefix.find("{", im.end())
+            if brace_idx == -1:
+                continue
+            cond = prefix[im.end() : brace_idx]
+            if not cold_wake_re.search(cond):
+                continue
+            ext = _extract_brace_block(block, brace_idx)
+            if ext and brace_idx < pos < ext[1]:
+                return True
+        return False
+
+    for bm in re.finditer(r"\bbreakDERP\s*:", deliver_body):
+        arg_expr = _extract_swift_arg_expr(deliver_body, bm.end()).strip()
+        norm_arg = re.sub(r"\s+", " ", arg_expr)
+        if norm_arg == "false":
+            continue
+        if norm_arg == "true":
+            if not _position_gated_by_cold_wake(deliver_body, bm.start()):
+                violations.append(
+                    "PhoneRemoteAgent.swift: contextDelivery.deliver passes unguarded `breakDERP: true`; "
+                    "leavingForeground() invokes contextDelivery.request() while active uploads/SSE are still live — "
+                    "gate destructive transport resets on cold-wake state checking `store?.isObserving != true`"
+                )
+        elif re.fullmatch(r"!\s*(?:self\s*\??\.)?active", norm_arg):
+            violations.append(
+                "PhoneRemoteAgent.swift: contextDelivery.deliver passes bare `breakDERP: !self.active`; "
+                "leavingForeground() flips `active = false` synchronously while `store.isObserving` is still live — "
+                "gate destructive transport resets on cold-wake state checking `store?.isObserving != true`"
+            )
+        elif not cold_wake_re.search(norm_arg) and not _position_gated_by_cold_wake(deliver_body, bm.start()):
+            violations.append(
+                f"PhoneRemoteAgent.swift: contextDelivery.deliver arms `breakDERP: {norm_arg}` without gating on "
+                "`isObserving` (warm leavingForeground() keeps active uploads/SSE alive while `active == false`)"
+            )
+
+    for rm in re.finditer(r"\brelayTransport\s*\??\.\s*resetConnection\s*\(", deliver_body):
+        if not _position_gated_by_cold_wake(deliver_body, rm.start()):
+            violations.append(
+                "PhoneRemoteAgent.swift: contextDelivery.deliver invokes `relayTransport?.resetConnection()` "
+                "without gating on cold-wake state checking `store?.isObserving != true` "
+                "(leavingForeground() sets `needsRelayForegroundReset = true` while live uploads/SSE are still running)"
+            )
+
+    return violations
+
+
+def _extract_swift_arg_expr(source: str, start: int) -> str:
+    """Extract a Swift call argument expression from `start` up to the next top-level `,` or `)`."""
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
+    i = start
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            if depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+                break
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "," and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+            break
+        i += 1
+    return source[start:i]
+
+
+def _find_phone_header_viewport_violations(source: str) -> list[str]:
+    """Verify `PhoneHeaderViewport` tracks `minY` via `onGeometryChange` (no `GeometryReader`),
+    measures `drawingMinY` before `.ignoresSafeArea(.container, edges: .top)`, and never silently
+    suppresses a real measured `0` inset back to a hardcoded non-zero fallback.
+    """
+    cleaned = _strip_swift_comments_and_strings(source)
+    struct_match = re.search(r"\bstruct\s+PhoneHeaderViewport\b[^{]*\{", cleaned)
+    if not struct_match:
+        return ["ClientPageSurface.swift: missing `struct PhoneHeaderViewport`"]
+    extracted = _extract_brace_block(cleaned, struct_match.end() - 1)
+    if not extracted:
+        return ["ClientPageSurface.swift: unbalanced `struct PhoneHeaderViewport` body"]
+    viewport_src, _ = extracted
+
+    violations: list[str] = []
+    if re.search(r"\bGeometryReader\b", viewport_src):
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must not use GeometryReader height rebuilds during keyboard animation"
+        )
+    if "onGeometryChange(for: CGFloat.self)" not in viewport_src or "visibleMinY" not in viewport_src:
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange(for: CGFloat.self) and visibleMinY"
+        )
+
+    drawing_idx = viewport_src.find("drawingMinY = value")
+    ignores_idx = viewport_src.find(".ignoresSafeArea(.container, edges: .top)")
+    if drawing_idx == -1 or ignores_idx == -1 or drawing_idx >= ignores_idx:
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE "
+            ".ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0"
+        )
+
+    # Reject silent zero-inset suppression (e.g. `measuredInset.flatMap { $0 > 0.5 ? $0 : nil }` or
+    # `measuredInset > 0.5 ? measuredInset : Self.initialInset`): once both geometry callbacks fire,
+    # a measured 0 must propagate rather than silently masking regressions or locking zero-overlap layouts.
+    silent_zero_patterns = (
+        re.compile(r"\.flatMap\s*\{[^}]*[<>]=?\s*[0-9.]+[^}]*\bnil\b"),
+        re.compile(r"\b(?:measuredInset|inset|headerInset)\b(?:\s*\?\?\s*[0-9.]+\s*\))?\s*(?:>|>=|<=|<)\s*[0-9.]+\s*\?"),
+        re.compile(r"\bguard\s+(?:let\s+)?(?:measuredInset|inset|headerInset)\b[^;{]*[<>]=?\s*[0-9.]+[^;{]*\belse\s*\{\s*return\s+nil\b"),
+        re.compile(r"\bif\s+(?:measuredInset|inset|headerInset)\s*<=?\s*[0-9.]+\s*\{\s*return\s+nil\b"),
+    )
+    if any(pat.search(viewport_src) for pat in silent_zero_patterns):
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must not silently suppress measured `<= 0.5` / `0` insets "
+            "back to a hardcoded non-zero fallback (masks `drawingMinY == visibleMinY` regressions and traps genuine "
+            "zero-overlap layouts; fall back only while `measuredInset == nil`)"
+        )
 
     return violations
 
@@ -3782,14 +3931,8 @@ def main() -> int:
           and "@State private var viewport = CGRect.zero" not in phone_remote_view,
           "PhoneRemoteView.swift: must isolate transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
     page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
-    check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
-          "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
-    viewport_start = page_surface.find("struct PhoneHeaderViewport")
-    viewport_src = page_surface[viewport_start:] if viewport_start != -1 else ""
-    drawing_idx = viewport_src.find("drawingMinY = value")
-    ignores_idx = viewport_src.find(".ignoresSafeArea(.container, edges: .top)")
-    check(drawing_idx != -1 and ignores_idx != -1 and drawing_idx < ignores_idx,
-          "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE .ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0")
+    for violation in _find_phone_header_viewport_violations(page_surface):
+        FAILURES.append(f"PhoneHeaderViewport contract: {violation}")
 
     provider_quota = read("Apps/MacApp/Runtime/provider_quota.py")
     codex_reader_src = _extract_python_function(provider_quota, "_read_codex_oauth_credentials") or ""
