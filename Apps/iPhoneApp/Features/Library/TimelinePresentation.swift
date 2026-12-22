@@ -45,16 +45,6 @@ enum TimelineDate {
         return "\(monthText) · \(weekdayText)"
     }
 
-    static func yearDay(_ day: TimelineDay, calendar: Calendar = .current) -> String {
-        let date = day.date(calendar: calendar)
-        let ordinal = calendar.ordinality(of: .day, in: .year, for: date) ?? 1
-        let currentYear = calendar.component(.year, from: Date())
-        if day.year == currentYear {
-            return String(localized: "今年第 \(ordinal) 天")
-        }
-        return String(localized: "\(day.year) 年第 \(ordinal) 天")
-    }
-
     static func time(_ date: Date, offset: Int, seconds: Bool = false) -> String {
         let key = Clock(offset: offset, seconds: seconds)
         let formatter: DateFormatter
@@ -227,17 +217,20 @@ enum TimelinePresentation {
     }
 
     /// Merges chronological transcript windows with timed workouts and the day's sunset anchor
-    /// (each positioned at its real wall-clock timestamp). Falls back to an all-day exercise row at
-    /// the bottom only when the day has Exercise ring minutes without explicit HKWorkout entries.
+    /// (positioned at their real wall-clock timestamps; sunset is only shown once `sunset <= now`).
+    /// Falls back to an all-day exercise row at the bottom only when the day has Exercise ring
+    /// minutes without explicit HKWorkout entries.
     static func spineEntries(
         windows: [TimelineWindow],
         dayContext: TimelineDayContext?,
+        now: Date = Date(),
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
         let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
         let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
         let sunsetDate = dayContext?.sun?.sunset
-        let showSunset = sunsetDate != nil && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+        let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
+        let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
 
         var timed: [(timestamp: TimeInterval, priority: Int, order: Int, entry: TimelineSpineEntry)] = []
         timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))

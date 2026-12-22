@@ -44,7 +44,6 @@ struct LibraryView: View {
     @State private var choosingDate = false
     @State private var sharingDay: TimelineDay?
     @State private var selectedIllustration: IllustrationPresentation?
-    @State private var weatherDetailContext: TimelineDayContext?
     @State private var dateDraft = Date()
     @State private var pendingDay: TimelineDay?
     @State private var page = ScrollPosition(idType: TimelineDay.self)
@@ -117,30 +116,6 @@ struct LibraryView: View {
                 .accessibilityLabel("后一天")
                 .accessibilityIdentifier("timeline.nextDay")
             }
-            if readingStates.state(for: timeline.selectedDay).pastMasthead && !searching {
-                ToolbarItem(placement: .principal) {
-                    Button {
-                        pendingDay = nil
-                        dateDraft = timeline.selectedDay.date()
-                        choosingDate = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(TimelineDate.day(timeline.selectedDay))
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(MoMoPalette.ink)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(MoMoPalette.muted)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "选择日期，\(TimelineDate.day(timeline.selectedDay))"))
-                    .accessibilityIdentifier("timeline.datePicker")
-                }
-            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     searching.toggle()
@@ -171,14 +146,6 @@ struct LibraryView: View {
         .sheet(isPresented: $choosingDate) { datePicker }
         .sheet(item: $sharingDay) { day in
             TimelineShareView(day: day, archive: model.archive, configurationFingerprint: timeline.configurationFingerprint)
-        }
-        .sheet(item: Binding(
-            get: { weatherDetailContext.map { WeatherDetailPresentation(context: $0) } },
-            set: { if $0 == nil { weatherDetailContext = nil } }
-        )) { detail in
-            WeatherAttributionSheet(context: detail.context, attribution: dayContext?.weatherAttribution)
-                .presentationDetents([.height(280)])
-                .task { await dayContext?.ensureWeatherAttributionLoaded() }
         }
         .fullScreenCover(item: $selectedIllustration) { presentation in
             illustrationViewer(presentation)
@@ -446,7 +413,6 @@ struct LibraryView: View {
                                 dateDraft = timeline.selectedDay.date()
                                 choosingDate = true
                             },
-                            openWeatherDetail: { ctx in weatherDetailContext = ctx },
                             open: { selectedWindow = $0 },
                             openIllustration: { selectedIllustration = IllustrationPresentation(item: $0, mode: .stickers) },
                             openIllustrationMap: { selectedIllustration = IllustrationPresentation(item: $0, mode: .map) },
@@ -830,7 +796,7 @@ private struct TimelinePagerSnapshot: Equatable {
 }
 
 private enum TimelineScrollItemID: Hashable {
-    case masthead
+    case top
     case early
     case window(TimelineWindowID)
 
@@ -845,7 +811,6 @@ private enum TimelineScrollItemID: Hashable {
     var positioned = false
     var userScrolled = false
     var earlyExpanded: Bool?
-    var pastMasthead = false
 }
 
 private struct TimelineDayPage: View {
@@ -859,7 +824,6 @@ private struct TimelineDayPage: View {
     let dayIllustrations: [LifeIllustration]
     let refresh: () async -> Void
     let openDatePicker: () -> Void
-    let openWeatherDetail: (TimelineDayContext) -> Void
     let open: (TimelineDestination) -> Void
     let openIllustration: (LifeIllustration) -> Void
     let openIllustrationMap: (LifeIllustration) -> Void
@@ -867,6 +831,8 @@ private struct TimelineDayPage: View {
     let illustrationFailure: (String) -> Void
 
     @AppStorage(TranscriptReadingBoundary.defaultsKey) private var earlyHour = TranscriptReadingBoundary.defaultHour
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var sunsetClockTick = 0
 
     private var isToday: Bool { day == TimelineDay(Date()) }
     private var hasIllustrations: Bool { illustrations != nil && !dayIllustrations.isEmpty }
@@ -874,10 +840,10 @@ private struct TimelineDayPage: View {
         TranscriptReadingBoundary.isEarly(window.id.start, offset: window.id.timezoneOffset, hour: earlyHour)
     }
 
-    private func scrollToMasthead() {
+    private func scrollToTop() {
         reading.positioned = true
         var position = ScrollPosition(idType: TimelineScrollItemID.self)
-        position.scrollTo(id: TimelineScrollItemID.masthead, anchor: .top)
+        position.scrollTo(id: TimelineScrollItemID.top, anchor: .top)
         reading.position = position
     }
 
@@ -910,182 +876,199 @@ private struct TimelineDayPage: View {
         let expanded = reading.earlyExpanded ?? TranscriptReadingBoundary.initiallyExpanded(
             hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
         let visible = expanded ? windows : daytime
-        let spineEntries = TimelinePresentation.spineEntries(windows: visible, dayContext: dayContext)
+        let _ = sunsetClockTick
+        let spineEntries = TimelinePresentation.spineEntries(windows: visible, dayContext: dayContext, now: Date())
         let hasEarlyRow = !early.isEmpty
 
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                TimelineEditorialMastheadView(
-                    dayNumber: day.day,
-                    monthWeekdayText: TimelineDate.monthWeekday(day),
-                    yearDayText: TimelineDate.yearDay(day),
-                    isToday: isToday,
-                    accessibilityDayLabel: TimelineDate.day(day),
-                    weather: dayContext?.weather,
-                    datePickerAccessibilityID: (isSelectedDay && !reading.pastMasthead) ? "timeline.datePicker" : nil,
-                    onPickDate: openDatePicker,
-                    onTapWeather: dayContext.map { ctx in { openWeatherDetail(ctx) } }
-                )
-                .id(TimelineScrollItemID.masthead)
+        return VStack(alignment: .leading, spacing: 0) {
+            TimelineEditorialMastheadView(
+                dayNumber: day.day,
+                monthWeekdayText: TimelineDate.monthWeekday(day),
+                isToday: isToday,
+                accessibilityDayLabel: TimelineDate.day(day),
+                weather: dayContext?.weather,
+                datePickerAccessibilityID: isSelectedDay ? "timeline.datePicker" : nil,
+                onPickDate: openDatePicker
+            )
+            .background(MoMoPalette.canvas)
+            .zIndex(1)
 
-                if let illustrations, !dayIllustrations.isEmpty {
-                    LifeIllustrationStripView(
-                        items: dayIllustrations,
-                        store: illustrations,
-                        horizontalMargin: 0,
-                        open: openIllustration,
-                        openMap: openIllustrationMap,
-                        showSource: showIllustrationSource,
-                        failure: illustrationFailure
-                    )
-                    .padding(.bottom, 16)
-                } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     Color.clear
-                        .frame(height: 4)
+                        .frame(height: 1)
+                        .id(TimelineScrollItemID.top)
                         .accessibilityHidden(true)
-                }
 
-                if hasEarlyRow {
-                    TimelineEarlySpineRow(
-                        count: early.count,
-                        rangeLabel: "00:00–" + TranscriptReadingBoundary.label(for: earlyHour),
-                        isExpanded: expanded,
-                        connected: !spineEntries.isEmpty,
-                        canvasColor: MoMoPalette.canvas
-                    ) {
-                        reading.earlyExpanded = !expanded
+                    if let illustrations, !dayIllustrations.isEmpty {
+                        LifeIllustrationStripView(
+                            items: dayIllustrations,
+                            store: illustrations,
+                            horizontalMargin: 0,
+                            open: openIllustration,
+                            openMap: openIllustrationMap,
+                            showSource: showIllustrationSource,
+                            failure: illustrationFailure
+                        )
+                        .padding(.top, 3)
+                        .padding(.bottom, 16)
+                    } else {
+                        Color.clear
+                            .frame(height: 5)
+                            .accessibilityHidden(true)
                     }
-                    .id(TimelineScrollItemID.early)
-                }
 
-                ForEach(Array(spineEntries.enumerated()), id: \.element.id) { index, entry in
-                    let continues = hasEarlyRow || index > 0
-                    let connected = index < spineEntries.count - 1
-                    switch entry {
-                    case .window(let window):
-                        windowItem(
-                            window,
-                            connected: connected,
-                            continuesFromPrevious: continues,
-                            repeatedClockRanges: repeatedClockRanges
-                        )
-                    case .sunset(let timeLabel, _):
-                        TimelineAmbientSpineRow(
-                            timeLabel: timeLabel,
-                            symbolName: "sunset.fill",
-                            symbolColor: TimelineAccentColors.amber,
-                            title: String(localized: "日落"),
-                            trailingLabel: nil,
-                            connected: connected,
-                            continuesFromPrevious: continues,
-                            canvasColor: MoMoPalette.canvas,
-                            accessibilityID: "timeline.ambient.sunset"
-                        )
-                    case .workout(_, let timeLabel, _, let symbolName, let title, let durationMinutes):
-                        TimelineAmbientSpineRow(
-                            timeLabel: timeLabel,
-                            symbolName: symbolName,
-                            symbolColor: TimelineAccentColors.green,
-                            title: title,
-                            trailingLabel: TimelineDate.compactMinutes(durationMinutes),
-                            connected: connected,
-                            continuesFromPrevious: continues,
-                            canvasColor: MoMoPalette.canvas,
-                            accessibilityID: "timeline.ambient.workout"
-                        )
-                    case .exercise(let minutes, _):
-                        TimelineAmbientSpineRow(
-                            timeLabel: String(localized: "全天"),
-                            symbolName: "figure.run",
-                            symbolColor: TimelineAccentColors.green,
-                            title: String(localized: "锻炼"),
-                            trailingLabel: TimelineDate.compactMinutes(minutes),
-                            connected: connected,
-                            continuesFromPrevious: continues,
-                            canvasColor: MoMoPalette.canvas,
-                            accessibilityID: "timeline.ambient.exercise"
-                        )
+                    if hasEarlyRow {
+                        TimelineEarlySpineRow(
+                            count: early.count,
+                            rangeLabel: "00:00–" + TranscriptReadingBoundary.label(for: earlyHour),
+                            isExpanded: expanded,
+                            connected: !spineEntries.isEmpty,
+                            canvasColor: MoMoPalette.canvas
+                        ) {
+                            reading.earlyExpanded = !expanded
+                        }
+                        .id(TimelineScrollItemID.early)
+                    }
+
+                    ForEach(Array(spineEntries.enumerated()), id: \.element.id) { index, entry in
+                        let continues = hasEarlyRow || index > 0
+                        let connected = index < spineEntries.count - 1
+                        switch entry {
+                        case .window(let window):
+                            windowItem(
+                                window,
+                                connected: connected,
+                                continuesFromPrevious: continues,
+                                repeatedClockRanges: repeatedClockRanges
+                            )
+                        case .sunset(let timeLabel, _):
+                            TimelineAmbientSpineRow(
+                                timeLabel: timeLabel,
+                                symbolName: "sunset.fill",
+                                symbolColor: TimelineAccentColors.amber,
+                                title: String(localized: "日落"),
+                                trailingLabel: nil,
+                                connected: connected,
+                                continuesFromPrevious: continues,
+                                canvasColor: MoMoPalette.canvas,
+                                accessibilityID: "timeline.ambient.sunset"
+                            )
+                        case .workout(_, let timeLabel, _, let symbolName, let title, let durationMinutes):
+                            TimelineAmbientSpineRow(
+                                timeLabel: timeLabel,
+                                symbolName: symbolName,
+                                symbolColor: TimelineAccentColors.green,
+                                title: title,
+                                trailingLabel: TimelineDate.compactMinutes(durationMinutes),
+                                connected: connected,
+                                continuesFromPrevious: continues,
+                                canvasColor: MoMoPalette.canvas,
+                                accessibilityID: "timeline.ambient.workout"
+                            )
+                        case .exercise(let minutes, _):
+                            TimelineAmbientSpineRow(
+                                timeLabel: String(localized: "全天"),
+                                symbolName: "figure.run",
+                                symbolColor: TimelineAccentColors.green,
+                                title: String(localized: "锻炼"),
+                                trailingLabel: TimelineDate.compactMinutes(minutes),
+                                connected: connected,
+                                continuesFromPrevious: continues,
+                                canvasColor: MoMoPalette.canvas,
+                                accessibilityID: "timeline.ambient.exercise"
+                            )
+                        }
+                    }
+
+                    if !early.isEmpty, daytime.isEmpty {
+                        Text("当天暂无 \(TranscriptReadingBoundary.label(for: earlyHour)) 后记录")
+                            .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
+                            .padding(.top, 4)
+                            .accessibilityIdentifier("timeline.early.only")
+                    }
+                    if let failure = timeline.failures[day] {
+                        Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure)
+                        Button("重试") { Task { await timeline.load(day) } }.frame(minHeight: 44)
+                    } else if windows.isEmpty, timeline.snapshots[day] != nil,
+                              !timeline.loading.contains(day), !dateRange.isUnknown {
+                        ContentUnavailableView(timeline.earliestDay == nil ? String(localized: "还没有可读的转录") : String(localized: "这一天没有可读的转录"),
+                            systemImage: "waveform", description: Text(timeline.earliestDay == nil
+                                ? String(localized: "在 Apple Watch 上开始录音，内容会自动出现在这里。")
+                                : String(localized: "有说话的时段会显示在这里，长时间安静不会占据时间线。")))
+                            .accessibilityIdentifier("timeline.day.empty")
                     }
                 }
-
-                if !early.isEmpty, daytime.isEmpty {
-                    Text("当天暂无 \(TranscriptReadingBoundary.label(for: earlyHour)) 后记录")
-                        .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                        .padding(.top, 4)
-                        .accessibilityIdentifier("timeline.early.only")
-                }
-                if let failure = timeline.failures[day] {
-                    Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure)
-                    Button("重试") { Task { await timeline.load(day) } }.frame(minHeight: 44)
-                } else if windows.isEmpty, timeline.snapshots[day] != nil,
-                          !timeline.loading.contains(day), !dateRange.isUnknown {
-                    ContentUnavailableView(timeline.earliestDay == nil ? String(localized: "还没有可读的转录") : String(localized: "这一天没有可读的转录"),
-                        systemImage: "waveform", description: Text(timeline.earliestDay == nil
-                            ? String(localized: "在 Apple Watch 上开始录音，内容会自动出现在这里。")
-                            : String(localized: "有说话的时段会显示在这里，长时间安静不会占据时间线。")))
-                        .accessibilityIdentifier("timeline.day.empty")
+                .scrollTargetLayout()
+                .padding(.bottom, 24)
+            }
+            .overlay {
+                if windows.isEmpty, timeline.failures[day] == nil,
+                   timeline.snapshots[day] == nil || timeline.loading.contains(day) || dateRange.isUnknown {
+                    ProgressView("正在读取记录")
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("timeline.day.loading")
+                        .allowsHitTesting(false)
                 }
             }
-            .scrollTargetLayout()
-            .padding(.bottom, 24)
-        }
-        .overlay {
-            if windows.isEmpty, timeline.failures[day] == nil,
-               timeline.snapshots[day] == nil || timeline.loading.contains(day) || dateRange.isUnknown {
-                ProgressView("正在读取记录")
-                    .multilineTextAlignment(.center)
-                    .accessibilityIdentifier("timeline.day.loading")
-                    .allowsHitTesting(false)
+            .defaultScrollAnchor(.top, for: .initialOffset)
+            .defaultScrollAnchor(.top, for: .alignment)
+            .scrollPosition(Binding(get: {
+                reading.position
+            }, set: { position in
+                // Offscreen pages must not replace this day's saved reading position.
+                guard day == timeline.selectedDay else { return }
+                reading.position = position
+            }))
+            .onScrollPhaseChange { _, phase in
+                guard day == timeline.selectedDay, phase == .tracking || phase == .interacting else { return }
+                // A delayed first load must not take control back after the reader starts scrolling.
+                reading.positioned = true
+                reading.userScrolled = true
             }
+            .onChange(of: timeline.currentID(reading.position.viewID(type: TimelineScrollItemID.self)?.windowID)) { _, replacement in
+                guard let previous = reading.position.viewID(type: TimelineScrollItemID.self)?.windowID,
+                      let replacement, replacement != previous else { return }
+                reading.position.scrollTo(id: TimelineScrollItemID.window(replacement))
+            }
+            .onChange(of: windows.isEmpty, initial: true) { _, empty in
+                guard !empty else { return }
+                if reading.earlyExpanded == nil { reading.earlyExpanded = expanded }
+                guard day == timeline.selectedDay, !reading.positioned else { return }
+                scrollToTop()
+            }
+            .onChange(of: earlyHour) {
+                reading.earlyExpanded = TranscriptReadingBoundary.initiallyExpanded(
+                    hasDaytime: windows.contains { !isEarly($0) }, isToday: isToday, hour: earlyHour)
+            }
+            .refreshable { await refresh() }
+            .modifier(TimelineReadingEdge())
+            .clipped()
         }
-        .defaultScrollAnchor(.top, for: .initialOffset)
-        .defaultScrollAnchor(.top, for: .alignment)
-        .scrollPosition(Binding(get: {
-            reading.position
-        }, set: { position in
-            // Offscreen pages must not replace this day's saved reading position.
-            guard day == timeline.selectedDay else { return }
-            reading.position = position
-        }))
-        .onScrollPhaseChange { _, phase in
-            guard day == timeline.selectedDay, phase == .tracking || phase == .interacting else { return }
-            // A delayed first load must not take control back after the reader starts scrolling.
-            reading.positioned = true
-            reading.userScrolled = true
-        }
-        .onChange(of: timeline.currentID(reading.position.viewID(type: TimelineScrollItemID.self)?.windowID)) { _, replacement in
-            guard let previous = reading.position.viewID(type: TimelineScrollItemID.self)?.windowID,
-                  let replacement, replacement != previous else { return }
-            reading.position.scrollTo(id: TimelineScrollItemID.window(replacement))
-        }
-        .onChange(of: windows.isEmpty, initial: true) { _, empty in
-            guard !empty else { return }
-            if reading.earlyExpanded == nil { reading.earlyExpanded = expanded }
-            guard day == timeline.selectedDay, !reading.positioned else { return }
-            scrollToMasthead()
-        }
-        .onChange(of: earlyHour) {
-            reading.earlyExpanded = TranscriptReadingBoundary.initiallyExpanded(
-                hasDaytime: windows.contains { !isEarly($0) }, isToday: isToday, hour: earlyHour)
-        }
-        .refreshable { await refresh() }
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top > 64
-        } action: { _, past in
-            reading.pastMasthead = past
-        }
-        .modifier(TimelineReadingEdge())
         // Keep the gutter outside the scrollable coordinate space. When archive
         // regrouping replaces a row ID, scrollTo(id:) can otherwise align that
         // inset target horizontally and consume the 24pt page margin.
         .padding(.horizontal, 24)
+        .task(id: dayContext?.sun?.sunset) {
+            guard let sunset = dayContext?.sun?.sunset else { return }
+            let delay = sunset.timeIntervalSinceNow
+            guard delay > 0, delay <= 86_400 else { return }
+            do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
+            sunsetClockTick &+= 1
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, let sunset = dayContext?.sun?.sunset, sunset <= Date() {
+                sunsetClockTick &+= 1
+            }
+        }
     }
 }
 
-// The date controls stay outside the two-axis pager so changing days preserves
-// each list's scroll position. Soften just the content crossing that boundary.
+// The date masthead stays pinned above each day's vertical scroll view so scrolling
+// or pulling to refresh never drags the date header off-screen. Soften content crossing its bottom edge.
 private struct TimelineReadingEdge: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pastTop = false
 
     func body(content: Content) -> some View {
@@ -1096,102 +1079,21 @@ private struct TimelineReadingEdge: ViewModifier {
                 self.pastTop = pastTop
             }
             .overlay(alignment: .top) {
-                if pastTop && !reduceTransparency {
-                    LinearGradient(colors: [MoMoPalette.canvas, MoMoPalette.canvas.opacity(0)],
-                        startPoint: .top, endPoint: .bottom)
-                        .frame(height: 16)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-    }
-}
-
-private struct WeatherDetailPresentation: Identifiable {
-    let context: TimelineDayContext
-    var id: String { context.dayKey }
-}
-
-private struct WeatherAttributionSheet: View {
-    let context: TimelineDayContext
-    let attribution: WeatherAttributionInfo?
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                if let weather = context.weather {
-                    HStack(spacing: 12) {
-                        Image(systemName: weather.symbolName)
-                            .symbolRenderingMode(.hierarchical)
-                            .font(.system(size: 32, weight: .medium))
-                            .foregroundStyle({
-                                switch weather.accentTone {
-                                case .sky: return TimelineAccentColors.sky
-                                case .amber: return TimelineAccentColors.amber
-                                case .neutral: return MoMoPalette.muted
-                                }
-                            }())
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(weather.shortConditionLabel)
-                                .font(.system(size: 20, weight: .semibold))
-                                .foregroundStyle(MoMoPalette.ink)
-                            Text("最高 \(weather.highCelsius)° · 最低 \(weather.lowCelsius)°")
-                                .font(.system(size: 14))
-                                .monospacedDigit()
-                                .foregroundStyle(MoMoPalette.muted)
-                        }
-                        Spacer()
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(reduceTransparency ? MoMoPalette.line : MoMoPalette.line.opacity(0.65))
+                        .frame(height: 0.5)
+                    if !reduceTransparency {
+                        LinearGradient(colors: [MoMoPalette.canvas, MoMoPalette.canvas.opacity(0)],
+                            startPoint: .top, endPoint: .bottom)
+                            .frame(height: 16)
                     }
                 }
-
-                if let sun = context.sun, sun.sunrise != nil || sun.sunset != nil {
-                    let offset = sun.timezoneOffsetSeconds ?? TimeZone.current.secondsFromGMT()
-                    HStack(spacing: 20) {
-                        if let sunrise = sun.sunrise {
-                            Label(TimelineDate.time(sunrise, offset: offset), systemImage: "sunrise.fill")
-                                .font(.system(size: 14)).monospacedDigit()
-                                .foregroundStyle(MoMoPalette.muted)
-                        }
-                        if let sunset = sun.sunset {
-                            Label(TimelineDate.time(sunset, offset: offset), systemImage: "sunset.fill")
-                                .font(.system(size: 14)).monospacedDigit()
-                                .foregroundStyle(MoMoPalette.muted)
-                        }
-                    }
-                }
-
-                Divider()
-
-                HStack(spacing: 8) {
-                    if let markURL = (colorScheme == .dark ? attribution?.markDarkURL : attribution?.markLightURL) {
-                        AsyncImage(url: markURL) { image in
-                            image.resizable().scaledToFit()
-                        } placeholder: {
-                            Text(verbatim: " Weather").font(.footnote.weight(.medium)).foregroundStyle(MoMoPalette.muted)
-                        }
-                        .frame(height: 15)
-                    } else {
-                        Text(verbatim: " Weather")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                    }
-                    Spacer()
-                    Link("数据来源说明", destination: attribution?.legalURL ?? WeatherAttributionInfo.fallbackLegalURL)
-                        .font(.footnote)
-                }
-                Spacer(minLength: 0)
+                .opacity(pastTop ? 1 : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: pastTop)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
-            .padding(24)
-            .navigationTitle(context.dayKey)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
     }
 }
 
