@@ -378,6 +378,7 @@ struct RemoteMemoryView: View {
     @State private var searchQuery = ""
     @State private var expandedFolderIDs: Set<String>? = nil
     @State private var pushedCategoryRoute: CategoryRoute? = nil
+    @State private var pushedGraphScope: MemoryGraphScope? = nil
     @State private var selectedChip: ChipSelection? = nil
     @State private var folderHapticTick = 0
     @State private var projection = RemoteMemoryProjection()
@@ -691,10 +692,24 @@ struct RemoteMemoryView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(v2.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    pushedGraphScope = .projects
+                } label: {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                }
+                .accessibilityLabel("记忆图谱")
+                .accessibilityIdentifier("remote.memoryGraphButton")
+            }
+        }
         .sensoryFeedback(.selection, trigger: selectedChip)
         .sensoryFeedback(.selection, trigger: folderHapticTick)
         .navigationDestination(item: $notebookTarget) { id in
             RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: id)
+        }
+        .navigationDestination(item: $pushedGraphScope) { scope in
+            MemoryOrbitGraphView(sync: sync, taskStore: taskStore, initialScope: scope)
         }
         .navigationDestination(item: $pushedCategoryRoute) { route in
             MemoryCategoryDetailView(
@@ -1224,6 +1239,7 @@ private struct MemoryCategoryDetailView: View {
 
     @State private var searchQuery = ""
     @State private var forgetting: ContextMemory?
+    @State private var pushedGraphScope: MemoryGraphScope? = nil
     @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -1469,6 +1485,20 @@ private struct MemoryCategoryDetailView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
+            if kind == .projects || kind == .people {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        pushedGraphScope = (kind == .people) ? .people : .projects
+                    } label: {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                    }
+                    .accessibilityLabel(kind == .people ? String(localized: "人物图谱") : String(localized: "项目图谱"))
+                    .accessibilityIdentifier(kind == .people ? "remote.memoryCategoryGraphButton.people" : "remote.memoryCategoryGraphButton.projects")
+                }
+            }
+        }
+        .navigationDestination(item: $pushedGraphScope) { scope in
+            MemoryOrbitGraphView(sync: sync, taskStore: taskStore, initialScope: scope)
         }
         .alert(forgetting?.kind == "person" ? String(localized: "删除该人物档案？") : String(localized: "忘记这条记忆？"), isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
             if let memory = forgetting {
@@ -1606,7 +1636,7 @@ private struct VaultFolderHeaderRow: View {
     }
 }
 
-private struct RemoteMemoryDetail: View {
+struct RemoteMemoryDetail: View {
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
     let memoryID: String
