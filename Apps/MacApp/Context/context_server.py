@@ -14,12 +14,7 @@ import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
 from audio_pipeline import AudioPipeline, MacSpeechBridgeClient
-from memory_graph import (
-    GRAPH_BACKGROUND_TTL_SECONDS,
-    peek_memory_graph_watermark,
-    read_memory_graph,
-    refresh_memory_graph,
-)
+from memory_graph import peek_memory_graph_watermark, read_memory_graph, refresh_memory_graph
 from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
@@ -63,10 +58,6 @@ class ContextService:
         self._connector_sync_lock = threading.Lock()
         self._pending_connectors: set[str] = set()
         self._connector_wake = threading.Event()
-        self._memory_graph_lock = threading.Lock()
-        self._memory_graph_wake = threading.Event()
-        self._memory_graph_due_at: float | None = None
-        self._memory_graph_last_vault_wm: str | None = None
         self.illustration_wake = threading.Event()
         self.illustration_manual = threading.Event()
         self.audio_vad_wake = threading.Event()
@@ -546,7 +537,7 @@ class ContextService:
                             if isinstance(identity, str) and identity.startswith("momo-page-") and revision is None:
                                 raise Conflict("Refresh memory before forgetting a notebook")
                             result = service.memory.forget(identity, revision, forget_person=lambda path: VoiceprintStore(store).forget_linked_profiles(path))
-                            service.schedule_memory_graph_refresh(delay=0.5, reason="memory_forget")
+                            service.next_graph_refresh = 0
                         elif url.path == "/v1/memories/dream":
                             job, enqueued = memory_review.enqueue_manual_dream(store, service.data)
                             service.next_dispatch = 0
@@ -575,7 +566,7 @@ class ContextService:
                         elif url.path == "/v1/connectors/sync":
                             target = str(body.get("connector") or "all").strip()
                             result = sync_connectors(service.data, store, target)
-                            service.schedule_memory_graph_refresh(delay=1.5, reason="connector_sync")
+                            service.next_graph_refresh = 0
                         elif url.path == "/v1/connectors/disconnect":
                             target = str(body.get("connector") or "").strip()
                             clear_data = bool(body.get("clear_data", False))
@@ -614,18 +605,8 @@ class ContextService:
                         result["workspace_id"] = connection["workspace_id"]
                     elif url.path == "/v1/memories/graph":
                         since_wm = (query.get("since_watermark", [""])[0] or "").strip()
-                        force_refresh = query.get("refresh", ["0"])[0] == "1"
-                        graph = read_memory_graph(
-                            service.data,
-                            store=store,
-                            allow_stale=not force_refresh,
-                            on_stale=(
-                                None
-                                if force_refresh
-                                else (lambda: service.schedule_memory_graph_refresh(delay=0.2, reason="stale_read"))
-                            ),
-                            force_refresh=force_refresh,
-                        )
+                        force = query.get("refresh", ["0"])[0] == "1"
+                        graph = read_memory_graph(service.data, store=store, allow_stale=not force, force=force)
                         if since_wm and graph.get("watermark") == since_wm:
                             result = {
                                 "version": graph["version"],
@@ -667,18 +648,11 @@ class ContextService:
                         )
                     elif url.path == "/v1/status":
                         blocked = service.background_provider_paused(time.time())
-                        memories_wm = service.memory.stat_watermark()
-                        graph_wm = peek_memory_graph_watermark(service.data)
-                        if graph_wm is None or (
-                            service._memory_graph_last_vault_wm is not None
-                            and memories_wm != service._memory_graph_last_vault_wm
-                        ):
-                            service.schedule_memory_graph_refresh(delay=2.0, reason="status_vault_drift")
                         result = {"application": "MoMoAgent", "workspace_id": connection["workspace_id"],
                                   "engine": "superagent",
                                   "revision": store.revision, "source_sync": True,
-                                  "memories_watermark": memories_wm,
-                                  "memory_graph_watermark": graph_wm,
+                                  "memories_watermark": service.memory.stat_watermark(),
+                                  "memory_graph_watermark": peek_memory_graph_watermark(service.data),
                                   "sources_watermark": store.sources_watermark(),
                                   "memory_writer": "SuperAgent",
                                   "memory_pending": store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='running' OR (state='pending' AND ?)", (not blocked,)).fetchone()[0],
@@ -749,7 +723,6 @@ class ContextService:
                         threading.Thread(target=self.dispatch_audio_acoustic, daemon=True, name="momo-audio-acoustic")]
         self.threads.append(threading.Thread(target=self.dispatch_illustrations, daemon=True, name='momo-life-illustrations'))
         self.threads.append(threading.Thread(target=self.dispatch_connectors, daemon=True, name="momo-connector-sync"))
-        self.threads.append(threading.Thread(target=self.dispatch_memory_graph, daemon=True, name="momo-memory-graph"))
 
     def start(self):
         try:
@@ -836,64 +809,9 @@ class ContextService:
                     sync_connectors(self.data, store, connector)
                 finally:
                     store.close()
-                self.schedule_memory_graph_refresh(delay=2.0, reason="connector_sync")
+                self.next_graph_refresh = 0
             except Exception as exc:
                 logging.warning("MoMo connector sync failed: %s", type(exc).__name__)
-
-    def schedule_memory_graph_refresh(self, *, delay: float = 1.5, reason: str = "") -> None:
-        """Coalesce background memory-graph materialization off the HTTP/chat hot paths."""
-        if self.stopped.is_set():
-            return
-        due = time.monotonic() + max(0.0, float(delay))
-        with self._memory_graph_lock:
-            if self._memory_graph_due_at is None or due < self._memory_graph_due_at:
-                self._memory_graph_due_at = due
-            self._memory_graph_wake.set()
-
-    def _run_memory_graph_refresh(self, *, notify_on_change: bool = True) -> bool:
-        store = ContextStore(self.directory)
-        try:
-            _, changed = refresh_memory_graph(self.data, store=store)
-            self._memory_graph_last_vault_wm = self.memory.stat_watermark()
-        finally:
-            store.close()
-        if changed and notify_on_change:
-            self.notify_domain_changed("memories")
-        return changed
-
-    def dispatch_memory_graph(self):
-        """Dedicated low-overhead background materializer for the derived memory graph."""
-        # Brief grace so HTTP binds immediately on launch, then warm/verify disk cache off the request path.
-        if self.stopped.wait(1.0):
-            return
-        try:
-            self._run_memory_graph_refresh(notify_on_change=True)
-        except Exception as exc:
-            logging.warning("MoMo memory graph warm-up failed: %s", type(exc).__name__)
-
-        while not self.stopped.is_set():
-            with self._memory_graph_lock:
-                due = self._memory_graph_due_at
-            if due is None:
-                wait_seconds = GRAPH_BACKGROUND_TTL_SECONDS
-            else:
-                wait_seconds = max(0.0, due - time.monotonic())
-            if wait_seconds > 0:
-                self._memory_graph_wake.wait(wait_seconds)
-            if self.stopped.is_set():
-                return
-            with self._memory_graph_lock:
-                due = self._memory_graph_due_at
-                now_mono = time.monotonic()
-                if due is not None and now_mono < due:
-                    self._memory_graph_wake.clear()
-                    continue
-                self._memory_graph_due_at = None
-                self._memory_graph_wake.clear()
-            try:
-                self._run_memory_graph_refresh(notify_on_change=True)
-            except Exception as exc:
-                logging.warning("MoMo memory graph background refresh failed: %s", type(exc).__name__)
 
     def wake_audio_pipeline(self, *, vad: bool = True, asr: bool = True, acoustic: bool = False) -> None:
         if vad:
@@ -909,7 +827,6 @@ class ContextService:
         _FEISHU_OAUTH.stop()
         self.stopped.set()
         self._connector_wake.set()
-        self._memory_graph_wake.set()
         self.illustration_wake.set()
         self.wake_audio_pipeline(vad=True, asr=True, acoustic=True)
         if self.threads[0].is_alive():
@@ -1110,6 +1027,18 @@ class ContextService:
                     self.next_connector_sync = time.monotonic() + 900
                     if has_connector_config(self.data):
                         self.trigger_connector_sync("all")
+                vault_wm = self.memory.stat_watermark()
+                if vault_wm != getattr(self, "_graph_vault_wm", None):
+                    self._graph_vault_wm = vault_wm
+                    self.next_graph_refresh = 0
+                if time.monotonic() >= getattr(self, "next_graph_refresh", 0):
+                    self.next_graph_refresh = time.monotonic() + 900
+                    try:
+                        _, graph_changed = refresh_memory_graph(self.data, store=store, now=now)
+                        if graph_changed:
+                            self.notify_domain_changed("memories")
+                    except Exception as exc:
+                        logging.warning("MoMo memory graph refresh failed: %s", type(exc).__name__)
                 blocked = self.background_provider_paused(now)
                 # Reconcile a known active run once even while the provider is unavailable.
                 # Parked or unadmitted work becomes eligible again only after recovery.
@@ -1147,7 +1076,6 @@ class ContextService:
                             or fb_res.get("observing_added")
                         ):
                             self.notify_domain_changed("memories")
-                            self.schedule_memory_graph_refresh(delay=1.5, reason="chat_feedback")
                         elif (
                             not self.stopped.is_set()
                             and fb_res.get("status") == "skipped"
@@ -1157,7 +1085,6 @@ class ContextService:
                             maint = chat_feedback.run_idle_maintenance(self.data, now_ts=now)
                             if maint.get("revoked") or maint.get("edited") or maint.get("archived"):
                                 self.notify_domain_changed("memories")
-                                self.schedule_memory_graph_refresh(delay=1.5, reason="chat_feedback_maint")
             except Exception as error:
                 logging.error("MoMo memory dispatch transaction failed: %s", type(error).__name__)
             finally:
@@ -1267,7 +1194,6 @@ class ContextService:
                 receipt = memory_review.outcome(memory_home(self.data), snapshot['session_id'], snapshot.get('output'))
                 transcript_ingestion.finish(store, job, receipt)
                 self.notify_domain_changed("memories")
-                self.schedule_memory_graph_refresh(delay=1.0, reason="transcript_ingestion")
             elif status == 'failed':
                 if not self.reconcile_provider_failure(store, 'jobs', snapshot, job):
                     memory_review.handle_failed_run(store, 'jobs', job, snapshot)
@@ -1329,7 +1255,6 @@ class ContextService:
                 receipt = memory_review.outcome(memory_home(self.data), session, snapshot.get('output'))
                 memory_review.finish(store, job, receipt, memory_home(self.data))
                 self.notify_domain_changed("memories")
-                self.schedule_memory_graph_refresh(delay=1.0, reason="memory_review")
             elif snapshot['status'] == 'failed':
                 if not self.reconcile_provider_failure(store, 'memory_reviews', snapshot, job):
                     memory_review.handle_failed_run(store, 'memory_reviews', job, snapshot)

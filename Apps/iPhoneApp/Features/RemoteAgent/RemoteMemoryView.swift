@@ -733,14 +733,7 @@ struct RemoteMemoryView: View {
         }
         .task {
             guard allowsAutoRefresh() else { return }
-            await sync.ensureMemoryGraphHydrated()
-            async let memoriesTask: Void = sync.refreshMemories(minimumInterval: 10)
-            if sync.memoryGraph == nil && !sync.memoryGraphUnsupported {
-                Task { @MainActor in
-                    await sync.refreshMemoryGraph(force: false, minimumInterval: 60)
-                }
-            }
-            await memoriesTask
+            await sync.refreshMemories(minimumInterval: 10)
         }
         .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay)) {
             await projection.update(.init(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay))
