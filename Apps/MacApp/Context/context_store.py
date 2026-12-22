@@ -185,6 +185,9 @@ class ContextStore:
                 CREATE TABLE IF NOT EXISTS phone_source_snapshots (
                     device_id TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
                     synced_at REAL NOT NULL, PRIMARY KEY(device_id,kind));
+                CREATE TABLE IF NOT EXISTS timeline_day_contexts (
+                    day_key TEXT PRIMARY KEY, device_id TEXT NOT NULL, payload TEXT NOT NULL,
+                    updated_at REAL NOT NULL, is_finalized INTEGER NOT NULL DEFAULT 0);
             """)
             if "input" not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN input TEXT")

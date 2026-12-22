@@ -19,6 +19,7 @@ import MoMoContracts
     func canPromptBackgroundVisits() -> Bool
     func requestBackgroundVisits()
     func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record]
+    func bestVisitCoordinate(forDayKey dayKey: String, calendar: Calendar) -> (latitude: Double, longitude: Double)?
 }
 
 extension PhoneSourcesReading {
@@ -30,6 +31,7 @@ extension PhoneSourcesReading {
     func recordWatchLocationAnchor(latitude: Double, longitude: Double, accuracy: Double, sampledAt: TimeInterval) {}
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool { false }
     func canPromptBackgroundVisits() -> Bool { true }
+    func bestVisitCoordinate(forDayKey dayKey: String, calendar: Calendar) -> (latitude: Double, longitude: Double)? { nil }
 }
 
 @MainActor @Observable
@@ -127,6 +129,10 @@ final class PhoneSourcesSync {
         }
     }
     func preference(_ kind: PhoneSourceKind) -> Preference { state.sources[kind.rawValue] ?? Preference() }
+    func bestVisitCoordinate(forDayKey dayKey: String, calendar: Calendar = .current) -> (latitude: Double, longitude: Double)? {
+        guard preference(.visits).enabled else { return nil }
+        return reader.bestVisitCoordinate(forDayKey: dayKey, calendar: calendar)
+    }
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool { _ = authorizationRevision; return reader.canPromptAuthorization(kind) }
     func canPromptBackgroundVisits() -> Bool { _ = authorizationRevision; return reader.canPromptBackgroundVisits() }
     func authorization(_ kind: PhoneSourceKind) -> String { _ = authorizationRevision; return reader.authorization(kind) }

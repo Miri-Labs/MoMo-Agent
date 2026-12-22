@@ -195,6 +195,22 @@ def permitted_route(method, path):
         if method == 'GET' and re.fullmatch(r'profiles/[A-Za-z0-9_-]+/samples/[A-Za-z0-9_-]+/audio', suffix):
             return target + ('?' + parts.query if parts.query else ''), True, False
         return None
+    if context and target == '/v1/timeline-day-context':
+        if method == 'POST' and not parts.query:
+            return target, True, False
+        if method == 'GET':
+            if not parts.query:
+                return target, True, False
+            query = parse_qs(parts.query, keep_blank_values=True)
+            if (
+                set(query) == {'limit'}
+                and len(query['limit']) == 1
+                and query['limit'][0].isascii()
+                and query['limit'][0].isdigit()
+                and 1 <= int(query['limit'][0]) <= 400
+            ):
+                return target + '?' + parts.query, True, False
+        return None
     stream = method == 'GET' and re.fullmatch(r'/v1/runs/[A-Za-z0-9_-]+/events', target) is not None and not context
     allowed = (method == 'GET' and re.fullmatch(r'/v1/(capabilities|runs/[A-Za-z0-9_-]+)', target) is not None or
                method == 'POST' and re.fullmatch(r'/v1/runs(?:/[A-Za-z0-9_-]+/(?:stop|approval|clarify|resolve-unknown))?', target) is not None) if not context else (

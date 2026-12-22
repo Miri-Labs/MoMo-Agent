@@ -1,50 +1,416 @@
 import SwiftUI
+import MoMoAgentClient
 
-/// The phone timeline's presentation, shared with the desktop source adapter.
-struct ClientTranscriptRow<Detail: View>: View {
-    let time: String
-    let preview: String
-    let status: String?
+enum TimelineAccentColors {
+    static let sky = Color(red: 0.41, green: 0.72, blue: 0.96)
+    static let amber = Color(red: 0.95, green: 0.72, blue: 0.29)
+    static let green = Color(red: 0.27, green: 0.77, blue: 0.40)
+    static let orange = Color(red: 0.95, green: 0.55, blue: 0.24)
+    static let indigo = Color(red: 0.56, green: 0.62, blue: 0.96)
+}
+
+enum TimelineSpineLayout {
+    static let railWidth: CGFloat = 44
+    static let railGap: CGFloat = 12
+    static let spineLineWidth: CGFloat = 0.75
+}
+
+/// Editorial daily masthead: giant day numeral + optional weather summary + month/weekday and day-of-year.
+struct TimelineEditorialMastheadView: View {
+    let dayNumber: Int
+    let monthWeekdayText: String
+    let yearDayText: String
+    let isToday: Bool
+    let accessibilityDayLabel: String
+    let weather: DayWeatherSummary?
+    var showsDateChevron: Bool = true
+    var datePickerAccessibilityID: String? = "timeline.datePicker"
+    let onPickDate: () -> Void
+    var onTapWeather: (() -> Void)? = nil
+
+    private func weatherIconColor(for tone: DayWeatherSummary.AccentTone) -> Color {
+        switch tone {
+        case .sky: return TimelineAccentColors.sky
+        case .amber: return TimelineAccentColors.amber
+        case .neutral: return MoMoPalette.muted
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Button(action: onPickDate) {
+                    HStack(alignment: .lastTextBaseline, spacing: 6) {
+                        Text("\(dayNumber)")
+                            .font(.system(size: 60, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .tracking(-1.6)
+                            .foregroundStyle(MoMoPalette.ink)
+                        if showsDateChevron {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(MoMoPalette.muted)
+                                .offset(y: -4)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "选择日期，\(accessibilityDayLabel)"))
+                .modifier(OptionalAccessibilityIdentifier(id: datePickerAccessibilityID))
+
+                Spacer(minLength: 8)
+
+                if let weather {
+                    weatherSummaryView(weather)
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(monthWeekdayText)
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(MoMoPalette.muted)
+                    if isToday {
+                        Text("今天")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(TimelineAccentColors.orange)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(TimelineAccentColors.orange.opacity(0.14), in: Capsule())
+                    }
+                }
+                Spacer(minLength: 8)
+                Text(yearDayText)
+                    .font(.system(size: 14, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+            }
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 12)
+    }
+
+    @ViewBuilder
+    private func weatherSummaryView(_ weather: DayWeatherSummary) -> some View {
+        let content = VStack(alignment: .trailing, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: weather.symbolName)
+                    .symbolRenderingMode(.hierarchical)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(weatherIconColor(for: weather.accentTone))
+                Text(weather.shortConditionLabel)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(MoMoPalette.muted)
+            }
+            Text("最高 \(weather.highCelsius)° 最低 \(weather.lowCelsius)°")
+                .font(.system(size: 12.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(MoMoPalette.muted.opacity(0.8))
+        }
+        .padding(.top, 8)
+        .contentShape(Rectangle())
+
+        if let onTapWeather {
+            Button(action: onTapWeather) { content }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("timeline.weather")
+                .accessibilityLabel(String(localized: "天气 \(weather.shortConditionLabel)，最高 \(weather.highCelsius) 度，最低 \(weather.lowCelsius) 度"))
+        } else {
+            content
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("timeline.weather")
+        }
+    }
+}
+
+/// Vertical 1px timeline rail broken cleanly around the left-column time label.
+/// Never draws a stub above the first row (`continuesFromPrevious == false`).
+struct TimelineSpineRail: View {
+    let timeLabel: String
+    let continuesFromPrevious: Bool
     let connected: Bool
-    let isFinal: Bool
-    var continuesFromPrevious = false
-    var bottomSpacing: CGFloat = 26
-    @ViewBuilder let detail: () -> Detail
+    var canvasColor: Color = MoMoPalette.canvas
+    var topMaskOffset: CGFloat = 1
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(timeLabel)
+                .font(.system(size: 13, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(MoMoPalette.muted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .padding(.vertical, 3)
+                .frame(width: TimelineSpineLayout.railWidth)
+                .background(canvasColor)
+                .padding(.top, topMaskOffset)
+            Spacer(minLength: 0)
+        }
+        .frame(width: TimelineSpineLayout.railWidth, alignment: .top)
+        .background {
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(MoMoPalette.line)
+                    .frame(width: TimelineSpineLayout.spineLineWidth, height: topMaskOffset + 12)
+                    .opacity(continuesFromPrevious ? 1 : 0)
+                Rectangle()
+                    .fill(MoMoPalette.line)
+                    .frame(width: TimelineSpineLayout.spineLineWidth)
+                    .opacity(connected ? 1 : 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Cardless editorial transcript row on the vertical timeline spine (zero recording/waveform icons).
+struct TimelineTranscriptSpineRow: View {
+    let timeLabel: String
+    let title: String?
+    let lead: String
+    let trailingLabel: String?
+    let isStatusTrailing: Bool
+    let speakersText: String?
+    let markCount: Int
+    let connected: Bool
+    let continuesFromPrevious: Bool
+    var canvasColor: Color = MoMoPalette.canvas
+    var bottomSpacing: CGFloat = 22
+
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            VStack(spacing: 0) {
-                Rectangle().fill(MoMoPalette.borderDefault).frame(width: 0.75, height: 17)
-                    .opacity(continuesFromPrevious ? 1 : 0)
-                Circle().strokeBorder(MoMoPalette.muted.opacity(0.85), lineWidth: 1.25)
-                    .background(isFinal ? Color.clear : MoMoPalette.ink, in: Circle()).frame(width: 7.5, height: 7.5)
-                if connected { Rectangle().fill(MoMoPalette.borderDefault).frame(width: 0.75) }
-            }.frame(width: 12).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 9) {
-                if status == nil {
-                    HStack { Text(time).phoneText(.menu).monospacedDigit(); Spacer(minLength: 8); state }
+        HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
+            TimelineSpineRail(
+                timeLabel: timeLabel,
+                continuesFromPrevious: continuesFromPrevious,
+                connected: connected,
+                canvasColor: canvasColor
+            )
+
+            VStack(alignment: .leading, spacing: 5) {
+                if let title, !title.isEmpty {
+                    let hasBodyDetail = !lead.isEmpty || (speakersText != nil && !speakersText!.isEmpty) || markCount > 0
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(title)
+                            .font(.system(size: 16, weight: .semibold))
+                            .tracking(-0.15)
+                            .foregroundStyle(MoMoPalette.ink)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        trailingMetaView
+                        if !hasBodyDetail {
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+                                .accessibilityHidden(true)
+                        }
+                    }
+
+                    if hasBodyDetail {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if !lead.isEmpty {
+                                    Text(lead)
+                                        .font(.system(size: 14.5, weight: .regular))
+                                        .lineSpacing(3.5)
+                                        .foregroundStyle(MoMoPalette.ink.opacity(0.76))
+                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                captionRow
+                            }
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+                                .accessibilityHidden(true)
+                        }
+                    }
                 } else {
-                    ViewThatFits(in: .horizontal) {
-                        HStack { Text(time).phoneText(.menu).monospacedDigit(); Spacer(minLength: 8); state }
-                        VStack(alignment: .leading, spacing: 4) { Text(time).phoneText(.menu).monospacedDigit(); state }
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !lead.isEmpty {
+                                Text(lead)
+                                    .font(.system(size: 15, weight: .regular))
+                                    .lineSpacing(3.5)
+                                    .foregroundStyle(MoMoPalette.ink.opacity(0.88))
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            captionRow
+                        }
+                        VStack(alignment: .trailing, spacing: 6) {
+                            trailingMetaView
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
-                detail()
-                if !preview.isEmpty {
-                    Text(preview).phoneText(.menu).foregroundStyle(MoMoPalette.muted)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }.padding(.top, 10).padding(.bottom, bottomSpacing)
+            }
+            .padding(.top, 2)
+            .padding(.bottom, bottomSpacing)
         }
-        .foregroundStyle(MoMoPalette.ink)
-        .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true).contentShape(Rectangle())
+        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .contentShape(Rectangle())
     }
 
-    @ViewBuilder private var state: some View {
-        if let status { Text(status).phoneText(.caption).foregroundStyle(MoMoPalette.muted) }
-        else { Image(systemName: "chevron.right").font(.caption).foregroundStyle(MoMoPalette.muted) }
+    @ViewBuilder
+    private var trailingMetaView: some View {
+        if let trailingLabel, !trailingLabel.isEmpty {
+            Text(trailingLabel)
+                .font(.system(size: isStatusTrailing ? 12.5 : 13.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(isStatusTrailing ? TimelineAccentColors.orange : MoMoPalette.muted)
+                .lineLimit(1)
+                .accessibilityIdentifier("timeline.speechDuration")
+        }
+    }
+
+    @ViewBuilder
+    private var captionRow: some View {
+        let hasSpeakers = speakersText.map { !$0.isEmpty } ?? false
+        if hasSpeakers || markCount > 0 {
+            HStack(spacing: 8) {
+                if let speakersText, !speakersText.isEmpty {
+                    Text(speakersText)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.85))
+                        .lineLimit(1)
+                }
+                if markCount > 0 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "flag.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("\(markCount) 处标记")
+                            .font(.system(size: 12, weight: .regular))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(TimelineAccentColors.orange.opacity(0.92))
+                }
+            }
+        }
+    }
+}
+
+/// Compact ambient anchor row on the timeline spine (e.g. `17:01 🌅 日落`, `全天 🏃 锻炼 15m`).
+struct TimelineAmbientSpineRow: View {
+    let timeLabel: String
+    let symbolName: String
+    let symbolColor: Color
+    let title: String
+    let trailingLabel: String?
+    let connected: Bool
+    let continuesFromPrevious: Bool
+    var canvasColor: Color = MoMoPalette.canvas
+    var accessibilityID: String? = nil
+
+    var body: some View {
+        HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
+            TimelineSpineRail(
+                timeLabel: timeLabel,
+                continuesFromPrevious: continuesFromPrevious,
+                connected: connected,
+                canvasColor: canvasColor
+            )
+
+            HStack(alignment: .center, spacing: 9) {
+                Image(systemName: symbolName)
+                    .symbolRenderingMode(.hierarchical)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(symbolColor)
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+
+                Text(title)
+                    .font(.system(size: 15.5, weight: .medium))
+                    .foregroundStyle(MoMoPalette.ink)
+
+                Spacer(minLength: 8)
+
+                if let trailingLabel, !trailingLabel.isEmpty {
+                    Text(trailingLabel)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(MoMoPalette.muted)
+                }
+            }
+            .padding(.top, 2)
+            .padding(.bottom, 18)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+        .modifier(OptionalAccessibilityIdentifier(id: accessibilityID))
+    }
+}
+
+/// Collapsible early-morning anchor row placed seamlessly on the timeline spine.
+struct TimelineEarlySpineRow: View {
+    let count: Int
+    let rangeLabel: String
+    let isExpanded: Bool
+    let connected: Bool
+    var canvasColor: Color = MoMoPalette.canvas
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
+                TimelineSpineRail(
+                    timeLabel: "00:00",
+                    continuesFromPrevious: false,
+                    connected: connected,
+                    canvasColor: canvasColor
+                )
+
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "moon.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(TimelineAccentColors.indigo)
+                        .frame(width: 20, height: 20)
+                        .accessibilityHidden(true)
+
+                    Text("凌晨记录 · \(count) 段")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(MoMoPalette.muted)
+
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+
+                    Spacer(minLength: 8)
+
+                    Text(rangeLabel)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+                }
+                .padding(.top, 3)
+                .padding(.bottom, 18)
+            }
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("timeline.early.toggle")
+        .accessibilityValue(isExpanded ? String(localized: "已展开") : String(localized: "已折叠"))
+    }
+}
+
+private struct OptionalAccessibilityIdentifier: ViewModifier {
+    let id: String?
+
+    func body(content: Content) -> some View {
+        if let id {
+            content.accessibilityIdentifier(id)
+        } else {
+            content
+        }
     }
 }

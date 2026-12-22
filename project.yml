@@ -203,6 +203,8 @@ targets:
       - framework: Vendor/TailscaleKit/Build/TailscaleKit.xcframework
         embed: true
       - sdk: HealthKit.framework
+      - sdk: WeatherKit.framework
+        weak: true
       - package: MoMoAgentKit
         product: MoMoContracts
       - package: MoMoAgentKit

@@ -146,6 +146,11 @@ final class PhoneHealthSync {
         return Date().timeIntervalSince(lastSynced) >= minimumInterval
     }
 
+    func readDayExercise(for dayKey: String, calendar: Calendar = .current) async throws -> DayExerciseSummary? {
+        guard state.enabled, available else { return nil }
+        return try await reader.readDayExercise(for: dayKey, calendar: calendar)
+    }
+
     func disable() async {
         guard !isSyncing else { return }
         isSyncing = true
