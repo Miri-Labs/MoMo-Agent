@@ -545,7 +545,7 @@ pre { margin: 0; padding: 8px 15px 14px; overflow: auto; white-space: pre; max-w
 pre code { white-space: pre; background: transparent; padding: 0; }
 
 /* Editorial vertical-free tables (Sand --rte-table style) */
-.table-scroll { overflow: auto; margin: 16px 0; -webkit-overflow-scrolling: touch; }
+.table-scroll { overflow: auto; margin: 16px 0; -webkit-overflow-scrolling: touch; touch-action: pan-x pan-y; }
 table {
   border-collapse: collapse;
   font-size: var(--chat-code-size);
@@ -572,7 +572,7 @@ th {
 }
 tbody tr:last-child td { border-bottom: 0; }
 input[type=checkbox] { accent-color: var(--ink); }
-.katex-display { overflow: auto; padding: 4px 0; }
+.katex-display { overflow: auto; padding: 4px 0; touch-action: pan-x pan-y; }
 .unfinished { white-space: pre-wrap; }
 
 /* Reasoning and tool calls: lightweight Sand activity rows without heavy 1px boxes */
@@ -908,6 +908,9 @@ input[type=checkbox] { accent-color: var(--ink); }
 }
 
 @media (pointer: coarse) {
+  html, body {
+    touch-action: pan-y;
+  }
   :root:not([data-platform="android"]) body {
     -webkit-user-select: none;
     user-select: none;
