@@ -28,7 +28,6 @@ from momo_memory import _page_id, memory_home
 log = logging.getLogger("momo.memory_graph")
 
 GRAPH_SCHEMA_VERSION = 2
-GRAPH_BACKGROUND_TTL_SECONDS = 900.0
 
 INDEX_OR_EXCLUDED_PATHS = frozenset({
     "MEMORY.md",
@@ -138,7 +137,7 @@ _SECTION_HEADING_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 _MEM_CACHE_LOCK = threading.Lock()
-_MEM_GRAPH_CACHE: dict[str, dict[str, Any]] = {}
+_MEM_GRAPH_CACHE: dict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]] = {}
 _BUILD_LOCKS: dict[str, threading.Lock] = {}
 
 
@@ -649,45 +648,6 @@ def _stat_sqlite_with_wal(path: Path, *, bucket_seconds: int = 0) -> str | None:
     return f"{total_size}:{max_mtime_ns}"
 
 
-def _read_sqlite_watermark(
-    con: sqlite3.Connection | None,
-    tables: set[str],
-    data_dir: Path,
-    now_ts: float,
-) -> str:
-    parts: list[str] = []
-    if con is not None:
-        if "sources" in tables:
-            row = con.execute("SELECT COUNT(*), COALESCE(MAX(updated), 0) FROM sources WHERE deleted=0").fetchone()
-            parts.append(f"s:{row[0]}:{int(row[1])}")
-        if "span_speaker_overrides" in tables:
-            row = con.execute("SELECT COUNT(*) FROM span_speaker_overrides").fetchone()
-            parts.append(f"ov:{row[0]}")
-        if "voice_profiles" in tables:
-            row = con.execute("SELECT COUNT(*) FROM voice_profiles").fetchone()
-            parts.append(f"vp:{row[0]}")
-        if "connector_items" in tables:
-            row = con.execute(
-                "SELECT COUNT(*), COALESCE(MAX(occurred_at), 0) FROM connector_items WHERE connector='feishu'"
-            ).fetchone()
-            parts.append(f"c:{row[0]}:{int(row[1])}")
-        if "phone_source_snapshots" in tables:
-            row = con.execute(
-                "SELECT COUNT(*), COALESCE(MAX(synced_at), 0) FROM phone_source_snapshots WHERE kind IN ('calendar','reminders')"
-            ).fetchone()
-            parts.append(f"ps:{row[0]}:{int(row[1])}")
-            if row[0] > 0:
-                # Hourly bucket so elapsed 48h calendar events age out without waiting until midnight.
-                parts.append(f"hr:{int(now_ts // 3600)}")
-    td_stamp = _stat_sqlite_with_wal(data_dir / "runtime" / "interest_reading.sqlite")
-    if td_stamp is not None:
-        parts.append(f"td:{td_stamp}")
-    cv_stamp = _stat_sqlite_with_wal(data_dir / "runtime" / "conversation.sqlite", bucket_seconds=300)
-    if cv_stamp is not None:
-        parts.append(f"cv:{cv_stamp}")
-    return "|".join(parts) or "nosql"
-
-
 def _load_open_todos_readonly(data_dir: Path, today: dt.date, now_ts: float) -> list[dict[str, Any]]:
     """Reuse situational_context's rollover-aware open todo loader with minimal-schema read-only fallback."""
     todo_db = data_dir / "runtime" / "interest_reading.sqlite"
@@ -1129,8 +1089,7 @@ def _build_graph_uncached(
     data_dir: Path,
     *,
     entries: list[tuple[str, Path, float]],
-    md_wm: str,
-    input_signature: str,
+    input_sig: str,
     today: dt.date,
     now_ts: float,
     con: sqlite3.Connection | None,
@@ -2038,24 +1997,9 @@ def _build_graph_uncached(
         "edges": wire_edges,
         "active_focus_prompt": active_focus_prompt,
         "_entity_terms": entity_match_terms,
-        "_meta": {
-            "schema_version": GRAPH_SCHEMA_VERSION,
-            "built_at": round(now_ts, 3),
-            "built_day": today.isoformat(),
-            "md_watermark": md_wm,
-            "input_signature": input_signature,
-        },
+        "_input_sig": input_sig,
         "stats": stats,
     }
-
-
-def _get_build_lock(cache_key: str) -> threading.Lock:
-    with _MEM_CACHE_LOCK:
-        lock = _BUILD_LOCKS.get(cache_key)
-        if lock is None:
-            lock = threading.Lock()
-            _BUILD_LOCKS[cache_key] = lock
-        return lock
 
 
 def _stat_disk_cache(path: Path) -> tuple[int, int, int] | None:
@@ -2066,92 +2010,42 @@ def _stat_disk_cache(path: Path) -> tuple[int, int, int] | None:
         return None
 
 
-def _is_valid_materialized_snapshot(obj: Any) -> bool:
-    return (
-        isinstance(obj, dict)
-        and obj.get("version") == GRAPH_SCHEMA_VERSION
-        and isinstance(obj.get("watermark"), str)
-        and bool(obj.get("watermark"))
-        and isinstance(obj.get("nodes"), dict)
-        and isinstance(obj.get("hubs"), dict)
-        and "threads" in obj["hubs"]
-        and "people" in obj["hubs"]
-    )
-
-
-def _load_materialized_snapshot(base: Path) -> dict[str, Any] | None:
-    """O(1) multi-process-coherent read of the materialized graph snapshot (no SQLite, no rebuild)."""
+def _load_cached(base: Path) -> dict[str, Any] | None:
+    """O(1) multi-process-coherent read of `runtime/memory-graph-cache.json` (zero SQLite)."""
     cache_key = str(base.resolve())
-    disk_cache_path = base / "runtime" / "memory-graph-cache.json"
-    disk_sig = _stat_disk_cache(disk_cache_path)
+    cache_path = base / "runtime" / "memory-graph-cache.json"
+    disk_sig = _stat_disk_cache(cache_path)
 
     with _MEM_CACHE_LOCK:
-        entry = _MEM_GRAPH_CACHE.get(cache_key)
-        if entry is not None:
-            snap = entry.get("snapshot")
-            if _is_valid_materialized_snapshot(snap) and entry.get("disk_sig") == disk_sig:
-                return snap
-
+        hit = _MEM_GRAPH_CACHE.get(cache_key)
+        if hit is not None and hit[0] == disk_sig:
+            return hit[1]
     if disk_sig is None:
         return None
 
     try:
-        loaded = json.loads(disk_cache_path.read_text(encoding="utf-8"))
+        loaded = json.loads(cache_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError, ValueError) as exc:
         log.warning("memory_graph: ignoring unreadable disk cache: %s", exc)
         return None
-
-    if not _is_valid_materialized_snapshot(loaded):
+    if (
+        not isinstance(loaded, dict)
+        or loaded.get("version") != GRAPH_SCHEMA_VERSION
+        or not isinstance(loaded.get("watermark"), str)
+        or not isinstance(loaded.get("nodes"), dict)
+        or not isinstance(loaded.get("hubs"), dict)
+        or "threads" not in loaded["hubs"]
+    ):
         return None
 
-    meta = loaded.get("_meta") if isinstance(loaded.get("_meta"), dict) else {}
     with _MEM_CACHE_LOCK:
-        _MEM_GRAPH_CACHE[cache_key] = {
-            "snapshot": loaded,
-            "disk_sig": disk_sig,
-            "fast_key": None,
-            "input_signature": str(meta.get("input_signature") or ""),
-        }
+        _MEM_GRAPH_CACHE[cache_key] = (disk_sig, loaded)
     return loaded
 
 
-def _is_materialized_vault_fresh(
-    snapshot: dict[str, Any],
-    *,
-    today: dt.date,
-    md_wm: str,
-) -> bool:
-    meta = snapshot.get("_meta") if isinstance(snapshot.get("_meta"), dict) else {}
-    return (
-        meta.get("schema_version") == GRAPH_SCHEMA_VERSION
-        and meta.get("built_day") == today.isoformat()
-        and meta.get("md_watermark") == md_wm
-    )
-
-
-def _is_materialized_stale(
-    snapshot: dict[str, Any],
-    *,
-    today: dt.date,
-    now_ts: float,
-    md_wm: str,
-    ttl_seconds: float = GRAPH_BACKGROUND_TTL_SECONDS,
-) -> bool:
-    if not _is_materialized_vault_fresh(snapshot, today=today, md_wm=md_wm):
-        return True
-    meta = snapshot.get("_meta") if isinstance(snapshot.get("_meta"), dict) else {}
-    try:
-        built_at = float(meta.get("built_at") or 0.0)
-    except (TypeError, ValueError):
-        return True
-    if built_at <= 0.0 or (now_ts - built_at) >= ttl_seconds:
-        return True
-    return False
-
-
 def peek_memory_graph_watermark(data_dir: str | Path) -> str | None:
-    """Return the materialized graph's content watermark in O(1) without building or opening SQLite."""
-    snap = _load_materialized_snapshot(Path(data_dir))
+    """Return the materialized graph's content watermark in O(1) without rebuilding."""
+    snap = _load_cached(Path(data_dir))
     return str(snap["watermark"]) if snap else None
 
 
@@ -2162,89 +2056,58 @@ def refresh_memory_graph(
     now: float | None = None,
     force: bool = False,
 ) -> tuple[dict[str, Any], bool]:
-    """Single-flight materializer: rebuilds and atomically persists `runtime/memory-graph-cache.json`
-    only when inputs changed (or `force=True`). Returns `(snapshot, content_watermark_changed)`.
+    """Single-flight materializer for `runtime/memory-graph-cache.json`.
+
+    Rebuilds only when stat-level inputs changed (or `force=True`).
+    Returns `(snapshot, content_watermark_changed)`.
     """
     base = Path(data_dir)
     cache_key = str(base.resolve())
-    disk_cache_path = base / "runtime" / "memory-graph-cache.json"
-    build_lock = _get_build_lock(cache_key)
+    with _MEM_CACHE_LOCK:
+        build_lock = _BUILD_LOCKS.setdefault(cache_key, threading.Lock())
 
     with build_lock:
         now_ts = time.time() if now is None else float(now)
         today = dt.date.fromtimestamp(now_ts)
-        mem_dir = memory_home(base) / "memories"
-        md_wm, entries = _compute_vault_watermark(mem_dir)
+        md_wm, entries = _compute_vault_watermark(memory_home(base) / "memories")
         db_path = base / "context" / "context.sqlite"
         ctx_stat = _stat_sqlite_with_wal(db_path)
         td_stat = _stat_sqlite_with_wal(base / "runtime" / "interest_reading.sqlite")
         cv_stat = _stat_sqlite_with_wal(base / "runtime" / "conversation.sqlite", bucket_seconds=300)
-        fast_key: tuple[Any, ...] = (today.isoformat(), md_wm, ctx_stat, td_stat, cv_stat, int(now_ts // 3600))
+        input_sig = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{ctx_stat}:{td_stat}:{cv_stat}:{int(now_ts // 3600)}"
 
-        existing = _load_materialized_snapshot(base)
+        existing = _load_cached(base)
+        if not force and existing is not None and (store is None or ctx_stat is not None) and existing.get("_input_sig") == input_sig:
+            return existing, False
+
         prev_watermark = existing.get("watermark") if existing else None
-
-        # Fast warm-hit path: avoid reopening SQLite when neither vault nor DB/WAL changed.
-        if not force and existing is not None and (store is None or ctx_stat is not None):
-            with _MEM_CACHE_LOCK:
-                entry = _MEM_GRAPH_CACHE.get(cache_key)
-                if entry is not None and entry.get("fast_key") == fast_key:
-                    return existing, False
-
         con: sqlite3.Connection | None = None
         owns_con = False
         tables: set[str] = set()
         try:
             if store is not None and getattr(store, "db", None) is not None:
                 con = store.db
-            else:
-                if db_path.is_file():
-                    con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-                    con.row_factory = sqlite3.Row
-                    owns_con = True
+            elif db_path.is_file():
+                con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+                con.row_factory = sqlite3.Row
+                owns_con = True
             if con is not None:
                 tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            sql_wm = _read_sqlite_watermark(con, tables, data_dir=base, now_ts=now_ts)
-            input_signature = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{sql_wm}"
-
-            if not force and existing is not None:
-                meta = existing.get("_meta") if isinstance(existing.get("_meta"), dict) else {}
-                if meta.get("input_signature") == input_signature:
-                    updated_meta = dict(meta)
-                    updated_meta["built_at"] = round(now_ts, 3)
-                    updated_meta["built_day"] = today.isoformat()
-                    updated_meta["md_watermark"] = md_wm
-                    existing["_meta"] = updated_meta
-                    with _MEM_CACHE_LOCK:
-                        _MEM_GRAPH_CACHE[cache_key] = {
-                            "snapshot": existing,
-                            "disk_sig": _stat_disk_cache(disk_cache_path),
-                            "fast_key": fast_key,
-                            "input_signature": input_signature,
-                        }
-                    return existing, False
 
             built = _build_graph_uncached(
                 base,
                 entries=entries,
-                md_wm=md_wm,
-                input_signature=input_signature,
+                input_sig=input_sig,
                 today=today,
                 now_ts=now_ts,
                 con=con,
                 tables=tables,
             )
-            _atomic_write_json(disk_cache_path, built)
-            disk_sig = _stat_disk_cache(disk_cache_path)
+            cache_path = base / "runtime" / "memory-graph-cache.json"
+            _atomic_write_json(cache_path, built)
             with _MEM_CACHE_LOCK:
-                _MEM_GRAPH_CACHE[cache_key] = {
-                    "snapshot": built,
-                    "disk_sig": disk_sig,
-                    "fast_key": fast_key,
-                    "input_signature": input_signature,
-                }
-            watermark_changed = built["watermark"] != prev_watermark
-            return built, watermark_changed
+                _MEM_GRAPH_CACHE[cache_key] = (_stat_disk_cache(cache_path), built)
+            return built, (built["watermark"] != prev_watermark)
         finally:
             if owns_con and con is not None:
                 con.close()
@@ -2258,38 +2121,21 @@ def read_memory_graph(
     include_prompt: bool = False,
     include_internal: bool = False,
     allow_stale: bool = False,
-    on_stale: Any = None,
-    force_refresh: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Return materialized Threads & People memory graph snapshot (0 LLM tokens).
 
-    When `allow_stale=True`:
-    - If `on_stale` is supplied (e.g. `ContextService` HTTP `/v1/memories/graph`), any valid
-      materialized snapshot is served immediately without synchronous rebuilding and `on_stale()`
-      wakes the lifecycle-managed background materializer if vault files or TTL drifted.
-    - If `on_stale` is `None` (out-of-server readers such as `gateway.py`, `triage.py`, and
-      `memory_search.py`), the materialized snapshot is served directly with zero SQLite queries
-      whenever the vault markdown watermark and day match (letting `ContextService` handle calm
-      periodic behavioral/live signal refreshes without spawning unowned orphan threads).
+    When `allow_stale=True`, serves the cached `runtime/memory-graph-cache.json` directly
+    without rebuilding (cold-building once only if missing); background materialization is
+    owned by `ContextService.dispatch()`.
     """
     base = Path(data_dir)
-    if allow_stale and not force_refresh:
-        cached = _load_materialized_snapshot(base)
+    if allow_stale and not force:
+        cached = _load_cached(base)
         if cached is not None:
-            now_ts = time.time() if now is None else float(now)
-            today = dt.date.fromtimestamp(now_ts)
-            md_wm, _ = _compute_vault_watermark(memory_home(base) / "memories")
-            if callable(on_stale):
-                if _is_materialized_stale(cached, today=today, now_ts=now_ts, md_wm=md_wm):
-                    try:
-                        on_stale()
-                    except Exception as exc:
-                        log.warning("memory_graph: on_stale hook failed: %s", exc)
-                return _filter_snapshot_fields(cached, include_prompt=include_prompt, include_internal=include_internal)
-            if _is_materialized_vault_fresh(cached, today=today, md_wm=md_wm):
-                return _filter_snapshot_fields(cached, include_prompt=include_prompt, include_internal=include_internal)
+            return _filter_snapshot_fields(cached, include_prompt=include_prompt, include_internal=include_internal)
 
-    snap, _ = refresh_memory_graph(base, store=store, now=now, force=force_refresh)
+    snap, _ = refresh_memory_graph(base, store=store, now=now, force=force)
     return _filter_snapshot_fields(snap, include_prompt=include_prompt, include_internal=include_internal)
 
 
