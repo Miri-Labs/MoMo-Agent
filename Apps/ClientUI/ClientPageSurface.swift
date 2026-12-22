@@ -63,7 +63,7 @@ struct PhoneHeaderViewport<Content: View>: View {
     @State private var visibleMinY: CGFloat?
     @State private var drawingMinY: CGFloat?
 
-    // The floating avatar/header can cover up to this much while its first geometry callback is pending.
+    // Approximate the current avatar header plus a Dynamic Island safe area until geometry arrives.
     private static var initialInset: CGFloat { 160 }
 
     var body: some View {
@@ -76,7 +76,7 @@ struct PhoneHeaderViewport<Content: View>: View {
                     let measuredInset = visibleMinY.flatMap { visibleMinY in
                         drawingMinY.map { max(0, visibleMinY - $0) }
                     }
-                    content(measuredInset.flatMap { $0 > 0.5 ? $0 : nil } ?? Self.initialInset)
+                    content(measuredInset ?? Self.initialInset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         // Measure inside `ignoresSafeArea` so `drawingMinY` reflects the expanded top
                         // edge under the status bar & `safeAreaBar`; placing `onGeometryChange` outside
