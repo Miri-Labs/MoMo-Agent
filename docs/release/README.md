@@ -1,6 +1,6 @@
 # MoMo Agent App Store 上架与审核材料
 
-更新日期：2026-12-14。适用范围：iPhone + Apple Watch（App Store ID `6845394740`，Bundle ID `com.xiyee.momoagent.ios`）及配对的 Apple Silicon Mac 后端。
+更新日期：2026-12-22。适用范围：iPhone + Apple Watch（App Store ID `6845394740`，Bundle ID `com.xiyee.momoagent.ios`）及配对的 Apple Silicon Mac 后端。
 
 > 历史注记：2026-10-15 的初版文档针对旧的“手机本地 SenseVoiceSmall + Pi Agent”架构，现已按当前 **Apple Watch + iPhone + Mac 本地优先架构** 全面重写，并与线上官网 `https://momoagent.im/privacy/` 保持一致。
 
@@ -23,6 +23,6 @@
 | 出口合规（Encryption） | `project.yml` 及三端 `Info.plist` 均声明 `ITSAppUsesNonExemptEncryption = false`（使用系统 HTTPS/TLS 及公开开源仓库代码）。 |
 | 应用内隐私政策与支持入口（Guideline 5.1.1） | `Apps/iPhoneApp/Features/Settings/SettingsView.swift` 在「关于与隐私」区块提供「隐私政策」与「帮助与支持」外链，按系统语言自动跳转 `momoagent.im/privacy/` 或 `momoagent.im/en/privacy/`。 |
 | 权限提示文案与多语言一致 | `Apps/iPhoneApp/Resources/InfoPlist.xcstrings` 与 `Apps/WatchApp/Resources/InfoPlist.xcstrings` 已对齐真实读写行为（日历与提醒事项为只读同步、相机含扫码与聊天拍照、麦克风含蓝牙耳机/声纹/语音输入）并覆盖 `zh-Hans` / `en` / `ja` / `ko`。 |
-| Apple Watch 通话防断保护按需授权 | `WatchRuntime.continuityProtectionEnabled` 默认关闭；需用户在手表端「更多 → 通话防断保护」阅读说明并打开开关后才明确请求 HealthKit 授权，普通录音不触发健康权限弹窗。 |
+| Apple Watch 录音连续性 | PR #348 已彻底移除 Watch 端 HealthKit / `HKWorkoutSession`（不写入体能训练或健身圆环），改用低功耗 CoreLocation 后台会话（3km 粗精度、不读取/存储坐标）并在手表「更多 → 通话防断保护」提供开关；提审前须结合 Guideline 2.5.4 / 5.1.5 复核是否默认关闭或改为联动真实地点功能。 |
 | 更新检查频道隔离（Guideline 2.2 / 2.5.2） | `Apps/iPhoneApp/Features/Updates/PhoneUpdaterCore.swift` 支持 `MoMoDistributionChannel = appstore` 覆盖沙盒检测、支持 `versions.json` 独立 `iosAppStore` 字段，并强制 App Store 频道仅允许 `apps.apple.com` 域名。 |
-| 无广告 / 无追踪 / 无自有账号 | 生产代码中未接入广告 SDK、IDFA、第三方行为统计或开发者云端账号系统；Gmail 等外部连接器采用 `MoMoGmailAuthentication = userProvided`（用户自带凭据）。 |
+| 无广告 / 无追踪 / 无自有账号 | 生产代码中未接入广告 SDK、IDFA、第三方行为统计或开发者云端账号系统；Gmail 等外部连接器采用 `MoMoGmailAuthentication = userProvided`（用户自带凭据）；仅推送网关（`push.momoagent.im`）与用户主动触发的一键脱敏诊断上传（`diag.momoagent.im`，14 天自动清理）经过 Cloudflare Workers 网关。 |

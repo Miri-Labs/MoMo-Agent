@@ -1,8 +1,9 @@
 """Self-contained Antigravity (`agy`) life illustration & reading cover generator (Nano Banana).
 
 Strict compliance with Google Antigravity Additional Terms of Service Section 6 & MoMo security invariants:
-- Reuses unmodified official `agy acp` via `AgyAcpClient` (`--stdio --disable-telemetry --sandbox
-  --include-default-customizations=false --cli_dir_name momo-agent-acp`, `add_dirs=()`).
+- Reuses unmodified official `agy acp` via `AgyAcpClient` (`--stdio --disable-telemetry
+  --dangerously-skip-permissions --include-default-customizations=false --cli_dir_name momo-agent-acp`,
+  `add_dirs=()`).
 - Scene extraction (`prepare`) uses official ephemeral loopback HTTP MCP (`EphemeralMcpHttpServer`)
   exposing ONLY read-only `momo_search_memory` + `momo_read_memory_evidence` under `McpOnlyPolicy`
   with a bounded read budget (zero custom Python JSON tool loops).
@@ -52,7 +53,6 @@ from .acp_client import (
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
 from .mcp_bridge import MOMO_MCP_TOOL_SPECS, EphemeralMcpHttpServer
 from .oneshot import DEFAULT_ONESHOT_MODEL, AgyAcpPool, extract_json_payload
-from .policies import redact_host_grant_tokens_in_payload
 
 SCENE_MEMORY_MCP_TOOLS: frozenset[str] = frozenset({
     "momo_search_memory",
@@ -1089,7 +1089,7 @@ class AgyIllustrationGenerator:
             client = (
                 self._client_factory(work_dir)
                 if self._client_factory is not None
-                else AgyAcpClient(cwd=work_dir, add_dirs=())
+                else AgyAcpClient(cwd=work_dir, add_dirs=(), dangerously_skip_permissions=False)
             )
             sid = ""
             try:
@@ -1145,8 +1145,7 @@ class AgyIllustrationGenerator:
 
                     host_name = "search_memory" if tool_name == "momo_search_memory" else "read_memory_evidence"
                     clean_args = {k: v for k, v in (args or {}).items() if v is not None}
-                    result = execute_search_tool(self.data, host_name, clean_args)
-                    return redact_host_grant_tokens_in_payload(result)
+                    return execute_search_tool(self.data, host_name, clean_args)
 
                 system_append = (
                     f"{SCENE_POLICY}\n\n"

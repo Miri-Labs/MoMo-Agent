@@ -1,6 +1,6 @@
 # MoMo Agent App Review 说明 / Review Notes
 
-更新日期：2026-12-14。适用于首次提交 App Store 正式审核（App ID `6845394740`，Bundle ID `com.xiyee.momoagent.ios`）。
+更新日期：2026-12-22。适用于首次提交 App Store 正式审核（App ID `6845394740`，Bundle ID `com.xiyee.momoagent.ios`）。
 
 ## 提交基础信息
 
@@ -45,10 +45,11 @@ All sensitive permissions are strictly optional, off by default, and requested o
 - Microphone & Background Audio (iPhone & Watch): Used strictly for user-initiated recording (Apple Watch or selected Bluetooth earphones) and voice input/voiceprint enrollment.
 - Camera: Used to scan the Mac pairing QR code and optionally take photos to attach to chat messages.
 - Local Network: Used for low-latency encrypted LAN sync between paired Apple Watch, iPhone, and Mac.
-- HealthKit (Optional): On iPhone, read-only sync of user-selected 7-day wellness metrics (sleep, workouts, Activity rings, steps, heart rate, HRV, SpO2, respiratory rate, environmental audio) to the user's own Mac for personal context. Never used for advertising, marketing, or data brokering. On Apple Watch, Call-Interruption Protection is OFF by default and strictly opt-in under Watch -> More -> Call-Interruption Protection, with clear in-app disclosure before explicitly requesting HealthKit authorization. Watch recording works standalone without enabling it, and any optional session is discarded on stop without writing workouts to Apple Health.
+- HealthKit (Optional, iPhone only): Read-only sync (`toShare: []`) of user-selected 7-day wellness metrics (sleep, workouts, Activity rings, steps, heart rate, HRV, SpO2, respiratory rate, environmental audio) to the user's own Mac for personal context. Never used for advertising, marketing, or data brokering. Apple Watch does NOT link or use HealthKit.
 - Calendar & Reminders (Optional): Read-only sync of schedule and incomplete reminders to the user's paired Mac; never modified by the iPhone app.
-- Location & Motion (Optional): Low-power visit and transit activity context synced strictly to the user's own Mac; can be disabled or cleared anytime in Settings.
-- Background Processing / Fetch / Remote Notifications: Used to deliver queued audio/context sync to the paired Mac and receive APNs notifications for completed agent replies and reminders.
+- Location & Motion (Optional): On iPhone, low-power visit and transit activity context synced strictly to the user's own Mac (can be disabled or cleared anytime in Settings). On Apple Watch, optional coarse low-power background location continuity (`Watch -> More -> Call-Interruption Protection`) is used without writing HealthKit workouts or storing Watch coordinates.
+- Background Processing / Fetch / Remote Notifications: Used to deliver queued audio/context sync to the paired Mac and receive APNs notifications for completed agent replies and reminders via `push.momoagent.im`.
+- Optional Diagnostics Upload: Users can manually tap "Upload Diagnostics" in Settings to upload a redacted technical diagnostics ZIP (zero chat text, transcripts, memories, or secrets) to `diag.momoagent.im` (auto-deleted after 14 days). Nothing is uploaded automatically.
 
 EXPORT COMPLIANCE
 MoMo Agent is publicly available open-source software using standard OS HTTPS/TLS and open-source private-network encryption (Tailscale/WireGuard/NaCl) exclusively for private device-to-device synchronization. ITSAppUsesNonExemptEncryption is set to false.
@@ -66,12 +67,13 @@ MoMo Agent 是一款面向 Apple Watch、iPhone 与 Apple Silicon Mac 的开源�
 
 > ⚠️ 以下两项在 TestFlight 公测审核时通常较宽松，但在 **App Store 正式审核** 时是高频重点检查项，请提前确认应对方案：
 
-### 1. Apple Watch `HKWorkoutSession` + `WKBackgroundModes: [workout-processing]`（Guideline 2.5.4 & 5.1.3）
-- **当前实现（已改为默认关闭 + 明确授权开关）**：
-  - `WatchRuntime.continuityProtectionEnabled` 默认 `false`，首次点击手表开始录音**不会**静默申请 HealthKit 权限或启动 `HKWorkoutSession`，普通录音完全仅靠标准音频后台模式运行。
-  - 用户需主动进入手表端「更多 → 通话防断保护」，在阅读完整说明（含不写入任何健身记录、结束自动丢弃、关闭仍可正常录音）后手动打开开关，才会明确触发 Apple Health 体能训练权限弹窗；用户拒绝或关闭开关时自动回退并停止会话。
-- **残留审核风险与应急预案**：
-  - 尽管已满足默认关闭、明确告知与按需授权，但因 Watch `Info.plist` 仍声明 `WKBackgroundModes: [workout-processing]`，若 App Store 正式审核仍以 2.5.4 要求移除 `workout-processing`，可在 1 天内移除该后台模式声明并保留 iPhone 端合法的只读健康上下文后直接复审。
+### 1. Apple Watch `UIBackgroundModes: [audio, location]` + `CLBackgroundActivitySession`（Guideline 2.5.4 & 5.1.5）
+- **当前实现（PR #348 已移除 Watch HealthKit / `HKWorkoutSession`）**：
+  - Watch 端已零 HealthKit 链接、零 `workout-processing`，不会污染 Apple 健身圆环或体能训练记录。
+  - 当前通过 `CLBackgroundActivitySession` + 3km 粗定位实现「通话防断保护」（不读取或保存手表坐标，手表端「更多 → 通话防断保护」可关闭，1 小时超时及低电量自动释放）。
+- **残留审核风险与应对策略**：
+  - 当前 `continuityEnabled` 默认为 `true` 且手表 `NSLocationWhenInUseUsageDescription` 直接描述为“用低功耗定位维持后台连续性”，App Store 正式审核易以 2.5.4 / 5.1.5 质疑定位未直接服务于位置功能。
+  - 提审前建议参考同类已过审产品做法（默认关闭 + 与用户主动开启的地点上下文功能联动，或在首发包中移除 Watch `location` 后台模式仅保留 `audio`）。
 
 ### 2. 伴侣型 App 的独立可用性与完整演示（Guideline 2.1 & 4.2）
 - **现状**：iPhone 端核心 AI 对话、今日专刊、转写与记忆依赖配对的 Mac 后端；未配对 Mac 时审核员只能体验引导页、手表/蓝牙录音、时间轴列表与设置。

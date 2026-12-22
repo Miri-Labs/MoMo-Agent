@@ -155,7 +155,8 @@ struct PhoneRootView: View {
                     uploader: runtime.uploader,
                     speechSettings: runtime.speechSettings, illustrations: runtime.lifeIllustrations, earphone: runtime.earphone,
                     updater: runtime.updater,
-                    onSpeakersChanged: { await runtime.didMutateSpeakers() })
+                    onSpeakersChanged: { await runtime.didMutateSpeakers() },
+                    onBeforePreviewPlayback: { await runtime.playback.stop(deactivateImmediately: true) })
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showingSettings = false } } }
             }
         }
@@ -279,6 +280,7 @@ private struct PhoneMemoryTabHost: View {
             RemoteMemoryView(
                 sync: sync,
                 taskStore: runtime.remoteAgent.store,
+                learnedPreferencesRefreshToken: runtime.remoteAgent.learnedPreferencesRefreshToken,
                 notebookTarget: $notebookTarget,
                 allowsAutoRefresh: { [weak agent = runtime.remoteAgent] in
                     agent?.connectionManager.state == .ready

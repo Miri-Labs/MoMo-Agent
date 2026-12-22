@@ -5,40 +5,99 @@ import MoMoRecording
 struct CaptureView: View {
     let runtime: WatchRuntime
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+    @AppStorage("momo.watch.faceModeEnabled") private var faceModeEnabled = false
+    @AppStorage("momo.watch.faceStyle") private var faceStyleRaw = WatchFaceStyle.companion.rawValue
     @ScaledMetric(relativeTo: .title2) private var scaledControlDiameter: CGFloat = 40
     @ScaledMetric(relativeTo: .caption) private var scaledStatusFontSize: CGFloat = 12
     @State private var presentedSheet: CaptureSheet?
+    @State private var faceControlsVisible = false
+    @State private var faceControlsRevealToken: UInt64 = 0
     @State private var diagnosticSessionID: UUID?
     @State private var busy = false
     @State private var actionFailure: String?
 
+    private var watchFaceStyle: WatchFaceStyle {
+        WatchFaceStyle(rawValue: faceStyleRaw) ?? .companion
+    }
+
+    /// Cover the entire active recording session (including brief interruptions/calls) so the watch
+    /// never flashes back to the bright recording screen in front of colleagues.
+    private var showingWatchFace: Bool {
+        faceModeEnabled && hasActiveSession
+    }
+
     var body: some View {
         NavigationStack {
-            GeometryReader { geometry in
-                let diameter = min(scaledControlDiameter, max(32, min((geometry.size.width - 28) / 2, geometry.size.height * 0.25)))
-                let markSize = min(82, max(64, geometry.size.width * 0.42))
-                captureContent(diameter: diameter, markSize: markSize)
-                    .padding(.bottom, 4)
-                    .frame(width: geometry.size.width, height: geometry.size.height)
+            Group {
+                if showingWatchFace {
+                    WatchFaceView(style: watchFaceStyle)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !isLuminanceReduced else { return }
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                faceControlsVisible.toggle()
+                            }
+                            if faceControlsVisible {
+                                faceControlsRevealToken &+= 1
+                            }
+                        }
+                        .accessibilityAction(named: "更多") {
+                            presentedSheet = .more
+                        }
+                        .task(id: faceControlsRevealToken) {
+                            guard faceControlsVisible else { return }
+                            try? await Task.sleep(for: .seconds(3.5))
+                            guard !Task.isCancelled else { return }
+                            withAnimation(.easeOut(duration: 0.3)) {
+                                faceControlsVisible = false
+                            }
+                        }
+                        .onChange(of: isLuminanceReduced) { _, reduced in
+                            if reduced { faceControlsVisible = false }
+                        }
+                } else {
+                    GeometryReader { geometry in
+                        let diameter = min(scaledControlDiameter, max(32, min((geometry.size.width - 28) / 2, geometry.size.height * 0.25)))
+                        let markSize = min(82, max(64, geometry.size.width * 0.42))
+                        captureContent(diameter: diameter, markSize: markSize)
+                            .padding(.bottom, 4)
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                    }
+                    .ignoresSafeArea(.container, edges: .horizontal)
+                }
             }
-            .ignoresSafeArea(.container, edges: .horizontal)
+            .toolbar(showingWatchFace && (!faceControlsVisible || isLuminanceReduced) ? .hidden : .visible, for: .navigationBar)
             .toolbar {
-                // Reserve the leading slot so watchOS centers its own system clock.
-                ToolbarItem(placement: .topBarLeading) {
-                    Color.clear
-                        .frame(width: 1, height: 1)
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
+                // Reserve the leading slot in standard capture view so watchOS centers its system clock.
+                if !showingWatchFace {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Color.clear
+                            .frame(width: 1, height: 1)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { presentedSheet = .more } label: { Image(systemName: "ellipsis") }
-                        .tint(MoMoPalette.surface)
-                        .foregroundStyle(MoMoPalette.ink)
-                        .accessibilityLabel("更多")
-                        .accessibilityIdentifier("capture.more")
+                if !showingWatchFace || (faceControlsVisible && !isLuminanceReduced) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { presentedSheet = .more } label: { Image(systemName: "ellipsis") }
+                            .tint(MoMoPalette.surface)
+                            .foregroundStyle(MoMoPalette.ink)
+                            .accessibilityLabel("更多")
+                            .accessibilityIdentifier("capture.more")
+                    }
                 }
             }
-            .onChange(of: presentedSheet) { runtime.captureMeter.setPresented(presentedSheet == nil) }
+            .onAppear {
+                runtime.captureMeter.setPresented(presentedSheet == nil && !showingWatchFace)
+            }
+            .onChange(of: presentedSheet) {
+                runtime.captureMeter.setPresented(presentedSheet == nil && !showingWatchFace)
+            }
+            .onChange(of: showingWatchFace) {
+                runtime.captureMeter.setPresented(presentedSheet == nil && !showingWatchFace)
+            }
             .sheet(item: $presentedSheet) { sheet in
                 switch sheet {
                 case .details: details
@@ -193,30 +252,53 @@ struct CaptureView: View {
                             .foregroundStyle(.orange)
                             .accessibilityIdentifier("capture.showFailure")
                     }
-                    Button("录音信息") { presentedSheet = .details }
-                        .accessibilityIdentifier("capture.info")
-                    NavigationLink {
-                        WatchContinuitySettingsView(runtime: runtime)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("通话防断保护")
-                            Text(runtime.continuityProtectionEnabled ? "已开启" : "未开启")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    if hasActiveSession {
+                        Button {
+                            faceModeEnabled.toggle()
+                            if faceModeEnabled {
+                                faceControlsVisible = true
+                                faceControlsRevealToken &+= 1
+                            }
+                            presentedSheet = nil
+                        } label: {
+                            HStack {
+                                Label(
+                                    faceModeEnabled ? String(localized: "切换普通模式") : String(localized: "切换表盘模式"),
+                                    systemImage: faceModeEnabled ? "waveform" : "clock"
+                                )
+                                Spacer(minLength: 4)
+                            }
+                        }
+                        .accessibilityIdentifier("capture.more.toggleFaceMode")
+                        if faceModeEnabled {
+                            faceStyleRow
+                        }
+                        if canStopRecording {
+                            stopRecordingButton(identifier: "capture.more.stop")
                         }
                     }
-                    .accessibilityIdentifier("capture.continuitySettings")
-                    Button("采集诊断") {
-                        guard let session = runtime.sessionID ?? runtime.diagnostic?.sessionID else { return }
-                        diagnosticSessionID = session
-                        presentedSheet = .diagnostics
+                    Button("录音信息") { presentedSheet = .details }
+                        .accessibilityIdentifier("capture.info")
+                    if !hasActiveSession {
+                        Toggle(isOn: $faceModeEnabled) {
+                            Label("表盘模式", systemImage: "clock")
+                        }
+                        .accessibilityIdentifier("capture.more.toggleFaceMode")
+                        if faceModeEnabled {
+                            faceStyleRow
+                        }
                     }
-                    .disabled(runtime.sessionID == nil && runtime.diagnostic == nil)
-                    .accessibilityIdentifier("capture.diagnostics")
-                }
-                if canStopRecording {
-                    Section {
-                        stopRecordingButton(identifier: "capture.more.stop")
+                    if runtime.sessionID != nil || runtime.diagnostic != nil {
+                        Button("采集诊断") {
+                            guard let session = runtime.sessionID ?? runtime.diagnostic?.sessionID else { return }
+                            diagnosticSessionID = session
+                            presentedSheet = .diagnostics
+                        }
+                        .accessibilityIdentifier("capture.diagnostics")
+                    }
+                } footer: {
+                    if showingWatchFace {
+                        Text(String(localized: "表盘模式下轻点屏幕可唤出右上角菜单。"))
                     }
                 }
                 Section {
@@ -237,6 +319,20 @@ struct CaptureView: View {
         }
         .tint(MoMoPalette.surface)
         .foregroundStyle(MoMoPalette.ink)
+    }
+
+    private var faceStyleRow: some View {
+        Button {
+            faceStyleRaw = watchFaceStyle.next.rawValue
+        } label: {
+            HStack {
+                Text("表盘样式")
+                Spacer(minLength: 8)
+                Text(watchFaceStyle.displayName)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("capture.more.faceStyle")
     }
 
     private func stopRecordingButton(identifier: String) -> some View {
@@ -329,6 +425,17 @@ struct CaptureView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                             .accessibilityIdentifier("capture.automaticSync")
                     }
+                    Divider()
+                    Toggle("通话防断保护", isOn: Binding(
+                        get: { runtime.continuityEnabled },
+                        set: { enabled in Task { await runtime.setContinuityEnabled(enabled) } }
+                    ))
+                    .tint(.green)
+                    .accessibilityIdentifier("capture.continuityToggle")
+                    Text("使用低功耗定位维持通话等中断后的自动续录，不写入体能训练或健身圆环。若希望录音时始终停留在系统表盘，可在手表「设置 → 通用 → 返回表盘 → MoMo Agent」关闭「返回 App」，不会中断后台录音。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("capture.returnToClockGuidance")
                 }.padding()
             }
             .navigationTitle("录音信息")
@@ -345,19 +452,26 @@ struct CaptureView: View {
     }
 
     private var continuityStatusLabel: String {
-        guard runtime.continuityProtectionEnabled else {
+        guard runtime.continuityEnabled else {
+            return String(localized: "通话防断保护：已关闭")
+        }
+        switch runtime.continuityStatus {
+        case .active:
+            return String(localized: "通话防断保护：已开启")
+        case .awaitingPermission:
+            return String(localized: "通话防断保护：等待定位授权")
+        case .unavailable:
+            return String(localized: "通话防断保护：未开启（需手表定位权限）")
+        case .inactive:
             return String(localized: "通话防断保护：未开启")
         }
-        return runtime.continuityActive
-            ? String(localized: "通话防断保护：已开启")
-            : String(localized: "通话防断保护：未生效")
     }
 
     private var continuityStatusColor: Color {
-        if runtime.continuityProtectionEnabled && !runtime.continuityActive {
-            return .orange
+        if !runtime.continuityEnabled || runtime.continuityStatus == .active {
+            return .secondary
         }
-        return .secondary
+        return .orange
     }
 
     private func diagnosticLabel(_ code: CaptureDiagnosticCode) -> String {
@@ -403,48 +517,6 @@ struct CaptureView: View {
     private enum CaptureSheet: String, Identifiable {
         case details, more, diagnostics
         var id: String { rawValue }
-    }
-}
-
-private struct WatchContinuitySettingsView: View {
-    let runtime: WatchRuntime
-
-    var body: some View {
-        List {
-            Section {
-                Toggle("通话防断保护", isOn: Binding(
-                    get: { runtime.continuityProtectionEnabled },
-                    set: { enabled in
-                        Task { await runtime.setContinuityProtectionEnabled(enabled) }
-                    }
-                ))
-                .disabled(runtime.continuityBusy || (!runtime.continuityAvailable && !runtime.continuityProtectionEnabled))
-                .accessibilityIdentifier("capture.continuity.toggle")
-                if runtime.continuityBusy {
-                    HStack {
-                        ProgressView()
-                        Text("正在请求授权…")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if let notice = runtime.continuityNotice {
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
-                        .accessibilityIdentifier("capture.continuity.notice")
-                }
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("默认关闭。开启前会明确申请 Apple「健康」体能训练会话授权，用于在来电等系统中断时尽量保持后台录音不断开。")
-                    Text("会话仅在录音期间运行，结束时自动丢弃，不会向「健康」写入体能训练或健康记录。关闭时仍可正常录音。")
-                }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            }
-        }
-        .navigationTitle("通话防断保护")
-        .containerBackground(MoMoPalette.canvas, for: .navigation)
     }
 }
 
@@ -559,19 +631,20 @@ struct CaptureDots: View {
     let meter: CaptureMeter
     let isRecording: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var visible = false
 
     var body: some View {
-        let animating = visible && isRecording && scenePhase == .active && !reduceMotion
+        let animating = visible && isRecording && scenePhase == .active && !isLuminanceReduced && !reduceMotion
             && meter.history.contains { $0 > 0.02 }
         // Keep the same clock when energy changes; pause it while covered or inactive.
         TimelineView(.animation(minimumInterval: 1 / 20, paused: !animating)) { _ in
             CaptureDotsFrame(history: !isRecording ? [] : animating
                 ? meter.displayHistory(at: ProcessInfo.processInfo.systemUptime) : meter.history)
         }
-        .onAppear { visible = true; meter.setPresented(true) }
-        .onDisappear { visible = false; meter.setPresented(false) }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
     }
 }
 

@@ -1,6 +1,6 @@
 # MoMo Agent Privacy Policy
 
-- Effective Date: December 14, 2026
+- Effective Date: December 22, 2026
 - Platforms: iPhone, Apple Watch & macOS
 - Maintainer: Miri Labs (Open-source repository: `https://github.com/Miri-Labs/MoMo-Agent`)
 - Privacy & Support Email: `2995571554@qq.com`
@@ -22,11 +22,11 @@ All Apple platform permissions are optional and processed locally across your ow
 
 - **Microphone & Audio Recordings**: Captured only when you start recording on Apple Watch, Bluetooth earphones, or iPhone, or use voice input / voiceprint enrollment. Audio is synced solely to your own paired iPhone and Mac for local transcription and playback.
 - **Camera & Photo Library**: Accessed only when you scan your Mac pairing QR code, capture a photo, or select images to attach to a chat message.
-- **Apple Health (HealthKit, Optional)**: When enabled by you, reads recent sleep, workouts, Activity rings, steps, heart rate, HRV, blood oxygen, respiratory rate, and environmental audio levels. On Apple Watch, Call-Interruption Protection is off by default and only activates if you explicitly enable and authorize it under Watch → More → Call-Interruption Protection to maintain a background health session during continuous recording (discarded when stopped; no workout or health samples are written to Apple Health). Health data syncs only to your paired Mac and is never used for advertising, marketing, or data brokering, nor shared with third-party data brokers.
+- **Apple Health (HealthKit, Optional, iPhone only)**: When enabled by you, reads recent sleep, workouts, Activity rings, steps, heart rate, HRV, blood oxygen, respiratory rate, and environmental audio levels in read-only mode (`toShare: []`) and syncs them only to your paired Mac; MoMo Agent never writes or modifies Health records, and Apple Watch does not access or link HealthKit. Health data is never used for advertising, marketing, or data brokering, nor shared with third-party data brokers.
 - **Calendar, Reminders & Alarms (Optional)**: When authorized, reads calendar events and incomplete reminders (read-only on iPhone) and syncs them to your paired Mac, or manages alarms/schedule items at your request.
-- **Location & Motion Activity (Optional)**: When enabled, records low-power visit locations and motion states (walking, running, cycling, automotive) and syncs them only to your paired Mac. You can disable or clear these records at any time.
-- **Local Network, Private Sync & Push Notifications**: Your iPhone and Mac communicate directly over LAN, embedded Tailscale, or end-to-end encrypted relay between your own devices. Apple Push Notification service (APNs) tokens are used solely to deliver replies and reminders to your device.
-- **Privacy-Safe Technical Diagnostics**: The app may store lightweight technical timing diagnostics (containing zero message text or audio content) locally and sync them only to your own paired Mac to diagnose UI/keyboard latency. Optional Apple crash reports are controlled by your iOS system settings.
+- **Location & Motion Activity (Optional)**: On iPhone, when enabled, records low-power visit locations and motion states (walking, running, cycling, automotive) and syncs them only to your paired Mac; you can disable or clear these records at any time. On Apple Watch, optional coarse low-power background location continuity (`Watch → More → Call-Interruption Protection`) may be used during recording without reading or storing Watch coordinates or writing workouts/Activity rings.
+- **Local Network, Private Sync & Push Notifications**: Your iPhone and Mac communicate directly over LAN, embedded Tailscale, or end-to-end encrypted relay between your own devices. Apple Push Notification service (APNs) tokens routed through `push.momoagent.im` are used solely to deliver fixed-copy replies and reminders without message content (delivery deduplication records expire after 7 days).
+- **Privacy-Safe Technical Diagnostics & Optional Upload**: The app stores lightweight technical diagnostics (containing zero message text, transcripts, memories, or secrets) locally and syncs them to your paired Mac. Only when you explicitly tap "Upload Diagnostics" in Settings does it upload a redacted diagnostics ZIP to `diag.momoagent.im` to help troubleshoot issues; uploaded bundles are automatically deleted after 14 days. Optional Apple crash reports are controlled by your iOS system settings.
 
 ## 3. User-Selected AI Model Providers & Connectors
 

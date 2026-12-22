@@ -82,11 +82,9 @@ final class WatchRuntime {
     private(set) var pendingReceiver: ReceiverIdentity?
     private(set) var inputLevel: Float = 0
     private(set) var diagnostic: CaptureDiagnostic?
-    private(set) var continuityProtectionEnabled: Bool
-    private(set) var continuityActive = false
-    private(set) var continuityBusy = false
-    private(set) var continuityNotice: String?
-    var continuityAvailable: Bool { continuitySession.isAvailable }
+    private(set) var continuityStatus: WatchContinuityStatus = .inactive
+    var continuityActive: Bool { continuityStatus == .active }
+    private(set) var continuityEnabled = true
     var elapsedSeconds: Double { completedSeconds + (epochID == nil ? 0 : Double(observedFrames) / 16_000) }
     private var observedFrames: Int64 {
         max(captureState.capturedFrames, progressDelivery?.latest?.frames ?? 0)
@@ -107,8 +105,13 @@ final class WatchRuntime {
     @ObservationIgnored private var engine = AudioCaptureEngine()
     @ObservationIgnored private let audioSession: WatchAudioSession
     @ObservationIgnored private let continuitySession: any WatchContinuityManaging
-    @ObservationIgnored private let defaults: UserDefaults
-    private static let continuityProtectionDefaultsKey = "momo.watch.continuityProtectionEnabled"
+    @ObservationIgnored private let usesInjectedContinuitySession: Bool
+    @ObservationIgnored private let interruptionHoldTimeout: Duration
+    @ObservationIgnored private let isBatteryLowForContinuity: @MainActor () -> Bool
+    @ObservationIgnored nonisolated(unsafe) private var interruptionHoldTask: Task<Void, Never>?
+    @ObservationIgnored private var interruptionHoldTaskID: UUID?
+    @ObservationIgnored private var interruptionHoldDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var interruptionHoldExpired = false
     @ObservationIgnored private var startup: Task<Void, any Error>?
     @ObservationIgnored private var startupGeneration: UInt64?
     @ObservationIgnored private let diagnosticRunID = UUID()
@@ -226,40 +229,60 @@ final class WatchRuntime {
     #endif
 
     private var shouldUseContinuitySession: Bool {
-        guard continuityProtectionEnabled else { return false }
+        guard continuityEnabled else { return false }
         #if DEBUG && targetEnvironment(simulator)
-        return !simulatorTestCapture
+        return usesInjectedContinuitySession || !simulatorTestCapture
         #else
         return true
         #endif
     }
 
+    private var shouldActivateContinuitySession: Bool {
+        shouldUseContinuitySession && !isBatteryLowForContinuity()
+    }
+
+    private var isInterruptedHoldEligible: Bool {
+        !requiresStartTap && captureState.intent == .recording
+            && captureState.activity == .interrupted && !interruptionHoldExpired
+    }
+
+    private var shouldEnforceLowBatteryContinuityCutoff: Bool {
+        !presentationActive && (shouldUseContinuitySession || continuityActive) && isBatteryLowForContinuity()
+    }
+
     init(store: RecordingStore, encoderDirectory: URL, sourceDeviceID: UUID, sourceBuild: String,
          controls: ControlInbox, transport: WatchConnectivityTransport, capacityReader: CaptureCapacityReader = .live,
          audioSession: WatchAudioSession = WatchAudioSession(),
-         continuitySession: any WatchContinuityManaging = WatchContinuitySession(),
-         defaults: UserDefaults = .standard,
+         continuitySession: (any WatchContinuityManaging)? = nil,
+         interruptionHoldTimeout: Duration = .seconds(3_600),
+         isBatteryLowForContinuity: (@MainActor () -> Bool)? = nil,
          archiveRecovery: @escaping @Sendable (RecordingStore) async throws -> RecordingRecoveryReport = { try await $0.recover() },
          recoverySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
          foregroundMaintenance: (@Sendable () -> Bool)? = nil) {
         self.store = store; self.encoderDirectory = encoderDirectory; self.sourceDeviceID = sourceDeviceID
         self.sourceBuild = sourceBuild; self.controls = controls; self.transport = transport
         self.capacityReader = capacityReader
-        self.defaults = defaults
-        self.continuityProtectionEnabled = defaults.bool(forKey: Self.continuityProtectionDefaultsKey)
         energyLog = CaptureEnergyLog(url: encoderDirectory.deletingLastPathComponent().appendingPathComponent("energy-diagnostic.json"))
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
         self.audioSession = audioSession
-        self.continuitySession = continuitySession
+        self.usesInjectedContinuitySession = continuitySession != nil
+        self.continuitySession = continuitySession ?? WatchContinuitySession()
+        self.interruptionHoldTimeout = interruptionHoldTimeout
+        self.isBatteryLowForContinuity = isBatteryLowForContinuity ?? {
+            let device = WKInterfaceDevice.current()
+            return device.batteryState == .unplugged && device.batteryLevel >= 0 && device.batteryLevel <= 0.10
+        }
         self.statusPublisher = { snapshot in _ = try transport.updateStatus(snapshot) }
         self.archiveRecovery = archiveRecovery
         self.recoverySleep = recoverySleep
         self.foregroundMaintenance = foregroundMaintenance
+        self.continuityEnabled = Self.loadContinuityEnabled(at: Self.continuityPreferencesURL(for: encoderDirectory))
+        self.continuityStatus = self.continuitySession.status
         captureMeter.setVisible(false)
         audioSession.onEvent = { [weak self] event in await self?.handleAudioEvent(event) }
-        continuitySession.onUpdate = { [weak self] in
+        self.continuitySession.onUpdate = { [weak self] in
             guard let self else { return }
-            self.continuityActive = self.continuitySession.isActive
+            self.continuityStatus = self.continuitySession.status
         }
         let names: [Notification.Name] = [
             Notification.Name("WKInterfaceDeviceBatteryStateDidChangeNotification"),
@@ -268,7 +291,11 @@ final class WatchRuntime {
         powerObservationTasks = names.map { name in
             Task { @MainActor [weak self] in
                 for await _ in NotificationCenter.default.notifications(named: name) {
-                    guard let self, self.captureReady, self.linkActivated, self.transport.isReachable, !self.connectivityGrant else { continue }
+                    guard let self else { continue }
+                    if self.isInterruptedHoldEligible, self.shouldEnforceLowBatteryContinuityCutoff {
+                        await self.expireInterruptionHold(lowBattery: true)
+                    }
+                    guard self.captureReady, self.linkActivated, self.transport.isReachable, !self.connectivityGrant else { continue }
                     self.statusDirty = true
                     self.requestStatusPublication()
                 }
@@ -279,6 +306,7 @@ final class WatchRuntime {
     deinit {
         for task in powerObservationTasks { task.cancel() }
         foregroundMaintenanceTask?.cancel()
+        interruptionHoldTask?.cancel()
     }
 
     func bootstrap() async {
@@ -395,8 +423,14 @@ final class WatchRuntime {
         controlCursors.removeAll()
         resetAutomaticRecovery()
         statusDirty = true
-        if captureReady, !requiresStartTap, captureState.intent == .recording, shouldUseContinuitySession {
-            await continuitySession.ensureActive()
+        if captureReady, !requiresStartTap, captureState.intent == .recording {
+            interruptionHoldExpired = false
+            cancelInterruptionHoldTimeout()
+            if shouldActivateContinuitySession {
+                await continuitySession.ensureActive()
+            } else if continuityActive {
+                await continuitySession.stop()
+            }
         }
         let gateInterrupted = audioInterruptionActive || audioSession.microphoneGate.interruptionActive
         if captureReady, !requiresStartTap, captureState.intent == .recording,
@@ -407,7 +441,7 @@ final class WatchRuntime {
             if finalizing || startupFailureCleanup || startup != nil || worker != nil {
                 deferredInterruptionResume = captureState.generation
             } else if captureState.activity == .interrupted {
-                await recoverCapture(generation: captureState.generation, recoverInterruptedSession: gateInterrupted)
+                await recoverCapture(generation: captureState.generation, recoverInterruptedSession: gateInterrupted, preferImmediate: true)
             }
         }
         await resumeSynchronization()
@@ -706,16 +740,136 @@ final class WatchRuntime {
         saveAcknowledgedArchiveIssues(loadAcknowledgedArchiveIssues().union(issues))
     }
 
+    private func writeProtectedJSON(_ data: Data, to url: URL, label: String) {
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #if os(iOS) || os(watchOS)
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+            #endif
+        } catch {
+            logger.warning("Failed to persist \(label, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func saveAcknowledgedArchiveIssues(_ issues: Set<String>) {
         let sorted = Array(issues).sorted()
         guard let data = try? JSONEncoder().encode(sorted) else { return }
-        try? data.write(to: acknowledgedArchiveIssuesURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #if os(iOS) || os(watchOS)
-        try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: acknowledgedArchiveIssuesURL.path
-        )
-        #endif
+        writeProtectedJSON(data, to: acknowledgedArchiveIssuesURL, label: "acknowledged-archive-issues")
+    }
+
+    private static func continuityPreferencesURL(for encoderDirectory: URL) -> URL {
+        encoderDirectory.deletingLastPathComponent().appendingPathComponent("continuity-preferences.json")
+    }
+
+    private struct ContinuityPreferences: Codable {
+        let enabled: Bool
+    }
+
+    private static func loadContinuityEnabled(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              data.count <= 4_096,
+              let decoded = try? JSONDecoder().decode(ContinuityPreferences.self, from: data) else {
+            return true
+        }
+        return decoded.enabled
+    }
+
+    private func saveContinuityEnabled(_ enabled: Bool) {
+        guard let data = try? JSONEncoder().encode(ContinuityPreferences(enabled: enabled)) else { return }
+        writeProtectedJSON(data, to: Self.continuityPreferencesURL(for: encoderDirectory), label: "continuity-preferences")
+    }
+
+    func setContinuityEnabled(_ enabled: Bool) async {
+        guard continuityEnabled != enabled else { return }
+        continuityEnabled = enabled
+        saveContinuityEnabled(enabled)
+        if !enabled {
+            cancelInterruptionHoldTimeout()
+            await continuitySession.stop()
+            return
+        }
+        guard captureReady, !requiresStartTap, captureState.intent == .recording else { return }
+        if captureState.activity == .interrupted {
+            guard !interruptionHoldExpired else { return }
+            if shouldEnforceLowBatteryContinuityCutoff {
+                await expireInterruptionHold(lowBattery: true)
+                return
+            }
+            if shouldActivateContinuitySession {
+                await continuitySession.ensureActive()
+            }
+            await armInterruptionHoldIfNeeded()
+        } else if (captureState.activity == .recording || captureState.activity == .starting),
+                  shouldActivateContinuitySession {
+            await continuitySession.ensureActive()
+        }
+    }
+
+    private func cancelInterruptionHoldTimeout() {
+        interruptionHoldTask?.cancel()
+        interruptionHoldTask = nil
+        interruptionHoldTaskID = nil
+        interruptionHoldDeadline = nil
+    }
+
+    private func armInterruptionHoldIfNeeded() async {
+        guard isInterruptedHoldEligible else { return }
+        if shouldEnforceLowBatteryContinuityCutoff {
+            await expireInterruptionHold(lowBattery: true)
+            return
+        }
+        if interruptionHoldDeadline == nil {
+            interruptionHoldDeadline = ContinuousClock.now + interruptionHoldTimeout
+        }
+        guard interruptionHoldTask == nil, let deadline = interruptionHoldDeadline else { return }
+        let taskID = UUID()
+        interruptionHoldTaskID = taskID
+        interruptionHoldTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.interruptionHoldTaskID == taskID {
+                    self.interruptionHoldTask = nil
+                    self.interruptionHoldTaskID = nil
+                }
+            }
+            while !Task.isCancelled {
+                guard let self, self.interruptionHoldTaskID == taskID, self.isInterruptedHoldEligible else { return }
+                if self.shouldEnforceLowBatteryContinuityCutoff {
+                    await self.expireInterruptionHold(lowBattery: true, fromTaskID: taskID)
+                    return
+                }
+                let now = ContinuousClock.now
+                if now >= deadline {
+                    await self.expireInterruptionHold(lowBattery: false, fromTaskID: taskID)
+                    return
+                }
+                let remaining = now.duration(to: deadline)
+                let slice = remaining < .seconds(60) ? remaining : .seconds(60)
+                do { try await Task.sleep(for: slice) }
+                catch { return }
+            }
+        }
+    }
+
+    private func expireInterruptionHold(lowBattery: Bool, fromTaskID: UUID? = nil) async {
+        guard isInterruptedHoldEligible else { return }
+        interruptionHoldExpired = true
+        let taskToCancel = (fromTaskID == nil || interruptionHoldTaskID != fromTaskID) ? interruptionHoldTask : nil
+        interruptionHoldTask = nil
+        interruptionHoldTaskID = nil
+        interruptionHoldDeadline = nil
+        taskToCancel?.cancel()
+        captureRecovery.cancel()
+        deferredInterruptionResume = nil
+        await continuitySession.stop()
+        failure = lowBattery
+            ? String(localized: "手表电量较低，已暂停后台续录等待。打开 MoMo Agent 可继续录音。")
+            : String(localized: "录音中断已超过 1 小时，已停止后台等待。打开 MoMo Agent 可继续录音。")
+        requestStatusPublication(force: true)
+        publishWidgetStatus()
     }
 
     private func refreshSyncFailure() {
@@ -731,34 +885,35 @@ final class WatchRuntime {
         if sessionID != nil, captureState.intent != .stopped { try await resume(); return }
         sessionID = UUID(); completedSeconds = 0; sealedSeconds = 0
         captureMeter.reset()
-        captureRecovery.cancel(resetBudget: true)
-        audioInterruptionActive = false
-        requiresStartTap = false
-        if shouldUseContinuitySession { await continuitySession.ensureActive() }
-        do {
-            try await launchEpoch()
-        } catch {
-            if captureState.intent != .recording || captureState.activity == .failed {
-                await continuitySession.stop()
-            }
-            throw error
-        }
+        try await launchActiveCapture(resuming: false)
     }
 
     func resume() async throws {
         guard captureReady, startup == nil, worker == nil, !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
         guard sessionID != nil, captureState.intent != .stopped else { throw WatchRuntimeError.noActiveSession }
+        try await launchActiveCapture(resuming: true)
+    }
+
+    private func launchActiveCapture(resuming: Bool) async throws {
         captureRecovery.cancel(resetBudget: true)
+        interruptionHoldExpired = false
+        cancelInterruptionHoldTimeout()
         audioInterruptionActive = false
         requiresStartTap = false
-        if shouldUseContinuitySession { await continuitySession.ensureActive() }
         do {
-            try await launchEpoch(resuming: true)
+            try await launchEpoch(resuming: resuming)
         } catch {
             if captureState.intent != .recording || captureState.activity == .failed {
+                cancelInterruptionHoldTimeout()
                 await continuitySession.stop()
             }
             throw error
+        }
+        // Start location continuity AFTER launchEpoch succeeds so microphone and location
+        // permission alerts never collide on first launch, and failed starts never prompt.
+        if shouldActivateContinuitySession, captureState.intent == .recording,
+           (captureState.activity == .recording || captureState.activity == .starting) {
+            await continuitySession.ensureActive()
         }
     }
 
@@ -767,6 +922,8 @@ final class WatchRuntime {
         let event = makeDiagnostic(.stopped, trigger: .user)
         captureState.stop()
         captureRecovery.cancel()
+        interruptionHoldExpired = false
+        cancelInterruptionHoldTimeout()
         requiresStartTap = true
         deferredInterruptionResume = nil
         inputLevel = 0
@@ -776,48 +933,6 @@ final class WatchRuntime {
         do { if !finalizing { try await finishEpoch(reason: .stopped) } } catch { if firstError == nil { firstError = error } }
         await continuitySession.stop()
         if let firstError { throw firstError }
-    }
-
-    func setContinuityProtectionEnabled(_ enabled: Bool) async {
-        guard !continuityBusy else { return }
-        continuityBusy = true
-        continuityNotice = nil
-        defer { continuityBusy = false }
-
-        guard enabled else {
-            continuityProtectionEnabled = false
-            defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
-            await continuitySession.stop()
-            return
-        }
-
-        do {
-            let status = try await continuitySession.requestAuthorization()
-            switch status {
-            case .authorized:
-                continuityProtectionEnabled = true
-                defaults.set(true, forKey: Self.continuityProtectionDefaultsKey)
-                if captureReady, !requiresStartTap, captureState.intent == .recording, shouldUseContinuitySession {
-                    await continuitySession.ensureActive()
-                }
-            case .denied:
-                continuityProtectionEnabled = false
-                defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
-                await continuitySession.stop()
-                continuityNotice = String(localized: "未获得「健康」体能训练权限。如需开启，请在手表「设置 → 健康 → MoMo Agent」中允许后重试。")
-            case .unavailable:
-                continuityProtectionEnabled = false
-                defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
-                continuityNotice = String(localized: "此设备不支持「健康」会话保护，仍可正常录音。")
-            }
-        } catch is CancellationError {
-            return
-        } catch {
-            continuityProtectionEnabled = false
-            defaults.set(false, forKey: Self.continuityProtectionDefaultsKey)
-            await continuitySession.stop()
-            continuityNotice = String(localized: "未能请求「健康」权限，请稍后重试。")
-        }
     }
 
     func confirmReceiverChange() async throws {
@@ -1064,9 +1179,15 @@ final class WatchRuntime {
                 do { try await saveDiagnostic(event) } catch { firstError = error }
                 do { try await finishEpoch(reason: .interrupted, allowInputRouteChange: true) }
                 catch { if firstError == nil { firstError = error } }
-                if let firstError { failure = String(localized: "录音中断清理失败：\(firstError.localizedDescription)"); throw firstError }
+                if let firstError {
+                    cancelInterruptionHoldTimeout()
+                    await continuitySession.stop()
+                    failure = String(localized: "录音中断清理失败：\(firstError.localizedDescription)")
+                    throw firstError
+                }
                 if ownsFailedAttempt { startupFailureCleanup = false }
-                if deferredInterruptionResume == captureState.generation {
+                await armInterruptionHoldIfNeeded()
+                if !interruptionHoldExpired, deferredInterruptionResume == captureState.generation {
                     deferredInterruptionResume = nil
                     await recoverCapture(generation: captureState.generation,
                                          recoverInterruptedSession: audioSession.microphoneGate.interruptionActive,
@@ -1100,6 +1221,8 @@ final class WatchRuntime {
         let delta = progress.frames - captureState.capturedFrames
         if captureState.receivedSamples(frames: delta, uptime: progress.uptime, generation: generation) {
             if previousActivity == .starting {
+                interruptionHoldExpired = false
+                cancelInterruptionHoldTimeout()
                 do {
                     try await remember(.firstSamples, trigger: .engine)
                     if resumingGeneration == generation {
@@ -1196,6 +1319,8 @@ final class WatchRuntime {
         if keepAudioSessionActive {
             audioSession.microphoneGate.deactivate()
         } else {
+            interruptionHoldExpired = false
+            cancelInterruptionHoldTimeout()
             await continuitySession.stop()
             do { try await audioSession.deactivate() }
             catch {
@@ -1257,8 +1382,28 @@ final class WatchRuntime {
             error = AudioCaptureError.notRunning
         }
         captureState.fail()
+        interruptionHoldExpired = false
+        cancelInterruptionHoldTimeout()
+        await continuitySession.stop()
         do { try await finishAfterFailure(error, starting: false) }
-        catch { failure = String(localized: "录音已停止：\(error.localizedDescription)"); return }
+        catch {
+            cancelInterruptionHoldTimeout()
+            await continuitySession.stop()
+            failure = String(localized: "录音已停止：\(error.localizedDescription)")
+            return
+        }
+        if deferredInterruptionResume == captureState.generation, !requiresStartTap,
+           captureState.intent == .recording, captureState.activity == .interrupted {
+            deferredInterruptionResume = nil
+            await recoverCapture(generation: captureState.generation,
+                                 recoverInterruptedSession: audioSession.microphoneGate.interruptionActive,
+                                 preferImmediate: true)
+            return
+        }
+        if captureState.activity != .recording {
+            cancelInterruptionHoldTimeout()
+            await continuitySession.stop()
+        }
         failure = String(localized: "录音已停止：\(error.localizedDescription)")
     }
 
@@ -1296,9 +1441,12 @@ final class WatchRuntime {
             guard !requiresStartTap, captureState.intent == .recording, captureState.activity == .interrupted else { return }
             // The tap can begin finalization before this ordered notification reaches MainActor.
             // Keep the request even while diagnostic persistence is suspended before finalizing=true.
-            deferredInterruptionResume = captureState.generation
+            if !interruptionHoldExpired {
+                deferredInterruptionResume = captureState.generation
+            }
             do { try await remember(.systemInterruption, trigger: .audioSession, shouldResume: shouldResume) }
             catch { failure = String(localized: "采集诊断未保存：\(error.localizedDescription)"); return }
+            guard !interruptionHoldExpired else { return }
             // shouldResume is a playback hint, not the user's continuous-recording intent.
             // Only an ended interruption may get here; setActive still owns admission.
             if finalizing || startupFailureCleanup || startup != nil || worker != nil { return }
@@ -1350,35 +1498,50 @@ final class WatchRuntime {
             catch { if firstError == nil { firstError = error } }
             if let firstError { throw firstError }
             if replaceEngine { engine = AudioCaptureEngine() }
+            if code == .encoderStalled {
+                cancelInterruptionHoldTimeout()
+                await continuitySession.stop()
+            } else {
+                await armInterruptionHoldIfNeeded()
+            }
             let deferred = deferredInterruptionResume == generation
             deferredInterruptionResume = nil
-            if (recover || deferred), !audioInterruptionActive {
+            if !interruptionHoldExpired, (recover || deferred), !audioInterruptionActive {
                 await recoverCapture(generation: generation,
                                      recoverInterruptedSession: deferred && audioSession.microphoneGate.interruptionActive,
                                      preferImmediate: deferred)
-            } else if !audioInterruptionActive {
+            } else if !interruptionHoldExpired, !audioInterruptionActive {
                 failure = code == .encoderStalled ? String(localized: "录音处理未能继续，已保留封口原音。请重试录音。") : String(localized: "录音已中断，请继续录音。")
             }
         } catch {
             deferredInterruptionResume = nil
+            cancelInterruptionHoldTimeout()
+            await continuitySession.stop()
             failure = String(localized: "录音中断：\(error.localizedDescription)")
         }
     }
 
     private func recoverCapture(generation: UInt64, recoverInterruptedSession: Bool = false,
                                 preferImmediate: Bool = false) async {
-        guard !requiresStartTap, captureState.generation == generation, captureState.intent == .recording,
-              captureState.activity == .interrupted,
+        guard isInterruptedHoldEligible, captureState.generation == generation,
               !audioInterruptionActive, (recoverInterruptedSession || !audioSession.microphoneGate.interruptionActive),
               !finalizing, !startupFailureCleanup, startup == nil, worker == nil else { return }
+        if shouldEnforceLowBatteryContinuityCutoff {
+            await expireInterruptionHold(lowBattery: true)
+            return
+        }
         await captureRecovery.request(preferImmediate: preferImmediate) { [weak self] in
-            guard let self, !self.requiresStartTap, self.captureState.generation == generation,
-                  self.captureState.intent == .recording, self.captureState.activity == .interrupted,
+            guard let self, self.isInterruptedHoldEligible,
+                  self.captureState.generation == generation,
                   !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
                   !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
-            if self.shouldUseContinuitySession { await self.continuitySession.ensureActive() }
-            guard !self.requiresStartTap, self.captureState.generation == generation,
-                  self.captureState.intent == .recording, self.captureState.activity == .interrupted,
+            if self.shouldEnforceLowBatteryContinuityCutoff {
+                await self.expireInterruptionHold(lowBattery: true)
+                return
+            }
+            if self.shouldActivateContinuitySession { await self.continuitySession.ensureActive() }
+            guard self.isInterruptedHoldEligible,
+                  self.captureState.generation == generation,
                   !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
                   !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
             self.engine = AudioCaptureEngine()
@@ -1387,11 +1550,12 @@ final class WatchRuntime {
                                            recoverInterruptedSession: recoverInterruptedSession)
             }
             catch is CancellationError {
-                if recoverInterruptedSession, !self.requiresStartTap,
+                if !self.interruptionHoldExpired, recoverInterruptedSession, !self.requiresStartTap,
                    self.captureState.intent == .recording, self.captureState.activity == .interrupted,
                    self.audioSession.microphoneGate.interruptionActive {
                     self.failure = String(localized: "麦克风暂时被占用，稍后自动恢复。")
                     self.requestStatusPublication(force: true)
+                    await self.armInterruptionHoldIfNeeded()
                     await self.recoverCapture(generation: self.captureState.generation, recoverInterruptedSession: true)
                 }
                 return
@@ -1400,13 +1564,17 @@ final class WatchRuntime {
                 self.failure = String(localized: "未能恢复手表麦克风：\(error.localizedDescription)")
                 // Retry only the OS's explicit priority refusal, after normal epoch cleanup.
                 // Storage, permission and encoder errors keep their original failure semantics.
-                if WatchAudioSession.microphoneIsOccupied(error), !self.requiresStartTap,
+                if !self.interruptionHoldExpired, WatchAudioSession.microphoneIsOccupied(error), !self.requiresStartTap,
                    self.captureState.intent == .recording, self.captureState.activity == .failed {
                     self.captureState.interrupt()
                     self.failure = String(localized: "麦克风暂时被占用，稍后自动恢复。")
                     self.requestStatusPublication(force: true)
+                    await self.armInterruptionHoldIfNeeded()
                     await self.recoverCapture(generation: self.captureState.generation,
                                               recoverInterruptedSession: recoverInterruptedSession)
+                } else {
+                    self.cancelInterruptionHoldTimeout()
+                    await self.continuitySession.stop()
                 }
             }
         }

@@ -50,7 +50,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
             async with TestClient(TestServer(public_application(service))) as client:
                 with patch.object(web.Request, 'read', side_effect=ConnectionResetError('private detail')):
                     response = await client.post(path, data=b'private audio', headers=headers)
-                    self.assertEqual(503, response.status)
+                    self.assertEqual(408, response.status)
                 response = await client.post(path, data=b'private audio', headers=headers)
                 self.assertEqual(503, response.status)
                 upstream = MagicMock()
@@ -63,10 +63,40 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(503, response.status)
             lines = (root / 'access/phone-link.log').read_text().splitlines()
             self.assertEqual([line.split(' ', 2)[2] for line in lines], [
-                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 503',
+                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
                 'received ' + path, 'upload-failure await-mac-headers TimeoutError', 'response 503',
                 'received ' + path, 'upload-failure read-mac-response ConnectionResetError', 'response 503',
                 'received ' + path, 'upload-failure mac-response HTTP503', 'response 503',
+            ])
+
+    async def test_chat_message_body_disconnect_logs_receive_body_stage_and_returns_408(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'access').mkdir()
+            service = object.__new__(AccessService)
+            service.data = root
+            service.tunnel = Mock(enabled=True)
+            service.store = Mock()
+            service.store.authorized.return_value = True
+            service.store.device_id.return_value = 'fixture-device'
+            service.upstream = AsyncMock(side_effect=AssertionError('upstream must not be called when receive-body fails'))
+            trace = '81173700-f778-4ab7-b309-05b42fe1417e'
+            base_headers = {'X-MoMo-Connection-Attempt': trace, 'Authorization': 'Bearer private-token'}
+            path = '/momo/v1/conversation/messages'
+            async with TestClient(TestServer(public_application(service))) as client:
+                with patch.object(web.Request, 'read', side_effect=ConnectionResetError('derp reset')):
+                    r_json = await client.post(path, data=b'{"content":"photo"}', headers=base_headers)
+                    self.assertEqual(408, r_json.status)
+                    r_sse = await client.post(
+                        path,
+                        data=b'{"content":"photo"}',
+                        headers={**base_headers, 'Accept': 'text/event-stream'},
+                    )
+                    self.assertEqual(408, r_sse.status)
+            lines = (root / 'access/phone-link.log').read_text().splitlines()
+            self.assertEqual([line.split(' ', 2)[2] for line in lines], [
+                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
+                'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
             ])
 
     async def test_private_invitation_approval_and_receipt_keep_network_and_identity(self):
@@ -155,5 +185,101 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         provider.report({'state': 'needs_setup', 'error': '登录已过期'}, 2)
         self.assertIsNone(provider.state['endpoint'])
         self.assertEqual('登录已过期', provider.state['error'])
+
+    async def test_access_server_streams_large_attachments_while_capping_standard_routes(self):
+        import hashlib
+        import io
+        from aiohttp import ClientSession
+
+        received_uploads = []
+
+        async def upstream_upload(request):
+            total = 0
+            hasher = hashlib.sha256()
+            async for chunk in request.content.iter_chunked(64 * 1024):
+                total += len(chunk)
+                hasher.update(chunk)
+            digest = hasher.hexdigest()
+            received_uploads.append((total, digest))
+            return web.json_response({'asset_sha256': digest, 'byte_count': total, 'media_type': request.content_type})
+
+        async def upstream_download(request):
+            return web.Response(
+                body=b'D' * (10 * 1024 * 1024),
+                content_type='application/octet-stream',
+                headers={'X-Content-Type-Options': 'nosniff'},
+            )
+
+        upstream_app = web.Application(client_max_size=64 * 1024 * 1024)
+        upstream_app.router.add_post('/momo/v1/conversation/attachments', upstream_upload)
+        upstream_app.router.add_get('/momo/v1/conversation/attachments/{sha}', upstream_download)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'access').mkdir()
+            async with TestServer(upstream_app) as upstream_srv:
+                async with ClientSession() as session:
+                    service = object.__new__(AccessService)
+                    service.data = root
+                    service.key = 'upstream-key'
+                    service.connection = {
+                        'assistant_id': 'a1',
+                        'base_url': f'http://127.0.0.1:{upstream_srv.port}',
+                        'data_url': f'http://127.0.0.1:{upstream_srv.port}',
+                    }
+                    service.session = session
+                    service.tunnel = Mock(enabled=True)
+                    service.store = Mock()
+                    service.store.authorized.return_value = True
+                    service.store.device_id.return_value = 'fixture-device'
+
+                    auth = {'Authorization': 'Bearer phone-token'}
+                    async with TestClient(TestServer(public_application(service))) as client:
+                        # 1) 10 MiB binary upload (> 8 MiB standard cap) streams cleanly through access_server.
+                        ten_mib = b'U' * (10 * 1024 * 1024)
+                        async with client.post(
+                            '/momo/v1/conversation/attachments',
+                            headers={**auth, 'Content-Type': 'image/png', 'Idempotency-Key': 'op-10m'},
+                            data=io.BytesIO(ten_mib),
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                            body = await resp.json()
+                            self.assertEqual(body['byte_count'], len(ten_mib))
+                            self.assertEqual(body['asset_sha256'], hashlib.sha256(ten_mib).hexdigest())
+
+                        # 2) 10 MiB binary download streams cleanly through access_server.
+                        sha = hashlib.sha256(ten_mib).hexdigest()
+                        async with client.get(f'/momo/v1/conversation/attachments/{sha}', headers=auth) as dl:
+                            self.assertEqual(dl.status, 200)
+                            self.assertEqual(dl.headers.get('X-Content-Type-Options'), 'nosniff')
+                            self.assertEqual(len(await dl.read()), 10 * 1024 * 1024)
+
+                        # 3) Standard JSON routes still reject > 8 MiB bodies with 413.
+                        async with client.post(
+                            '/momo/v1/conversation/messages',
+                            headers={**auth, 'Content-Type': 'application/json'},
+                            data=io.BytesIO(b'x' * (9 * 1024 * 1024)),
+                        ) as big_json:
+                            self.assertEqual(big_json.status, 413)
+
+                    # 4) Unreachable upstream during attachment upload returns 503 unavailable (never 408 request_timeout).
+                    import socket
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.bind(('127.0.0.1', 0))
+                        dead_port = probe.getsockname()[1]
+                    service.connection = {
+                        'assistant_id': 'a1',
+                        'base_url': f'http://127.0.0.1:{dead_port}',
+                        'data_url': f'http://127.0.0.1:{dead_port}',
+                    }
+                    async with TestClient(TestServer(public_application(service))) as dead_client:
+                        async with dead_client.post(
+                            '/momo/v1/conversation/attachments',
+                            headers={**auth, 'Content-Type': 'image/png', 'Idempotency-Key': 'op-dead'},
+                            data=b'\x89PNG\r\n\x1a\n',
+                        ) as resp:
+                            self.assertEqual(resp.status, 503)
+                            payload = await resp.json()
+                            self.assertEqual(payload['error']['code'], 'unavailable')
 
 if __name__ == '__main__': unittest.main()

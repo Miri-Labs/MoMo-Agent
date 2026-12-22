@@ -76,7 +76,7 @@ enum DesktopAutomaticUpdateMode: String, CaseIterable, Identifiable, Sendable {
     var shortLabel: String {
         switch self {
         case .off:
-            return String(localized: "关闭")
+            return String(localized: "手动")
         case .notify:
             return String(localized: "仅提醒")
         case .auto:
@@ -87,16 +87,43 @@ enum DesktopAutomaticUpdateMode: String, CaseIterable, Identifiable, Sendable {
     var modeDescription: String {
         switch self {
         case .off:
-            return String(localized: "不自动后台检查，随时可手动检查更新。")
+            return String(localized: "不自动后台检查，需要时可手动检查更新。")
         case .notify:
-            return String(localized: "后台自动检查更新，有新版本时提醒你下载。")
+            return String(localized: "后台自动检查新版本，有更新时提醒你下载。")
         case .auto:
-            return String(localized: "后台自动下载并校验新版本，就绪后提示重启安装（不会中断进行中的任务）。")
+            return String(localized: "后台自动下载并校验新版本，就绪后提示重启，不会中断进行中的任务。")
         }
     }
 }
 
-/// Parsed metadata for an installable macOS release from GitHub Releases.
+/// Canonical ModelScope dataset mirror for MoMo Agent macOS releases (China CDN acceleration).
+enum DesktopReleaseMirror {
+    static let repositoryID = "asdjlkasjdasd/MoMo-Agent-Releases"
+    static let baseURL = URL(string: "https://www.modelscope.cn/datasets/asdjlkasjdasd/MoMo-Agent-Releases/resolve/master")!
+    static let latestManifestURL = baseURL.appendingPathComponent("latest.json")
+
+    static func zipURL(tagName: String, assetName: String) -> URL? {
+        guard isSafePathSegment(tagName), isSafePathSegment(assetName) else { return nil }
+        return baseURL
+            .appendingPathComponent(tagName, isDirectory: true)
+            .appendingPathComponent(assetName, isDirectory: false)
+    }
+
+    static func isAllowedMirrorURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "www.modelscope.cn" || host == "modelscope.cn"
+    }
+
+    private static func isSafePathSegment(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed == raw, trimmed != ".", trimmed != ".." else { return false }
+        return !trimmed.contains("/") && !trimmed.contains("\\") && !trimmed.contains("..")
+            && !trimmed.contains("?") && !trimmed.contains("#")
+    }
+}
+
+/// Parsed metadata for an installable macOS release from GitHub Releases or the ModelScope mirror manifest.
 struct DesktopReleaseInfo: Equatable, Sendable {
     let version: DesktopSemVer
     let tagName: String
@@ -104,10 +131,49 @@ struct DesktopReleaseInfo: Equatable, Sendable {
     let summaryLines: [String]
     let releaseURL: URL
     let downloadURL: URL
+    let mirrorDownloadURLs: [URL]
     let assetName: String
     let assetSizeBytes: Int64?
     let expectedSHA256: String?
     let publishedAt: Date?
+
+    init(
+        version: DesktopSemVer,
+        tagName: String,
+        title: String,
+        summaryLines: [String],
+        releaseURL: URL,
+        downloadURL: URL,
+        mirrorDownloadURLs: [URL] = [],
+        assetName: String,
+        assetSizeBytes: Int64?,
+        expectedSHA256: String?,
+        publishedAt: Date?
+    ) {
+        self.version = version
+        self.tagName = tagName
+        self.title = title
+        self.summaryLines = summaryLines
+        self.releaseURL = releaseURL
+        self.downloadURL = downloadURL
+        self.mirrorDownloadURLs = mirrorDownloadURLs
+        self.assetName = assetName
+        self.assetSizeBytes = assetSizeBytes
+        self.expectedSHA256 = expectedSHA256
+        self.publishedAt = publishedAt
+    }
+
+    /// Mirror-first download candidates with automatic fallback to the canonical GitHub Release URL.
+    var orderedDownloadURLs: [URL] {
+        var seen = Set<String>()
+        var result: [URL] = []
+        for candidate in mirrorDownloadURLs + [downloadURL] {
+            if seen.insert(candidate.absoluteString).inserted {
+                result.append(candidate)
+            }
+        }
+        return result
+    }
 }
 
 enum DesktopReleaseParseError: Error, Equatable, LocalizedError {
@@ -199,6 +265,7 @@ enum DesktopReleaseParser {
         let title = (release.name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? "MoMo Agent v\(version)"
         let publishedAt = release.publishedAt.flatMap { ISO8601DateFormatter().date(from: $0) }
+        let mirrorURLs = [DesktopReleaseMirror.zipURL(tagName: release.tagName, assetName: asset.name)].compactMap { $0 }
         return DesktopReleaseInfo(
             version: version,
             tagName: release.tagName,
@@ -206,9 +273,72 @@ enum DesktopReleaseParser {
             summaryLines: extractSummaryLines(from: body),
             releaseURL: releaseURL,
             downloadURL: downloadURL,
+            mirrorDownloadURLs: mirrorURLs,
             assetName: asset.name,
             assetSizeBytes: asset.size,
             expectedSHA256: expectedSHA256,
+            publishedAt: publishedAt
+        )
+    }
+
+    private struct MirrorArtifact: Decodable {
+        let filename: String
+        let size: Int64?
+        let sha256: String
+        let mirrorUrl: String
+        let githubUrl: String
+    }
+
+    private struct MirrorManifest: Decodable {
+        let version: String
+        let tag: String
+        let releaseDate: String?
+        let releasesUrl: String
+        let zip: MirrorArtifact
+    }
+
+    static func parseMirrorManifest(_ data: Data) throws -> DesktopReleaseInfo {
+        let manifest: MirrorManifest
+        do {
+            manifest = try JSONDecoder().decode(MirrorManifest.self, from: data)
+        } catch {
+            throw DesktopReleaseParseError.invalidJSON
+        }
+        guard let version = DesktopSemVer(parsing: manifest.version) ?? DesktopSemVer(parsing: manifest.tag) else {
+            throw DesktopReleaseParseError.invalidVersion(manifest.tag)
+        }
+        guard let releaseURL = URL(string: manifest.releasesUrl),
+              releaseURL.scheme?.lowercased() == "https",
+              let githubURL = URL(string: manifest.zip.githubUrl),
+              githubURL.scheme?.lowercased() == "https",
+              githubURL.host?.lowercased() == "github.com",
+              let mirrorURL = URL(string: manifest.zip.mirrorUrl),
+              DesktopReleaseMirror.isAllowedMirrorURL(mirrorURL),
+              isHexSHA256(manifest.zip.sha256) else {
+            throw DesktopReleaseParseError.invalidReleaseURL
+        }
+        let publishedAt: Date?
+        if let rawDate = manifest.releaseDate {
+            let formatter = DateFormatter()
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyy-MM-dd"
+            publishedAt = formatter.date(from: rawDate)
+        } else {
+            publishedAt = nil
+        }
+        return DesktopReleaseInfo(
+            version: version,
+            tagName: manifest.tag,
+            title: "MoMo Agent v\(version)",
+            summaryLines: [],
+            releaseURL: releaseURL,
+            downloadURL: githubURL,
+            mirrorDownloadURLs: [mirrorURL],
+            assetName: manifest.zip.filename,
+            assetSizeBytes: manifest.zip.size,
+            expectedSHA256: manifest.zip.sha256.lowercased(),
             publishedAt: publishedAt
         )
     }

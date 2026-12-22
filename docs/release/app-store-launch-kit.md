@@ -1,6 +1,6 @@
 # MoMo Agent App Store 上架全流程执行手册
 
-更新日期：2026-12-14  
+更新日期：2026-12-22  
 App Store Connect App ID：`6845394740`｜Bundle ID：`com.xiyee.momoagent.ios`｜Team ID：`KHGQ8M69XJ`
 
 本文档沉淀所有 App Store 上架所需的元数据文案、问卷标准答案、合规流程、演示视频清单与最终发版步骤。其中可通过 API 预填的 App Store Connect 草稿项已同步写入 Version `1.0`（状态仍保持 `PREPARE_FOR_SUBMISSION`，不会自动提交审核）。
@@ -76,19 +76,23 @@ Note: Apple Watch and iPhone recording, sync, and playback work standalone. Full
 MoMo Agent **不运营开发者云端数据收集服务器**，不含广告 SDK / IDFA / 第三方统计 SDK。所有录音、健康、日历、提醒、位置与运动数据仅在用户自己的 Apple Watch、iPhone 与 Mac 之间传输。
 
 但根据 Apple《[App 隐私详细信息](https://developer.apple.com/app-store/app-privacy-details/)》定义，请特别核对两类边界：
-1. **推送通知（APNs Device Token）**：若通过自有中继服务向用户设备下发 APNs 推送，中继会临时持有设备 Push Token（属于 `Device ID` / 设备标识，仅用于 `App Functionality`，不关联用户身份、不用于追踪）。
-2. **第三方 AI 模型调用**：由用户自有 Mac 直接向用户自行配置的 AI 服务商发起（iPhone 端不直接发送给固定开发者后端），不属于开发者收集的数据。
+1. **推送通知（APNs Device Token）**：通过 `push.momoagent.im` 向用户设备下发 APNs 推送，中继会持有设备 Push Token 与 7 天投递去重记录（属于 `Device ID` / 设备标识，仅用于 `App Functionality`，不关联用户身份、不用于追踪）。
+2. **用户手动触发的脱敏诊断上传（`diag.momoagent.im`）**：在「设置 → 问题诊断」中，仅当用户主动点击「一键上传诊断日志」时上传脱敏后的技术运行日志（不含聊天正文、转写、记忆或密钥，14 天后自动清除）。建议在 App Privacy 问卷中一并诚实申报 `Diagnostics → Other Diagnostic Data`（App Functionality / Not Linked / Not Tracking），确保零争议。
+3. **第三方 AI 模型调用**：由用户自有 Mac 直接向用户自行配置的 AI 服务商发起（iPhone 端不直接发送给固定开发者后端），不属于开发者收集的数据。
 
-因此推荐在 App Privacy 问卷中按如下**诚实且最小化**方式填写（或如审核认为 Push Token 属于瞬时路由且未收集任何用户数据，则可选“否，我们不从此 App 收集数据”，但申报 `Device ID → App Functionality → Not Linked → Not Tracking` 更稳妥、零争议）：
+因此推荐在 App Privacy 问卷中按如下**诚实且最小化**方式填写：
 
 1. **您或您的第三方合作伙伴是否会从此 App 收集数据？**
-   - 推荐选择：**是（Yes）** → 仅勾选以下 1 项（若使用 APNs 中继投递推送）：
+   - 推荐选择：**是（Yes）** → 勾选以下 2 项：
      - **标识符（Identifiers） → 设备 ID（Device ID）**
-       - 用途：**App 功能（App Functionality）**（仅用于 APNs 推送通知路由）
+       - 用途：**App 功能（App Functionality）**（仅用于 `push.momoagent.im` APNs 推送通知路由）
        - 是否与用户身份关联：**否（Not Linked to the User）**
        - 是否用于追踪：**否（Not Used for Tracking）**
-   - 若未来完全去除开发者中继侧 APNs Token 存储，可直接改为 **否（Data Not Collected）**。
-2. **所有其他类目（联系信息、健康与健身、财务信息、位置、敏感信息、联系人、用户内容、浏览历史、搜索历史、使用数据、诊断）**：**全部不勾选**（均仅保留在用户自有设备本地）。
+     - **诊断（Diagnostics） → 其他诊断数据（Other Diagnostic Data）**
+       - 用途：**App 功能（App Functionality）**（仅当用户主动点击一键上传脱敏诊断包至 `diag.momoagent.im` 时发送，14 天自动清理）
+       - 是否与用户身份关联：**否（Not Linked to the User）**
+       - 是否用于追踪：**否（Not Used for Tracking）**
+2. **所有其他类目（联系信息、健康与健身、财务信息、位置、敏感信息、联系人、用户内容、浏览历史、搜索历史、使用数据）**：**全部不勾选**（均仅保留在用户自有设备本地）。
 3. **隐私政策 URL**：确认中英文已填写 `https://momoagent.im/privacy/` 与 `https://momoagent.im/en/privacy/`。
 
 ---
@@ -137,8 +141,8 @@ MoMo Agent **不运营开发者云端数据收集服务器**，不含广告 SDK 
 
 在准备正式提交 `1.0.0` 前，按顺序核对：
 
-1. **核对 Apple Watch「通话防断保护」开关**：已改为默认关闭 + 明确授权（手表「更多 → 通话防断保护」）；如正式审核仍对 `WKBackgroundModes: [workout-processing]` 提出 2.5.4 问询，按 [app-review-notes.md](app-review-notes.md) 应急预案处理。
-2. **合入 `chore/app-store-prep` 分支至 `main`**。
+1. **核对 Apple Watch「通话防断保护」与审核策略**：PR #348 已移除 Watch HealthKit 改为低功耗 CoreLocation 连续性；正式提审前结合 [app-review-notes.md](app-review-notes.md) 评估 2.5.4 / 5.1.5 风险（默认关闭并联动地点功能，或首发包先仅保留 `audio`）。
+2. **确认官网 `momoagent.im/privacy/` 已同步更新**（移除旧 Watch HealthKit 描述，补齐 `diag.momoagent.im` 可选脱敏诊断上传说明）。
 3. **仅在明确准备发版时**，按 `AGENTS.md` 规则更新 `Config/App.xcconfig` 版本号（例如 `MARKETING_VERSION = 1.0.0`，递增 `CURRENT_PROJECT_VERSION`）。
 4. **使用 App Store 专用构建配置防止审核沙盒误弹 TestFlight 横幅**：
    - 在本地发布 xcconfig（或 Archive 参数）设置 `INFOPLIST_KEY_MoMoDistributionChannel=appstore`（或待 `versions.json` 切换到 `iosAppStore` 字段）：
