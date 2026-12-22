@@ -183,13 +183,32 @@ final class PhoneHealthReader: PhoneHealthReading {
         let workouts = try await workoutsTask
         try Task.checkCancellation()
 
+        let timedWorkouts: [DayWorkoutItem] = Array(
+            workouts
+                .filter { $0.durationSeconds >= 60 }
+                .map { workout in
+                    let startDate = Date(timeIntervalSince1970: workout.start)
+                    return DayWorkoutItem(
+                        startAt: startDate,
+                        durationMinutes: min(1440, max(1, Int((workout.durationSeconds / 60.0).rounded()))),
+                        activityType: workout.activityType,
+                        timezoneOffsetSeconds: calendar.timeZone.secondsFromGMT(for: startDate)
+                    )
+                }
+                .sorted(by: DayWorkoutItem.chronologicalOrder)
+                .prefix(20)
+        )
         let ringMinutes = summaries
             .first(where: { $0.date == dayKey })
             .map { Int($0.exerciseMinutes.rounded()) } ?? 0
-        let workoutMinutes = Int((workouts.reduce(0.0) { $0 + $1.durationSeconds } / 60.0).rounded())
-        let totalMinutes = ringMinutes > 0 ? ringMinutes : workoutMinutes
-        guard totalMinutes > 0 else { return nil }
-        return DayExerciseSummary(totalMinutes: min(1440, totalMinutes), workoutCount: min(200, workouts.count))
+        let workoutMinutes = timedWorkouts.reduce(0) { $0 + $1.durationMinutes }
+        let totalMinutes = min(1440, ringMinutes > 0 ? ringMinutes : workoutMinutes)
+        guard totalMinutes > 0 || !timedWorkouts.isEmpty else { return nil }
+        return DayExerciseSummary(
+            totalMinutes: totalMinutes,
+            workoutCount: min(200, timedWorkouts.count),
+            workouts: timedWorkouts
+        )
     }
 
     /// Executes all HealthKit queries, daily collection aggregation, sleep clustering, workout mapping,

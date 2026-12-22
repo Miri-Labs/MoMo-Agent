@@ -27,7 +27,11 @@ public struct TimelineDayContext: Codable, Equatable, Sendable {
     }
 
     public var isEmpty: Bool {
-        weather == nil && sun?.sunset == nil && sun?.sunrise == nil && (exercise?.totalMinutes ?? 0) <= 0
+        weather == nil
+            && sun?.sunset == nil
+            && sun?.sunrise == nil
+            && (exercise?.totalMinutes ?? 0) <= 0
+            && (exercise?.workouts.isEmpty ?? true)
     }
 }
 
@@ -125,13 +129,142 @@ public struct DaySunSummary: Codable, Equatable, Sendable {
     }
 }
 
+public struct DayWorkoutItem: Codable, Equatable, Sendable {
+    public let startAt: Date
+    public let durationMinutes: Int
+    public let activityType: String
+    public let timezoneOffsetSeconds: Int?
+
+    public init(
+        startAt: Date,
+        durationMinutes: Int,
+        activityType: String,
+        timezoneOffsetSeconds: Int? = nil
+    ) {
+        self.startAt = startAt
+        self.durationMinutes = durationMinutes
+        self.activityType = activityType
+        self.timezoneOffsetSeconds = timezoneOffsetSeconds
+    }
+
+    public var symbolName: String {
+        switch activityType.lowercased() {
+        case "climbing": return "figure.climbing"
+        case "running": return "figure.run"
+        case "walking": return "figure.walk"
+        case "cycling": return "figure.outdoor.cycle"
+        case "traditional_strength_training": return "figure.strengthtraining.traditional"
+        case "functional_strength_training": return "figure.strengthtraining.functional"
+        case "core_training": return "figure.core.training"
+        case "yoga": return "figure.yoga"
+        case "pilates": return "figure.pilates"
+        case "swimming": return "figure.pool.swim"
+        case "hiking": return "figure.hiking"
+        case "high_intensity_interval_training": return "figure.highintensity.intervaltraining"
+        case "elliptical": return "figure.elliptical"
+        case "rowing": return "figure.rower"
+        case "stair_climbing", "stairs": return "figure.stairs"
+        case "step_training": return "figure.step.training"
+        case "jump_rope": return "figure.jumprope"
+        case "dance": return "figure.dance"
+        case "cooldown": return "figure.cooldown"
+        case "flexibility": return "figure.flexibility"
+        case "mind_and_body": return "figure.mind.and.body"
+        case "tennis": return "figure.tennis"
+        case "table_tennis": return "figure.table.tennis"
+        case "badminton": return "figure.badminton"
+        case "pickleball": return "figure.pickleball"
+        case "squash": return "figure.squash"
+        case "basketball": return "figure.basketball"
+        case "soccer": return "figure.soccer"
+        case "volleyball": return "figure.volleyball"
+        case "baseball": return "figure.baseball"
+        case "golf": return "figure.golf"
+        case "snowboarding": return "figure.snowboarding"
+        case "skiing": return "figure.skiing.downhill"
+        case "skating": return "figure.skating"
+        case "surfing", "paddle_sports": return "figure.surfing"
+        case "martial_arts": return "figure.martial.arts"
+        case "boxing": return "figure.boxing"
+        case "mixed_cardio": return "figure.mixed.cardio"
+        case "cross_training": return "figure.cross.training"
+        default: return "figure.run"
+        }
+    }
+
+    public var displayTitle: String {
+        switch activityType.lowercased() {
+        case "climbing": return String(localized: "攀岩")
+        case "running": return String(localized: "跑步")
+        case "walking": return String(localized: "步行")
+        case "cycling": return String(localized: "骑行")
+        case "traditional_strength_training", "functional_strength_training": return String(localized: "力量训练")
+        case "core_training": return String(localized: "核心训练")
+        case "yoga": return String(localized: "瑜伽")
+        case "pilates": return String(localized: "普拉提")
+        case "swimming": return String(localized: "游泳")
+        case "hiking": return String(localized: "徒步")
+        case "high_intensity_interval_training": return String(localized: "间歇训练")
+        case "elliptical": return String(localized: "椭圆机")
+        case "rowing": return String(localized: "划船")
+        case "stair_climbing", "stairs": return String(localized: "爬楼")
+        case "step_training": return String(localized: "踏步训练")
+        case "jump_rope": return String(localized: "跳绳")
+        case "dance": return String(localized: "舞蹈")
+        case "cooldown", "flexibility": return String(localized: "拉伸放松")
+        case "mind_and_body": return String(localized: "身心训练")
+        case "tennis": return String(localized: "网球")
+        case "table_tennis": return String(localized: "乒乓球")
+        case "badminton": return String(localized: "羽毛球")
+        case "pickleball": return String(localized: "匹克球")
+        case "squash": return String(localized: "壁球")
+        case "basketball": return String(localized: "篮球")
+        case "soccer": return String(localized: "足球")
+        case "volleyball": return String(localized: "排球")
+        case "baseball": return String(localized: "棒球")
+        case "golf": return String(localized: "高尔夫")
+        case "snowboarding": return String(localized: "单板滑雪")
+        case "skiing": return String(localized: "滑雪")
+        case "skating": return String(localized: "滑冰")
+        case "surfing": return String(localized: "冲浪")
+        case "paddle_sports": return String(localized: "桨板")
+        case "martial_arts": return String(localized: "武术")
+        case "boxing": return String(localized: "拳击")
+        case "mixed_cardio": return String(localized: "综合有氧")
+        case "cross_training": return String(localized: "交叉训练")
+        default: return String(localized: "锻炼")
+        }
+    }
+    public static func chronologicalOrder(_ lhs: DayWorkoutItem, _ rhs: DayWorkoutItem) -> Bool {
+        if lhs.startAt != rhs.startAt { return lhs.startAt < rhs.startAt }
+        if lhs.activityType != rhs.activityType { return lhs.activityType < rhs.activityType }
+        return lhs.durationMinutes < rhs.durationMinutes
+    }
+}
+
 public struct DayExerciseSummary: Codable, Equatable, Sendable {
     public let totalMinutes: Int
     public let workoutCount: Int
+    public let workouts: [DayWorkoutItem]
 
-    public init(totalMinutes: Int, workoutCount: Int = 0) {
+    private enum CodingKeys: String, CodingKey {
+        case totalMinutes
+        case workoutCount
+        case workouts
+    }
+
+    public init(totalMinutes: Int, workoutCount: Int = 0, workouts: [DayWorkoutItem] = []) {
         self.totalMinutes = totalMinutes
         self.workoutCount = workoutCount
+        self.workouts = workouts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let totalMinutes = try container.decode(Int.self, forKey: .totalMinutes)
+        let workouts = try container.decodeIfPresent([DayWorkoutItem].self, forKey: .workouts) ?? []
+        let workoutCount = try container.decodeIfPresent(Int.self, forKey: .workoutCount) ?? workouts.count
+        self.init(totalMinutes: totalMinutes, workoutCount: workoutCount, workouts: workouts)
     }
 }
 

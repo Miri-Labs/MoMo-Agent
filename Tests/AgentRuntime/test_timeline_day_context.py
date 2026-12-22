@@ -36,7 +36,9 @@ class TimelineDayContextTests(unittest.TestCase):
         high_c: int = 5,
         low_c: int = 1,
         total_minutes: int = 15,
+        workouts: list | None = None,
     ) -> dict:
+        workout_list = workouts if workouts is not None else []
         return {
             "day_key": day_key,
             "weather": {
@@ -53,7 +55,8 @@ class TimelineDayContextTests(unittest.TestCase):
             },
             "exercise": {
                 "total_minutes": total_minutes,
-                "workout_count": 1,
+                "workout_count": len(workout_list),
+                "workouts": workout_list,
             },
             "is_finalized": is_finalized,
             "updated_at": updated_at,
@@ -133,7 +136,81 @@ class TimelineDayContextTests(unittest.TestCase):
                         "day_key": "2026-12-20",
                         "updated_at": 1000.0,
                         "is_finalized": False,
-                        "exercise": {"total_minutes": -5, "workout_count": 0},
+                        "exercise": {"total_minutes": -5, "workout_count": 0, "workouts": []},
+                    }
+                ],
+            },
+            {
+                "device_id": self.device_id,
+                "items": [
+                    {
+                        "day_key": "2026-12-20",
+                        "updated_at": 1000.0,
+                        "is_finalized": False,
+                        "exercise": {"total_minutes": 20, "workout_count": 1, "workouts": "not-a-list"},
+                    }
+                ],
+            },
+            {
+                "device_id": self.device_id,
+                "items": [
+                    {
+                        "day_key": "2026-12-20",
+                        "updated_at": 1000.0,
+                        "is_finalized": False,
+                        "exercise": {
+                            "total_minutes": 20,
+                            "workout_count": 1,
+                            "workouts": [{"start_at": 1797935400.0, "duration_minutes": 0, "activity_type": "running"}],
+                        },
+                    }
+                ],
+            },
+            {
+                "device_id": self.device_id,
+                "items": [
+                    {
+                        "day_key": "2026-12-20",
+                        "updated_at": 1000.0,
+                        "is_finalized": False,
+                        "exercise": {
+                            "total_minutes": 20,
+                            "workout_count": 1,
+                            "workouts": [{"start_at": -1.0, "duration_minutes": 30, "activity_type": "running"}],
+                        },
+                    }
+                ],
+            },
+            {
+                "device_id": self.device_id,
+                "items": [
+                    {
+                        "day_key": "2026-12-20",
+                        "updated_at": 1000.0,
+                        "is_finalized": False,
+                        "exercise": {
+                            "total_minutes": 20,
+                            "workout_count": 1,
+                            "workouts": [{"start_at": 1797935400.0, "duration_minutes": 30, "activity_type": "   "}],
+                        },
+                    }
+                ],
+            },
+            {
+                "device_id": self.device_id,
+                "items": [
+                    {
+                        "day_key": "2026-12-20",
+                        "updated_at": 1000.0,
+                        "is_finalized": False,
+                        "exercise": {
+                            "total_minutes": 20,
+                            "workout_count": 21,
+                            "workouts": [
+                                {"start_at": 1797935400.0 + i * 60, "duration_minutes": 5, "activity_type": "running"}
+                                for i in range(21)
+                            ],
+                        },
                     }
                 ],
             },
@@ -148,6 +225,55 @@ class TimelineDayContextTests(unittest.TestCase):
         for payload in bad_cases:
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {payload}"):
                 day_ctx.sync_timeline_day_contexts(self.store, payload)
+
+    def test_timed_workouts_round_trip_sorted_and_preserved_without_ring_minutes(self) -> None:
+        item = self.sample_item(
+            "2026-12-20",
+            total_minutes=0,
+            workouts=[
+                {
+                    "start_at": 1797935400.0,
+                    "duration_minutes": 40,
+                    "activity_type": "running",
+                    "timezone_offset_seconds": 28800,
+                },
+                {
+                    "start_at": 1797895200.0,
+                    "duration_minutes": 30,
+                    "activity_type": "traditional_strength_training",
+                    "timezone_offset_seconds": 28800,
+                },
+            ],
+        )
+        res = day_ctx.sync_timeline_day_contexts(
+            self.store,
+            {"device_id": self.device_id, "items": [item]},
+        )
+        self.assertEqual(res["stored"], 1)
+        stored = day_ctx.read_timeline_day_contexts(self.store)["items"][0]
+        workouts = stored["exercise"]["workouts"]
+        self.assertEqual(len(workouts), 2)
+        self.assertEqual(workouts[0]["activity_type"], "traditional_strength_training")
+        self.assertEqual(workouts[0]["duration_minutes"], 30)
+        self.assertEqual(workouts[1]["activity_type"], "running")
+        self.assertEqual(workouts[1]["duration_minutes"], 40)
+
+        # Stored rows missing `workouts` (e.g. pre-existing dev DB) normalize to [] on read.
+        with self.store.write():
+            legacy_doc = json.dumps({
+                "day_key": "2026-12-18",
+                "weather": None,
+                "sun": None,
+                "exercise": {"total_minutes": 15, "workout_count": 0},
+                "is_finalized": False,
+                "updated_at": 1797800000.0,
+            })
+            self.store.db.execute(
+                "INSERT OR REPLACE INTO timeline_day_contexts(day_key, device_id, payload, updated_at, is_finalized) VALUES (?,?,?,?,?)",
+                ("2026-12-18", self.device_id, legacy_doc, 1797800000.0, 0),
+            )
+        listed = {d["day_key"]: d for d in day_ctx.read_timeline_day_contexts(self.store)["items"]}
+        self.assertEqual(listed["2026-12-18"]["exercise"]["workouts"], [])
 
     def test_limit_ordering_and_zero_exercise_omission(self) -> None:
         items = [
@@ -246,10 +372,33 @@ class TimelineDayContextTests(unittest.TestCase):
             {
                 "device_id": self.device_id,
                 "items": [
-                    self.sample_item("2026-12-20", is_finalized=True, total_minutes=25),
+                    self.sample_item(
+                        "2026-12-20",
+                        is_finalized=True,
+                        total_minutes=40,
+                        workouts=[
+                            {
+                                "start_at": 1797935400.0,
+                                "duration_minutes": 40,
+                                "activity_type": "running",
+                                "timezone_offset_seconds": 28800,
+                            }
+                        ],
+                    ),
                     {
                         "day_key": "2026-12-19",
-                        "exercise": {"total_minutes": 30, "workout_count": 1},
+                        "exercise": {
+                            "total_minutes": 30,
+                            "workout_count": 1,
+                            "workouts": [
+                                {
+                                    "start_at": 1797849000.0,
+                                    "duration_minutes": 30,
+                                    "activity_type": "yoga",
+                                    "timezone_offset_seconds": 28800,
+                                }
+                            ],
+                        },
                         "is_finalized": False,
                         "updated_at": 1797931100.0,
                     },
