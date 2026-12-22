@@ -3341,6 +3341,158 @@ def _find_phone_header_viewport_violations(source: str) -> list[str]:
     return violations
 
 
+def _find_attachment_count_limit_parity_violations(root: Path) -> list[str]:
+    """Verify per-message attachment count limit stays aligned across Mac Python gateway,
+    Swift AgentAttachment, Kotlin AgentAttachment, and Apple/Android composer UI call sites.
+    """
+    violations: list[str] = []
+    targets = (
+        ("Apps/MacApp/Runtime/superagent_gateway.py", r"\bMAX_MESSAGE_ATTACHMENT_COUNT\s*=\s*(\d+)\b", "Python MAX_MESSAGE_ATTACHMENT_COUNT"),
+        ("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift", r"\bpublic\s+static\s+let\s+maxAttachmentCount\s*=\s*(\d+)\b", "Swift AgentAttachment.maxAttachmentCount"),
+        ("Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentModels.kt", r"\bconst\s+val\s+MAX_ATTACHMENT_COUNT\s*:\s*Int\s*=\s*(\d+)\b", "Kotlin AgentAttachment.MAX_ATTACHMENT_COUNT"),
+    )
+    limits: dict[str, int] = {}
+    for rel_path, pattern, label in targets:
+        path = root / rel_path
+        if not path.is_file():
+            violations.append(f"{rel_path}: missing file for {label}")
+            continue
+        text = path.read_text(encoding="utf-8")
+        m = re.search(pattern, text)
+        if not m:
+            violations.append(f"{rel_path}: missing {label} constant definition")
+            continue
+        limits[label] = int(m.group(1))
+    if len(limits) == len(targets):
+        unique_values = set(limits.values())
+        if len(unique_values) != 1 or next(iter(unique_values)) < 9:
+            summary = ", ".join(f"{k}={v}" for k, v in limits.items())
+            violations.append(f"Per-message attachment count limit drift or regression (< 9): {summary}")
+
+    gw_path = root / "Apps/MacApp/Runtime/superagent_gateway.py"
+    if gw_path.is_file():
+        gw_text = gw_path.read_text(encoding="utf-8")
+        validate_fn = _extract_python_function(gw_text, "_validate_attachments")
+        if validate_fn is None or "MAX_MESSAGE_ATTACHMENT_COUNT" not in validate_fn:
+            violations.append(
+                "Apps/MacApp/Runtime/superagent_gateway.py: _validate_attachments must enforce MAX_MESSAGE_ATTACHMENT_COUNT"
+            )
+
+    stray_four_guard_re = re.compile(
+        r"(?:\battachments(?:Count)?\s*\.\s*(?:count|size)\s*(?:>=|<=|<|>)\s*4\b"
+        r"|\battachmentsCount\s*<\s*4\b"
+        r"|\b4\s*-\s*attachments(?:Count|\s*\.\s*count)\b"
+        r"|\bdraftAttachments\s*\.\s*count\s*\?\?\s*0\)\s*<=\s*4\b"
+        r"|\bothers\s*\.\s*size\s*>=\s*4\b)"
+    )
+    ui_checks = (
+        ("Apps/ClientUI/ClientControls.swift", "AgentAttachment.maxAttachmentCount"),
+        ("Apps/ClientUI/ComposerSurface.swift", "AgentAttachment.maxAttachmentCount"),
+        ("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt", "AgentAttachment.MAX_ATTACHMENT_COUNT"),
+        ("Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt", "AgentAttachment.MAX_ATTACHMENT_COUNT"),
+    )
+    for rel_path, token in ui_checks:
+        path = root / rel_path
+        if not path.is_file():
+            violations.append(f"{rel_path}: missing required attachment-limit UI/store file")
+            continue
+        text = path.read_text(encoding="utf-8")
+        if token not in text:
+            violations.append(f"{rel_path}: must reference shared {token} instead of a hardcoded attachment count limit")
+        if stray_four_guard_re.search(text):
+            violations.append(f"{rel_path}: contains stray hardcoded `4` attachment-count guard")
+    return violations
+
+
+def _find_chat_outbox_recovery_violations(
+    remote_store_src: str,
+    phone_remote_src: str,
+    embedded_tailnet_src: str,
+    settings_view_src: str,
+    desktop_conn_src: str,
+) -> list[str]:
+    """Falsifiable call-site and lifecycle contract checks for chat outbox disconnect recovery,
+    background outbox delivery, long-foreground breakDERP coalescing, and diagnostics export.
+    """
+    violations: list[str] = []
+
+    store_funcs = {name: body for name, _, body in _extract_swift_functions(remote_store_src)}
+    for fn_name in ("stopActiveNetworkTasks", "noteTransportRecovery", "cancelBackgroundOutboxDelivery"):
+        body = store_funcs.get(fn_name)
+        if not body or not _has_swift_call_site(body, "cancelPendingAttachmentUploads"):
+            violations.append(
+                f"RemoteTaskStore.swift: {fn_name}() must invoke cancelPendingAttachmentUploads(...)"
+            )
+    submit_body = store_funcs.get("submit")
+    if not submit_body or "pendingAttachmentUploads" not in _strip_swift_comments_and_strings(submit_body):
+        violations.append("RemoteTaskStore.swift: submit() must register in-flight uploads in pendingAttachmentUploads")
+
+    bg_body = store_funcs.get("deliverPendingInBackground")
+    if not bg_body:
+        violations.append("RemoteTaskStore.swift: missing deliverPendingInBackground()")
+    else:
+        bg_clean = _strip_swift_comments_and_strings(bg_body)
+        if not re.search(r"\bguard\s+observing\s*==\s*nil\b", bg_clean):
+            violations.append("RemoteTaskStore.swift: deliverPendingInBackground() must guard `observing == nil`")
+        if not re.search(r"\binFlightSubmissions\s*\.\s*isEmpty\b", bg_clean):
+            violations.append("RemoteTaskStore.swift: deliverPendingInBackground() must yield when submissions are in flight")
+
+    req_body = store_funcs.get("request")
+    if not req_body or not re.search(r"AgentClientError\s*\.\s*http\s*\(\s*408\b", _strip_swift_comments_and_strings(req_body)):
+        violations.append("RemoteTaskStore.swift: request() must isolate HTTP 408 on healthy live SSE")
+
+    if not store_funcs.get("outboxDiagnosticsSummary"):
+        violations.append("RemoteTaskStore.swift: missing outboxDiagnosticsSummary()")
+
+    phone_funcs = {name: body for name, _, body in _extract_swift_functions(phone_remote_src)}
+    fg_body = phone_funcs.get("foreground")
+    if not fg_body:
+        violations.append("PhoneRemoteAgent.swift: missing foreground()")
+    else:
+        fg_clean = _strip_swift_comments_and_strings(fg_body)
+        wake_pos = fg_clean.find("prepareForLongForegroundWake(")
+        store_fg_pos = fg_clean.find("store.foreground(")
+        if wake_pos == -1 or store_fg_pos == -1 or wake_pos >= store_fg_pos:
+            violations.append(
+                "PhoneRemoteAgent.swift: foreground() must call prepareForLongForegroundWake(...) BEFORE store.foreground()"
+            )
+        if not _has_swift_call_site(fg_body, "noteTransportRecovery"):
+            violations.append(
+                "PhoneRemoteAgent.swift: foreground() must call store?.noteTransportRecovery() when prepareForLongForegroundWake arms a fresh breakDERP"
+            )
+
+    bg_refresh_body = phone_funcs.get("refreshInboxInBackground")
+    if not bg_refresh_body or not _has_swift_call_site(bg_refresh_body, "deliverPendingInBackground"):
+        violations.append("PhoneRemoteAgent.swift: refreshInboxInBackground() must drain pending outbox via deliverPendingInBackground()")
+    if bg_refresh_body and not re.search(r"\bguard\b[^\n{]*\bisObserving\b", _strip_swift_comments_and_strings(bg_refresh_body)):
+        violations.append("PhoneRemoteAgent.swift: refreshInboxInBackground() must guard `!store.isObserving` before transport resets")
+
+    cleaned_phone = _strip_swift_comments_and_strings(phone_remote_src)
+    cd_match = re.search(r"\bPhoneContextDelivery\s*\(", cleaned_phone)
+    cd_ext = _extract_balanced_parens(cleaned_phone, cd_match.end() - 1) if cd_match else None
+    cd_args = cd_ext[0] if cd_ext else ""
+    if "hasPendingOutboxDelivery" not in cd_args or not _has_swift_call_site(cd_args, "deliverPendingInBackground"):
+        violations.append(
+            "PhoneRemoteAgent.swift: PhoneContextDelivery must check hasPendingOutboxDelivery and invoke deliverPendingInBackground()"
+        )
+
+    tailnet_funcs = {name: body for name, _, body in _extract_swift_functions(embedded_tailnet_src)}
+    if "prepareForLongForegroundWake" not in tailnet_funcs:
+        violations.append("EmbeddedTailnet.swift: missing prepareForLongForegroundWake(peer:)")
+    ensure_fg_body = tailnet_funcs.get("ensureForegroundReady", "")
+    if not re.search(r"\bwakeBreakDERP\b", _strip_swift_comments_and_strings(ensure_fg_body)):
+        violations.append(
+            "EmbeddedTailnet.swift: ensureForegroundReady() must coalesce with already-armed pending wakeBreakDERP"
+        )
+
+    if not _has_swift_call_site(settings_view_src, "outboxDiagnosticsSummary"):
+        violations.append("SettingsView.swift: iOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
+    if not _has_swift_call_site(desktop_conn_src, "outboxDiagnosticsSummary"):
+        violations.append("DesktopModelConnection.swift: macOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
+
+    return violations
+
+
 def _find_transient_transport_error_misuse_violations(source: str, rel_path: str) -> list[str]:
     """Reject Swift type-checks or casts on `TransientTransportError` that skip `.isTransientTransportFailure`."""
     if "TransientTransportError" not in source:
@@ -5784,6 +5936,19 @@ def main() -> int:
     # 56. Apple *.xcstrings localization catalog integrity, English coverage & printf placeholder parity
     for violation in _find_apple_xcstrings_violations(ROOT):
         FAILURES.append(f"Apple xcstrings parity: {violation}")
+
+    # 57. Cross-platform per-message attachment count limit parity (Mac Python == Swift == Kotlin == 9)
+    for violation in _find_attachment_count_limit_parity_violations(ROOT):
+        FAILURES.append(f"Attachment count limit parity: {violation}")
+
+    # 58. Chat outbox disconnect recovery: cancellable attachment uploads, background outbox draining,
+    #     long-foreground breakDERP coalescing, and privacy-safe outbox diagnostics summary
+    settings_view = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
+    desktop_conn = read("Apps/MacApp/Desktop/DesktopModelConnection.swift")
+    for violation in _find_chat_outbox_recovery_violations(
+        remote_store, phone_remote, embedded_tailnet, settings_view, desktop_conn
+    ):
+        FAILURES.append(f"Chat outbox recovery contract: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

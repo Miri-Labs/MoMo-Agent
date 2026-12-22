@@ -74,10 +74,12 @@ class ConversationStoreAttachmentTest {
     }
 
     @Test
-    fun refusesToExceedFourAttachments() {
+    fun refusesToExceedNineAttachments() {
         val store = store()
-        (1..4).forEach { store.addAttachment(document("d$it")) }
+        (1..9).forEach { assertTrue("Attachment #$it should be accepted", store.addAttachment(document("d$it"))) }
+        assertFalse(store.addAttachment(document("d10")))
         assertFalse(store.setRecordingAttachment(recording("blocked")))
+        assertEquals(9, store.state.value.attachments.size)
         assertTrue(store.state.value.attachments.none { it.recording != null })
     }
 
@@ -690,5 +692,61 @@ class ConversationStoreAttachmentTest {
         assertTrue(store.addAttachment(b))
         assertFalse(store.addAttachment(c))
         assertEquals(2, store.state.value.attachments.size)
+    }
+
+    @Test
+    fun checkpointsEachUploadedAttachmentSha256SoRetryResumesFromFailedItem() = runBlocking {
+        val b1 = "image-one-bytes".toByteArray()
+        val b2 = "image-two-bytes".toByteArray()
+        val sha1 = java.security.MessageDigest.getInstance("SHA-256").digest(b1).joinToString("") { "%02x".format(it) }
+        val sha2 = java.security.MessageDigest.getInstance("SHA-256").digest(b2).joinToString("") { "%02x".format(it) }
+        val b1B64 = java.util.Base64.getEncoder().encodeToString(b1)
+        val b2B64 = java.util.Base64.getEncoder().encodeToString(b2)
+        val pending = ConcurrentHashMap<String, String>()
+        val uploadCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody("""{"conversation_id":"c"}""")
+                "/momo/v1/conversation/attachments" -> {
+                    when (uploadCalls.incrementAndGet()) {
+                        1 -> MockResponse().setBody("""{"asset_sha256":"$sha1","byte_count":${b1.size},"media_type":"image/png"}""")
+                        2 -> MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}""")
+                        else -> MockResponse().setBody("""{"asset_sha256":"$sha2","byte_count":${b2.size},"media_type":"image/png"}""")
+                    }
+                }
+                "/momo/v1/conversation/messages" -> MockResponse().setBody("""{"run_id":"accepted-2img","status":"queued"}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+                pendingSends = { pending.values.toList() },
+                checkpointSend = { id, value -> if (value == null) pending.remove(id) else pending[id] = value },
+            )
+            assertTrue(store.addAttachment(AgentAttachment("img-1", "1.png", "image", "image/png", b1.size, data = b1B64)))
+            assertTrue(store.addAttachment(AgentAttachment("img-2", "2.png", "image", "image/png", b2.size, data = b2B64)))
+            store.setDraft("two images")
+            store.send()
+            withTimeout(5_000) { store.state.first { it.outgoing.singleOrNull()?.failed == true } }
+            val opID = store.state.value.outgoing.single().operationID
+            // Attachment #1 must already be checkpointed with assetSha256 and stripped raw data.
+            val firstAtt = store.state.value.outgoing.single().attachments[0]
+            assertEquals(sha1, firstAtt.assetSha256)
+            assertEquals(null, firstAtt.data)
+            // Retrying must ONLY upload attachment #2 (total 3 uploads, not 4!).
+            store.retry(opID)
+            withTimeout(5_000) { store.state.first { it.outgoing.singleOrNull()?.runID == "accepted-2img" } }
+            assertEquals(3, uploadCalls.get())
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
     }
 }

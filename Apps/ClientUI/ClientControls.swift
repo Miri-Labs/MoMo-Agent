@@ -115,8 +115,8 @@ struct ClientComposer: View {
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
                     let urls = try result.get()
-                    guard urls.count + attachments.count <= 4 else {
-                        onError?(String(localized: "一次最多添加 4 个附件。"))
+                    guard urls.count + attachments.count <= AgentAttachment.maxAttachmentCount else {
+                        onError?(String(localized: "一次最多添加 9 个附件。"))
                         return
                     }
                     importingAttachments = true
@@ -208,9 +208,9 @@ struct ClientComposer: View {
             )
             .onDrop(of: [.fileURL], isTargeted: $isDragOver) { providers in
                 guard store != nil else { return false }
-                let remaining = 4 - attachments.count
+                let remaining = AgentAttachment.maxAttachmentCount - attachments.count
                 guard remaining > 0 else {
-                    presentHeldReason(String(localized: "一次最多添加 4 个附件"))
+                    presentHeldReason(String(localized: "一次最多添加 9 个附件"))
                     return false
                 }
                 importingAttachments = true
@@ -242,12 +242,12 @@ struct ClientComposer: View {
     }
 
     @ViewBuilder private var attachmentButton: some View {
-        let atLimit = attachments.count >= 4
+        let atLimit = attachments.count >= AgentAttachment.maxAttachmentCount
         Button {
             if importingAttachments {
                 presentHeldReason(String(localized: "正在处理上一个附件…"))
             } else if atLimit {
-                presentHeldReason(String(localized: "一次最多添加 4 个附件"))
+                presentHeldReason(String(localized: "一次最多添加 9 个附件"))
             } else {
                 showingFiles = true
             }
@@ -264,7 +264,7 @@ struct ClientComposer: View {
         }
         .buttonStyle(MoMoPressableButtonStyle(scale: 0.94))
         .onHover { attachHovered = $0 }
-        .help(atLimit ? "一次最多添加 4 个附件" : "添加照片或文件（也可直接拖入）")
+        .help(atLimit ? "一次最多添加 9 个附件" : "添加照片或文件（也可直接拖入）")
         .accessibilityLabel("添加照片或文件")
         .accessibilityIdentifier("assistant.attachments")
     }

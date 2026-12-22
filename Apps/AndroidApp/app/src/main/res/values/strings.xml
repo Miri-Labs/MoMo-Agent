@@ -68,7 +68,7 @@
     <string name="chat_retry">Retry</string>
     <string name="chat_notice_ok">OK</string>
     <string name="chat_attachment_invalid">Only images up to 50 MB (100 MB total per message) and plain text files up to 256 KB are supported.</string>
-    <string name="chat_attachment_limit">You can attach up to 4 items.</string>
+    <string name="chat_attachment_limit">You can attach up to 9 items.</string>
     <string name="chat_desktop">Desktop</string>
     <string name="desktop_close">Close desktop</string>
     <string name="desktop_connecting">Connecting to your Mac…</string>
@@ -165,7 +165,7 @@
     <string name="transcripts_discuss">Ask about this section</string>
     <string name="transcripts_reference_name">Recording reference · %1$s</string>
     <string name="transcripts_reference_changed">This recording was updated or deleted. Reopen the section and try again.</string>
-    <string name="transcripts_reference_limit">You can attach up to 4 items, including one recording reference. Remove another attachment first.</string>
+    <string name="transcripts_reference_limit">You can attach up to 9 items, including one recording reference. Remove another attachment first.</string>
     <string name="transcripts_discuss_unavailable">Connect your Mac before referencing a recording.</string>
     <string name="transcripts_discuss_failed">Could not add the recording reference</string>
     <string name="recording_reference_changed">The recording changed before it was sent. Reopen the section and try again.</string>

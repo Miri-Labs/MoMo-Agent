@@ -492,7 +492,7 @@ extension DesktopModel {
     private func macDiagnosticsPayload(note: String) -> DiagnosticsUploadPayload {
         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        let diag: [String: String] = [
+        var diag: [String: String] = [
             "macos_version": ProcessInfo.processInfo.operatingSystemVersionString,
             "agent_online": String(status?.agentOnline == true),
             "tunnel_mode": status?.tunnel.mode ?? "unknown",
@@ -500,6 +500,11 @@ extension DesktopModel {
             "tailnet_state": tailnet.state,
             "paired_devices": String(status?.devices.filter { $0.state == "approved" }.count ?? 0),
         ]
+        if let store = taskStore {
+            for (key, value) in store.outboxDiagnosticsSummary() {
+                diag[key] = value
+            }
+        }
         return DiagnosticsUploadPayload(
             note: note,
             platform: "macOS",
