@@ -668,17 +668,17 @@ final class RemoteContextSyncTests: XCTestCase {
         let speakerPrefixed = "[说话人 2] 讨论了发布计划。\n\n[说话人 1] 。\n\n[我] 决定周五交付。"
         let bare = "讨论了发布计划。\n\n决定周五交付。"
         XCTAssertEqual(
-            PhoneRecordingSummaries.contentFingerprint(for: speakerPrefixed),
-            PhoneRecordingSummaries.contentFingerprint(for: bare),
+            TranscriptText.canonicalContentFingerprint(for: speakerPrefixed),
+            TranscriptText.canonicalContentFingerprint(for: bare),
             "Speaker brackets and punctuation-only paragraphs must normalize to the exact bare content digest"
         )
         XCTAssertEqual(
-            PhoneRecordingSummaries.contentFingerprint(for: bare),
+            TranscriptText.canonicalContentFingerprint(for: bare),
             ContentHash.sha256(Data(bare.utf8))
         )
         let datePrefixed = "[2026-12-22] 保留日期前缀。"
         XCTAssertEqual(
-            PhoneRecordingSummaries.contentFingerprint(for: datePrefixed),
+            TranscriptText.canonicalContentFingerprint(for: datePrefixed),
             ContentHash.sha256(Data(datePrefixed.utf8)),
             "Non-speaker date brackets must not be stripped"
         )
@@ -686,7 +686,7 @@ final class RemoteContextSyncTests: XCTestCase {
         let (sync, root, archive, _) = try fixture()
         let window = try await summaryWindow(archive: archive, root: root)
         let summaries = try XCTUnwrap(sync.recordingSummaries)
-        let canonicalFP = PhoneRecordingSummaries.contentFingerprint(for: window.text)
+        let canonicalFP = TranscriptText.canonicalContentFingerprint(for: window.text)
 
         // 1. Lookup hydrates Mac-completed summary using canonical content fingerprint.
         MemoryResponse.state.completedLookupByFingerprint[canonicalFP] = "Mac 后台已完成的总结"

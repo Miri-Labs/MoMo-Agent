@@ -1875,7 +1875,7 @@ final class AudioUploadCoordinator {
                         guard let uid = UUID(uuidString: sp.id),
                               let rawTxt = sp.text, !rawTxt.isEmpty,
                               let rec = sp.recordedAt else { return nil }
-                        let cleanTxt = Self.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
+                        let cleanTxt = TranscriptText.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
                         return MacRemoteTranscriptSpanInput(
                             id: uid,
                             text: cleanTxt,
@@ -2280,33 +2280,5 @@ final class AudioUploadCoordinator {
             return (nil, nil)
         }
         return (g, v)
-    }
-
-    private nonisolated static func stripLeadingSpeakerBracket(_ text: String, speaker: String?) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { return trimmed }
-        let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
-        if let speaker, !speaker.isEmpty, tag == speaker {
-            return String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-        }
-        // Legacy Mac spans may embed anonymous diarization labels (`[说话人 1]`) without a separate `speaker` field.
-        if (speaker == nil || speaker?.isEmpty == true), isAnonymousSpeakerBracketTag(tag) {
-            return String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-        }
-        return trimmed
-    }
-
-    private nonisolated static func isAnonymousSpeakerBracketTag(_ tag: String) -> Bool {
-        if tag == "身份待确认" { return true }
-        let lower = tag.lowercased()
-        for prefix in ["说话人", "发言人", "speaker", "spk"] where lower.hasPrefix(prefix) {
-            let suffix = lower.dropFirst(prefix.count)
-                .trimmingCharacters(in: CharacterSet(charactersIn: " -#"))
-            if !suffix.isEmpty,
-               suffix.allSatisfy({ $0.isASCII && $0.isNumber }) || (suffix.count == 1 && suffix.first?.isASCII == true && suffix.first?.isLetter == true) {
-                return true
-            }
-        }
-        return false
     }
 }

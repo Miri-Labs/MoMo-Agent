@@ -449,104 +449,116 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertEqual('讨论了发布计划，决定周五交付。', listed[0]['windows'][0]['summary'])
         self.assertIsNone(summary.next_job(self.store, now=base_ts + 10_000.0))
 
-    def test_active_mac_auto_job_coalesces_with_iphone_manual_tap_and_promotes_priority(self):
+    def test_active_mac_auto_job_and_iphone_manual_tap_finish_in_single_llm_run(self):
         lib = str(uuid.uuid4())
         mac_text = '[说话人 1] 第一段讨论技术方案。\n\n[说话人 2] 第二段敲定交付时间。'
         iphone_text = '第一段讨论技术方案。\n\n第二段敲定交付时间。'
-        norm_fp = summary.content_fingerprint(mac_text)
+        canon_fp = summary.content_fingerprint(mac_text)
         now = 1_795_000_000.0
 
-        # Mac enqueues a background job that is waiting for live settle window.
-        mac_job = summary.enqueue(
+        # 1. Unadmitted auto job waiting for settle window: explicit iPhone tap takes over immediately in 1 run.
+        summary.enqueue(
             self.store,
-            dict(library_id=lib, window_id='1795000000-28800', revision=norm_fp, text=mac_text),
+            dict(library_id=lib, window_id='1795000000-28800', revision=canon_fp, text=mac_text),
             auto_background=True,
             window_end_at=now - 10.0,
         )
         self.assertIsNone(summary.next_job(self.store, now=now))
-
-        # User taps the recording on iPhone: must coalesce onto Mac's job, promote it immediately, and NOT supersede it.
-        phone_rev = digest('phone-rev-coalesce')
+        phone_rev = digest('phone-rev-takeover')
         phone_receipt = summary.enqueue(
             self.store,
             dict(library_id=lib, window_id='1795000000-28800', revision=phone_rev, text=iphone_text),
             auto_background=False,
         )
-        self.assertEqual('pending', phone_receipt['state'])
-        self.assertEqual(phone_rev, phone_receipt['revision'])
-        self.assertEqual('pending', summary.read(self.store, mac_job['id'])['state'])
-
-        # Promoted canonical Mac job now runs immediately (bypassing settle window).
         due = summary.next_job(self.store, now=now)
-        self.assertIsNotNone(due)
-        self.assertEqual(mac_job['id'], due['id'])
+        self.assertEqual(phone_receipt['id'], due['id'])
         summary.advance(self.store, due, self.native)
-
-        # Polling either the iPhone alias receipt or the Mac canonical ID sees `done` with its own revision and 1 total LLM run.
-        phone_done = summary.read(self.store, phone_receipt['id'])
-        self.assertEqual('done', phone_done['state'])
-        self.assertEqual(phone_rev, phone_done['revision'])
-        self.assertEqual('讨论了发布计划，决定周五交付。', phone_done['text'])
+        self.assertEqual('done', summary.read(self.store, phone_receipt['id'])['state'])
         self.assertEqual(1, len(self.native.runs))
         self.assertIsNone(summary.next_job(self.store, now=now + 1000.0))
 
-    def test_backfill_normalized_fingerprints_recovers_stage0_stage1_and_heals_corrupted_rows(self):
+        # 2. Already-running Mac auto job + concurrent iPhone tap: never supersedes running job; accept_result fulfills both.
+        mac_text2 = '[说话人 1] 第二场会议讨论性能调优。\n\n[说话人 2] 确认下周压测。'
+        iphone_text2 = '第二场会议讨论性能调优。\n\n确认下周压测。'
+        fp2 = summary.content_fingerprint(mac_text2)
+        mac_job2 = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795003600-28800', revision=fp2, text=mac_text2),
+            auto_background=True,
+            window_end_at=now - 600.0,
+        )
+        self.native.status = 'running'
+        summary.advance(self.store, summary.next_job(self.store, now=now), self.native)
+        self.assertEqual('running', summary.read(self.store, mac_job2['id'])['state'])
+
+        phone_rev2 = digest('phone-rev-running-fanout')
+        phone_receipt2 = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795003600-28800', revision=phone_rev2, text=iphone_text2),
+            auto_background=False,
+        )
+        self.assertEqual('running', summary.read(self.store, mac_job2['id'])['state'])
+        self.native.status = 'completed'
+        for r in self.native.runs.values():
+            r['status'] = 'completed'
+        summary.advance(self.store, summary.next_job(self.store, now=now), self.native)
+        phone_done2 = summary.read(self.store, phone_receipt2['id'])
+        self.assertEqual('done', phone_done2['state'])
+        self.assertEqual(phone_rev2, phone_done2['revision'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', phone_done2['text'])
+        self.assertEqual(2, len(self.native.runs))
+        self.assertIsNone(summary.next_job(self.store, now=now + 1000.0))
+
+    def test_backfill_canonical_fingerprints_normalizes_legacy_rows_and_heals_corrupted_rows(self):
         lib = str(uuid.uuid4())
         session = str(uuid.uuid4())
         device = str(uuid.uuid4())
         base_ts = 1_795_000_000.0
 
-        # Create a long source window whose legacy stage=1 summary already overwrote `parts` with partial summaries.
         long_span_text = '[说话人 1] ' + ('长会议讨论架构与发版计划。' * 150)
-        long_fp = digest(long_span_text)
-        long_norm = summary.content_fingerprint(long_span_text)
+        long_raw_fp = digest(long_span_text)
+        long_canon_fp = summary.content_fingerprint(long_span_text)
         payload = dict(
             library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
             recorded_at=base_ts,
             spans=[dict(id=str(uuid.uuid4()), text=long_span_text, recorded_at=base_ts, end_at=base_ts + 60.0, timezone_offset=28800)],
-            text_sha256=long_fp,
+            text_sha256=long_raw_fp,
         )
         self.store.sync_source(payload)
 
-        # 1. Legacy stage=0 done row with normalized_fp=NULL
         s0_text = '[说话人 5] 简短站会记录内容足够二十字。'
         s0_id = summary.summary_id(lib, digest(s0_text))
-        # 2. Legacy stage=1 done row with normalized_fp=NULL and partial summary in parts
-        s1_id = summary.summary_id(lib, long_fp)
-        # 3. Legacy stale-skeleton corrupted auto row (input.revision != fingerprint) that would brick future enqueue
+        s1_id = summary.summary_id(lib, long_raw_fp)
         corrupt_text = '[说话人 9] 今天十二点的两小时会议讨论核心增长计划。'
         corrupt_rev = summary.content_fingerprint(corrupt_text)
         corrupt_id = summary.summary_id(lib, corrupt_rev)
 
         with self.store.write():
             self.store.db.execute(
-                """INSERT INTO recording_summaries(id,fingerprint,normalized_fp,input,state,parts,stage,result,finished,auto_background)
-                   VALUES(?,?,NULL,?,'done',?,0,'站会总结',?,1)""",
+                """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,stage,result,finished,auto_background)
+                   VALUES(?,?,?,'done',?,0,'站会总结',?,1)""",
                 (s0_id, digest(s0_text), canonical({'library_id': lib, 'window_id': '100-28800', 'revision': digest(s0_text)}), canonical([s0_text]), base_ts),
             )
             self.store.db.execute(
-                """INSERT INTO recording_summaries(id,fingerprint,normalized_fp,input,state,parts,stage,result,finished,auto_background)
-                   VALUES(?,?,NULL,?,'done','["## 阶段摘要"]',1,'长会议总结',?,1)""",
-                (s1_id, long_fp, canonical({'library_id': lib, 'window_id': f'{int(base_ts)}-28800', 'revision': long_fp}), base_ts + 10),
+                """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,stage,result,finished,auto_background)
+                   VALUES(?,?,?,'done','["## 阶段摘要"]',1,'长会议总结',?,1)""",
+                (s1_id, long_raw_fp, canonical({'library_id': lib, 'window_id': f'{int(base_ts)}-28800', 'revision': long_raw_fp}), base_ts + 10),
             )
             self.store.db.execute(
-                """INSERT INTO recording_summaries(id,fingerprint,normalized_fp,input,state,parts,stage,auto_background)
-                   VALUES(?,?,NULL,?,'superseded','["[说话人 9] 错位旧文本"]',0,1)""",
+                """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,stage,auto_background)
+                   VALUES(?,?,?,'superseded','["[说话人 9] 错位旧文本"]',0,1)""",
                 (corrupt_id, digest('[说话人 9] 错位旧文本'), canonical({'library_id': lib, 'window_id': '200-28800', 'revision': corrupt_rev})),
             )
 
-        changed = summary.backfill_normalized_fingerprints(self.store)
+        changed = summary.backfill_canonical_fingerprints(self.store)
         self.assertGreaterEqual(changed, 3)
-        # Marker-gated idempotency: second run is an O(1) no-op.
-        self.assertEqual(0, summary.backfill_normalized_fingerprints(self.store))
+        self.assertEqual(0, summary.backfill_canonical_fingerprints(self.store))
 
-        # Both stage=0 and stage=1 rows now match bare-text iPhone lookups!
         s0_lookup = summary.completed_summaries(self.store, lib, {digest('r0'): summary.content_fingerprint(s0_text)})
-        s1_lookup = summary.completed_summaries(self.store, lib, {digest('r1'): long_norm})
+        s1_lookup = summary.completed_summaries(self.store, lib, {digest('r1'): long_canon_fp})
         self.assertEqual('站会总结', s0_lookup[summary.content_fingerprint(s0_text)]['text'])
-        self.assertEqual('长会议总结', s1_lookup[long_norm]['text'])
+        self.assertEqual('长会议总结', s1_lookup[long_canon_fp]['text'])
 
-        # Corrupted row was purged, so enqueueing the real text now succeeds instead of raising Conflict.
         healed = summary.enqueue(
             self.store,
             dict(library_id=lib, window_id='200-28800', revision=corrupt_rev, text=corrupt_text),
@@ -554,17 +566,17 @@ class RecordingSummaryTests(unittest.TestCase):
         )
         self.assertEqual('pending', healed['state'])
 
-    def test_explain_query_plan_uses_normalized_fp_index(self):
+    def test_explain_query_plan_uses_state_fingerprint_index(self):
         plan_rows = self.store.db.execute(
             """EXPLAIN QUERY PLAN
-               SELECT normalized_fp, id, result FROM recording_summaries
+               SELECT fingerprint, id, result FROM recording_summaries
                WHERE state='done'
-                 AND normalized_fp IN (SELECT value FROM json_each(?))
+                 AND fingerprint IN (SELECT value FROM json_each(?))
                  AND result IS NOT NULL AND result != ''""",
             (canonical([digest('probe')]),),
         ).fetchall()
         plan_text = ' | '.join(str(r[3]) for r in plan_rows)
-        self.assertIn('recording_summaries_norm_fp', plan_text, f'Expected index scan, got: {plan_text}')
+        self.assertIn('recording_summaries_state_fp', plan_text, f'Expected index scan, got: {plan_text}')
 
     def test_list_sources_skips_stale_skeleton_enqueue_when_source_mutates_concurrently(self):
         import context_store as cs
@@ -576,11 +588,8 @@ class RecordingSummaryTests(unittest.TestCase):
         p1 = dict(library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
                   recorded_at=base_ts, spans=[span_v1], text_sha256=digest(span_v1['text']))
         r1 = self.store.sync_source(p1)
-        # Prime skeleton cache at version 1 without summarizing.
         self.store.list_sources(summarize=False)
 
-        # Simulate concurrent DB update to version 2 right before list_sources slices payload for v1:
-        # inject a stale cache entry keyed by v2's revision/updated pointing to v1's skeleton.
         span_v2 = dict(id=str(uuid.uuid4()), text='[说话人 1] 第二版完全不同的会议转录文字内容。', recorded_at=base_ts, end_at=base_ts + 25.0, timezone_offset=28800)
         p2 = dict(p1, version=2, spans=[span_v2], text_sha256=digest(span_v2['text']))
         r2 = self.store.sync_source(p2)
@@ -594,7 +603,7 @@ class RecordingSummaryTests(unittest.TestCase):
 
         self.store.list_sources(summarize=True)
         bad_rows = self.store.db.execute(
-            "SELECT id FROM recording_summaries WHERE auto_background=1 AND json_extract(input,'$.revision') != normalized_fp"
+            "SELECT id FROM recording_summaries WHERE auto_background=1 AND json_extract(input,'$.revision') != fingerprint"
         ).fetchall()
         self.assertEqual([], bad_rows, "Stale skeleton cache must never enqueue mismatched revision/text rows")
 

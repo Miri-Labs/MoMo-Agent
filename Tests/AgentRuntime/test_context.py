@@ -232,7 +232,7 @@ class ContextTests(unittest.TestCase):
                     listed = reopened.list_sources()['items'][0]['windows']
                     detail = reopened.read_source(receipt['source_id'], receipt['source_revision'])
                     built = reopened.build_windows(receipt['source_id'], receipt['source_revision'],
-                                                   payload, False, {}, {}, set())
+                                                   payload, False, {}, set())
                 finally:
                     reopened.close()
                 self.assertEqual(days, [w['natural_day'] for w in listed])
@@ -297,7 +297,7 @@ class ContextTests(unittest.TestCase):
                                    ('America/New_York', ['2026-11-15'], [-18000])]:
             with local_timezone(zone):
                 listed = self.store.list_sources()['items'][0]['windows']
-                built = self.store.build_windows(receipt['source_id'], receipt['source_revision'], payload, False, {}, {}, set())
+                built = self.store.build_windows(receipt['source_id'], receipt['source_revision'], payload, False, {}, set())
                 self.assertEqual(listed, built)
                 self.assertEqual(days, [w['natural_day'] for w in listed])
                 self.assertEqual(offsets, [w['timezone_offset'] for w in listed])
@@ -420,10 +420,9 @@ class ContextTests(unittest.TestCase):
             "Expected _SOURCE_SKELETON_CACHE to overwrite stale revisions per source instead of leaking old keys",
         )
 
-        done_by_fp, done_by_norm_fp, _, _ = self.store._load_summary_index()
+        done_by_fp, _ = self.store._load_summary_index()
         self.assertEqual('整理好的摘要', done_by_fp.get(good_fp))
         self.assertEqual('损坏输入摘要', done_by_fp.get(bad_fp))
-        self.assertIsInstance(done_by_norm_fp, dict)
 
     def test_compact_source_snapshot_pinning_and_higher_limit(self):
         # 1. compact=True allows limit up to 120_000 while compact=False stays capped at 24_000.
