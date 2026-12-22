@@ -2674,6 +2674,43 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
             self.assertNotEqual(sha_a, sha_c)
             db.close()
 
+    def test_generate_today_todos_preserves_existing_items_on_empty_or_truncated_output(self) -> None:
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(tmp)
+            day = "2026-12-22"
+            store = ir.InterestReadingStore(base)
+            store.save_auto_todos(
+                day,
+                [{"category": "work", "title": "提交周报", "detail": "周五前", "source": "今日日志"}],
+                now=100.0,
+                evidence_sha256="prev-sha",
+            )
+            bundle = {"pack": {"recent_journals": [{"path": "journal/2026-12-22.md", "excerpt": "今天要提交周报并联系客户"}]}}
+
+            with patch("morning_briefing.build_holistic_briefing_pack", return_value=bundle):
+                # Empty output (e.g. thinking exhausted max_tokens) must preserve existing todos and evidence hash.
+                after_empty = ir.generate_today_todos(base, day=day, chat_db=db, now=200.0, llm_fn=lambda _p: "")
+                self.assertEqual([it["title"] for it in after_empty], ["提交周报"])
+                self.assertEqual(store.get_todos_evidence_sha256(day), "prev-sha")
+
+                # Truncated malformed JSON must likewise preserve existing todos.
+                after_trunc = ir.generate_today_todos(
+                    base, day=day, chat_db=db, now=210.0, llm_fn=lambda _p: '{"work": [{"title": "截断'
+                )
+                self.assertEqual([it["title"] for it in after_trunc], ["提交周报"])
+                self.assertEqual(store.get_todos_evidence_sha256(day), "prev-sha")
+
+                # Explicit valid empty JSON lists still clear auto todos as requested.
+                after_clear = ir.generate_today_todos(
+                    base, day=day, chat_db=db, now=220.0, llm_fn=lambda _p: '{"work": [], "life": []}'
+                )
+                self.assertEqual(after_clear, [])
+                self.assertNotEqual(store.get_todos_evidence_sha256(day), "prev-sha")
+
 
 if __name__ == "__main__":
     unittest.main()

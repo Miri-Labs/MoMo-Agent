@@ -959,6 +959,464 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             self.assertEqual(relayed.context_window, 1_000_000)
             self.assertEqual(relayed.compat, {"supportsStore": False})
 
+    def test_mandatory_adaptive_thinking_effort_propagation_across_dsh_and_direct_http(self) -> None:
+        from backends.direct_http.oneshot import run_direct_http_curator_loop, run_direct_http_oneshot
+        from backends.protocols import OneshotRequest
+        from model_catalog import build_dsh_reasoning_efforts, resolve_custom_model_profile
+        from superagent_runtime import DEFAULT_PROACTIVE_RULES, seed_superagent_orchestrator
+
+        # 1. `build_dsh_reasoning_efforts` matches dsh-llm-pi-ai contract (omit unsupported levels; only `off` may be None).
+        self.assertEqual(
+            build_dsh_reasoning_efforts(
+                True,
+                {"off": None, "minimal": None, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            ),
+            {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+        )
+        self.assertEqual(
+            build_dsh_reasoning_efforts(
+                True,
+                {"off": None, "minimal": None, "low": "low", "medium": None, "high": "high", "xhigh": None, "max": "max"},
+            ),
+            {"low": "low", "high": "high", "max": "max"},
+        )
+        self.assertEqual(
+            build_dsh_reasoning_efforts(True, {"max": "max"}),
+            {"off": None, "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "max": "max"},
+        )
+        self.assertIsNone(build_dsh_reasoning_efforts(False, {"low": "low"}))
+
+        # 2. MiniMax-M3.1-Flash (offline builtin AND catalog-backed) + DeepSeek-Flash + custom Anthropic proxy + opt-out.
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_dir = Path(tmp) / "providers_data"
+            cat_dir.mkdir()
+            (cat_dir / "minimax-cn.json").write_text(json.dumps({
+                "anthropic-messages": {
+                    "chat:MiniMax-M3.1-Flash": {
+                        "id": "MiniMax-M3.1-Flash",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.minimaxi.com/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 524_288,
+                        "thinkingLevelMap": {
+                            "off": None, "minimal": None, "low": "low", "medium": "medium",
+                            "high": "high", "xhigh": "xhigh", "max": "max",
+                        },
+                        "compat": {"forceAdaptiveThinking": True},
+                        "type": "chat",
+                    },
+                    "chat:DeepSeek-Flash": {
+                        "id": "DeepSeek-Flash",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.minimaxi.com/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 393_216,
+                        "thinkingLevelMap": {
+                            "off": None, "minimal": None, "low": "low", "medium": None,
+                            "high": "high", "xhigh": None, "max": "max",
+                        },
+                        "compat": {"forceAdaptiveThinking": True},
+                        "type": "chat",
+                    },
+                    "chat:MiniMax-M2.7": {
+                        "id": "MiniMax-M2.7",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.minimaxi.com/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 204_800,
+                        "maxTokens": 131_072,
+                        "type": "chat",
+                    },
+                }
+            }), encoding="utf-8")
+            # Aggregator entry with the same model id under openai-completions must not clobber anthropic-messages lookup.
+            (cat_dir / "opencode-go.json").write_text(json.dumps({
+                "openai-completions": {
+                    "chat:MiniMax-M3.1-Flash": {
+                        "id": "MiniMax-M3.1-Flash",
+                        "api": "openai-completions",
+                        "baseUrl": "https://opencode.ai/zen/go/v1",
+                        "reasoning": True,
+                        "contextWindow": 200_000,
+                        "maxTokens": 65_536,
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+
+            m31 = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(m31.reasoning)
+            self.assertTrue(m31.reasoning.adaptive)
+            self.assertTrue(m31.reasoning.mandatory)
+            self.assertEqual(m31.compat, {"forceAdaptiveThinking": True})
+            self.assertEqual(
+                m31.reasoning.efforts,
+                {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            )
+            self.assertEqual(m31.reasoning.default_effort, "medium")
+            self.assertEqual(m31.reasoning.min_effort, "low")
+            self.assertFalse(m31.reasoning.explicit_override)
+
+            # Custom Anthropic proxy still inherits mandatory adaptive thinking without being overwritten by aggregator.
+            proxied = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://my-proxy.example/anthropic",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(proxied.reasoning)
+            self.assertTrue(proxied.reasoning.adaptive)
+            self.assertTrue(proxied.reasoning.mandatory)
+            self.assertEqual(proxied.context_window, 1_000_000)
+            self.assertEqual(proxied.reasoning.default_effort, "medium")
+            self.assertEqual(proxied.reasoning.min_effort, "low")
+
+            # Generic OpenAI-compat relay must NOT hit aggregator's 200K `opencode-go` entry in `by_api_id`;
+            # it must retain the direct vendor's 1,000,000 context window while staying on openai-completions.
+            relayed_openai = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://my-proxy.example/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(relayed_openai.wire_api, "openai-completions")
+            self.assertEqual(relayed_openai.context_window, 1_000_000)
+            self.assertEqual(relayed_openai.compat, {"supportsStore": False})
+            self.assertIsNone(relayed_openai.reasoning)
+
+            # Direct aggregator host match still honors aggregator's own context window.
+            direct_agg = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://opencode.ai/zen/go/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(direct_agg.context_window, 200_000)
+
+            # DeepSeek-Flash omits `medium` in pi-ai catalog, so default must safely pick `low` (never unsupported `medium`).
+            ds_flash = resolve_custom_model_profile(
+                "DeepSeek-Flash",
+                base_url="https://api.minimaxi.com/anthropic",
+                model_cfg={"default": "DeepSeek-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(ds_flash.reasoning)
+            self.assertTrue(ds_flash.reasoning.adaptive)
+            self.assertTrue(ds_flash.reasoning.mandatory)
+            self.assertEqual(ds_flash.reasoning.efforts, {"low": "low", "high": "high", "max": "max"})
+            self.assertEqual(ds_flash.reasoning.default_effort, "low")
+            self.assertEqual(ds_flash.reasoning.min_effort, "low")
+
+            # Explicit user `model.reasoning_effort` override wins across roles; unsupported value falls back safely.
+            override = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash", "reasoning_effort": "high"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(override.reasoning)
+            self.assertEqual(override.reasoning.default_effort, "high")
+            self.assertTrue(override.reasoning.explicit_override)
+
+            invalid_override = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash", "reasoning_effort": "off"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(invalid_override.reasoning)
+            self.assertEqual(invalid_override.reasoning.default_effort, "medium")
+            self.assertFalse(invalid_override.reasoning.explicit_override)
+
+            # Non-adaptive MiniMax-M2.7 and explicit openai-completions opt-out stay untouched.
+            m27 = resolve_custom_model_profile(
+                "MiniMax-M2.7",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M2.7"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNone(m27.reasoning)
+
+            optout = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash", "api": "openai-completions"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(optout.compat, {"supportsStore": False})
+            self.assertIsNone(optout.reasoning)
+
+            # Cross-protocol pi-ai mandatory reasoning: openai-completions model with supportsReasoningEffort + off:null (e.g. glm-5.3).
+            (cat_dir / "zai-coding-cn.json").write_text(json.dumps({
+                "openai-completions": {
+                    "chat:glm-5.3": {
+                        "id": "glm-5.3",
+                        "api": "openai-completions",
+                        "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 131_072,
+                        "thinkingLevelMap": {
+                            "off": None, "minimal": None, "low": "low", "medium": None,
+                            "high": "high", "xhigh": None, "max": "max",
+                        },
+                        "compat": {
+                            "supportsStore": False,
+                            "supportsReasoningEffort": True,
+                            "thinkingFormat": "zai",
+                        },
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+            # Direct-vendor tie-breaker prefers mandatory-adaptive entry regardless of filename alphabetical order.
+            order_dir = Path(tmp) / "order_tiebreak"
+            order_dir.mkdir()
+            (order_dir / "a-plain.json").write_text(json.dumps({
+                "anthropic-messages": {
+                    "chat:Test-Adaptive": {
+                        "id": "Test-Adaptive",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://a.example/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 500_000,
+                        "maxTokens": 65_536,
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+            (order_dir / "z-adaptive.json").write_text(json.dumps({
+                "anthropic-messages": {
+                    "chat:Test-Adaptive": {
+                        "id": "Test-Adaptive",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://z.example/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 65_536,
+                        "thinkingLevelMap": {"off": None, "low": "low", "high": "high"},
+                        "compat": {"forceAdaptiveThinking": True},
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+            tied = resolve_custom_model_profile(
+                "Test-Adaptive",
+                base_url="https://relay.example/anthropic",
+                model_cfg={"default": "Test-Adaptive"},
+                catalog_dirs=[order_dir],
+            )
+            self.assertIsNotNone(tied.reasoning)
+            self.assertTrue(tied.reasoning.adaptive)
+            self.assertEqual(tied.context_window, 1_000_000)
+
+            zai_dir = Path(tmp) / "zai_only"
+            zai_dir.mkdir()
+            (zai_dir / "zai-coding-cn.json").write_text((cat_dir / "zai-coding-cn.json").read_text(encoding="utf-8"), encoding="utf-8")
+            glm53 = resolve_custom_model_profile(
+                "glm-5.3",
+                base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+                model_cfg={"default": "glm-5.3"},
+                catalog_dirs=[zai_dir],
+            )
+            self.assertIsNotNone(glm53.reasoning)
+            self.assertTrue(glm53.reasoning.mandatory)
+            self.assertFalse(glm53.reasoning.adaptive)
+            self.assertEqual(glm53.reasoning.efforts, {"low": "low", "high": "high", "max": "max"})
+            self.assertEqual(glm53.reasoning.default_effort, "low")
+            self.assertEqual(glm53.reasoning.min_effort, "low")
+
+        # 3. `resolve_superagent_llm`, `prepare_dsh_instance`, direct-HTTP oneshot, and multi-turn curator replay.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["compat"], {"forceAdaptiveThinking": True})
+            self.assertEqual(provider_cfg["reasoning"], "medium")
+            self.assertEqual(
+                provider_cfg["models"][0]["reasoningEfforts"],
+                {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            )
+            self.assertEqual(llm["reasoning"]["default_effort"], "medium")
+            self.assertEqual(llm["reasoning"]["min_effort"], "low")
+            self.assertTrue(llm["reasoning"]["adaptive"])
+            self.assertTrue(llm["reasoning"]["mandatory"])
+
+            instance = prepare_dsh_instance(data, python_executable=Path(sys.executable), dsh_port=19843)
+            self.assertEqual(instance["default_reasoning"], "medium")
+            self.assertEqual(instance["eval_reasoning_effort"], "low")
+
+            # Direct HTTP oneshot emits thinking:adaptive + output_config.effort and adds headroom for >= 1024 requests.
+            captured_kwargs: list[dict] = []
+            fake_resp = Mock(
+                content=[Mock(type="thinking", thinking="brief"), Mock(type="text", text='{"work": [], "life": []}')],
+                stop_reason="end_turn",
+                usage=Mock(input_tokens=10, output_tokens=20, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+            )
+            fake_client = Mock()
+            fake_client.__enter__ = Mock(return_value=fake_client)
+            fake_client.__exit__ = Mock(return_value=False)
+
+            def fake_create(**kwargs):
+                captured_kwargs.append(kwargs)
+                return fake_resp
+
+            fake_client.messages.create.side_effect = fake_create
+            with patch("anthropic_transport.build_anthropic_client", return_value=fake_client):
+                run_direct_http_oneshot(data, OneshotRequest(prompt="todos", max_tokens=2048, usage_source="today_todos"))
+                run_direct_http_oneshot(
+                    data,
+                    OneshotRequest(prompt="brief", max_tokens=4096, reasoning_effort="medium", usage_source="today_briefing"),
+                )
+                run_direct_http_oneshot(data, OneshotRequest(prompt="probe", max_tokens=256, usage_source="triage"))
+            self.assertEqual(captured_kwargs[0]["thinking"], {"type": "adaptive"})
+            self.assertEqual(captured_kwargs[0]["output_config"], {"effort": "low"})
+            self.assertEqual(captured_kwargs[0]["max_tokens"], 4096)
+            self.assertEqual(captured_kwargs[1]["thinking"], {"type": "adaptive"})
+            self.assertEqual(captured_kwargs[1]["output_config"], {"effort": "medium"})
+            self.assertEqual(captured_kwargs[1]["max_tokens"], 8192)
+            self.assertEqual(captured_kwargs[2]["output_config"], {"effort": "low"})
+            self.assertEqual(captured_kwargs[2]["max_tokens"], 256)
+
+            # Direct HTTP multi-turn curator loop preserves `thinking` (with signature) and `redacted_thinking`
+            # blocks BEFORE `tool_use` on round 2+ when adaptive thinking is active.
+            from types import SimpleNamespace
+
+            curator_kwargs: list[dict] = []
+            round1_resp = SimpleNamespace(
+                content=[
+                    SimpleNamespace(type="thinking", thinking="plan search", signature="sig_c1"),
+                    SimpleNamespace(type="redacted_thinking", data="redacted_blob_1"),
+                    SimpleNamespace(type="text", text="Checking web."),
+                    SimpleNamespace(type="tool_use", id="toolu_1", name="web_search", input={"query": "momo"}),
+                ],
+                stop_reason="tool_use",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=30, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+            )
+            round2_resp = SimpleNamespace(
+                content=[
+                    SimpleNamespace(type="thinking", thinking="done", signature="sig_c2"),
+                    SimpleNamespace(type="text", text='{"items": []}'),
+                ],
+                stop_reason="end_turn",
+                usage=SimpleNamespace(input_tokens=40, output_tokens=15, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+            )
+
+            def fake_stream_create(_client, kwargs):
+                curator_kwargs.append(json.loads(json.dumps(kwargs)))
+                return round1_resp if len(curator_kwargs) == 1 else round2_resp
+
+            with patch("anthropic_transport.build_anthropic_client", return_value=fake_client), \
+                 patch("anthropic_transport.create_anthropic_message", side_effect=fake_stream_create):
+                curated = run_direct_http_curator_loop(
+                    data,
+                    "sys",
+                    "curate",
+                    tools=[{"type": "function", "function": {"name": "web_search", "description": "s", "parameters": {"type": "object"}}}],
+                    search_fn=lambda q, n: {"data": {"web": [{"title": "T", "url": "https://example.com", "snippet": "S"}]}},
+                    extract_fn=lambda u, n: {},
+                    discovered_urls=set(),
+                    url_validator=lambda u: True,
+                    max_rounds=3,
+                )
+            self.assertEqual(curated, '{"items": []}')
+            self.assertEqual(len(curator_kwargs), 2)
+            self.assertEqual(curator_kwargs[0]["thinking"], {"type": "adaptive"})
+            self.assertEqual(curator_kwargs[0]["output_config"], {"effort": "low"})
+            self.assertEqual(curator_kwargs[0]["max_tokens"], 8192)
+            replayed_assistant = next(m for m in curator_kwargs[1]["messages"] if m["role"] == "assistant")
+            self.assertEqual(
+                [b["type"] for b in replayed_assistant["content"]],
+                ["thinking", "redacted_thinking", "text", "tool_use"],
+            )
+            self.assertEqual(replayed_assistant["content"][0], {"type": "thinking", "thinking": "plan search", "signature": "sig_c1"})
+            self.assertEqual(replayed_assistant["content"][1], {"type": "redacted_thinking", "data": "redacted_blob_1"})
+
+        # 4. `seed_superagent_orchestrator` applies `eval.model.reasoningEffort` while keeping executor on provider default,
+        # and strips stale `reasoningEffort` when switching back to a non-adaptive model.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            (work.parent / "state").mkdir()
+            settings = {
+                "sources": [
+                    {"id": "momo", "revision": 1, "value": {"enabled": True, "config": {"bridgeUrl": "http://127.0.0.1:5678"}}},
+                ],
+                "blocks": {
+                    "policy": {"revision": 1, "value": {"rules": DEFAULT_PROACTIVE_RULES, "sources": {"momo": {
+                        "allowed": [{"id": "owner"}], "bots": [{"id": "recorder"}], "admission": {}}}}},
+                    "eval": {"revision": 1, "value": {"mode": "observe", "timeoutSeconds": 180}},
+                    "executor": {"revision": 1, "value": {"directory": str(work)}},
+                },
+            }
+            writes: list[tuple[str, dict]] = []
+
+            def request(port, method, path, payload=None, **kwargs):
+                if method == "PUT":
+                    writes.append((path, payload))
+                    if path == "/orchestrator/api/settings/eval":
+                        settings["blocks"]["eval"]["value"] = payload["value"]
+                    elif path == "/orchestrator/api/settings/executor":
+                        settings["blocks"]["executor"]["value"] = payload["value"]
+                    return {}
+                return {
+                    "/orchestrator/api/settings": settings,
+                    "/orchestrator/api/prompts": {"current": {"revision": 4}},
+                    "/orchestrator/api/state": {"health": {"runtime": {"state": "ready"}}},
+                }[path]
+
+            with patch("superagent_runtime.dsh_api_request", side_effect=request):
+                seed_superagent_orchestrator(
+                    dsh_port=1235,
+                    gateway_port=5678,
+                    work_dir=work,
+                    proactive_mode="observe",
+                    dsh_provider="momo-custom",
+                    model_id="MiniMax-M3.1-Flash",
+                    eval_reasoning_effort="low",
+                )
+            eval_put = next(p for path, p in writes if path == "/orchestrator/api/settings/eval")
+            exec_put = next(p for path, p in writes if path == "/orchestrator/api/settings/executor")
+            self.assertEqual(
+                eval_put["value"]["model"],
+                {"provider": "momo-custom", "model": "MiniMax-M3.1-Flash", "reasoningEffort": "low"},
+            )
+            self.assertEqual(
+                exec_put["value"]["model"],
+                {"provider": "momo-custom", "model": "MiniMax-M3.1-Flash"},
+            )
+
+            writes.clear()
+            with patch("superagent_runtime.dsh_api_request", side_effect=request):
+                seed_superagent_orchestrator(
+                    dsh_port=1235,
+                    gateway_port=5678,
+                    work_dir=work,
+                    proactive_mode="observe",
+                    dsh_provider="momo-custom",
+                    model_id="deepseek-chat",
+                    eval_reasoning_effort=None,
+                )
+            eval_put2 = next(p for path, p in writes if path == "/orchestrator/api/settings/eval")
+            self.assertEqual(
+                eval_put2["value"]["model"],
+                {"provider": "momo-custom", "model": "deepseek-chat"},
+            )
+            self.assertNotIn("reasoningEffort", eval_put2["value"]["model"])
+
     def test_superagent_runtime_loads_standalone_via_spec_from_file_location(self) -> None:
         # Mirrors Scripts/bundle-mac-runtime.py loading superagent_runtime.py in an isolated
         # interpreter without Apps/MacApp/Runtime pre-added to sys.path.

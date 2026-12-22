@@ -194,7 +194,7 @@ def _execute_direct_http_oneshot(
                 )
 
     if provider == "anthropic" or wire_api == "anthropic-messages":
-        from anthropic_transport import build_anthropic_client, build_anthropic_kwargs, is_oauth_token
+        from anthropic_transport import build_anthropic_client, build_anthropic_kwargs_for_llm, is_oauth_token
         from model_catalog import normalize_anthropic_base_url
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
@@ -203,12 +203,13 @@ def _execute_direct_http_oneshot(
         if request.system_prompt:
             messages.append({"role": "system", "content": request.system_prompt})
         messages.append({"role": "user", "content": request.prompt})
-        kwargs = build_anthropic_kwargs(
+        kwargs = build_anthropic_kwargs_for_llm(
+            llm,
             model=model_id,
             messages=messages,
             tools=None,
             max_tokens=int(request.max_tokens or 4096),
-            reasoning_config={"enabled": False},
+            reasoning_effort=request.reasoning_effort,
             is_oauth=is_oauth_token(token),
             base_url=anthropic_base,
         )
@@ -245,11 +246,22 @@ def _execute_direct_http_oneshot(
     chat_kwargs: dict[str, Any] = dict(model=model_id, messages=messages)
     if isinstance(request.max_tokens, int) and not isinstance(request.max_tokens, bool) and request.max_tokens > 0:
         chat_kwargs["max_tokens"] = request.max_tokens
-    if request.reasoning_effort and (
+    supports_reasoning_effort = (
         host == "api.openai.com"
         or (isinstance(compat, dict) and compat.get("supportsReasoningEffort") is True)
-    ):
-        chat_kwargs["reasoning_effort"] = request.reasoning_effort
+    )
+    if supports_reasoning_effort:
+        from model_catalog import ReasoningCapabilities
+
+        caps = ReasoningCapabilities.from_mapping(llm.get("reasoning"))
+        if request.reasoning_effort:
+            effort = caps.resolve_effort(request.reasoning_effort) if caps is not None else request.reasoning_effort
+            if effort:
+                chat_kwargs["reasoning_effort"] = effort
+        elif caps is not None and caps.mandatory:
+            effort = caps.resolve_effort()
+            if effort:
+                chat_kwargs["reasoning_effort"] = effort
     with background_provider_request(data, scope), OpenAI(
         api_key=llm["env"]["MOMO_LLM_API_KEY"],
         base_url=llm["base_url"],
@@ -390,8 +402,9 @@ def run_direct_http_curator_loop(
     if provider == "anthropic" or wire_api == "anthropic-messages":
         from anthropic_transport import (
             build_anthropic_client,
-            build_anthropic_kwargs,
+            build_anthropic_kwargs_for_llm,
             create_anthropic_message,
+            extract_anthropic_assistant_content,
             is_oauth_token,
         )
         from model_catalog import normalize_anthropic_base_url
@@ -403,12 +416,12 @@ def run_direct_http_curator_loop(
             for round_idx in range(max_rounds):
                 check_stop()
                 tools_for_turn = tools if round_idx < max_rounds - 1 else None
-                kwargs = build_anthropic_kwargs(
+                kwargs = build_anthropic_kwargs_for_llm(
+                    llm,
                     model=model_id,
                     messages=messages,
                     tools=tools_for_turn,
                     max_tokens=4096,
-                    reasoning_config={"enabled": False},
                     is_oauth=is_oauth,
                     base_url=anthropic_base,
                 )
@@ -426,7 +439,7 @@ def run_direct_http_curator_loop(
                     return "".join(text_blocks).strip()
                 messages.append({
                     "role": "assistant",
-                    "content": "".join(text_blocks) or None,
+                    "content": extract_anthropic_assistant_content(resp.content),
                     "tool_calls": [
                         {
                             "id": b.id,

@@ -680,6 +680,7 @@ class SuperAgentGateway:
         self.dsh_provider = ""
         self.dsh_wire_api = ""
         self.dsh_context_window: int | None = None
+        self.dsh_eval_reasoning_effort: str | None = None
         self.dsh_ready = False
         self.dsh_error: str | None = None
         self.dsh_proc: subprocess.Popen | None = None
@@ -1113,6 +1114,7 @@ class SuperAgentGateway:
         self.dsh_provider = instance["dsh_provider"]
         self.dsh_wire_api = str(instance.get("wire_api") or "")
         self.dsh_context_window = instance.get("context_window")
+        self.dsh_eval_reasoning_effort = instance.get("eval_reasoning_effort")
         self.dsh_provider_scope = provider_scope(self.data, self.dsh_provider, base_url=instance.get("base_url"))
         self.dsh_work_dir = instance["work_dir"]
         codex_token = str(instance["llm_env"].get("MOMO_LLM_API_KEY") or "").strip() if self.dsh_provider == "openai-codex" else ""
@@ -1157,7 +1159,7 @@ class SuperAgentGateway:
         finally:
             os.close(log_fd)
         log.info(
-            "dsh.started pid=%d port=%d provider=%s model=%s host=%s wire_api=%s ctx=%s rotated=%s",
+            "dsh.started pid=%d port=%d provider=%s model=%s host=%s wire_api=%s ctx=%s reasoning=%s eval_effort=%s rotated=%s",
             proc.pid,
             self.dsh_port,
             self.dsh_provider,
@@ -1165,6 +1167,8 @@ class SuperAgentGateway:
             safe_endpoint_host(instance.get("base_url")) or "-",
             self.dsh_wire_api or "-",
             self.dsh_context_window if self.dsh_context_window is not None else "-",
+            instance.get("default_reasoning") or "-",
+            self.dsh_eval_reasoning_effort or "-",
             rotated,
         )
         self.dsh_proc = proc
@@ -1234,6 +1238,7 @@ class SuperAgentGateway:
                             proactive_mode=proactive_mode,
                             dsh_provider=self.dsh_provider,
                             model_id=self.model_name,
+                            eval_reasoning_effort=self.dsh_eval_reasoning_effort,
                         )
                         self._cached_state = state
                         self._dsh_consecutive_failures = 0
@@ -3042,6 +3047,13 @@ class SuperAgentGateway:
                     if normalized:
                         markdown = normalized
                         generated_ok = True
+                    else:
+                        log.warning(
+                            "Morning briefing generation returned empty/unusable output (day=%s silent=%s chars=%d)",
+                            day,
+                            silent,
+                            len(generated or ""),
+                        )
                 except Exception as exc:
                     self._record_provider_issue(exc)
                     log.warning("Morning briefing using recent evidence after %s", type(exc).__name__)
@@ -5823,8 +5835,9 @@ class SuperAgentGateway:
         if provider == "anthropic" or wire_api == "anthropic-messages":
             from anthropic_transport import (
                 build_anthropic_client,
-                build_anthropic_kwargs,
+                build_anthropic_kwargs_for_llm,
                 create_anthropic_message,
+                extract_anthropic_assistant_content,
                 is_oauth_token,
             )
             from model_catalog import normalize_anthropic_base_url
@@ -5835,12 +5848,12 @@ class SuperAgentGateway:
             with background_provider_request(self.data, scope), build_anthropic_client(token, anthropic_base, timeout=120) as client:
                 while True:
                     check_round()
-                    kwargs = build_anthropic_kwargs(
+                    kwargs = build_anthropic_kwargs_for_llm(
+                        llm,
                         model=model_id,
                         messages=messages,
                         tools=openai_tools,
                         max_tokens=8192,
-                        reasoning_config={"enabled": False},
                         is_oauth=is_oauth,
                         base_url=anthropic_base,
                     )
@@ -5862,7 +5875,7 @@ class SuperAgentGateway:
                     messages.append(
                         {
                             "role": "assistant",
-                            "content": "".join(text_blocks) or None,
+                            "content": extract_anthropic_assistant_content(resp.content),
                             "tool_calls": [
                                 {
                                     "id": b.id,
