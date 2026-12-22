@@ -877,4 +877,22 @@ test('chat.css defines Muse spine corners and refined centered three-dot wave ac
     assert.ok(css.includes('transform: translateY(0) scale(.96)'), `${cssPath}: typing-wave resting baseline must center on y=0`);
   }
 });
+
+test('mobile chat WebView locks pinch-to-zoom while preserving horizontal scrollers', () => {
+  for (const htmlPath of [
+    path.join(web, 'index.html'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/index.html')
+  ]) {
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    assert.match(html, /maximum-scale=1(?:\.0)?\b/, `${htmlPath}: must lock maximum-scale=1`);
+    assert.ok(html.includes('user-scalable=no'), `${htmlPath}: must set user-scalable=no`);
+  }
+  const css = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+  assert.ok(css.includes('touch-action: pan-y;'), 'chat.css: must lock coarse-pointer touch-action to pan-y');
+  assert.ok(css.includes('.table-scroll') && css.includes('.katex-display'), 'chat.css: must keep horizontal scrollers');
+  const swift = fs.readFileSync(path.join(__dirname, '../../Apps/ClientUI/ChatRendererView.swift'), 'utf8');
+  assert.ok(swift.includes('ignoresViewportScaleLimits = false'), 'ChatRendererView.swift: must respect viewport scale limits');
+  assert.ok(swift.includes('bouncesZoom = false'), 'ChatRendererView.swift: must disable bouncesZoom');
+  assert.ok(swift.includes('pinchGestureRecognizer?.isEnabled = false'), 'ChatRendererView.swift: must disable pinchGestureRecognizer');
+});
 console.log(`${passed} renderer core tests passed`);

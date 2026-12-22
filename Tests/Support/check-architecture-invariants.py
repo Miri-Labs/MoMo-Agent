@@ -6155,19 +6155,6 @@ def main() -> int:
             ios_asset == android_asset,
             f"WebView chat asset parity violated: Apps/AndroidApp/app/src/main/assets/chat/{asset_name} drifted from iOS Web/{asset_name}",
         )
-    android_chat_html = read("Apps/AndroidApp/app/src/main/assets/chat/index.html")
-    zoom_locked_viewport = lambda html: (
-        re.search(r"maximum-scale=1(?:\.0)?\b", html) is not None
-        and "user-scalable=no" in html
-    )
-    check(
-        zoom_locked_viewport(chat_html)
-        and zoom_locked_viewport(android_chat_html)
-        and "ignoresViewportScaleLimits = false" in chat_renderer
-        and "bouncesZoom = false" in chat_renderer
-        and "pinchGestureRecognizer?.isEnabled = false" in chat_renderer,
-        "Chat WebView zoom lock: iOS/Android index.html must lock viewport (maximum-scale=1, user-scalable=no) and ChatRendererView.swift must lock WKWebView zoom on iOS",
-    )
     try:
         sa_gw_ast = ast.parse(gateway_py, filename="superagent_gateway.py")
         agy_gw_ast = ast.parse(agy_gw_py, filename="backends/agy/gateway.py")
