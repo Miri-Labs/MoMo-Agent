@@ -101,6 +101,8 @@ _LEGACY_MANUAL_THINKING_CLAUDE = (
 )
 _MANDATORY_THINKING_CLAUDE = ("claude-fable", "claude-opus-5-5", "claude-opus-5.5")
 _BETWEEN_TOOLS_OFF_CLAUDE = ("claude-sonnet-5-5", "claude-sonnet-5.5")
+_ADAPTIVE_THINKING_MIN_REQUEST_TOKENS = 1_024
+_ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS = 4_096
 _OUTPUT_LIMITS = {
     "claude-fable": 128_000,
     "claude-sonnet-5": 128_000,
@@ -953,6 +955,91 @@ def build_anthropic_kwargs(
     if isinstance(reasoning_config, dict):
         kwargs.update(_thinking_kwargs(reasoning_config, normalized_model, base_url=base_url))
     return kwargs
+
+
+def extract_anthropic_assistant_content(content_blocks: Any) -> list[dict[str, Any]] | str | None:
+    """Preserve `thinking` / `redacted_thinking` blocks alongside `text` for multi-turn tool replay.
+
+    Anthropic Messages API requires assistant messages preceding `tool_result` turns to keep
+    their original `thinking` (with `signature`) / `redacted_thinking` (with `data`) blocks
+    in order before `tool_use` blocks whenever thinking is enabled.
+    """
+    replay: list[dict[str, Any]] = []
+    has_thinking = False
+    text_parts: list[str] = []
+    for block in content_blocks or ():
+        btype = getattr(block, "type", None)
+        if btype == "thinking":
+            thinking_text = getattr(block, "thinking", None)
+            signature = getattr(block, "signature", None)
+            text_val = thinking_text if isinstance(thinking_text, str) else ""
+            sig_val = signature if isinstance(signature, str) else None
+            if not text_val.strip() and not (sig_val and sig_val.strip()):
+                continue
+            entry: dict[str, Any] = {"type": "thinking", "thinking": text_val}
+            if sig_val is not None:
+                entry["signature"] = sig_val
+            replay.append(entry)
+            has_thinking = True
+        elif btype == "redacted_thinking":
+            data = getattr(block, "data", None)
+            if isinstance(data, str) and data:
+                replay.append({"type": "redacted_thinking", "data": data})
+                has_thinking = True
+        elif btype == "text":
+            text = getattr(block, "text", None)
+            if isinstance(text, str) and text:
+                text_parts.append(text)
+                if text.strip():
+                    replay.append({"type": "text", "text": text})
+    if has_thinking:
+        return replay
+    joined = "".join(text_parts)
+    return joined or None
+
+
+def build_anthropic_kwargs_for_llm(
+    llm: dict[str, Any] | None,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    max_tokens: int,
+    reasoning_effort: str | None = None,
+    tool_choice: str | None = None,
+    is_oauth: bool = False,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """Build Anthropic Messages kwargs using resolved catalog reasoning capabilities & thinking headroom."""
+    from model_catalog import ReasoningCapabilities
+
+    caps = ReasoningCapabilities.from_mapping(llm.get("reasoning") if isinstance(llm, dict) else None)
+    reasoning_config: dict[str, Any] = {"enabled": False}
+    effective_max_tokens = max(1, int(max_tokens))
+    if caps is not None and caps.adaptive and caps.mandatory:
+        effort = caps.resolve_effort(reasoning_effort)
+        if effort:
+            reasoning_config = {"adaptive": True, "effort": effort}
+            if effective_max_tokens >= _ADAPTIVE_THINKING_MIN_REQUEST_TOKENS:
+                expanded = effective_max_tokens + min(
+                    effective_max_tokens,
+                    _ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS,
+                )
+                max_cap = llm.get("default_max_tokens") if isinstance(llm, dict) else None
+                if isinstance(max_cap, int) and not isinstance(max_cap, bool) and max_cap > 0:
+                    effective_max_tokens = min(expanded, max_cap)
+                else:
+                    effective_max_tokens = expanded
+    return build_anthropic_kwargs(
+        model=model,
+        messages=messages,
+        tools=tools,
+        max_tokens=effective_max_tokens,
+        reasoning_config=reasoning_config,
+        tool_choice=tool_choice,
+        is_oauth=is_oauth,
+        base_url=base_url,
+    )
 
 
 class _UsageNormalizingStream:

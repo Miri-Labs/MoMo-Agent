@@ -112,10 +112,8 @@ SUPPORTED_CACHE_CONTROL_FORMATS = frozenset({"anthropic"})
 
 THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 _BASE_THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high"})
-_DEFAULT_ADAPTIVE_EFFORT_PREFERENCE: tuple[str, ...] = ("medium", "low", "high")
-_LOWEST_ADAPTIVE_EFFORT_PREFERENCE: tuple[str, ...] = ("low", "minimal", "medium", "high")
-_ADAPTIVE_THINKING_MIN_REQUEST_TOKENS = 1_024
-_ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS = 4_096
+_DEFAULT_EFFORT_PREFERENCE: tuple[str, ...] = ("medium", "low", "high")
+_MIN_EFFORT_PREFERENCE: tuple[str, ...] = ("low", "minimal", "medium", "high")
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AGGREGATOR_CATALOGS = frozenset({
@@ -143,6 +141,65 @@ class ModelSpec:
 
 
 @dataclass(frozen=True)
+class ReasoningCapabilities:
+    """Pure catalog-derived reasoning capabilities & bounded effort defaults for a model."""
+
+    efforts: dict[str, str | None]
+    mandatory: bool = False
+    adaptive: bool = False
+    default_effort: str | None = None
+    min_effort: str | None = None
+    explicit_override: bool = False
+
+    def resolve_effort(self, requested: str | None = None) -> str | None:
+        """Return the wire spelling for `requested` when supported, else `min_effort` / `default_effort`."""
+        req = str(requested or "").strip().lower()
+        if req and req != "off":
+            wire = self.efforts.get(req)
+            if isinstance(wire, str) and wire:
+                return wire
+        for fallback in (self.min_effort, self.default_effort, "low"):
+            key = str(fallback or "").strip().lower()
+            if not key or key == "off":
+                continue
+            wire = self.efforts.get(key)
+            if isinstance(wire, str) and wire:
+                return wire
+            if not self.efforts:
+                return key
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "efforts": dict(self.efforts),
+            "mandatory": self.mandatory,
+            "adaptive": self.adaptive,
+            "default_effort": self.default_effort,
+            "min_effort": self.min_effort,
+            "explicit_override": self.explicit_override,
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: object) -> ReasoningCapabilities | None:
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, dict):
+            return None
+        efforts = raw.get("efforts")
+        efforts_map = dict(efforts) if isinstance(efforts, dict) else {}
+        if not efforts_map and raw.get("mandatory") is not True:
+            return None
+        return cls(
+            efforts=efforts_map,
+            mandatory=bool(raw.get("mandatory") is True),
+            adaptive=bool(raw.get("adaptive") is True),
+            default_effort=str(raw["default_effort"]).strip().lower() if raw.get("default_effort") else None,
+            min_effort=str(raw["min_effort"]).strip().lower() if raw.get("min_effort") else None,
+            explicit_override=bool(raw.get("explicit_override") is True),
+        )
+
+
+@dataclass(frozen=True)
 class ResolvedCustomProfile:
     """Complete `momo-custom` / `google` profile resolution for DSH and direct HTTP."""
 
@@ -153,11 +210,7 @@ class ResolvedCustomProfile:
     compat: dict[str, Any]
     stream_idle_timeout_ms: int
     catalog_source: str
-    reasoning_efforts: dict[str, str | None] | None = None
-    default_reasoning: str | None = None
-    eval_reasoning_effort: str | None = None
-    low_reasoning_effort: str | None = None
-    force_adaptive_thinking: bool = False
+    reasoning: ReasoningCapabilities | None = None
 
 
 # Curated fallback specs for major model families when `pi-ai` provider JSONs are
@@ -213,6 +266,16 @@ _MINIMAX_ADAPTIVE_THINKING_MAP: dict[str, str | None] = {
     "max": "max",
 }
 
+_DEEPSEEK_FLASH_ADAPTIVE_THINKING_MAP: dict[str, str | None] = {
+    "off": None,
+    "minimal": None,
+    "low": "low",
+    "medium": None,
+    "high": "high",
+    "xhigh": None,
+    "max": "max",
+}
+
 # Offline/fallback mandatory adaptive thinking specs for Anthropic-messages models
 # that reject `thinking: {"type": "disabled"}` and default to server-side `max`
 # effort whenever `output_config.effort` is omitted. Only applies when `wire_api`
@@ -220,6 +283,7 @@ _MINIMAX_ADAPTIVE_THINKING_MAP: dict[str, str | None] = {
 _BUILTIN_ANTHROPIC_ADAPTIVE_SPECS: tuple[tuple[re.Pattern[str], dict[str, str | None]], ...] = (
     (re.compile(r"^minimax-m3\.1(?:$|[.-])"), _MINIMAX_ADAPTIVE_THINKING_MAP),
     (re.compile(r"^minimax-m4(?:\.\d+)?(?:$|[.-])"), _MINIMAX_ADAPTIVE_THINKING_MAP),
+    (re.compile(r"^deepseek-flash(?:$|[.-])"), _DEEPSEEK_FLASH_ADAPTIVE_THINKING_MAP),
 )
 
 
@@ -431,6 +495,17 @@ def build_dsh_reasoning_efforts(
     return efforts
 
 
+def _supports_effort_control(wire_api: str, compat: dict[str, Any]) -> bool:
+    """Return True when `wire_api` + `compat` accept explicit reasoning effort values."""
+    if wire_api == "anthropic-messages":
+        return compat.get("forceAdaptiveThinking") is True
+    if wire_api == "openai-completions":
+        return compat.get("supportsReasoningEffort") is True
+    if wire_api == "openai-responses":
+        return True
+    return False
+
+
 def _is_mandatory_adaptive_spec(
     api: str | None,
     compat: dict[str, Any],
@@ -441,6 +516,26 @@ def _is_mandatory_adaptive_spec(
         return False
     efforts = build_dsh_reasoning_efforts(reasoning, thinking_level_map)
     return bool(efforts and "off" not in efforts)
+
+
+def _should_replace_generic(
+    existing: ModelSpec | None,
+    candidate: ModelSpec,
+    *,
+    existing_is_aggregator: bool = False,
+    candidate_is_aggregator: bool = False,
+) -> bool:
+    """Deterministic cross-catalog tie-breaker independent of filename alphabetical order."""
+    if existing is None:
+        return True
+    if existing_is_aggregator and not candidate_is_aggregator:
+        return True
+    if not existing_is_aggregator and candidate_is_aggregator:
+        return False
+    # Among direct-vendor entries, prefer mandatory-adaptive metadata over plain entries.
+    existing_adaptive = existing.compat.get("forceAdaptiveThinking") is True
+    candidate_adaptive = candidate.compat.get("forceAdaptiveThinking") is True
+    return candidate_adaptive and not existing_adaptive
 
 
 @lru_cache(maxsize=8)
@@ -460,6 +555,7 @@ def _load_pi_ai_catalog_index(
     by_api_id: dict[tuple[str, str], ModelSpec] = {}
     by_api_slug: dict[tuple[str, str], ModelSpec] = {}
     by_exact_id: dict[str, ModelSpec] = {}
+    by_exact_id_is_agg: dict[str, bool] = {}
     by_slug: dict[str, ModelSpec] = {}
 
     catalog_dir = Path(catalog_dir_str)
@@ -525,17 +621,27 @@ def _load_pi_ai_catalog_index(
                 if host:
                     by_host_api_id.setdefault((host, api_name, id_lower), host_spec)
                     by_host_id.setdefault((host, id_lower), host_spec)
-                # Prefer direct-vendor entries for cross-catalog lookups; keep aggregator
-                # entries scoped to exact IDs or their own host so aggregator-specific
-                # context windows or protocol wrappers never override direct vendors.
-                if (api_name, id_lower) not in by_api_id or not is_aggregator:
-                    by_api_id[(api_name, id_lower)] = generic_spec
-                if slug and not is_aggregator and (api_name, slug) not in by_api_slug:
-                    by_api_slug[(api_name, slug)] = generic_spec
-                if id_lower not in by_exact_id or not is_aggregator:
+                # Keep `by_api_id`, `by_api_slug`, and `by_slug` strictly direct-vendor so
+                # aggregator wrappers (e.g. opencode-go's 200K openai-completions alias)
+                # never shadow direct-vendor context windows on generic relays.
+                if not is_aggregator:
+                    api_id_key = (api_name, id_lower)
+                    if _should_replace_generic(by_api_id.get(api_id_key), generic_spec):
+                        by_api_id[api_id_key] = generic_spec
+                    if slug:
+                        api_slug_key = (api_name, slug)
+                        if _should_replace_generic(by_api_slug.get(api_slug_key), generic_spec):
+                            by_api_slug[api_slug_key] = generic_spec
+                        if _should_replace_generic(by_slug.get(slug), generic_spec):
+                            by_slug[slug] = generic_spec
+                if _should_replace_generic(
+                    by_exact_id.get(id_lower),
+                    generic_spec,
+                    existing_is_aggregator=by_exact_id_is_agg.get(id_lower, False),
+                    candidate_is_aggregator=is_aggregator,
+                ):
                     by_exact_id[id_lower] = generic_spec
-                if slug and not is_aggregator and slug not in by_slug:
-                    by_slug[slug] = generic_spec
+                    by_exact_id_is_agg[id_lower] = is_aggregator
 
     return by_host_api_id, by_host_id, by_api_id, by_api_slug, by_exact_id, by_slug
 
@@ -703,41 +809,46 @@ def resolve_custom_model_profile(
         # Always omit OpenAI-only `store: false` on third-party endpoints that reject unknown fields.
         compat["supportsStore"] = False
 
-    mandatory_adaptive = bool(
-        wire_api == "anthropic-messages"
-        and compat.get("forceAdaptiveThinking") is True
-        and raw_efforts is not None
+    mandatory_reasoning = bool(
+        raw_efforts is not None
         and "off" not in raw_efforts
+        and _supports_effort_control(wire_api, compat)
     )
+    adaptive_thinking = bool(wire_api == "anthropic-messages" and compat.get("forceAdaptiveThinking") is True)
     requested_effort = (
         str(model_cfg.get("reasoning_effort") or "").strip().lower()
         if isinstance(model_cfg, dict)
         else ""
     )
-    reasoning_efforts: dict[str, str | None] | None = None
-    default_reasoning: str | None = None
-    eval_reasoning_effort: str | None = None
-    low_reasoning_effort: str | None = None
+    reasoning_caps: ReasoningCapabilities | None = None
 
     if raw_efforts:
-        lowest_supported = next(
-            (lvl for lvl in _LOWEST_ADAPTIVE_EFFORT_PREFERENCE if lvl in raw_efforts),
+        min_supported = next(
+            (lvl for lvl in _MIN_EFFORT_PREFERENCE if lvl in raw_efforts),
             next(lvl for lvl in THINKING_LEVELS if lvl != "off" and lvl in raw_efforts),
         )
         if requested_effort and requested_effort in raw_efforts:
-            reasoning_efforts = raw_efforts
-            default_reasoning = requested_effort
-            low_reasoning_effort = lowest_supported
-            # Honor an explicit user `model.reasoning_effort` across all roles without downgrading eval.
-            eval_reasoning_effort = None
-        elif mandatory_adaptive:
-            reasoning_efforts = raw_efforts
-            default_reasoning = next(
-                (lvl for lvl in _DEFAULT_ADAPTIVE_EFFORT_PREFERENCE if lvl in raw_efforts),
-                lowest_supported,
+            reasoning_caps = ReasoningCapabilities(
+                efforts=raw_efforts,
+                mandatory=mandatory_reasoning,
+                adaptive=adaptive_thinking,
+                default_effort=requested_effort,
+                min_effort=min_supported,
+                explicit_override=True,
             )
-            low_reasoning_effort = lowest_supported
-            eval_reasoning_effort = lowest_supported
+        elif mandatory_reasoning:
+            default_effort = next(
+                (lvl for lvl in _DEFAULT_EFFORT_PREFERENCE if lvl in raw_efforts),
+                min_supported,
+            )
+            reasoning_caps = ReasoningCapabilities(
+                efforts=raw_efforts,
+                mandatory=True,
+                adaptive=adaptive_thinking,
+                default_effort=default_effort,
+                min_effort=min_supported,
+                explicit_override=False,
+            )
 
     default_max_tokens = spec.max_tokens if spec is not None else None
     if default_max_tokens is not None:
@@ -754,50 +865,8 @@ def resolve_custom_model_profile(
         compat=compat,
         stream_idle_timeout_ms=DEFAULT_CUSTOM_STREAM_IDLE_TIMEOUT_MS,
         catalog_source=catalog_source,
-        reasoning_efforts=reasoning_efforts,
-        default_reasoning=default_reasoning,
-        eval_reasoning_effort=eval_reasoning_effort,
-        low_reasoning_effort=low_reasoning_effort,
-        force_adaptive_thinking=mandatory_adaptive,
+        reasoning=reasoning_caps,
     )
-
-
-def resolve_anthropic_oneshot_reasoning_config(
-    llm: dict[str, Any] | None,
-    *,
-    requested_effort: str | None = None,
-) -> dict[str, Any]:
-    """Return `reasoning_config` for direct-HTTP Anthropic Messages calls.
-
-    For models with mandatory adaptive thinking (where `thinking: {"type": "disabled"}`
-    is rejected and omitting `output_config.effort` defaults to server-side `max`),
-    returns `{"adaptive": True, "effort": <wire_effort>}` honoring `requested_effort`
-    when supported and otherwise selecting the model's lowest supported effort.
-    For all other models, preserves `{"enabled": False}`.
-    """
-    if not isinstance(llm, dict) or llm.get("force_adaptive_thinking") is not True:
-        return {"enabled": False}
-    efforts = llm.get("reasoning_efforts")
-    efforts_map = efforts if isinstance(efforts, dict) else {}
-    req = str(requested_effort or "").strip().lower()
-    chosen: str | None = None
-    if req and req != "off" and isinstance(efforts_map.get(req), str) and efforts_map[req]:
-        chosen = efforts_map[req]
-    else:
-        for fallback in (llm.get("low_reasoning_effort"), llm.get("default_reasoning"), "low"):
-            key = str(fallback or "").strip().lower()
-            if not key or key == "off":
-                continue
-            wire = efforts_map.get(key)
-            if isinstance(wire, str) and wire:
-                chosen = wire
-                break
-            if not efforts_map:
-                chosen = key
-                break
-    if not chosen:
-        return {"enabled": False}
-    return {"adaptive": True, "effort": chosen}
 
 
 def mandatory_adaptive_anthropic_effort(
@@ -821,7 +890,7 @@ def mandatory_adaptive_anthropic_effort(
     efforts = build_dsh_reasoning_efforts(spec.reasoning, spec.thinking_level_map)
     if not efforts or "off" in efforts:
         return None
-    for level in _LOWEST_ADAPTIVE_EFFORT_PREFERENCE:
+    for level in _MIN_EFFORT_PREFERENCE:
         wire = efforts.get(level)
         if isinstance(wire, str) and wire:
             return wire
@@ -831,21 +900,3 @@ def mandatory_adaptive_anthropic_effort(
             if isinstance(wire, str) and wire:
                 return wire
     return None
-
-
-def adaptive_anthropic_max_tokens(
-    requested: int,
-    reasoning_config: dict[str, Any] | None,
-    *,
-    max_cap: int | None = None,
-) -> int:
-    """Add bounded thinking headroom when mandatory adaptive thinking shares `max_tokens` with text."""
-    base = max(1, int(requested))
-    if not isinstance(reasoning_config, dict) or reasoning_config.get("adaptive") is not True:
-        return base
-    if base < _ADAPTIVE_THINKING_MIN_REQUEST_TOKENS:
-        return base
-    expanded = base + min(base, _ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS)
-    if isinstance(max_cap, int) and not isinstance(max_cap, bool) and max_cap > 0:
-        return min(expanded, max_cap)
-    return expanded

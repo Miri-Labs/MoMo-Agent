@@ -646,37 +646,56 @@ class MemoryReviewTests(unittest.TestCase):
             "base_url": "https://api.minimaxi.com/anthropic",
             "wire_api": "anthropic-messages",
             "default_max_tokens": 65_536,
-            "force_adaptive_thinking": True,
-            "reasoning_efforts": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
-            "default_reasoning": "medium",
-            "low_reasoning_effort": "low",
+            "reasoning": {
+                "efforts": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+                "mandatory": True,
+                "adaptive": True,
+                "default_effort": "medium",
+                "min_effort": "low",
+                "explicit_override": False,
+            },
             "env": {"MOMO_LLM_API_KEY": "k"},
         }
         seen_kwargs = []
-        fake_resp = SimpleNamespace(
+        round1_resp = SimpleNamespace(
             content=[
-                SimpleNamespace(type="thinking", thinking="quick check"),
+                SimpleNamespace(type="thinking", thinking="inspect notebooks first", signature="sig_mr1"),
+                SimpleNamespace(type="redacted_thinking", data="redacted_mr1"),
+                SimpleNamespace(type="tool_use", id="toolu_mr1", name="notebook", input={"action": "list"}),
+            ],
+            usage=SimpleNamespace(input_tokens=10, output_tokens=25, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+        )
+        round2_resp = SimpleNamespace(
+            content=[
+                SimpleNamespace(type="thinking", thinking="nothing changed", signature="sig_mr2"),
                 SimpleNamespace(type="text", text=json.dumps({"memory_review": {"outcome": "no_change", "reason": "ok"}})),
             ],
-            usage=SimpleNamespace(input_tokens=10, output_tokens=20, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+            usage=SimpleNamespace(input_tokens=30, output_tokens=20, cache_read_input_tokens=0, cache_creation_input_tokens=0),
         )
         fake_client = Mock()
         fake_client.__enter__ = Mock(return_value=fake_client)
         fake_client.__exit__ = Mock(return_value=False)
 
         def fake_create(_client, kwargs):
-            seen_kwargs.append(kwargs)
-            return fake_resp
+            seen_kwargs.append(json.loads(json.dumps(kwargs)))
+            return round1_resp if len(seen_kwargs) == 1 else round2_resp
 
         with patch("superagent_gateway.resolve_superagent_llm", return_value=adaptive_llm), \
              patch("anthropic_transport.build_anthropic_client", return_value=fake_client), \
              patch("anthropic_transport.create_anthropic_message", side_effect=fake_create):
             result = gateway._call_configured_llm_memory_review("momo-review-adaptive", "review")
         self.assertEqual(json.loads(result)["memory_review"]["outcome"], "no_change")
-        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(len(seen_kwargs), 2)
         self.assertEqual(seen_kwargs[0]["thinking"], {"type": "adaptive"})
         self.assertEqual(seen_kwargs[0]["output_config"], {"effort": "low"})
         self.assertEqual(seen_kwargs[0]["max_tokens"], 12_288)
+        replayed_assistant = next(m for m in seen_kwargs[1]["messages"] if m["role"] == "assistant")
+        self.assertEqual(
+            [b["type"] for b in replayed_assistant["content"]],
+            ["thinking", "redacted_thinking", "tool_use"],
+        )
+        self.assertEqual(replayed_assistant["content"][0], {"type": "thinking", "thinking": "inspect notebooks first", "signature": "sig_mr1"})
+        self.assertEqual(replayed_assistant["content"][1], {"type": "redacted_thinking", "data": "redacted_mr1"})
 
     def test_batch_rollback_retains_original_evidence_and_cursor(self):
         import daily_review

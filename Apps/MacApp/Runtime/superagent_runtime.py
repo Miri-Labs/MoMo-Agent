@@ -854,8 +854,8 @@ def resolve_superagent_llm(data: Path) -> dict:
     model_entry: dict = {"id": model_id, "input": ["text", "image"]}
     if profile.context_window is not None:
         model_entry["contextWindow"] = profile.context_window
-    if profile.reasoning_efforts:
-        model_entry["reasoningEfforts"] = profile.reasoning_efforts
+    if profile.reasoning and profile.reasoning.efforts:
+        model_entry["reasoningEfforts"] = profile.reasoning.efforts
     provider_entry = {
         "api": profile.wire_api,
         "baseURL": profile.dsh_base_url,
@@ -865,8 +865,8 @@ def resolve_superagent_llm(data: Path) -> dict:
     }
     if profile.default_max_tokens is not None:
         provider_entry["defaultMaxTokens"] = profile.default_max_tokens
-    if profile.default_reasoning:
-        provider_entry["reasoning"] = profile.default_reasoning
+    if profile.reasoning and profile.reasoning.default_effort:
+        provider_entry["reasoning"] = profile.reasoning.default_effort
     if profile.compat:
         provider_entry["compat"] = profile.compat
     effective_base_url = profile.dsh_base_url if profile.wire_api == "anthropic-messages" else base_url
@@ -878,11 +878,7 @@ def resolve_superagent_llm(data: Path) -> dict:
         "context_window": profile.context_window,
         "default_max_tokens": profile.default_max_tokens,
         "catalog_source": profile.catalog_source,
-        "force_adaptive_thinking": profile.force_adaptive_thinking,
-        "reasoning_efforts": profile.reasoning_efforts,
-        "default_reasoning": profile.default_reasoning,
-        "eval_reasoning_effort": profile.eval_reasoning_effort,
-        "low_reasoning_effort": profile.low_reasoning_effort,
+        "reasoning": profile.reasoning.to_dict() if profile.reasoning else None,
         "env": {"MOMO_LLM_API_KEY": api_key},
         "providers_config": {"momo-custom": provider_entry},
     }
@@ -986,6 +982,15 @@ def prepare_dsh_instance(
     ]
     _atomic_private(state_dir / "momo-runtime.patch.yml", json.dumps(patch_entries, ensure_ascii=False, indent=2) + "\n", 0o600)
 
+    reasoning_meta = llm.get("reasoning") if isinstance(llm.get("reasoning"), dict) else {}
+    # SuperAgent role policy: keep the Master/Orchestrator eval router lean (`min_effort`)
+    # on mandatory-reasoning models while Workers/Compaction/Memory inherit `default_effort`,
+    # unless the user explicitly pinned `model.reasoning_effort`.
+    eval_reasoning_effort = (
+        reasoning_meta.get("min_effort")
+        if reasoning_meta.get("mandatory") is True and not reasoning_meta.get("explicit_override")
+        else None
+    )
     return {
         "dsh_home": dsh_home,
         "state_dir": state_dir,
@@ -998,8 +1003,8 @@ def prepare_dsh_instance(
         "wire_api": llm.get("wire_api"),
         "context_window": llm.get("context_window"),
         "catalog_source": llm.get("catalog_source"),
-        "default_reasoning": llm.get("default_reasoning"),
-        "eval_reasoning_effort": llm.get("eval_reasoning_effort"),
+        "default_reasoning": reasoning_meta.get("default_effort"),
+        "eval_reasoning_effort": eval_reasoning_effort,
     }
 
 

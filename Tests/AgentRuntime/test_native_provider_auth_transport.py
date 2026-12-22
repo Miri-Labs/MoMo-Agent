@@ -537,6 +537,17 @@ class AnthropicTransportTests(unittest.TestCase):
         self.assertEqual(m4_med["thinking"], {"type": "adaptive"})
         self.assertEqual(m4_med["output_config"], {"effort": "medium"})
 
+        ds_flash = at.build_anthropic_kwargs(
+            model="DeepSeek-Flash",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=None,
+            max_tokens=2048,
+            reasoning_config={"enabled": False},
+            base_url="https://api.minimaxi.com/anthropic",
+        )
+        self.assertEqual(ds_flash["thinking"], {"type": "adaptive"})
+        self.assertEqual(ds_flash["output_config"], {"effort": "low"})
+
         # Non-adaptive third-party models (e.g. MiniMax-M2.5) stay untouched when thinking is disabled.
         m25 = at.build_anthropic_kwargs(
             model="MiniMax-M2.5",
