@@ -31,6 +31,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
         public var recordingReferences: Bool? = nil
         public var binaryAttachmentUpload: Bool? = nil
         public var chatFeedback: Bool? = nil
+        public var snapshotDelta: Bool? = nil
         enum CodingKeys: String, CodingKey {
             case sharedConversation = "shared_conversation", serverOwnedCompletion = "server_owned_completion"
             case durableSteering = "durable_steering", independentChatWhileWaiting = "independent_chat_while_waiting"
@@ -42,6 +43,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
             case recordingReferences = "recording_references"
             case binaryAttachmentUpload = "binary_attachment_upload"
             case chatFeedback = "chat_feedback"
+            case snapshotDelta = "snapshot_delta"
         }
     }
     enum CodingKeys: String, CodingKey {

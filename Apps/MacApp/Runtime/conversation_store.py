@@ -78,8 +78,15 @@ _MESSAGE_PAGE_BYTES = 6 * 1024 * 1024
 _DELIVERABLE_WIRE_BYTES = _MESSAGE_PAGE_BYTES - 256 * 1024
 # Raw binaries up to 4 MiB (~5.33 MiB base64) stay inline for 0-RTT & older-client compatibility;
 # larger deliverables up to 50 MiB (100 MiB total per message) offload to content-addressed
-# /momo/v1/conversation/attachments/<sha256>.
+# /momo/v1/conversation/attachments/<sha256>. Non-story text/HTML deliverables above 32 KiB
+# offload to asset_sha256 when an asset store is available so timeline snapshots stay small.
 _INLINE_FILE_BYTES = 4 * 1024 * 1024
+_INLINE_ASSET_TEXT_BYTES = 32 * 1024
+_STORY_PRESENTATION_META = re.compile(
+    r"""<meta\b[^>]*name\s*=\s*["']?momo-presentation["']?[^>]*content\s*=\s*["']?story["']?"""
+    r"""|<meta\b[^>]*content\s*=\s*["']?story["']?[^>]*name\s*=\s*["']?momo-presentation["']?""",
+    re.IGNORECASE,
+)
 _BINARY_FILE_BYTES = 50 * 1024 * 1024
 _IMAGE_FILE_BYTES = _BINARY_FILE_BYTES
 _MESSAGE_TOTAL_ATTACHMENT_BYTES = 100 * 1024 * 1024
@@ -713,7 +720,13 @@ def collect_deliverable_attachments(
                 _file_failure(rp, "文件为空。")
                 continue
             encoded_bytes = len(raw_bytes)
-            can_inline_text = encoded_bytes <= max_text_bytes and total_text_bytes + encoded_bytes <= max_text_bytes * 2
+            is_immersive_story = ext in {'.html', '.htm'} and bool(_STORY_PRESENTATION_META.search(decoded[:4096]))
+            inline_text_cap = (
+                min(max_text_bytes, _INLINE_ASSET_TEXT_BYTES)
+                if asset_directory is not None and not is_immersive_story
+                else max_text_bytes
+            )
+            can_inline_text = encoded_bytes <= inline_text_cap and total_text_bytes + encoded_bytes <= max_text_bytes * 2
             if can_inline_text:
                 item = {
                     "id": att_id,
