@@ -792,4 +792,67 @@ test('focusNotification arms guarded message entry scroll on iOS and Android cha
       `${filePath}: focusNotification must delegate scroll placement to armEntryGuard instead of one-shot unguarded internalScrollTo`);
   }
 });
+
+test('computeBubblePositions assigns spine positions across intra-turn and cross-turn groups and breaks on dividers', () => {
+  const b = (role, turnKey) => ({ kind: 'bubble', role, turnKey });
+  const brk = { kind: 'break' };
+
+  // Single user + 3-bubble assistant stack (2 intra-turn + 1 cross-turn) + break (timestamp) + single assistant
+  const entries = [
+    b('user', 0),
+    b('assistant', 1),
+    b('assistant', 1),
+    b('assistant', 2),
+    brk,
+    b('assistant', 3)
+  ];
+  const positions = JSON.parse(JSON.stringify(core.computeBubblePositions(entries)));
+  assert.deepEqual(positions, [
+    { pos: 'single', continuesToNextTurn: false },
+    { pos: 'first', continuesToNextTurn: false },
+    { pos: 'middle', continuesToNextTurn: true },
+    { pos: 'last', continuesToNextTurn: false },
+    null,
+    { pos: 'single', continuesToNextTurn: false }
+  ]);
+
+  // Consecutive user turns split by attachment/failure break
+  const userEntries = [
+    b('user', 0),
+    b('user', 1),
+    brk,
+    b('user', 2),
+    b('user', 3),
+    b('user', 4)
+  ];
+  const userPos = JSON.parse(JSON.stringify(core.computeBubblePositions(userEntries)));
+  assert.deepEqual(userPos, [
+    { pos: 'first', continuesToNextTurn: true },
+    { pos: 'last', continuesToNextTurn: false },
+    null,
+    { pos: 'first', continuesToNextTurn: true },
+    { pos: 'middle', continuesToNextTurn: true },
+    { pos: 'last', continuesToNextTurn: false }
+  ]);
+});
+
+test('chat.css defines Muse spine corners and refined centered three-dot wave across iOS/Mac and Android', () => {
+  const files = [
+    path.join(web, 'chat.css'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.css')
+  ];
+  for (const cssPath of files) {
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.ok(css.includes('--bubble-r-outer: 21px;'), `${cssPath}: missing 21px outer radius token`);
+    assert.ok(css.includes('--bubble-r-spine: 6px;'), `${cssPath}: missing 6px spine radius token`);
+    assert.ok(css.includes('--bubble-r-single: 7px;'), `${cssPath}: missing 7px single anchor token`);
+    assert.ok(css.includes('--bubble-group-gap: 4px;'), `${cssPath}: missing 4px group gap token`);
+    assert.ok(css.includes('.assistant .prose[data-pos="middle"]'), `${cssPath}: missing assistant spine rules`);
+    assert.ok(css.includes('.user-bubble[data-pos="middle"]'), `${cssPath}: missing user spine rules`);
+    assert.ok(css.includes('--typing-width: 56px;') && css.includes('--typing-height: 38px;'), `${cssPath}: missing refined 56x38 typing pill tokens`);
+    assert.ok(css.includes('--typing-dot-size: 6px;') && css.includes('--typing-dot-gap: 4.5px;'), `${cssPath}: missing refined 6px dot / 4.5px gap tokens`);
+    assert.ok(css.includes('@keyframes typing-wave'), `${cssPath}: missing typing-wave keyframes`);
+    assert.ok(css.includes('transform: translateY(0) scale(.96)'), `${cssPath}: typing-wave resting baseline must center on y=0`);
+  }
+});
 console.log(`${passed} renderer core tests passed`);
