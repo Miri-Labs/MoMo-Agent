@@ -86,7 +86,7 @@ public final class LocalSyncServer: @unchecked Sendable {
             let callback = self.onEndpointChanged
             self.lock.unlock()
             if shouldRebind {
-                try? self.launchListener(resetBackoff: true)
+                self.restartListenerOrScheduleRetry(resetBackoff: true)
             }
             self.notifyEndpointChangedIfNeeded(callback)
         }
@@ -108,10 +108,10 @@ public final class LocalSyncServer: @unchecked Sendable {
     /// Rebinds `NWListener` if iOS reclaimed the listening socket while the app was suspended in background.
     public func ensureListening() {
         lock.lock()
-        let shouldStart = !stopped && !listenerActive
+        let shouldStart = !stopped && !listenerActive && (wifiAvailable || includeLoopback)
         lock.unlock()
         guard shouldStart else { return }
-        try? launchListener(resetBackoff: true)
+        restartListenerOrScheduleRetry(resetBackoff: true)
     }
 
     public func stop() {
@@ -228,6 +228,10 @@ public final class LocalSyncServer: @unchecked Sendable {
                 lock.unlock()
                 return
             }
+            // Bump generation so any queued stale callback from this dead listener cannot write back
+            // listeningPort or cancel the newly scheduled restart work item.
+            listenerGeneration &+= 1
+            let nextGeneration = listenerGeneration
             listenerActive = false
             listeningPort = nil
             if listener === nwListener {
@@ -242,7 +246,7 @@ public final class LocalSyncServer: @unchecked Sendable {
             if canAutoRestart {
                 delay = nextRestartDelayLocked()
                 let item = DispatchWorkItem { [weak self] in
-                    self?.attemptScheduledRestart(expectedGeneration: generation)
+                    self?.attemptScheduledRestart(expectedGeneration: nextGeneration)
                 }
                 restartWorkItem = item
                 scheduledWork = item
@@ -263,6 +267,7 @@ public final class LocalSyncServer: @unchecked Sendable {
                 lock.unlock()
                 return
             }
+            listenerGeneration &+= 1
             listenerActive = false
             listeningPort = nil
             if listener === nwListener {
@@ -283,6 +288,26 @@ public final class LocalSyncServer: @unchecked Sendable {
         return min(30.0, restartBaseDelay * pow(2.0, Double(exponent)))
     }
 
+    private func restartListenerOrScheduleRetry(resetBackoff: Bool) {
+        if (try? launchListener(resetBackoff: resetBackoff)) == nil {
+            lock.lock()
+            guard !stopped, !listenerActive, wifiAvailable || includeLoopback else {
+                lock.unlock()
+                return
+            }
+            let previousWork = restartWorkItem
+            let retryGeneration = listenerGeneration
+            let delay = nextRestartDelayLocked()
+            let item = DispatchWorkItem { [weak self] in
+                self?.attemptScheduledRestart(expectedGeneration: retryGeneration)
+            }
+            restartWorkItem = item
+            lock.unlock()
+            previousWork?.cancel()
+            queue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
     private func attemptScheduledRestart(expectedGeneration: UInt64) {
         lock.lock()
         guard !stopped, !listenerActive, listenerGeneration == expectedGeneration,
@@ -292,21 +317,7 @@ public final class LocalSyncServer: @unchecked Sendable {
         }
         restartWorkItem = nil
         lock.unlock()
-        if (try? launchListener(resetBackoff: false)) == nil {
-            lock.lock()
-            guard !stopped, !listenerActive, wifiAvailable || includeLoopback else {
-                lock.unlock()
-                return
-            }
-            let retryGeneration = listenerGeneration
-            let delay = nextRestartDelayLocked()
-            let item = DispatchWorkItem { [weak self] in
-                self?.attemptScheduledRestart(expectedGeneration: retryGeneration)
-            }
-            restartWorkItem = item
-            lock.unlock()
-            queue.asyncAfter(deadline: .now() + delay, execute: item)
-        }
+        restartListenerOrScheduleRetry(resetBackoff: false)
     }
 
     private func notifyEndpointChangedIfNeeded(_ callback: (@Sendable () -> Void)?) {
@@ -324,29 +335,32 @@ public final class LocalSyncServer: @unchecked Sendable {
     }
 
     func simulateListenerFailureForTesting(autoRestart: Bool = true) {
-        lock.lock()
-        guard !stopped, let current = listener else {
+        queue.sync {
+            lock.lock()
+            guard !stopped, let current = listener else {
+                lock.unlock()
+                return
+            }
+            let generation = listenerGeneration
+            if !autoRestart {
+                listenerGeneration &+= 1
+                listenerActive = false
+                listeningPort = nil
+                listener = nil
+                let previousWork = restartWorkItem
+                restartWorkItem = nil
+                let callback = onEndpointChanged
+                lock.unlock()
+                previousWork?.cancel()
+                current.stateUpdateHandler = nil
+                current.newConnectionHandler = nil
+                current.cancel()
+                notifyEndpointChangedIfNeeded(callback)
+                return
+            }
             lock.unlock()
-            return
+            handleListenerState(.failed(.posix(.ECANCELED)), listener: current, generation: generation)
         }
-        let generation = listenerGeneration
-        if !autoRestart {
-            listenerActive = false
-            listeningPort = nil
-            listener = nil
-            let previousWork = restartWorkItem
-            restartWorkItem = nil
-            let callback = onEndpointChanged
-            lock.unlock()
-            previousWork?.cancel()
-            current.stateUpdateHandler = nil
-            current.newConnectionHandler = nil
-            current.cancel()
-            notifyEndpointChangedIfNeeded(callback)
-            return
-        }
-        lock.unlock()
-        handleListenerState(.failed(.posix(.ECANCELED)), listener: current, generation: generation)
     }
 
     public func currentEndpoint() -> LocalSyncEndpoint? {

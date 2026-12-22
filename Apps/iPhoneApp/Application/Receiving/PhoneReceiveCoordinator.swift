@@ -330,11 +330,13 @@ final class PhoneReceiveCoordinator {
                         let message = ControlMessage.receiverIdentity(identity)
                         try transport.allowControlReplay(message)
                         let routes = try transport.transferControlRoutes(message)
-                        if routes.background == .submitted || routes.background == .alreadySubmitted
-                            || routes.interactive == .submitted || routes.interactive == .alreadySubmitted {
+                        let backgroundAccepted = routes.background == .submitted || routes.background == .alreadySubmitted
+                        let interactiveAccepted = routes.interactive == .submitted || routes.interactive == .alreadySubmitted
+                        if backgroundAccepted || interactiveAccepted {
                             receiverIdentityDispatch.markDispatched(
                                 epoch: selectedWatchContext?.epoch,
-                                isReachable: transport.isReachable)
+                                isReachable: transport.isReachable,
+                                includesBackgroundRoute: backgroundAccepted)
                         }
                     }
                 } catch { onStatusFailure(String(localized: "手表连接身份尚未发送，请稍后重试。")) }
@@ -554,11 +556,13 @@ final class PhoneReceiveCoordinator {
                                 try transport.allowControlReplay(receiver)
                             }
                             let routes = try transport.transferControlRoutes(receiver)
-                            if routes.background == .submitted || routes.background == .alreadySubmitted
-                                || routes.interactive == .submitted || routes.interactive == .alreadySubmitted {
+                            let backgroundAccepted = routes.background == .submitted || routes.background == .alreadySubmitted
+                            let interactiveAccepted = routes.interactive == .submitted || routes.interactive == .alreadySubmitted
+                            if backgroundAccepted || interactiveAccepted {
                                 receiverIdentityDispatch.markDispatched(
                                     epoch: selectedWatchContext?.epoch,
-                                    isReachable: transport.isReachable)
+                                    isReachable: transport.isReachable,
+                                    includesBackgroundRoute: backgroundAccepted)
                             }
                         }
                     }
@@ -867,6 +871,7 @@ final class PhoneReceiveCoordinator {
 struct ReceiverIdentityDispatchState: Equatable, Sendable {
     private var dispatchedEpoch: UUID?
     private var dispatchedWithoutEpoch = false
+    private var dispatchedBackgroundRoute = false
     private var needsReplay = true
     private var lastObservedReachable = false
 
@@ -875,12 +880,14 @@ struct ReceiverIdentityDispatchState: Equatable, Sendable {
     mutating func markReplayRequired() {
         dispatchedEpoch = nil
         dispatchedWithoutEpoch = false
+        dispatchedBackgroundRoute = false
         needsReplay = true
     }
 
     mutating func markApplied(isReachable: Bool) {
         dispatchedEpoch = nil
         dispatchedWithoutEpoch = false
+        dispatchedBackgroundRoute = false
         needsReplay = false
         lastObservedReachable = isReachable
     }
@@ -896,6 +903,11 @@ struct ReceiverIdentityDispatchState: Equatable, Sendable {
         if becameReachable {
             return (true, true)
         }
+        // If only the interactive foreground route succeeded (background queue was full/deferred)
+        // and reachability has since dropped, enqueue a durable background transferUserInfo copy.
+        if !isReachable && !dispatchedBackgroundRoute {
+            return (true, true)
+        }
         if let epoch {
             if dispatchedEpoch != epoch {
                 return (true, true)
@@ -908,9 +920,10 @@ struct ReceiverIdentityDispatchState: Equatable, Sendable {
         return (false, false)
     }
 
-    mutating func markDispatched(epoch: UUID?, isReachable: Bool) {
+    mutating func markDispatched(epoch: UUID?, isReachable: Bool, includesBackgroundRoute: Bool = true) {
         dispatchedEpoch = epoch
         dispatchedWithoutEpoch = (epoch == nil)
+        dispatchedBackgroundRoute = includesBackgroundRoute
         needsReplay = false
         lastObservedReachable = isReachable
     }

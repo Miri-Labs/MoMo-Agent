@@ -928,6 +928,16 @@ final class PhoneReceiveStatusTests: XCTestCase {
         let afterUnbind = state.evaluate(epoch: epoch2, isReachable: false)
         XCTAssertTrue(afterUnbind.shouldSend)
         XCTAssertTrue(afterUnbind.allowReplay)
+
+        // Interactive-only dispatch (background queue deferred) suppresses duplicate foreground sends
+        // while reachable, but immediately re-attempts background enqueue once reachability drops.
+        state.markDispatched(epoch: epoch2, isReachable: true, includesBackgroundRoute: false)
+        XCTAssertFalse(state.evaluate(epoch: epoch2, isReachable: true).shouldSend)
+        let afterReachabilityDrop = state.evaluate(epoch: epoch2, isReachable: false)
+        XCTAssertTrue(afterReachabilityDrop.shouldSend)
+        XCTAssertTrue(afterReachabilityDrop.allowReplay)
+        state.markDispatched(epoch: epoch2, isReachable: false, includesBackgroundRoute: true)
+        XCTAssertFalse(state.evaluate(epoch: epoch2, isReachable: false).shouldSend)
     }
 
     func testUnscopedLiveTransportDoesNotSpinRecoveryForHistoricalPeerBacklog() async throws {
