@@ -91,6 +91,8 @@ public final class RemoteTaskStore {
     public private(set) var nextConnectionAttempt: Date?
     @ObservationIgnored public var onAuthenticationRequired: (() -> Void)?
     @ObservationIgnored public var onRunSettled: (() -> Void)?
+    @ObservationIgnored public var onUserMessageSent: (() -> Void)?
+    @ObservationIgnored public var onAssistantReplyStart: (() -> Void)?
     @ObservationIgnored public var onAssistantMessage: (() -> Void)?
     @ObservationIgnored public var onConnectionRestored: (() -> Void)?
     @ObservationIgnored public var onConnectionDiagnostic: ((StaticString, ConnectionState, Error?, Date?) -> Void)?
@@ -1503,6 +1505,7 @@ public final class RemoteTaskStore {
         if connectionState == .ready, canSubmitConcurrently(task) {
             freshUserTaskIDs.insert(task.id)
         }
+        onUserMessageSent?()
         return task.id
     }
 
@@ -2209,6 +2212,7 @@ public final class RemoteTaskStore {
                 }
             }
             catch { failures[.storage] = error.localizedDescription; return }
+            onUserMessageSent?()
             await deliverPending()
         }
         guard !isRefreshing else { return }
@@ -3336,12 +3340,15 @@ public final class RemoteTaskStore {
         var reply = task.reply ?? RemoteReply()
         reply.apply(event)
         if reply != task.reply {
+            var replyStarted = false
             try update(id, persistImmediately: persistImmediately) {
                 $0.reply = reply
                 if $0.firstTextReceivedAt == nil, event.event == "message.delta", event.delta?.isEmpty == false {
                     $0.firstTextReceivedAt = now()
+                    replyStarted = true
                 }
             }
+            if replyStarted { onAssistantReplyStart?() }
         }
     }
 
@@ -3744,6 +3751,7 @@ public final class RemoteTaskStore {
         var mutatedTaskID: UUID? = nil
         var mutatedMessageIDs: [String] = []
         var includeSharedRuns = false
+        var sharedReplyStarted = false
         do {
             switch value.kind {
             case "message.created":
@@ -3779,12 +3787,16 @@ public final class RemoteTaskStore {
                     try receive(event, for: task.id, persistImmediately: false)
                 } else {
                     if sharedRuns.first(where: { $0.runID == event.runID })?.isTerminal != true {
+                        let hadVisibleText = sharedRunReplies[event.runID].map { !$0.partial.isEmpty || !$0.messages.isEmpty } ?? false
                         var reply = sharedRunReplies[event.runID] ?? RemoteReply()
                         reply.apply(event)
                         if ["run.completed", "run.failed", "run.cancelled", "run.interrupted"].contains(event.event) {
                             sharedRunReplies.removeValue(forKey: event.runID)
                         } else if reply != sharedRunReplies[event.runID] {
                             sharedRunReplies[event.runID] = reply
+                            if !hadVisibleText && (!reply.partial.isEmpty || !reply.messages.isEmpty) {
+                                sharedReplyStarted = true
+                            }
                         }
                     }
                     shouldPersist = false
@@ -3819,6 +3831,9 @@ public final class RemoteTaskStore {
             if value.kind == "run.updated", let run = value.run, run.isTerminal,
                oldRuns.first(where: { $0.runID == run.runID })?.isTerminal != true {
                 onRunSettled?()
+            }
+            if sharedReplyStarted, initialMessagesSynced {
+                onAssistantReplyStart?()
             }
             if value.kind == "message.created", let message = value.message, message.role == "assistant",
                initialMessagesSynced {
