@@ -735,6 +735,7 @@ class SuperAgentGateway:
         self._weekly_wrapped_task: asyncio.Task | None = None
         self._weekly_wrapped_stop: threading.Event | None = None
         self._weekly_wrapped_last_attempt: dict[str, float] = {}
+        self._settled_scheduled_ticket_ids: set[str] = set()
         self._transcript_scan_deferred = False
         self._pending_transcript_sources: dict[str, dict[str, object]] = {}
         self._pending_transcript_event = asyncio.Event()
@@ -827,6 +828,8 @@ class SuperAgentGateway:
                 if str(uuid.UUID(operation)) == operation and (path.is_file() or path.is_symlink()):
                     path.unlink(missing_ok=True)
         self._ensure_proactive_baseline()
+        with suppress(Exception):
+            self.scheduled_tasks.ensure_default_horizon_task()
         # Older releases could acknowledge queued work without committing its trigger.
         # The original prompt and mode may be missing; expose the failure rather than guessing and replaying.
         with self.bridge.db:
@@ -2244,6 +2247,7 @@ class SuperAgentGateway:
         self._cached_state = state
         self._cached_tickets = tickets
         self._cached_decisions = decisions
+        self._sync_scheduled_ticket_outcomes(tickets)
         self._sync_dsh_session_usage(state)
         orch_error, orch_notice, orch_checked = self._inspect_dsh_provider_health(state, tickets, decisions)
 
@@ -3404,6 +3408,41 @@ class SuperAgentGateway:
             status=202,
         )
 
+    def _sync_scheduled_ticket_outcomes(self, tickets: list[dict]) -> None:
+        """Settle ended silent-drop/failed/stopped DSH scheduled task tickets once per ticket ID."""
+        if not tickets:
+            return
+        changed = False
+        for ticket in tickets:
+            if not isinstance(ticket, dict) or ticket.get("state") != "ended":
+                continue
+            tid = str(ticket.get("id") or "").strip()
+            if not tid or tid in self._settled_scheduled_ticket_ids:
+                continue
+            task_id = ""
+            for th in self._thread_keys(ticket.get("threads")):
+                clean = th.removeprefix("momo:")
+                if clean.startswith("scheduled:"):
+                    parts = clean.split(":")
+                    if len(parts) >= 2 and parts[1]:
+                        task_id = parts[1]
+                        break
+            if not task_id:
+                continue
+            ended = ticket.get("ended") if isinstance(ticket.get("ended"), dict) else {}
+            outcome = str(ended.get("outcome") or ticket.get("outcome") or "").strip().lower()
+            status_map = {"dropped": "skipped", "failed": "failed", "stopped": "cancelled"}
+            mapped = status_map.get(outcome)
+            if not mapped:
+                continue
+            self._settled_scheduled_ticket_ids.add(tid)
+            summary = str(ended.get("summary") or ticket.get("summary") or "").strip()
+            with suppress(Exception):
+                self.scheduled_tasks.record_outcome(task_id, status=mapped, summary=summary or None)
+                changed = True
+        if changed:
+            self._notify_scheduled_tasks_changed()
+
     # ── User-Defined Scheduled Tasks (/momo/v1/scheduled-tasks*) ────────────────
 
     def _notify_scheduled_tasks_changed(self) -> None:
@@ -3459,6 +3498,7 @@ class SuperAgentGateway:
             text=prompt_text,
             title=task["title"],
         )
+        self._trigger_wakeup.set()
         self._notify_scheduled_tasks_changed()
         self.publish_live_state()
 
@@ -5391,7 +5431,7 @@ class SuperAgentGateway:
         from contextlib import closing
         from context_store import Conflict, ContextStore, logical_local_date, read_day_start_hour
         from health_store import read_health
-        from momo_memory import MEMORY_SCHEMA, MoMoMemory, execute_memory_tool
+        from momo_memory import MEMORY_SCHEMA, MIND_HOT_MAX_CHARS, MoMoMemory, execute_memory_tool
         import memory_review
         from phone_sources import KINDS as PHONE_SOURCE_KINDS, read_phone_sources
 
@@ -5401,7 +5441,13 @@ class SuperAgentGateway:
         with momo_mem.store() as mem_store:
             blocks = [b for t in ("user", "memory") if (b := mem_store.format_for_system_prompt(t))]
             compaction_alerts = mem_store.compaction_needed()
-        memory_context = "\n\n".join(blocks) if blocks else "(Current USER.md and MEMORY.md are both empty.)"
+        mind_path = momo_mem.memories_dir / "MIND.md"
+        if mind_path.is_file():
+            with suppress(OSError):
+                mind_body = mind_path.read_text(encoding="utf-8").strip()[:MIND_HOT_MAX_CHARS]
+                if mind_body:
+                    blocks.append(f"## MIND.md (Live First-Person Theory-of-Mind State)\n{mind_body}")
+        memory_context = "\n\n".join(blocks) if blocks else "(Current USER.md, MEMORY.md, and MIND.md are empty.)"
         if compaction_alerts:
             alert_lines = [
                 f"- `{a['file']}` is at {int(a['ratio'] * 100)}% ({a['chars']:,}/{a['limit']:,} chars) — "
@@ -8810,10 +8856,14 @@ class SuperAgentGateway:
                     # The fallback may have delivered the question first. Send the verified answer separately.
                     out_id = explanation_id
                     text = explanation
-        elif ticket and ticket_strength(ticket) == "inferred" and not is_ack:
+        elif ticket and not is_ack:
             ended = ticket.get("ended")
             outcome = ended.get("outcome") if isinstance(ended, dict) else ended
-            if active_attention(ticket) or ticket.get("action") in ("blocked", "failed") or outcome == "dropped":
+            is_scheduled_channel = channel_id.removeprefix("momo:").startswith("scheduled:")
+            if ticket_strength(ticket) == "inferred":
+                if active_attention(ticket) or ticket.get("action") in ("blocked", "failed") or outcome == "dropped":
+                    return web.json_response({"status": "gone"}, status=410)
+            elif is_scheduled_channel and outcome == "dropped":
                 return web.json_response({"status": "gone"}, status=410)
 
         existing = self.bridge.db.execute("SELECT * FROM outbound_receipts WHERE id=?", (out_id,)).fetchone()

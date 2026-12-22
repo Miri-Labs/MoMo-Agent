@@ -219,6 +219,10 @@ class ScheduledTaskStore:
                         dispatched_at REAL NOT NULL,
                         PRIMARY KEY (task_id, slot_key)
                     );
+                    CREATE TABLE IF NOT EXISTS scheduled_task_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
                     """
                 )
                 conn.commit()
@@ -537,3 +541,64 @@ class ScheduledTaskStore:
                 (ts, status, clean_summary, ts, task_id),
             )
             conn.commit()
+
+    def ensure_default_horizon_task(self, *, now_ts: float | None = None) -> dict | None:
+        """One-time, non-resurrecting seed for the built-in weekly Horizon Review task."""
+        from horizon_review import (
+            DEFAULT_HORIZON_PROMPT,
+            DEFAULT_HORIZON_TASK_ID,
+            DEFAULT_HORIZON_TIME,
+            DEFAULT_HORIZON_TITLE,
+            DEFAULT_HORIZON_WEEKDAYS,
+        )
+
+        ts = time.time() if now_ts is None else float(now_ts)
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM scheduled_task_meta WHERE key='seeded_horizon_review'"
+            ).fetchone():
+                conn.rollback()
+                return None
+            existing = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE id=?",
+                (DEFAULT_HORIZON_TASK_ID,),
+            ).fetchone()
+            if existing is None:
+                weekdays = list(DEFAULT_HORIZON_WEEKDAYS)
+                next_run = compute_next_run_at(
+                    schedule_kind="weekly",
+                    time_hhmm=DEFAULT_HORIZON_TIME,
+                    weekdays=weekdays,
+                    once_date=None,
+                    after_ts=ts,
+                    tz=self._zone(),
+                )
+                conn.execute(
+                    """INSERT INTO scheduled_tasks(
+                        id, title, prompt, schedule_kind, time_hhmm, weekdays_json,
+                        once_date, enabled, next_run_at, created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        DEFAULT_HORIZON_TASK_ID,
+                        DEFAULT_HORIZON_TITLE,
+                        DEFAULT_HORIZON_PROMPT,
+                        "weekly",
+                        DEFAULT_HORIZON_TIME,
+                        json.dumps(weekdays),
+                        None,
+                        1,
+                        next_run,
+                        ts,
+                        ts,
+                    ),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO scheduled_task_meta(key, value) VALUES('seeded_horizon_review', '1')"
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE id=?",
+                (DEFAULT_HORIZON_TASK_ID,),
+            ).fetchone()
+        return self._row_to_task(row) if row is not None else None

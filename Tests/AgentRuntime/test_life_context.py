@@ -71,7 +71,9 @@ class HolisticLifeContextTests(unittest.TestCase):
         return result["source_id"]
 
     def test_dream_v10_and_personal_context_promote_holistic_life_and_organic_vault(self) -> None:
-        self.assertEqual(memory_review.CURATION_POLICY_VERSION, "v14-location-timeline-and-pattern-convergence")
+        self.assertEqual(memory_review.CURATION_POLICY_VERSION, "v15-mind-state-and-lifecycle-hygiene")
+        self.assertIn("MIND.md", memory_review.POLICY)
+        self.assertIn("MIND.md", memory_review.DREAM_INSTRUCTION)
         self.assertIn("Holistic Life Context", personal_context.INSTRUCTION)
         self.assertIn("渐进式证据收敛", personal_context.INSTRUCTION)
         self.assertNotIn("皮皮", personal_context.INSTRUCTION)

@@ -14,7 +14,7 @@ from personal_context import INSTRUCTION as PERSONAL_CONTEXT
 CHAT_IDLE_SECONDS = 10 * 60
 DREAM_INTERVAL = 24 * 60 * 60
 AUTOMATIC_INTERVAL = DREAM_INTERVAL
-CURATION_POLICY_VERSION = "v14-location-timeline-and-pattern-convergence"
+CURATION_POLICY_VERSION = "v15-mind-state-and-lifecycle-hygiene"
 MAX_BYTES = 32_000
 MAX_PARTS = 48
 RECEIPT = '''最后只返回 JSON：{"memory_review":{"outcome":"updated 或 no_change","reason":"本批保存、合并、清理、目录分层重整或纠正了什么（含记忆、Markdown 活页笔记重组/移动/删除或说话人修正），或为何无需改动"}}。
@@ -25,6 +25,10 @@ POLICY = TRANSCRIPT_GUIDANCE + '\n\n' + PERSONAL_CONTEXT + '\n\n' + '''这是 Mo
 ## 各类笔记职责分工（避免重复抄流水账）
 - `USER.md`（通过 `memory` 工具）：用户本人的立体常驻画像——所在城市与生活/办公空间、家庭成员与同住关系、宠物、长期习惯与偏好。
 - `MEMORY.md`（通过 `memory` 工具）：当前活跃主线与深层笔记索引（每条 `**【主题】**（YYYY-MM-DD）：简洁的 1–2 句要点`），完结或过期即移出；使用率 ≥80% 或出现 `CORE MEMORY COMPACTION REQUIRED` 时压回 65% 以下。
+- `MIND.md`（通过 `notebook` 工具，纯 Markdown 活页）：用户**第一人称内部心智快照（Theory of Mind）**，记录当前仍**未闭环**的四类第一人称活状态——① **正在等谁/等什么**（含起始日期，如待确认的报价、回信、审批、交付或回访）；② **正在验证的判断与待决取舍**（尚未定论的方向、假设或评估）；③ **想做但一直没推进的事**（反复提及却卡住的意图）；④ **隐性张力与情绪顾虑**（跨人/跨线的潜在风险、疲惫点或担忧）。必须严守三条语义不变量（不设僵硬字数上限，靠语义卫生自然保持一眼扫清的克制篇幅）：
+  - **只存活状态（Live-only）**：任何事项一旦已收到明确回复、已发布/落地、已取消或自然完结，**立即从 `MIND.md` 删除**，绝不留“已完成”或历史流水区；
+  - **指针而非复述**：每条仅用 1 句写清第一人称状态、起始日期与 `[[projects/...]]` / `[[people/...]]` 双链指针，不重复照抄项目或人物活页的细节；
+  - **不被新话题静默覆盖**：若某人或某条线随后转聊全新无关话题（如技术排障或日常闲聊），但此前那笔承诺、交付或未决问题仍无闭环证据，必须继续保留在 `MIND.md` 中直至真正完结。
 - `journal/YYYY-MM/YYYY-MM-DD.md`：按天记录当天发生了什么事、生活节律与关键对话。
 - `projects/`：按项目沉淀方案演进、共识与待决卡点（≥2 篇关联子题时用多级目录归整，不为单篇文件套空目录）；标题下方可轻注一行 `状态：进行中 / 等待中 / 已完成`（已完结或暂停的项目及时标明状态，避免占用当下焦点；标题较长时可在 frontmatter 注明 `short_title`）。
 - `people/<姓名>.md`：**写给“下次见 TA 或聊起 TA”看的幕僚人物卡**，不是日记复读机：
@@ -710,7 +714,7 @@ def next_review(store, data, now):
 DREAM_INSTRUCTION = f"""
 在隔离记忆整理线程中，围绕 `review_window` 自主核查一手来源（`list_recordings(since, until)`、`read_recording`、`list_connector_activity(since, until, sender)`、`list_people_roster`、`session_search(since, until)`、`phone_context` 与 `search_memory` + `read_memory_evidence`），多段长录音或多位重要人物需深挖时主动调用 `subagent` 派生只读子线程并行查证，收回精炼事实后由你统一落盘：
 - **人物盘点必做项**：结合 `people` 上下文中的 `direct_dms`（真 1v1 私聊）、`recent_speakers`、`focused_group_collaborators`、`co_occurring_peers` 与 `alias_clues`，完成三件事：① 为新晋高频核心人物补建 `people/<姓名>.md`；② 用 `mode='replace'` 瘦身重写近期活跃但臃肿或停滞的人物页，补齐 `[[people/...]]` 与 `[[projects/...]]` 双链；③ 对有独立硬证据的跨模态重复档案执行合并清理。
-- **生活与主线维护**：同步更新 `USER.md`（家庭与同住成员、宠物与节律）、`MEMORY.md`、`journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）与 `PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback` 与 `chat_feedback`）。
+- **生活与主线维护**：同步更新 `USER.md`（家庭与同住成员、宠物与节律）、`MEMORY.md`、`MIND.md`（增量维护第一人称未闭环等待、待决假设、迟滞意图与隐性张力：新增带起始日期与 `[[...]]` 双链指针，已确认闭环的立即删除，不被同联系人的新无关话题静默覆盖）、`journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`（已完结、取消或暂停的项目及时把首行状态更新为 `状态：已完成` / `状态：暂停`，离职或已结束合作的人物改标历史状态）、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）与 `PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback` 与 `chat_feedback`）。
 - **对话反馈只读语境与托管区块保护（`chat_feedback`）**：`final_synthesis_context.chat_feedback` 仅供只读语境参考（反馈游标、提案审批、规则侧表与托管区块由独立反馈整理器统一维护）。使用 `write_memory_notebook(mode='replace')` 整理 `LEARNINGS.md` / `PROACTIVE_PREFERENCES.md` 时，**必须完整保留既有 `<!-- momo-fb:start -->` 至 `<!-- momo-fb:end -->`（以及 `<!-- momo-fb-archive:start -->` 至 `<!-- momo-fb-archive:end -->` 和 `<!-- momo-fb:... -->` 标记行）托管区块，严禁删除、改写或移除其中的规则与标记**；同时绝不复活 `revoked_rules` 中已被用户删除/忽略的规则，`LEARNINGS.md` 活跃段控在 {LEARNINGS_HOT_MAX_CHARS} 字内、`PROACTIVE_PREFERENCES.md` 控在 {PROACTIVE_PREFERENCES_HOT_MAX_CHARS} 字内。
 - **晨报昼夜分工**：`00:00–07:59` 睡前整理不提前写死次日 `BRIEFING.md`；白天（`08:00` 及之后）结合健康节律、近期原音、日志、日程与待回应外部实质来信等全源动态更新当日 `BRIEFING.md`，仅写 `## 状态与节律` 与 `## 昨日原音与推进脉络`（2–5 条，不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`）。若全部内容已最新整洁且无需修改，返回 `no_change`。"""
 
@@ -739,7 +743,7 @@ def format_briefing_chat_message(markdown: str) -> str:
             encoded = "/".join(quote(part, safe="") for part in rel.split("/"))
             return f"[📔 {rel}](momoagent://memory/{encoded})"
         return re.sub(
-            r"`((?:[\w\u4e00-\u9fff.-]+/)+[\w\u4e00-\u9fff.-]+\.md|BRIEFING\.md|MEMORY\.md|USER\.md|PROACTIVE_PREFERENCES\.md|LEARNINGS\.md)`",
+            r"`((?:[\w\u4e00-\u9fff.-]+/)+[\w\u4e00-\u9fff.-]+\.md|BRIEFING\.md|MEMORY\.md|USER\.md|MIND\.md|PROACTIVE_PREFERENCES\.md|LEARNINGS\.md)`",
             _repl,
             line,
         )

@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from chat_feedback_sources import PROACTIVE_PREFERENCES_HOT_MAX_CHARS
 from context_store import ContextStore, canonical, read_day_start_hour
 from audio_pipeline import format_acoustic_cue, parse_acoustic_tags_json
-from momo_memory import memory_home
+from momo_memory import MIND_HOT_MAX_CHARS, memory_home
 from situational_context import read_situational_context
 from transcript_speakers import classify_transcript_span
 
@@ -289,6 +289,7 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
     journal_notes: list[dict] = []
     project_and_other_notes: list[dict] = []
     proactive_prefs = ""
+    mind_state = ""
     if vault.is_dir():
         prefs_file = vault / "PROACTIVE_PREFERENCES.md"
         if prefs_file.is_file():
@@ -297,9 +298,16 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
             except OSError:
                 pass
 
+        mind_file = vault / "MIND.md"
+        if mind_file.is_file():
+            try:
+                mind_state = mind_file.read_text(encoding="utf-8").strip()[:MIND_HOT_MAX_CHARS]
+            except OSError:
+                pass
+
         all_notes = [
             p for p in memory_review._iter_vault_markdown_files(vault)
-            if p.name not in ("BRIEFING.md", "PROACTIVE_PREFERENCES.md")
+            if p.name not in ("BRIEFING.md", "MIND.md", "PROACTIVE_PREFERENCES.md")
             and not p.is_symlink()
             and p.stat().st_mtime >= cutoff_7d
         ]
@@ -369,6 +377,8 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
 
     if proactive_prefs:
         evidence_list.append({"proactive_preferences": proactive_prefs})
+    if mind_state:
+        evidence_list.append({"mind_state": mind_state})
     if connector_digest:
         evidence_list.append({"recent_connector_updates": connector_digest})
 
