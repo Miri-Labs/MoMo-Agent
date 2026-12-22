@@ -31,7 +31,7 @@ public final class WakeWordListener: Sendable {
                 var lastClip = -TimeInterval.infinity
                 for await frame in hub.frames() {
                     // The frame that carried the discontinuity may itself have been lost.
-                    if frame.discontinuity || frame.sequence != expected { detector.reset() }
+                    if frame.discontinuity || frame.sequence != expected { detector.restartFromSilence() }
                     expected = frame.sequence + 1
                     guard let score = try detector.feed(frame.samples), score.stage2 != nil else { continue }
                     var clip: String?

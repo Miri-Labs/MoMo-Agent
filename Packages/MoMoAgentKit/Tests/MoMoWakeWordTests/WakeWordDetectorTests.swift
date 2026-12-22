@@ -32,18 +32,24 @@ struct WakeWordDetectorTests {
         #expect(score.stage2 == 0.8 && score.wake)
     }
 
-    @Test func aWakeStaysQuietForTheRefractoryPeriodEvenAcrossAReset() throws {
+    @Test func aWakeStaysQuietForTheRefractoryPeriodEvenAcrossARestart() throws {
         var detector = try makeDetector(stage1: 1, stage2: StubModel { _ in [1] })
         var wakes: [Int] = []
-        for index in 1...260 where try detector.feed(frame)?.wake == true { wakes.append(index) }
+        for index in 1...260 {
+            // A route switch right after the first wake; its 2.08 s of silence must not use up the quiet period.
+            if index == 105 { detector.restartFromSilence() }
+            if try detector.feed(frame)?.wake == true { wakes.append(index) }
+        }
         #expect(wakes == [104, 204], "two seconds are 100 frames")
-        detector.reset()
-        #expect(try detector.feed(frame) == nil, "history is gone after a reset")
+    }
 
-        var split = try makeDetector(stage1: 1, stage2: StubModel { _ in [1] }, refractory: 3)
-        #expect(try lastScore(&split, frames: 104)?.wake == true)
-        split.reset()
-        #expect(try lastScore(&split, frames: 104)?.wake == false, "2.08 s after the wake")
+    @Test func aRestartScoresTheFirstEightyMillisecondsAndDropsAPartialHop() throws {
+        var detector = try makeDetector(stage1: 0)
+        #expect(try lastScore(&detector, frames: 3) == nil)
+        detector.restartFromSilence()
+        #expect(try lastScore(&detector, frames: 3) == nil)
+        #expect(try detector.feed(frame) != nil)
+        #expect(detector.recentAudio.filter { $0 != 0 }.count == 1_280)
     }
 
     @Test func packageWithoutThresholdsOrWithAnotherFrameSizeIsRejected() throws {
@@ -86,9 +92,25 @@ struct WakeWordDetectorTests {
         #expect(scores > 0 && worst1 <= 0.001 && worst2 <= 0.001)
     }
 
-    /// The same package through the live stream: every reference wake arrives and leaves a clip.
+    /// The stored silence must equal feeding 26 steps of zeros, which is what the training side measured.
     @Test(.enabled(if: ReferencePackage.isAvailable))
-    func listenerReportsReferenceWakesFromTheLiveStream() async throws {
+    func restartingEqualsFeedingSilenceFirst() throws {
+        let package = try ReferencePackage()
+        for clip in package.clips {
+            let audio = try package.audio(clip)
+            var fed = try WakeWordDetector(directory: package.url), restarted = fed
+            for _ in 0..<26 * 4 { _ = try fed.feed([Float](repeating: 0, count: 320)) }
+            restarted.restartFromSilence()
+            for start in stride(from: 0, to: audio.count - 319, by: 320) {
+                let samples = Array(audio[start..<start + 320])
+                #expect(try fed.feed(samples) == restarted.feed(samples), "\(clip.file)")
+            }
+        }
+    }
+
+    /// The same package through the live stream: every wake arrives and leaves a clip.
+    @Test(.enabled(if: ReferencePackage.isAvailable))
+    func listenerReportsEveryWakeFromTheLiveStream() async throws {
         let package = try ReferencePackage()
         let clips = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: clips) }
@@ -98,11 +120,17 @@ struct WakeWordDetectorTests {
             if case .candidate(let score, let clip) = event, score.wake { wakes.continuation.yield(clip) }
         }
         while hub.snapshot.subscribers == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        // The listener starts every clip from silence, unlike the reference vectors.
+        var detector = try WakeWordDetector(directory: package.url)
+        var expected = 0
         for clip in package.clips {
             let audio = try package.audio(clip)
+            detector.restartFromSilence()
             hub.markDiscontinuity()
             for start in stride(from: 0, to: audio.count - 319, by: 320) {
-                hub.publish(Array(audio[start..<start + 320]), uptime: Double(hub.snapshot.frames) / 50)
+                let samples = Array(audio[start..<start + 320])
+                if try detector.feed(samples)?.wake == true { expected += 1 }
+                hub.publish(samples, uptime: Double(hub.snapshot.frames) / 50)
                 if start / 320 % 10 == 9 { try await Task.sleep(for: .milliseconds(10)) }
             }
         }
@@ -110,7 +138,7 @@ struct WakeWordDetectorTests {
         wakes.continuation.finish()
         var saved: [String?] = []
         for await clip in wakes.stream { saved.append(clip) }
-        #expect(saved.count == package.clips.flatMap(\.steps).filter(\.wake).count)
+        #expect(expected > 0 && saved.count == expected)
         #expect(saved.allSatisfy { $0 != nil && FileManager.default.fileExists(atPath: clips.appendingPathComponent($0!).path) })
         withExtendedLifetime(listener) {}
     }
@@ -148,7 +176,7 @@ struct WakeWordDetectorTests {
                               mel: StubModel = StubModel { _ in [Float](repeating: 0, count: 256) },
                               embedding: StubModel = StubModel { _ in [Float](repeating: 0, count: 96) },
                               refractory: Double = 2) throws -> WakeWordDetector {
-        WakeWordDetector(spec: try makeSpec(refractory: refractory),
+        try WakeWordDetector(spec: makeSpec(refractory: refractory),
                          models: .init(mel: mel, embedding: embedding, stage1: StubModel { _ in [stage1] }, stage2: stage2))
     }
 }

@@ -2,7 +2,7 @@
 import Foundation
 
 public struct WakeWordScore: Sendable, Equatable {
-    /// Seconds of audio since the start or the last reset.
+    /// Seconds of audio in the current history, including the silence it may have started from.
     public let time: TimeInterval
     public let stage1: Float
     /// Present only when stage 1 passed its threshold.
@@ -29,16 +29,26 @@ public struct WakeWordDetector {
         let stage2: any WakeWordModel
     }
 
+    private struct History {
+        /// The newest audio, as long as the longest stage 2 crop; zeros until it fills.
+        var audio: [Float]
+        var pending: [Float] = []
+        var mel: [Float] = []
+        var embedded: [Float] = []
+        var sampleCount = 0
+    }
+
     public let spec: WakeWordSpec
     private let models: Models
-    /// The newest audio, as long as the longest stage 2 crop; zeros until it fills.
-    public private(set) var recentAudio: [Float] = []
-    private var pending: [Float] = []
-    private var mel: [Float] = []
-    private var embedded: [Float] = []
-    private var sampleCount = 0
+    private var history: History
+    /// History after exactly enough digital silence for a score, computed once with this package's models.
+    private var silence: History
     private var samplesSinceWake: Int?
 
+    /// What the longest stage 2 crop covers right now.
+    public var recentAudio: [Float] { history.audio }
+
+    /// Starts with an empty history, like the reference: the first score needs about two seconds of audio.
     /// `directory` is one unpacked model package; its files must come from the same training round.
     public init(directory: URL) throws {
         try self.init(spec: WakeWordSpec(contentsOf: directory.appendingPathComponent("spec.json")), models: Models(
@@ -48,57 +58,63 @@ public struct WakeWordDetector {
             stage2: OnnxModel(contentsOf: directory.appendingPathComponent("hey_momo_verifier.onnx"))))
     }
 
-    init(spec: WakeWordSpec, models: Models) {
+    init(spec: WakeWordSpec, models: Models) throws {
         self.spec = spec
         self.models = models
-        reset()
+        let empty = History(audio: [Float](repeating: 0, count: max(Self.melInput, spec.stage2.cropSamples.max() ?? 0)))
+        history = empty
+        silence = empty
+        // Silence is not zero in the mel and embedding buffers, so it has to go through the models.
+        let hop = [Float](repeating: 0, count: Self.hop)
+        while try !Self.advance(&silence, by: hop, models: models) {}
     }
 
-    /// Call when audio is not contiguous. The quiet period after a wake survives, so a route
-    /// switch cannot make one utterance fire twice.
-    public mutating func reset() {
-        recentAudio = [Float](repeating: 0, count: max(Self.melInput, spec.stage2.cropSamples.max() ?? 0))
-        pending.removeAll(keepingCapacity: true)
-        mel.removeAll(keepingCapacity: true)
-        embedded.removeAll(keepingCapacity: true)
-        sampleCount = 0
-    }
+    /// Call when audio is not contiguous. Detection continues as if silence came before, so the next
+    /// 80 ms already give a score. The quiet period after a wake survives and the silence does not
+    /// count towards it, so a route switch cannot make one utterance fire twice.
+    public mutating func restartFromSilence() { history = silence }
 
-    /// Takes one live frame; returns a score after every fourth one once about two seconds of history exist.
+    /// Takes one live frame; returns a score after every fourth one once there is enough history.
     public mutating func feed(_ samples: [Float]) throws -> WakeWordScore? {
         precondition(Self.hop % samples.count == 0)
-        pending.append(contentsOf: samples)
-        guard pending.count >= Self.hop else { return nil }
-        recentAudio.removeFirst(pending.count)
-        recentAudio.append(contentsOf: pending)
-        sampleCount += pending.count
-        samplesSinceWake? += pending.count
-        pending.removeAll(keepingCapacity: true)
-        guard sampleCount >= Self.melInput else { return nil }
+        history.pending.append(contentsOf: samples)
+        guard history.pending.count >= Self.hop else { return nil }
+        let new = history.pending
+        history.pending.removeAll(keepingCapacity: true)
+        samplesSinceWake? += new.count
+        guard try Self.advance(&history, by: new, models: models) else { return nil }
 
-        let newMel = try models.mel.run(recentAudio.suffix(Self.melInput).map { $0 * 32_767 }, shape: [1, Self.melInput])
-        guard newMel.count == Self.hop / 160 * Self.melBands else { throw WakeWordError.unsupportedPackage("mel output") }
-        Self.append(newMel.map { $0 / 10 + 2 }, to: &mel, keeping: Self.melFrames * Self.melBands)
-        guard mel.count == Self.melFrames * Self.melBands else { return nil }
-
-        let vector = try models.embedding.run(mel, shape: [1, Self.melFrames, Self.melBands, 1])
-        guard vector.count == Self.embeddingSize else { throw WakeWordError.unsupportedPackage("embedding output") }
-        Self.append(vector, to: &embedded, keeping: Self.embeddings * Self.embeddingSize)
-        guard embedded.count == Self.embeddings * Self.embeddingSize else { return nil }
-
-        let first = try Self.single(models.stage1.run(embedded, shape: [1, Self.embeddings, Self.embeddingSize]))
+        let first = try Self.single(models.stage1.run(history.embedded, shape: [1, Self.embeddings, Self.embeddingSize]))
         var second: Float?
         var wake = false
         if first >= spec.thresholds.stage1 {
             let best = try spec.stage2.cropSamples.map { crop in
-                try Self.single(models.stage2.run(Array(recentAudio.suffix(crop)), shape: [1, crop]))
+                try Self.single(models.stage2.run(Array(history.audio.suffix(crop)), shape: [1, crop]))
             }.max()!
             second = best
             let quiet = Int(spec.thresholds.refractorySeconds * 16_000)
             wake = best >= spec.thresholds.stage2 && samplesSinceWake.map { $0 >= quiet } ?? true
             if wake { samplesSinceWake = 0 }
         }
-        return WakeWordScore(time: Double(sampleCount) / 16_000, stage1: first, stage2: second, wake: wake)
+        return WakeWordScore(time: Double(history.sampleCount) / 16_000, stage1: first, stage2: second, wake: wake)
+    }
+
+    /// Adds one hop of audio; true once there is enough history for a stage 1 score.
+    private static func advance(_ history: inout History, by new: [Float], models: Models) throws -> Bool {
+        history.audio.removeFirst(new.count)
+        history.audio.append(contentsOf: new)
+        history.sampleCount += new.count
+        guard history.sampleCount >= melInput else { return false }
+
+        let newMel = try models.mel.run(history.audio.suffix(melInput).map { $0 * 32_767 }, shape: [1, melInput])
+        guard newMel.count == hop / 160 * melBands else { throw WakeWordError.unsupportedPackage("mel output") }
+        append(newMel.map { $0 / 10 + 2 }, to: &history.mel, keeping: melFrames * melBands)
+        guard history.mel.count == melFrames * melBands else { return false }
+
+        let vector = try models.embedding.run(history.mel, shape: [1, melFrames, melBands, 1])
+        guard vector.count == embeddingSize else { throw WakeWordError.unsupportedPackage("embedding output") }
+        append(vector, to: &history.embedded, keeping: embeddings * embeddingSize)
+        return history.embedded.count == embeddings * embeddingSize
     }
 
     private static func append(_ values: [Float], to history: inout [Float], keeping limit: Int) {
