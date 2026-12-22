@@ -164,9 +164,13 @@ MoMo Agent **不运营开发者云端数据收集服务器**，不含广告 SDK 
      }
    }
    ```
-5. **运行静态发布包校验**：
+5. **一键 CI 归档、静态终检并上传 App Store Connect**（合入 `main` 后执行，不会自动创建 GitHub Release 或挂入 TestFlight 公测组）：
    ```bash
-   python3 -B Tests/Support/verify-release-bundle.py --app <path-to-MoMoAgent.app> --output /tmp/momo-release-audit.json
+   gh workflow run release.yml --ref main -f build_mac=false -f build_ios_appstore=true
+   ```
+   （本地如需手动校验归档产物，可运行：）
+   ```bash
+   python3 -B Tests/Support/verify-release-bundle.py --app <path-to-MoMoAgent.app> --variant appstore --output /tmp/momo-release-audit.json
    ```
 6. **App Store Connect 网页端最终人工确认 4 件事**：
    - [ ] 核对并点击发布 **App 隐私（App Privacy）** 问卷

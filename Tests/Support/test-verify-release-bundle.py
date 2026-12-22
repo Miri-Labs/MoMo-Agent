@@ -53,6 +53,8 @@ class ReleaseVerifierTests(unittest.TestCase):
         self.write_plist(self.app / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios", CFBundleExecutable="MoMoAgent",
             MoMoGmailAuthentication="userProvided",
+            MoMoDistributionChannel="auto",
+            MoMoPushEnvironment="development",
             ITSAppUsesNonExemptEncryption=False,
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
             UIBackgroundModes=["audio", "processing", "fetch", "remote-notification"], BGTaskSchedulerPermittedIdentifiers=[
@@ -132,8 +134,9 @@ class ReleaseVerifierTests(unittest.TestCase):
 
     def test_beta_requires_its_own_identity_background_tasks_and_companion(self):
         beta_id = "com.momoagent.ios.beta"
-        self.change_info(self.app, CFBundleIdentifier=beta_id, BGTaskSchedulerPermittedIdentifiers=[
-            beta_id + ".context.delivery", beta_id + ".chat.refresh"])
+        self.change_info(self.app, CFBundleIdentifier=beta_id, MoMoDistributionChannel="testflight",
+                         BGTaskSchedulerPermittedIdentifiers=[
+                             beta_id + ".context.delivery", beta_id + ".chat.refresh"])
         self.change_info(self.watch, CFBundleIdentifier=beta_id + ".watchkitapp",
                          WKCompanionAppBundleIdentifier=beta_id)
         self.change_info(self.widget, CFBundleIdentifier=beta_id + ".watchkitapp.widget")
@@ -142,6 +145,34 @@ class ReleaseVerifierTests(unittest.TestCase):
         self.change_info(self.watch, WKCompanionAppBundleIdentifier="com.momoagent.ios")
         result = verifier.audit(self.app, self.version_config, variant="beta")
         self.assertFalse(result["checks"]["watch_companion_declared"])
+
+    def test_appstore_variant_requires_appstore_identity_channel_and_production_push(self):
+        appstore_id = "com.xiyee.momoagent.ios"
+        self.change_info(
+            self.app,
+            CFBundleIdentifier=appstore_id,
+            MoMoDistributionChannel="appstore",
+            MoMoPushEnvironment="production",
+            BGTaskSchedulerPermittedIdentifiers=[
+                appstore_id + ".context.delivery", appstore_id + ".chat.refresh",
+            ],
+        )
+        self.change_info(self.watch, CFBundleIdentifier=appstore_id + ".watchkitapp",
+                         WKCompanionAppBundleIdentifier=appstore_id)
+        self.change_info(self.widget, CFBundleIdentifier=appstore_id + ".watchkitapp.widget")
+        self.assertEqual(verifier.audit(self.app, self.version_config, variant="appstore")["status"], "passed")
+
+        for bad_channel in ("auto", "testflight", "$(MOMO_DISTRIBUTION_CHANNEL)", ""):
+            self.change_info(self.app, MoMoDistributionChannel=bad_channel)
+            result = verifier.audit(self.app, self.version_config, variant="appstore")
+            self.assertEqual(result["status"], "failed")
+            self.assertFalse(result["checks"]["phone_distribution_channel_valid"])
+        self.change_info(self.app, MoMoDistributionChannel="appstore")
+
+        self.change_info(self.app, MoMoPushEnvironment="development")
+        result = verifier.audit(self.app, self.version_config, variant="appstore")
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["checks"]["phone_push_environment_valid"])
 
     def test_local_upgrade_preserves_legacy_identity_without_weakening_release_checks(self):
         legacy = "com.watchmylife.ios"
