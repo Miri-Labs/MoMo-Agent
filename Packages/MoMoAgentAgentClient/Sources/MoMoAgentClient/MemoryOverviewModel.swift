@@ -803,6 +803,12 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             .replacingOccurrences(of: "见 「", with: "见「")
             .replacingOccurrences(of: "详见 「", with: "详见「")
             .replacingOccurrences(of: "参见 「", with: "参见「")
+        if let regex = cjkSpaceBeforeOpenQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "「")
+        }
+        if let regex = cjkSpaceAfterCloseQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "」")
+        }
         if let regex = multiSpaceRegex {
             s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
         }
@@ -828,6 +834,19 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
     )
     private static let trailingSeeClauseRegex = try? NSRegularExpression(
         pattern: #"(?:[。；;，,]\s*)?(?:详见|参见|见)\s*$"#
+    )
+    private static let coreNotebookDisplayTitles: [String: String] = [
+        "user.md": "用户档案",
+        "memory.md": "长期记忆",
+        "briefing.md": "今日简报",
+        "learnings.md": "已验证的协作纠偏",
+        "proactive_preferences.md": "主动提醒偏好",
+    ]
+    private static let cjkSpaceBeforeOpenQuoteRegex = try? NSRegularExpression(
+        pattern: #"(?<=[\p{Han}])\s+「"#
+    )
+    private static let cjkSpaceAfterCloseQuoteRegex = try? NSRegularExpression(
+        pattern: #"」\s+(?=[\p{Han}])"#
     )
 
     /// Builds a normalized `relativePath -> conciseTitle` lookup table so excerpt cleaning
@@ -882,6 +901,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     let target = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
                     let normalized = target.lowercased().hasSuffix(".md") ? target.lowercased() : "\(target.lowercased()).md"
                     display = pathTitles[normalized]
+                        ?? coreNotebookDisplayTitles[normalized]
                         ?? target.components(separatedBy: "/").last?.replacingOccurrences(of: ".md", with: "")
                         ?? inner
                 }
@@ -931,7 +951,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     for pm in pathRx.matches(in: segment, range: NSRange(segment.startIndex..., in: segment)) {
                         if let pr = Range(pm.range(at: 1), in: segment) {
                             let key = String(segment[pr]).trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased()
-                            if let title = pathTitles[key], !title.isEmpty, !resolvedTitles.contains(title) {
+                            if let title = pathTitles[key] ?? coreNotebookDisplayTitles[key], !title.isEmpty, !resolvedTitles.contains(title) {
                                 resolvedTitles.append(title)
                             }
                         }
@@ -952,10 +972,8 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                 let rawRef = String(s[pathRange]).trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
                 let key = rawRef.lowercased()
                 let replacement: String
-                if let title = pathTitles[key], !title.isEmpty {
+                if let title = pathTitles[key] ?? coreNotebookDisplayTitles[key], !title.isEmpty {
                     replacement = "「\(title)」"
-                } else if ["user.md", "memory.md", "briefing.md", "learnings.md", "proactive_preferences.md"].contains(key) {
-                    replacement = ""
                 } else if let humanized = humanizedPath(rawRef) {
                     replacement = humanized
                 } else {
@@ -974,6 +992,12 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             .replacingOccurrences(of: "见 「", with: "见「")
             .replacingOccurrences(of: "详见 「", with: "详见「")
             .replacingOccurrences(of: "参见 「", with: "参见「")
+        if let regex = cjkSpaceBeforeOpenQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "「")
+        }
+        if let regex = cjkSpaceAfterCloseQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "」")
+        }
         if let regex = multiSpaceRegex {
             s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
         }

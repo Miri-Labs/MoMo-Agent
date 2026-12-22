@@ -642,5 +642,12 @@ final class MemoryOverviewModelTests: XCTestCase {
             pathTitles: pathTitles
         )
         XCTAssertEqual(case5.text, "跟进 概念测试重构 与 大韵 对齐")
+
+        let case6 = MemoryOverviewSnapshot.sanitizeExcerpt(
+            "重要外部操作仍需授权。落在 `USER.md` 与 [[PROACTIVE_PREFERENCES.md]]。",
+            pathTitles: ["proactive_preferences.md": "主动提醒与晨间简报偏好"]
+        )
+        XCTAssertEqual(case6.text, "重要外部操作仍需授权。落在「用户档案」与 主动提醒与晨间简报偏好。")
+        XCTAssertFalse(case6.text.contains(".md"))
     }
 }
