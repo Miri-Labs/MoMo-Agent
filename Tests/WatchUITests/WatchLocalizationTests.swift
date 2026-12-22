@@ -22,8 +22,19 @@ final class WatchLocalizationTests: XCTestCase {
             XCTAssertTrue(app.buttons["capture.info"].firstMatch.waitForExistence(timeout: 10), language)
             XCTAssertEqual(app.buttons["capture.info"].firstMatch.label, info, language)
             XCTAssertFalse(app.buttons["capture.more.stop"].exists, language)
-            XCTAssertTrue(app.staticTexts["capture.build"].firstMatch.exists, language)
             attach(app, name: "watch-\(language)-more")
+            let continuityToggle = app.switches["capture.continuityToggle"].firstMatch
+            for _ in 0..<4 {
+                if continuityToggle.exists { break }
+                app.swipeUp()
+            }
+            XCTAssertTrue(continuityToggle.exists, language)
+            let build = app.staticTexts["capture.build"].firstMatch
+            for _ in 0..<6 {
+                if build.exists { break }
+                app.swipeUp()
+            }
+            XCTAssertTrue(build.exists, language)
             app.terminate()
         }
     }

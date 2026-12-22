@@ -357,7 +357,7 @@
   }
 
   const MEMORY_ROOT_NOTES = new Set([
-    'BRIEFING.MD', 'MEMORY.MD', 'USER.MD', 'PROACTIVE_PREFERENCES.MD', 'LEARNINGS.MD'
+    'BRIEFING.MD', 'MEMORY.MD', 'USER.MD', 'MIND.MD', 'PROACTIVE_PREFERENCES.MD', 'LEARNINGS.MD'
   ]);
   function isMemoryNotePath(raw) {
     if (typeof raw !== 'string') return false;

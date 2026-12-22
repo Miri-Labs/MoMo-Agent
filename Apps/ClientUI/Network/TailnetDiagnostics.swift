@@ -263,8 +263,10 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/sources": return "sources"
         case "/context/v1/source": return "source-text"
         case "/context/v1/memories": return "memories"
+        case "/context/v1/memories/graph": return "memory-graph"
         case "/context/v1/health": return "health"
         case "/context/v1/phone-sources": return "phone-sources"
+        case "/context/v1/timeline-day-context": return "timeline-day-context"
         case "/context/v1/device-telemetry": return "device-telemetry"
         case "/context/v1/keyboard-diag": return "keyboard-diag"
         default:

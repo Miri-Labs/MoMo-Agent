@@ -425,4 +425,100 @@ class ContextTests(unittest.TestCase):
         self.assertEqual('损坏输入摘要', done_by_fp.get(bad_fp))
         self.assertIn((1796000000, '整理好的摘要'), done_by_window.get(lib_id, []))
 
+    def test_compact_source_snapshot_pinning_and_higher_limit(self):
+        # 1. compact=True allows limit up to 120_000 while compact=False stays capped at 24_000.
+        big_spans = [
+            dict(id=str(uuid.uuid4()), recorded_at=1796001000 + i * 10, text=f'第{i:03d}段：' + ('甲' * 150), timezone_offset=28800)
+            for i in range(200)
+        ]
+        p1 = copy.deepcopy(self.payload)
+        p1.update(
+            version=2,
+            transcribed_on_mac=True,
+            spans=big_spans,
+            text_sha256=digest('\n'.join(s['text'] for s in big_spans)),
+        )
+        r1 = self.store.sync_source(p1)
+        sid = r1['source_id']
+        rev1 = r1['source_revision']
+
+        with self.assertRaises(ValueError):
+            self.store.read_source(sid, rev1, offset=0, limit=25_000, compact=False)
+        full_compact = self.store.read_source(sid, rev1, offset=0, limit=96_000, compact=True)
+        self.assertFalse(full_compact['truncated'])
+        self.assertEqual(len(big_spans), len(full_compact['spans']))
+
+        # 2. Mid-pagination snapshot pinning survives sync_source across distinct ContextStore instances
+        #    (matching context_server.py's per-request ContextStore instantiation).
+        reader1 = ContextStore(self.store.directory)
+        try:
+            page1 = reader1.read_source(sid, rev1, offset=0, limit=16_000, compact=True)
+        finally:
+            reader1.close()
+        self.assertTrue(page1['truncated'])
+        next_off = page1['next_offset']
+
+        p2 = copy.deepcopy(p1)
+        p2['version'] = 3
+        p2['spans'] = list(p1['spans']) + [
+            dict(id=str(uuid.uuid4()), recorded_at=1796005000, text='最新追加转写内容', timezone_offset=28800)
+        ]
+        p2['text_sha256'] = digest('\n'.join(s['text'] for s in p2['spans']))
+        writer2 = ContextStore(self.store.directory)
+        try:
+            r2 = writer2.sync_source(p2)
+        finally:
+            writer2.close()
+        rev2 = r2['source_revision']
+        self.assertNotEqual(rev1, rev2)
+
+        # Compact reader continuing rev1 gets pinned snapshot cleanly (no 409 livelock),
+        # while non-compact reader STILL strictly receives Conflict.
+        reader2 = ContextStore(self.store.directory)
+        try:
+            page2 = reader2.read_source(sid, rev1, offset=next_off, limit=96_000, compact=True)
+            self.assertEqual(rev1, page2['source_revision'])
+            self.assertFalse(page2['truncated'])
+            all_ids = {sp['id'] for sp in page1['spans']} | {sp['id'] for sp in page2['spans']}
+            self.assertEqual({sp['id'] for sp in big_spans}, all_ids)
+            with self.assertRaises(Conflict):
+                reader2.read_source(sid, rev1, offset=0, limit=12_000, compact=False)
+        finally:
+            reader2.close()
+
+        # 3. exclude_speaker AND subsequent refresh_mac_source_speakers MUST purge pinned snapshots
+        #    so mutated speaker prefixes never cause shifted offsets or HTTP 400 on stale revisions.
+        p3 = copy.deepcopy(p2)
+        p3['version'] = 4
+        p3['spans'][0] = dict(p3['spans'][0], speaker='张三', text='[张三] ' + p3['spans'][0]['text'])
+        p3['text_sha256'] = digest('\n'.join(s['text'] for s in p3['spans']))
+        r3 = self.store.sync_source(p3)
+        self.assertEqual(rev2, self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=True)['source_revision'])
+        self.store.exclude_speaker('张三', source_id=sid, span_ids=[p3['spans'][0]['id']])
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=True)
+        # Materializing speaker exclusions via refresh_mac_source_speakers must NOT re-pin r3.
+        refreshed_n = self.store.refresh_mac_source_speakers([sid])
+        self.assertEqual(1, refreshed_n)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, r3['source_revision'], offset=0, limit=16_000, compact=True)
+        # Current materialized revision is still cleanly readable.
+        live_after_refresh = self.store.source(sid)['revision']
+        self.assertEqual(live_after_refresh, self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)['source_revision'])
+
+        # 4. Generation replacement or deletion rejects stale pinned snapshots.
+        p4 = copy.deepcopy(p3)
+        p4['generation'] = 2
+        p4['version'] = 1
+        p4['spans'] = [dict(id=str(uuid.uuid4()), recorded_at=1796009000, text='新世代录音', timezone_offset=28800)]
+        p4['text_sha256'] = digest(p4['spans'][0]['text'])
+        r4 = self.store.sync_source(p4)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)
+        tombstone = copy.deepcopy(p4)
+        tombstone.update(generation=3, version=0, deleted=True, spans=[], text_sha256=digest(''))
+        self.store.sync_source(tombstone)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, r4['source_revision'], offset=0, limit=16_000, compact=True)
+
 if __name__=='__main__': unittest.main()

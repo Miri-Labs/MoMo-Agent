@@ -17,6 +17,7 @@ final class PhoneRemoteAgent {
         didSet { context?.configurationFingerprint = transcriptionFingerprint }
     }
     @ObservationIgnored var onSummariesChanged: (() -> Void)?
+    @ObservationIgnored var onHealthDisabled: (@MainActor () -> Void)?
 
     func cachedRecordingSummaries(_ revisions: [String]) -> [String: String] {
         context?.recordingSummaries?.cachedSummaries(for: revisions) ?? [:]
@@ -42,6 +43,32 @@ final class PhoneRemoteAgent {
         latestWatchStatus = observation
         deviceTelemetry?.updateWatchStatus(observation, expectedLibraryID: archive.libraryInstanceID)
         sources?.ingestWatchLocationAnchor(from: observation, expectedLibraryID: archive.libraryInstanceID)
+    }
+
+    /// Privacy-safe Watch sync/capture status summary for diagnostics uploads (no coordinates, no absolute timestamps).
+    func watchStatusDiagnosticsSummary(now: Date = Date()) -> [String: String] {
+        guard let observation = latestWatchStatus,
+              case .watch(let watch) = observation.snapshot.payload else {
+            return ["watch_status_present": "false"]
+        }
+        var summary: [String: String] = [
+            "watch_status_present": "true",
+            "watch_status_restored": observation.restored ? "true" : "false",
+            "watch_capture_activity": watch.activity.rawValue,
+            "watch_pending_chunks": String(watch.pendingChunkCount),
+            "watch_pending_bytes": String(watch.pendingBytes),
+            "watch_captured_duration_s": String(Int(watch.capturedDuration.rounded())),
+            "watch_sealed_duration_s": String(Int(watch.sealedDuration.rounded())),
+        ]
+        let referenceTime = observation.observedAt ?? observation.snapshot.sampledAt
+        summary["watch_status_age_s"] = String(max(0, Int(now.timeIntervalSince(referenceTime).rounded())))
+        if let battery = watch.batteryLevel {
+            summary["watch_battery_pct"] = String(Int((battery * 100.0).rounded()))
+        }
+        if let lowPower = watch.lowPowerMode {
+            summary["watch_low_power_mode"] = lowPower ? "true" : "false"
+        }
+        return summary
     }
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let deviceID: UUID
@@ -86,7 +113,10 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var active = false
     @ObservationIgnored private var backgroundInboxReads = 0
     @ObservationIgnored private var ancillaryStarted = false
+    @ObservationIgnored private var deferredAncillaryForegroundStarted = false
     @ObservationIgnored private var ancillaryStartTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredAncillarySyncTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredAncillarySyncToken = UUID()
     @ObservationIgnored private var ancillaryContentRefresh: Task<Void, Never>?
     @ObservationIgnored private var hasCompletedInitialColdAncillary = false
     @ObservationIgnored var isChatTabPreferredForColdStart = false
@@ -110,7 +140,13 @@ final class PhoneRemoteAgent {
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
         onRestored: { [weak self] in self?.startConnectedServices() },
         onProbeConfirmed: { [weak self] in
-            self?.store?.retryPendingNotificationCatchUp(queueIfInFlight: false)
+            guard let self else { return }
+            self.store?.retryPendingNotificationCatchUp(queueIfInFlight: false)
+            if self.active, self.connectionManager.state == .ready,
+               self.ancillaryStarted, !self.deferredAncillaryForegroundStarted,
+               self.deferredAncillarySyncTask == nil {
+                self.scheduleDeferredAncillarySync()
+            }
         },
         onPathUpdate: { [weak self] path in
             await self?.handleNetworkPathUpdate(path)
@@ -346,10 +382,12 @@ final class PhoneRemoteAgent {
             let previousConnection = connection
             contentRefresh?.cancel()
             ancillaryStartTask?.cancel(); ancillaryStartTask = nil
+            deferredAncillarySyncTask?.cancel(); deferredAncillarySyncTask = nil
             ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
             onAudioRelayCancel?()
             connectionManager.reset(clearHistory: true)
             ancillaryStarted = false
+            deferredAncillaryForegroundStarted = false
             contextDelivery.expire()
             lifeIllustrations.stopPolling()
             lifeIllustrations.cancelSynchronization()
@@ -965,6 +1003,9 @@ final class PhoneRemoteAgent {
                 existingStore.foreground()
                 if ancillaryStarted {
                     contextDelivery.request()
+                    if !deferredAncillaryForegroundStarted {
+                        scheduleDeferredAncillarySync()
+                    }
                 }
             }
             connectionManager.markRoutePromoted()
@@ -1071,12 +1112,11 @@ final class PhoneRemoteAgent {
             if active, store?.canContactServer == true {
                 context?.foreground()
             }
-            deviceTelemetry?.foreground(); health?.foreground(); sources?.foreground()
             lifeIllustrations.startPolling()
             contextDelivery.request()
         }
         refreshAncillaryConnectedContent()
-        uploadKeyboardDiagnosticsIfNeeded()
+        scheduleDeferredAncillarySync()
         // Pre-warm the compact voiceprint roster silently in the background so opening the
         // speaker picker renders immediately with zero blank loading spinner.
         Task { [weak self] in
@@ -1088,6 +1128,30 @@ final class PhoneRemoteAgent {
             Task { @MainActor [weak taskStore] in
                 _ = try? await taskStore?.refreshScheduledTasks()
             }
+        }
+    }
+
+    private func scheduleDeferredAncillarySync() {
+        // Stagger non-interactive telemetry/health/sources/diagnostics syncs by 3s after connect/promotion
+        // so slow DERP links don't face a simultaneous 10-way fan-out alongside chat and audio uploads.
+        deferredAncillarySyncTask?.cancel()
+        let token = UUID()
+        deferredAncillarySyncToken = token
+        deferredAncillarySyncTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.deferredAncillarySyncToken == token {
+                    self.deferredAncillarySyncTask = nil
+                }
+            }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard let self, !Task.isCancelled, self.active, self.connectionManager.state == .ready else { return }
+            if !self.deferredAncillaryForegroundStarted {
+                self.deferredAncillaryForegroundStarted = true
+                self.deviceTelemetry?.foreground()
+                self.health?.foreground()
+                self.sources?.foreground()
+            }
+            self.uploadKeyboardDiagnosticsIfNeeded()
         }
     }
 
@@ -1363,6 +1427,8 @@ final class PhoneRemoteAgent {
         active = true
         notificationOpeningUntil = nil
         ancillaryStarted = false
+        deferredAncillaryForegroundStarted = false
+        deferredAncillarySyncTask?.cancel(); deferredAncillarySyncTask = nil
         if store?.isObserving == true {
             // `PhoneReplyContinuation` or `contextDelivery` kept the previous observation alive
             // across backgrounding; mark that pre-sleep stream stale so it resyncs once foreground
@@ -1404,9 +1470,11 @@ final class PhoneRemoteAgent {
         }
         contentRefresh?.cancel()
         ancillaryStartTask?.cancel(); ancillaryStartTask = nil
+        deferredAncillarySyncTask?.cancel(); deferredAncillarySyncTask = nil
         ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
         connectionManager.background()
         ancillaryStarted = false
+        deferredAncillaryForegroundStarted = false
         context?.stopPolling(); deviceTelemetry?.background(); health?.background(); sources?.background(); notifications.background()
         lifeIllustrations.stopPolling()
         tailnet.diagnostics.flushAsync()
@@ -1686,9 +1754,11 @@ final class PhoneRemoteAgent {
                     guard let self, let opened, self.store === opened else { return }
                     self.contentRefresh?.cancel()
                     self.ancillaryStartTask?.cancel(); self.ancillaryStartTask = nil
+                    self.deferredAncillarySyncTask?.cancel(); self.deferredAncillarySyncTask = nil
                     self.ancillaryContentRefresh?.cancel(); self.ancillaryContentRefresh = nil
                     self.connectionManager.reset(authenticationRequired: true)
                     self.ancillaryStarted = false
+                    self.deferredAncillaryForegroundStarted = false
                     self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background()
                     self.lifeIllustrations.stopPolling()
                     self.lifeIllustrations.invalidateSupport()
@@ -1758,6 +1828,9 @@ final class PhoneRemoteAgent {
             health?.onLinkFailure = { [weak self, weak tasks] error in
                 guard let self, let tasks, self.store === tasks else { return }
                 self.connectionManager.requestFailed(error)
+            }
+            health?.onDisabled = { [weak self] in
+                self?.onHealthDisabled?()
             }
             sources?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
             sources?.onLinkFailure = { [weak self, weak tasks] error in

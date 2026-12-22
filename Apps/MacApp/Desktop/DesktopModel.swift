@@ -52,10 +52,12 @@ struct AccessStatus: Decodable, Equatable, Sendable {
     let devices: [Device]
     let invitation: Invitation?
     let pairedDeviceID: String?
+    let tailnetGoodputAgeSec: Double?
     enum CodingKeys: String, CodingKey {
         case agentOnline = "agent_online"
         case backupRelay = "backup_relay"
         case pairedDeviceID = "paired_device_id"
+        case tailnetGoodputAgeSec = "tailnet_goodput_age_s"
         case tunnel, devices, invitation
     }
 }
@@ -113,6 +115,7 @@ final class DesktopModel {
     @ObservationIgnored var readingPosition: ChatReadingPosition?
     private(set) var isAgentOnline = false
     var status: AccessStatus?
+    @ObservationIgnored private var lastTailnetGoodputAt: ContinuousClock.Instant?
     var busy: String?
     var preparationPhase: DesktopPreparationPhase?
     var preparationDownload: DesktopDownloadProgress?
@@ -218,6 +221,7 @@ final class DesktopModel {
     }
     var memories: [ContextMemory] = []
     var sources: [ContextSource] = []
+    var dayContexts: [String: TimelineDayContext] = [:]
     var vaultSnapshot: MemoryVaultSnapshot = .empty
     var transcriptSnapshot: DesktopTranscriptSnapshot = .empty
     @ObservationIgnored private var transcriptVersionCounter: UInt64 = 0
@@ -300,6 +304,9 @@ final class DesktopModel {
         lifeIllustrations = LifeIllustrationStore(directory: dataDirectory.appendingPathComponent("life-illustrations-cache"))
         interestReading = InterestReadingStore(directory: dataDirectory.appendingPathComponent("interest-reading-cache"))
         tailnet = EmbeddedTailnet(directory: dataDirectory.appendingPathComponent("tailscale"), device: "mac")
+        tailnet.recentInboundGoodputProvider = { [weak self] in
+            await self?.hasRecentInboundGoodput() ?? false
+        }
         if isLivePreviewClient {
             setupStep = .completed
         } else {
@@ -310,6 +317,67 @@ final class DesktopModel {
         }
         loadDayBoundaryConfiguration()
         loadLifePulseConfiguration()
+        loadCachedDayContexts()
+    }
+
+    private var dayContextsCacheURL: URL {
+        dataDirectory.appendingPathComponent("timeline-day-contexts-cache.json")
+    }
+
+    private func loadCachedDayContexts() {
+        guard let data = try? Data(contentsOf: dayContextsCacheURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        guard let items = try? decoder.decode([TimelineDayContext].self, from: data) else { return }
+        var map: [String: TimelineDayContext] = [:]
+        for item in items { map[item.dayKey] = item }
+        dayContexts = map
+    }
+
+    private func saveCachedDayContexts(_ map: [String: TimelineDayContext]) {
+        let items = Array(map.values.sorted { $0.dayKey > $1.dayKey }.prefix(180))
+        let target = dayContextsCacheURL
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            encoder.outputFormatting = [.sortedKeys]
+            guard let data = try? encoder.encode(items) else { return }
+            try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: target, options: .atomic)
+        }
+    }
+
+    /// Resolves day ambient context synced from iPhone, falling back to zero-network local NOAA solar
+    /// times when a day's life illustrations carry verified GPS coordinates.
+    func resolvedDayContext(forDayKey key: String) -> TimelineDayContext? {
+        let synced = dayContexts[key]
+        if synced?.sun?.sunset != nil {
+            return synced
+        }
+        guard let coord = lifeIllustrations.readyItems(forDay: key).compactMap(\.coordinate).first,
+              let solar = SolarCalculator.solarTimes(
+                forDayKey: key,
+                latitude: coord.latitude,
+                longitude: coord.longitude,
+                timeZone: .current
+              ),
+              solar.sunrise != nil || solar.sunset != nil else {
+            return synced
+        }
+        let sun = DaySunSummary(
+            sunrise: solar.sunrise,
+            sunset: solar.sunset,
+            timezoneOffsetSeconds: solar.sunset.map { TimeZone.current.secondsFromGMT(for: $0) } ?? TimeZone.current.secondsFromGMT(),
+            source: "local_noaa"
+        )
+        return TimelineDayContext(
+            dayKey: key,
+            weather: synced?.weather,
+            sun: sun,
+            exercise: synced?.exercise,
+            updatedAt: synced?.updatedAt ?? Date(),
+            isFinalized: synced?.isFinalized ?? false
+        )
     }
 
     private static func sha256Hex(of file: URL) -> String? {
@@ -413,6 +481,7 @@ final class DesktopModel {
                     self.embeddedProbeFailures = 0
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
+                    self.lastTailnetGoodputAt = nil
                     self.tailnet.prepareForSystemWake()
                     self.relayCoordinator.wakeAll()
                     if self.status?.tunnel.mode == "relay" || self.status?.backupRelay != nil {
@@ -1103,6 +1172,7 @@ final class DesktopModel {
         busy = String(localized: "正在更新连接…"); defer { busy = nil }
         do {
             let next = try await controlRequest(path, body: body)
+            recordTailnetGoodputAge(next.tailnetGoodputAgeSec)
             status = next
             let nextOnline = next.agentOnline
             if isAgentOnline != nextOnline { isAgentOnline = nextOnline }
@@ -1147,6 +1217,7 @@ final class DesktopModel {
     }
 
     private func updateStatus(_ next: AccessStatus?) {
+        recordTailnetGoodputAge(next?.tailnetGoodputAgeSec)
         let nextOnline = next?.agentOnline == true
         if isAgentOnline != nextOnline {
             isAgentOnline = nextOnline
@@ -1229,6 +1300,35 @@ final class DesktopModel {
 
     nonisolated private static func decodeAccessStatus(_ data: Data) throws -> AccessStatus {
         try JSONDecoder().decode(AccessStatus.self, from: data)
+    }
+
+    private func recordTailnetGoodputAge(_ ageSeconds: Double?) {
+        guard let ageSeconds, ageSeconds.isFinite, ageSeconds >= 0 else {
+            lastTailnetGoodputAt = nil
+            return
+        }
+        lastTailnetGoodputAt = ContinuousClock.now - .seconds(ageSeconds)
+    }
+
+    private func hasRecentInboundGoodput(within windowSeconds: TimeInterval = 45) async -> Bool {
+        if let observed = lastTailnetGoodputAt, observed.duration(to: .now) <= .seconds(windowSeconds) {
+            return true
+        }
+        guard let connection, let port = connection.baseURL.port, !key.isEmpty,
+              let url = URL(string: "http://127.0.0.1:\(port + 3)/status") else {
+            return false
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 1.5
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await controlSession.data(for: request, delegate: ControlNoRedirects.shared),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let fresh = try? Self.decodeAccessStatus(data),
+              let age = fresh.tailnetGoodputAgeSec, age.isFinite, age >= 0 else {
+            return false
+        }
+        recordTailnetGoodputAge(age)
+        return age <= windowSeconds
     }
 
     private func controlRequest(_ path: String, body: [String: Any]? = nil) async throws -> AccessStatus {
@@ -1588,6 +1688,14 @@ final class DesktopModel {
                         sources = recordings
                         transcriptSnapshot = builtTranscripts
                         transcriptSnapshotDayHour = currentStartHour
+                    }
+                }
+                if let fetchedDayContexts = try? await client.timelineDayContexts(limit: 120) {
+                    var nextMap: [String: TimelineDayContext] = [:]
+                    for item in fetchedDayContexts { nextMap[item.dayKey] = item }
+                    if nextMap != dayContexts {
+                        dayContexts = nextMap
+                        saveCachedDayContexts(nextMap)
                     }
                 }
                 if memoryError != nil {

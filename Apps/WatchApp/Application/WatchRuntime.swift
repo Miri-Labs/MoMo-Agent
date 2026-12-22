@@ -25,19 +25,49 @@ enum WatchArchiveState: Equatable {
     }
 }
 
-enum WatchSynchronizationState {
-    case waitingForConnection, receiverConfirmation, waitingForBatch, transferring, awaitingConfirmation, retrying, retained, caughtUp
+enum WatchSynchronizationState: Equatable {
+    case waitingForConnection, awaitingReceiverIdentity, receiverConfirmation, waitingForBatch, transferring, waitingForTransfer, awaitingConfirmation, retrying, retained, caughtUp
     var description: String {
         switch self {
         case .waitingForConnection: String(localized: "同步等待连接 iPhone")
+        case .awaitingReceiverIdentity: String(localized: "等待连接手机资料库")
         case .receiverConfirmation: String(localized: "等待确认手机资料库")
         case .waitingForBatch: String(localized: "录音已保存，等待分批同步")
         case .transferring: String(localized: "系统正在传送")
+        case .waitingForTransfer: String(localized: "等待系统传送（长时间无进展）")
         case .awaitingConfirmation: String(localized: "等待手机接收确认")
         case .retrying: String(localized: "稍后自动重试")
         case .retained: String(localized: "暂时无法同步")
         case .caughtUp: String(localized: "没有待确认片段")
         }
+    }
+
+    static func resolve(
+        hasPendingReceiver: Bool,
+        linkActivated: Bool,
+        peerAvailable: Bool,
+        hasBoundReceiver: Bool,
+        pendingChunkCount: Int,
+        queuedFileCount: Int,
+        hasActiveDirectTransfer: Bool,
+        hasStalledBackgroundFiles: Bool,
+        hasSyncFailureOrRetryableTransport: Bool,
+        hasAudioBatchRetryDelay: Bool,
+        hasActionableAudio: Bool
+    ) -> WatchSynchronizationState {
+        if hasPendingReceiver { return .receiverConfirmation }
+        if !linkActivated || !peerAvailable { return .waitingForConnection }
+        if pendingChunkCount > 0 && !hasBoundReceiver { return .awaitingReceiverIdentity }
+        if queuedFileCount > 0 {
+            if !hasActiveDirectTransfer && hasStalledBackgroundFiles {
+                return .waitingForTransfer
+            }
+            return .transferring
+        }
+        if hasSyncFailureOrRetryableTransport { return .retrying }
+        if hasAudioBatchRetryDelay { return .waitingForBatch }
+        if pendingChunkCount > 0 { return hasActionableAudio ? .awaitingConfirmation : .retained }
+        return .caughtUp
     }
 }
 
@@ -152,6 +182,8 @@ final class WatchRuntime {
     @ObservationIgnored private var fileCursorLoaded = false
     @ObservationIgnored private var pendingLocalSyncWork = false
     @ObservationIgnored private var linkActivated = false
+    @ObservationIgnored private var hasBoundReceiver = false
+    private static let stalledBackgroundTransferThreshold: TimeInterval = 30 * 60
     @ObservationIgnored private var synchronizationTask: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios.watchkitapp", category: "ArchiveRecovery")
     @ObservationIgnored private var completedSeconds: Double = 0
@@ -338,6 +370,7 @@ final class WatchRuntime {
             pendingDuration = queue.pendingDuration
             pendingBytes = queue.pendingBytes
             sealedSeconds = queue.sealedDuration
+            hasBoundReceiver = (try await store.boundReceiver()) != nil
             widgetHasQueueObservation = true
             // Capture truth is available before the slower historical audio validation.
             activateConnectivity()
@@ -1052,6 +1085,7 @@ final class WatchRuntime {
             var unlockedAudioBlockRecovery = false
             do {
                 if let receiver = try await store.boundReceiver() {
+                    hasBoundReceiver = true
                     phoneStatuses.bind(deviceID: receiver.deviceID, libraryInstanceID: receiver.libraryInstanceID)
                 }
                 if let pendingReceiver {
@@ -1800,6 +1834,7 @@ final class WatchRuntime {
                         nextSyncFailure = String(localized: "收到的录音同步指令尚未完成：\(error.localizedDescription)")
                     }
                 }
+                hasBoundReceiver = (try await store.boundReceiver()) != nil
                 // An old SDK transfer can outlive its durable receipt and an app restart.
                 // Free those copies before admitting newer audio; never use status/transport success as proof.
                 if transport.activation == .activated {
@@ -1938,16 +1973,26 @@ final class WatchRuntime {
     }
 
     private func updateSynchronizationState() {
+        let hasActiveDirectTransfer = transport.hasActiveAudioBlockTransfer || !localSyncInFlightChunkIDs.isEmpty
         queuedFileCount = transport.outstandingFileCount
             + (transport.hasActiveAudioBlockTransfer ? 1 : 0)
             + localSyncInFlightChunkIDs.count
-        if pendingReceiver != nil { synchronizationState = .receiverConfirmation }
-        else if !linkActivated || transport.peerState != .available { synchronizationState = .waitingForConnection }
-        else if queuedFileCount > 0 { synchronizationState = .transferring }
-        else if syncFailure != nil || transport.hasRetryableControls || transport.hasRetryableFiles { synchronizationState = .retrying }
-        else if audioBatchRetryDelay != nil { synchronizationState = .waitingForBatch }
-        else if pendingChunkCount > 0 { synchronizationState = hasActionableAudio ? .awaitingConfirmation : .retained }
-        else { synchronizationState = .caughtUp }
+        synchronizationState = WatchSynchronizationState.resolve(
+            hasPendingReceiver: pendingReceiver != nil,
+            linkActivated: linkActivated,
+            peerAvailable: transport.peerState == .available,
+            hasBoundReceiver: hasBoundReceiver,
+            pendingChunkCount: pendingChunkCount,
+            queuedFileCount: queuedFileCount,
+            hasActiveDirectTransfer: hasActiveDirectTransfer,
+            hasStalledBackgroundFiles: transport.hasStalledBackgroundFiles(
+                olderThan: Self.stalledBackgroundTransferThreshold),
+            hasSyncFailureOrRetryableTransport: syncFailure != nil
+                || transport.hasRetryableControls
+                || transport.hasRetryableFiles,
+            hasAudioBatchRetryDelay: audioBatchRetryDelay != nil,
+            hasActionableAudio: hasActionableAudio
+        )
     }
 
     private func ingestReceivedReceipts(_ receipts: [Receipt]) async throws {
@@ -2773,12 +2818,14 @@ final class WatchRuntime {
 
     private static func currentWatchFreeStorageBytes(near url: URL) -> Int64? {
         let probeURL = FileManager.default.fileExists(atPath: url.path) ? url : URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-        if let available = try? probeURL.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity, available >= 0 {
-            return Int64(available)
-        }
+        // Prefer 64-bit FileManager attributes over URLResourceValues.volumeAvailableCapacity (Int?),
+        // which can overflow or fail on 32-bit arm64_32 Apple Watch runtimes when free space > 2 GiB.
         if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: probeURL.path),
            let free = attrs[.systemFreeSize] as? NSNumber, free.int64Value >= 0 {
             return free.int64Value
+        }
+        if let available = try? probeURL.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity, available >= 0 {
+            return Int64(available)
         }
         return nil
     }
@@ -2845,6 +2892,7 @@ final class WatchRuntime {
     }
 
     private func acceptPhoneStatus(deviceID: UUID, libraryInstanceID: UUID) {
+        hasBoundReceiver = true
         statusBindingGeneration &+= 1
         grantStatusPublished = false
         grantStatusAttempted = false

@@ -334,6 +334,15 @@ class MemorySearch:
             match = self._result(row, row["snippet"], row["start"], row["total"])
             match["score"] = round(scores[identity], 6)
             match["matched_queries"] = [q for q, ids in zip(queries, per_query) if identity in ids]
+            if row["kind"] == "note" and match.get("path"):
+                try:
+                    from memory_graph import related_nodes_for_path
+
+                    related = related_nodes_for_path(self.data, str(match["path"]), limit=3, window="30d")
+                    if related:
+                        match["related_nodes"] = related
+                except Exception:
+                    pass
             matches.append(match)
         return {"method": "bm25_multi_query_rrf", "queries": queries, "matches": matches,
                 "has_more": candidate_overflow or len(order) > limit}

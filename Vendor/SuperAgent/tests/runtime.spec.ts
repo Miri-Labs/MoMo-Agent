@@ -2001,10 +2001,17 @@ it('keeps static MoMo policy in byte-stable node 0, injects dynamic memory via t
       `${longPrefsPrefix}\n## 近期学到的互动偏好\n<!-- momo-fb:start -->\n- ${tailLearnedRule} <!-- momo-fb:id=rule_tail_5k -->\n<!-- momo-fb:end -->\n`,
     )
     writeFileSync(
+      join(memDir, 'MIND.md'),
+      `# 第一人称心智快照\n\n## 正在等\n- 等测试伙伴确认下周演示时间（2026-12-01）[[people/测试伙伴.md]]\n\n${'长上下文指针验证条目。'.repeat(180)}\n- MIND_TAIL_SENTINEL_UNCLIPPED\n`,
+    )
+    writeFileSync(
       join(memDir, 'LEARNINGS.md'),
       `# MoMo 学习日志\n\n## 学到的偏好\n- 方案对比先给表格结论再展开细节\n\n## 历史归档\n- ARCHIVED_COLD_RULE_NEVER_HOT\n`,
     )
     const learningsBlock = momoMemoryPromptBlock({ includeBriefing: false })
+    expect(learningsBlock).toContain('### MIND.md')
+    expect(learningsBlock).toContain('MIND_TAIL_SENTINEL_UNCLIPPED')
+    expect(learningsBlock).not.toContain('- `MIND.md` —')
     expect(learningsBlock).toContain('### PROACTIVE_PREFERENCES.md')
     expect(learningsBlock).toContain(tailLearnedRule)
     expect(learningsBlock).toContain('### LEARNINGS.md')

@@ -549,7 +549,7 @@ struct MemoryCardDigest: Equatable, Sendable {
     )
     private static let multiSpaceRegex = try? NSRegularExpression(pattern: #"\s{2,}"#)
     private static let notebookRefRegex = try? NSRegularExpression(
-        pattern: #"`((?:[\p{L}\p{N}_.-]+/)+[\p{L}\p{N}_.-]+\.md|BRIEFING\.md|MEMORY\.md|USER\.md|PROACTIVE_PREFERENCES\.md|LEARNINGS\.md)`"#,
+        pattern: #"`((?:[\p{L}\p{N}_.-]+/)+[\p{L}\p{N}_.-]+\.md|BRIEFING\.md|MEMORY\.md|USER\.md|MIND\.md|PROACTIVE_PREFERENCES\.md|LEARNINGS\.md)`"#,
         options: [.caseInsensitive]
     )
     private static let obsidianWikiLinkRegex = try? NSRegularExpression(

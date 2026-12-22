@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
 from audio_pipeline import AudioPipeline, MacSpeechBridgeClient
+from memory_graph import read_memory_graph
 from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
@@ -25,6 +26,7 @@ from life_illustrations import LifeIllustrations
 from device_telemetry import read_device_telemetry, sync_device_telemetry
 from health_store import read_health, sync_health
 from phone_sources import read_phone_sources, sync_phone_source
+from timeline_day_context import read_timeline_day_contexts, sync_timeline_day_contexts
 from connectors import (
     ComposioKeyRejectedError,
     ConnectorError,
@@ -518,6 +520,8 @@ class ContextService:
                         elif url.path == "/v1/phone-sources":
                             result = sync_phone_source(store, body)
                             service.maybe_emit_life_pulse(store)
+                        elif url.path == "/v1/timeline-day-context":
+                            result = sync_timeline_day_contexts(store, body)
                         elif url.path == "/v1/summaries":
                             result = recording_summary.enqueue(store, body, auto_background=body.get("user_requested") is not True,
                                                                hold=service.background_provider_hold())
@@ -588,12 +592,29 @@ class ContextService:
                         result = read_health(store, after, limit=min(limit, 50), category=query.get("category", ["all"])[0])
                     elif url.path == "/v1/phone-sources":
                         result = read_phone_sources(store, query.get("kind", [""])[0], after, limit=min(limit, 100))
+                    elif url.path == "/v1/timeline-day-context":
+                        raw_limit = int(query.get("limit", ["90"])[0])
+                        result = read_timeline_day_contexts(store, limit=min(max(raw_limit, 1), 400))
                     elif url.path == "/v1/memories":
                         revision = query.get("revision", [None])[0]
                         since = query.get("since_revision", [None])[0]
                         result = service.memory.list(after, limit, int(revision) if revision is not None else None,
                                                      int(since) if since is not None else None)
                         result["workspace_id"] = connection["workspace_id"]
+                    elif url.path == "/v1/memories/graph":
+                        since_wm = (query.get("since_watermark", [""])[0] or "").strip()
+                        graph = read_memory_graph(service.data, store=store)
+                        if since_wm and graph.get("watermark") == since_wm:
+                            result = {
+                                "version": graph["version"],
+                                "unchanged": True,
+                                "watermark": graph["watermark"],
+                                "workspace_id": connection["workspace_id"],
+                            }
+                        else:
+                            result = dict(graph)
+                            result["unchanged"] = False
+                            result["workspace_id"] = connection["workspace_id"]
                     elif url.path == "/v1/sources":
                         summarize = query.get("summarize", ["0"])[0] == "1"
                         metadata_only = query.get("metadata_only", ["0"])[0] == "1"
@@ -611,8 +632,9 @@ class ContextService:
                         for item in result["items"]:
                             item["summary"] = item.pop("recorded_summary", None); item["organization"] = None
                     elif url.path == "/v1/source":
-                        source_limit = min(int(query.get("limit", ["12000"])[0]), 24_000)
                         compact = query.get("compact", ["0"])[0] == "1"
+                        max_source_limit = 120_000 if compact else 24_000
+                        source_limit = min(int(query.get("limit", ["12000"])[0]), max_source_limit)
                         result = store.read_source(
                             query["source_id"][0],
                             query["revision"][0],
@@ -668,6 +690,10 @@ class ContextService:
                     self.respond(404, {'error': {'code': 'not_found', 'message': msg}})
                 except (ValueError, KeyError, TypeError) as error:
                     self.respond(400, {"error": {"code": "invalid_source", "message": str(error)}})
+                except (BrokenPipeError, ConnectionResetError) as error:
+                    self.close_connection = True
+                    path_only = urllib.parse.urlsplit(self.path).path
+                    logging.debug("MoMo context client disconnected during %s: %s", path_only, type(error).__name__)
                 except Exception as error:
                     logging.error("MoMo context transaction failed: %s", type(error).__name__)
                     self.respond(500, {"error": {"code": "storage_failure", "message": "MoMo context could not be committed"}})

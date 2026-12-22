@@ -80,7 +80,18 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertTrue(app.buttons["capture.info"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["capture.more.stop"].exists)
         XCTAssertFalse(app.buttons["结束录音"].exists)
-        XCTAssertTrue(app.staticTexts["capture.build"].exists)
+        let continuityToggle = app.switches["capture.continuityToggle"]
+        for _ in 0..<4 {
+            if continuityToggle.exists { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(continuityToggle.exists)
+        let initialBuild = app.staticTexts["capture.build"]
+        for _ in 0..<6 {
+            if initialBuild.exists { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(initialBuild.exists)
         toolbarButton("capture.more.close", in: app).tap()
         let emptyDuration = try XCTUnwrap(openDetails(in: app).value as? String)
         closeDetails(in: app)
@@ -126,7 +137,7 @@ final class WatchCaptureJourneyTests: XCTestCase {
         attach(app, name: "watch-more-native-capture")
         let build = app.staticTexts["capture.build"]
         let stopWasVisibleAtTop = moreStop.isHittable
-        for _ in 0..<3 {
+        for _ in 0..<8 {
             if build.exists { break }
             app.swipeUp()
         }
@@ -136,7 +147,7 @@ final class WatchCaptureJourneyTests: XCTestCase {
         } else {
             XCTAssertTrue(stopWasVisibleAtTop, "capture.build must appear below capture.more.stop")
         }
-        for _ in 0..<3 {
+        for _ in 0..<8 {
             if moreStop.isHittable { break }
             app.swipeDown()
         }
@@ -249,29 +260,36 @@ final class WatchCaptureJourneyTests: XCTestCase {
         wait(faceMore, matches: "exists == false", timeout: 8)
         attach(app, name: "watch-06-horizon-pure")
 
-        // 5. Tap screen -> open menu -> open 录音信息 -> verify Return-to-Clock copy
+        // 5. Tap screen -> open menu -> verify continuity toggle & guidance directly in top-level More menu
         screenCenter.tap()
         XCTAssertTrue(faceMore.waitForExistence(timeout: 5))
         wait(faceMore, matches: "hittable == true")
         faceMore.tap()
-        let info = app.buttons["capture.info"]
-        scrollIntoWatchSafeBand(info, in: app)
-        info.tap()
-        XCTAssertTrue(app.staticTexts["capture.elapsed"].waitForExistence(timeout: 5))
+        XCTAssertTrue(styleButton.waitForExistence(timeout: 5))
+        let win = app.windows.firstMatch
+        let dragUpFrom = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+        let dragUpTo = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.34))
+        let continuityToggle = app.switches["capture.continuityToggle"]
+        for _ in 0..<8 {
+            if continuityToggle.exists && continuityToggle.isHittable { break }
+            dragUpFrom.press(forDuration: 0.02, thenDragTo: dragUpTo)
+        }
+        XCTAssertTrue(continuityToggle.exists, "Continuity toggle must appear in the top-level More menu")
+        attach(app, name: "watch-07-continuity-toggle-in-more-menu")
         let guidance = app.staticTexts["capture.returnToClockGuidance"]
         for _ in 0..<8 {
             if guidance.exists && guidance.isHittable && guidance.frame.midY > 64 { break }
-            app.swipeUp()
+            dragUpFrom.press(forDuration: 0.02, thenDragTo: dragUpTo)
         }
-        XCTAssertTrue(guidance.exists, "Return-to-Clock guidance copy must exist")
-        XCTAssertTrue(guidance.label.contains("关闭「返回 App」"), "Expected Return-to-Clock guidance copy, got: \(guidance.label)")
-        attach(app, name: "watch-07-return-to-clock-copy")
+        XCTAssertTrue(guidance.exists, "Return-to-Clock guidance copy must exist in the top-level More menu")
+        XCTAssertTrue(guidance.label.contains("开启「返回 App」"), "Expected Return-to-Clock guidance copy, got: \(guidance.label)")
+        attach(app, name: "watch-08-return-to-clock-copy-in-more")
 
-        // 6. Close details, switch back to standard mode, and stop recording to leave clean defaults
-        toolbarButton("capture.details.close", in: app).tap()
-        screenCenter.tap()
-        XCTAssertTrue(faceMore.waitForExistence(timeout: 5))
-        faceMore.tap()
+        // 6. Scroll back to top of More menu, switch back to standard mode, and stop recording to leave clean defaults
+        for _ in 0..<10 {
+            if toggleFace.exists && toggleFace.isHittable { break }
+            app.swipeDown()
+        }
         wait(toggleFace, matches: "hittable == true")
         toggleFace.tap()
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 10)

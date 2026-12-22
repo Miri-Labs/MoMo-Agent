@@ -23,6 +23,7 @@ final class RemoteMemoryProjection {
     private(set) var tree: MemoryVaultTree = .empty
     private(set) var visibleTree: MemoryVaultTree = .empty
     private(set) var overview: MemoryOverviewSnapshot = .empty
+    private(set) var pathTitles: [String: String] = [:]
     private(set) var isLoading = false
     @ObservationIgnored private var loadedInput: Input?
     @ObservationIgnored private var generation = UUID()
@@ -37,8 +38,9 @@ final class RemoteMemoryProjection {
         let sameReferenceDay = loadedInput?.referenceDay == input.referenceDay
         let cachedTree = sameMemories ? tree : nil
         let cachedOverview = (sameMemories && sameReferenceDay) ? overview : nil
+        let cachedPathTitles = sameMemories ? pathTitles : nil
         // Sorting, overview aggregation, and searching can parse every notebook; never do this in View.body.
-        let worker = Task.detached(priority: .userInitiated) { () -> (MemoryVaultTree, MemoryVaultTree, MemoryOverviewSnapshot)? in
+        let worker = Task.detached(priority: .userInitiated) { () -> (MemoryVaultTree, MemoryVaultTree, MemoryOverviewSnapshot, [String: String])? in
             guard !Task.isCancelled else { return nil }
             let tree = cachedTree ?? MemoryVaultTree.build(from: input.memories)
             guard !Task.isCancelled else { return nil }
@@ -47,8 +49,10 @@ final class RemoteMemoryProjection {
                 referenceDate: input.referenceDay
             )
             guard !Task.isCancelled else { return nil }
+            let titles = cachedPathTitles ?? MemoryOverviewSnapshot.buildPathTitleMap(from: input.memories)
+            guard !Task.isCancelled else { return nil }
             let visible = tree.filtered(matching: input.query)
-            return Task.isCancelled ? nil : (tree, visible, overview)
+            return Task.isCancelled ? nil : (tree, visible, overview, titles)
         }
         let result = await withTaskCancellationHandler {
             await worker.value
@@ -59,6 +63,7 @@ final class RemoteMemoryProjection {
         tree = result.0
         visibleTree = result.1
         overview = result.2
+        pathTitles = result.3
         loadedInput = input
     }
 }
@@ -125,27 +130,12 @@ private enum MemoryMotion {
 }
 
 private enum MemoryPresentationHelper {
-    private static let wikiLinkRegex = try? NSRegularExpression(pattern: #"\[\[([^\]]+)\]\]"#)
+    static func cleanExcerpt(_ raw: String, pathTitles: [String: String] = [:]) -> String {
+        MemoryOverviewSnapshot.sanitizeExcerpt(raw, pathTitles: pathTitles).text
+    }
 
-    static func cleanExcerpt(_ raw: String) -> String {
-        guard !raw.isEmpty else { return "" }
-        var output = raw
-        if let regex = wikiLinkRegex {
-            let ns = raw as NSString
-            let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
-            for match in matches.reversed() {
-                guard match.numberOfRanges > 1 else { continue }
-                let inner = ns.substring(with: match.range(at: 1))
-                let display = inner
-                    .components(separatedBy: "|").last?
-                    .components(separatedBy: "/").last?
-                    .replacingOccurrences(of: ".md", with: "") ?? inner
-                if let range = Range(match.range, in: output) {
-                    output.replaceSubrange(range, with: display)
-                }
-            }
-        }
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func sanitizeExcerpt(_ raw: String, pathTitles: [String: String] = [:]) -> MemoryOverviewSnapshot.SanitizedExcerpt {
+        MemoryOverviewSnapshot.sanitizeExcerpt(raw, pathTitles: pathTitles)
     }
 
     static func searchSnippet(for memory: ContextMemory, query: String) -> String? {
@@ -388,6 +378,7 @@ struct RemoteMemoryView: View {
     @State private var searchQuery = ""
     @State private var expandedFolderIDs: Set<String>? = nil
     @State private var pushedCategoryRoute: CategoryRoute? = nil
+    @State private var pushedGraphScope: MemoryGraphScope? = nil
     @State private var selectedChip: ChipSelection? = nil
     @State private var folderHapticTick = 0
     @State private var projection = RemoteMemoryProjection()
@@ -574,6 +565,7 @@ struct RemoteMemoryView: View {
                                     MemoryDirectoryNoteRow(
                                         memory: memory,
                                         query: trimmedQuery,
+                                        pathTitles: projection.pathTitles,
                                         colors: colors,
                                         sync: sync,
                                         taskStore: taskStore,
@@ -655,6 +647,7 @@ struct RemoteMemoryView: View {
                                                 MemoryDirectoryNoteRow(
                                                     memory: memory,
                                                     query: trimmedQuery,
+                                                    pathTitles: projection.pathTitles,
                                                     colors: colors,
                                                     sync: sync,
                                                     taskStore: taskStore,
@@ -699,10 +692,24 @@ struct RemoteMemoryView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(v2.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    pushedGraphScope = .projects
+                } label: {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                }
+                .accessibilityLabel("记忆图谱")
+                .accessibilityIdentifier("remote.memoryGraphButton")
+            }
+        }
         .sensoryFeedback(.selection, trigger: selectedChip)
         .sensoryFeedback(.selection, trigger: folderHapticTick)
         .navigationDestination(item: $notebookTarget) { id in
             RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: id)
+        }
+        .navigationDestination(item: $pushedGraphScope) { scope in
+            MemoryOrbitGraphView(sync: sync, taskStore: taskStore, initialScope: scope)
         }
         .navigationDestination(item: $pushedCategoryRoute) { route in
             MemoryCategoryDetailView(
@@ -1164,6 +1171,7 @@ private struct MemoryChipPreviewCard: View {
 private struct MemoryDirectoryNoteRow: View {
     let memory: ContextMemory
     let query: String
+    let pathTitles: [String: String]
     let colors: MemoryNotebookPalette
     let sync: PhoneContextSync
     let taskStore: RemoteTaskStore?
@@ -1173,7 +1181,9 @@ private struct MemoryDirectoryNoteRow: View {
         let matchedSnippet = MemoryPresentationHelper.searchSnippet(for: memory, query: query)
         let digest = MemoryCardDigest.cached(for: memory)
         let rawExcerpt = matchedSnippet ?? digest.highlights.first
-        let excerpt = rawExcerpt.map(MemoryPresentationHelper.cleanExcerpt)
+        let sanitized = rawExcerpt.map { MemoryPresentationHelper.sanitizeExcerpt($0, pathTitles: pathTitles) }
+        let excerpt = sanitized?.text
+        let dateBadge = digest.dateBadge ?? sanitized?.extractedDateBadge
 
         NavigationLink {
             RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: memory.id)
@@ -1185,7 +1195,7 @@ private struct MemoryDirectoryNoteRow: View {
                         .foregroundStyle(colors.ink.opacity(0.92))
                         .lineLimit(1)
                     Spacer(minLength: 6)
-                    if let date = digest.dateBadge {
+                    if let date = dateBadge, !date.isEmpty {
                         Text(date)
                             .font(.system(size: 11.5, weight: .regular))
                             .monospacedDigit()
@@ -1229,6 +1239,7 @@ private struct MemoryCategoryDetailView: View {
 
     @State private var searchQuery = ""
     @State private var forgetting: ContextMemory?
+    @State private var pushedGraphScope: MemoryGraphScope? = nil
     @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -1420,6 +1431,7 @@ private struct MemoryCategoryDetailView: View {
                                         MemoryDirectoryNoteRow(
                                             memory: memory,
                                             query: trimmedQuery,
+                                            pathTitles: projection.pathTitles,
                                             colors: colors,
                                             sync: sync,
                                             taskStore: taskStore,
@@ -1457,17 +1469,36 @@ private struct MemoryCategoryDetailView: View {
         .toolbarBackground(v2.canvas, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
-            if totalCount > 0 {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(colors.ink)
+                        .lineLimit(1)
+                    if totalCount > 0 {
+                        Text("\(totalCount) \(unit)")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(colors.secondaryInk)
+                            .lineLimit(1)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if kind == .projects || kind == .people {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Text("\(totalCount) \(unit)")
-                        .font(.system(size: 12, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(tone.labelInk.swiftUIColor)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(tone.chipFill.swiftUIColor, in: Capsule())
+                    Button {
+                        pushedGraphScope = (kind == .people) ? .people : .projects
+                    } label: {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                    }
+                    .accessibilityLabel(kind == .people ? String(localized: "人物图谱") : String(localized: "项目图谱"))
+                    .accessibilityIdentifier(kind == .people ? "remote.memoryCategoryGraphButton.people" : "remote.memoryCategoryGraphButton.projects")
                 }
             }
+        }
+        .navigationDestination(item: $pushedGraphScope) { scope in
+            MemoryOrbitGraphView(sync: sync, taskStore: taskStore, initialScope: scope)
         }
         .alert(forgetting?.kind == "person" ? String(localized: "删除该人物档案？") : String(localized: "忘记这条记忆？"), isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
             if let memory = forgetting {
@@ -1499,6 +1530,7 @@ private struct MemoryCategoryDetailView: View {
                 MemoryDirectoryNoteRow(
                     memory: memory,
                     query: trimmedQuery,
+                    pathTitles: projection.pathTitles,
                     colors: colors,
                     sync: sync,
                     taskStore: taskStore,
@@ -1604,7 +1636,7 @@ private struct VaultFolderHeaderRow: View {
     }
 }
 
-private struct RemoteMemoryDetail: View {
+struct RemoteMemoryDetail: View {
     let sync: PhoneContextSync
     var taskStore: RemoteTaskStore? = nil
     let memoryID: String

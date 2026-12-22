@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import XCTest
+import MoMoAgentClient
 import MoMoArchive
 import MoMoContracts
 import MoMoRecording
@@ -219,5 +220,194 @@ final class MarkdownReadingTests: XCTestCase {
         )
         let image = try XCTUnwrap(renderer.uiImage)
         XCTAssertGreaterThan(image.size.height, 80)
+    }
+
+    func testSummaryDigestExtractsTitleAndLeadForTimeline() throws {
+        let structured = """
+        ## MoMo 个人上下文与时间线评审
+
+        三人梳理了转录页列表过密的问题，确认列表改用主题标题配简短导语，原音回听与手表标记留在详情页。
+
+        ### 核心要点
+
+        - 确认 **周五下午** 完成联调
+        - 跟进手表的跨版本无感同步
+        """
+        let digest = MarkdownDocument.summaryDigest(structured)
+        XCTAssertEqual(digest.title, "MoMo 个人上下文与时间线评审")
+        XCTAssertEqual(digest.lead, "三人梳理了转录页列表过密的问题，确认列表改用主题标题配简短导语，原音回听与手表标记留在详情页。")
+        XCTAssertFalse(digest.lead.contains("##"))
+        XCTAssertFalse(digest.lead.contains("**"))
+
+        let headingWithSubheadingAndTrailingNote = """
+        ## 晚间复盘
+
+        ### 要点
+
+        - 核对音频窗口回归项
+        - 确认下周真机联调
+
+        > 备注：下周再复核。
+        """
+        let bulletDigest = MarkdownDocument.summaryDigest(headingWithSubheadingAndTrailingNote)
+        XCTAssertEqual(bulletDigest.title, "晚间复盘")
+        XCTAssertEqual(bulletDigest.lead, "核对音频窗口回归项")
+
+        let legacyMarkdown = """
+        本周对齐了产品首发节奏。
+
+        ### 核心结论
+
+        - 确认 **周五下午** 完成联调
+        - 跟进手表的跨版本无感同步
+        """
+        let legacyMarkdownDigest = MarkdownDocument.summaryDigest(legacyMarkdown)
+        XCTAssertNil(legacyMarkdownDigest.title)
+        XCTAssertFalse(legacyMarkdownDigest.lead.contains("###"))
+        XCTAssertFalse(legacyMarkdownDigest.lead.contains("**"))
+        XCTAssertFalse(legacyMarkdownDigest.lead.contains("- "))
+        XCTAssertTrue(legacyMarkdownDigest.lead.contains("本周对齐了产品首发节奏"))
+
+        let legacy = "昨天讨论了这周的安排，决定周三交付。"
+        let legacyDigest = MarkdownDocument.summaryDigest(legacy)
+        XCTAssertNil(legacyDigest.title)
+        XCTAssertEqual(legacyDigest.lead, legacy)
+
+        let empty = MarkdownDocument.summaryDigest("   \n  ")
+        XCTAssertNil(empty.title)
+        XCTAssertEqual(empty.lead, "")
+    }
+
+    func testTimelineSpineEntriesPlaceTimedWorkoutsChronologicallyAndFallbackToRingOnlyAtEnd() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        let tz = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+        calendar.timeZone = tz
+        let tMorningWorkout = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 7, minute: 20)))
+        let t1 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 14, minute: 30)))
+        let tSunset = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 17, minute: 1)))
+        let tEveningWorkout = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 18, minute: 30)))
+        let t2 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 20, minute: 53)))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SpineEntries-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: UUID())
+        for (idx, timestamp) in [t1, t2].enumerated() {
+            var writer = try PCM16SegmentWriter(
+                directory: root.appendingPathComponent("fixture-\(idx)"),
+                sessionID: UUID(),
+                epochID: UUID(),
+                sourceDeviceID: UUID(),
+                sourceBuild: "spine-test",
+                sourceKind: .fixture,
+                targetFrames: 1600,
+                wallClockAnchor: timestamp,
+                timezoneOffset: 28_800
+            )
+            let chunk = try XCTUnwrap(writer.append([Int16](repeating: 0, count: 1600)).first)
+            let item = try archive.inbox.preserve(fileURL: chunk.audioURL, envelope: chunk.envelope)
+            _ = try await archive.commitReceivedChunk(item)
+            if let ticket = try await archive.claimAnalysisJob(configurationHash: "spine-test") {
+                _ = try await archive.commitTranscript(ticket: ticket, spans: [
+                    TranscriptSpan(chunkID: ticket.chunkID, frames: ticket.manifest.frames, text: "记录 \(idx)")
+                ])
+            }
+        }
+
+        let day = TimelineDay(t1, calendar: calendar, startHour: 0)
+        let snapshot = try await archive.timelineDaySnapshot(day, configurationFingerprint: nil)
+        XCTAssertEqual(snapshot.windows.count, 2)
+        let w1 = snapshot.windows[0]
+        let w2 = snapshot.windows[1]
+
+        // 1. Explicit HKWorkout sessions appear chronologically at their real timestamps with no bottom "全天" duplicate.
+        let timedContext = TimelineDayContext(
+            dayKey: "2026-12-20",
+            weather: DayWeatherSummary(symbolName: "cloud.snow.fill", conditionCode: "snow", highCelsius: 5, lowCelsius: 1),
+            sun: DaySunSummary(sunrise: nil, sunset: tSunset, timezoneOffsetSeconds: 28_800, source: "local_noaa"),
+            exercise: DayExerciseSummary(
+                totalMinutes: 75,
+                workoutCount: 2,
+                workouts: [
+                    DayWorkoutItem(
+                        startAt: tEveningWorkout,
+                        durationMinutes: 40,
+                        activityType: "running",
+                        timezoneOffsetSeconds: 28_800
+                    ),
+                    DayWorkoutItem(
+                        startAt: tMorningWorkout,
+                        durationMinutes: 30,
+                        activityType: "traditional_strength_training",
+                        timezoneOffsetSeconds: 28_800
+                    ),
+                ]
+            ),
+            updatedAt: t2,
+            isFinalized: true
+        )
+
+        let timedEntries = TimelinePresentation.spineEntries(windows: [w1, w2], dayContext: timedContext, fallbackTimeZone: tz)
+        XCTAssertEqual(timedEntries.count, 5)
+        guard case .workout(_, let w0Time, _, let w0Symbol, _, let w0Mins) = timedEntries[0],
+              w0Time == "07:20", w0Symbol == "figure.strengthtraining.traditional", w0Mins == 30 else {
+            return XCTFail("Expected morning strength workout at index 0")
+        }
+        guard case .window(let e1) = timedEntries[1], e1.id == w1.id else { return XCTFail("Expected first window at index 1") }
+        guard case .sunset(let label, _) = timedEntries[2], label == "17:01" else { return XCTFail("Expected sunset 17:01 at index 2") }
+        guard case .workout(_, let w3Time, _, let w3Symbol, _, let w3Mins) = timedEntries[3],
+              w3Time == "18:30", w3Symbol == "figure.run", w3Mins == 40 else {
+            return XCTFail("Expected evening running workout at index 3")
+        }
+        guard case .window(let e4) = timedEntries[4], e4.id == w2.id else { return XCTFail("Expected second window at index 4") }
+
+        // 2. Ambient Exercise ring minutes without HKWorkout sessions fall back to bottom "全天" row.
+        let ringOnlyContext = TimelineDayContext(
+            dayKey: "2026-12-20",
+            weather: DayWeatherSummary(symbolName: "cloud.snow.fill", conditionCode: "snow", highCelsius: 5, lowCelsius: 1),
+            sun: DaySunSummary(sunrise: nil, sunset: tSunset, timezoneOffsetSeconds: 28_800, source: "local_noaa"),
+            exercise: DayExerciseSummary(totalMinutes: 15, workoutCount: 0, workouts: []),
+            updatedAt: t2,
+            isFinalized: true
+        )
+
+        let ringEntries = TimelinePresentation.spineEntries(windows: [w1, w2], dayContext: ringOnlyContext, fallbackTimeZone: tz)
+        XCTAssertEqual(ringEntries.count, 4)
+        guard case .window(let r0) = ringEntries[0], r0.id == w1.id else { return XCTFail("Expected first window at index 0") }
+        guard case .sunset(let r1Label, _) = ringEntries[1], r1Label == "17:01" else { return XCTFail("Expected sunset 17:01 at index 1") }
+        guard case .window(let r2) = ringEntries[2], r2.id == w2.id else { return XCTFail("Expected second window at index 2") }
+        guard case .exercise(let minutes, let count) = ringEntries[3], minutes == 15, count == 0 else {
+            return XCTFail("Expected all-day exercise fallback at index 3")
+        }
+
+        // 3. Empty-day (no transcripts) with simultaneous workouts preserves deterministic order and unique IDs.
+        let simultaneousContext = TimelineDayContext(
+            dayKey: "2026-12-20",
+            weather: nil,
+            sun: DaySunSummary(sunrise: nil, sunset: tSunset, timezoneOffsetSeconds: 28_800, source: "local_noaa"),
+            exercise: DayExerciseSummary(
+                totalMinutes: 50,
+                workoutCount: 2,
+                workouts: [
+                    DayWorkoutItem(startAt: tEveningWorkout, durationMinutes: 30, activityType: "running", timezoneOffsetSeconds: 28_800),
+                    DayWorkoutItem(startAt: tEveningWorkout, durationMinutes: 20, activityType: "cycling", timezoneOffsetSeconds: 28_800),
+                ]
+            ),
+            updatedAt: t2,
+            isFinalized: false
+        )
+        let emptyDayEntries = TimelinePresentation.spineEntries(windows: [], dayContext: simultaneousContext, fallbackTimeZone: tz)
+        XCTAssertEqual(emptyDayEntries.count, 3)
+        XCTAssertEqual(Set(emptyDayEntries.map(\.id)).count, 3)
+        guard case .sunset(let sLabel, _) = emptyDayEntries[0], sLabel == "17:01" else {
+            return XCTFail("Expected sunset first on empty day")
+        }
+        guard case .workout(_, let firstTime, _, let firstSymbol, _, let firstMins) = emptyDayEntries[1],
+              firstTime == "18:30", firstSymbol == "figure.outdoor.cycle", firstMins == 20 else {
+            return XCTFail("Expected cycling workout before running on identical timestamp")
+        }
+        guard case .workout(_, let secondTime, _, let secondSymbol, _, let secondMins) = emptyDayEntries[2],
+              secondTime == "18:30", secondSymbol == "figure.run", secondMins == 30 else {
+            return XCTFail("Expected running workout second on identical timestamp")
+        }
     }
 }

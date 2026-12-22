@@ -1128,6 +1128,17 @@ def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
     }
 
 
+def _cmd_horizon_review(data: Path, args: argparse.Namespace) -> dict:
+    import horizon_review
+
+    report = horizon_review.build_horizon_matrix_report(
+        data,
+        as_of=getattr(args, "as_of", None),
+        lookback_days=getattr(args, "lookback_days", None) or horizon_review.DEFAULT_LOOKBACK_DAYS,
+    )
+    return {"ok": True, **report}
+
+
 def _cmd_status(data: Path, args: argparse.Namespace) -> dict:
     _ = args
     from backends.registry import list_backends, read_configured_model, resolve_backend_name
@@ -1914,6 +1925,11 @@ def _build_parser() -> argparse.ArgumentParser:
     weekly_cmd.add_argument("--hour", type=int, default=None, help="Auto-delivery local hour (0..23)")
     weekly_cmd.add_argument("--minute", type=int, default=None, help="Auto-delivery local minute (0..59)")
 
+    horizon_cmd = sub.add_parser("horizon-review", help="Build read-only zero-threshold weekly activity matrix & journal index for Horizon Review", allow_abbrev=False)
+    horizon_cmd.add_argument("--matrix", action="store_true", help="Output the factual cross-channel weekly activity matrix (default)")
+    horizon_cmd.add_argument("--as-of", default=None, help="Optional YYYY-MM-DD cutoff date (strictly <= as_of)")
+    horizon_cmd.add_argument("--lookback-days", type=int, default=45, help="Lookback window in days (7..180)")
+
     sched_cmd = sub.add_parser("scheduled-tasks", help="List, create, update, toggle, delete, or trigger user-defined scheduled MoMo tasks", allow_abbrev=False)
     sched_cmd.add_argument("action", choices=("list", "create", "update", "toggle", "delete", "run"))
     sched_cmd.add_argument("--task-id", default=None, help="Task ID for update/toggle/delete/run")
@@ -1978,6 +1994,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "proactive": _cmd_proactive,
         "pulse-config": _cmd_pulse_config,
         "weekly-wrapped": _cmd_weekly_wrapped,
+        "horizon-review": _cmd_horizon_review,
         "scheduled-tasks": _cmd_scheduled_tasks,
         "diagnostics": _cmd_diagnostics,
     }

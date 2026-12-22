@@ -20,6 +20,7 @@ final class PhoneRuntime {
     let playback: AudioPlaybackController
     let speechSettings: PhoneSpeechSettings
     let library: LibraryModel
+    let dayContext: TimelineDayContextStore
     let earphone: EarphoneCaptureRuntime?
     let updater: PhoneUpdater
     private(set) var failure: String?
@@ -90,6 +91,17 @@ final class PhoneRuntime {
                 try await remoteAgent?.summarizeRecordings(windows) ?? [:]
             }
         )
+        dayContext = TimelineDayContextStore(
+            rootURL: archive.rootURL,
+            deviceID: deviceID,
+            healthProvider: { [weak remoteAgent] in remoteAgent?.health },
+            sourcesProvider: { [weak remoteAgent] in remoteAgent?.sources },
+            illustrationsProvider: { [weak remoteAgent] in remoteAgent?.lifeIllustrations },
+            clientProvider: { [weak remoteAgent] in
+                guard let remoteAgent, remoteAgent.store?.canContactServer != false else { return nil }
+                return remoteAgent.backendDataClient
+            }
+        )
         var refreshCallback: (@MainActor () async -> Void)?
         uploader = AudioUploadCoordinator(
             archive: archive,
@@ -126,8 +138,12 @@ final class PhoneRuntime {
         remoteAgent.onAudioRelayCancel = { [weak uploader] in
             uploader?.cancelActiveNetworkWork()
         }
-        remoteAgent.onConnectionConfirmed = { [weak uploader] in
+        remoteAgent.onConnectionConfirmed = { [weak uploader, weak dayContext] in
             uploader?.handleNetworkPathRecovered()
+            dayContext?.flushPendingSyncToMac()
+        }
+        remoteAgent.onHealthDisabled = { [weak dayContext] in
+            dayContext?.handleHealthDisabled()
         }
         remoteAgent.onRemoteTranscriptsInvalidated = { [weak uploader] in
             Task { await uploader?.syncRemoteTranscriptsFromMac() }
@@ -371,6 +387,7 @@ final class PhoneRuntime {
         scheduleDeferredUpdateCheck()
         // iOS only lets capture start in the foreground.
         await earphone?.foreground()
+        receiver.ensureLocalSyncListening()
         transport?.allowControlReplay()
         requestWatchStatus(viewing: false)
         if isChatTabActive, libraryPresentationDeferred {

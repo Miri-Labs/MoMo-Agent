@@ -15,12 +15,17 @@ protocol PhoneHealthReading {
     func authorize() async throws
     func read(now: Date, start: Date, calendar: Calendar) async throws -> [HealthSnapshot.Observation]
     func readSnapshot(now: Date, start: Date, calendar: Calendar) async throws -> PhoneHealthReadResult
+    func readDayExercise(for dayKey: String, calendar: Calendar) async throws -> DayExerciseSummary?
 }
 
 extension PhoneHealthReading {
     func readSnapshot(now: Date, start: Date, calendar: Calendar) async throws -> PhoneHealthReadResult {
         let observations = try await read(now: now, start: start, calendar: calendar)
         return PhoneHealthReadResult(observations: observations)
+    }
+
+    func readDayExercise(for dayKey: String, calendar: Calendar) async throws -> DayExerciseSummary? {
+        nil
     }
 }
 
@@ -153,6 +158,57 @@ final class PhoneHealthReader: PhoneHealthReading {
     func readSnapshot(now: Date, start: Date, calendar: Calendar) async throws -> PhoneHealthReadResult {
         let box = HealthStoreBox(store: store)
         return try await Self.readSnapshotOffMain(storeBox: box, now: now, start: start, calendar: calendar)
+    }
+
+    func readDayExercise(for dayKey: String, calendar: Calendar) async throws -> DayExerciseSummary? {
+        guard available else { return nil }
+        let box = HealthStoreBox(store: store)
+        return try await Self.readDayExerciseOffMain(storeBox: box, dayKey: dayKey, calendar: calendar)
+    }
+
+    private nonisolated static func readDayExerciseOffMain(
+        storeBox: HealthStoreBox,
+        dayKey: String,
+        calendar: Calendar
+    ) async throws -> DayExerciseSummary? {
+        let parts = dayKey.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3,
+              let dayStart = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])),
+              let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
+            return nil
+        }
+        async let summariesTask = queryActivitySummaries(storeBox: storeBox, from: dayStart, to: dayStart, calendar: calendar)
+        async let workoutsTask = queryWorkouts(storeBox: storeBox, from: dayStart, to: dayEnd)
+        let summaries = try await summariesTask
+        let workouts = try await workoutsTask
+        try Task.checkCancellation()
+
+        let timedWorkouts: [DayWorkoutItem] = Array(
+            workouts
+                .filter { $0.durationSeconds >= 60 }
+                .map { workout in
+                    let startDate = Date(timeIntervalSince1970: workout.start)
+                    return DayWorkoutItem(
+                        startAt: startDate,
+                        durationMinutes: min(1440, max(1, Int((workout.durationSeconds / 60.0).rounded()))),
+                        activityType: workout.activityType,
+                        timezoneOffsetSeconds: calendar.timeZone.secondsFromGMT(for: startDate)
+                    )
+                }
+                .sorted(by: DayWorkoutItem.chronologicalOrder)
+                .prefix(20)
+        )
+        let ringMinutes = summaries
+            .first(where: { $0.date == dayKey })
+            .map { Int($0.exerciseMinutes.rounded()) } ?? 0
+        let workoutMinutes = timedWorkouts.reduce(0) { $0 + $1.durationMinutes }
+        let totalMinutes = min(1440, ringMinutes > 0 ? ringMinutes : workoutMinutes)
+        guard totalMinutes > 0 || !timedWorkouts.isEmpty else { return nil }
+        return DayExerciseSummary(
+            totalMinutes: totalMinutes,
+            workoutCount: min(200, timedWorkouts.count),
+            workouts: timedWorkouts
+        )
     }
 
     /// Executes all HealthKit queries, daily collection aggregation, sleep clustering, workout mapping,

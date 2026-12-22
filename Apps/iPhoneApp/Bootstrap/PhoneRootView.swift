@@ -259,6 +259,7 @@ private struct PhoneTranscriptsTabHost: View {
             canDiscuss: runtime.remoteAgent.store != nil,
             discuss: discuss,
             illustrations: runtime.lifeIllustrations,
+            dayContext: runtime.dayContext,
             openSettings: openSettings,
             discussSources: discussSources,
             requestWatchStatus: runtime.requestWatchStatus(viewing:),

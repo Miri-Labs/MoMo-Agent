@@ -435,7 +435,7 @@ class AgyGateway(SuperAgentGateway):
         if cached is not None and cached[0] == watermark:
             return cached[1], cached[2]
 
-        excluded_root = frozenset({"USER.MD", "MEMORY.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
+        excluded_root = frozenset({"USER.MD", "MEMORY.MD", "MIND.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
         vault_entries = [
             entry
             for entry in mem.list_notebook()
@@ -467,20 +467,24 @@ class AgyGateway(SuperAgentGateway):
             PROACTIVE_PREFERENCES_HOT_MAX_CHARS,
             extract_hot_learnings,
         )
-        from momo_memory import MoMoMemory
+        from momo_memory import MIND_HOT_MAX_CHARS, MoMoMemory
 
         core_sections: dict[str, str] = {}
         section_fps: dict[str, str] = {}
         index_section = ""
         index_fp = ""
+        focus_section = ""
+        focus_fp = ""
         try:
             mem = MoMoMemory(self.data)
             # Preserve origin/main's 5,000-char hot-injection budget for PROACTIVE_PREFERENCES.md
             # (shared with chat_feedback_store via PROACTIVE_PREFERENCES_HOT_MAX_CHARS) while keeping
-            # LEARNINGS.md within its dedicated active-section hot budget.
+            # LEARNINGS.md within its dedicated active-section hot budget and MIND.md under its high
+            # defensive safety belt (MIND_HOT_MAX_CHARS).
             core_specs = (
                 ("USER.md", 4000, False),
                 ("MEMORY.md", 4000, False),
+                ("MIND.md", MIND_HOT_MAX_CHARS, False),
                 ("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False),
                 ("LEARNINGS.md", LEARNINGS_HOT_MAX_CHARS, True),
             )
@@ -498,11 +502,19 @@ class AgyGateway(SuperAgentGateway):
                     if content:
                         core_sections[fname] = f"## {fname}\n{content}"
             index_section, index_fp = self._read_notebook_index_cached(mem)
+            try:
+                from memory_graph import format_active_focus_prompt
+
+                focus_section, focus_fp = format_active_focus_prompt(self.data, max_chars=1400)
+            except Exception as focus_exc:
+                log.debug("AGY active focus graph skipped: %s", focus_exc)
         except Exception as exc:
             log.warning("AGY failed reading memory snapshot: %s", exc)
 
-        ordered_names = ("USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
+        ordered_names = ("USER.md", "MEMORY.md", "MIND.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
         full_sections = [core_sections[n] for n in ordered_names if n in core_sections]
+        if focus_section:
+            full_sections.append(focus_section)
         if index_section:
             full_sections.append(index_section)
         core_fp = "|".join(section_fps[n] for n in ordered_names if n in section_fps)
@@ -510,9 +522,11 @@ class AgyGateway(SuperAgentGateway):
             "full_snapshot": "\n\n".join(full_sections),
             "core_fp": core_fp,
             "index_fp": index_fp,
+            "focus_fp": focus_fp,
             "section_fps": section_fps,
             "core_sections": core_sections,
             "index_section": index_section,
+            "focus_section": focus_section,
         }
 
     def _read_memory_snapshot(self) -> tuple[str, str]:
@@ -557,10 +571,11 @@ class AgyGateway(SuperAgentGateway):
             elif prev_fp and ((not prev_section_fps) or (priority_file in prev_section_fps)):
                 blocks.append(f"## {priority_file}\n（当前无活跃规则，此前规则已清空或撤销，请勿继续沿用旧规则）")
 
-        # Include USER.md / MEMORY.md only when they changed (or if prev_fp changed without per-section map),
-        # each within its own bounded section cap.
+        # Include MIND.md / USER.md / MEMORY.md when they changed (or if prev_fp changed without per-section map).
         if prev_fp:
-            for aux_file, cap in (("USER.md", 1500), ("MEMORY.md", 1500)):
+            from momo_memory import MIND_HOT_MAX_CHARS
+
+            for aux_file, cap in (("MIND.md", MIND_HOT_MAX_CHARS), ("USER.md", 1500), ("MEMORY.md", 1500)):
                 changed = (not prev_section_fps) or (prev_section_fps.get(aux_file) != section_fps.get(aux_file))
                 if not changed:
                     continue
@@ -3477,7 +3492,10 @@ class AgyGateway(SuperAgentGateway):
                 worker_ms = int((time.monotonic() - t_worker) * 1000)
                 if res.trace is not None:
                     self._record_worker_trace(ticket_id, res.trace)
-                outcome = "completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status)
+                if res.status == "completed" and not (res.reply_text or "").strip():
+                    outcome = "dropped"
+                else:
+                    outcome = "completed" if res.status == "completed" else ("stopped" if res.status == "cancelled" else res.status)
                 log.info(
                     "agy.worker_done ticket_id=%s outcome=%s elapsed_ms=%d turns=%d reply_chars=%d",
                     ticket_id,

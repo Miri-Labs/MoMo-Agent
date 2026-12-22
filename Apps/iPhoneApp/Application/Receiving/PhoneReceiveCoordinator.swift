@@ -30,6 +30,7 @@ final class PhoneReceiveCoordinator {
     private var recoveryBackoff = LinkRetryBackoff()
     private var previousPendingCount: Int?
     private var replayPendingControls = false
+    private var receiverIdentityDispatch = ReceiverIdentityDispatchState()
     private var receiptCursor: Int64 = 0
     private var replayReceiptSweep = false
     private var replaySweepWrapped = false
@@ -67,6 +68,7 @@ final class PhoneReceiveCoordinator {
 
     func attach(_ transport: WatchConnectivityTransport) { self.transport = transport }
     func attachLocalSync(_ server: LocalSyncServer?) { self.localSyncServer = server }
+    func ensureLocalSyncListening() { localSyncServer?.ensureListening() }
 
     func holdBackgroundSyncWindow(seconds: TimeInterval = 15) {
         if backgroundSyncRelease == nil {
@@ -164,11 +166,13 @@ final class PhoneReceiveCoordinator {
             try? controls.remove(message)
             return .reconcileResponse(response)
         } catch ArchiveReconciliationError.receiverMismatch {
+            receiverIdentityDispatch.markReplayRequired()
             try? transport?.allowControlReplay(.receiverIdentity(identity))
             try? controls.remove(message)
             onStatusFailure(String(localized: "已忽略发给其他手机的对账请求，将发送本机接收身份。"))
             return .receiverIdentity(identity)
         } catch ArchiveReconciliationError.libraryMismatch {
+            receiverIdentityDispatch.markReplayRequired()
             try? transport?.allowControlReplay(.receiverIdentity(identity))
             try? controls.remove(message)
             onStatusFailure(String(localized: "手表的对账请求属于旧资料库，将发送当前资料库身份。"))
@@ -229,9 +233,16 @@ final class PhoneReceiveCoordinator {
             return
         case .activationChanged(let state):
             active = state == .activated
-            if active { transport?.requestPeerStatus(viewing: false, passive: true) }
+            if active {
+                receiverIdentityDispatch.markReplayRequired()
+                localSyncServer?.ensureListening()
+                transport?.requestPeerStatus(viewing: false, passive: true)
+            }
         case .failed(let failure): reportTransportFailure(failure, context: String(localized: "设备传输失败"))
         case .controlTransportFinished(let message, let failure):
+            if message == .receiverIdentity(identity), failure != nil {
+                receiverIdentityDispatch.markReplayRequired()
+            }
             do {
                 if message == .receiverIdentity(identity), receiverConfigurationIsApplied {
                     try confirmControlDelivery(message)
@@ -314,9 +325,19 @@ final class PhoneReceiveCoordinator {
             if case .watch(let status) = snapshot.payload, status.receiverLibraryInstanceID == nil {
                 // A first recording can precede the identity handshake. Offer our identity without trusting the status.
                 do {
+                    receiverIdentityDispatch.markReplayRequired()
                     if active, let transport, transport.peerState == .available {
-                        try transport.allowControlReplay(.receiverIdentity(identity))
-                        try transport.transferControl(.receiverIdentity(identity))
+                        let message = ControlMessage.receiverIdentity(identity)
+                        try transport.allowControlReplay(message)
+                        let routes = try transport.transferControlRoutes(message)
+                        let backgroundAccepted = routes.background == .submitted || routes.background == .alreadySubmitted
+                        let interactiveAccepted = routes.interactive == .submitted || routes.interactive == .alreadySubmitted
+                        if backgroundAccepted || interactiveAccepted {
+                            receiverIdentityDispatch.markDispatched(
+                                epoch: selectedWatchContext?.epoch,
+                                isReachable: transport.isReachable,
+                                includesBackgroundRoute: backgroundAccepted)
+                        }
                     }
                 } catch { onStatusFailure(String(localized: "手表连接身份尚未发送，请稍后重试。")) }
             } else {
@@ -335,6 +356,7 @@ final class PhoneReceiveCoordinator {
         selectedWatchContext = context
         if changed {
             pendingWatchStatusSequence = 0
+            receiverIdentityDispatch.markReplayRequired()
             setSelectedWatchWatermark(nil)
             setCurrentStatus(nil)
             onStatusFailure(nil)
@@ -443,9 +465,11 @@ final class PhoneReceiveCoordinator {
                                 try transport?.allowControlReplay(.reconcileResponse(response))
                             }
                             catch ArchiveReconciliationError.receiverMismatch {
+                                receiverIdentityDispatch.markReplayRequired()
                                 try? transport?.allowControlReplay(.receiverIdentity(identity))
                                 onStatusFailure(String(localized: "已忽略发给其他手机的对账请求，将发送本机接收身份。"))
                             } catch ArchiveReconciliationError.libraryMismatch {
+                                receiverIdentityDispatch.markReplayRequired()
                                 try? transport?.allowControlReplay(.receiverIdentity(identity))
                                 onStatusFailure(String(localized: "手表的对账请求属于旧资料库，将发送当前资料库身份。"))
                             }
@@ -521,10 +545,26 @@ final class PhoneReceiveCoordinator {
                     }
                     let receiver = ControlMessage.receiverIdentity(identity)
                     if receiverConfigurationIsApplied {
+                        receiverIdentityDispatch.markApplied(isReachable: transport.isReachable)
                         try confirmControlDelivery(receiver)
                     } else {
-                        if replay { try transport.allowControlReplay(receiver) }
-                        try transport.transferControl(receiver)
+                        let decision = receiverIdentityDispatch.evaluate(
+                            epoch: selectedWatchContext?.epoch,
+                            isReachable: transport.isReachable)
+                        if decision.shouldSend {
+                            if decision.allowReplay {
+                                try transport.allowControlReplay(receiver)
+                            }
+                            let routes = try transport.transferControlRoutes(receiver)
+                            let backgroundAccepted = routes.background == .submitted || routes.background == .alreadySubmitted
+                            let interactiveAccepted = routes.interactive == .submitted || routes.interactive == .alreadySubmitted
+                            if backgroundAccepted || interactiveAccepted {
+                                receiverIdentityDispatch.markDispatched(
+                                    epoch: selectedWatchContext?.epoch,
+                                    isReachable: transport.isReachable,
+                                    includesBackgroundRoute: backgroundAccepted)
+                            }
+                        }
                     }
                     if selectedWatchWatermark == nil, (try? await archive.pendingReceiptCount(sourceDeviceID: nil)) ?? 0 > 0 {
                         transport.requestPeerStatus(viewing: false, passive: true)
@@ -761,10 +801,19 @@ final class PhoneReceiveCoordinator {
     private func scheduleAutomaticRecovery() async {
         var pending: Int?
         do {
-            let receipts = try await archive.pendingReceiptCount(sourceDeviceID: selectedWatchWatermark?.sourceDeviceID)
+            let sourceDeviceID = selectedWatchWatermark?.sourceDeviceID
+            // When WCSession is live with no selected Watch watermark, submitPendingControls() cannot
+            // dispatch per-source receipts or reconcile responses for inactive historical Watches;
+            // keep recovery scoped to actionable local work so dead Watch rows never spin a 5-min loop.
+            let skipUnscopedPeerBacklog = active && transport != nil && sourceDeviceID == nil
+            let receipts = skipUnscopedPeerBacklog
+                ? 0
+                : try await archive.pendingReceiptCount(sourceDeviceID: sourceDeviceID)
             let deletions = try await archive.pendingDeletions().count
-            let responses = try await archive.pendingReconcileResponseCount(
-                sourceDeviceID: selectedWatchWatermark?.sourceDeviceID)
+            let responses = skipUnscopedPeerBacklog
+                ? 0
+                : try await archive.pendingReconcileResponseCount(
+                    sourceDeviceID: sourceDeviceID)
             pending = receipts + deletions + responses + (pendingInboxRecovery ? 1 : 0)
         } catch { onFailure(String(localized: "同步待办尚未读取：\(error.localizedDescription)")) }
         // A failed read leaves the work state unknown, not empty. Keep one bounded recovery task.
@@ -805,6 +854,7 @@ final class PhoneReceiveCoordinator {
         do { try await archive.writeSyncDiagnostic(minimumInterval: 600, skipIfUnchanged: !refreshObservation) }
         catch { logger.notice("Receive diagnostic deferred: \(String(describing: error), privacy: .public)") }
         guard active, let transport, transport.peerState == .available else { return }
+        localSyncServer?.ensureListening()
         do {
             let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
             let snapshot = try await archive.phoneStatus(sourceBuild: build, sourceDeviceID: selectedWatchWatermark?.sourceDeviceID,
@@ -812,6 +862,70 @@ final class PhoneReceiveCoordinator {
             guard active, transport.peerState == .available else { return }
             try transport.updateStatus(snapshot)
         } catch { reportTransportFailure(TransportFailure(error), context: String(localized: "手机处理状态尚未同步")) }
+    }
+}
+
+/// Prevents duplicate `WCSession.transferUserInfo(receiverIdentity)` bursts while unreachable
+/// in the same `SelectedWatchContext.epoch`, while still replaying on new epochs, transport
+/// failures, explicit mismatch/unbound triggers, or a `false -> true` reachability transition.
+struct ReceiverIdentityDispatchState: Equatable, Sendable {
+    private var dispatchedEpoch: UUID?
+    private var dispatchedWithoutEpoch = false
+    private var dispatchedBackgroundRoute = false
+    private var needsReplay = true
+    private var lastObservedReachable = false
+
+    init() {}
+
+    mutating func markReplayRequired() {
+        dispatchedEpoch = nil
+        dispatchedWithoutEpoch = false
+        dispatchedBackgroundRoute = false
+        needsReplay = true
+    }
+
+    mutating func markApplied(isReachable: Bool) {
+        dispatchedEpoch = nil
+        dispatchedWithoutEpoch = false
+        dispatchedBackgroundRoute = false
+        needsReplay = false
+        lastObservedReachable = isReachable
+    }
+
+    mutating func evaluate(epoch: UUID?, isReachable: Bool) -> (shouldSend: Bool, allowReplay: Bool) {
+        if !isReachable {
+            lastObservedReachable = false
+        }
+        let becameReachable = isReachable && !lastObservedReachable
+        if needsReplay {
+            return (true, true)
+        }
+        if becameReachable {
+            return (true, true)
+        }
+        // If only the interactive foreground route succeeded (background queue was full/deferred)
+        // and reachability has since dropped, enqueue a durable background transferUserInfo copy.
+        if !isReachable && !dispatchedBackgroundRoute {
+            return (true, true)
+        }
+        if let epoch {
+            if dispatchedEpoch != epoch {
+                return (true, true)
+            }
+            return (false, false)
+        }
+        if !dispatchedWithoutEpoch {
+            return (true, true)
+        }
+        return (false, false)
+    }
+
+    mutating func markDispatched(epoch: UUID?, isReachable: Bool, includesBackgroundRoute: Bool = true) {
+        dispatchedEpoch = epoch
+        dispatchedWithoutEpoch = (epoch == nil)
+        dispatchedBackgroundRoute = includesBackgroundRoute
+        needsReplay = false
+        lastObservedReachable = isReachable
     }
 }
 
