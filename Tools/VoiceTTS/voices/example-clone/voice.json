@@ -1,0 +1,10 @@
+{
+  "name": "example-clone",
+  "engine": "qwen3-tts",
+  "mode": "clone",
+  "language": "chinese",
+  "reference_audio": "reference.wav",
+  "reference_text": "The exact words spoken in reference.wav.",
+  "source": "Where the reference clip came from and who the speaker is",
+  "license": "The terms under which you may use this voice"
+}

@@ -1,0 +1,4 @@
+# Environment for the speech workers (Apple Silicon). Python 3.12.
+mlx-audio==0.6.12
+numpy
+sounddevice

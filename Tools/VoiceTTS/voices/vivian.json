@@ -1,0 +1,9 @@
+{
+  "name": "vivian",
+  "engine": "qwen3-tts",
+  "mode": "preset",
+  "speaker": "Vivian",
+  "language": "chinese",
+  "source": "Built-in speaker of Qwen3-TTS 0.6B CustomVoice",
+  "license": "See the Qwen3-TTS model card"
+}
