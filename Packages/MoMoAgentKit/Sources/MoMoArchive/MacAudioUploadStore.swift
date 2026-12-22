@@ -606,7 +606,7 @@ extension ArchiveStore {
                     SELECT chunk_id FROM transcription_jobs
                     WHERE state != 'complete'
                 )
-                SELECT MIN(c.sealed_at), MAX(c.sealed_at)
+                SELECT MIN(NULLIF(c.sealed_at, 0)), MAX(NULLIF(c.sealed_at, 0))
                 FROM candidates cand
                 CROSS JOIN chunks c ON c.id = cand.chunk_id
                 CROSS JOIN sessions s ON s.id = c.session_id
@@ -621,7 +621,7 @@ extension ArchiveStore {
                 """).first
         } else {
             pendingRow = try database.rows("""
-                SELECT MIN(c.sealed_at), MAX(c.sealed_at)
+                SELECT MIN(NULLIF(c.sealed_at, 0)), MAX(NULLIF(c.sealed_at, 0))
                 FROM chunks c
                 JOIN sessions s ON s.id = c.session_id
                 LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id

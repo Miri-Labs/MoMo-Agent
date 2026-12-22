@@ -115,6 +115,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var deferredAncillaryForegroundStarted = false
     @ObservationIgnored private var ancillaryStartTask: Task<Void, Never>?
     @ObservationIgnored private var deferredAncillarySyncTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredAncillarySyncToken = UUID()
     @ObservationIgnored private var ancillaryContentRefresh: Task<Void, Never>?
     @ObservationIgnored private var hasCompletedInitialColdAncillary = false
     @ObservationIgnored var isChatTabPreferredForColdStart = false
@@ -138,7 +139,13 @@ final class PhoneRemoteAgent {
         onFailure: { [weak self] error in self?.macProbeFailed(error) },
         onRestored: { [weak self] in self?.startConnectedServices() },
         onProbeConfirmed: { [weak self] in
-            self?.store?.retryPendingNotificationCatchUp(queueIfInFlight: false)
+            guard let self else { return }
+            self.store?.retryPendingNotificationCatchUp(queueIfInFlight: false)
+            if self.active, self.connectionManager.state == .ready,
+               self.ancillaryStarted, !self.deferredAncillaryForegroundStarted,
+               self.deferredAncillarySyncTask == nil {
+                self.scheduleDeferredAncillarySync()
+            }
         },
         onPathUpdate: { [weak self] path in
             await self?.handleNetworkPathUpdate(path)
@@ -934,7 +941,6 @@ final class PhoneRemoteAgent {
             }
             contentRefresh?.cancel()
             ancillaryStartTask?.cancel(); ancillaryStartTask = nil
-            deferredAncillarySyncTask?.cancel(); deferredAncillarySyncTask = nil
             ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
             onAudioRelayCancel?()
             contextDelivery.expire()
@@ -1128,10 +1134,16 @@ final class PhoneRemoteAgent {
         // Stagger non-interactive telemetry/health/sources/diagnostics syncs by 3s after connect/promotion
         // so slow DERP links don't face a simultaneous 10-way fan-out alongside chat and audio uploads.
         deferredAncillarySyncTask?.cancel()
+        let token = UUID()
+        deferredAncillarySyncToken = token
         deferredAncillarySyncTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.deferredAncillarySyncToken == token {
+                    self.deferredAncillarySyncTask = nil
+                }
+            }
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
             guard let self, !Task.isCancelled, self.active, self.connectionManager.state == .ready else { return }
-            self.deferredAncillarySyncTask = nil
             if !self.deferredAncillaryForegroundStarted {
                 self.deferredAncillaryForegroundStarted = true
                 self.deviceTelemetry?.foreground()

@@ -408,11 +408,11 @@ class ContextStore:
                 self.db.execute("DELETE FROM analyses WHERE source_id=?", (source_id,))
                 self.db.execute("DELETE FROM evidence WHERE source_id=?", (source_id,))
             current = self.advance()
-            if deleted:
-                self._purge_source_snapshots(source_id)
-            elif previous:
-                self._cache_source_snapshot(previous)
-            return {"source_id": source_id, "source_revision": revision, "revision": current}
+        if deleted:
+            self._purge_source_snapshots(source_id)
+        elif previous:
+            self._cache_source_snapshot(previous)
+        return {"source_id": source_id, "source_revision": revision, "revision": current}
 
     def _snapshot_cache_dir(self) -> str:
         return str(self.directory.resolve())
@@ -1012,10 +1012,10 @@ class ContextStore:
         if not source_ids:
             return 0
         updated_count = 0
-        superseded_rows = []
+        normalized_ids = sorted(set(source_ids))
         now = time.time()
         with (nullcontext() if self.db.in_transaction else self.write()):
-            for source_id in sorted(set(source_ids)):
+            for source_id in normalized_ids:
                 row = self.db.execute("SELECT * FROM sources WHERE id=? AND deleted=0", (source_id,)).fetchone()
                 if not row:
                     continue
@@ -1094,12 +1094,13 @@ class ContextStore:
                         "INSERT OR IGNORE INTO jobs(id,source_id,source_revision,state) VALUES(?,?,?,'pending')",
                         (job_id, source_id, new_revision),
                     )
-                superseded_rows.append(row)
                 updated_count += 1
             if updated_count:
                 self.advance()
-                for prev_row in superseded_rows:
-                    self._cache_source_snapshot(prev_row)
+        # Speaker/exclusion mutations alter prefix lengths and labels; always purge pinned
+        # snapshots so mid-pagination readers get a clean 409 instead of shifted offsets or 400.
+        for source_id in normalized_ids:
+            self._purge_source_snapshots(source_id)
         return updated_count
 
     def read_source(self, source_id, expected_revision=None, offset=0, limit=12_000, location_offset=0, compact=False):

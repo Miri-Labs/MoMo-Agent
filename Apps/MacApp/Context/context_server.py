@@ -670,6 +670,7 @@ class ContextService:
                 except (ValueError, KeyError, TypeError) as error:
                     self.respond(400, {"error": {"code": "invalid_source", "message": str(error)}})
                 except (BrokenPipeError, ConnectionResetError) as error:
+                    self.close_connection = True
                     path_only = urllib.parse.urlsplit(self.path).path
                     logging.debug("MoMo context client disconnected during %s: %s", path_only, type(error).__name__)
                 except Exception as error:

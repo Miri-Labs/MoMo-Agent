@@ -486,7 +486,8 @@ class ContextTests(unittest.TestCase):
         finally:
             reader2.close()
 
-        # 3. exclude_speaker purges pinned snapshots so excluded labels cannot leak.
+        # 3. exclude_speaker AND subsequent refresh_mac_source_speakers MUST purge pinned snapshots
+        #    so mutated speaker prefixes never cause shifted offsets or HTTP 400 on stale revisions.
         p3 = copy.deepcopy(p2)
         p3['version'] = 4
         p3['spans'][0] = dict(p3['spans'][0], speaker='张三', text='[张三] ' + p3['spans'][0]['text'])
@@ -496,8 +497,14 @@ class ContextTests(unittest.TestCase):
         self.store.exclude_speaker('张三', source_id=sid, span_ids=[p3['spans'][0]['id']])
         with self.assertRaises(Conflict):
             self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=True)
-        # Current revision still readable.
-        self.assertEqual(r3['source_revision'], self.store.read_source(sid, r3['source_revision'], offset=0, limit=16_000, compact=True)['source_revision'])
+        # Materializing speaker exclusions via refresh_mac_source_speakers must NOT re-pin r3.
+        refreshed_n = self.store.refresh_mac_source_speakers([sid])
+        self.assertEqual(1, refreshed_n)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, r3['source_revision'], offset=0, limit=16_000, compact=True)
+        # Current materialized revision is still cleanly readable.
+        live_after_refresh = self.store.source(sid)['revision']
+        self.assertEqual(live_after_refresh, self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)['source_revision'])
 
         # 4. Generation replacement or deletion rejects stale pinned snapshots.
         p4 = copy.deepcopy(p3)
@@ -507,7 +514,7 @@ class ContextTests(unittest.TestCase):
         p4['text_sha256'] = digest(p4['spans'][0]['text'])
         r4 = self.store.sync_source(p4)
         with self.assertRaises(Conflict):
-            self.store.read_source(sid, r3['source_revision'], offset=0, limit=16_000, compact=True)
+            self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)
         tombstone = copy.deepcopy(p4)
         tombstone.update(generation=3, version=0, deleted=True, spans=[], text_sha256=digest(''))
         self.store.sync_source(tombstone)

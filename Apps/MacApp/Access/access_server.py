@@ -38,6 +38,7 @@ UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 class AccessService:
     last_tailnet_goodput_mono = None
+    last_tailnet_goodput_wall = None
     body_read_idle_timeout = BODY_READ_IDLE_TIMEOUT
 
     def __init__(self, data, *, native_relay=False):
@@ -56,27 +57,30 @@ class AccessService:
         self.desktop = DesktopBridge(self)
         self.last_stall = None
         self.last_tailnet_goodput_mono = None
+        self.last_tailnet_goodput_wall = None
         # Per-process epoch token (Orca stale-handle guard): clients detect daemon restarts and resync state.
         self.runtime_epoch = secrets.token_hex(8)
 
     @staticmethod
     def _is_tailnet_forwarded(request):
-        xff = request.headers.get('X-Forwarded-For', '')
-        if not xff:
+        xff_headers = request.headers.getall('X-Forwarded-For', ())
+        if not xff_headers:
             return False
         # Go ReverseProxy (`momo_proxy.go`) and `tailscale serve` append the verified peer IP rightmost.
-        peer = xff.split(',')[-1].strip()
+        peer = xff_headers[-1].split(',')[-1].strip()
         if not peer:
             return False
         try:
             ip = ipaddress.ip_address(peer)
         except ValueError:
             return False
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
         return ip in TAILNET_IPV4_NET or ip in TAILNET_IPV6_NET
 
     def note_tailnet_goodput(self, request):
         if request.get(TAILNET_AUTHENTICATED):
             self.last_tailnet_goodput_mono = time.monotonic()
+            self.last_tailnet_goodput_wall = time.time()
 
     async def _read_body_with_idle_timeout(self, request, *, idle_timeout=None):
         timeout = self.body_read_idle_timeout if idle_timeout is None else idle_timeout
@@ -213,10 +217,15 @@ class AccessService:
         if self.invitation and (self.invitation['expires'] <= time.time() or
                 self.invitation['endpoint'] != url and not self.invitation['endpoint'].startswith('http://127.0.0.1:')):
             self.store.invalidate_invitations(); self.invitation = None
-        goodput_age = (
-            round(max(0.0, time.monotonic() - self.last_tailnet_goodput_mono), 3)
-            if self.last_tailnet_goodput_mono is not None else None
-        )
+        goodput_age = None
+        if self.last_tailnet_goodput_mono is not None:
+            mono_age = max(0.0, time.monotonic() - self.last_tailnet_goodput_mono)
+            # Python `time.monotonic()` (`mach_absolute_time`) pauses during macOS system sleep;
+            # take max with forward wall-clock delta so post-sleep age never under-reports, while
+            # ignoring backward NTP wall-clock jumps.
+            wall_ts = self.last_tailnet_goodput_wall
+            wall_age = (time.time() - wall_ts) if wall_ts is not None else -1.0
+            goodput_age = round(max(mono_age, wall_age) if wall_age >= 0 else mono_age, 3)
         return {'agent_online': online, 'tunnel': self.provider.state, 'backup_relay': self.tunnel.backup_relay_state(),
                 'devices': self.store.devices(),
                 'invitation': self.invitation, 'paired_device_id': self.paired_device_id,
@@ -540,6 +549,8 @@ class AccessService:
             else:
                 await self.tunnel.configure_backup_relay(body.get('endpoint'), body.get('registration_key', ''))
         elif path == '/tunnel/wake':
+            self.last_tailnet_goodput_mono = None
+            self.last_tailnet_goodput_wall = None
             if self.tunnel.enabled:
                 if isinstance(self.provider, RelayTunnel):
                     await self.provider.wake()
@@ -587,6 +598,7 @@ async def errors(request, handler):
                 {'error': {'code': 'request_timeout', 'message': '请求体传输中断，请重试。'}},
                 status=408,
             )
+            response.force_close()
         else:
             response = web.json_response(
                 {'error': {'code': 'unavailable', 'message': 'Mac Agent 暂时不可用，请检查运行状态。'}},

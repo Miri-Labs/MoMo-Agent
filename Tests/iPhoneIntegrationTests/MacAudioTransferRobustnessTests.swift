@@ -1011,6 +1011,8 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
             private let lock = NSLock()
             var batchAttempts = 0
             var singleAttempts = 0
+            var inFlightSingles = 0
+            var maxInFlightSingles = 0
             var requiresExclusiveRouting: Bool { true }
 
             func open(_ request: URLRequest) async throws -> AgentByteStream? {
@@ -1020,7 +1022,13 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                     throw URLError(.timedOut)
                 }
                 if path.hasSuffix("/v1/audio/chunks") {
-                    lock.withLock { singleAttempts += 1 }
+                    lock.withLock {
+                        singleAttempts += 1
+                        inFlightSingles += 1
+                        maxInFlightSingles = max(maxInFlightSingles, inFlightSingles)
+                    }
+                    defer { lock.withLock { inFlightSingles -= 1 } }
+                    try? await Task.sleep(for: .milliseconds(15))
                     let body = request.httpBody ?? Data()
                     let b64 = request.value(forHTTPHeaderField: "X-MoMo-Chunk-Meta") ?? ""
                     let meta = (Data(base64Encoded: b64).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
@@ -1081,6 +1089,7 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(counts.pending, 0)
         XCTAssertEqual(counts.failed, 0)
         XCTAssertGreaterThanOrEqual(transport.singleAttempts, 4, "Timed-out batch must immediately fall back to serial single-chunk uploads")
+        XCTAssertEqual(transport.maxInFlightSingles, 1, "Fallback after batch timeout must stay strictly serial (concurrency == 1), not use stale pre-batch concurrency")
         XCTAssertNil(uploader.lastError, "Clearing the queue must clear transient lastError")
     }
 

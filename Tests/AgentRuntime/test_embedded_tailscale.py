@@ -351,10 +351,11 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                         status_before = await service.status()
                         self.assertIsNone(status_before['tailnet_goodput_age_s'])
 
-                        # 2) Authenticated Tailscale request updates monotonic tailnet_goodput_age_s in status().
+                        # 2) Authenticated Tailscale request (including IPv4-mapped IPv6) updates
+                        #    tailnet_goodput_age_s and respects forward wall-clock sleep elapsed time.
                         async with client.get(
                             '/v1/capabilities',
-                            headers={**auth, 'X-Forwarded-For': '100.118.16.18'},
+                            headers={**auth, 'X-Forwarded-For': '::ffff:100.118.16.18'},
                         ) as resp:
                             self.assertEqual(resp.status, 200)
                         self.assertIsNotNone(service.last_tailnet_goodput_mono)
@@ -362,22 +363,29 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNotNone(status_after['tailnet_goodput_age_s'])
                         self.assertGreaterEqual(status_after['tailnet_goodput_age_s'], 0.0)
                         self.assertLess(status_after['tailnet_goodput_age_s'], 5.0)
+                        # Simulate macOS system sleep where mach_absolute_time pauses while wall clock advances 1h.
+                        service.last_tailnet_goodput_wall -= 3600.0
+                        status_post_sleep = await service.status()
+                        self.assertGreaterEqual(status_post_sleep['tailnet_goodput_age_s'], 3599.0)
 
                         # 3) Stalled POST bodies on BOTH standard routes and streaming attachment uploads
-                        #    return HTTP 408 promptly once body_read_idle_timeout elapses.
+                        #    return HTTP 408 with Connection: close promptly (no 10s aiohttp lingering drain).
                         async def stalled_body():
                             yield b'partial-payload'
                             await asyncio.sleep(5.0)
                             yield b'never-arrives'
 
+                        t_start = asyncio.get_running_loop().time()
                         async with client.post(
                             '/context/v1/audio/chunks',
                             headers={**auth, 'Content-Type': 'application/octet-stream'},
                             data=stalled_body(),
                         ) as resp:
                             self.assertEqual(resp.status, 408)
+                            self.assertEqual(resp.headers.get('Connection', '').lower(), 'close')
                             body = await resp.json()
                             self.assertEqual(body['error']['code'], 'request_timeout')
+                        self.assertLess(asyncio.get_running_loop().time() - t_start, 2.0)
 
                         async with client.post(
                             '/momo/v1/conversation/attachments',
@@ -385,6 +393,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                             data=stalled_body(),
                         ) as resp:
                             self.assertEqual(resp.status, 408)
+                            self.assertEqual(resp.headers.get('Connection', '').lower(), 'close')
                             body = await resp.json()
                             self.assertEqual(body['error']['code'], 'request_timeout')
 

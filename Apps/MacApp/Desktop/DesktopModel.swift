@@ -419,6 +419,7 @@ final class DesktopModel {
                     self.embeddedProbeFailures = 0
                     self.servedEmbeddedNode = nil
                     self.embeddedHealth = EmbeddedAccessHealth()
+                    self.lastTailnetGoodputAt = nil
                     self.tailnet.prepareForSystemWake()
                     self.relayCoordinator.wakeAll()
                     if self.status?.tunnel.mode == "relay" || self.status?.backupRelay != nil {
@@ -1240,7 +1241,10 @@ final class DesktopModel {
     }
 
     private func recordTailnetGoodputAge(_ ageSeconds: Double?) {
-        guard let ageSeconds, ageSeconds.isFinite, ageSeconds >= 0 else { return }
+        guard let ageSeconds, ageSeconds.isFinite, ageSeconds >= 0 else {
+            lastTailnetGoodputAt = nil
+            return
+        }
         lastTailnetGoodputAt = ContinuousClock.now - .seconds(ageSeconds)
     }
 

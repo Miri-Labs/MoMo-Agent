@@ -48,7 +48,7 @@ final class AudioUploadCoordinator {
     private nonisolated static let initialBatchChunks = 1
     private nonisolated static let initialBatchBytes = 500_000
     private nonisolated static let mediumBatchChunks = 4
-    private nonisolated static let mediumBatchBytes = 900_000
+    private nonisolated static let mediumBatchBytes = 1_000_000
     private nonisolated static let maxChunksPerHTTPBatch = 12
     private nonisolated static let maxBytesPerHTTPBatch = 3_200_000
     private nonisolated static let maxConcurrentBatchUploads = 2
@@ -272,7 +272,7 @@ final class AudioUploadCoordinator {
                 let sleepSeconds: Double
                 if !self.isUploading && hasDuePending {
                     sleepSeconds = 3
-                } else if !self.isUploading && (self.pendingCount > 0 || self.failedCount > 0) {
+                } else if !self.isUploading && self.speechStatusProvider() != nil && (self.pendingCount > 0 || self.failedCount > 0) {
                     // Chunks are parked in short (3s-20s) retry backoff; wake promptly once due
                     // instead of stranding retries behind a 10-20s idle poll timer.
                     sleepSeconds = 4
@@ -613,7 +613,6 @@ final class AudioUploadCoordinator {
             }
             let effectiveMaxChunks = allowMultiChunkBatches ? adaptiveMaxChunksPerBatch : 1
             let effectiveConcurrentBatches = allowMultiChunkBatches ? adaptiveMaxConcurrentBatches : 1
-            let effectiveConcurrentSingles = allowMultiChunkBatches ? adaptiveMaxConcurrentSingles : 1
             let fetchLimit: Int
             if effectiveMaxChunks <= 1 {
                 fetchLimit = 1
@@ -893,7 +892,10 @@ final class AudioUploadCoordinator {
             }
 
             if !fallbackSingles.isEmpty && !hitTransportOutage && !Task.isCancelled {
-                if effectiveConcurrentSingles <= 1 || fallbackSingles.count == 1 {
+                // Read live `adaptiveMaxConcurrentSingles` AFTER any batch timeout downshift above
+                // so a timed-out multi-chunk batch immediately falls back to serial 1-by-1 uploads.
+                let currentConcurrentSingles = allowMultiChunkBatches ? adaptiveMaxConcurrentSingles : 1
+                if currentConcurrentSingles <= 1 || fallbackSingles.count == 1 {
                     // Serial single-chunk mode: persist & refresh UI after every single chunk and abort
                     // immediately on the first transport outage without hammering a congested/dead link.
                     for (idx, item) in fallbackSingles.enumerated() {
@@ -1000,7 +1002,7 @@ final class AudioUploadCoordinator {
                         items: fallbackSingles,
                         client: client,
                         timeout: effectiveTimeout,
-                        maxConcurrency: effectiveConcurrentSingles
+                        maxConcurrency: currentConcurrentSingles
                     )
                     let singlesElapsed = Date().timeIntervalSince(singlesStart)
                     if Task.isCancelled { break }

@@ -208,7 +208,6 @@ final class EmbeddedTailnet {
             if !isSuspended {
                 suspendEpoch &+= 1
                 suspendResetTask?.cancel()
-                suspendResetTask = nil
             }
         }
     }
@@ -261,6 +260,7 @@ final class EmbeddedTailnet {
     func start() async throws {
         guard proxySettingsError == nil else { throw TailnetError.unavailable }
         isSuspended = false
+        await drainPendingSuspendReset()
         let checkedProxy = needsProxyCheck
         let refreshedInProxyCheck = await checkProxyIfNeeded()
         if let closing { await closing.value }
@@ -1140,12 +1140,6 @@ final class EmbeddedTailnet {
     }
 
     nonisolated static func hasActiveSystemProxy() -> Bool {
-        let env = ProcessInfo.processInfo.environment
-        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
-            if let value = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
-                return true
-            }
-        }
         guard let proxyDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
             return false
         }
@@ -1442,9 +1436,17 @@ final class EmbeddedTailnet {
     /// Pass `breakDERP: true` after long iOS background suspensions or manual reconnects so half-open
     /// DERP TCP sockets and stale Go h2c pools are replaced on the first probe instead of timing out twice.
     /// Returns `true` when this call armed a fresh `breakDERP` wake (as opposed to coalescing with one).
+    private func drainPendingSuspendReset() async {
+        guard let pending = suspendResetTask else { return }
+        suspendResetTask = nil
+        pending.cancel()
+        await pending.value
+    }
+
     @discardableResult
     func ensureForegroundReady(peer: String? = nil, breakDERP: Bool = false, forceWake: Bool = false) async -> Bool {
         isSuspended = false
+        await drainPendingSuspendReset()
         diagnostics.recordLink("activity", breakDERP ? "long-foreground-check" : "foreground-check")
         guard !signingOut, !signedOut, proxySettingsError == nil else { return false }
         var armedFreshBreakDERP = false
