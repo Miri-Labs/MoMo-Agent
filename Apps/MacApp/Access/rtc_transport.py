@@ -133,7 +133,11 @@ def permitted_route(method, path):
             and ('limit' not in query or (len(query['limit']) == 1 and query['limit'][0].isascii() and query['limit'][0].isdigit() and 1 <= int(query['limit'][0]) <= 1000))
         ):
             return path, False, False
-        if method == 'GET' and suffix == '/snapshot' and (not parts.query or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())): return path, False, False
+        if method == 'GET' and suffix == '/snapshot' and (
+            not parts.query
+            or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())
+            or (set(query) == {'after_seq'} and len(query['after_seq']) == 1 and query['after_seq'][0].isascii() and query['after_seq'][0].isdigit())
+        ): return path, False, False
         if method == 'GET' and suffix == '/works' and set(query) <= {'limit'} and all(len(v) == 1 and v[0].isdigit() for v in query.values()): return path, False, False
         if (
             method == 'GET'

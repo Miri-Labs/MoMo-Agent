@@ -119,7 +119,11 @@ CAPABILITIES = dict(
     binary_attachment_upload=True,
     proactive_agent=True,
     chat_feedback=True,
+    snapshot_delta=True,
 )
+
+SNAPSHOT_RECENT_TERMINAL_RUNS = 32
+_ACTIVE_RUN_STATUSES = frozenset({"queued", "started", "waiting_for_input"})
 
 MAX_MESSAGE_ATTACHMENT_COUNT = 9
 MAX_ATTACHMENT_ASSET_BYTES = 50 * 1024 * 1024
@@ -344,6 +348,8 @@ class BridgeStore:
             );
             CREATE INDEX IF NOT EXISTS chat_runs_active_seq ON chat_runs(seq)
                 WHERE status IN ('queued','started','waiting_for_input');
+            CREATE INDEX IF NOT EXISTS chat_runs_operation_id ON chat_runs(operation_id)
+                WHERE operation_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS outbound_receipts(
                 id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -7186,28 +7192,40 @@ class SuperAgentGateway:
         )
         return state
 
-    def live_snapshot(self, runs_before: int | None = None) -> dict:
+    def live_snapshot(self, runs_before: int | None = None, *, after_seq: int | None = None) -> dict:
         # Snapshot reads must not republish the entire conversation log. Events after
         # this anchor are replayed even if auxiliary run pages are read in between.
         initial = runs_before is None
-        top = self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0] if initial else 0
-        messages = (
-            self.store.page(before=top + 1, limit=50)
-            if initial
-            else {"data": [], "next_cursor": 0, "has_more": False, "message_feedback": {}, "choice_states": {}}
-        )
+        messages_after_seq = None
+        if initial:
+            top = self.store.db.execute("SELECT coalesce(max(seq),0) FROM messages").fetchone()[0]
+            if after_seq is not None and after_seq <= top:
+                delta = self.store.page(after=after_seq, limit=50)
+                if not delta["has_more"]:
+                    messages = delta
+                    messages_after_seq = after_seq
+                else:
+                    # Gap exceeds one window; fall back to the latest contiguous tail.
+                    messages = self.store.page(before=top + 1, limit=50)
+            else:
+                messages = self.store.page(before=top + 1, limit=50)
+        else:
+            messages = {"data": [], "next_cursor": 0, "has_more": False, "message_feedback": {}, "choice_states": {}}
+        background_work = self.background_work() if initial else []
         snapshot = {
             "conversation_id": self.store.identity["id"],
             "cursor": self.store.events.cursor,
             "messages": messages,
             "runs": [],
-            "background_work": self.background_work() if initial else [],
+            "background_work": background_work,
             "message_states": {r["id"]: r["delivery_state"] for r in messages["data"] if "delivery_state" in r},
             "message_feedback": dict(messages.get("message_feedback") or {}),
             "choice_states": dict(messages.get("choice_states") or {}),
             "feedback_server_ts": self.store.feedback_watermark() if initial else None,
             "provider_notice": self.current_provider_notice() if initial else None,
         }
+        if messages_after_seq is not None:
+            snapshot["messages_after_seq"] = messages_after_seq
         limit = 8 * 1024 * 1024  # buffered Swift and RTC response ceiling
         size = self.store.wire_size(snapshot)
         budget = limit - size - len(',"runs_before":9223372036854775807')
@@ -7238,28 +7256,53 @@ class SuperAgentGateway:
 
         # Keep active runs visible to older clients on the first page. If they are
         # outside the contiguous recent suffix, upgraded readers deduplicate them.
-        def scan(query, parameters, *, contiguous):
+        def scan(query, parameters, *, contiguous, max_terminal: int | None = None):
             nonlocal runs_before
             cursor = self.bridge.db.execute(query, parameters)
+            terminal_seen = 0
             try:
                 while rows := cursor.fetchmany(500):
                     delivery = self.store.message_states([row["operation_id"] for row in rows if row["operation_id"]])
                     for row in rows:
+                        if max_terminal is not None and row["status"] not in _ACTIVE_RUN_STATUSES:
+                            if terminal_seen >= max_terminal:
+                                return
                         if not add(row, delivery):
                             if contiguous:
                                 if not initial and not selected:
                                     raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=limit - budget + self.store.wire_size(self._project_chat_run(row)))
                                 snapshot["runs_before"] = runs_before
                             return
+                        if max_terminal is not None and row["status"] not in _ACTIVE_RUN_STATUSES:
+                            terminal_seen += 1
                         if contiguous:
                             runs_before = row["seq"]
             finally:
                 cursor.close()
 
         if initial:
+            # Industry-standard bounded working set: active runs + runs referenced by the
+            # returned message/work window + a small recent terminal suffix. Never dump
+            # hundreds or thousands of ancient completed runs on every reconnect.
             scan("SELECT * FROM chat_runs WHERE status IN ('queued','started','waiting_for_input') ORDER BY seq DESC",
                  (), contiguous=False)
-        scan("SELECT * FROM chat_runs WHERE seq < ? ORDER BY seq DESC", (runs_before,), contiguous=True)
+            ref_run_ids = sorted(
+                {r["run_id"] for r in messages["data"] if r.get("run_id")}
+                | {w["origin_run_id"] for w in background_work if w.get("origin_run_id")}
+            )
+            if ref_run_ids:
+                placeholders = ",".join("?" for _ in ref_run_ids)
+                scan(f"SELECT * FROM chat_runs WHERE run_id IN ({placeholders}) ORDER BY seq DESC",
+                     ref_run_ids, contiguous=False)
+            ref_op_ids = sorted({r["operation_id"] for r in messages["data"] if r.get("operation_id")})
+            if ref_op_ids:
+                placeholders = ",".join("?" for _ in ref_op_ids)
+                scan(f"SELECT * FROM chat_runs WHERE operation_id IN ({placeholders}) ORDER BY seq DESC",
+                     ref_op_ids, contiguous=False)
+            scan("SELECT * FROM chat_runs WHERE seq < ? ORDER BY seq DESC", (runs_before,),
+                 contiguous=True, max_terminal=SNAPSHOT_RECENT_TERMINAL_RUNS)
+        else:
+            scan("SELECT * FROM chat_runs WHERE seq < ? ORDER BY seq DESC", (runs_before,), contiguous=True)
         snapshot["runs"] = [selected[seq] for seq in sorted(selected)]
         return snapshot
 
@@ -7397,13 +7440,23 @@ class SuperAgentGateway:
                 return web.json_response(self.run_page(after, limit))
             if request.method == "GET" and suffix == "/snapshot":
                 runs_before = None
+                after_seq = None
                 if request.query:
-                    if list(request.query) != ["runs_before"]:
+                    keys = list(request.query)
+                    if keys == ["runs_before"]:
+                        runs_before = int(request.query["runs_before"])
+                        if not 0 < runs_before <= 2**63 - 1:
+                            raise ValueError("Invalid snapshot run cursor")
+                    elif keys == ["after_seq"]:
+                        after_seq = int(request.query["after_seq"])
+                        if not 0 <= after_seq <= 2**63 - 1:
+                            raise ValueError("Invalid snapshot message cursor")
+                    else:
                         raise ValueError("Invalid snapshot query")
-                    runs_before = int(request.query["runs_before"])
-                    if not 0 < runs_before <= 2**63 - 1:
-                        raise ValueError("Invalid snapshot run cursor")
-                return web.json_response(self.live_snapshot(runs_before), dumps=self.store.wire_json)
+                return web.json_response(
+                    self.live_snapshot(runs_before, after_seq=after_seq),
+                    dumps=self.store.wire_json,
+                )
             if request.method == "GET" and suffix == "/subscribe":
                 return await self.store.events.subscribe(request, lambda: self._check_bearer(request) is None)
             if request.method == "POST" and suffix == "/messages":

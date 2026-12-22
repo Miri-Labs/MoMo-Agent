@@ -45,6 +45,7 @@
   };
   let jumpMotion = null;
   const jump = document.querySelector('#jump');
+  let nativeJumpEnabled = false, lastPostedJumpSig = null;
   let lastJumpHidden = jump.hidden, lastJumpText = jump.textContent, lastJumpHasNew = false, lastJumpAria = jump.getAttribute('aria-label') || '';
   let cachedScrollHeight = 0;
   let bubbleSyncFrame = null, bubbleSyncTimer = null, lastBubbleRegionsSig = null;
@@ -547,6 +548,7 @@
         piece.chip.remove();
         piece.chip = null;
       }
+      piece.row?.classList.remove('has-chip');
       turnNode?.classList.toggle('has-reaction', Boolean(turnNode?.querySelector('.momo-tapback-chip')));
       return;
     }
@@ -558,6 +560,7 @@
       piece.wrap.append(chip);
       piece.chip = chip;
     }
+    piece.row?.classList.add('has-chip');
     piece.chip.dataset.messageId = messageID;
     if (piece.chip.dataset.rid !== valid) {
       piece.chip.dataset.rid = valid;
@@ -1018,6 +1021,7 @@
       view.node.remove();
       views.delete(id);
     }
+    syncBubbleSpineGroups();
     cachedScrollHeight = 0;
     if ((collapsed || prepending || loaderWillChange) && anchor?.isConnected) {
       const top = scrollY + anchor.getBoundingClientRect().top - anchorTop;
@@ -1028,6 +1032,65 @@
       }
     }
     syncResponseFooter(items.at(-1), core.responseActivity(items,latest.busy && !latest.stopped,latest.stopped ? 'idle' : latest.contextState));
+  }
+  function syncBubbleSpineGroups() {
+    const entries = [];
+    const turnNodes = [...root.children];
+    for (let tIdx = 0; tIdx < turnNodes.length; tIdx++) {
+      const turnNode = turnNodes[tIdx];
+      if (!turnNode.classList.contains('turn')) continue;
+      turnNode.removeAttribute('data-group-cont');
+      if (turnNode.dataset.hasTimestamp === 'true') {
+        entries.push({ kind: 'break' });
+      }
+      if (turnNode.classList.contains('system')) {
+        entries.push({ kind: 'break' });
+        continue;
+      }
+      if (turnNode.classList.contains('user')) {
+        if (turnNode.querySelector('.message-attachments')) {
+          entries.push({ kind: 'break' });
+        }
+        const bubble = turnNode.querySelector('.user-bubble');
+        if (bubble) {
+          entries.push({ kind: 'bubble', role: 'user', node: bubble, turnNode, turnKey: tIdx });
+        } else {
+          entries.push({ kind: 'break' });
+        }
+        if (turnNode.querySelector('.delivery-failure')) {
+          entries.push({ kind: 'break' });
+        }
+        continue;
+      }
+      if (turnNode.classList.contains('assistant')) {
+        const parts = turnNode.querySelector(':scope > .parts');
+        if (parts) {
+          for (const child of parts.children) {
+            if (child.classList.contains('assistant-bubble-row')) {
+              const prose = child.querySelector(':scope > .assistant-bubble-wrap > section.prose');
+              if (prose) {
+                entries.push({ kind: 'bubble', role: 'assistant', node: prose, turnNode, turnKey: tIdx });
+                continue;
+              }
+            }
+            entries.push({ kind: 'break' });
+          }
+        }
+        const attachments = turnNode.querySelector(':scope > .assistant-attachments');
+        const actions = turnNode.querySelector(':scope > .actions');
+        if (attachments || (actions && !actions.hidden)) {
+          entries.push({ kind: 'break' });
+        }
+      }
+    }
+    const positions = core.computeBubblePositions(entries);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const info = positions[i];
+      if (!info || entry.kind !== 'bubble') continue;
+      if (entry.node.dataset.pos !== info.pos) entry.node.dataset.pos = info.pos;
+      if (info.continuesToNextTurn) entry.turnNode.dataset.groupCont = 'true';
+    }
   }
   function desiredHistoryLoaderState() {
     if (!latest || !latest.hasOlderMessages) return { kind: 'hidden', text: '' };
@@ -1205,6 +1268,16 @@
     responseSlot.dataset.reserved = String(!latest.stopped && last?.role === 'user' && last.delivery !== 'failed');
     working.hidden = !waiting && !contextLabel;
     working.dataset.phase = waiting ? 'waiting' : activity;
+    const lastTurnEl = root.lastElementChild;
+    const waitingFollowsAssistant = Boolean(
+      waiting
+      && lastTurnEl?.classList.contains('assistant')
+      && !lastTurnEl.querySelector(':scope > .assistant-attachments')
+      && !(lastTurnEl.querySelector(':scope > .actions') && !lastTurnEl.querySelector(':scope > .actions').hidden)
+      && Boolean(lastTurnEl.querySelector(':scope > .parts > .assistant-bubble-row:last-child'))
+    );
+    if (waitingFollowsAssistant) root.dataset.waitingFollowsAssistant = 'true';
+    else root.removeAttribute('data-waiting-follows-assistant');
     updateWaiting(waiting ? `${session}:${last?.id || 'new'}` : null,last?.role === 'assistant');
     if (contextLabel) working.querySelector('.working-label').textContent = contextLabel;
     working.querySelector('.working-label').classList.toggle('activity-shimmer',activity !== 'contextFailed');
@@ -1243,6 +1316,7 @@
     const currentBusy = latest.busy;
     const completed = core.replyFinished(turn, currentBusy);
     patchAssistantTurn(view, turn, currentBusy && !completed, completed, false);
+    syncBubbleSpineGroups();
     cachedScrollHeight = 0;
     syncResponseFooter(turn, core.responseActivity([turn], latest.busy && !latest.stopped, latest.stopped ? 'idle' : latest.contextState));
     return true;
@@ -1455,6 +1529,18 @@
       openingChat = false;
     }
   }
+  function postNativeJumpState(visible, hasNew, label, ariaLabel) {
+    if (!nativeJumpEnabled) return;
+    const sig = `${visible ? 1 : 0}|${hasNew ? 1 : 0}|${label}|${ariaLabel}`;
+    if (sig === lastPostedJumpSig) return;
+    lastPostedJumpSig = sig;
+    post('jumpState', {
+      visible,
+      hasNew,
+      label,
+      accessibilityLabel: ariaLabel
+    });
+  }
   function updateJump() {
     const nextHidden = pin.pinned || maximumScrollTop() - scrollY <= 8;
     if (nextHidden !== lastJumpHidden) {
@@ -1479,6 +1565,7 @@
       jump.setAttribute('aria-label', nextAria);
       lastJumpAria = nextAria;
     }
+    postNativeJumpState(!nextHidden, hasNew, label, nextAria);
   }
   function firstVisibleTurnIndex(children, minBottom) {
     let lo = 0, hi = children.length;
@@ -1533,6 +1620,7 @@
       root.setAttribute('aria-label', t('聊天记录'));
       lastJumpAria = t('回到最新消息');
       jump.setAttribute('aria-label', lastJumpAria);
+      lastPostedJumpSig = null;
       closeReactionPopover();
       views.clear(); root.replaceChildren();
       choiceSpecs.clear(); choiceCardContext.clear();
@@ -1587,10 +1675,23 @@
     const isDesktop = !!snapshot.appearance.desktopHeader;
     document.documentElement.toggleAttribute('data-desktop', isDesktop);
     document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && nextInset > 0);
+    const nextNativeJump = !!snapshot.appearance.nativeJump;
+    const nativeJumpChanged = nextNativeJump !== nativeJumpEnabled;
+    nativeJumpEnabled = nextNativeJump;
+    document.documentElement.dataset.nativeJump = String(nextNativeJump);
+    if (nextNativeJump) {
+      jump.setAttribute('aria-hidden', 'true');
+      jump.tabIndex = -1;
+    } else {
+      jump.removeAttribute('aria-hidden');
+      jump.removeAttribute('tabindex');
+    }
+    if (nativeJumpChanged) lastPostedJumpSig = null;
     document.documentElement.style.setProperty('--header-inset', nextInset + 'px');
     document.documentElement.style.setProperty('--scale',Math.max(.8,Math.min(3.2,snapshot.appearance.scale)));
     const wasFirst = first;
     renderTurns(first); first = false;
+    if (nativeJumpChanged) updateJump();
     const prependedOlderPage = previousFirstID !== null && snapshot.messages.length > previousMessageCount && snapshot.messages[0]?.id !== previousFirstID;
     if (prependedOlderPage || !snapshot.hasOlderMessages || (!snapshot.loadingOlderMessages && snapshot.olderMessagesError)) {
       loadingOlder = false;
@@ -1672,6 +1773,7 @@
           id: node.dataset.bubbleId || '',
           messageID: node.dataset.messageId || '',
           isUser: node.classList.contains('user-bubble'),
+          pos: node.dataset.pos || 'single',
           x: r.left - ox,
           y: r.top - oy,
           vpX: r.left,
@@ -1844,6 +1946,7 @@
       id: bubble.dataset.bubbleId || '',
       messageID: bubble.dataset.messageId || '',
       isUser: bubble.classList.contains('user-bubble'),
+      pos: bubble.dataset.pos || 'single',
       isLink: Boolean(target.closest('a,button,summary,input,.momo-choice-card')),
       docX: r.left - docRect.left,
       docY: r.top - docRect.top,
@@ -2120,7 +2223,11 @@
     }
     follow();
   }
-  jump.addEventListener('click',() => { hasUserScrolled = true; scrollToBottom(true); });
+  function jumpToBottom() {
+    hasUserScrolled = true;
+    scrollToBottom(true);
+  }
+  jump.addEventListener('click', jumpToBottom);
   function requestOlderMessages() {
     if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || loadingOlder) return;
     loadingOlder = true;
@@ -2235,6 +2342,8 @@
       pageSuspended = false;
       brandMotion.resume();
       syncActivityMotion();
+      lastPostedJumpSig = null;
+      updateJump();
     }
   }
   window.addEventListener('pagehide',suspend);
@@ -2242,6 +2351,6 @@
     pageSuspended = false; brandMotion.resume();
     if (latest) renderTurns(false); else syncActivityMotion();
   });
-  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
+  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, jumpToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
   post('ready',true);
 })();

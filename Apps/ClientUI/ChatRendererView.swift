@@ -19,8 +19,19 @@ final class ComposerScroll {
     private(set) var revision = 0
     @ObservationIgnored private(set) var bottomInset: CGFloat = 0
     @ObservationIgnored var onBottomInsetChange: ((CGFloat) -> Void)?
+    @ObservationIgnored var onAnimatedJumpToBottom: (() -> Void)?
 
     func requestLatest() { revision &+= 1 }
+
+    /// Smoothly jumps to the latest message using the renderer's native jump motion (used by the
+    /// iOS floating Liquid Glass jump-to-bottom button without triggering SwiftUI view diffs).
+    func requestAnimatedJumpToBottom() {
+        if let onAnimatedJumpToBottom {
+            onAnimatedJumpToBottom()
+        } else {
+            requestLatest()
+        }
+    }
 
     /// Updates CSS bottom clearance imperatively without triggering SwiftUI diffs or WKWebView frame resizes.
     func setBottomInset(_ inset: CGFloat) {
@@ -38,6 +49,12 @@ struct ChatRendererView: View {
     var isChatVisible = true
     var isChatSelected = true
     var headerInset: CGFloat = 0
+    var bottomInset: CGFloat = 0
+    #if os(iOS)
+    var useNativeJumpButton = false
+    var onJumpStateChange: ((ChatJumpButtonState) -> Void)? = nil
+    var receiveHapticTracker: ChatReceiveHapticTracker? = nil
+    #endif
     var onRegenerate: (String) -> Void = { _ in }
     var onReadingPosition: (ChatReadingPosition) -> Void = { _ in }
     var onSystemAction: (UUID) -> Void = { _ in }
@@ -72,11 +89,33 @@ struct ChatRendererView: View {
             } else {
                 ZStack(alignment: .top) {
                     ChatWebSurface(snapshot: snapshot, scrollRequest: scrollRequest, composerScroll: composerScroll, dark: colorScheme == .dark,
-                        reduceMotion: reduceMotion, scale: fontSize / Double(PhoneTextStyle.body.size), headerInset: headerInset, active: isChatVisible && scenePhase == .active,
+                        reduceMotion: reduceMotion, scale: fontSize / Double(PhoneTextStyle.body.size), headerInset: headerInset, baseBottomInset: bottomInset,
+                        useNativeJumpButton: {
+                            #if os(iOS)
+                            return useNativeJumpButton
+                            #else
+                            return false
+                            #endif
+                        }(),
+                        active: isChatVisible && scenePhase == .active,
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
-                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, messageFeedback: onMessageFeedback, choiceDecision: onChoiceDecision, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
+                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, messageFeedback: onMessageFeedback, choiceDecision: onChoiceDecision, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard,
+                        onJumpStateChange: {
+                            #if os(iOS)
+                            return onJumpStateChange
+                            #else
+                            return nil
+                            #endif
+                        }(),
+                        receiveHapticTracker: {
+                            #if os(iOS)
+                            return receiveHapticTracker
+                            #else
+                            return nil
+                            #endif
+                        }())
                         .opacity(rendererReady ? 1 : 0)
                         .accessibilityHidden(!rendererReady)
                         .accessibilityIdentifier("assistant.transcript")
@@ -96,17 +135,141 @@ struct ChatRendererView: View {
         }
     }
 
-    private func typingOpacity(at date: Date, index: Int) -> Double {
-        let phase = (date.timeIntervalSinceReferenceDate - Double(index) * 0.25).truncatingRemainder(dividingBy: 1)
-        let distance = min(phase, 1 - phase)
-        return 0.2 + 0.05 * (1 + cos(.pi * min(distance / 0.37, 1)))
+    private struct TypingWaveSample {
+        let offsetY: CGFloat
+        let scale: CGFloat
+        let opacity: Double
+    }
+
+    private func typingWaveSample(at date: Date, index: Int) -> TypingWaveSample {
+        guard !reduceMotion else {
+            return TypingWaveSample(offsetY: 0, scale: 1, opacity: 0.36)
+        }
+        let duration = 1.28
+        let stagger = 0.15
+        let raw = (date.timeIntervalSinceReferenceDate - Double(index) * stagger)
+            .truncatingRemainder(dividingBy: duration)
+        let phase = (raw < 0 ? raw + duration : raw) / duration
+        let amplitude: CGFloat = 3.0
+        func smoothstep(_ t: Double) -> Double {
+            let x = min(max(t, 0), 1)
+            return x * x * (3 - 2 * x)
+        }
+        if phase < 0.24 {
+            let p = smoothstep(phase / 0.24)
+            return TypingWaveSample(
+                offsetY: -amplitude * p,
+                scale: 0.96 + (1.08 - 0.96) * p,
+                opacity: 0.36 + (0.90 - 0.36) * p
+            )
+        } else if phase < 0.48 {
+            let p = smoothstep((phase - 0.24) / 0.24)
+            return TypingWaveSample(
+                offsetY: -amplitude + (2 * amplitude) * p,
+                scale: 1.08 + (0.92 - 1.08) * p,
+                opacity: 0.90 + (0.44 - 0.90) * p
+            )
+        } else if phase < 0.72 {
+            let p = smoothstep((phase - 0.48) / 0.24)
+            return TypingWaveSample(
+                offsetY: amplitude * (1 - p),
+                scale: 0.92 + (0.96 - 0.92) * p,
+                opacity: 0.44 + (0.36 - 0.44) * p
+            )
+        } else {
+            return TypingWaveSample(offsetY: 0, scale: 0.96, opacity: 0.36)
+        }
+    }
+
+    private enum NativeBubblePosition { case single, first, middle, last }
+
+    private static func nativeBubbleShape(isUser: Bool, position: NativeBubblePosition) -> UnevenRoundedRectangle {
+        let outer: CGFloat = 21
+        let spine: CGFloat = 6
+        let singleAnchor: CGFloat = 7
+        if isUser {
+            switch position {
+            case .single:
+                return UnevenRoundedRectangle(topLeadingRadius: outer, bottomLeadingRadius: outer, bottomTrailingRadius: singleAnchor, topTrailingRadius: outer, style: .continuous)
+            case .first:
+                return UnevenRoundedRectangle(topLeadingRadius: outer, bottomLeadingRadius: outer, bottomTrailingRadius: spine, topTrailingRadius: outer, style: .continuous)
+            case .middle:
+                return UnevenRoundedRectangle(topLeadingRadius: outer, bottomLeadingRadius: outer, bottomTrailingRadius: spine, topTrailingRadius: spine, style: .continuous)
+            case .last:
+                return UnevenRoundedRectangle(topLeadingRadius: outer, bottomLeadingRadius: outer, bottomTrailingRadius: outer, topTrailingRadius: spine, style: .continuous)
+            }
+        } else {
+            switch position {
+            case .single:
+                return UnevenRoundedRectangle(topLeadingRadius: outer, bottomLeadingRadius: singleAnchor, bottomTrailingRadius: outer, topTrailingRadius: outer, style: .continuous)
+            case .first:
+                return UnevenRoundedRectangle(topLeadingRadius: outer, bottomLeadingRadius: spine, bottomTrailingRadius: outer, topTrailingRadius: outer, style: .continuous)
+            case .middle:
+                return UnevenRoundedRectangle(topLeadingRadius: spine, bottomLeadingRadius: spine, bottomTrailingRadius: outer, topTrailingRadius: outer, style: .continuous)
+            case .last:
+                return UnevenRoundedRectangle(topLeadingRadius: spine, bottomLeadingRadius: outer, bottomTrailingRadius: outer, topTrailingRadius: outer, style: .continuous)
+            }
+        }
+    }
+
+    private static func nativeBubbleLayout(
+        for messages: [(message: ChatRenderSnapshot.Message, text: String)],
+        markers: [String: String]
+    ) -> [String: (position: NativeBubblePosition, continuesToNext: Bool)] {
+        var result: [String: (NativeBubblePosition, Bool)] = [:]
+        var runStart: Int?
+        var runRole: String?
+
+        func flush(_ endExclusive: Int) {
+            guard let start = runStart else { return }
+            let count = endExclusive - start
+            for idx in start..<endExclusive {
+                let offset = idx - start
+                let pos: NativeBubblePosition = if count == 1 {
+                    .single
+                } else if offset == 0 {
+                    .first
+                } else if offset == count - 1 {
+                    .last
+                } else {
+                    .middle
+                }
+                result[messages[idx].message.id] = (pos, idx + 1 < endExclusive)
+            }
+            runStart = nil
+            runRole = nil
+        }
+
+        for idx in messages.indices {
+            let msg = messages[idx].message
+            let hasMarker = markers[msg.id] != nil
+            let role = msg.role
+            let isBubbleRole = role == "user" || role == "assistant"
+            if hasMarker || !isBubbleRole {
+                flush(idx)
+            }
+            guard isBubbleRole else { continue }
+            if runStart == nil {
+                runStart = idx
+                runRole = role
+            } else if runRole != role {
+                flush(idx)
+                runStart = idx
+                runRole = role
+            }
+            if role == "user", msg.delivery == "failed" {
+                flush(idx + 1)
+            }
+        }
+        flush(messages.count)
+        return result
     }
 
     // First send paints natively while WebKit starts; no network or rich renderer admission is required.
     private var plainTranscript: some View {
         let typeScale = fontSize / Double(PhoneTextStyle.body.size)
         #if os(macOS)
-        let bubbleFontSize: CGFloat = 14
+        let bubbleFontSize: CGFloat = 15
         #else
         let bubbleFontSize: CGFloat = 16
         #endif
@@ -118,10 +281,16 @@ struct ChatRendererView: View {
             ? snapshot.messages[...]
             : snapshot.messages.suffix(25)
         let markers = snapshot.nativeTimestampMarkers(for: displayMessages)
+        let visibleRows: [(message: ChatRenderSnapshot.Message, text: String)] = displayMessages.compactMap { message in
+            let body = message.blocks.filter { $0.type == "text" }.compactMap(\.text).joined()
+            let text = body.isEmpty ? message.blocks.filter { $0.type == "attachment" }.compactMap(\.name).joined(separator: "\n") : body
+            return text.isEmpty ? nil : (message, text)
+        }
+        let bubbleLayout = Self.nativeBubbleLayout(for: visibleRows, markers: markers)
         return GeometryReader { geometry in
             ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     if renderingFailed, snapshot.hasOlderMessages, let onLoadOlder {
                         Button(action: onLoadOlder) {
                             if snapshot.loadingOlderMessages {
@@ -137,94 +306,111 @@ struct ChatRendererView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 36)
                         .buttonStyle(.plain)
+                        .padding(.bottom, 12)
                     }
-                    ForEach(Array(displayMessages.enumerated()), id: \.element.id) { index, message in
-                        let body = message.blocks.filter { $0.type == "text" }.compactMap(\.text).joined()
-                        let text = body.isEmpty ? message.blocks.filter { $0.type == "attachment" }.compactMap(\.name).joined(separator: "\n") : body
-                        if !text.isEmpty {
-                            VStack(alignment: .leading, spacing: 0) {
-                                if let marker = markers[message.id] {
-                                    Text(marker)
-                                        .font(.system(size: 12 * typeScale, weight: .regular))
-                                        .foregroundStyle(MoMoPalette.muted)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.top, index == 0 ? 0 : 4)
-                                        .padding(.bottom, 12)
-                                }
-                                if message.role == "user" {
-                                    HStack(alignment: .center, spacing: 8) {
-                                        Spacer(minLength: 0)
-                                        Text(text)
-                                            .font(.system(size: bubbleFontSize * typeScale, weight: .regular))
-                                            .tracking(-0.01 * bubbleFontSize * typeScale)
-                                            .lineSpacing(2 * typeScale)
-                                            // Avoid macOS 26 SwiftUI SelectionOverlay + LazyVStack layout invalidation livelock
-                                            // (NSTextFieldCell.setFont -> invalidateIntrinsicContentSize -> infinite GraphHost flush).
-                                            #if !os(macOS)
-                                            .textSelection(.enabled)
-                                            #endif
-                                            .foregroundStyle(MoMoPalette.canvas)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                            .padding(.horizontal, 16).padding(.vertical, 10)
-                                            .background(MoMoPalette.ink, in: .rect(cornerRadius: 22))
-                                            .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .trailing)
-                                    }
-                                    .overlay(alignment: .bottomTrailing) {
-                                        let delivered = snapshot.deliveryReceiptMessageID == message.id
-                                        Text(message.delivery == "read" ? "已读" : "已送达", bundle: AppLanguage.resourceBundle)
-                                            .font(.system(size: 12 * typeScale)).foregroundStyle(.secondary)
-                                            .frame(height: 16).offset(y: 18)
-                                            .opacity(delivered ? 1 : 0).accessibilityHidden(!delivered)
-                                            .allowsHitTesting(false)
-                                            .contentTransition(.identity)
-                                            .animation(reduceMotion ? nil : .timingCurve(0.19, 1, 0.22, 1, duration: 0.3), value: delivered)
-                                    }
-                                    .padding(.trailing, -8).padding(.bottom, 2)
-                                    if message.delivery == "failed", let id = UUID(uuidString: message.turnID) {
-                                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                            Spacer(minLength: 0)
-                                            Text(message.deliveryError ?? String(localized: "发送失败", bundle: AppLanguage.resourceBundle))
-                                                .multilineTextAlignment(.trailing)
-                                            Button { onRetryMessage(id) } label: {
-                                                Text(message.deliveryAction ?? String(localized: "重试", bundle: AppLanguage.resourceBundle))
-                                                    .underline().frame(minHeight: 44)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .accessibilityLabel(message.deliveryAction ?? String(localized: "发送失败，点击重试", bundle: AppLanguage.resourceBundle))
-                                        }.font(.footnote).foregroundStyle(MoMoPalette.failure)
-                                    }
-                                } else if message.role == "system" {
-                                    Text(text).font(.footnote).foregroundStyle(.secondary)
-                                        #if !os(macOS)
-                                        .textSelection(.enabled)
-                                        #endif
-                                        .padding(.leading, 10).padding(.vertical, 4)
-                                } else {
+                    ForEach(Array(visibleRows.enumerated()), id: \.element.message.id) { index, row in
+                        let message = row.message
+                        let text = row.text
+                        let layout = bubbleLayout[message.id] ?? (position: .single, continuesToNext: false)
+                        let rowBottomSpacing: CGFloat = layout.continuesToNext ? 4 : 18
+                        VStack(alignment: .leading, spacing: 0) {
+                            if let marker = markers[message.id] {
+                                Text(marker)
+                                    .font(.system(size: 12 * typeScale, weight: .regular))
+                                    .foregroundStyle(MoMoPalette.muted)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.top, index == 0 ? 0 : 4)
+                                    .padding(.bottom, 12)
+                            }
+                            if message.role == "user" {
+                                let bubbleShape = Self.nativeBubbleShape(isUser: true, position: layout.position)
+                                HStack(alignment: .center, spacing: 8) {
+                                    Spacer(minLength: 0)
                                     Text(text)
                                         .font(.system(size: bubbleFontSize * typeScale, weight: .regular))
-                                        .tracking(-0.01 * bubbleFontSize * typeScale)
+                                        .tracking(-0.005 * bubbleFontSize * typeScale)
                                         .lineSpacing(2 * typeScale)
+                                        // Avoid macOS 26 SwiftUI SelectionOverlay + LazyVStack layout invalidation livelock
+                                        // (NSTextFieldCell.setFont -> invalidateIntrinsicContentSize -> infinite GraphHost flush).
                                         #if !os(macOS)
                                         .textSelection(.enabled)
                                         #endif
-                                        .padding(.horizontal, 16).padding(.vertical, 10)
-                                        .background(MoMoPalette.surface, in: .rect(cornerRadius: 22))
-                                        .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .leading)
+                                        .foregroundStyle(MoMoPalette.canvas)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.horizontal, 16).padding(.vertical, 10.5)
+                                        .frame(minWidth: 46)
+                                        .background(MoMoPalette.ink, in: bubbleShape)
+                                        .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .trailing)
                                 }
-                            }.id(message.id)
+                                .overlay(alignment: .bottomTrailing) {
+                                    let delivered = snapshot.deliveryReceiptMessageID == message.id
+                                    Text(message.delivery == "read" ? "已读" : "已送达", bundle: AppLanguage.resourceBundle)
+                                        .font(.system(size: 12 * typeScale)).foregroundStyle(.secondary)
+                                        .frame(height: 16).offset(y: 18)
+                                        .opacity(delivered ? 1 : 0).accessibilityHidden(!delivered)
+                                        .allowsHitTesting(false)
+                                        .contentTransition(.identity)
+                                        .animation(reduceMotion ? nil : .timingCurve(0.19, 1, 0.22, 1, duration: 0.3), value: delivered)
+                                }
+                                .padding(.trailing, -8).padding(.bottom, layout.continuesToNext ? 0 : 2)
+                                if message.delivery == "failed", let id = UUID(uuidString: message.turnID) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Spacer(minLength: 0)
+                                        Text(message.deliveryError ?? String(localized: "发送失败", bundle: AppLanguage.resourceBundle))
+                                            .multilineTextAlignment(.trailing)
+                                        Button { onRetryMessage(id) } label: {
+                                            Text(message.deliveryAction ?? String(localized: "重试", bundle: AppLanguage.resourceBundle))
+                                                .underline().frame(minHeight: 44)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(message.deliveryAction ?? String(localized: "发送失败，点击重试", bundle: AppLanguage.resourceBundle))
+                                    }.font(.footnote).foregroundStyle(MoMoPalette.failure)
+                                }
+                            } else if message.role == "system" {
+                                Text(text).font(.footnote).foregroundStyle(.secondary)
+                                    #if !os(macOS)
+                                    .textSelection(.enabled)
+                                    #endif
+                                    .padding(.leading, 10).padding(.vertical, 4)
+                            } else {
+                                let bubbleShape = Self.nativeBubbleShape(isUser: false, position: layout.position)
+                                Text(text)
+                                    .font(.system(size: bubbleFontSize * typeScale, weight: .regular))
+                                    .tracking(-0.005 * bubbleFontSize * typeScale)
+                                    .lineSpacing(2 * typeScale)
+                                    #if !os(macOS)
+                                    .textSelection(.enabled)
+                                    #endif
+                                    .padding(.horizontal, 16).padding(.vertical, 10.5)
+                                    .frame(minWidth: 46, alignment: .leading)
+                                    .background(MoMoPalette.surface, in: bubbleShape)
+                                    .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .leading)
+                            }
                         }
+                        .padding(.bottom, rowBottomSpacing)
+                        .id(message.id)
                     }
                     let waiting = snapshot.waitingForReply ?? (snapshot.busy && snapshot.messages.last?.role == "user")
                     let reserveReply = !snapshot.stopped && snapshot.messages.last?.role == "user" && snapshot.messages.last?.delivery != "failed"
                     if waiting || reserveReply {
-                        TimelineView(.animation(minimumInterval: 0.1, paused: !waiting || reduceMotion || scenePhase != .active)) { clock in
-                            HStack(spacing: 4) {
-                                ForEach(0..<3) { index in
-                                    Circle().fill(MoMoPalette.ink)
-                                        .opacity(reduceMotion ? 0.3 : typingOpacity(at: clock.date, index: index))
-                                        .frame(width: 8, height: 8)
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !waiting || reduceMotion || scenePhase != .active)) { clock in
+                            HStack(spacing: 4.5) {
+                                ForEach(0..<3, id: \.self) { index in
+                                    let sample = typingWaveSample(at: clock.date, index: index)
+                                    Circle()
+                                        .fill(MoMoPalette.ink)
+                                        .opacity(sample.opacity)
+                                        .frame(width: 6, height: 6)
+                                        .scaleEffect(sample.scale)
+                                        .offset(y: sample.offsetY)
                                 }
-                            }.frame(width: 56, height: 40).background(MoMoPalette.surface, in: Capsule())
+                            }
+                            .frame(width: 56, height: 38, alignment: .center)
+                            .background(MoMoPalette.surface, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(MoMoPalette.ink.opacity(colorScheme == .dark ? 0.068 : 0.065), lineWidth: 0.5)
+                            )
                         }
                         .frame(height: 44, alignment: .topLeading)
                         .opacity(waiting ? 1 : 0).accessibilityHidden(!waiting)
@@ -239,6 +425,7 @@ struct ChatRendererView: View {
             .scrollBounceBehavior(.always, axes: .vertical)
             #if os(iOS)
             .safeAreaPadding(.top, renderingFailed ? 0 : headerInset)
+            .safeAreaPadding(.bottom, renderingFailed ? 0 : bottomInset)
             .scrollDismissesKeyboard(.immediately)
             #endif
             #if os(macOS)
@@ -336,6 +523,7 @@ struct ChatBubbleRegion: Sendable {
     let id: String
     let messageID: String
     let isUser: Bool
+    var spinePos: String = "single"
     let docRect: CGRect
     let viewportRect: CGRect
     let chipDocRect: CGRect?
@@ -351,6 +539,7 @@ fileprivate struct PressedBubbleState: Sendable {
     let id: String
     let messageID: String
     let isUser: Bool
+    let spinePos: String
     let isLink: Bool
     let docX: CGFloat
     let docY: CGFloat
@@ -384,6 +573,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let reduceMotion: Bool
     let scale: Double
     let headerInset: CGFloat
+    let baseBottomInset: CGFloat
+    let useNativeJumpButton: Bool
     let active: Bool
     let failed: () -> Void
     let rendered: () -> Void
@@ -399,6 +590,13 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
+    #if os(iOS)
+    let onJumpStateChange: ((ChatJumpButtonState) -> Void)?
+    let receiveHapticTracker: ChatReceiveHapticTracker?
+    #else
+    let onJumpStateChange: ((Never) -> Void)?
+    let receiveHapticTracker: Never?
+    #endif
 
     func makeCoordinator() -> ChatWebCoordinator {
         let coordinator = ChatWebCoordinator(failed: failed, open: open, regenerate: regenerate, readingPosition: readingPosition, systemAction: systemAction)
@@ -412,10 +610,17 @@ private struct ChatWebSurface: ChatWebRepresentable {
         coordinator.onChoiceDecision = choiceDecision
         coordinator.onLoadOlder = loadOlder
         coordinator.onDismissKeyboard = dismissKeyboard
+        #if os(iOS)
+        coordinator.onJumpStateChange = onJumpStateChange
+        #endif
+        coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
-            coordinator.setBottomInset(composerScroll.bottomInset)
+            coordinator.setKeyboardBottomInset(composerScroll.bottomInset)
             composerScroll.onBottomInsetChange = { [weak coordinator] inset in
-                coordinator?.setBottomInset(inset)
+                coordinator?.setKeyboardBottomInset(inset)
+            }
+            composerScroll.onAnimatedJumpToBottom = { [weak coordinator] in
+                coordinator?.jumpToBottomAnimated()
             }
         }
         return coordinator
@@ -460,6 +665,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         if #available(iOS 26, *) {
             web.scrollView.contentInsetAdjustmentBehavior = .always
             web.scrollView.topEdgeEffect.style = .soft
+            web.scrollView.bottomEdgeEffect.style = .soft
         } else {
             web.scrollView.contentInsetAdjustmentBehavior = .never
         }
@@ -506,15 +712,28 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.onChoiceDecision = choiceDecision
         context.coordinator.onLoadOlder = loadOlder
         context.coordinator.onDismissKeyboard = dismissKeyboard
+        #if os(iOS)
+        context.coordinator.onJumpStateChange = onJumpStateChange
+        receiveHapticTracker?.observe(snapshot: snapshot, isVisible: active)
+        #endif
+        context.coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
             let coordinator = context.coordinator
-            coordinator.setBottomInset(composerScroll.bottomInset)
+            coordinator.setKeyboardBottomInset(composerScroll.bottomInset)
             composerScroll.onBottomInsetChange = { [weak coordinator] inset in
-                coordinator?.setBottomInset(inset)
+                coordinator?.setKeyboardBottomInset(inset)
+            }
+            composerScroll.onAnimatedJumpToBottom = { [weak coordinator] in
+                coordinator?.jumpToBottomAnimated()
             }
         }
         if !active { context.coordinator.setActive(false) }
-        context.coordinator.update(.init(snapshot: snapshot, appearance: .init(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)), scrollRequest: scrollRequest)
+        #if os(iOS)
+        let appearance = ChatRenderPayload.Appearance(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset, nativeJump: useNativeJumpButton)
+        #else
+        let appearance = ChatRenderPayload.Appearance(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)
+        #endif
+        context.coordinator.update(.init(snapshot: snapshot, appearance: appearance), scrollRequest: scrollRequest)
         if active { context.coordinator.setActive(true) }
     }
 
@@ -548,6 +767,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         }
         #else
         coordinator.dismissActiveBubbleSelection(animated: false)
+        coordinator.onJumpStateChange?(.hidden)
         if let interaction = coordinator.contextMenuInteraction {
             web.removeInteraction(interaction)
             coordinator.contextMenuInteraction = nil
@@ -612,6 +832,8 @@ struct ChatRenderPayload: Encodable, Equatable, Sendable {
         var headerInset: CGFloat = 0
         #if os(macOS)
         let desktopHeader = true
+        #else
+        var nativeJump: Bool = false
         #endif
     }
     let snapshot: ChatRenderSnapshot
@@ -645,6 +867,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
+    #if os(iOS)
+    var onJumpStateChange: ((ChatJumpButtonState) -> Void)? = nil
+    #endif
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
     var bubbleRegions: [ChatBubbleRegion] = []
@@ -654,6 +879,8 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     fileprivate weak var activePreviewHost: UIView?
     fileprivate var activeContextBubbleID: String?
     fileprivate var activeContextBubbleRect: CGRect?
+    fileprivate var activeContextBubbleIsUser: Bool = false
+    fileprivate var activeContextBubbleSpinePos: String = "single"
     fileprivate var activeContextChipRect: CGRect?
     fileprivate var activeContextPreviewRect: CGRect?
     fileprivate var activeContextPreviewPath: UIBezierPath?
@@ -685,7 +912,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     private var sending = false
     private var pendingScroll: ChatScrollRequest?
     private var sentScroll: ChatScrollRequest?
-    private var bottomInset: CGFloat = 0
+    private var baseBottomInset: CGFloat = 0
+    private var keyboardBottomInset: CGFloat = 0
+    private var bottomInset: CGFloat { baseBottomInset + keyboardBottomInset }
     private var sentBottomInset: CGFloat = 0
     private var lastFlushTime: ContinuousClock.Instant?
     private var coalescedFlushTask: Task<Void, Never>?
@@ -736,10 +965,31 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     }
     #endif
 
-    func setBottomInset(_ inset: CGFloat) {
+    func setBaseBottomInset(_ inset: CGFloat) {
         let clamped = max(0, inset.rounded())
-        bottomInset = clamped
+        guard abs(baseBottomInset - clamped) > 0.5 else { return }
+        baseBottomInset = clamped
         applyBottomInsetIfNeeded()
+    }
+
+    func setKeyboardBottomInset(_ inset: CGFloat) {
+        let clamped = max(0, inset.rounded())
+        guard abs(keyboardBottomInset - clamped) > 0.5 else { return }
+        keyboardBottomInset = clamped
+        applyBottomInsetIfNeeded()
+    }
+
+    func setBottomInset(_ inset: CGFloat) {
+        setKeyboardBottomInset(inset)
+    }
+
+    func jumpToBottomAnimated() {
+        guard ready, let webView else { return }
+        webView.callAsyncJavaScript(
+            "if (window.MoMoChat?.jumpToBottom) window.MoMoChat.jumpToBottom(); else if (window.MoMoChat?.scrollToBottom) window.MoMoChat.scrollToBottom(true);",
+            arguments: [:],
+            in: nil, in: .page, completionHandler: nil
+        )
     }
 
     private func applyBottomInsetIfNeeded() {
@@ -804,6 +1054,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         dismissActiveBubbleSelection(animated: false)
         cachedSelectionRawLayout = nil
         entryScrollSyncTask?.cancel(); entryScrollSyncTask = nil; entryScrollSyncEpoch = 0
+        onJumpStateChange?(.hidden)
         #endif
         coalescedFlushTask?.cancel(); coalescedFlushTask = nil
         reloads += 1; needsReload = false; ready = false; sending = false
@@ -976,6 +1227,18 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                }) { systemAction(id) }
         case "readingPosition":
             if let value = body["value"] as? [String: Any] { receiveReadingPosition(value) }
+        case "jumpState":
+            #if os(iOS)
+            if active, let value = body["value"] as? [String: Any] {
+                let state = ChatJumpButtonState(
+                    visible: (value["visible"] as? Bool) ?? false,
+                    hasNew: (value["hasNew"] as? Bool) ?? false,
+                    label: (value["label"] as? String) ?? "",
+                    accessibilityLabel: (value["accessibilityLabel"] as? String) ?? String(localized: "回到最新消息")
+                )
+                onJumpStateChange?(state)
+            }
+            #endif
         case "syncEntryScroll":
             #if os(iOS)
             if let value = body["value"] as? [String: Any],
@@ -1262,6 +1525,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 id: id,
                 messageID: (item["messageID"] as? String) ?? "",
                 isUser: (item["isUser"] as? Bool) ?? false,
+                spinePos: (item["pos"] as? String) ?? "single",
                 docRect: docRect,
                 viewportRect: vpRect,
                 chipDocRect: chipRects?.doc,
@@ -1292,6 +1556,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             id: (dict["id"] as? String) ?? "",
             messageID: (dict["messageID"] as? String) ?? "",
             isUser: (dict["isUser"] as? Bool) ?? false,
+            spinePos: (dict["pos"] as? String) ?? "single",
             isLink: (dict["isLink"] as? Bool) ?? false,
             docX: docX,
             docY: docY,
@@ -1317,7 +1582,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         completionHandler(nil)
     }
 
-    func resolveBubbleHit(at location: CGPoint, in webView: WKWebView) -> (id: String, messageID: String, isUser: Bool, rectInWebView: CGRect, chipRectInWebView: CGRect?, copyText: String, codeText: String?)? {
+    func resolveBubbleHit(at location: CGPoint, in webView: WKWebView) -> (id: String, messageID: String, isUser: Bool, spinePos: String, rectInWebView: CGRect, chipRectInWebView: CGRect?, copyText: String, codeText: String?)? {
         guard activeBubbleSelectionView == nil else { return nil }
         let contentView = Self.findWKContentView(in: webView)
         if let pressed = pressedBubble, pressed.timestamp.duration(to: .now) < .milliseconds(700) {
@@ -1338,7 +1603,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                     } else {
                         nil
                     }
-                    return (pressed.id, pressed.messageID, pressed.isUser, rect, chipRectInWeb, pressed.copyText, pressed.codeText.isEmpty ? nil : pressed.codeText)
+                    return (pressed.id, pressed.messageID, pressed.isUser, pressed.spinePos, rect, chipRectInWeb, pressed.copyText, pressed.codeText.isEmpty ? nil : pressed.codeText)
                 }
             }
         }
@@ -1363,7 +1628,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             } else {
                 region.chipViewportRect
             }
-            return (region.id, region.messageID, region.isUser, rectInWeb, chipRectInWeb, region.copyText, hitCode)
+            return (region.id, region.messageID, region.isUser, region.spinePos, rectInWeb, chipRectInWeb, region.copyText, hitCode)
         }
         return nil
     }
@@ -1589,6 +1854,8 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         activePreviewHost = nil
         activeContextBubbleID = hit.id
         activeContextBubbleRect = hit.rectInWebView
+        activeContextBubbleIsUser = hit.isUser
+        activeContextBubbleSpinePos = hit.spinePos
         activeContextChipRect = hit.chipRectInWebView
         activeContextPreviewRect = nil
         activeContextPreviewPath = nil
@@ -1667,8 +1934,43 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         }
     }
 
-    private static func contextPreviewPath(bubbleRect: CGRect, chipRect: CGRect?) -> UIBezierPath {
-        let bubblePath = UIBezierPath(roundedRect: bubbleRect, cornerRadius: 18)
+    private static func bubbleBezierPath(in rect: CGRect, isUser: Bool, spinePos: String) -> UIBezierPath {
+        let outer: CGFloat = 21
+        let spine: CGFloat = 6
+        let singleAnchor: CGFloat = 7
+        let (tl, tr, br, bl): (CGFloat, CGFloat, CGFloat, CGFloat) = if isUser {
+            switch spinePos {
+            case "first": (outer, outer, spine, outer)
+            case "middle": (outer, spine, spine, outer)
+            case "last": (outer, spine, outer, outer)
+            default: (outer, outer, singleAnchor, outer)
+            }
+        } else {
+            switch spinePos {
+            case "first": (outer, outer, outer, spine)
+            case "middle": (spine, outer, outer, spine)
+            case "last": (spine, outer, outer, outer)
+            default: (outer, outer, outer, singleAnchor)
+            }
+        }
+        let maxR = min(rect.width, rect.height) / 2
+        let rTL = min(tl, maxR), rTR = min(tr, maxR), rBR = min(br, maxR), rBL = min(bl, maxR)
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: rect.minX + rTL, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - rTR, y: rect.minY))
+        path.addArc(withCenter: CGPoint(x: rect.maxX - rTR, y: rect.minY + rTR), radius: rTR, startAngle: -.pi / 2, endAngle: 0, clockwise: true)
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - rBR))
+        path.addArc(withCenter: CGPoint(x: rect.maxX - rBR, y: rect.maxY - rBR), radius: rBR, startAngle: 0, endAngle: .pi / 2, clockwise: true)
+        path.addLine(to: CGPoint(x: rect.minX + rBL, y: rect.maxY))
+        path.addArc(withCenter: CGPoint(x: rect.minX + rBL, y: rect.maxY - rBL), radius: rBL, startAngle: .pi / 2, endAngle: .pi, clockwise: true)
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + rTL))
+        path.addArc(withCenter: CGPoint(x: rect.minX + rTL, y: rect.minY + rTL), radius: rTL, startAngle: .pi, endAngle: -.pi / 2, clockwise: true)
+        path.close()
+        return path
+    }
+
+    private static func contextPreviewPath(bubbleRect: CGRect, chipRect: CGRect?, isUser: Bool, spinePos: String) -> UIBezierPath {
+        let bubblePath = bubbleBezierPath(in: bubbleRect, isUser: isUser, spinePos: spinePos)
         guard let chipRect, !chipRect.isNull, chipRect.width >= 4, chipRect.height >= 4 else {
             return bubblePath
         }
@@ -1721,9 +2023,18 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
         if let chipVisible {
             let bubbleLocal = bubbleVisible.offsetBy(dx: -unionRect.minX, dy: -unionRect.minY)
             let chipLocal = chipVisible.offsetBy(dx: -unionRect.minX, dy: -unionRect.minY)
-            path = Self.contextPreviewPath(bubbleRect: bubbleLocal, chipRect: chipLocal)
+            path = Self.contextPreviewPath(
+                bubbleRect: bubbleLocal,
+                chipRect: chipLocal,
+                isUser: activeContextBubbleIsUser,
+                spinePos: activeContextBubbleSpinePos
+            )
         } else {
-            path = UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+            path = Self.bubbleBezierPath(
+                in: host.bounds,
+                isUser: activeContextBubbleIsUser,
+                spinePos: activeContextBubbleSpinePos
+            )
         }
         activeContextPreviewPath = path
         parameters.visiblePath = path
@@ -1742,7 +2053,11 @@ extension ChatWebCoordinator: UIContextMenuInteractionDelegate {
               host.superview != nil else { return nil }
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
-        let path = activeContextPreviewPath ?? UIBezierPath(roundedRect: host.bounds, cornerRadius: 18)
+        let path = activeContextPreviewPath ?? Self.bubbleBezierPath(
+            in: host.bounds,
+            isUser: activeContextBubbleIsUser,
+            spinePos: activeContextBubbleSpinePos
+        )
         parameters.visiblePath = path
         parameters.shadowPath = path
         let targetCenter = activeContextPreviewRect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? host.center
