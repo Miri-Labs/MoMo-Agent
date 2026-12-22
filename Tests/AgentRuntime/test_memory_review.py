@@ -633,6 +633,51 @@ class MemoryReviewTests(unittest.TestCase):
             {"google": {"thought_signature": "VGhvdWdodFNpZw=="}},
         )
 
+    def test_anthropic_memory_review_sends_adaptive_effort_and_headroom_for_mandatory_adaptive_models(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from superagent_gateway import SuperAgentGateway
+
+        gateway = SuperAgentGateway.__new__(SuperAgentGateway)
+        gateway.data = self.data
+        adaptive_llm = {
+            "dsh_provider": "momo-custom",
+            "model_id": "MiniMax-M3.1-Flash",
+            "base_url": "https://api.minimaxi.com/anthropic",
+            "wire_api": "anthropic-messages",
+            "default_max_tokens": 65_536,
+            "force_adaptive_thinking": True,
+            "reasoning_efforts": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            "default_reasoning": "medium",
+            "low_reasoning_effort": "low",
+            "env": {"MOMO_LLM_API_KEY": "k"},
+        }
+        seen_kwargs = []
+        fake_resp = SimpleNamespace(
+            content=[
+                SimpleNamespace(type="thinking", thinking="quick check"),
+                SimpleNamespace(type="text", text=json.dumps({"memory_review": {"outcome": "no_change", "reason": "ok"}})),
+            ],
+            usage=SimpleNamespace(input_tokens=10, output_tokens=20, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+        )
+        fake_client = Mock()
+        fake_client.__enter__ = Mock(return_value=fake_client)
+        fake_client.__exit__ = Mock(return_value=False)
+
+        def fake_create(_client, kwargs):
+            seen_kwargs.append(kwargs)
+            return fake_resp
+
+        with patch("superagent_gateway.resolve_superagent_llm", return_value=adaptive_llm), \
+             patch("anthropic_transport.build_anthropic_client", return_value=fake_client), \
+             patch("anthropic_transport.create_anthropic_message", side_effect=fake_create):
+            result = gateway._call_configured_llm_memory_review("momo-review-adaptive", "review")
+        self.assertEqual(json.loads(result)["memory_review"]["outcome"], "no_change")
+        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(seen_kwargs[0]["thinking"], {"type": "adaptive"})
+        self.assertEqual(seen_kwargs[0]["output_config"], {"effort": "low"})
+        self.assertEqual(seen_kwargs[0]["max_tokens"], 12_288)
+
     def test_batch_rollback_retains_original_evidence_and_cursor(self):
         import daily_review
         self.message(1, "fixture")

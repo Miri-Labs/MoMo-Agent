@@ -870,14 +870,35 @@ def _max_output_tokens(requested: int | None, model: str) -> int:
     return _OUTPUT_LIMITS[best] if best else 128_000
 
 
-def _thinking_kwargs(reasoning_config: dict[str, Any], model: str) -> dict[str, Any]:
+def _thinking_kwargs(
+    reasoning_config: dict[str, Any],
+    model: str,
+    *,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    if reasoning_config.get("adaptive") is True:
+        out: dict[str, Any] = {"thinking": {"type": "adaptive"}}
+        effort = str(reasoning_config.get("effort") or "").strip().lower()
+        if effort:
+            out["output_config"] = {"effort": effort}
+        return out
     m = model.lower()
     if reasoning_config.get("enabled") is False:
         if any(s in m for s in _BETWEEN_TOOLS_OFF_CLAUDE):
             return {"thinking": {"type": "between_tools"}}
-        is_adaptive_claude = "claude" in m and not any(s in m for s in _LEGACY_MANUAL_THINKING_CLAUDE)
-        is_mandatory = any(s in m for s in _MANDATORY_THINKING_CLAUDE)
-        return {"thinking": {"type": "disabled"}} if (is_adaptive_claude and not is_mandatory) else {}
+        if "claude" in m:
+            is_adaptive_claude = not any(s in m for s in _LEGACY_MANUAL_THINKING_CLAUDE)
+            is_mandatory = any(s in m for s in _MANDATORY_THINKING_CLAUDE)
+            return {"thinking": {"type": "disabled"}} if (is_adaptive_claude and not is_mandatory) else {}
+        from model_catalog import mandatory_adaptive_anthropic_effort
+
+        lowest_effort = mandatory_adaptive_anthropic_effort(model, base_url=base_url or "")
+        if lowest_effort:
+            return {
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": lowest_effort},
+            }
+        return {}
     return {}
 
 
@@ -930,7 +951,7 @@ def build_anthropic_kwargs(
                 "name": _wire_tool_name(tool_choice) if effective_oauth else tool_choice,
             }
     if isinstance(reasoning_config, dict):
-        kwargs.update(_thinking_kwargs(reasoning_config, normalized_model))
+        kwargs.update(_thinking_kwargs(reasoning_config, normalized_model, base_url=base_url))
     return kwargs
 
 

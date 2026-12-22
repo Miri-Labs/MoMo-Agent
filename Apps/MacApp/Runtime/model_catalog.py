@@ -110,7 +110,21 @@ SUPPORTED_THINKING_BUDGET_FIELDS = frozenset({
 })
 SUPPORTED_CACHE_CONTROL_FORMATS = frozenset({"anthropic"})
 
+THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+_BASE_THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high"})
+_DEFAULT_ADAPTIVE_EFFORT_PREFERENCE: tuple[str, ...] = ("medium", "low", "high")
+_LOWEST_ADAPTIVE_EFFORT_PREFERENCE: tuple[str, ...] = ("low", "minimal", "medium", "high")
+_ADAPTIVE_THINKING_MIN_REQUEST_TOKENS = 1_024
+_ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS = 4_096
+
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_AGGREGATOR_CATALOGS = frozenset({
+    "openrouter",
+    "vercel-ai-gateway",
+    "opencode",
+    "opencode-go",
+    "cloudflare-ai-gateway",
+})
 
 
 @dataclass(frozen=True)
@@ -122,6 +136,8 @@ class ModelSpec:
     max_tokens: int | None = None
     api: str | None = None
     compat: dict[str, Any] = field(default_factory=dict)
+    reasoning: bool = False
+    thinking_level_map: dict[str, str | None] | None = None
     host_matched: bool = False
     source: str = "builtin"
 
@@ -137,6 +153,11 @@ class ResolvedCustomProfile:
     compat: dict[str, Any]
     stream_idle_timeout_ms: int
     catalog_source: str
+    reasoning_efforts: dict[str, str | None] | None = None
+    default_reasoning: str | None = None
+    eval_reasoning_effort: str | None = None
+    low_reasoning_effort: str | None = None
+    force_adaptive_thinking: bool = False
 
 
 # Curated fallback specs for major model families when `pi-ai` provider JSONs are
@@ -180,6 +201,25 @@ _BUILTIN_FAMILY_SPECS: tuple[tuple[re.Pattern[str], int, int], ...] = (
     (re.compile(r"^gemini-(?:2\.5|3|4)(?:$|[.-])"), 1_048_576, 65_536),
     # xAI Grok
     (re.compile(r"^grok-(?:3|4)(?:$|[.-])"), 256_000, 65_536),
+)
+
+_MINIMAX_ADAPTIVE_THINKING_MAP: dict[str, str | None] = {
+    "off": None,
+    "minimal": None,
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+}
+
+# Offline/fallback mandatory adaptive thinking specs for Anthropic-messages models
+# that reject `thinking: {"type": "disabled"}` and default to server-side `max`
+# effort whenever `output_config.effort` is omitted. Only applies when `wire_api`
+# is `anthropic-messages` (never alters explicit `openai-completions` opt-outs).
+_BUILTIN_ANTHROPIC_ADAPTIVE_SPECS: tuple[tuple[re.Pattern[str], dict[str, str | None]], ...] = (
+    (re.compile(r"^minimax-m3\.1(?:$|[.-])"), _MINIMAX_ADAPTIVE_THINKING_MAP),
+    (re.compile(r"^minimax-m4(?:\.\d+)?(?:$|[.-])"), _MINIMAX_ADAPTIVE_THINKING_MAP),
 )
 
 
@@ -343,11 +383,73 @@ def _is_local_ollama_tag(model_id: str, host: str) -> bool:
     return False
 
 
+def _parse_thinking_level_map(raw: object) -> dict[str, str | None] | None:
+    """Parse a `pi-ai` `thinkingLevelMap` dict into normalized `{level: wire_or_none}`."""
+    if not isinstance(raw, dict):
+        return None
+    parsed: dict[str, str | None] = {}
+    for key, val in raw.items():
+        level = str(key or "").strip().lower()
+        if level not in THINKING_LEVELS:
+            continue
+        if val is None:
+            parsed[level] = None
+        elif isinstance(val, str) and val.strip():
+            parsed[level] = val.strip()
+    return parsed or None
+
+
+def build_dsh_reasoning_efforts(
+    reasoning: bool,
+    thinking_level_map: dict[str, str | None] | None,
+) -> dict[str, str | None] | None:
+    """Convert `pi-ai` `reasoning` + `thinkingLevelMap` into `dsh-llm-pi-ai` `reasoningEfforts`.
+
+    Matches `@deepseek-ai/dsh-llm-pi-ai`'s `resolveModelReasoning` contract:
+    - Omitted levels are pinned to `null` (unsupported) in DSH's materialized `thinkingLevelMap`.
+    - Only `"off"` may map to `None` (supported, send nothing).
+    - Every other supported level must map to a non-empty wire string.
+    - At least one non-`"off"` level must be present.
+    """
+    if not reasoning:
+        return None
+    tlm = thinking_level_map if isinstance(thinking_level_map, dict) else {}
+    efforts: dict[str, str | None] = {}
+    for level in THINKING_LEVELS:
+        if level in tlm:
+            wire = tlm[level]
+            if wire is None:
+                continue
+            if isinstance(wire, str) and wire.strip():
+                efforts[level] = wire.strip()
+        elif level == "off":
+            efforts["off"] = None
+        elif level in _BASE_THINKING_LEVELS:
+            efforts[level] = level
+    if not any(level != "off" for level in efforts):
+        return None
+    return efforts
+
+
+def _is_mandatory_adaptive_spec(
+    api: str | None,
+    compat: dict[str, Any],
+    reasoning: bool,
+    thinking_level_map: dict[str, str | None] | None,
+) -> bool:
+    if api != "anthropic-messages" or compat.get("forceAdaptiveThinking") is not True:
+        return False
+    efforts = build_dsh_reasoning_efforts(reasoning, thinking_level_map)
+    return bool(efforts and "off" not in efforts)
+
+
 @lru_cache(maxsize=8)
 def _load_pi_ai_catalog_index(
     catalog_dir_str: str,
 ) -> tuple[
     dict[tuple[str, str, str], ModelSpec],
+    dict[tuple[str, str], ModelSpec],
+    dict[tuple[str, str], ModelSpec],
     dict[tuple[str, str], ModelSpec],
     dict[str, ModelSpec],
     dict[str, ModelSpec],
@@ -355,12 +457,14 @@ def _load_pi_ai_catalog_index(
     """Load and index `@earendil-works/pi-ai/dist/providers/data/*.json` once per directory."""
     by_host_api_id: dict[tuple[str, str, str], ModelSpec] = {}
     by_host_id: dict[tuple[str, str], ModelSpec] = {}
+    by_api_id: dict[tuple[str, str], ModelSpec] = {}
+    by_api_slug: dict[tuple[str, str], ModelSpec] = {}
     by_exact_id: dict[str, ModelSpec] = {}
     by_slug: dict[str, ModelSpec] = {}
 
     catalog_dir = Path(catalog_dir_str)
     if not catalog_dir.is_dir():
-        return by_host_api_id, by_host_id, by_exact_id, by_slug
+        return by_host_api_id, by_host_id, by_api_id, by_api_slug, by_exact_id, by_slug
 
     for json_path in sorted(catalog_dir.glob("*.json")):
         try:
@@ -369,6 +473,7 @@ def _load_pi_ai_catalog_index(
             continue
         if not isinstance(doc, dict):
             continue
+        is_aggregator = json_path.stem in _AGGREGATOR_CATALOGS
         for api_name, bucket in doc.items():
             if api_name not in SUPPORTED_WIRE_APIS or not isinstance(bucket, dict):
                 continue
@@ -385,6 +490,8 @@ def _load_pi_ai_catalog_index(
                 if not isinstance(max_tok, int) or isinstance(max_tok, bool) or max_tok <= 0:
                     max_tok = None
                 raw_compat = entry.get("compat") if isinstance(entry.get("compat"), dict) else {}
+                raw_reasoning = bool(entry.get("reasoning") is True)
+                parsed_tlm = _parse_thinking_level_map(entry.get("thinkingLevelMap"))
                 host = (urlsplit(str(entry.get("baseUrl") or "")).hostname or "").lower()
                 id_lower = raw_id.lower()
                 slug = _normalize_model_slug(raw_id)
@@ -395,31 +502,42 @@ def _load_pi_ai_catalog_index(
                     max_tokens=max_tok,
                     api=api_name,
                     compat=dict(raw_compat),
+                    reasoning=raw_reasoning,
+                    thinking_level_map=dict(parsed_tlm) if parsed_tlm is not None else None,
                     host_matched=True,
                     source="pi-ai-host",
+                )
+                generic_mandatory_adaptive = (
+                    not is_aggregator
+                    and _is_mandatory_adaptive_spec(api_name, raw_compat, raw_reasoning, parsed_tlm)
                 )
                 generic_spec = ModelSpec(
                     model_id=raw_id,
                     context_window=ctx,
                     max_tokens=max_tok,
                     api=api_name,
-                    compat={},
+                    compat={"forceAdaptiveThinking": True} if generic_mandatory_adaptive else {},
+                    reasoning=raw_reasoning if generic_mandatory_adaptive else False,
+                    thinking_level_map=dict(parsed_tlm) if (generic_mandatory_adaptive and parsed_tlm is not None) else None,
                     host_matched=False,
                     source="pi-ai-model",
                 )
                 if host:
                     by_host_api_id.setdefault((host, api_name, id_lower), host_spec)
                     by_host_id.setdefault((host, id_lower), host_spec)
-                # Prefer direct-vendor entries for cross-catalog slug lookups; keep aggregator
-                # entries (OpenRouter/Vercel/OpenCode) scoped to exact IDs or their own host so
-                # aggregator-specific context windows never override direct vendor endpoints.
-                is_aggregator = json_path.stem in ("openrouter", "vercel-ai-gateway", "opencode")
+                # Prefer direct-vendor entries for cross-catalog lookups; keep aggregator
+                # entries scoped to exact IDs or their own host so aggregator-specific
+                # context windows or protocol wrappers never override direct vendors.
+                if (api_name, id_lower) not in by_api_id or not is_aggregator:
+                    by_api_id[(api_name, id_lower)] = generic_spec
+                if slug and not is_aggregator and (api_name, slug) not in by_api_slug:
+                    by_api_slug[(api_name, slug)] = generic_spec
                 if id_lower not in by_exact_id or not is_aggregator:
                     by_exact_id[id_lower] = generic_spec
                 if slug and not is_aggregator and slug not in by_slug:
                     by_slug[slug] = generic_spec
 
-    return by_host_api_id, by_host_id, by_exact_id, by_slug
+    return by_host_api_id, by_host_id, by_api_id, by_api_slug, by_exact_id, by_slug
 
 
 def lookup_model_spec(
@@ -429,7 +547,7 @@ def lookup_model_spec(
     wire_api: str = "",
     catalog_dirs: Sequence[Path] = (),
 ) -> ModelSpec | None:
-    """Resolve model metadata via host+api match, host match, cross-catalog ID, then family fallback."""
+    """Resolve model metadata via host+api match, host match, cross-catalog api/ID, then family fallback."""
     clean_id = str(model_id or "").strip()
     if not clean_id:
         return None
@@ -443,7 +561,9 @@ def lookup_model_spec(
     for catalog_dir in catalog_dirs:
         if not catalog_dir:
             continue
-        by_host_api_id, by_host_id, by_exact_id, by_slug = _load_pi_ai_catalog_index(str(Path(catalog_dir)))
+        by_host_api_id, by_host_id, by_api_id, by_api_slug, by_exact_id, by_slug = _load_pi_ai_catalog_index(
+            str(Path(catalog_dir))
+        )
         if host and wire_api:
             found = by_host_api_id.get((host, wire_api, id_lower))
             if found is not None:
@@ -452,6 +572,14 @@ def lookup_model_spec(
             found = by_host_id.get((host, id_lower))
             if found is not None:
                 return found
+        if wire_api:
+            found = by_api_id.get((wire_api, id_lower))
+            if found is not None:
+                return found
+            if slug:
+                found = by_api_slug.get((wire_api, slug))
+                if found is not None:
+                    return found
         found = by_exact_id.get(id_lower)
         if found is not None:
             return found
@@ -464,12 +592,26 @@ def lookup_model_spec(
     if slug:
         for pattern, ctx_window, max_tokens in _BUILTIN_FAMILY_SPECS:
             if pattern.match(slug):
+                builtin_api: str | None = None
+                builtin_compat: dict[str, Any] = {}
+                builtin_reasoning = False
+                builtin_tlm: dict[str, str | None] | None = None
+                if wire_api == "anthropic-messages":
+                    for adaptive_pat, adaptive_map in _BUILTIN_ANTHROPIC_ADAPTIVE_SPECS:
+                        if adaptive_pat.match(slug):
+                            builtin_api = "anthropic-messages"
+                            builtin_compat = {"forceAdaptiveThinking": True}
+                            builtin_reasoning = True
+                            builtin_tlm = dict(adaptive_map)
+                            break
                 return ModelSpec(
                     model_id=clean_id,
                     context_window=ctx_window,
                     max_tokens=max_tokens,
-                    api=None,
-                    compat={},
+                    api=builtin_api,
+                    compat=builtin_compat,
+                    reasoning=builtin_reasoning,
+                    thinking_level_map=builtin_tlm,
                     host_matched=False,
                     source="builtin",
                 )
@@ -536,17 +678,66 @@ def resolve_custom_model_profile(
     )
 
     compat: dict[str, Any] = {}
+    spec_matches_api = spec is not None and spec.api == wire_api
+    raw_efforts = (
+        build_dsh_reasoning_efforts(spec.reasoning, spec.thinking_level_map)
+        if spec_matches_api and spec is not None
+        else None
+    )
     if (
-        spec is not None
-        and spec.host_matched
-        and spec.api == wire_api
+        spec_matches_api
+        and spec is not None
         and spec.compat
         and not (host == "api.openai.com" and wire_api == "openai-responses")
     ):
-        compat.update(filter_offered_compat(wire_api, spec.compat))
+        if spec.host_matched:
+            compat.update(filter_offered_compat(wire_api, spec.compat))
+        elif (
+            wire_api == "anthropic-messages"
+            and spec.compat.get("forceAdaptiveThinking") is True
+            and raw_efforts is not None
+            and "off" not in raw_efforts
+        ):
+            compat["forceAdaptiveThinking"] = True
     if wire_api == "openai-completions" and host != "api.openai.com":
         # Always omit OpenAI-only `store: false` on third-party endpoints that reject unknown fields.
         compat["supportsStore"] = False
+
+    mandatory_adaptive = bool(
+        wire_api == "anthropic-messages"
+        and compat.get("forceAdaptiveThinking") is True
+        and raw_efforts is not None
+        and "off" not in raw_efforts
+    )
+    requested_effort = (
+        str(model_cfg.get("reasoning_effort") or "").strip().lower()
+        if isinstance(model_cfg, dict)
+        else ""
+    )
+    reasoning_efforts: dict[str, str | None] | None = None
+    default_reasoning: str | None = None
+    eval_reasoning_effort: str | None = None
+    low_reasoning_effort: str | None = None
+
+    if raw_efforts:
+        lowest_supported = next(
+            (lvl for lvl in _LOWEST_ADAPTIVE_EFFORT_PREFERENCE if lvl in raw_efforts),
+            next(lvl for lvl in THINKING_LEVELS if lvl != "off" and lvl in raw_efforts),
+        )
+        if requested_effort and requested_effort in raw_efforts:
+            reasoning_efforts = raw_efforts
+            default_reasoning = requested_effort
+            low_reasoning_effort = lowest_supported
+            # Honor an explicit user `model.reasoning_effort` across all roles without downgrading eval.
+            eval_reasoning_effort = None
+        elif mandatory_adaptive:
+            reasoning_efforts = raw_efforts
+            default_reasoning = next(
+                (lvl for lvl in _DEFAULT_ADAPTIVE_EFFORT_PREFERENCE if lvl in raw_efforts),
+                lowest_supported,
+            )
+            low_reasoning_effort = lowest_supported
+            eval_reasoning_effort = lowest_supported
 
     default_max_tokens = spec.max_tokens if spec is not None else None
     if default_max_tokens is not None:
@@ -563,4 +754,98 @@ def resolve_custom_model_profile(
         compat=compat,
         stream_idle_timeout_ms=DEFAULT_CUSTOM_STREAM_IDLE_TIMEOUT_MS,
         catalog_source=catalog_source,
+        reasoning_efforts=reasoning_efforts,
+        default_reasoning=default_reasoning,
+        eval_reasoning_effort=eval_reasoning_effort,
+        low_reasoning_effort=low_reasoning_effort,
+        force_adaptive_thinking=mandatory_adaptive,
     )
+
+
+def resolve_anthropic_oneshot_reasoning_config(
+    llm: dict[str, Any] | None,
+    *,
+    requested_effort: str | None = None,
+) -> dict[str, Any]:
+    """Return `reasoning_config` for direct-HTTP Anthropic Messages calls.
+
+    For models with mandatory adaptive thinking (where `thinking: {"type": "disabled"}`
+    is rejected and omitting `output_config.effort` defaults to server-side `max`),
+    returns `{"adaptive": True, "effort": <wire_effort>}` honoring `requested_effort`
+    when supported and otherwise selecting the model's lowest supported effort.
+    For all other models, preserves `{"enabled": False}`.
+    """
+    if not isinstance(llm, dict) or llm.get("force_adaptive_thinking") is not True:
+        return {"enabled": False}
+    efforts = llm.get("reasoning_efforts")
+    efforts_map = efforts if isinstance(efforts, dict) else {}
+    req = str(requested_effort or "").strip().lower()
+    chosen: str | None = None
+    if req and req != "off" and isinstance(efforts_map.get(req), str) and efforts_map[req]:
+        chosen = efforts_map[req]
+    else:
+        for fallback in (llm.get("low_reasoning_effort"), llm.get("default_reasoning"), "low"):
+            key = str(fallback or "").strip().lower()
+            if not key or key == "off":
+                continue
+            wire = efforts_map.get(key)
+            if isinstance(wire, str) and wire:
+                chosen = wire
+                break
+            if not efforts_map:
+                chosen = key
+                break
+    if not chosen:
+        return {"enabled": False}
+    return {"adaptive": True, "effort": chosen}
+
+
+def mandatory_adaptive_anthropic_effort(
+    model_id: str,
+    *,
+    base_url: str = "",
+    catalog_dirs: Sequence[Path] = (),
+) -> str | None:
+    """Return lowest supported effort for non-Claude mandatory adaptive Anthropic models, else None."""
+    clean_id = str(model_id or "").strip()
+    if not clean_id or "claude" in clean_id.lower():
+        return None
+    spec = lookup_model_spec(
+        clean_id,
+        base_url=base_url,
+        wire_api="anthropic-messages",
+        catalog_dirs=catalog_dirs,
+    )
+    if spec is None or spec.api != "anthropic-messages" or spec.compat.get("forceAdaptiveThinking") is not True:
+        return None
+    efforts = build_dsh_reasoning_efforts(spec.reasoning, spec.thinking_level_map)
+    if not efforts or "off" in efforts:
+        return None
+    for level in _LOWEST_ADAPTIVE_EFFORT_PREFERENCE:
+        wire = efforts.get(level)
+        if isinstance(wire, str) and wire:
+            return wire
+    for level in THINKING_LEVELS:
+        if level != "off":
+            wire = efforts.get(level)
+            if isinstance(wire, str) and wire:
+                return wire
+    return None
+
+
+def adaptive_anthropic_max_tokens(
+    requested: int,
+    reasoning_config: dict[str, Any] | None,
+    *,
+    max_cap: int | None = None,
+) -> int:
+    """Add bounded thinking headroom when mandatory adaptive thinking shares `max_tokens` with text."""
+    base = max(1, int(requested))
+    if not isinstance(reasoning_config, dict) or reasoning_config.get("adaptive") is not True:
+        return base
+    if base < _ADAPTIVE_THINKING_MIN_REQUEST_TOKENS:
+        return base
+    expanded = base + min(base, _ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS)
+    if isinstance(max_cap, int) and not isinstance(max_cap, bool) and max_cap > 0:
+        return min(expanded, max_cap)
+    return expanded

@@ -854,6 +854,8 @@ def resolve_superagent_llm(data: Path) -> dict:
     model_entry: dict = {"id": model_id, "input": ["text", "image"]}
     if profile.context_window is not None:
         model_entry["contextWindow"] = profile.context_window
+    if profile.reasoning_efforts:
+        model_entry["reasoningEfforts"] = profile.reasoning_efforts
     provider_entry = {
         "api": profile.wire_api,
         "baseURL": profile.dsh_base_url,
@@ -863,6 +865,8 @@ def resolve_superagent_llm(data: Path) -> dict:
     }
     if profile.default_max_tokens is not None:
         provider_entry["defaultMaxTokens"] = profile.default_max_tokens
+    if profile.default_reasoning:
+        provider_entry["reasoning"] = profile.default_reasoning
     if profile.compat:
         provider_entry["compat"] = profile.compat
     effective_base_url = profile.dsh_base_url if profile.wire_api == "anthropic-messages" else base_url
@@ -872,7 +876,13 @@ def resolve_superagent_llm(data: Path) -> dict:
         "base_url": effective_base_url,
         "wire_api": profile.wire_api,
         "context_window": profile.context_window,
+        "default_max_tokens": profile.default_max_tokens,
         "catalog_source": profile.catalog_source,
+        "force_adaptive_thinking": profile.force_adaptive_thinking,
+        "reasoning_efforts": profile.reasoning_efforts,
+        "default_reasoning": profile.default_reasoning,
+        "eval_reasoning_effort": profile.eval_reasoning_effort,
+        "low_reasoning_effort": profile.low_reasoning_effort,
         "env": {"MOMO_LLM_API_KEY": api_key},
         "providers_config": {"momo-custom": provider_entry},
     }
@@ -988,6 +998,8 @@ def prepare_dsh_instance(
         "wire_api": llm.get("wire_api"),
         "context_window": llm.get("context_window"),
         "catalog_source": llm.get("catalog_source"),
+        "default_reasoning": llm.get("default_reasoning"),
+        "eval_reasoning_effort": llm.get("eval_reasoning_effort"),
     }
 
 
@@ -1059,6 +1071,7 @@ def seed_superagent_orchestrator(
     proactive_mode: str,
     dsh_provider: str | None = None,
     model_id: str | None = None,
+    eval_reasoning_effort: str | None = None,
 ) -> dict:
     """Configure dsh-superagent settings & Personal Agent prompts idempotently over loopback."""
     # 1. Enable and point momo source at SuperAgentGateway loopback bridge (waiting briefly if plugin is still activating).
@@ -1138,8 +1151,17 @@ def seed_superagent_orchestrator(
         seed_meta["rules_sha256"] = rules_digest
 
     # 3. Sync proactive eval mode (auto | observe | off), role models, and executor directory.
-    desired_role_model = (
+    desired_exec_model = (
         {"provider": dsh_provider, "model": model_id}
+        if dsh_provider and model_id
+        else None
+    )
+    desired_eval_model = (
+        {
+            "provider": dsh_provider,
+            "model": model_id,
+            **({"reasoningEffort": eval_reasoning_effort} if eval_reasoning_effort else {}),
+        }
         if dsh_provider and model_id
         else None
     )
@@ -1153,8 +1175,8 @@ def seed_superagent_orchestrator(
     if eval_val.get("timeoutSeconds", 120) < 180:
         eval_val["timeoutSeconds"] = max(int(eval_val.get("timeoutSeconds", 120)), 180)
         eval_dirty = True
-    if desired_role_model and eval_val.get("model") != desired_role_model:
-        eval_val["model"] = desired_role_model
+    if desired_eval_model and eval_val.get("model") != desired_eval_model:
+        eval_val["model"] = desired_eval_model
         eval_dirty = True
     if eval_dirty:
         dsh_api_request(
@@ -1171,8 +1193,8 @@ def seed_superagent_orchestrator(
     if exec_val.get("directory") != str(work_dir):
         exec_val["directory"] = str(work_dir)
         exec_dirty = True
-    if desired_role_model and exec_val.get("model") != desired_role_model:
-        exec_val["model"] = desired_role_model
+    if desired_exec_model and exec_val.get("model") != desired_exec_model:
+        exec_val["model"] = desired_exec_model
         exec_dirty = True
     if exec_val.get("maxWorkers") == 1:
         exec_val["maxWorkers"] = 3

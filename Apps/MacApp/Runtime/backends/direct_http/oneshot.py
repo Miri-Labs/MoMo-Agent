@@ -195,7 +195,11 @@ def _execute_direct_http_oneshot(
 
     if provider == "anthropic" or wire_api == "anthropic-messages":
         from anthropic_transport import build_anthropic_client, build_anthropic_kwargs, is_oauth_token
-        from model_catalog import normalize_anthropic_base_url
+        from model_catalog import (
+            adaptive_anthropic_max_tokens,
+            normalize_anthropic_base_url,
+            resolve_anthropic_oneshot_reasoning_config,
+        )
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
         anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
@@ -203,12 +207,21 @@ def _execute_direct_http_oneshot(
         if request.system_prompt:
             messages.append({"role": "system", "content": request.system_prompt})
         messages.append({"role": "user", "content": request.prompt})
+        reasoning_config = resolve_anthropic_oneshot_reasoning_config(
+            llm,
+            requested_effort=request.reasoning_effort,
+        )
+        effective_max_tokens = adaptive_anthropic_max_tokens(
+            int(request.max_tokens or 4096),
+            reasoning_config,
+            max_cap=llm.get("default_max_tokens"),
+        )
         kwargs = build_anthropic_kwargs(
             model=model_id,
             messages=messages,
             tools=None,
-            max_tokens=int(request.max_tokens or 4096),
-            reasoning_config={"enabled": False},
+            max_tokens=effective_max_tokens,
+            reasoning_config=reasoning_config,
             is_oauth=is_oauth_token(token),
             base_url=anthropic_base,
         )
@@ -394,11 +407,21 @@ def run_direct_http_curator_loop(
             create_anthropic_message,
             is_oauth_token,
         )
-        from model_catalog import normalize_anthropic_base_url
+        from model_catalog import (
+            adaptive_anthropic_max_tokens,
+            normalize_anthropic_base_url,
+            resolve_anthropic_oneshot_reasoning_config,
+        )
 
         token = llm["env"].get("ANTHROPIC_OAUTH_TOKEN") or llm["env"]["MOMO_LLM_API_KEY"]
         anthropic_base = normalize_anthropic_base_url(str(llm.get("base_url") or "")) or llm["base_url"]
         is_oauth = is_oauth_token(token)
+        reasoning_config = resolve_anthropic_oneshot_reasoning_config(llm)
+        effective_max_tokens = adaptive_anthropic_max_tokens(
+            4096,
+            reasoning_config,
+            max_cap=llm.get("default_max_tokens"),
+        )
         with background_provider_request(data, scope), build_anthropic_client(token, anthropic_base, timeout=90) as client:
             for round_idx in range(max_rounds):
                 check_stop()
@@ -407,8 +430,8 @@ def run_direct_http_curator_loop(
                     model=model_id,
                     messages=messages,
                     tools=tools_for_turn,
-                    max_tokens=4096,
-                    reasoning_config={"enabled": False},
+                    max_tokens=effective_max_tokens,
+                    reasoning_config=reasoning_config,
                     is_oauth=is_oauth,
                     base_url=anthropic_base,
                 )

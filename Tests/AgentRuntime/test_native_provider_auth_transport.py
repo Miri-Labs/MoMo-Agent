@@ -513,6 +513,42 @@ class AnthropicTransportTests(unittest.TestCase):
         )
         self.assertNotIn("thinking", fable)
 
+        # Mandatory adaptive non-Claude models (e.g. MiniMax-M3.1-Flash / MiniMax-M4) must send
+        # explicit adaptive thinking + bounded effort instead of omitting output_config (server default `max`).
+        m31 = at.build_anthropic_kwargs(
+            model="MiniMax-M3.1-Flash",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=None,
+            max_tokens=2048,
+            reasoning_config={"enabled": False},
+            base_url="https://api.minimaxi.com/anthropic",
+        )
+        self.assertEqual(m31["thinking"], {"type": "adaptive"})
+        self.assertEqual(m31["output_config"], {"effort": "low"})
+
+        m4_med = at.build_anthropic_kwargs(
+            model="MiniMax-M4",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=None,
+            max_tokens=4096,
+            reasoning_config={"adaptive": True, "effort": "medium"},
+            base_url="https://api.minimaxi.com/anthropic",
+        )
+        self.assertEqual(m4_med["thinking"], {"type": "adaptive"})
+        self.assertEqual(m4_med["output_config"], {"effort": "medium"})
+
+        # Non-adaptive third-party models (e.g. MiniMax-M2.5) stay untouched when thinking is disabled.
+        m25 = at.build_anthropic_kwargs(
+            model="MiniMax-M2.5",
+            messages=[{"role": "user", "content": "Hi"}],
+            tools=None,
+            max_tokens=256,
+            reasoning_config={"enabled": False},
+            base_url="https://api.minimaxi.com/anthropic",
+        )
+        self.assertNotIn("thinking", m25)
+        self.assertNotIn("output_config", m25)
+
     def test_read_claude_code_credentials_prefers_valid_over_expired(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cred_file = Path(tmp) / ".credentials.json"

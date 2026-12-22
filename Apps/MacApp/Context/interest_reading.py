@@ -3874,6 +3874,15 @@ def generate_today_todos(
     )
     raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt)
     parsed = _parse_json_object(raw)
+    if not isinstance(parsed, dict) or (
+        not isinstance(parsed.get("work"), list) and not isinstance(parsed.get("life"), list)
+    ):
+        log.warning(
+            "today_todos extraction returned empty/invalid JSON (day=%s chars=%d); keeping existing todos",
+            target_day,
+            len(raw or ""),
+        )
+        return store.load_todos(target_day)
 
     flattened: list[dict[str, Any]] = []
     for cat in ("work", "life"):
