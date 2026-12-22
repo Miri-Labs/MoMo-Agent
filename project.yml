@@ -215,6 +215,8 @@ targets:
         product: MoMoRecording
       - package: MoMoAgentKit
         product: MoMoAudioDSP
+      - package: MoMoAgentKit
+        product: MoMoWakeWord
       - package: MoMoAgentAgentClient
         product: MoMoAgentClient
       - package: MoMoAgentWeb

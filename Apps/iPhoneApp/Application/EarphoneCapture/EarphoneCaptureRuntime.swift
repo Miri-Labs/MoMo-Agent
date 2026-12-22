@@ -3,6 +3,7 @@ import Observation
 import MoMoArchive
 import MoMoContracts
 import MoMoRecording
+import MoMoWakeWord
 
 enum EarphoneCaptureStatus: Equatable {
     case off, starting, recording, otherAudioPlaying, headsetUnavailable, interrupted
@@ -47,6 +48,8 @@ final class EarphoneCaptureRuntime {
     /// Debug builds and test installs: `-MoMoDebugLiveAudioWAV YES` writes the live stream to WAV files.
     static let liveAudioWAVDefaultsKey = "MoMoDebugLiveAudioWAV"
     @ObservationIgnored private var liveAudioRecorder: LiveAudioWAVRecorder?
+    /// Runs only when a model package was copied into the data container; no build carries one.
+    @ObservationIgnored private var wakeWord: WakeWordListener?
 
     @ObservationIgnored private let store: RecordingStore
     @ObservationIgnored private let delivery: EarphoneLocalDelivery
@@ -95,6 +98,24 @@ final class EarphoneCaptureRuntime {
         if UserDefaults.standard.bool(forKey: Self.liveAudioWAVDefaultsKey) {
             liveAudioRecorder = LiveAudioWAVRecorder(hub: liveAudio,
                                                      directory: directory.appendingPathComponent("LiveAudioDebug", isDirectory: true))
+        }
+        startWakeWord(in: directory)
+    }
+
+    private func startWakeWord(in directory: URL) {
+        let model = directory.appendingPathComponent("WakeWordModel", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: model.appendingPathComponent("spec.json").path) else { return }
+        wakeWord = WakeWordListener(hub: liveAudio, model: model,
+                                    clips: directory.appendingPathComponent("WakeWordClips", isDirectory: true)) { [log] event in
+            Task { @MainActor in
+                switch event {
+                case .ready: log.record("wakeword.ready")
+                case .candidate(let score, let clip):
+                    log.record(score.wake ? "wakeword.wake" : "wakeword.candidate",
+                               ["stage1": "\(score.stage1)", "stage2": score.stage2.map { "\($0)" } ?? "", "clip": clip ?? ""])
+                case .failed(let error): log.record("wakeword.failed", ["error": "\(error)"])
+                }
+            }
         }
     }
 

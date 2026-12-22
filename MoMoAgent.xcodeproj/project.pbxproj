@@ -110,6 +110,7 @@
 		52041C7792EDC4D6BB559C5B /* BrandPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB83F3633D6835590C4019BA /* BrandPalette.swift */; };
 		52E6026521D09C2603E76A2A /* ChatCameraPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7DE6A46325339D1F904AB64 /* ChatCameraPicker.swift */; };
 		52FF8A2F8B223AFD9D23A4D0 /* RemoteTaskRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24C91D431FD2ECDA02BD7000 /* RemoteTaskRecoveryView.swift */; };
+		4E1C0D7A92B34F6E8A5D1C70 /* MoMoWakeWord in Frameworks */ = {isa = PBXBuildFile; productRef = B7A2F3E45C6D4819A0E1D2C3 /* MoMoWakeWord */; };
 		53F5C4A7E7A2568F87267635 /* MoMoAgentRTC in Frameworks */ = {isa = PBXBuildFile; productRef = B483B927F54A60317D80D67A /* MoMoAgentRTC */; };
 		54B33861BDD61CD0852DDE4E /* ModelQuotaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79F1A26531D461B52602AC31 /* ModelQuotaView.swift */; };
 		56084C4D76C0BFA22109EAF2 /* Web in Resources */ = {isa = PBXBuildFile; fileRef = FA10F6C45D0A8891855D65E6 /* Web */; };
@@ -757,6 +758,7 @@
 				68C179D96930EA5E9BC9A5C3 /* MoMoArchive in Frameworks */,
 				5A1BC6B5EF24A71EDD658328 /* MoMoRecording in Frameworks */,
 				6D9AC1484ABB3F016C6794E2 /* MoMoAudioDSP in Frameworks */,
+				4E1C0D7A92B34F6E8A5D1C70 /* MoMoWakeWord in Frameworks */,
 				81F937C841471B733CEFF3D2 /* MoMoAgentClient in Frameworks */,
 				92D309EF6CF45BAB3E979C56 /* MoMoWeb in Frameworks */,
 				53F5C4A7E7A2568F87267635 /* MoMoAgentRTC in Frameworks */,
@@ -1509,6 +1511,7 @@
 				5244ECFD3E73AC3B2653B845 /* MoMoArchive */,
 				E817ED3F1E096CFB47A4C36D /* MoMoRecording */,
 				9DCC5840253A47EC242246B9 /* MoMoAudioDSP */,
+				B7A2F3E45C6D4819A0E1D2C3 /* MoMoWakeWord */,
 				2E10051AC6C1CF63555010E6 /* MoMoAgentClient */,
 				1B91B02DCF8B9116DC999462 /* MoMoWeb */,
 				B483B927F54A60317D80D67A /* MoMoAgentRTC */,
@@ -3214,6 +3217,10 @@
 		B483B927F54A60317D80D67A /* MoMoAgentRTC */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = MoMoAgentRTC;
+		};
+		B7A2F3E45C6D4819A0E1D2C3 /* MoMoWakeWord */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MoMoWakeWord;
 		};
 		BB0512C74F5869A62ADD69D7 /* MoMoAgentRTC */ = {
 			isa = XCSwiftPackageProductDependency;

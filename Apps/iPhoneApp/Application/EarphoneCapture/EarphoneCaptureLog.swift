@@ -1,7 +1,7 @@
 import Foundation
 
 /// Bounded JSON Lines record of earphone switching, kept beside the ledger for diagnosing routes on
-/// a real device. It holds port types, timings and error codes; no audio, transcript or device name.
+/// a real device. It holds port types, timings, wake word scores and error codes; no audio, transcript or device name.
 @MainActor
 final class EarphoneCaptureLog {
     private static let maximumBytes = 512 * 1024

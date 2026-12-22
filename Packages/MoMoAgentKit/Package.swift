@@ -12,10 +12,13 @@ let package = Package(
         .library(name: "MoMoArchive", targets: ["MoMoArchive"]),
         .library(name: "MoMoSpeech", targets: ["MoMoSpeech"]),
         .library(name: "MoMoAudioDSP", targets: ["MoMoAudioDSP"]),
+        .library(name: "MoMoWakeWord", targets: ["MoMoWakeWord"]),
     ],
     dependencies: [
         .package(path: "../MoMoAgentWeb"),
         .package(path: "../../Vendor/SherpaOnnx"),
+        // The same pin as Vendor/SherpaOnnx.
+        .package(url: "https://github.com/csukuangfj/onnxruntime-libs", exact: "1.28.2"),
     ],
     targets: [
         .systemLibrary(name: "CSQLite", pkgConfig: "sqlite3"),
@@ -25,11 +28,16 @@ let package = Package(
         .target(name: "MoMoArchive", dependencies: ["MoMoContracts", "CSQLite"]),
         .target(name: "MoMoSpeech", dependencies: ["MoMoContracts", .product(name: "MoMoSherpaBridge", package: "SherpaOnnx", condition: .when(platforms: [.iOS, .macOS]))], exclude: ["Analysis/AcousticActivity.swift"], resources: [.process("Resources")]),
         .target(name: "MoMoAudioDSP"),
+        .target(name: "MoMoWakeWord", dependencies: ["MoMoRecording",
+            .product(name: "onnxruntime-ios", package: "onnxruntime-libs", condition: .when(platforms: [.iOS])),
+            .product(name: "onnxruntime-macos", package: "onnxruntime-libs", condition: .when(platforms: [.macOS]))],
+            linkerSettings: [.linkedFramework("CoreML", .when(platforms: [.iOS, .macOS])), .linkedLibrary("c++")]),
         .testTarget(name: "MoMoContractsTests", dependencies: ["MoMoContracts"]),
         .testTarget(name: "MoMoRecordingTests", dependencies: ["MoMoContracts", "MoMoRecording", "MoMoArchive"]),
         .testTarget(name: "MoMoLinkTests", dependencies: ["MoMoContracts", "MoMoLink"]),
         .testTarget(name: "MoMoArchiveTests", dependencies: ["MoMoContracts", "MoMoArchive", "MoMoLink"]),
         .testTarget(name: "MoMoSpeechTests", dependencies: ["MoMoContracts", "MoMoSpeech", "MoMoRecording"]),
         .testTarget(name: "MoMoAudioDSPTests", dependencies: ["MoMoAudioDSP"]),
+        .testTarget(name: "MoMoWakeWordTests", dependencies: ["MoMoWakeWord", "MoMoRecording"]),
     ]
 )
