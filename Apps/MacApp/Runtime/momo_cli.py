@@ -1128,6 +1128,61 @@ def _cmd_weekly_wrapped(data: Path, args: argparse.Namespace) -> dict:
     }
 
 
+def _cmd_horizon_review(data: Path, args: argparse.Namespace) -> dict:
+    import horizon_review
+
+    updates: dict = {}
+    if getattr(args, "enabled", None) is not None:
+        updates["enabled"] = _parse_bool_flag(args.enabled)
+    if getattr(args, "weekday", None) is not None:
+        updates["weekday"] = int(args.weekday)
+    if getattr(args, "hour", None) is not None:
+        updates["hour"] = int(args.hour)
+    if getattr(args, "minute", None) is not None:
+        updates["minute"] = int(args.minute)
+    if getattr(args, "lookback_days", None) is not None and not getattr(args, "matrix", False) and not getattr(args, "run", False):
+        updates["lookback_days"] = int(args.lookback_days)
+
+    if updates:
+        cfg = horizon_review.write_horizon_config(data, updates)
+        return {"ok": True, "updated": True, "config": cfg}
+
+    if getattr(args, "matrix", False):
+        evidence = horizon_review.build_horizon_evidence(
+            data,
+            as_of=getattr(args, "as_of", None),
+            lookback_days=getattr(args, "lookback_days", None),
+        )
+        return {
+            "ok": True,
+            "edition_id": evidence["edition_id"],
+            "as_of": evidence["as_of"],
+            "start_day": evidence["start_day"],
+            "summary": evidence["summary"],
+            "weekly_matrix": evidence["weekly_matrix"],
+        }
+
+    if getattr(args, "run", False):
+        payload: dict = {}
+        if getattr(args, "as_of", None):
+            payload["as_of"] = str(args.as_of).strip()
+        if getattr(args, "lookback_days", None) is not None:
+            payload["lookback_days"] = int(args.lookback_days)
+        return _local_api_request(
+            data,
+            "/momo/v1/horizon-review/run",
+            service="gateway",
+            body=payload,
+            timeout=30.0,
+        )
+
+    return {
+        "ok": True,
+        "config": horizon_review.read_horizon_config(data),
+        "runs": horizon_review.list_archived_runs(data),
+    }
+
+
 def _cmd_status(data: Path, args: argparse.Namespace) -> dict:
     _ = args
     from backends.registry import list_backends, read_configured_model, resolve_backend_name
@@ -1914,6 +1969,16 @@ def _build_parser() -> argparse.ArgumentParser:
     weekly_cmd.add_argument("--hour", type=int, default=None, help="Auto-delivery local hour (0..23)")
     weekly_cmd.add_argument("--minute", type=int, default=None, help="Auto-delivery local minute (0..59)")
 
+    horizon_cmd = sub.add_parser("horizon-review", help="Inspect factual weekly matrix, dispatch, or configure MoMo Horizon Review", allow_abbrev=False)
+    horizon_cmd.add_argument("--matrix", action="store_true", help="Read-only preview of the zero-threshold weekly activity matrix (no LLM call)")
+    horizon_cmd.add_argument("--run", action="store_true", help="Dispatch a real tool-using Horizon Review Agent run through the local gateway")
+    horizon_cmd.add_argument("--as-of", default=None, help="Optional YYYY-MM-DD cutoff date (strictly <= as_of)")
+    horizon_cmd.add_argument("--lookback-days", type=int, default=None, help="Lookback window in days (14..180)")
+    horizon_cmd.add_argument("--enabled", default=None, help="Enable or disable automatic weekly Horizon Review (true|false)")
+    horizon_cmd.add_argument("--weekday", type=int, default=None, help="Auto-review weekday (0=Mon .. 6=Sun)")
+    horizon_cmd.add_argument("--hour", type=int, default=None, help="Auto-review local hour (0..23)")
+    horizon_cmd.add_argument("--minute", type=int, default=None, help="Auto-review local minute (0..59)")
+
     sched_cmd = sub.add_parser("scheduled-tasks", help="List, create, update, toggle, delete, or trigger user-defined scheduled MoMo tasks", allow_abbrev=False)
     sched_cmd.add_argument("action", choices=("list", "create", "update", "toggle", "delete", "run"))
     sched_cmd.add_argument("--task-id", default=None, help="Task ID for update/toggle/delete/run")
@@ -1978,6 +2043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "proactive": _cmd_proactive,
         "pulse-config": _cmd_pulse_config,
         "weekly-wrapped": _cmd_weekly_wrapped,
+        "horizon-review": _cmd_horizon_review,
         "scheduled-tasks": _cmd_scheduled_tasks,
         "diagnostics": _cmd_diagnostics,
     }

@@ -162,7 +162,7 @@ def contextual_memory_recall(
 
     # Reserve up to half the slots for distilled notes (excluding hot-injected core files),
     # then fill remaining slots with fused cross-source hits (notes, past recordings, user chats).
-    hot_injected = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}
+    hot_injected = {"USER.md", "MEMORY.md", "MIND.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}
     note_Quota = max(2, limit // 2)
     ordered_raw: list[dict] = []
     for m in note_res.get("matches") or []:

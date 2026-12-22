@@ -990,6 +990,8 @@ class MoMoMemory:
                 return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
             if upper_single in {"LEARNINGS.MD", "LEARNINGS"}:
                 return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
+            if upper_single in {"MIND.MD", "MIND"}:
+                return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
             raw_parts = [p for p in raw_path.split("/") if p.strip()]
             if not raw_parts or len(raw_parts) > _MAX_NOTEBOOK_DEPTH:
                 raise ValueError(f"Notebook path must have 1..{_MAX_NOTEBOOK_DEPTH} segments")
@@ -1005,6 +1007,8 @@ class MoMoMemory:
                 return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
             if len(clean_parts) == 1 and clean_parts[0].upper() == "LEARNINGS":
                 return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
+            if len(clean_parts) == 1 and clean_parts[0].upper() == "MIND":
+                return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
             if len(clean_parts) >= 2 and clean_parts[0].lower() in _STANDARD_ROOT_FOLDERS:
                 kind = _STANDARD_ROOT_FOLDERS[clean_parts[0].lower()]
                 clean_parts[0] = _CANONICAL_FOLDER_FOR_KIND[kind]
@@ -1026,6 +1030,8 @@ class MoMoMemory:
             return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
         if norm_cat == "learnings" and not raw_slug:
             return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
+        if norm_cat == "mind" and not raw_slug:
+            return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
         if norm_cat in ("memory", "user"):
             raise ValueError("Use the 'memory' / 'update_core_memory' tool to edit MEMORY.md or USER.md.")
 
@@ -1060,6 +1066,8 @@ class MoMoMemory:
             return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
         if len(combined) == 1 and combined[0].upper() == "LEARNINGS":
             return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
+        if len(combined) == 1 and combined[0].upper() == "MIND":
+            return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
 
         if len(combined) >= 2 and combined[0].lower() in _STANDARD_ROOT_FOLDERS:
             kind = _STANDARD_ROOT_FOLDERS[combined[0].lower()]

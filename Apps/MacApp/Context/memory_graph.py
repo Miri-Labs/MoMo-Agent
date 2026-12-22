@@ -32,6 +32,7 @@ GRAPH_SCHEMA_VERSION = 1
 INDEX_OR_EXCLUDED_PATHS = frozenset({
     "MEMORY.md",
     "USER.md",
+    "MIND.md",
     "BRIEFING.md",
     "LEARNINGS.md",
     "PROACTIVE_PREFERENCES.md",

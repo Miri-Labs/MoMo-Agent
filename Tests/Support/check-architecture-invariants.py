@@ -5922,7 +5922,7 @@ def main() -> int:
     android_conv_store = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt")
     android_bridge_js = read("Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js")
 
-    hot_files = {"USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}
+    hot_files = {"USER.md", "MEMORY.md", "MIND.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md"}
     hot_files_upper = {f.upper() for f in hot_files}
     life_hot = _ast_extract_assigned_string_set(life_context_py, "hot_injected")
     agy_core_specs = _ast_extract_assigned_string_set(agy_gw_py, "core_specs", func_name="_read_memory_snapshot_parts")
@@ -5937,7 +5937,7 @@ def main() -> int:
         and hot_files_upper.issubset(sa_ts_excl)
         and hot_files.issubset(sa_js_read)
         and hot_files_upper.issubset(sa_js_excl),
-        "Hot-injected core memory file list (USER.md, MEMORY.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md) must remain aligned in AST/code across life_context.py, agy/gateway.py, and Vendor/SuperAgent/{src/app/sessions.ts,lib/index.js}",
+        "Hot-injected core memory file list (USER.md, MEMORY.md, MIND.md, PROACTIVE_PREFERENCES.md, LEARNINGS.md) must remain aligned in AST/code across life_context.py, agy/gateway.py, and Vendor/SuperAgent/{src/app/sessions.ts,lib/index.js}",
     )
     for violation in _find_list_learned_preferences_read_only_violations(
         chat_feedback_store_py,

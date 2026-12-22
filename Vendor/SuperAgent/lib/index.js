@@ -11314,7 +11314,7 @@ function extractHotLearnings(raw, maxChars = 1200) {
 }
 /**
 * Build the dynamic MoMo shared Markdown memory context block for tail `systemPrompt.context(...)` injection.
-* Contains only dynamic files (`USER.md`, `MEMORY.md`, `PROACTIVE_PREFERENCES.md`, `LEARNINGS.md` active section, optional worker `BRIEFING.md`) and
+* Contains only dynamic files (`USER.md`, `MEMORY.md`, `MIND.md`, `PROACTIVE_PREFERENCES.md`, `LEARNINGS.md` active section, optional worker `BRIEFING.md`) and
 * the vault index: picks the active Top-80 notes by `mtimeMs`, then sorts that selected set deterministically by
 * `relPath` (so edits within the active Top-80 never reshuffle order; when a vault exceeds 80 notes, promoting an older
 * note into the Top-80 refreshes only the tail `<system-reminder>` without ever invalidating surface-0 cache).
@@ -11324,10 +11324,12 @@ function momoMemoryPromptBlock(options = {}) {
 	if (!dataDir) return "";
 	const memDir = existsSync(join(dataDir, "memories")) ? join(dataDir, "memories") : existsSync(join(dataDir, "profile/memories")) ? join(dataDir, "profile/memories") : join(dataDir, "hermes/memories");
 	if (!existsSync(memDir)) return "";
-	const readMd = (rel, maxChars = 3600) => {
+	const readMd = (rel, maxChars) => {
 		try {
 			const p = join(memDir, rel);
-			return existsSync(p) ? readFileSync(p, "utf8").trim().slice(0, maxChars) : "";
+			if (!existsSync(p)) return "";
+			const raw = readFileSync(p, "utf8").trim();
+			return maxChars === void 0 ? raw : raw.slice(0, maxChars);
 		} catch {
 			return "";
 		}
@@ -11337,6 +11339,8 @@ function momoMemoryPromptBlock(options = {}) {
 	if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`);
 	const memMd = readMd("MEMORY.md", 4e3);
 	if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`);
+	const mindMd = readMd("MIND.md");
+	if (mindMd) sections.push(`### MIND.md (用户当前第一人称心智与未闭环挂念)\n${mindMd}`);
 	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 5e3);
 	if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`);
 	const learningsMd = extractHotLearnings(readMd("LEARNINGS.md", 8e3), 1200);
@@ -11359,6 +11363,7 @@ function momoMemoryPromptBlock(options = {}) {
 					if (!relDir && [
 						"MEMORY.MD",
 						"USER.MD",
+						"MIND.MD",
 						"BRIEFING.MD",
 						"PROACTIVE_PREFERENCES.MD",
 						"LEARNINGS.MD"

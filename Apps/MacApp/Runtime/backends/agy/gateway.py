@@ -435,7 +435,7 @@ class AgyGateway(SuperAgentGateway):
         if cached is not None and cached[0] == watermark:
             return cached[1], cached[2]
 
-        excluded_root = frozenset({"USER.MD", "MEMORY.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
+        excluded_root = frozenset({"USER.MD", "MEMORY.MD", "MIND.MD", "BRIEFING.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"})
         vault_entries = [
             entry
             for entry in mem.list_notebook()
@@ -483,6 +483,7 @@ class AgyGateway(SuperAgentGateway):
             core_specs = (
                 ("USER.md", 4000, False),
                 ("MEMORY.md", 4000, False),
+                ("MIND.md", None, False),
                 ("PROACTIVE_PREFERENCES.md", PROACTIVE_PREFERENCES_HOT_MAX_CHARS, False),
                 ("LEARNINGS.md", LEARNINGS_HOT_MAX_CHARS, True),
             )
@@ -492,11 +493,12 @@ class AgyGateway(SuperAgentGateway):
                     st = fpath.stat()
                     section_fps[fname] = f"{fname}:{st.st_mtime_ns}:{st.st_size}"
                     raw = fpath.read_text(encoding="utf-8").strip()
-                    content = (
-                        extract_hot_learnings(raw, max_chars=max_chars)
-                        if use_hot_learnings
-                        else raw[:max_chars]
-                    )
+                    if use_hot_learnings:
+                        content = extract_hot_learnings(raw, max_chars=max_chars)
+                    elif max_chars is None:
+                        content = raw
+                    else:
+                        content = raw[:max_chars]
                     if content:
                         core_sections[fname] = f"## {fname}\n{content}"
             index_section, index_fp = self._read_notebook_index_cached(mem)
@@ -509,7 +511,7 @@ class AgyGateway(SuperAgentGateway):
         except Exception as exc:
             log.warning("AGY failed reading memory snapshot: %s", exc)
 
-        ordered_names = ("USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
+        ordered_names = ("USER.md", "MEMORY.md", "MIND.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
         full_sections = [core_sections[n] for n in ordered_names if n in core_sections]
         if focus_section:
             full_sections.append(focus_section)
@@ -569,16 +571,15 @@ class AgyGateway(SuperAgentGateway):
             elif prev_fp and ((not prev_section_fps) or (priority_file in prev_section_fps)):
                 blocks.append(f"## {priority_file}\n（当前无活跃规则，此前规则已清空或撤销，请勿继续沿用旧规则）")
 
-        # Include USER.md / MEMORY.md only when they changed (or if prev_fp changed without per-section map),
-        # each within its own bounded section cap.
+        # Include MIND.md / USER.md / MEMORY.md when they changed (or if prev_fp changed without per-section map).
         if prev_fp:
-            for aux_file, cap in (("USER.md", 1500), ("MEMORY.md", 1500)):
+            for aux_file, cap in (("MIND.md", None), ("USER.md", 1500), ("MEMORY.md", 1500)):
                 changed = (not prev_section_fps) or (prev_section_fps.get(aux_file) != section_fps.get(aux_file))
                 if not changed:
                     continue
                 if aux_file in core_sections:
                     text = core_sections[aux_file]
-                    blocks.append(text if len(text) <= cap else text[: cap - 1].rstrip() + "…")
+                    blocks.append(text if (cap is None or len(text) <= cap) else text[: cap - 1].rstrip() + "…")
                 elif aux_file in prev_section_fps:
                     blocks.append(f"## {aux_file}\n（已清空，请勿继续沿用旧内容）")
         return "\n\n".join(blocks)
@@ -3428,6 +3429,98 @@ class AgyGateway(SuperAgentGateway):
                 on_settled=_on_settled,
             ),
         )
+
+    def _dispatch_horizon_review(
+        self,
+        *,
+        edition_id: str,
+        as_of: str,
+        evidence: dict[str, Any],
+        trigger_kind: str = "scheduled",
+    ) -> dict[str, Any]:
+        """Run Horizon Review via `AgyWorkerRunner` with full MoMo Host MCP tools and native silent drop."""
+        import horizon_review
+
+        now_iso = _iso_now()
+        prompt_text = horizon_review.build_horizon_agent_prompt(evidence, trigger_kind=trigger_kind)
+        thread_id = f"horizon:{edition_id}"
+        work_id = f"horizon-{edition_id}-{int(time.time())}"
+        title = f"跨周巡检 · {edition_id}"
+        worktree_dir = self.dsh_work_dir / work_id
+        worktree_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        horizon_review.archive_horizon_run(
+            self.data,
+            edition_id=edition_id,
+            as_of=as_of,
+            lookback_days=evidence["lookback_days"],
+            status="dispatched",
+            work_id=work_id,
+            evidence_summary=evidence["summary"],
+        )
+        self._active_workers[work_id] = {
+            "id": work_id,
+            "kind": "horizon_review",
+            "title": title,
+            "thread_id": thread_id,
+            "source_id": "",
+            "scope": f"跨周幕僚长巡检 ({evidence['start_day']}..{as_of})",
+            "started_at": now_iso,
+            "started_mono": time.monotonic(),
+        }
+        self._upsert_ticket(
+            {
+                "id": work_id,
+                "title": title,
+                "state": "active",
+                "strength": "inferred",
+                "threads": [f"momo:{thread_id}"],
+                "createdAt": now_iso,
+                "updatedAt": now_iso,
+                "directory": str(worktree_dir),
+                "mandate": {"scope": f"Horizon Review {edition_id} ({evidence['start_day']}..{as_of})"},
+            }
+        )
+        self._persist_proactive_state_on_loop()
+        self.publish_live_state()
+
+        def _on_settled(outcome: str, summary: str) -> None:
+            status_map = {"completed": "notify", "dropped": "silent", "stopped": "stopped"}
+            status = status_map.get(outcome, "failed")
+            with suppress(Exception):
+                horizon_review.record_horizon_outcome(
+                    self.data,
+                    edition_id=edition_id,
+                    status=status,
+                    delivered=(outcome == "completed"),
+                    summary=summary,
+                    work_id=work_id,
+                )
+
+        self._track_task(
+            self._worker_tasks,
+            self._run_proactive_worker(
+                ticket_id=work_id,
+                title=title,
+                scope=prompt_text,
+                context_text="",
+                source_id=None,
+                thread_id=thread_id,
+                now_iso=now_iso,
+                worktree_dir=worktree_dir,
+                channel_id=thread_id,
+                on_settled=_on_settled,
+            ),
+        )
+        return {
+            "ok": True,
+            "status": "started",
+            "edition_id": edition_id,
+            "as_of": as_of,
+            "lookback_days": evidence["lookback_days"],
+            "work_id": work_id,
+            "evidence_summary": evidence["summary"],
+        }
 
     async def _run_proactive_worker(
         self,

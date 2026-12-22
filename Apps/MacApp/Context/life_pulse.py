@@ -884,6 +884,22 @@ def _read_proactive_preferences(data_dir) -> str:
     return ""
 
 
+def _read_mind_state(data_dir) -> str:
+    """Read live first-person mental state (`MIND.md`) without artificial truncation."""
+    if data_dir is None:
+        return ""
+    base = Path(data_dir)
+    for candidate in (base / "memories/MIND.md", memory_home(base) / "memories/MIND.md"):
+        if candidate.is_file():
+            try:
+                text = candidate.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if text:
+                return text
+    return ""
+
+
 def _pulse_tz(clock: dict, now_ts: float) -> _dt.tzinfo:
     zone_name = str(clock.get("timezone") or "").strip()
     if zone_name:
@@ -1337,6 +1353,13 @@ def format_pulse_brief(
         lines.append("")
         lines.append("[近期对话脉络]")
         lines.extend(chat_lines)
+
+    mind_md = _read_mind_state(data_dir)
+    if mind_md:
+        lines.append("")
+        lines.append("[用户当前第一人称心智与挂念（MIND.md）]")
+        lines.append("（用户当下仍在等的事项、待决取舍与隐性顾虑——优先用此判断新信号是否真正改变决策；无关噪音静默或沉淀即可）")
+        lines.append(mind_md)
 
     prefs = _read_proactive_preferences(data_dir)
     if prefs:
