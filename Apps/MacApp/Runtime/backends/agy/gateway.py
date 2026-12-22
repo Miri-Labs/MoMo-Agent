@@ -473,6 +473,8 @@ class AgyGateway(SuperAgentGateway):
         section_fps: dict[str, str] = {}
         index_section = ""
         index_fp = ""
+        focus_section = ""
+        focus_fp = ""
         try:
             mem = MoMoMemory(self.data)
             # Preserve origin/main's 5,000-char hot-injection budget for PROACTIVE_PREFERENCES.md
@@ -498,11 +500,19 @@ class AgyGateway(SuperAgentGateway):
                     if content:
                         core_sections[fname] = f"## {fname}\n{content}"
             index_section, index_fp = self._read_notebook_index_cached(mem)
+            try:
+                from memory_graph import format_active_focus_prompt
+
+                focus_section, focus_fp = format_active_focus_prompt(self.data, max_chars=1400)
+            except Exception as focus_exc:
+                log.debug("AGY active focus graph skipped: %s", focus_exc)
         except Exception as exc:
             log.warning("AGY failed reading memory snapshot: %s", exc)
 
         ordered_names = ("USER.md", "MEMORY.md", "PROACTIVE_PREFERENCES.md", "LEARNINGS.md")
         full_sections = [core_sections[n] for n in ordered_names if n in core_sections]
+        if focus_section:
+            full_sections.append(focus_section)
         if index_section:
             full_sections.append(index_section)
         core_fp = "|".join(section_fps[n] for n in ordered_names if n in section_fps)
@@ -510,9 +520,11 @@ class AgyGateway(SuperAgentGateway):
             "full_snapshot": "\n\n".join(full_sections),
             "core_fp": core_fp,
             "index_fp": index_fp,
+            "focus_fp": focus_fp,
             "section_fps": section_fps,
             "core_sections": core_sections,
             "index_section": index_section,
+            "focus_section": focus_section,
         }
 
     def _read_memory_snapshot(self) -> tuple[str, str]:

@@ -145,6 +145,13 @@ extension AgentClient {
         if let sinceRevision { query.append(URLQueryItem(name: "since_revision", value: String(sinceRevision))) }
         return try decodeContext(await request(path: ["v1", "memories"], query: query))
     }
+    public func memoryGraph(sinceWatermark: String? = nil) async throws -> MemoryGraphResponse {
+        var query: [URLQueryItem] = []
+        if let sinceWatermark, !sinceWatermark.isEmpty {
+            query.append(URLQueryItem(name: "since_watermark", value: sinceWatermark))
+        }
+        return try decodeContext(await request(path: ["v1", "memories", "graph"], query: query))
+    }
     /// A nil item list means the cached revision is still current. Older Macs return a full page.
     public func notebookChanges(workspace: UUID, cached: [ContextMemory], since revision: Int64?, pageSize: Int)
         async throws -> (items: [ContextMemory]?, revision: Int64) {

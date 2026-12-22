@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
 from audio_pipeline import AudioPipeline, MacSpeechBridgeClient
+from memory_graph import read_memory_graph
 from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
@@ -594,6 +595,20 @@ class ContextService:
                         result = service.memory.list(after, limit, int(revision) if revision is not None else None,
                                                      int(since) if since is not None else None)
                         result["workspace_id"] = connection["workspace_id"]
+                    elif url.path == "/v1/memories/graph":
+                        since_wm = (query.get("since_watermark", [""])[0] or "").strip()
+                        graph = read_memory_graph(service.data, store=store)
+                        if since_wm and graph.get("watermark") == since_wm:
+                            result = {
+                                "version": graph["version"],
+                                "unchanged": True,
+                                "watermark": graph["watermark"],
+                                "workspace_id": connection["workspace_id"],
+                            }
+                        else:
+                            result = dict(graph)
+                            result["unchanged"] = False
+                            result["workspace_id"] = connection["workspace_id"]
                     elif url.path == "/v1/sources":
                         summarize = query.get("summarize", ["0"])[0] == "1"
                         metadata_only = query.get("metadata_only", ["0"])[0] == "1"
