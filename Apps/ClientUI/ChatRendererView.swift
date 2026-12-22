@@ -20,6 +20,16 @@ final class ComposerScroll {
     @ObservationIgnored private(set) var bottomInset: CGFloat = 0
     @ObservationIgnored var onBottomInsetChange: ((CGFloat) -> Void)?
     @ObservationIgnored var onAnimatedJumpToBottom: (() -> Void)?
+    #if os(iOS)
+    @ObservationIgnored weak var scrollView: UIScrollView?
+    @ObservationIgnored var onScrollViewChange: ((UIScrollView?) -> Void)?
+
+    func setScrollView(_ scrollView: UIScrollView?) {
+        guard self.scrollView !== scrollView else { return }
+        self.scrollView = scrollView
+        onScrollViewChange?(scrollView)
+    }
+    #endif
 
     func requestLatest() { revision &+= 1 }
 
@@ -53,7 +63,6 @@ struct ChatRendererView: View {
     #if os(iOS)
     var useNativeJumpButton = false
     var onJumpStateChange: ((ChatJumpButtonState) -> Void)? = nil
-    var receiveHapticTracker: ChatReceiveHapticTracker? = nil
     #endif
     var onRegenerate: (String) -> Void = { _ in }
     var onReadingPosition: (ChatReadingPosition) -> Void = { _ in }
@@ -105,13 +114,6 @@ struct ChatRendererView: View {
                         onJumpStateChange: {
                             #if os(iOS)
                             return onJumpStateChange
-                            #else
-                            return nil
-                            #endif
-                        }(),
-                        receiveHapticTracker: {
-                            #if os(iOS)
-                            return receiveHapticTracker
                             #else
                             return nil
                             #endif
@@ -592,10 +594,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let dismissKeyboard: (() -> Void)?
     #if os(iOS)
     let onJumpStateChange: ((ChatJumpButtonState) -> Void)?
-    let receiveHapticTracker: ChatReceiveHapticTracker?
     #else
     let onJumpStateChange: ((Never) -> Void)?
-    let receiveHapticTracker: Never?
     #endif
 
     func makeCoordinator() -> ChatWebCoordinator {
@@ -685,6 +685,9 @@ private struct ChatWebSurface: ChatWebRepresentable {
         configureBackground(web, coordinator: context.coordinator)
         web.navigationDelegate = context.coordinator
         context.coordinator.webView = web
+        #if os(iOS)
+        composerScroll?.setScrollView(web.scrollView)
+        #endif
         if let url = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web") {
             context.coordinator.resourceDirectory = url.deletingLastPathComponent()
             web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
@@ -714,7 +717,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.onDismissKeyboard = dismissKeyboard
         #if os(iOS)
         context.coordinator.onJumpStateChange = onJumpStateChange
-        receiveHapticTracker?.observe(snapshot: snapshot, isVisible: active)
+        composerScroll?.setScrollView(web.scrollView)
         #endif
         context.coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {

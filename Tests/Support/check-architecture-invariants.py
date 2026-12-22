@@ -3727,6 +3727,103 @@ def _find_dream_location_timeline_parity_violations(
     return violations
 
 
+def _find_memory_graph_materialization_violations(
+    context_server_src: str,
+    memory_graph_src: str,
+    phone_sync_src: str,
+    orbit_view_src: str,
+) -> list[str]:
+    """Ensure the memory graph is background-materialized on Mac (never rebuilt synchronously on normal
+    HTTP reads), uses the v2 Threads+People schema, and is startup-hydrated + status-watermark synced on iOS.
+    """
+    violations: list[str] = []
+
+    try:
+        ctx_tree = ast.parse(context_server_src, filename="context_server.py")
+    except SyntaxError as exc:
+        return [f"context_server.py syntax error: {exc}"]
+
+    cs_cls = next(
+        (n for n in ctx_tree.body if isinstance(n, ast.ClassDef) and n.name == "ContextService"),
+        None,
+    )
+    if cs_cls is None:
+        violations.append("context_server.py: missing ContextService class")
+    else:
+        cs_methods = {n.name: n for n in cs_cls.body if isinstance(n, ast.FunctionDef)}
+        if "dispatch_memory_graph" not in cs_methods or "schedule_memory_graph_refresh" not in cs_methods:
+            violations.append(
+                "context_server.py: ContextService must define `dispatch_memory_graph` and `schedule_memory_graph_refresh`"
+            )
+
+        # Verify `/v1/memories/graph` calls `read_memory_graph(..., allow_stale=...)` and `/v1/status` exposes `memory_graph_watermark`.
+        graph_calls_allow_stale = False
+        exposes_status_wm = False
+        for node in ast.walk(cs_cls):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "read_memory_graph":
+                kw_names = {kw.arg for kw in node.keywords if kw.arg}
+                if "allow_stale" in kw_names and "on_stale" in kw_names:
+                    graph_calls_allow_stale = True
+            if isinstance(node, ast.Constant) and node.value == "memory_graph_watermark":
+                exposes_status_wm = True
+        if not graph_calls_allow_stale:
+            violations.append(
+                "context_server.py: GET /v1/memories/graph must call read_memory_graph with allow_stale and on_stale instead of synchronous per-request rebuilds"
+            )
+        if not exposes_status_wm:
+            violations.append(
+                "context_server.py: GET /v1/status must expose `memory_graph_watermark` for zero-RTT client cache validation"
+            )
+
+    try:
+        mg_tree = ast.parse(memory_graph_src, filename="memory_graph.py")
+    except SyntaxError as exc:
+        return violations + [f"memory_graph.py syntax error: {exc}"]
+
+    mg_fns = {n.name for n in mg_tree.body if isinstance(n, ast.FunctionDef)}
+    for req_fn in ("peek_memory_graph_watermark", "refresh_memory_graph", "read_memory_graph"):
+        if req_fn not in mg_fns:
+            violations.append(f"memory_graph.py: missing `{req_fn}`")
+    schema_ver = None
+    for node in mg_tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "GRAPH_SCHEMA_VERSION":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
+                        schema_ver = node.value.value
+    if schema_ver is None or schema_ver < 2:
+        violations.append("memory_graph.py: GRAPH_SCHEMA_VERSION must be >= 2 (Threads & People schema)")
+
+    sync_init_match = re.search(
+        r"\binit\s*\([\s\S]{0,600}?deferHeavyDiskLoad[\s\S]{0,120}?\)\s*throws\s*\{",
+        phone_sync_src,
+    )
+    if not sync_init_match:
+        violations.append("PhoneContextSync.swift: missing init with deferHeavyDiskLoad")
+    else:
+        extracted_sync_init = _extract_brace_block(phone_sync_src, sync_init_match.end() - 1)
+        if not extracted_sync_init or not _has_swift_call_site(extracted_sync_init[0], "startDeferredMemoryGraphHydration"):
+            violations.append(
+                "PhoneContextSync.swift: deferred init must call startDeferredMemoryGraphHydration() on launch"
+            )
+    if "status.memoryGraphWatermark" not in phone_sync_src:
+        violations.append(
+            "PhoneContextSync.swift: refreshMemoryReview must drive background graph sync from status.memoryGraphWatermark"
+        )
+
+    init_match = re.search(r"\binit\s*\([^)]*initialScope[^)]*\)\s*\{", orbit_view_src, re.DOTALL)
+    if not init_match:
+        violations.append("MemoryOrbitGraphView.swift: missing init with initialScope")
+    else:
+        extracted = _extract_brace_block(orbit_view_src, init_match.end() - 1)
+        if not extracted or not _has_swift_call_site(extracted[0], "align"):
+            violations.append(
+                "MemoryOrbitGraphView.swift: init must align walk state synchronously with sync.memoryGraph for 0ms cached Frame-0 render"
+            )
+
+    return violations
+
+
 def _find_recording_summary_identity_violations(
     recording_summary_src: str,
     context_store_src: str,
@@ -6125,7 +6222,15 @@ def main() -> int:
     ):
         FAILURES.append(f"Dream location timeline & prior discipline: {violation}")
 
-    # 60. Recording summary canonical speaker-independent identity (`normalized_fp`), coalescing & UI honesty
+    # 60. Materialized memory graph (background refresh, Threads+People v2 schema, iOS startup cache hydration)
+    memory_graph_py = read("Apps/MacApp/Context/memory_graph.py")
+    orbit_view_swift = read("Apps/iPhoneApp/Features/RemoteAgent/MemoryOrbitGraphView.swift")
+    for violation in _find_memory_graph_materialization_violations(
+        ctx, memory_graph_py, phone_ctx_sync, orbit_view_swift
+    ):
+        FAILURES.append(f"Memory graph materialization & cache contract: {violation}")
+
+    # 61. Recording summary canonical speaker-independent identity (`normalized_fp`), coalescing & UI honesty
     rec_summary_py = read("Apps/MacApp/Context/recording_summary.py")
     ctx_store_py = read("Apps/MacApp/Context/context_store.py")
     life_ill_py = read("Apps/MacApp/Context/life_illustrations.py")

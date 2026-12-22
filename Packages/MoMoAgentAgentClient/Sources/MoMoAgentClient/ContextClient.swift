@@ -80,6 +80,7 @@ public struct ContextStatus: Codable, Sendable {
     public let workspaceId: UUID
     public let revision: Int64?
     public let memoriesWatermark: String?
+    public var memoryGraphWatermark: String? = nil
     public let sourcesWatermark: String?
     public let sourceSync: Bool
     public let memoryWriter: String
@@ -145,10 +146,13 @@ extension AgentClient {
         if let sinceRevision { query.append(URLQueryItem(name: "since_revision", value: String(sinceRevision))) }
         return try decodeContext(await request(path: ["v1", "memories"], query: query))
     }
-    public func memoryGraph(sinceWatermark: String? = nil) async throws -> MemoryGraphResponse {
+    public func memoryGraph(sinceWatermark: String? = nil, forceRefresh: Bool = false) async throws -> MemoryGraphResponse {
         var query: [URLQueryItem] = []
         if let sinceWatermark, !sinceWatermark.isEmpty {
             query.append(URLQueryItem(name: "since_watermark", value: sinceWatermark))
+        }
+        if forceRefresh {
+            query.append(URLQueryItem(name: "refresh", value: "1"))
         }
         return try decodeContext(await request(path: ["v1", "memories", "graph"], query: query))
     }

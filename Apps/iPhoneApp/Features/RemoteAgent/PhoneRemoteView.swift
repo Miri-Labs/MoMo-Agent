@@ -215,7 +215,6 @@ private struct RemoteConversationView: View {
     @State private var composerController = NativeComposerController()
     @State private var composerEditingState = ComposerEditingState()
     @State private var composerBridge = ComposerHostBridge()
-    @State private var receiveHapticTracker = ChatReceiveHapticTracker()
     @State private var sendFailure: String?
     @State private var viewportState = ConversationViewportState()
     @State private var previewAttachment: AgentAttachment?
@@ -248,8 +247,10 @@ private struct RemoteConversationView: View {
         composerBridge.onJumpToBottom = { [composerScroll] in
             composerScroll.requestAnimatedJumpToBottom()
         }
+        composerScroll.onScrollViewChange = { [composerBridge] scrollView in
+            composerBridge.setTranscriptScrollView(scrollView)
+        }
         composerBridge.onSent = { [composerScroll, agent] in
-            ChatHaptics.messageSent()
             sendFailure = nil
             composerScroll.requestLatest()
             agent.connectionManager.wakeIfBackedOff()
@@ -287,7 +288,6 @@ private struct RemoteConversationView: View {
                             store: store,
                             agent: agent,
                             composerScroll: composerScroll,
-                            receiveHapticTracker: receiveHapticTracker,
                             chatIsVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
                             chatIsSelected: chatIsSelected,
                             headerInset: inset,
@@ -297,7 +297,6 @@ private struct RemoteConversationView: View {
                             onDismissKeyboard: { composerController.dismissFromTranscriptDrag() },
                             onJumpStateChange: { composerBridge.updateJumpState($0) },
                             onSentQuickReply: {
-                                ChatHaptics.messageSent()
                                 composerScroll.requestLatest()
                                 sendFailure = nil
                                 agent.connectionManager.wakeIfBackedOff()
@@ -313,7 +312,6 @@ private struct RemoteConversationView: View {
                     compact: !isEmpty,
                     dismissedBriefingCardIDs: $dismissedBriefingCardIDs,
                     onSent: {
-                        ChatHaptics.messageSent()
                         sendFailure = nil
                         composerScroll.requestLatest()
                         agent.connectionManager.wakeIfBackedOff()
@@ -357,7 +355,6 @@ private struct RemoteConversationView: View {
         .onChange(of: isEmpty, initial: true) { _, empty in
             if empty {
                 composerBridge.updateJumpState(.hidden)
-                receiveHapticTracker.seedEmptySession(store.connection.assistantID.uuidString)
             }
         }
         .onChange(of: chatIsVisible) { _, visible in
@@ -510,7 +507,6 @@ private struct PhoneTranscriptHost: View {
     let store: RemoteTaskStore
     let agent: PhoneRemoteAgent
     let composerScroll: ComposerScroll
-    let receiveHapticTracker: ChatReceiveHapticTracker
     let chatIsVisible: Bool
     let chatIsSelected: Bool
     let headerInset: CGFloat
@@ -537,7 +533,6 @@ private struct PhoneTranscriptHost: View {
             bottomInset: bottomInset,
             useNativeJumpButton: true,
             onJumpStateChange: onJumpStateChange,
-            receiveHapticTracker: receiveHapticTracker,
             onReadingPosition: agent.rememberReadingPosition,
             onAttachment: { id in onPreviewAttachment(store.attachment(id: id)) },
             onRetryMessage: { id in
@@ -546,7 +541,6 @@ private struct PhoneTranscriptHost: View {
                         onError(nil)
                         openLibrary()
                     } else {
-                        ChatHaptics.messageSent()
                         Task { await store.checkAgain(id: id) }
                     }
                 } catch {

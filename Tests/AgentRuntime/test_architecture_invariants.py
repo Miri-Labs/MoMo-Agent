@@ -1857,6 +1857,36 @@ TOOLS = [
         v4 = INV._find_dream_location_timeline_parity_violations(dr_src, pc_src, bad_rt)
         self.assertTrue(any("superagent_runtime.py" in v for v in v4), v4)
 
+    def test_memory_graph_materialization_guard_is_falsifiable(self) -> None:
+        ctx_src = (ROOT / "Apps/MacApp/Context/context_server.py").read_text(encoding="utf-8")
+        mg_src = (ROOT / "Apps/MacApp/Context/memory_graph.py").read_text(encoding="utf-8")
+        sync_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift").read_text(encoding="utf-8")
+        orbit_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/MemoryOrbitGraphView.swift").read_text(encoding="utf-8")
+        self.assertEqual(
+            INV._find_memory_graph_materialization_violations(ctx_src, mg_src, sync_src, orbit_src),
+            [],
+        )
+
+        # Mutation 1: context_server reverts to synchronous rebuild without allow_stale/on_stale
+        bad_ctx = ctx_src.replace("allow_stale=not force_refresh,", "include_prompt=False,", 1)
+        v1 = INV._find_memory_graph_materialization_violations(bad_ctx, mg_src, sync_src, orbit_src)
+        self.assertTrue(any("allow_stale" in v for v in v1), v1)
+
+        # Mutation 2: memory_graph downgrades schema version back to 1
+        bad_mg = mg_src.replace("GRAPH_SCHEMA_VERSION = 2", "GRAPH_SCHEMA_VERSION = 1", 1)
+        v2 = INV._find_memory_graph_materialization_violations(ctx_src, bad_mg, sync_src, orbit_src)
+        self.assertTrue(any("GRAPH_SCHEMA_VERSION" in v for v in v2), v2)
+
+        # Mutation 3: PhoneContextSync stops hydrating memory graph cache on deferred launch
+        bad_sync = sync_src.replace("startDeferredMemoryGraphHydration()", "// skipped", 1)
+        v3 = INV._find_memory_graph_materialization_violations(ctx_src, mg_src, bad_sync, orbit_src)
+        self.assertTrue(any("startDeferredMemoryGraphHydration" in v for v in v3), v3)
+
+        # Mutation 4: MemoryOrbitGraphView stops aligning cached snapshot synchronously in init
+        bad_orbit = orbit_src.replace("initialWalk.align(with: cached)", "// deferred", 1)
+        v4 = INV._find_memory_graph_materialization_violations(ctx_src, mg_src, sync_src, bad_orbit)
+        self.assertTrue(any("align" in v for v in v4), v4)
+
     def test_recording_summary_identity_guard_is_falsifiable(self) -> None:
         rs_src = (ROOT / "Apps/MacApp/Context/recording_summary.py").read_text(encoding="utf-8")
         cs_src = (ROOT / "Apps/MacApp/Context/context_store.py").read_text(encoding="utf-8")

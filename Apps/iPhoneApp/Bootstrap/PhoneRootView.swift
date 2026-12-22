@@ -289,9 +289,7 @@ private struct PhoneMemoryTabHost: View {
             ) { card in
                 onOpenChat()
                 if let store = runtime.remoteAgent.store {
-                    if (try? store.enqueueIndependentMessage(card.prompt)) != nil {
-                        ChatHaptics.messageSent()
-                    }
+                    try? store.enqueueIndependentMessage(card.prompt)
                     runtime.remoteAgent.connectionManager.wakeIfBackedOff()
                     Task { await store.refresh(userInitiated: true) }
                 }
@@ -330,9 +328,7 @@ private struct PhoneTodayTabHost: View {
                 onSelectActionCard: { card in
                     onOpenChat()
                     if let store = agent.store {
-                        if (try? store.enqueueIndependentMessage(card.prompt)) != nil {
-                            ChatHaptics.messageSent()
-                        }
+                        try? store.enqueueIndependentMessage(card.prompt)
                         agent.connectionManager.wakeIfBackedOff()
                         Task { await store.refresh(userInitiated: true) }
                     }

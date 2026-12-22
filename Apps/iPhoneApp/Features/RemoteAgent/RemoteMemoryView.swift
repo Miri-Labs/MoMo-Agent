@@ -695,7 +695,7 @@ struct RemoteMemoryView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    pushedGraphScope = .projects
+                    pushedGraphScope = .threads
                 } label: {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
                 }
@@ -733,7 +733,14 @@ struct RemoteMemoryView: View {
         }
         .task {
             guard allowsAutoRefresh() else { return }
-            await sync.refreshMemories(minimumInterval: 10)
+            await sync.ensureMemoryGraphHydrated()
+            async let memoriesTask: Void = sync.refreshMemories(minimumInterval: 10)
+            if sync.memoryGraph == nil && !sync.memoryGraphUnsupported {
+                Task { @MainActor in
+                    await sync.refreshMemoryGraph(force: false, minimumInterval: 60)
+                }
+            }
+            await memoriesTask
         }
         .task(id: RemoteMemoryProjection.Input(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay)) {
             await projection.update(.init(memories: sync.memories, query: trimmedQuery, referenceDay: referenceDay))
@@ -1485,15 +1492,15 @@ private struct MemoryCategoryDetailView: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            if kind == .projects || kind == .people {
+            if kind == .people || kind == .projects || kind == .life || kind == .topics || kind == .custom {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        pushedGraphScope = (kind == .people) ? .people : .projects
+                        pushedGraphScope = (kind == .people) ? .people : .threads
                     } label: {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
                     }
-                    .accessibilityLabel(kind == .people ? String(localized: "人物图谱") : String(localized: "项目图谱"))
-                    .accessibilityIdentifier(kind == .people ? "remote.memoryCategoryGraphButton.people" : "remote.memoryCategoryGraphButton.projects")
+                    .accessibilityLabel(kind == .people ? String(localized: "人物图谱") : String(localized: "主线图谱"))
+                    .accessibilityIdentifier(kind == .people ? "remote.memoryCategoryGraphButton.people" : "remote.memoryCategoryGraphButton.threads")
                 }
             }
         }
