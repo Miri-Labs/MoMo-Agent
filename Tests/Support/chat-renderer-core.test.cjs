@@ -793,6 +793,28 @@ test('focusNotification arms guarded message entry scroll on iOS and Android cha
   }
 });
 
+test('nativeJump bridge hides Web #jump, exports jumpToBottom, and guards jumpState IPC on iOS and Android', () => {
+  const pairs = [
+    [
+      path.join(web, 'chat.js'),
+      path.join(web, 'chat.css')
+    ],
+    [
+      path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js'),
+      path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.css')
+    ]
+  ];
+  for (const [jsPath, cssPath] of pairs) {
+    const js = fs.readFileSync(jsPath, 'utf8');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.ok(css.includes(':root[data-native-jump=true] #jump {'), `${cssPath}: missing nativeJump hide rule`);
+    assert.ok(js.includes('if (!nativeJumpEnabled) return;'), `${jsPath}: postNativeJumpState must stay silent when nativeJump is disabled`);
+    assert.ok(js.includes("post('jumpState',"), `${jsPath}: missing jumpState native bridge post`);
+    assert.ok(js.includes('function jumpToBottom()'), `${jsPath}: missing jumpToBottom helper`);
+    assert.ok(js.includes('scrollToBottom, jumpToBottom,'), `${jsPath}: window.MoMoChat must export jumpToBottom`);
+  }
+});
+
 test('computeBubblePositions assigns spine positions across intra-turn and cross-turn groups and breaks on dividers', () => {
   const b = (role, turnKey) => ({ kind: 'bubble', role, turnKey });
   const brk = { kind: 'break' };

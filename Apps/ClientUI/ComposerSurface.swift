@@ -332,6 +332,206 @@ private final class FocusedMainThreadStallMonitor: @unchecked Sendable {
     }
 }
 
+/// State of the floating iOS Liquid Glass scroll-to-bottom button synced from `chat.js`.
+struct ChatJumpButtonState: Equatable, Sendable {
+    var visible: Bool = false
+    var hasNew: Bool = false
+    var label: String = ""
+    var accessibilityLabel: String = String(localized: "回到最新消息")
+
+    static let hidden = ChatJumpButtonState()
+}
+
+/// Refined Taptic Engine feedback for iPhone chat send, receive, and jump-to-bottom interactions.
+@MainActor
+enum ChatHaptics {
+    private static let sendGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private static let receiveGenerator = UIImpactFeedbackGenerator(style: .soft)
+    private static let subtleGenerator = UIImpactFeedbackGenerator(style: .light)
+
+    static func prepareForSend() {
+        sendGenerator.prepare()
+    }
+
+    static func messageSent() {
+        sendGenerator.impactOccurred(intensity: 0.65)
+        sendGenerator.prepare()
+    }
+
+    static func replyStarted() {
+        receiveGenerator.impactOccurred(intensity: 0.72)
+        receiveGenerator.prepare()
+    }
+
+    static func replyCompleted() {
+        subtleGenerator.impactOccurred(intensity: 0.45)
+        subtleGenerator.prepare()
+    }
+
+    static func messageReceived() {
+        receiveGenerator.impactOccurred(intensity: 0.85)
+        receiveGenerator.prepare()
+    }
+
+    static func jumpToBottom() {
+        subtleGenerator.impactOccurred(intensity: 0.55)
+        subtleGenerator.prepare()
+    }
+}
+
+/// Pure, testable receive-haptic state machine fed by `ChatRenderSnapshot` updates on iPhone.
+/// Fires tactile feedback ONLY for live incoming assistant replies while Chat is visible & active,
+/// never during cold-start hydration, history pagination (`loadOlderPage`), tab switches, or backgrounding.
+@MainActor
+final class ChatReceiveHapticTracker {
+    enum Event: Equatable {
+        case replyStarted
+        case replyCompleted
+        case messageReceived
+    }
+
+    private let now: () -> ContinuousClock.Instant
+    private let onEvent: (Event) -> Void
+    private let completionMinStreamInterval: Duration
+    private let coalesceInterval: Duration
+
+    private var sessionID: String?
+    private var hasSeededBaseline = false
+    private var seenMessageIDs: Set<String> = []
+    private var seenVisibleAssistantIDs: Set<String> = []
+    private var activeStreamingVisibleIDs: Set<String> = []
+    private var lastStreamingStartAt: ContinuousClock.Instant?
+    private var lastHapticAt: ContinuousClock.Instant?
+
+    init(
+        now: @escaping () -> ContinuousClock.Instant = { .now },
+        completionMinStreamInterval: Duration = .milliseconds(800),
+        coalesceInterval: Duration = .milliseconds(250),
+        onEvent: @escaping (Event) -> Void = { event in
+            switch event {
+            case .replyStarted: ChatHaptics.replyStarted()
+            case .replyCompleted: ChatHaptics.replyCompleted()
+            case .messageReceived: ChatHaptics.messageReceived()
+            }
+        }
+    ) {
+        self.now = now
+        self.completionMinStreamInterval = completionMinStreamInterval
+        self.coalesceInterval = coalesceInterval
+        self.onEvent = onEvent
+    }
+
+    /// Marks an empty session as already seeded so the very first assistant reply triggers haptics.
+    func seedEmptySession(_ sessionID: String) {
+        if self.sessionID != sessionID {
+            resetForSession(sessionID)
+        }
+        hasSeededBaseline = true
+    }
+
+    func observe(snapshot: ChatRenderSnapshot, isVisible: Bool) {
+        if sessionID != snapshot.sessionID {
+            resetForSession(snapshot.sessionID)
+        }
+
+        let messages = snapshot.messages
+        let allIDs = Set(messages.map(\.id))
+        let visibleAssistantMessages = messages.filter { $0.role == "assistant" && Self.hasVisibleContent($0) }
+        let visibleAssistantIDs = Set(visibleAssistantMessages.map(\.id))
+        let currentStreamingVisibleIDs = Set(visibleAssistantMessages.filter { $0.state == "streaming" }.map(\.id))
+
+        // Cold start, hidden tab, or backgrounded app: silently advance baseline without buzzing.
+        guard hasSeededBaseline, isVisible, snapshot.chatEntryReady else {
+            seenMessageIDs = allIDs
+            seenVisibleAssistantIDs = visibleAssistantIDs
+            activeStreamingVisibleIDs = currentStreamingVisibleIDs
+            if currentStreamingVisibleIDs.isEmpty {
+                lastStreamingStartAt = nil
+            }
+            if snapshot.chatEntryReady || !messages.isEmpty {
+                hasSeededBaseline = true
+            }
+            return
+        }
+
+        // Inspect only messages at/after the earliest previously-seen row so prepended older
+        // pages (`loadOlderPage`) never trigger haptics, while replies completing ahead of a
+        // queued follow-up user message still fire cleanly.
+        let headAnchorIndex = messages.firstIndex { seenMessageIDs.contains($0.id) }
+        let liveWindowStart = headAnchorIndex ?? 0
+        let liveWindowMessages = liveWindowStart < messages.count
+            ? messages[liveWindowStart...]
+            : ArraySlice<ChatRenderSnapshot.Message>()
+
+        let newlyVisibleStreaming = visibleAssistantMessages.contains { msg in
+            msg.state == "streaming" && !seenVisibleAssistantIDs.contains(msg.id)
+        }
+        let settledSameIDComplete = liveWindowMessages.contains { msg in
+            msg.role == "assistant"
+                && msg.state == "complete"
+                && Self.hasVisibleContent(msg)
+                && activeStreamingVisibleIDs.contains(msg.id)
+        }
+        let newlyArrivedCompleteAssistant = liveWindowMessages.contains { msg in
+            msg.role == "assistant"
+                && msg.state == "complete"
+                && Self.hasVisibleContent(msg)
+                && !seenVisibleAssistantIDs.contains(msg.id)
+        }
+        let streamingJustSettled = !activeStreamingVisibleIDs.isEmpty
+            && activeStreamingVisibleIDs.contains(where: { !currentStreamingVisibleIDs.contains($0) })
+
+        let timestamp = now()
+        var pendingEvent: Event? = nil
+
+        if newlyVisibleStreaming {
+            lastStreamingStartAt = timestamp
+            pendingEvent = .replyStarted
+        } else if settledSameIDComplete
+            || (newlyArrivedCompleteAssistant && lastStreamingStartAt != nil && (streamingJustSettled || currentStreamingVisibleIDs.isEmpty)) {
+            if let startedAt = lastStreamingStartAt, startedAt.duration(to: timestamp) >= completionMinStreamInterval {
+                pendingEvent = .replyCompleted
+            }
+            lastStreamingStartAt = nil
+        } else if newlyArrivedCompleteAssistant {
+            pendingEvent = .messageReceived
+        } else if currentStreamingVisibleIDs.isEmpty, streamingJustSettled {
+            lastStreamingStartAt = nil
+        }
+
+        seenMessageIDs.formUnion(allIDs)
+        seenVisibleAssistantIDs.formUnion(visibleAssistantIDs)
+        activeStreamingVisibleIDs = currentStreamingVisibleIDs
+
+        if let pendingEvent {
+            let canEmit = lastHapticAt.map { $0.duration(to: timestamp) >= coalesceInterval } ?? true
+            if canEmit {
+                lastHapticAt = timestamp
+                onEvent(pendingEvent)
+            }
+        }
+    }
+
+    private func resetForSession(_ newSessionID: String) {
+        sessionID = newSessionID
+        hasSeededBaseline = false
+        seenMessageIDs.removeAll()
+        seenVisibleAssistantIDs.removeAll()
+        activeStreamingVisibleIDs.removeAll()
+        lastStreamingStartAt = nil
+    }
+
+    private static func hasVisibleContent(_ message: ChatRenderSnapshot.Message) -> Bool {
+        message.blocks.contains { block in
+            if block.type == "attachment" { return true }
+            if block.type == "text", let text = block.text {
+                return text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+            }
+            return false
+        }
+    }
+}
+
 /// Imperative + leaf-observable bridge between the chat screen and the pure-UIKit
 /// `NativeChatComposerBarView` so parent SwiftUI re-renders during connecting/recovery never
 /// rebuild or touch `ComposerUITextView`.
@@ -339,6 +539,9 @@ private final class FocusedMainThreadStallMonitor: @unchecked Sendable {
 final class ComposerHostBridge {
     var focusRequestToken: UInt64 = 0
     var voiceInputEnabled: Bool = true
+    @ObservationIgnored private(set) var jumpButtonState: ChatJumpButtonState = .hidden
+    @ObservationIgnored var onJumpStateChange: ((ChatJumpButtonState) -> Void)?
+    @ObservationIgnored var onJumpToBottom: () -> Void = {}
     @ObservationIgnored var canDictate: () -> Bool = { false }
     @ObservationIgnored var dictate: (@Sendable ([Float]) async throws -> String)?
     @ObservationIgnored var stopPlayback: () async -> Void = {}
@@ -348,6 +551,12 @@ final class ComposerHostBridge {
     @ObservationIgnored var onSent: () -> Void = {}
     @ObservationIgnored var onPreviewAttachment: (AgentAttachment) -> Void = { _ in }
     @ObservationIgnored var onError: (String) -> Void = { _ in }
+
+    func updateJumpState(_ state: ChatJumpButtonState) {
+        guard jumpButtonState != state else { return }
+        jumpButtonState = state
+        onJumpStateChange?(state)
+    }
 }
 
 /// Native UIKit container that docks the pure-UIKit `NativeChatComposerBarView` directly inside
@@ -439,12 +648,346 @@ private struct ChatKeyboardDockedRepresentable<Content: View>: UIViewControllerR
     }
 }
 
+/// Pass-through `UIVisualEffectView` hosting `UIGlassContainerEffect` so nearby Liquid Glass
+/// controls (floating scroll-to-bottom button + composer pill) share one glass sampling region
+/// while forwarding all touches outside those controls directly to the underlying transcript.
+@MainActor
+private final class PassthroughGlassContainerView: UIVisualEffectView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
+        for subview in contentView.subviews.reversed() {
+            guard !subview.isHidden, subview.alpha > 0.01, subview.isUserInteractionEnabled else { continue }
+            let local = convert(point, to: subview)
+            if let hit = subview.hitTest(local, with: event) {
+                return hit
+            }
+        }
+        return nil
+    }
+}
+
+/// Pure UIKit floating Liquid Glass scroll-to-bottom button anchored directly above the composer
+/// pill inside `ChatKeyboardDockedViewController`'s shared `UIGlassContainerEffect`.
+@MainActor
+final class NativeChatJumpToBottomButton: UIView {
+    let glassView = UIVisualEffectView(effect: nil)
+    let actionButton = UIButton(type: .system)
+    var onTap: () -> Void = {}
+
+    private let contentStack = UIStackView()
+    private let titleLabel = UILabel()
+    private let arrowImageView = UIImageView()
+    private var leadingPaddingConstraint: NSLayoutConstraint!
+    private var trailingPaddingConstraint: NSLayoutConstraint!
+    private var heightConstraint: NSLayoutConstraint!
+    private var minWidthConstraint: NSLayoutConstraint!
+    private var currentState: ChatJumpButtonState = .hidden
+    private var hasAppliedInitialState = false
+    nonisolated(unsafe) private var reduceTransparencyObserver: NSObjectProtocol?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configure()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let reduceTransparencyObserver {
+            NotificationCenter.default.removeObserver(reduceTransparencyObserver)
+        }
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard !isHidden, alpha > 0.01 else { return false }
+        let dx = min(0, (bounds.width - 44) * 0.5)
+        let dy = min(0, (bounds.height - 44) * 0.5)
+        return bounds.insetBy(dx: dx, dy: dy).contains(point)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard self.point(inside: point, with: event) else { return nil }
+        return actionButton
+    }
+
+    private func configure() {
+        backgroundColor = .clear
+        isHidden = true
+        alpha = 0
+
+        glassView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glassView)
+
+        actionButton.translatesAutoresizingMaskIntoConstraints = false
+        actionButton.accessibilityIdentifier = "assistant.jumpToBottom"
+        actionButton.accessibilityLabel = String(localized: "回到最新消息")
+        actionButton.addAction(UIAction { [weak self] _ in
+            ChatHaptics.jumpToBottom()
+            self?.onTap()
+        }, for: .touchUpInside)
+        glassView.contentView.addSubview(actionButton)
+
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.axis = .horizontal
+        contentStack.alignment = .center
+        contentStack.spacing = 5
+        contentStack.isUserInteractionEnabled = false
+        actionButton.addSubview(contentStack)
+
+        titleLabel.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13, weight: .medium))
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.isHidden = true
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        arrowImageView.contentMode = .scaleAspectFit
+        arrowImageView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        contentStack.addArrangedSubview(titleLabel)
+        contentStack.addArrangedSubview(arrowImageView)
+
+        leadingPaddingConstraint = contentStack.leadingAnchor.constraint(equalTo: actionButton.leadingAnchor, constant: 0)
+        trailingPaddingConstraint = contentStack.trailingAnchor.constraint(equalTo: actionButton.trailingAnchor, constant: 0)
+        heightConstraint = heightAnchor.constraint(equalToConstant: 38)
+        minWidthConstraint = widthAnchor.constraint(greaterThanOrEqualToConstant: 38)
+
+        NSLayoutConstraint.activate([
+            glassView.topAnchor.constraint(equalTo: topAnchor),
+            glassView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glassView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            actionButton.topAnchor.constraint(equalTo: glassView.contentView.topAnchor),
+            actionButton.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor),
+            actionButton.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor),
+            actionButton.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor),
+
+            contentStack.centerXAnchor.constraint(equalTo: actionButton.centerXAnchor),
+            contentStack.centerYAnchor.constraint(equalTo: actionButton.centerYAnchor),
+            leadingPaddingConstraint,
+            trailingPaddingConstraint,
+            heightConstraint,
+            minWidthConstraint,
+        ])
+
+        applyStyle()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: NativeChatJumpToBottomButton, _) in
+            self.applyStyle()
+        }
+        reduceTransparencyObserver = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applyStyle()
+            }
+        }
+    }
+
+    func applyStyle() {
+        let ink = UIColor(named: "PhoneInk") ?? .label
+        let paper = UIColor(named: "PhonePaper") ?? .secondarySystemBackground
+        let line = (UIColor(named: "PhoneLine") ?? .separator).resolvedColor(with: traitCollection)
+        let isDark = traitCollection.userInterfaceStyle == .dark
+
+        titleLabel.textColor = ink
+        arrowImageView.tintColor = ink
+        actionButton.tintColor = ink
+        updateIcon(hasNew: currentState.hasNew)
+
+        if UIAccessibility.isReduceTransparencyEnabled {
+            glassView.effect = nil
+            glassView.backgroundColor = paper
+            glassView.clipsToBounds = true
+            if #available(iOS 26.0, *) {
+                glassView.cornerConfiguration = .capsule()
+            } else {
+                glassView.layer.cornerRadius = heightConstraint.constant * 0.5
+                glassView.layer.cornerCurve = .continuous
+            }
+            glassView.layer.borderWidth = 0.5
+            glassView.layer.borderColor = line.cgColor
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOpacity = isDark ? 0.25 : 0.08
+            layer.shadowRadius = 8
+            layer.shadowOffset = CGSize(width: 0, height: 2)
+        } else if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            glassView.effect = glass
+            glassView.backgroundColor = .clear
+            glassView.clipsToBounds = false
+            glassView.cornerConfiguration = .capsule()
+            glassView.layer.borderWidth = 0
+            layer.shadowOpacity = 0
+        } else {
+            glassView.effect = UIBlurEffect(style: .systemChromeMaterial)
+            glassView.backgroundColor = .clear
+            glassView.clipsToBounds = true
+            glassView.layer.cornerRadius = heightConstraint.constant * 0.5
+            glassView.layer.cornerCurve = .continuous
+            glassView.layer.borderWidth = 0.5
+            glassView.layer.borderColor = line.cgColor
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOpacity = isDark ? 0.28 : 0.08
+            layer.shadowRadius = 10
+            layer.shadowOffset = CGSize(width: 0, height: 3)
+        }
+    }
+
+    private func updateIcon(hasNew: Bool) {
+        let size: CGFloat = hasNew ? 12 : 15
+        let config = UIImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+        arrowImageView.image = UIImage(systemName: "arrow.down", withConfiguration: config)
+    }
+
+    func update(state: ChatJumpButtonState, animated: Bool = true) {
+        let previous = currentState
+        let shouldAnimate = animated && hasAppliedInitialState && !UIAccessibility.isReduceMotionEnabled && window != nil
+        currentState = state
+        hasAppliedInitialState = true
+
+        let hasNewLabel = state.hasNew && !state.label.isEmpty
+        titleLabel.text = hasNewLabel ? state.label : nil
+        titleLabel.isHidden = !hasNewLabel
+        updateIcon(hasNew: hasNewLabel)
+        actionButton.accessibilityLabel = state.accessibilityLabel.isEmpty
+            ? String(localized: "回到最新消息")
+            : state.accessibilityLabel
+
+        let targetHeight: CGFloat = hasNewLabel ? 36 : 38
+        let targetPadding: CGFloat = hasNewLabel ? 14 : 0
+        heightConstraint.constant = targetHeight
+        minWidthConstraint.constant = targetHeight
+        leadingPaddingConstraint.constant = targetPadding
+        trailingPaddingConstraint.constant = -targetPadding
+        if #unavailable(iOS 26.0) {
+            glassView.layer.cornerRadius = targetHeight * 0.5
+        }
+
+        let visibilityChanged = previous.visible != state.visible
+        if state.visible {
+            isHidden = false
+            if visibilityChanged && shouldAnimate {
+                alpha = 0
+                transform = CGAffineTransform(translationX: 0, y: 6).scaledBy(x: 0.86, y: 0.86)
+                UIView.animate(
+                    withDuration: 0.24,
+                    delay: 0,
+                    usingSpringWithDamping: 0.84,
+                    initialSpringVelocity: 0.2,
+                    options: [.beginFromCurrentState, .allowUserInteraction]
+                ) {
+                    self.alpha = 1
+                    self.transform = .identity
+                }
+            } else {
+                alpha = 1
+                transform = .identity
+            }
+        } else {
+            if visibilityChanged && shouldAnimate {
+                UIView.animate(
+                    withDuration: 0.16,
+                    delay: 0,
+                    options: [.beginFromCurrentState, .curveEaseIn, .allowUserInteraction]
+                ) {
+                    self.alpha = 0
+                    self.transform = CGAffineTransform(translationX: 0, y: 4).scaledBy(x: 0.88, y: 0.88)
+                } completion: { [weak self] _ in
+                    guard let self, !self.currentState.visible else { return }
+                    self.isHidden = true
+                    self.transform = .identity
+                }
+            } else {
+                alpha = 0
+                transform = .identity
+                isHidden = true
+            }
+        }
+    }
+}
+
+/// GPU-composited soft bottom scroll edge fade sitting directly behind the floating iOS 26
+/// Liquid Glass composer pill so scrolled messages gently soften as they pass beneath the pill
+/// without sharp text competing against typed drafts or peeking into the gap above the TabBar.
+@MainActor
+private final class ComposerBottomEdgeFadeView: UIView {
+    override class var layerClass: AnyClass { CAGradientLayer.self }
+
+    private var gradientLayer: CAGradientLayer { layer as! CAGradientLayer }
+    private var canvasColor: UIColor = UIColor(named: "PhoneBackground") ?? .systemBackground
+    private var solidMode = false
+    private var featherLeadIn: CGFloat = 20
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        backgroundColor = .clear
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(canvas: UIColor, solid: Bool, featherLeadIn: CGFloat = 20) {
+        self.canvasColor = canvas
+        self.solidMode = solid
+        self.featherLeadIn = featherLeadIn
+        applyGradient()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        applyGradient()
+    }
+
+    private func applyGradient() {
+        let resolved = canvasColor.resolvedColor(with: traitCollection)
+        let height = max(1, bounds.height)
+        let lead = min(height, featherLeadIn)
+        if solidMode {
+            let cutoff = NSNumber(value: Double(max(0, lead - 8) / height))
+            gradientLayer.colors = [
+                resolved.withAlphaComponent(0).cgColor,
+                resolved.withAlphaComponent(0).cgColor,
+                resolved.cgColor,
+                resolved.cgColor,
+            ]
+            gradientLayer.locations = [0, cutoff, cutoff, 1]
+            return
+        }
+        let pTop = Double(min(1, lead / height))
+        let pMid = Double(min(1, (lead + 26) / height))
+        let pBottom = Double(min(1, (lead + 54) / height))
+        gradientLayer.colors = [
+            resolved.withAlphaComponent(0.0).cgColor,
+            resolved.withAlphaComponent(0.45).cgColor,
+            resolved.withAlphaComponent(0.82).cgColor,
+            resolved.withAlphaComponent(0.95).cgColor,
+            resolved.withAlphaComponent(0.98).cgColor,
+        ]
+        gradientLayer.locations = [
+            0,
+            NSNumber(value: pTop),
+            NSNumber(value: pMid),
+            NSNumber(value: pBottom),
+            1,
+        ]
+    }
+}
+
 @MainActor
 final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     weak var composerController: NativeComposerController?
     private weak var bridge: ComposerHostBridge?
     private let contentHost: UIHostingController<Content>
-    private let composerBackdropView = UIView()
+    private let composerBackdropView = ComposerBottomEdgeFadeView()
+    private let glassChromeContainer = PassthroughGlassContainerView(effect: nil)
+    let jumpToBottomButton = NativeChatJumpToBottomButton()
     let composerBar: NativeChatComposerBarView
     private var contentBottomConstraint: NSLayoutConstraint?
     private var composerBottomConstraint: NSLayoutConstraint?
@@ -456,6 +999,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     private let composerVerticalMargin: CGFloat = 8
     private let composerHorizontalMargin: CGFloat = 16
     nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var reduceTransparencyObserver: NSObjectProtocol?
 
     init(
         store: RemoteTaskStore?,
@@ -492,13 +1036,16 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         for observer in keyboardObservers {
             center.removeObserver(observer)
         }
+        if let reduceTransparencyObserver {
+            center.removeObserver(reduceTransparencyObserver)
+        }
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        applyCanvasPalette()
 
         contentHost.safeAreaRegions = [.container]
+        contentHost.additionalSafeAreaInsets.bottom = restingComposerHeight + composerVerticalMargin * 2
         contentHost.view.backgroundColor = .clear
         contentHost.view.translatesAutoresizingMaskIntoConstraints = false
         contentHost.view.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -507,6 +1054,13 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         composerBackdropView.translatesAutoresizingMaskIntoConstraints = false
         composerBackdropView.isUserInteractionEnabled = false
         composerBackdropView.isAccessibilityElement = false
+
+        glassChromeContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        jumpToBottomButton.translatesAutoresizingMaskIntoConstraints = false
+        jumpToBottomButton.onTap = { [weak self] in
+            self?.bridge?.onJumpToBottom()
+        }
 
         composerBar.translatesAutoresizingMaskIntoConstraints = false
         composerBar.setContentHuggingPriority(.required, for: .vertical)
@@ -517,13 +1071,11 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         contentHost.didMove(toParent: self)
 
         view.addSubview(composerBackdropView)
-        view.addSubview(composerBar)
+        view.addSubview(glassChromeContainer)
+        glassChromeContainer.contentView.addSubview(jumpToBottomButton)
+        glassChromeContainer.contentView.addSubview(composerBar)
 
-        let restingClearance = -(restingComposerHeight + composerVerticalMargin * 2)
-        let contentBottom = contentHost.view.bottomAnchor.constraint(
-            equalTo: view.safeAreaLayoutGuide.bottomAnchor,
-            constant: restingClearance
-        )
+        let contentBottom = contentHost.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         contentBottomConstraint = contentBottom
 
         let bottomConstraint = composerBar.bottomAnchor.constraint(
@@ -532,27 +1084,51 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         )
         composerBottomConstraint = bottomConstraint
 
-        // Keep `contentHost.view` decoupled from `composerBar.topAnchor` so keyboard frame jumps
-        // (e.g. WeType 0 -> 75 -> 361 -> 320 -> 361) and 1..5 line composer growth NEVER resize
-        // `UIHostingController` or `ChatWKWebView` synchronously during IME handshakes.
+        // Keep `contentHost.view` full-bleed and decoupled from `composerBar.topAnchor` so:
+        // 1) Scrolling chat messages refract naturally beneath the floating iOS 26 Liquid Glass
+        //    composer pill and jump-to-bottom button;
+        // 2) Keyboard frame jumps (e.g. WeType 0 -> 75 -> 361 -> 320 -> 361) and 1..5 line
+        //    composer growth NEVER resize `UIHostingController` or `ChatWKWebView` synchronously.
         NSLayoutConstraint.activate([
             contentHost.view.topAnchor.constraint(equalTo: view.topAnchor),
             contentHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             contentHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             contentBottom,
 
-            composerBackdropView.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: -composerVerticalMargin),
+            composerBackdropView.topAnchor.constraint(equalTo: composerBar.topAnchor, constant: -20),
             composerBackdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             composerBackdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             composerBackdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            composerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: composerHorizontalMargin),
-            composerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -composerHorizontalMargin),
+            glassChromeContainer.topAnchor.constraint(equalTo: view.topAnchor),
+            glassChromeContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            glassChromeContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            glassChromeContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            composerBar.leadingAnchor.constraint(equalTo: glassChromeContainer.contentView.leadingAnchor, constant: composerHorizontalMargin),
+            composerBar.trailingAnchor.constraint(equalTo: glassChromeContainer.contentView.trailingAnchor, constant: -composerHorizontalMargin),
             bottomConstraint,
+
+            jumpToBottomButton.centerXAnchor.constraint(equalTo: glassChromeContainer.contentView.centerXAnchor),
+            jumpToBottomButton.bottomAnchor.constraint(equalTo: composerBar.topAnchor, constant: -12),
+            jumpToBottomButton.leadingAnchor.constraint(greaterThanOrEqualTo: glassChromeContainer.contentView.leadingAnchor, constant: 24),
+            jumpToBottomButton.trailingAnchor.constraint(lessThanOrEqualTo: glassChromeContainer.contentView.trailingAnchor, constant: -24),
         ])
+
+        applyCanvasPalette()
+        wireJumpStateBridge(bridge)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: ChatKeyboardDockedViewController<Content>, _) in
             self.applyCanvasPalette()
+        }
+        reduceTransparencyObserver = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applyCanvasPalette()
+            }
         }
 
         installKeyboardObservers()
@@ -561,7 +1137,22 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     private func applyCanvasPalette() {
         let canvas = UIColor(named: "PhoneBackground") ?? .systemBackground
         view.backgroundColor = canvas
-        composerBackdropView.backgroundColor = canvas
+        if #available(iOS 26.0, *), !UIAccessibility.isReduceTransparencyEnabled {
+            composerBackdropView.configure(canvas: canvas, solid: false, featherLeadIn: 20)
+            let containerEffect = UIGlassContainerEffect()
+            containerEffect.spacing = 12
+            glassChromeContainer.effect = containerEffect
+        } else {
+            composerBackdropView.configure(canvas: canvas, solid: true, featherLeadIn: 20)
+            glassChromeContainer.effect = nil
+        }
+    }
+
+    private func wireJumpStateBridge(_ targetBridge: ComposerHostBridge?) {
+        targetBridge?.onJumpStateChange = { [weak self] state in
+            self?.jumpToBottomButton.update(state: state, animated: true)
+        }
+        jumpToBottomButton.update(state: targetBridge?.jumpButtonState ?? .hidden, animated: false)
     }
 
     override func viewDidLayoutSubviews() {
@@ -569,14 +1160,18 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         let composerHeight = composerBar.bounds.height
         guard composerHeight > 1 else { return }
         if !isComposerOwningKeyboard() && keyboardOverlapFromBottom <= 0.5 {
-            let targetResting = max(52, ceil(composerHeight))
-            restingComposerHeight = targetResting
-            let targetContentBottom = -(targetResting + composerVerticalMargin * 2)
-            if let contentBottomConstraint, abs(contentBottomConstraint.constant - targetContentBottom) > 1.0 {
-                contentBottomConstraint.constant = targetContentBottom
-            }
+            syncRestingContentBottomClearance(composerHeight: composerHeight)
         } else if keyboardOverlapFromBottom >= 120 {
             scheduleBottomInsetSync(immediateHide: false)
+        }
+    }
+
+    private func syncRestingContentBottomClearance(composerHeight: CGFloat) {
+        let targetResting = max(52, ceil(composerHeight))
+        restingComposerHeight = targetResting
+        let targetAdditionalBottom = targetResting + composerVerticalMargin * 2
+        if abs(contentHost.additionalSafeAreaInsets.bottom - targetAdditionalBottom) > 1.0 {
+            contentHost.additionalSafeAreaInsets.bottom = targetAdditionalBottom
         }
     }
 
@@ -623,7 +1218,11 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     ) {
         contentHost.rootView = content
         self.composerController = composerController
+        let bridgeChanged = self.bridge !== bridge
         self.bridge = bridge
+        if bridgeChanged {
+            wireJumpStateBridge(bridge)
+        }
         composerBar.updateConfiguration(
             store: store,
             controller: composerController,
@@ -726,6 +1325,9 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
                     view.layoutIfNeeded()
                 }
             }
+        }
+        if keyboardOverlapFromBottom <= 0.5, !isComposerOwningKeyboard(), composerBar.bounds.height > 1 {
+            syncRestingContentBottomClearance(composerHeight: composerBar.bounds.height)
         }
         scheduleBottomInsetSync(immediateHide: keyboardOverlapFromBottom <= 0.5)
     }
@@ -1359,7 +1961,7 @@ final class NativeChatComposerBarView: UIView,
     private var directFocusToken: UInt64 = 0
 
     // Pure UIKit subviews
-    private let pillView = UIView()
+    let pillGlassView = UIVisualEffectView(effect: nil)
     private let rootStack = UIStackView()
     private let attachmentScrollView = UIScrollView()
     private let attachmentStack = UIStackView()
@@ -1393,6 +1995,7 @@ final class NativeChatComposerBarView: UIView,
     private var lastMeasuredTextWidth: CGFloat = 0
     private var lastHasStoreForAttachmentButton: Bool?
     private var lastSendButtonCanSend: Bool?
+    private var lastShowsSendAction: Bool?
     private var hasConfiguredVoiceAudioHooks = false
     private weak var lastHookedEarphone: EarphoneCaptureRuntime?
     private var lastLoggedCharLen: Int = 0
@@ -1404,6 +2007,7 @@ final class NativeChatComposerBarView: UIView,
     private var observationGeneration: UInt64 = 0
     private var pendingObservationGeneration: UInt64?
     nonisolated(unsafe) private var backgroundObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var reduceTransparencyObserver: NSObjectProtocol?
 
     init(
         store: RemoteTaskStore?,
@@ -1451,6 +2055,9 @@ final class NativeChatComposerBarView: UIView,
     deinit {
         if let backgroundObserver {
             NotificationCenter.default.removeObserver(backgroundObserver)
+        }
+        if let reduceTransparencyObserver {
+            NotificationCenter.default.removeObserver(reduceTransparencyObserver)
         }
     }
 
@@ -1621,27 +2228,25 @@ final class NativeChatComposerBarView: UIView,
 
     private func configureHierarchy() {
         backgroundColor = .clear
-        pillView.translatesAutoresizingMaskIntoConstraints = false
-        pillView.layer.cornerRadius = 26
-        pillView.layer.cornerCurve = .continuous
-        addSubview(pillView)
+        pillGlassView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pillGlassView)
 
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         rootStack.axis = .vertical
         rootStack.alignment = .fill
         rootStack.spacing = 4
-        pillView.addSubview(rootStack)
+        pillGlassView.contentView.addSubview(rootStack)
 
         NSLayoutConstraint.activate([
-            pillView.topAnchor.constraint(equalTo: topAnchor),
-            pillView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            pillView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            pillView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            pillGlassView.topAnchor.constraint(equalTo: topAnchor),
+            pillGlassView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            pillGlassView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            pillGlassView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            rootStack.topAnchor.constraint(equalTo: pillView.topAnchor, constant: 4),
-            rootStack.leadingAnchor.constraint(equalTo: pillView.leadingAnchor, constant: 4),
-            rootStack.trailingAnchor.constraint(equalTo: pillView.trailingAnchor, constant: -4),
-            rootStack.bottomAnchor.constraint(equalTo: pillView.bottomAnchor, constant: -4),
+            rootStack.topAnchor.constraint(equalTo: pillGlassView.contentView.topAnchor, constant: 4),
+            rootStack.leadingAnchor.constraint(equalTo: pillGlassView.contentView.leadingAnchor, constant: 4),
+            rootStack.trailingAnchor.constraint(equalTo: pillGlassView.contentView.trailingAnchor, constant: -4),
+            rootStack.bottomAnchor.constraint(equalTo: pillGlassView.contentView.bottomAnchor, constant: -4),
         ])
 
         // 1. Pure UIKit horizontal attachment strip
@@ -1699,11 +2304,13 @@ final class NativeChatComposerBarView: UIView,
 
         textViewHeightConstraint = textView.heightAnchor.constraint(equalToConstant: textView.minBoxHeight)
         textViewHeightConstraint.priority = UILayoutPriority(999)
-        textViewLeadingToAttach = textView.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 6)
+        textViewLeadingToAttach = textView.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 2)
         textViewLeadingToRow = textView.leadingAnchor.constraint(equalTo: inputRowView.leadingAnchor)
         let inputRowMinHeight = inputRowView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
         inputRowMinHeight.priority = UILayoutPriority(999)
 
+        // Single shared trailing 44×44 slot: microphone when empty, send button once text or attachments exist.
+        // Keeping both anchored to the exact same trailing frame avoids any horizontal text reflow during IME input.
         NSLayoutConstraint.activate([
             attachButton.leadingAnchor.constraint(equalTo: inputRowView.leadingAnchor),
             attachButton.bottomAnchor.constraint(equalTo: inputRowView.bottomAnchor),
@@ -1712,11 +2319,11 @@ final class NativeChatComposerBarView: UIView,
 
             textView.topAnchor.constraint(equalTo: inputRowView.topAnchor),
             textView.bottomAnchor.constraint(equalTo: inputRowView.bottomAnchor),
-            textView.trailingAnchor.constraint(equalTo: micButton.leadingAnchor, constant: -6),
+            textView.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -4),
             textViewHeightConstraint,
 
+            micButton.trailingAnchor.constraint(equalTo: inputRowView.trailingAnchor),
             micButton.bottomAnchor.constraint(equalTo: inputRowView.bottomAnchor),
-            micButton.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -6),
             micButton.widthAnchor.constraint(equalToConstant: 44),
             micButton.heightAnchor.constraint(equalToConstant: 44),
 
@@ -1772,6 +2379,17 @@ final class NativeChatComposerBarView: UIView,
             self.applyDynamicTypeMetrics()
             self.rebuildAttachmentStrip(attachments: self.store?.draftAttachments ?? [])
         }
+        reduceTransparencyObserver = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.applyPalette()
+                self.rebuildAttachmentStrip(attachments: self.store?.draftAttachments ?? [])
+            }
+        }
     }
 
     private static func resolvedCaptionFont() -> UIFont {
@@ -1814,7 +2432,7 @@ final class NativeChatComposerBarView: UIView,
         attachCircleView.layer.cornerCurve = .continuous
         attachButton.addSubview(attachCircleView)
 
-        attachIconView.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium))
+        attachIconView.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .regular))
         attachIconView.translatesAutoresizingMaskIntoConstraints = false
         attachIconView.isUserInteractionEnabled = false
         attachCircleView.addSubview(attachIconView)
@@ -1905,12 +2523,43 @@ final class NativeChatComposerBarView: UIView,
         lastSendButtonCanSend = nil
         let ink = UIColor(named: "PhoneInk") ?? .label
         let muted = UIColor(named: "PhoneMuted") ?? .secondaryLabel
-        let surface = UIColor(named: "PhoneSurface") ?? .secondarySystemBackground
-        pillView.backgroundColor = surface
+        let paper = UIColor(named: "PhonePaper") ?? .secondarySystemBackground
+        let line = (UIColor(named: "PhoneLine") ?? .separator).resolvedColor(with: traitCollection)
+
+        if UIAccessibility.isReduceTransparencyEnabled {
+            pillGlassView.effect = nil
+            pillGlassView.backgroundColor = paper
+            pillGlassView.clipsToBounds = true
+            if #available(iOS 26.0, *) {
+                pillGlassView.cornerConfiguration = .capsule(maximumRadius: 26)
+            } else {
+                pillGlassView.layer.cornerRadius = 26
+                pillGlassView.layer.cornerCurve = .continuous
+            }
+            pillGlassView.layer.borderWidth = 0.5
+            pillGlassView.layer.borderColor = line.cgColor
+        } else if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            pillGlassView.effect = glass
+            pillGlassView.backgroundColor = .clear
+            pillGlassView.clipsToBounds = false
+            pillGlassView.cornerConfiguration = .capsule(maximumRadius: 26)
+            pillGlassView.layer.borderWidth = 0
+        } else {
+            pillGlassView.effect = UIBlurEffect(style: .systemChromeMaterial)
+            pillGlassView.backgroundColor = .clear
+            pillGlassView.clipsToBounds = true
+            pillGlassView.layer.cornerRadius = 26
+            pillGlassView.layer.cornerCurve = .continuous
+            pillGlassView.layer.borderWidth = 0.5
+            pillGlassView.layer.borderColor = line.cgColor
+        }
+
         tintColor = ink
         attachButton.tintColor = ink
         attachIconView.tintColor = ink
-        attachCircleView.backgroundColor = ink.withAlphaComponent(0.06)
+        attachCircleView.backgroundColor = .clear
         micButton.tintColor = ink
         importingLabel.textColor = muted
         voiceFailureLabel.textColor = muted
@@ -2165,23 +2814,58 @@ final class NativeChatComposerBarView: UIView,
     private func updateSendButtonState() {
         let hasText = hasNonWhitespaceText()
         let hasAttachments = !(store?.draftAttachments.isEmpty ?? true)
-        let canSend = (hasText || hasAttachments) && !isImportingAttachments && !voice.isActive
-        guard lastSendButtonCanSend != canSend else { return }
+        let showsSendAction = (hasText || hasAttachments) && !voice.isActive
+        let canSend = showsSendAction && !isImportingAttachments
+
+        let modeChanged = lastShowsSendAction != showsSendAction
+        let canSendChanged = lastSendButtonCanSend != canSend
+        guard modeChanged || canSendChanged else { return }
+
+        let shouldAnimateSwap = modeChanged
+            && lastShowsSendAction != nil
+            && window != nil
+            && !UIAccessibility.isReduceMotionEnabled
+
+        lastShowsSendAction = showsSendAction
         lastSendButtonCanSend = canSend
+
+        sendButton.isHidden = !showsSendAction
+        micButton.isHidden = showsSendAction
         sendButton.isEnabled = canSend
 
         let ink = UIColor(named: "PhoneInk") ?? .label
         let canvas = UIColor(named: "PhoneBackground") ?? .systemBackground
         let muted = UIColor(named: "PhoneMuted") ?? .secondaryLabel
-        sendCircleView.backgroundColor = ink.withAlphaComponent(canSend ? 1.0 : 0.12)
+        sendCircleView.backgroundColor = ink.withAlphaComponent(canSend ? 1.0 : 0.18)
         sendIconView.tintColor = canSend ? canvas : muted
+
+        if shouldAnimateSwap {
+            let incomingView: UIView = showsSendAction ? sendCircleView : micButton
+            incomingView.alpha = 0
+            incomingView.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+            UIView.animate(
+                withDuration: 0.18,
+                delay: 0,
+                usingSpringWithDamping: 0.82,
+                initialSpringVelocity: 0.2,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
+                incomingView.alpha = 1
+                incomingView.transform = .identity
+            }
+        } else {
+            sendCircleView.alpha = 1
+            sendCircleView.transform = .identity
+            micButton.alpha = 1
+            micButton.transform = .identity
+        }
     }
 
     func prepareHeightForContainerWidth(_ containerWidth: CGFloat) {
         guard containerWidth > 1 else { return }
         let pillPadding: CGFloat = 8
-        let trailingControls: CGFloat = 44 + 6 + 44 + 6
-        let leadingControls: CGFloat = store != nil ? (44 + 6) : 0
+        let trailingControls: CGFloat = 44 + 4
+        let leadingControls: CGFloat = store != nil ? (44 + 2) : 0
         let textWidth = max(1, containerWidth - pillPadding - leadingControls - trailingControls)
         updateTextViewHeightIfNeeded(forWidth: textWidth)
     }
@@ -2202,6 +2886,7 @@ final class NativeChatComposerBarView: UIView,
     // MARK: - UITextViewDelegate (Strict markedTextRange Isolation)
 
     func textViewDidBeginEditing(_ textView: UITextView) {
+        ChatHaptics.prepareForSend()
         controller?.handleFocusChange(true) { [weak self] in
             guard let self else { return }
             if let bridge = self.bridge {
@@ -2648,6 +3333,9 @@ final class NativeChatComposerBarView: UIView,
         let ink = UIColor(named: "PhoneInk") ?? .label
         let muted = UIColor(named: "PhoneMuted") ?? .secondaryLabel
         let surface = UIColor(named: "PhoneSurface") ?? .secondarySystemBackground
+        let chipBackground = UIAccessibility.isReduceTransparencyEnabled
+            ? surface
+            : ink.withAlphaComponent(0.08)
         let canvas = UIColor(named: "PhoneBackground") ?? .systemBackground
 
         let container = AttachmentChipContainerView()
@@ -2658,7 +3346,7 @@ final class NativeChatComposerBarView: UIView,
         if item.recording != nil {
             let pill = UIView()
             pill.translatesAutoresizingMaskIntoConstraints = false
-            pill.backgroundColor = surface
+            pill.backgroundColor = chipBackground
             pill.layer.cornerRadius = 12
             pill.layer.cornerCurve = .continuous
             pill.accessibilityIdentifier = "assistant.recording-reference"
@@ -2691,7 +3379,7 @@ final class NativeChatComposerBarView: UIView,
         } else {
             let previewButton = UIButton(type: .custom)
             previewButton.translatesAutoresizingMaskIntoConstraints = false
-            previewButton.backgroundColor = surface
+            previewButton.backgroundColor = chipBackground
             previewButton.layer.cornerRadius = 12
             previewButton.layer.cornerCurve = .continuous
             previewButton.clipsToBounds = true
