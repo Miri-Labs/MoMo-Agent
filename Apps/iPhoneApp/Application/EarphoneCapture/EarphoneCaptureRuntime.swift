@@ -409,6 +409,7 @@ final class EarphoneCaptureRuntime {
             throw error
         }
         self.engine = engine
+        log.record("epoch.started", ["inputHz": "\(Int(input.sampleRate))", "route": route.routeDescription])
         epochFrames = 0
         let directory = encoderDirectory.appendingPathComponent(sessionID.uuidString).appendingPathComponent(epochID.uuidString)
         let store = store, device = deviceID, build = sourceBuild
