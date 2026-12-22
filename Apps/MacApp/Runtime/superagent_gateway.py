@@ -735,7 +735,7 @@ class SuperAgentGateway:
         self._weekly_wrapped_task: asyncio.Task | None = None
         self._weekly_wrapped_stop: threading.Event | None = None
         self._weekly_wrapped_last_attempt: dict[str, float] = {}
-        self._horizon_review_last_attempt: dict[str, float] = {}
+        self._settled_scheduled_ticket_ids: set[str] = set()
         self._transcript_scan_deferred = False
         self._pending_transcript_sources: dict[str, dict[str, object]] = {}
         self._pending_transcript_event = asyncio.Event()
@@ -777,10 +777,6 @@ class SuperAgentGateway:
         app.router.add_post("/momo/v1/weekly-wrapped/generate", self.handle_generate_weekly_wrapped)
         app.router.add_get("/momo/v1/weekly-wrapped/config", self.handle_get_weekly_wrapped_config)
         app.router.add_post("/momo/v1/weekly-wrapped/config", self.handle_post_weekly_wrapped_config)
-        app.router.add_get("/momo/v1/horizon-review/runs", self.handle_list_horizon_review)
-        app.router.add_post("/momo/v1/horizon-review/run", self.handle_run_horizon_review)
-        app.router.add_get("/momo/v1/horizon-review/config", self.handle_get_horizon_review_config)
-        app.router.add_post("/momo/v1/horizon-review/config", self.handle_post_horizon_review_config)
         app.router.add_get("/momo/v1/memories/learned-preferences", self.handle_get_learned_preferences)
         app.router.add_post("/momo/v1/memories/learned-preferences/decide", self.handle_decide_learned_preference)
         app.router.add_post("/momo/v1/memories/learned-preferences/edit", self.handle_edit_learned_preference)
@@ -832,6 +828,8 @@ class SuperAgentGateway:
                 if str(uuid.UUID(operation)) == operation and (path.is_file() or path.is_symlink()):
                     path.unlink(missing_ok=True)
         self._ensure_proactive_baseline()
+        with suppress(Exception):
+            self.scheduled_tasks.ensure_default_horizon_task()
         # Older releases could acknowledge queued work without committing its trigger.
         # The original prompt and mode may be missing; expose the failure rather than guessing and replaying.
         with self.bridge.db:
@@ -2249,7 +2247,7 @@ class SuperAgentGateway:
         self._cached_state = state
         self._cached_tickets = tickets
         self._cached_decisions = decisions
-        self._sync_horizon_ticket_outcomes(tickets)
+        self._sync_scheduled_ticket_outcomes(tickets)
         self._sync_dsh_session_usage(state)
         orch_error, orch_notice, orch_checked = self._inspect_dsh_provider_health(state, tickets, decisions)
 
@@ -2945,7 +2943,6 @@ class SuperAgentGateway:
                 self._maybe_ensure_today_interest_reading()
                 self._maybe_dynamic_refresh_today()
                 self._maybe_schedule_weekly_wrapped()
-                await self._maybe_schedule_horizon_review()
             except Exception:
                 log.exception("Morning briefing delivery failed")
             await asyncio.sleep(60)
@@ -3411,200 +3408,40 @@ class SuperAgentGateway:
             status=202,
         )
 
-    # ── Horizon Review (Reuses MoMo's Real Tool-Using Agent Runtime) ────────────
-
-    def _sync_horizon_ticket_outcomes(self, tickets: list[dict]) -> None:
-        """Record silent (`dropped`) or failed/stopped outcomes for DSH Horizon Review workers."""
+    def _sync_scheduled_ticket_outcomes(self, tickets: list[dict]) -> None:
+        """Settle ended silent-drop/failed/stopped DSH scheduled task tickets once per ticket ID."""
         if not tickets:
             return
-        import horizon_review
-
+        changed = False
         for ticket in tickets:
             if not isinstance(ticket, dict) or ticket.get("state") != "ended":
                 continue
-            threads = ticket.get("threads") or []
-            edition_id = ""
-            for th in threads:
-                clean = str(th or "").removeprefix("momo:")
-                if clean.startswith("horizon:"):
-                    edition_id = clean.split(":", 1)[1].strip()
-                    break
-            if not edition_id or not horizon_review.edition_exists(self.data, edition_id):
+            tid = str(ticket.get("id") or "").strip()
+            if not tid or tid in self._settled_scheduled_ticket_ids:
+                continue
+            task_id = ""
+            for th in self._thread_keys(ticket.get("threads")):
+                clean = th.removeprefix("momo:")
+                if clean.startswith("scheduled:"):
+                    parts = clean.split(":")
+                    if len(parts) >= 2 and parts[1]:
+                        task_id = parts[1]
+                        break
+            if not task_id:
                 continue
             ended = ticket.get("ended") if isinstance(ticket.get("ended"), dict) else {}
             outcome = str(ended.get("outcome") or ticket.get("outcome") or "").strip().lower()
-            if outcome == "dropped":
-                status = "silent"
-            elif outcome in ("failed", "stopped"):
-                status = outcome
-            else:
+            status_map = {"dropped": "skipped", "failed": "failed", "stopped": "cancelled"}
+            mapped = status_map.get(outcome)
+            if not mapped:
                 continue
+            self._settled_scheduled_ticket_ids.add(tid)
             summary = str(ended.get("summary") or ticket.get("summary") or "").strip()
             with suppress(Exception):
-                horizon_review.record_horizon_outcome(
-                    self.data,
-                    edition_id=edition_id,
-                    status=status,
-                    delivered=False,
-                    summary=summary or "本周跨周巡检核实后无需打扰，已静默结案。",
-                )
-
-    async def _maybe_schedule_horizon_review(self) -> dict | None:
-        if self._background_hold() or self._stopping:
-            return None
-        import horizon_review
-
-        due = horizon_review.due_horizon_window(self.data)
-        if due is None:
-            return None
-        edition_id, as_of_day = due
-        if horizon_review.edition_exists(self.data, edition_id):
-            return None
-        last_attempt = self._horizon_review_last_attempt.get(edition_id, 0.0)
-        if (time.time() - last_attempt) < 1800.0:
-            return None
-        self._horizon_review_last_attempt[edition_id] = time.time()
-        try:
-            evidence = await asyncio.to_thread(
-                horizon_review.build_horizon_evidence,
-                self.data,
-                as_of=as_of_day,
-                exclude_edition_id=edition_id,
-            )
-        except Exception:
-            log.exception("Horizon review evidence build failed for %s (as_of=%s)", edition_id, as_of_day)
-            return None
-        if not horizon_review.has_sufficient_evidence(evidence):
-            log.info("Skipping horizon review %s: insufficient evidence", edition_id)
-            return None
-        return self._dispatch_horizon_review(
-            edition_id=edition_id,
-            as_of=as_of_day,
-            evidence=evidence,
-            trigger_kind="scheduled",
-        )
-
-    def _dispatch_horizon_review(
-        self,
-        *,
-        edition_id: str,
-        as_of: str,
-        evidence: dict,
-        trigger_kind: str = "scheduled",
-    ) -> dict:
-        """Dispatch Horizon Review into MoMo's real Agent runtime (DSH Worker; overridden by AgyGateway)."""
-        import horizon_review
-
-        prompt_text = horizon_review.build_horizon_agent_prompt(evidence, trigger_kind=trigger_kind)
-        thread_id = f"horizon:{edition_id}"
-        work_id = f"horizon-{edition_id}-{int(time.time())}"
-        horizon_review.archive_horizon_run(
-            self.data,
-            edition_id=edition_id,
-            as_of=as_of,
-            lookback_days=evidence["lookback_days"],
-            status="dispatched",
-            work_id=work_id,
-            evidence_summary=evidence["summary"],
-        )
-        self.bridge.enqueue_trigger(
-            trigger_id=f"momo:horizon:{work_id}",
-            kind="life_signals",
-            thread_id=thread_id,
-            message_id=work_id,
-            actor_id="owner",
-            actor_name="User",
-            addressed=True,
-            human=True,
-            observed=False,
-            text=prompt_text,
-            title=f"跨周巡检 · {edition_id}",
-        )
-        self._trigger_wakeup.set()
-        self.publish_live_state()
-        log.info("Dispatched Horizon Review %s (as_of=%s, trigger_kind=%s, work_id=%s)", edition_id, as_of, trigger_kind, work_id)
-        return {
-            "ok": True,
-            "status": "started",
-            "edition_id": edition_id,
-            "as_of": as_of,
-            "lookback_days": evidence["lookback_days"],
-            "work_id": work_id,
-            "evidence_summary": evidence["summary"],
-        }
-
-    async def handle_list_horizon_review(self, request: web.Request) -> web.Response:
-        if refused := self._check_bearer(request):
-            return refused
-        import horizon_review
-
-        return web.json_response(
-            {
-                "ok": True,
-                "config": horizon_review.read_horizon_config(self.data),
-                "runs": horizon_review.list_archived_runs(self.data),
-            }
-        )
-
-    async def handle_get_horizon_review_config(self, request: web.Request) -> web.Response:
-        if refused := self._check_bearer(request):
-            return refused
-        import horizon_review
-
-        return web.json_response({"ok": True, "config": horizon_review.read_horizon_config(self.data)})
-
-    async def handle_post_horizon_review_config(self, request: web.Request) -> web.Response:
-        if refused := self._check_bearer(request):
-            return refused
-        import horizon_review
-
-        body = await request.json()
-        if not isinstance(body, dict):
-            return web.json_response({"ok": False, "error": "json_object_required"}, status=400)
-        cfg = horizon_review.write_horizon_config(self.data, body)
-        return web.json_response({"ok": True, "config": cfg})
-
-    async def handle_run_horizon_review(self, request: web.Request) -> web.Response:
-        if refused := self._check_bearer(request):
-            return refused
-        if (wait_resp := self._provider_wait_response()) is not None:
-            return wait_resp
-        import horizon_review
-
-        body: dict = {}
-        if request.can_read_body:
-            raw = await request.read()
-            if raw:
-                with suppress(Exception):
-                    parsed = json.loads(raw)
-                    if isinstance(parsed, dict):
-                        body = parsed
-        as_of = str(body["as_of"]).strip() if body.get("as_of") else None
-        lookback_days = int(body["lookback_days"]) if body.get("lookback_days") is not None else None
-        if as_of:
-            try:
-                as_of_date = datetime.fromisoformat(as_of).date()
-            except ValueError:
-                return web.json_response({"ok": False, "error": "invalid_as_of_date"}, status=400)
-        else:
-            as_of_date = datetime.now().astimezone().date()
-        resolved_as_of = as_of_date.isoformat()
-        edition_id = horizon_review.iso_week_edition_id(as_of_date)
-
-        evidence = await asyncio.to_thread(
-            horizon_review.build_horizon_evidence,
-            self.data,
-            as_of=resolved_as_of,
-            lookback_days=lookback_days,
-            exclude_edition_id=edition_id,
-        )
-        result = self._dispatch_horizon_review(
-            edition_id=edition_id,
-            as_of=resolved_as_of,
-            evidence=evidence,
-            trigger_kind="manual",
-        )
-        return web.json_response(result, status=202)
+                self.scheduled_tasks.record_outcome(task_id, status=mapped, summary=summary or None)
+                changed = True
+        if changed:
+            self._notify_scheduled_tasks_changed()
 
     # ── User-Defined Scheduled Tasks (/momo/v1/scheduled-tasks*) ────────────────
 
@@ -3661,6 +3498,7 @@ class SuperAgentGateway:
             text=prompt_text,
             title=task["title"],
         )
+        self._trigger_wakeup.set()
         self._notify_scheduled_tasks_changed()
         self.publish_live_state()
 
@@ -5593,7 +5431,7 @@ class SuperAgentGateway:
         from contextlib import closing
         from context_store import Conflict, ContextStore, logical_local_date, read_day_start_hour
         from health_store import read_health
-        from momo_memory import MEMORY_SCHEMA, MoMoMemory, execute_memory_tool
+        from momo_memory import MEMORY_SCHEMA, MIND_HOT_MAX_CHARS, MoMoMemory, execute_memory_tool
         import memory_review
         from phone_sources import KINDS as PHONE_SOURCE_KINDS, read_phone_sources
 
@@ -5603,7 +5441,13 @@ class SuperAgentGateway:
         with momo_mem.store() as mem_store:
             blocks = [b for t in ("user", "memory") if (b := mem_store.format_for_system_prompt(t))]
             compaction_alerts = mem_store.compaction_needed()
-        memory_context = "\n\n".join(blocks) if blocks else "(Current USER.md and MEMORY.md are both empty.)"
+        mind_path = momo_mem.memories_dir / "MIND.md"
+        if mind_path.is_file():
+            with suppress(OSError):
+                mind_body = mind_path.read_text(encoding="utf-8").strip()[:MIND_HOT_MAX_CHARS]
+                if mind_body:
+                    blocks.append(f"## MIND.md (Live First-Person Theory-of-Mind State)\n{mind_body}")
+        memory_context = "\n\n".join(blocks) if blocks else "(Current USER.md, MEMORY.md, and MIND.md are empty.)"
         if compaction_alerts:
             alert_lines = [
                 f"- `{a['file']}` is at {int(a['ratio'] * 100)}% ({a['chars']:,}/{a['limit']:,} chars) — "
@@ -6640,10 +6484,7 @@ class SuperAgentGateway:
             or basis_scope.get("stream") == "scheduled_task"
             or any(th.removeprefix("momo:").startswith("scheduled:") for th in threads)
         )
-        is_horizon = any(th.removeprefix("momo:").startswith("horizon:") for th in threads)
-        if is_horizon:
-            origin_kind, origin_label = "horizon_review", "跨周巡检"
-        elif is_scheduled:
+        if is_scheduled:
             origin_kind, origin_label = "scheduled", "定时任务"
         elif is_transcript:
             origin_kind, origin_label = "proactive_transcript", "录音主动派发"
@@ -9015,10 +8856,14 @@ class SuperAgentGateway:
                     # The fallback may have delivered the question first. Send the verified answer separately.
                     out_id = explanation_id
                     text = explanation
-        elif ticket and ticket_strength(ticket) == "inferred" and not is_ack:
+        elif ticket and not is_ack:
             ended = ticket.get("ended")
             outcome = ended.get("outcome") if isinstance(ended, dict) else ended
-            if active_attention(ticket) or ticket.get("action") in ("blocked", "failed") or outcome == "dropped":
+            is_scheduled_channel = channel_id.removeprefix("momo:").startswith("scheduled:")
+            if ticket_strength(ticket) == "inferred":
+                if active_attention(ticket) or ticket.get("action") in ("blocked", "failed") or outcome == "dropped":
+                    return web.json_response({"status": "gone"}, status=410)
+            elif is_scheduled_channel and outcome == "dropped":
                 return web.json_response({"status": "gone"}, status=410)
 
         existing = self.bridge.db.execute("SELECT * FROM outbound_receipts WHERE id=?", (out_id,)).fetchone()
@@ -9192,21 +9037,6 @@ class SuperAgentGateway:
                             now_ts=now,
                         )
                         self._notify_scheduled_tasks_changed()
-            elif clean_channel.startswith("horizon:"):
-                edition_id = clean_channel.split(":", 1)[1].strip()
-                if edition_id:
-                    with suppress(Exception):
-                        import horizon_review
-
-                        horizon_review.record_horizon_outcome(
-                            self.data,
-                            edition_id=edition_id,
-                            status="notify" if terminal_status == "completed" else terminal_status,
-                            delivered=True,
-                            message_id=msg_id,
-                            summary=text[:300],
-                            now_ts=now,
-                        )
         self.publish_live_state()
         return web.json_response({"status": "sent", "message_id": msg_id})
 

@@ -593,7 +593,7 @@ export function momoMemoryPromptBlock(options: { includeBriefing?: boolean } = {
   if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`)
   const memMd = readMd('MEMORY.md', 4000)
   if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`)
-  const mindMd = readMd('MIND.md')
+  const mindMd = readMd('MIND.md', 8000)
   if (mindMd) sections.push(`### MIND.md (用户当前第一人称心智与未闭环挂念)\n${mindMd}`)
   const prefsMd = readMd('PROACTIVE_PREFERENCES.md', 5000)
   if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`)

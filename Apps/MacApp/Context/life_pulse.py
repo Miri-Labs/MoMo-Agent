@@ -31,7 +31,7 @@ from momo_choices_parser import (
     strip_momo_choices_blocks,
     value_contains_action_confirm,
 )
-from momo_memory import memory_home
+from momo_memory import MIND_HOT_MAX_CHARS, memory_home
 from situational_context import read_situational_context
 from transcript_speakers import classify_transcript_span
 
@@ -885,7 +885,7 @@ def _read_proactive_preferences(data_dir) -> str:
 
 
 def _read_mind_state(data_dir) -> str:
-    """Read live first-person mental state (`MIND.md`) without artificial truncation."""
+    """Read live first-person mental state (`MIND.md`) under the high defensive safety belt."""
     if data_dir is None:
         return ""
     base = Path(data_dir)
@@ -896,7 +896,7 @@ def _read_mind_state(data_dir) -> str:
             except OSError:
                 continue
             if text:
-                return text
+                return text[:MIND_HOT_MAX_CHARS]
     return ""
 
 

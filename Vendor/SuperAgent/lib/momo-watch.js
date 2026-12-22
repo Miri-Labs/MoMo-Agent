@@ -21,7 +21,8 @@ const LoopbackBridgeUrlSchema = z.string().url().refine((raw) => {
 const MomoStreamSchema = z.enum([
 	"chat",
 	"transcripts",
-	"life_signals"
+	"life_signals",
+	"scheduled_task"
 ]);
 const MomoConfigSchema = z.object({
 	bridgeUrl: LoopbackBridgeUrlSchema.default("http://127.0.0.1:8787"),
@@ -158,6 +159,9 @@ function momoLink(address) {
 		} : address.stream === "life_signals" ? {
 			zh: "生活上下文主动推送",
 			en: "Life signal proactive channel"
+		} : address.stream === "scheduled_task" ? {
+			zh: "定时任务主动推送",
+			en: "Scheduled task channel"
 		} : {
 			zh: "MoMo 对话",
 			en: "MoMo chat"

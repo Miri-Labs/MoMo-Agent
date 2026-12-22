@@ -9,6 +9,7 @@ declare const MomoStreamSchema: z.ZodEnum<{
   chat: "chat";
   transcripts: "transcripts";
   life_signals: "life_signals";
+  scheduled_task: "scheduled_task";
 }>;
 type MomoStream = z.infer<typeof MomoStreamSchema>;
 declare const MomoConfigSchema: z.ZodObject<{
@@ -18,12 +19,12 @@ declare const MomoConfigSchema: z.ZodObject<{
   readPageSize: z.ZodDefault<z.ZodNumber>;
   chat: z.ZodDefault<z.ZodBoolean>;
   transcripts: z.ZodDefault<z.ZodEnum<{
-    none: "none";
     all: "all";
+    none: "none";
   }>>;
   lifeSignals: z.ZodDefault<z.ZodEnum<{
-    none: "none";
     all: "all";
+    none: "none";
   }>>;
 }, z.core.$strict>;
 type MomoConfig = z.infer<typeof MomoConfigSchema>;
@@ -34,6 +35,7 @@ declare const MomoBridgeEventSchema: z.ZodObject<{
     chat: "chat";
     transcripts: "transcripts";
     life_signals: "life_signals";
+    scheduled_task: "scheduled_task";
   }>;
   chat_mode: z.ZodOptional<z.ZodEnum<{
     standard: "standard";

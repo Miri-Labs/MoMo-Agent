@@ -24,8 +24,27 @@ from context_store import Conflict
 ENTRY_DELIMITER = "\n§\n"
 DEFAULT_MEMORY_CHAR_LIMIT = 10_000
 DEFAULT_USER_CHAR_LIMIT = 4_000
+# High defensive safety belt for hot-injected MIND.md. MIND.md stays compact naturally via
+# Dream's semantic live-only + pointer invariants (not a tight char cap); this ceiling only
+# guards every turn against pathological runaway edits.
+MIND_HOT_MAX_CHARS = 8_000
 COMPACT_HIGH_WATERMARK = 0.80
 COMPACT_TARGET_WATERMARK = 0.65
+
+_ROOT_NOTEBOOK_TARGETS: dict[str, tuple[str, str, str]] = {
+    "BRIEFING": ("briefing", "BRIEFING", "BRIEFING.md"),
+    "PROACTIVE_PREFERENCES": ("note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md"),
+    "PROACTIVE-PREFERENCES": ("note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md"),
+    "LEARNINGS": ("note", "LEARNINGS", "LEARNINGS.md"),
+    "MIND": ("note", "MIND", "MIND.md"),
+}
+
+
+def _resolve_root_notebook(token: str) -> tuple[str, str, str] | None:
+    key = str(token or "").strip().upper()
+    if key.endswith(".MD"):
+        key = key[:-3]
+    return _ROOT_NOTEBOOK_TARGETS.get(key)
 MEMORY_BLOCK_HEADERS = {
     "memory": "MEMORY (your personal notes)",
     "user": "USER PROFILE (who the user is)",
@@ -984,14 +1003,11 @@ class MoMoMemory:
             upper_single = raw_path.upper()
             if upper_single in {"MEMORY.MD", "USER.MD", "MEMORY", "USER"}:
                 raise ValueError("Use the 'memory' / 'update_core_memory' tool to edit MEMORY.md or USER.md.")
-            if upper_single in {"BRIEFING.MD", "BRIEFING"}:
-                return "briefing", "BRIEFING", "BRIEFING.md", self.memories_dir / "BRIEFING.md"
-            if upper_single in {"PROACTIVE_PREFERENCES.MD", "PROACTIVE_PREFERENCES", "PROACTIVE-PREFERENCES.MD", "PROACTIVE-PREFERENCES"}:
-                return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
-            if upper_single in {"LEARNINGS.MD", "LEARNINGS"}:
-                return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
-            if upper_single in {"MIND.MD", "MIND"}:
-                return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
+            if "/" not in raw_path:
+                root_hit = _resolve_root_notebook(raw_path)
+                if root_hit is not None:
+                    kind, slug_name, rel_name = root_hit
+                    return kind, slug_name, rel_name, self.memories_dir / rel_name
             raw_parts = [p for p in raw_path.split("/") if p.strip()]
             if not raw_parts or len(raw_parts) > _MAX_NOTEBOOK_DEPTH:
                 raise ValueError(f"Notebook path must have 1..{_MAX_NOTEBOOK_DEPTH} segments")
@@ -1001,14 +1017,11 @@ class MoMoMemory:
             ]
             if len(clean_parts) == 1 and clean_parts[0].upper() in {"MEMORY", "USER"}:
                 raise ValueError("Use the 'memory' / 'update_core_memory' tool to edit MEMORY.md or USER.md.")
-            if len(clean_parts) == 1 and clean_parts[0].upper() == "BRIEFING":
-                return "briefing", "BRIEFING", "BRIEFING.md", self.memories_dir / "BRIEFING.md"
-            if len(clean_parts) == 1 and clean_parts[0].upper() in {"PROACTIVE_PREFERENCES", "PROACTIVE-PREFERENCES"}:
-                return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
-            if len(clean_parts) == 1 and clean_parts[0].upper() == "LEARNINGS":
-                return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
-            if len(clean_parts) == 1 and clean_parts[0].upper() == "MIND":
-                return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
+            if len(clean_parts) == 1:
+                root_hit = _resolve_root_notebook(clean_parts[0])
+                if root_hit is not None:
+                    kind, slug_name, rel_name = root_hit
+                    return kind, slug_name, rel_name, self.memories_dir / rel_name
             if len(clean_parts) >= 2 and clean_parts[0].lower() in _STANDARD_ROOT_FOLDERS:
                 kind = _STANDARD_ROOT_FOLDERS[clean_parts[0].lower()]
                 clean_parts[0] = _CANONICAL_FOLDER_FOR_KIND[kind]
@@ -1024,14 +1037,11 @@ class MoMoMemory:
             return kind, resolved_slug, rel_posix, self.memories_dir / rel_posix
 
         norm_cat = self._normalize_notebook_category(raw_cat)
-        if norm_cat == "briefing" and not raw_slug:
-            return "briefing", "BRIEFING", "BRIEFING.md", self.memories_dir / "BRIEFING.md"
-        if norm_cat in ("proactive_preferences", "proactive-preferences") and not raw_slug:
-            return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
-        if norm_cat == "learnings" and not raw_slug:
-            return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
-        if norm_cat == "mind" and not raw_slug:
-            return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
+        if not raw_slug:
+            root_hit = _resolve_root_notebook(norm_cat)
+            if root_hit is not None:
+                kind, slug_name, rel_name = root_hit
+                return kind, slug_name, rel_name, self.memories_dir / rel_name
         if norm_cat in ("memory", "user"):
             raise ValueError("Use the 'memory' / 'update_core_memory' tool to edit MEMORY.md or USER.md.")
 
@@ -1060,14 +1070,11 @@ class MoMoMemory:
             raise ValueError(f"Notebook path depth exceeds maximum ({_MAX_NOTEBOOK_DEPTH})")
         if len(combined) == 1 and combined[0].upper() in {"MEMORY", "USER"}:
             raise ValueError("Use the 'memory' / 'update_core_memory' tool to edit MEMORY.md or USER.md.")
-        if len(combined) == 1 and combined[0].upper() == "BRIEFING":
-            return "briefing", "BRIEFING", "BRIEFING.md", self.memories_dir / "BRIEFING.md"
-        if len(combined) == 1 and combined[0].upper() in {"PROACTIVE_PREFERENCES", "PROACTIVE-PREFERENCES"}:
-            return "note", "PROACTIVE_PREFERENCES", "PROACTIVE_PREFERENCES.md", self.memories_dir / "PROACTIVE_PREFERENCES.md"
-        if len(combined) == 1 and combined[0].upper() == "LEARNINGS":
-            return "note", "LEARNINGS", "LEARNINGS.md", self.memories_dir / "LEARNINGS.md"
-        if len(combined) == 1 and combined[0].upper() == "MIND":
-            return "note", "MIND", "MIND.md", self.memories_dir / "MIND.md"
+        if len(combined) == 1:
+            root_hit = _resolve_root_notebook(combined[0])
+            if root_hit is not None:
+                kind, slug_name, rel_name = root_hit
+                return kind, slug_name, rel_name, self.memories_dir / rel_name
 
         if len(combined) >= 2 and combined[0].lower() in _STANDARD_ROOT_FOLDERS:
             kind = _STANDARD_ROOT_FOLDERS[combined[0].lower()]

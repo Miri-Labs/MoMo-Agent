@@ -11339,7 +11339,7 @@ function momoMemoryPromptBlock(options = {}) {
 	if (userMd) sections.push(`### USER.md (用户立体生活画像与核心偏好)\n${userMd}`);
 	const memMd = readMd("MEMORY.md", 4e3);
 	if (memMd) sections.push(`### MEMORY.md (活跃生活与工作主线索引)\n${memMd}`);
-	const mindMd = readMd("MIND.md");
+	const mindMd = readMd("MIND.md", 8e3);
 	if (mindMd) sections.push(`### MIND.md (用户当前第一人称心智与未闭环挂念)\n${mindMd}`);
 	const prefsMd = readMd("PROACTIVE_PREFERENCES.md", 5e3);
 	if (prefsMd) sections.push(`### PROACTIVE_PREFERENCES.md (主动守护与打扰分寸偏好)\n${prefsMd}`);
