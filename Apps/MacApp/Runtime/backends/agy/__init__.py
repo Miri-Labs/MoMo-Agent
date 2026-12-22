@@ -65,6 +65,17 @@ from .policies import (
     PermissionDecision,
     PermissionPolicy,
 )
+from .segmented_reply import (
+    SEGMENTED_REPLY_ENV,
+    SEGMENTED_REPLY_PROMPT_HINT,
+    SegmentedReplyConfig,
+    StreamingBubbleChunker,
+    compute_bubble_delay,
+    segmented_reply_enabled_from_env,
+    should_bypass_segmentation,
+    split_into_bubbles,
+    stitch_assistant_turns,
+)
 from .triage import (
     DEFAULT_PROACTIVE_MODEL,
     AgyTriageRunner,
@@ -138,6 +149,10 @@ __all__ = [
     "PermissionDecision",
     "PermissionPolicy",
     "SCENE_MEMORY_MCP_TOOLS",
+    "SEGMENTED_REPLY_ENV",
+    "SEGMENTED_REPLY_PROMPT_HINT",
+    "SegmentedReplyConfig",
+    "StreamingBubbleChunker",
     "TriageDecision",
     "WorkerResult",
     "WorkerTrace",
@@ -145,6 +160,7 @@ __all__ = [
     "build_proactive_trigger_prompt",
     "clear_availability_cache",
     "close_shared_curator_pool",
+    "compute_bubble_delay",
     "dream_readonly_tool_specs",
     "ensure_isolated_agy_cli_dir",
     "extract_json_payload",
@@ -155,7 +171,11 @@ __all__ = [
     "record_quota_notice_if_exhausted",
     "run_agy_curator_loop",
     "run_agy_gateway",
+    "segmented_reply_enabled_from_env",
     "shared_curator_pool",
+    "should_bypass_segmentation",
+    "split_into_bubbles",
+    "stitch_assistant_turns",
     "validate_dream_proposal",
     "validate_json_schema",
 ]

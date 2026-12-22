@@ -9035,10 +9035,13 @@ class SuperAgentGateway:
             with self.bridge.db:
                 self.bridge.db.execute("INSERT OR IGNORE INTO confirmation_messages VALUES(?,?,?)",
                                        (msg_id, episode_ticket_id, generation))
-        if not is_ack:
+        suppress_push = bool(body.get("suppress_push")) and intermediate
+        if not is_ack and not suppress_push:
             # Enqueue before acknowledging delivery; append and push both dedupe after a partial failure.
             # Intermediate milestone answers (e.g., PR created / review bot passed while ticket stays open)
             # still notify the owner on mobile while keeping chat_runs open until final settlement.
+            # Segmented conversational bubbles set `suppress_push=True` on intermediate segments so mobile
+            # receives a single notification instead of buzzing per bubble.
             self.push.emit(f"terminal:superagent:{out_id}", "final", run_id=run_id,
                            message=self.store._format_message(msg_row), historical=False)
         with self.bridge.db:
