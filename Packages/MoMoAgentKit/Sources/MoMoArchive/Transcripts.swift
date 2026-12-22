@@ -1,11 +1,45 @@
 import Foundation
 import MoMoContracts
 
-enum TranscriptText {
+public enum TranscriptText {
     static let discardedPunctuation = Data("{\"discarded\":\"punctuation\"}".utf8)
-    static func hasContent(_ text: String) -> Bool {
+    public static func hasContent(_ text: String) -> Bool {
         let ignored = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
         return text.unicodeScalars.contains { !ignored.contains($0) }
+    }
+
+    private static let nonSpeakerBracketPrefixes = ["MoMo ", "近期", "日期参考", "说话人归属提醒", "本次新增", "⚠️"]
+
+    /// Strips a leading `[speaker]` bracket when it matches `speaker`, an anonymous diarization label,
+    /// or any plausible non-date speaker tag when `stripAnySpeaker` is true.
+    public static func stripLeadingSpeakerBracket(_ text: String, speaker: String? = nil, stripAnySpeaker: Bool = false) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { return trimmed }
+        let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
+        let shouldStrip: Bool
+        if let speaker, !speaker.isEmpty, tag == speaker {
+            shouldStrip = true
+        } else if stripAnySpeaker {
+            let isDateOrClock = tag.range(of: #"^(\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2})"#, options: .regularExpression) != nil
+            shouldStrip = !tag.isEmpty && tag.count <= 32 && !tag.contains("[") && !tag.contains("\n") && !tag.contains("\r")
+                && !nonSpeakerBracketPrefixes.contains(where: { tag.hasPrefix($0) }) && !isDateOrClock
+        } else {
+            shouldStrip = (speaker == nil || speaker?.isEmpty == true) && (
+                tag == "身份待确认"
+                    || tag.range(of: #"^(说话人|发言人|speaker|spk)[\s#-]*(\d+|[a-z])$"#, options: [.regularExpression, .caseInsensitive]) != nil
+            )
+        }
+        return shouldStrip ? String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+    }
+
+    /// Canonical spoken-content SHA-256 matching Mac `recording_summary.content_fingerprint`.
+    public static func canonicalContentFingerprint(for text: String) -> String {
+        let paragraphs = text.components(separatedBy: "\n\n").compactMap { raw -> String? in
+            let body = stripLeadingSpeakerBracket(raw, stripAnySpeaker: true)
+            return hasContent(body) ? body : nil
+        }
+        let normalized = paragraphs.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : paragraphs.joined(separator: "\n\n")
+        return ContentHash.sha256(Data(normalized.utf8))
     }
 }
 

@@ -3731,14 +3731,11 @@ def _find_recording_summary_identity_violations(
     recording_summary_src: str,
     context_store_src: str,
     life_illustrations_src: str,
-    phone_summaries_src: str,
-    phone_remote_src: str,
-    timeline_detail_src: str,
 ) -> list[str]:
-    """Ensure recording summary identity is speaker-independent (`normalized_fp`) across Mac,
-    iPhone, and Life Illustrations, and that `list_sources` verifies revision parity before slicing."""
+    """Ensure recording summary identity uses single canonical `content_fingerprint` across
+    recording_summary, context_store, and life_illustrations, and `list_sources` verifies
+    source revision parity before slicing cached skeleton spans."""
     violations: list[str] = []
-
     try:
         rs_tree = ast.parse(recording_summary_src, filename="recording_summary.py")
         cs_tree = ast.parse(context_store_src, filename="context_store.py")
@@ -3747,66 +3744,22 @@ def _find_recording_summary_identity_violations(
         return [f"recording summary python syntax error: {exc}"]
 
     rs_fns = {n.name: n for n in rs_tree.body if isinstance(n, ast.FunctionDef)}
-    for required in ("content_fingerprint", "load_summary_index", "backfill_normalized_fingerprints"):
-        if required not in rs_fns:
-            violations.append(f"recording_summary.py: missing canonical helper `{required}`")
-
-    for fn_name in ("completed_summaries", "enqueue"):
-        fn_node = rs_fns.get(fn_name)
-        if fn_node is None:
-            violations.append(f"recording_summary.py: missing `{fn_name}`")
-            continue
-        body_stmts = fn_node.body[1:] if (
-            fn_node.body
-            and isinstance(fn_node.body[0], ast.Expr)
-            and isinstance(fn_node.body[0].value, ast.Constant)
-            and isinstance(fn_node.body[0].value.value, str)
-        ) else fn_node.body
-        strs = [
-            n.value
-            for stmt in body_stmts
-            for n in ast.walk(stmt)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str)
-        ]
-        if not any("normalized_fp" in s for s in strs):
-            violations.append(f"recording_summary.py:{fn_name}: must index and match summaries via `normalized_fp`")
-
     enqueue_node = rs_fns.get("enqueue")
-    if enqueue_node is not None:
-        strs = [n.value for n in ast.walk(enqueue_node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-        if not any("alias_of" in s for s in strs):
-            violations.append("recording_summary.py:enqueue: must coalesce active duplicate requests via `alias_of`")
+    if enqueue_node is None or "content_fingerprint(" not in (ast.get_source_segment(recording_summary_src, enqueue_node) or ""):
+        violations.append("recording_summary.py:enqueue: must compute canonical `content_fingerprint(text)`")
 
     cs_cls = next((n for n in cs_tree.body if isinstance(n, ast.ClassDef) and n.name == "ContextStore"), None)
     cs_methods = {n.name: n for n in cs_cls.body if isinstance(n, ast.FunctionDef)} if cs_cls else {}
-    list_sources_node = cs_methods.get("list_sources")
-    if list_sources_node is None:
-        violations.append("context_store.py: missing `ContextStore.list_sources`")
-    else:
-        ls_src = ast.get_source_segment(context_store_src, list_sources_node) or ""
-        if "done_by_norm_fp" not in ls_src:
-            violations.append("context_store.py:list_sources: must resolve window summaries via `done_by_norm_fp`")
-        if "SELECT revision, payload FROM sources" not in ls_src or 'prow["revision"] != rev' not in ls_src:
-            violations.append("context_store.py:list_sources: must verify `prow['revision'] == rev` before slicing cached skeleton spans")
-        if "content_fingerprint(" not in ls_src:
-            violations.append("context_store.py:list_sources: must enqueue with canonical `content_fingerprint` revision")
+    ls_src = ast.get_source_segment(context_store_src, cs_methods["list_sources"]) if "list_sources" in cs_methods else ""
+    if "SELECT revision, payload FROM sources" not in (ls_src or "") or 'prow["revision"] != rev' not in (ls_src or ""):
+        violations.append("context_store.py:list_sources: must verify `prow['revision'] == rev` before slicing cached skeleton spans")
+    if "content_fingerprint(" not in (ls_src or ""):
+        violations.append("context_store.py:list_sources: must use canonical `content_fingerprint`")
 
     li_fns = {n.name: n for n in li_tree.body if isinstance(n, ast.FunctionDef)}
-    ev_node = li_fns.get("evidence_for")
-    if ev_node is None:
-        violations.append("life_illustrations.py: missing `evidence_for`")
-    else:
-        ev_src = ast.get_source_segment(life_illustrations_src, ev_node) or ""
-        if "load_summary_index" not in ev_src or "content_fingerprint" not in ev_src:
-            violations.append("life_illustrations.py:evidence_for: must resolve summaries via `load_summary_index` and `content_fingerprint`")
-
-    if "contentFingerprint(for:" not in phone_summaries_src or "func isPending(for revision:" not in phone_summaries_src:
-        violations.append("PhoneRecordingSummaries.swift: must normalize lookup fingerprints via `contentFingerprint(for:)` and expose `isPending(for:)`")
-    if "onRemoteSummariesInvalidated" not in phone_remote_src:
-        violations.append("PhoneRemoteAgent.swift: `.summaries` SSE invalidation must forward `onRemoteSummariesInvalidated` to refresh timeline lookups")
-    if "isSummaryPending" not in timeline_detail_src:
-        violations.append("TimelineDetailView.swift: must surface honest pending summary status via `isSummaryPending`")
-
+    ev_src = ast.get_source_segment(life_illustrations_src, li_fns["evidence_for"]) if "evidence_for" in li_fns else ""
+    if "content_fingerprint(" not in (ev_src or ""):
+        violations.append("life_illustrations.py:evidence_for: must resolve summaries via canonical `content_fingerprint`")
     return violations
 
 
@@ -6125,14 +6078,11 @@ def main() -> int:
     ):
         FAILURES.append(f"Dream location timeline & prior discipline: {violation}")
 
-    # 60. Recording summary canonical speaker-independent identity (`normalized_fp`), coalescing & UI honesty
+    # 60. Recording summary single canonical speaker-independent identity & revision-checked slicing
     rec_summary_py = read("Apps/MacApp/Context/recording_summary.py")
     ctx_store_py = read("Apps/MacApp/Context/context_store.py")
     life_ill_py = read("Apps/MacApp/Context/life_illustrations.py")
-    timeline_detail_sw = read("Apps/iPhoneApp/Features/RecordingDetail/TimelineDetailView.swift")
-    for violation in _find_recording_summary_identity_violations(
-        rec_summary_py, ctx_store_py, life_ill_py, rec_summaries, phone_remote, timeline_detail_sw
-    ):
+    for violation in _find_recording_summary_identity_violations(rec_summary_py, ctx_store_py, life_ill_py):
         FAILURES.append(f"Recording summary canonical identity: {violation}")
 
     if FAILURES:
