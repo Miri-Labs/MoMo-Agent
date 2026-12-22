@@ -131,6 +131,7 @@ enum PhoneComposition {
                 statusReplyProvider: { [weak localSync, weak receiver] _ in
                     let grant = PhoneConnectivityTask.beginSync()
                     defer { grant.finish() }
+                    localSync?.ensureListening()
                     Task { @MainActor in
                         receiver?.holdBackgroundSyncWindow(seconds: 15)
                     }

@@ -586,6 +586,9 @@ private struct FileQueueDiagnostic: Encodable {
     public var hasDueFileRetries: Bool { submissions.hasDueFileRetries() }
     public var isFileChannelCoolingDown: Bool { submissions.isChannelCoolingDown() }
     public var outstandingFileCount: Int { session.outstandingFileTransfers.count }
+    public func hasStalledBackgroundFiles(olderThan threshold: TimeInterval = 30 * 60, now: Date = Date()) -> Bool {
+        fileAttempts.hasStalledOutstanding(olderThan: threshold, now: now)
+    }
     public var outstandingControlCount: Int { session.outstandingUserInfoTransfers.count }
     public var outstandingControlBytes: Int { controlSubmissions.outstandingByteCount }
     public var interactiveOutstandingControlCount: Int { interactiveControls.outstandingCount }

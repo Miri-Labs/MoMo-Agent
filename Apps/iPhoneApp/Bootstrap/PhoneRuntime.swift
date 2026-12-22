@@ -371,6 +371,7 @@ final class PhoneRuntime {
         scheduleDeferredUpdateCheck()
         // iOS only lets capture start in the foreground.
         await earphone?.foreground()
+        receiver.ensureLocalSyncListening()
         transport?.allowControlReplay()
         requestWatchStatus(viewing: false)
         if isChatTabActive, libraryPresentationDeferred {

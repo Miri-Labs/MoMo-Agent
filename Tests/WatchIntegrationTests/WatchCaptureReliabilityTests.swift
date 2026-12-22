@@ -462,6 +462,62 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         ))
     }
 
+    func testWatchSynchronizationStateReflectsUnboundReceiverAndStalledBLEQueueHonestly() {
+        // Pending receiver confirmation always takes precedence.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: true, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: false, pendingChunkCount: 10, queuedFileCount: 4,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: true,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .receiverConfirmation)
+
+        // Unbound Watch with pending chunks surfaces waiting for iPhone library link rather than caughtUp/retained.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: false, pendingChunkCount: 12, queuedFileCount: 0,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: false
+        ), .awaitingReceiverIdentity)
+
+        // Fresh unbound Watch with no pending chunks remains caughtUp.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: false, pendingChunkCount: 0, queuedFileCount: 0,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: false
+        ), .caughtUp)
+
+        // Active BLE queue without long stall reports transferring.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: true, pendingChunkCount: 12, queuedFileCount: 4,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .transferring)
+
+        // Long-stalled BLE queue with no direct transfer honestly reports waitingForTransfer.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: true, pendingChunkCount: 196, queuedFileCount: 5,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: true,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .waitingForTransfer)
+
+        // Active local Wi-Fi or AudioBlock transfer overrides stalled BLE queue to report transferring.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: true, pendingChunkCount: 196, queuedFileCount: 6,
+            hasActiveDirectTransfer: true, hasStalledBackgroundFiles: true,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .transferring)
+    }
+
     func testProtectionRepairRunsOnceWithMarkerAndRespectsCancellation() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("momo-watch-protection-\(UUID().uuidString)", isDirectory: true)

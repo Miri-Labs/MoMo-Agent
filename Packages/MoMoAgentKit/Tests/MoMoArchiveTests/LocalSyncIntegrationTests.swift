@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import MoMoContracts
-import MoMoLink
+@testable import MoMoLink
 @testable import MoMoArchive
 
 struct LocalSyncIntegrationTests {
@@ -188,6 +188,101 @@ struct LocalSyncIntegrationTests {
             #expect(try await store.pendingReceiptCount(sourceDeviceID: sourceID) == 0)
             #expect(try await store.controlWasApplied(urgent[0]))
         }
+    }
+
+    @Test func localSyncServerRecoversFromListenerFailureAutomaticallyAndViaEnsureListening() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("momo-local-sync-recovery-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let receiverID = UUID()
+        let store = try ArchiveStore(rootURL: root, receiverDeviceID: receiverID)
+        let libraryID = store.libraryInstanceID
+        let server = try LocalSyncServer(
+            handlers: LocalSyncHandlers(
+                receiverDeviceID: receiverID,
+                libraryInstanceID: libraryID,
+                receiveChunk: { envelope, data in
+                    try await store.receiveDirectChunk(
+                        envelope: envelope,
+                        audioData: data,
+                        receiverDeviceID: receiverID,
+                        libraryInstanceID: libraryID)
+                },
+                applyReceipts: { items in
+                    try await store.applyReceipts(items)
+                },
+                reconcile: { request in
+                    let response = try await store.receiveReconcileRequest(request)
+                    try await store.markReconcileResponseSubmitted(messageID: response.messageID)
+                    return response
+                }
+            ),
+            includeLoopback: true
+        )
+        server.restartBaseDelay = 0.05
+
+        final class ChangeCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let endpointChanges = ChangeCounter()
+        try server.start { endpointChanges.increment() }
+        defer { server.stop() }
+
+        func waitForLoopbackEndpoint(excludingPort: Int? = nil) async throws -> LocalSyncEndpoint? {
+            for _ in 0..<80 {
+                if let current = server.currentEndpoint(),
+                   let loopback = current.baseURLs.first(where: { $0.contains("127.0.0.1") }) {
+                    let port = URL(string: loopback)?.port
+                    if excludingPort == nil || port != excludingPort {
+                        return try LocalSyncEndpoint(baseURLs: [loopback], bearerToken: current.bearerToken)
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            return nil
+        }
+
+        let client = LocalSyncClient()
+        let initial = try #require(try await waitForLoopbackEndpoint())
+        #expect(await client.probe(
+            endpoint: initial,
+            expectedReceiverDeviceID: receiverID,
+            expectedLibraryInstanceID: libraryID,
+            preferDirectWiFi: true) != nil)
+
+        // 1. Simulated NWListener .failed (e.g. iOS background socket reclamation) triggers automatic restart.
+        let changesBeforeAutoRecovery = endpointChanges.count
+        server.simulateListenerFailureForTesting(autoRestart: true)
+        let recoveredAuto = try #require(try await waitForLoopbackEndpoint())
+        #expect(endpointChanges.count > changesBeforeAutoRecovery)
+        #expect(await client.probe(
+            endpoint: recoveredAuto,
+            expectedReceiverDeviceID: receiverID,
+            expectedLibraryInstanceID: libraryID,
+            preferDirectWiFi: true) != nil)
+
+        // 2. If listener is dropped without pending timer, ensureListening() (foreground/status poll) rebinds immediately.
+        server.simulateListenerFailureForTesting(autoRestart: false)
+        #expect(server.currentEndpoint() == nil)
+        server.ensureListening()
+        let recoveredManual = try #require(try await waitForLoopbackEndpoint())
+        #expect(await client.probe(
+            endpoint: recoveredManual,
+            expectedReceiverDeviceID: receiverID,
+            expectedLibraryInstanceID: libraryID,
+            preferDirectWiFi: true) != nil)
     }
 
     private func makeTestWAV(frameCount: Int, fillByte: UInt8 = 0) -> Data {

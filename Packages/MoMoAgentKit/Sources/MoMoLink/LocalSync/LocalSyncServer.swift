@@ -43,12 +43,18 @@ public final class LocalSyncServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.momoagent.link.local-sync-server")
     private let lock = NSLock()
     private var listener: NWListener?
+    private var listenerGeneration: UInt64 = 0
+    private var listenerActive = false
     private var pathMonitor: NWPathMonitor?
     private var listeningPort: UInt16?
     private var activeConnections = 0
-    private var stopped = false
+    private var stopped = true
     private var wifiAvailable = true
     private var lastPublishedURLs: [String] = []
+    private var onEndpointChanged: (@Sendable () -> Void)?
+    private var restartWorkItem: DispatchWorkItem?
+    private var restartAttempts = 0
+    var restartBaseDelay: TimeInterval = 1.0
 
     public init(handlers: LocalSyncHandlers, includeLoopback: Bool = false) throws {
         var tokenBytes = [UInt8](repeating: 0, count: 32)
@@ -65,37 +71,7 @@ public final class LocalSyncServer: @unchecked Sendable {
     }
 
     public func start(onEndpointChanged: (@Sendable () -> Void)? = nil) throws {
-        let params = NWParameters.tcp
-        params.includePeerToPeer = false
-        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
-        }
-        let nwListener = try NWListener(using: params, on: .any)
-        nwListener.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            var changed = false
-            self.lock.lock()
-            switch state {
-            case .ready:
-                let newPort = nwListener.port?.rawValue
-                if self.listeningPort != newPort {
-                    self.listeningPort = newPort
-                    changed = true
-                }
-            case .failed, .cancelled:
-                if self.listeningPort != nil {
-                    self.listeningPort = nil
-                    changed = true
-                }
-            default:
-                break
-            }
-            self.lock.unlock()
-            if changed { onEndpointChanged?() }
-        }
-        nwListener.newConnectionHandler = { [weak self] connection in
-            self?.accept(connection)
-        }
+        stop()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
@@ -106,37 +82,285 @@ public final class LocalSyncServer: @unchecked Sendable {
             #endif
             self.lock.lock()
             self.wifiAvailable = hasWiFi
+            let shouldRebind = !self.stopped && !self.listenerActive && (hasWiFi || self.includeLoopback)
+            let callback = self.onEndpointChanged
             self.lock.unlock()
-            let urls = self.currentEndpoint()?.baseURLs ?? []
-            var changed = false
-            self.lock.lock()
-            if urls != self.lastPublishedURLs {
-                self.lastPublishedURLs = urls
-                changed = true
+            if shouldRebind {
+                self.restartListenerOrScheduleRetry(resetBackoff: true)
             }
-            self.lock.unlock()
-            if changed { onEndpointChanged?() }
+            self.notifyEndpointChangedIfNeeded(callback)
         }
         lock.lock()
-        listener = nwListener
-        pathMonitor = monitor
-        stopped = false
+        self.onEndpointChanged = onEndpointChanged
+        self.pathMonitor = monitor
+        self.stopped = false
+        self.restartAttempts = 0
         lock.unlock()
         monitor.start(queue: queue)
-        nwListener.start(queue: queue)
+        do {
+            try launchListener(resetBackoff: true)
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    /// Rebinds `NWListener` if iOS reclaimed the listening socket while the app was suspended in background.
+    public func ensureListening() {
+        lock.lock()
+        let shouldStart = !stopped && !listenerActive && (wifiAvailable || includeLoopback)
+        lock.unlock()
+        guard shouldStart else { return }
+        restartListenerOrScheduleRetry(resetBackoff: true)
     }
 
     public func stop() {
         lock.lock()
         stopped = true
+        listenerGeneration &+= 1
+        listenerActive = false
         listeningPort = nil
+        lastPublishedURLs = []
         let currentListener = listener
         let currentMonitor = pathMonitor
+        let currentWork = restartWorkItem
         listener = nil
         pathMonitor = nil
+        restartWorkItem = nil
+        onEndpointChanged = nil
+        restartAttempts = 0
         lock.unlock()
+        currentWork?.cancel()
         currentMonitor?.cancel()
+        currentListener?.stateUpdateHandler = nil
+        currentListener?.newConnectionHandler = nil
         currentListener?.cancel()
+    }
+
+    private func makeListener() throws -> NWListener {
+        let params = NWParameters.tcp
+        params.includePeerToPeer = false
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.noDelay = true
+        }
+        return try NWListener(using: params, on: .any)
+    }
+
+    private func launchListener(resetBackoff: Bool) throws {
+        lock.lock()
+        guard !stopped, !listenerActive else {
+            lock.unlock()
+            return
+        }
+        let previousWork = restartWorkItem
+        restartWorkItem = nil
+        if resetBackoff {
+            restartAttempts = 0
+        }
+        listenerGeneration &+= 1
+        let generation = listenerGeneration
+        listenerActive = true
+        lock.unlock()
+        previousWork?.cancel()
+
+        let nwListener: NWListener
+        do {
+            nwListener = try makeListener()
+        } catch {
+            lock.lock()
+            if listenerGeneration == generation {
+                listenerActive = false
+            }
+            lock.unlock()
+            throw error
+        }
+        nwListener.stateUpdateHandler = { [weak self] state in
+            self?.handleListenerState(state, listener: nwListener, generation: generation)
+        }
+        nwListener.newConnectionHandler = { [weak self] connection in
+            self?.accept(connection)
+        }
+
+        var oldListener: NWListener?
+        var shouldStart = false
+        lock.lock()
+        if !stopped && listenerGeneration == generation {
+            oldListener = listener
+            listener = nwListener
+            shouldStart = true
+        }
+        lock.unlock()
+
+        if let oldListener {
+            oldListener.stateUpdateHandler = nil
+            oldListener.newConnectionHandler = nil
+            oldListener.cancel()
+        }
+        if shouldStart {
+            nwListener.start(queue: queue)
+        } else {
+            nwListener.stateUpdateHandler = nil
+            nwListener.newConnectionHandler = nil
+            nwListener.cancel()
+        }
+    }
+
+    private func handleListenerState(_ state: NWListener.State, listener nwListener: NWListener, generation: UInt64) {
+        switch state {
+        case .ready:
+            lock.lock()
+            guard !stopped, listenerGeneration == generation else {
+                lock.unlock()
+                return
+            }
+            listeningPort = nwListener.port?.rawValue
+            restartAttempts = 0
+            let pendingWork = restartWorkItem
+            restartWorkItem = nil
+            let callback = onEndpointChanged
+            lock.unlock()
+            pendingWork?.cancel()
+            notifyEndpointChangedIfNeeded(callback)
+
+        case .failed:
+            lock.lock()
+            guard !stopped, listenerGeneration == generation else {
+                lock.unlock()
+                return
+            }
+            // Bump generation so any queued stale callback from this dead listener cannot write back
+            // listeningPort or cancel the newly scheduled restart work item.
+            listenerGeneration &+= 1
+            let nextGeneration = listenerGeneration
+            listenerActive = false
+            listeningPort = nil
+            if listener === nwListener {
+                listener = nil
+            }
+            let callback = onEndpointChanged
+            let canAutoRestart = wifiAvailable || includeLoopback
+            var scheduledWork: DispatchWorkItem?
+            var delay: TimeInterval = 0
+            let previousWork = restartWorkItem
+            restartWorkItem = nil
+            if canAutoRestart {
+                delay = nextRestartDelayLocked()
+                let item = DispatchWorkItem { [weak self] in
+                    self?.attemptScheduledRestart(expectedGeneration: nextGeneration)
+                }
+                restartWorkItem = item
+                scheduledWork = item
+            }
+            lock.unlock()
+            previousWork?.cancel()
+            nwListener.stateUpdateHandler = nil
+            nwListener.newConnectionHandler = nil
+            nwListener.cancel()
+            if let scheduledWork {
+                queue.asyncAfter(deadline: .now() + delay, execute: scheduledWork)
+            }
+            notifyEndpointChangedIfNeeded(callback)
+
+        case .cancelled:
+            lock.lock()
+            guard !stopped, listenerGeneration == generation else {
+                lock.unlock()
+                return
+            }
+            listenerGeneration &+= 1
+            listenerActive = false
+            listeningPort = nil
+            if listener === nwListener {
+                listener = nil
+            }
+            let callback = onEndpointChanged
+            lock.unlock()
+            notifyEndpointChangedIfNeeded(callback)
+
+        default:
+            break
+        }
+    }
+
+    private func nextRestartDelayLocked() -> TimeInterval {
+        let exponent = min(restartAttempts, 5)
+        restartAttempts += 1
+        return min(30.0, restartBaseDelay * pow(2.0, Double(exponent)))
+    }
+
+    private func restartListenerOrScheduleRetry(resetBackoff: Bool) {
+        if (try? launchListener(resetBackoff: resetBackoff)) == nil {
+            lock.lock()
+            guard !stopped, !listenerActive, wifiAvailable || includeLoopback else {
+                lock.unlock()
+                return
+            }
+            let previousWork = restartWorkItem
+            let retryGeneration = listenerGeneration
+            let delay = nextRestartDelayLocked()
+            let item = DispatchWorkItem { [weak self] in
+                self?.attemptScheduledRestart(expectedGeneration: retryGeneration)
+            }
+            restartWorkItem = item
+            lock.unlock()
+            previousWork?.cancel()
+            queue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    private func attemptScheduledRestart(expectedGeneration: UInt64) {
+        lock.lock()
+        guard !stopped, !listenerActive, listenerGeneration == expectedGeneration,
+              wifiAvailable || includeLoopback else {
+            lock.unlock()
+            return
+        }
+        restartWorkItem = nil
+        lock.unlock()
+        restartListenerOrScheduleRetry(resetBackoff: false)
+    }
+
+    private func notifyEndpointChangedIfNeeded(_ callback: (@Sendable () -> Void)?) {
+        let urls = currentEndpoint()?.baseURLs ?? []
+        var changed = false
+        lock.lock()
+        if !stopped, urls != lastPublishedURLs {
+            lastPublishedURLs = urls
+            changed = true
+        }
+        lock.unlock()
+        if changed {
+            callback?()
+        }
+    }
+
+    func simulateListenerFailureForTesting(autoRestart: Bool = true) {
+        queue.sync {
+            lock.lock()
+            guard !stopped, let current = listener else {
+                lock.unlock()
+                return
+            }
+            let generation = listenerGeneration
+            if !autoRestart {
+                listenerGeneration &+= 1
+                listenerActive = false
+                listeningPort = nil
+                listener = nil
+                let previousWork = restartWorkItem
+                restartWorkItem = nil
+                let callback = onEndpointChanged
+                lock.unlock()
+                previousWork?.cancel()
+                current.stateUpdateHandler = nil
+                current.newConnectionHandler = nil
+                current.cancel()
+                notifyEndpointChangedIfNeeded(callback)
+                return
+            }
+            lock.unlock()
+            handleListenerState(.failed(.posix(.ECANCELED)), listener: current, generation: generation)
+        }
     }
 
     public func currentEndpoint() -> LocalSyncEndpoint? {
