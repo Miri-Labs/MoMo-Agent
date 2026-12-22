@@ -4393,8 +4393,9 @@ def main() -> int:
     chat_renderer = read("Apps/ClientUI/ChatRendererView.swift")
     check("function armEntryGuard(" in chat_js and "function applyEntryGuardNow(" in chat_js and "syncEntryScroll" in chat_js,
           "chat.js: must guard cold-start entry scroll placement against non-user stale scrollY=0 events and sync native scrollView")
-    check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "syncNativeEntryScroll(" in chat_renderer,
-          "ChatRendererView.swift: must reset nativeEntryPlaced on recovery, reset sentScroll on reloadDocument, and sync native UIScrollView on cold start")
+    native_chat_surface = read("Apps/ClientUI/NativeChatSurface.swift")
+    check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "applyEntryPlacementIfNeeded(" in native_chat_surface and "detectPrependAnchor(" in native_chat_surface,
+          "ChatRendererView.swift & NativeChatSurface.swift: must reset macOS recovery state and place iOS native entry & prepend anchors cleanly")
     recovery_view = read("Apps/ClientUI/RemoteTaskRecoveryView.swift")
     personal_brand = read("Apps/ClientUI/PersonalAgentBrand.swift")
     phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
@@ -4578,16 +4579,18 @@ def main() -> int:
 
     # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
     chat_renderer_swift = read("Apps/ClientUI/ChatRendererView.swift")
-    dismiss_idx = chat_renderer_swift.find("func dismissKeyboardOnDrag(")
-    dismiss_block = chat_renderer_swift[dismiss_idx:dismiss_idx + 1200] if dismiss_idx != -1 else ""
+    dismiss_idx = native_chat_surface.find("func dismissKeyboardOnDrag(")
+    dismiss_block = native_chat_surface[dismiss_idx:dismiss_idx + 1200] if dismiss_idx != -1 else ""
     check(
-        "web.scrollView.keyboardDismissMode = .none" in chat_renderer_swift
-        and "web.scrollView.keyboardDismissMode = .interactive" not in chat_renderer_swift
+        "collectionView.keyboardDismissMode = .none" in native_chat_surface
+        and "keyboardDismissMode = .interactive" not in native_chat_surface
         and "didDismissKeyboardForCurrentDrag" in dismiss_block
         and "case .changed:" in dismiss_block
         and "resignFirstResponder" in dismiss_block
-        and "lastAppliedDark" in chat_renderer_swift,
-        "ChatRendererView.swift: must keep WKWebView.scrollView.keyboardDismissMode = .none, use single-shot .changed-only resignFirstResponder in dismissKeyboardOnDrag, and diff-guard configureBackground via lastAppliedDark",
+        and "lastAppliedDark" in native_chat_surface
+        and "bouncesZoom = false" in native_chat_surface
+        and "pinchGestureRecognizer?.isEnabled = false" in native_chat_surface,
+        "NativeChatSurface.swift: must keep collectionView.keyboardDismissMode = .none, lock zoom off, use single-shot .changed-only resignFirstResponder in dismissKeyboardOnDrag, and diff-guard appearance via lastAppliedDark",
     )
     composer_surface_swift = read("Apps/ClientUI/ComposerSurface.swift")
     client_controls_swift = read("Apps/ClientUI/ClientControls.swift")
@@ -4734,9 +4737,10 @@ def main() -> int:
         "PersonalAgentBrand.swift: must wrap iOS WKWebView in TabSwitchPreservingWebContainer scoped to UITabBarController.view, disable SafeBrowsing for local files, and avoid async decidePolicyFor",
     )
     check(
-        "TabSwitchPreservingWebContainer(webView: makeWebView(context: context))" in chat_renderer_swift
+        "NativeChatSurface(" in chat_renderer_swift
+        and "WKWebView" not in native_chat_surface
         and "isFraudulentWebsiteWarningEnabled = false" in chat_renderer_swift,
-        "ChatRendererView.swift: must wrap iOS Chat WKWebView in TabSwitchPreservingWebContainer and disable SafeBrowsing for local files",
+        "ChatRendererView.swift & NativeChatSurface.swift: iOS chat must render natively without WKWebView and macOS WKWebView must disable SafeBrowsing for local files",
     )
     interest_store_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingStore.swift")
     check(
@@ -4973,9 +4977,9 @@ def main() -> int:
         "RemoteTaskStore.swift + PhoneRemoteAgent.swift: route failover/promotion must rebind transport in-place via rebindConnection() instead of destroying/re-decoding RemoteTaskStore on MainActor",
     )
     check(
-        "override var canBecomeFirstResponder: Bool { false }" in chat_renderer_swift
+        "override var canBecomeFirstResponder: Bool { false }" in native_chat_surface
         and "var onDismissKeyboard: (() -> Void)? = nil" in chat_renderer_swift,
-        "ChatRendererView.swift: read-only ChatWKWebView must refuse firstResponder and route drag dismissal through targeted onDismissKeyboard",
+        "NativeChatSurface.swift: read-only NativeChatCollectionView must refuse firstResponder and route drag dismissal through targeted onDismissKeyboard",
     )
     check(
         "hasActiveTextInputFirstResponder" in root_view_swift
