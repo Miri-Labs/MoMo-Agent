@@ -1740,8 +1740,19 @@ final class PhoneRemoteAgent {
                     reading?.markStale()
                     Task { await self?.context?.refreshMemories() }
                 }
-                opened.onAssistantMessage = { [weak reading = interestReading] in
+                opened.onUserMessageSent = {
+                    ChatHaptics.messageSent()
+                }
+                opened.onAssistantReplyStart = { [weak self] in
+                    if self?.notifications.chatVisible == true {
+                        ChatHaptics.replyStarted()
+                    }
+                }
+                opened.onAssistantMessage = { [weak self, weak reading = interestReading] in
                     reading?.markStale()
+                    if self?.notifications.chatVisible == true {
+                        ChatHaptics.messageReceived()
+                    }
                 }
                 opened.onConnectionDiagnostic = { [weak self, weak opened] operation, state, error, retryAt in
                     guard let self, let opened, self.store === opened else { return }

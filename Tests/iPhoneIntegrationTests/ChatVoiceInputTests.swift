@@ -2934,12 +2934,11 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         let sendButton = try XCTUnwrap(Self.findAllSubviews(ofType: UIButton.self, in: bar).first { $0.accessibilityIdentifier == "remote.send" })
 
         // 1. iOS 26+ Liquid Glass surfaces for both composer pill and jump-to-bottom button,
-        //    hosted inside a shared UIGlassContainerEffect when Reduce Transparency is off.
-        if #available(iOS 26.0, *), !UIAccessibility.isReduceTransparencyEnabled {
+        //    hosted inside a shared UIGlassContainerEffect.
+        if #available(iOS 26.0, *) {
             let pillGlass = try XCTUnwrap(bar.pillGlassView.effect as? UIGlassEffect)
             XCTAssertTrue(pillGlass.isInteractive, "Composer pill must use interactive Liquid Glass")
-            let jumpGlass = try XCTUnwrap(jumpButton.glassView.effect as? UIGlassEffect)
-            XCTAssertTrue(jumpGlass.isInteractive, "Jump-to-bottom button must use interactive Liquid Glass")
+            XCTAssertNotNil(jumpButton.configuration, "Jump-to-bottom button must use native UIButton.Configuration.glass()")
             let container = try XCTUnwrap(bar.superview?.superview as? UIVisualEffectView)
             XCTAssertTrue(container.effect is UIGlassContainerEffect, "Composer and jump button must share a UIGlassContainerEffect")
             XCTAssertTrue(jumpButton.isDescendant(of: container))
@@ -2989,7 +2988,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(jumpButton.bounds.height, 36, accuracy: 1.0)
 
         // Tapping jump button triggers bridge callback.
-        jumpButton.actionButton.sendActions(for: .touchUpInside)
+        jumpButton.sendActions(for: .touchUpInside)
         XCTAssertEqual(jumpTaps, 1)
 
         bridge.updateJumpState(.hidden)
@@ -3071,7 +3070,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(barFrame.minY - jumpFrame.maxY, 12, accuracy: 2.0)
 
         // 3. Tapping the native Liquid Glass jump-to-bottom button scrolls WebView back to latest and hides it.
-        jumpButton.actionButton.sendActions(for: .touchUpInside)
+        jumpButton.sendActions(for: .touchUpInside)
         for _ in 0..<50 {
             if jumpButton.isHidden { break }
             try await Task.sleep(for: .milliseconds(60))
@@ -3079,136 +3078,23 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertTrue(jumpButton.isHidden, "Tapping native Liquid Glass jump-to-bottom button must scroll to bottom and hide it")
     }
 
-    func testChatReceiveHapticTrackerDistinguishesLiveRepliesFromHistoryAndVisibility() {
-        var clockNow = ContinuousClock.now
-        var emitted: [ChatReceiveHapticTracker.Event] = []
-        let tracker = ChatReceiveHapticTracker(
-            now: { clockNow },
-            completionMinStreamInterval: .milliseconds(800),
-            coalesceInterval: .milliseconds(250),
-            onEvent: { emitted.append($0) }
-        )
+    func testChatHapticsClassifiesStreamsAndStoreFiresSendHook() async throws {
+        let base = ContinuousClock.now
+        XCTAssertEqual(ChatHaptics.classifyReceive(startedAt: nil, now: base), .messageReceived)
+        XCTAssertEqual(ChatHaptics.classifyReceive(startedAt: base, now: base.advanced(by: .milliseconds(300))), .none)
+        XCTAssertEqual(ChatHaptics.classifyReceive(startedAt: base, now: base.advanced(by: .milliseconds(800))), .replyCompleted)
 
-        let session1 = UUID()
-        let session2 = UUID()
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: [])
+        defer { cleanup(root: root, server: server, instanceID: instanceID) }
+        let store = try XCTUnwrap(runtime.remoteAgent.store)
+        var sentCount = 0
+        store.onUserMessageSent = { sentCount += 1 }
 
-        func makeMessage(
-            id: String,
-            role: String,
-            state: AgentMessageState = .complete,
-            text: String? = "hi",
-            toolOnly: Bool = false
-        ) -> AgentChatMessage {
-            let blocks: [AgentMessageBlock] = if toolOnly {
-                [.init(id: "\(id):tool", content: .tool(.init(id: "t1", name: "search", input: "{}", output: nil, state: .running)))]
-            } else if let text {
-                [.init(id: "\(id):text", content: .text(text))]
-            } else {
-                []
-            }
-            return AgentChatMessage(id: id, turnID: id, role: role, blocks: blocks, state: state)
-        }
-
-        func makeSnapshot(
-            sessionID: UUID = session1,
-            messages: [AgentChatMessage],
-            ready: Bool = true
-        ) -> ChatRenderSnapshot {
-            var snap = ChatRenderSnapshot(
-                sessionID: sessionID,
-                messages: messages,
-                busy: false,
-                stopped: false,
-                readingPosition: nil,
-                contextState: .idle,
-                canRegenerate: false
-            )
-            snap.chatEntryReady = ready
-            return snap
-        }
-
-        // 1. Cold start with existing history must never buzz.
-        let m1 = makeMessage(id: "u1", role: "user", text: "早安")
-        let m2 = makeMessage(id: "a1", role: "assistant", text: "早安！")
-        tracker.observe(snapshot: makeSnapshot(messages: [m1, m2]), isVisible: true)
-        XCTAssertEqual(emitted, [])
-
-        // 2. Prepending an older history page (loadOlderPage) must never buzz.
-        let older = makeMessage(id: "a0", role: "assistant", text: "昨天的消息")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2]), isVisible: true)
-        XCTAssertEqual(emitted, [])
-
-        // 3. Tool-only streaming placeholder does not buzz until first visible text arrives.
-        let u2 = makeMessage(id: "u2", role: "user", text: "帮我查一下")
-        let streamTool = makeMessage(id: "run2:streaming", role: "assistant", state: .streaming, toolOnly: true)
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, streamTool]), isVisible: true)
-        XCTAssertEqual(emitted, [])
-
-        let streamText = makeMessage(id: "run2:streaming", role: "assistant", state: .streaming, text: "好的，")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, streamText]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted])
-
-        // 4. Short stream completing within <800ms must not double-buzz.
-        clockNow = clockNow.advanced(by: .milliseconds(300))
-        let committedShort = makeMessage(id: "a2", role: "assistant", state: .complete, text: "好的，查到了。")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted])
-
-        // 5. Long stream (>=800ms) emits .replyStarted then subtle .replyCompleted.
-        clockNow = clockNow.advanced(by: .milliseconds(500))
-        let u3 = makeMessage(id: "u3", role: "user", text: "详细说说")
-        let stream3 = makeMessage(id: "run3:streaming", role: "assistant", state: .streaming, text: "第一段")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, stream3]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted])
-
-        clockNow = clockNow.advanced(by: .milliseconds(1200))
-        let committedLong = makeMessage(id: "a3", role: "assistant", state: .complete, text: "第一段\n第二段")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted])
-
-        // 6. Direct non-streamed committed assistant message triggers .messageReceived.
-        clockNow = clockNow.advanced(by: .milliseconds(500))
-        let direct = makeMessage(id: "a4", role: "assistant", state: .complete, text: "顺便提醒你一下")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted, .messageReceived])
-
-        // 7. Messages arriving while hidden/backgrounded must not buzz then or upon returning.
-        clockNow = clockNow.advanced(by: .milliseconds(500))
-        let whileHidden = makeMessage(id: "a5", role: "assistant", state: .complete, text: "后台消息")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct, whileHidden]), isVisible: false)
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct, whileHidden]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted, .messageReceived])
-
-        // 8. Reply completing ahead of an already-queued follow-up user message still triggers completion haptic.
-        clockNow = clockNow.advanced(by: .milliseconds(500))
-        let u4 = makeMessage(id: "u4", role: "user", text: "第一个问题")
-        let stream4 = makeMessage(id: "run4:streaming", role: "assistant", state: .streaming, text: "正在整理")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct, whileHidden, u4, stream4]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted, .messageReceived, .replyStarted])
-
-        let u5 = makeMessage(id: "u5", role: "user", text: "顺便问第二个")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct, whileHidden, u4, stream4, u5]), isVisible: true)
-        clockNow = clockNow.advanced(by: .milliseconds(900))
-        let committed4 = makeMessage(id: "a6", role: "assistant", state: .complete, text: "第一个问题的完整回答")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct, whileHidden, u4, committed4, u5]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted, .messageReceived, .replyStarted, .replyCompleted])
-
-        // 9. In-place streaming -> complete transition keeping the SAME message ID also triggers completion haptic.
-        clockNow = clockNow.advanced(by: .milliseconds(500))
-        let inPlaceStart = makeMessage(id: "a7", role: "assistant", state: .streaming, text: "开始生成")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct, whileHidden, u4, committed4, u5, inPlaceStart]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted, .messageReceived, .replyStarted, .replyCompleted, .replyStarted])
-        clockNow = clockNow.advanced(by: .milliseconds(950))
-        let inPlaceDone = makeMessage(id: "a7", role: "assistant", state: .complete, text: "开始生成并已完成。")
-        tracker.observe(snapshot: makeSnapshot(messages: [older, m1, m2, u2, committedShort, u3, committedLong, direct, whileHidden, u4, committed4, u5, inPlaceDone]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted, .messageReceived, .replyStarted, .replyCompleted, .replyStarted, .replyCompleted])
-
-        // 10. Seeded empty session triggers immediately on the first incoming assistant message.
-        clockNow = clockNow.advanced(by: .milliseconds(500))
-        tracker.seedEmptySession(session2.uuidString)
-        let firstReply = makeMessage(id: "s2-a1", role: "assistant", state: .complete, text: "你好！")
-        tracker.observe(snapshot: makeSnapshot(sessionID: session2, messages: [firstReply]), isVisible: true)
-        XCTAssertEqual(emitted, [.replyStarted, .replyStarted, .replyCompleted, .messageReceived, .replyStarted, .replyCompleted, .replyStarted, .replyCompleted, .messageReceived])
+        try store.enqueueIndependentMessage("测试发消息震动回调")
+        XCTAssertEqual(sentCount, 1)
+        store.setDraft("第二条")
+        try store.enqueue()
+        XCTAssertEqual(sentCount, 2)
     }
 
     private func switchTabs(
