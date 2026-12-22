@@ -140,7 +140,6 @@ _SECTION_HEADING_HINTS: tuple[tuple[str, str], ...] = (
 _MEM_CACHE_LOCK = threading.Lock()
 _MEM_GRAPH_CACHE: dict[str, dict[str, Any]] = {}
 _BUILD_LOCKS: dict[str, threading.Lock] = {}
-_BG_REFRESH_IN_FLIGHT: set[str] = set()
 
 
 def _clean_markdown_inline(text: str, path_labels: dict[str, str] | None = None) -> str:
@@ -2116,6 +2115,20 @@ def _load_materialized_snapshot(base: Path) -> dict[str, Any] | None:
     return loaded
 
 
+def _is_materialized_vault_fresh(
+    snapshot: dict[str, Any],
+    *,
+    today: dt.date,
+    md_wm: str,
+) -> bool:
+    meta = snapshot.get("_meta") if isinstance(snapshot.get("_meta"), dict) else {}
+    return (
+        meta.get("schema_version") == GRAPH_SCHEMA_VERSION
+        and meta.get("built_day") == today.isoformat()
+        and meta.get("md_watermark") == md_wm
+    )
+
+
 def _is_materialized_stale(
     snapshot: dict[str, Any],
     *,
@@ -2124,13 +2137,9 @@ def _is_materialized_stale(
     md_wm: str,
     ttl_seconds: float = GRAPH_BACKGROUND_TTL_SECONDS,
 ) -> bool:
+    if not _is_materialized_vault_fresh(snapshot, today=today, md_wm=md_wm):
+        return True
     meta = snapshot.get("_meta") if isinstance(snapshot.get("_meta"), dict) else {}
-    if meta.get("schema_version") != GRAPH_SCHEMA_VERSION:
-        return True
-    if meta.get("built_day") != today.isoformat():
-        return True
-    if meta.get("md_watermark") != md_wm:
-        return True
     try:
         built_at = float(meta.get("built_at") or 0.0)
     except (TypeError, ValueError):
@@ -2138,27 +2147,6 @@ def _is_materialized_stale(
     if built_at <= 0.0 or (now_ts - built_at) >= ttl_seconds:
         return True
     return False
-
-
-def _spawn_background_refresh(base: Path) -> None:
-    """Coalesced daemon-thread background refresh for out-of-server readers (gateway/triage/search)."""
-    cache_key = str(base.resolve())
-    with _MEM_CACHE_LOCK:
-        if cache_key in _BG_REFRESH_IN_FLIGHT:
-            return
-        _BG_REFRESH_IN_FLIGHT.add(cache_key)
-
-    def _run() -> None:
-        try:
-            if base.is_dir():
-                refresh_memory_graph(base)
-        except Exception as exc:
-            log.warning("memory_graph: background refresh failed: %s", exc)
-        finally:
-            with _MEM_CACHE_LOCK:
-                _BG_REFRESH_IN_FLIGHT.discard(cache_key)
-
-    threading.Thread(target=_run, daemon=True, name="momo-graph-bg-refresh").start()
 
 
 def peek_memory_graph_watermark(data_dir: str | Path) -> str | None:
@@ -2271,15 +2259,18 @@ def read_memory_graph(
     include_internal: bool = False,
     allow_stale: bool = False,
     on_stale: Any = None,
-    background_refresh: bool = False,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Return materialized Threads & People memory graph snapshot (0 LLM tokens).
 
-    When `allow_stale=True` (used by HTTP `/v1/memories/graph` and live chat/search hot paths),
-    an existing materialized snapshot is served immediately without synchronous rebuilding;
-    if vault files or TTL drifted, `on_stale()` (or a coalesced background daemon thread when
-    `background_refresh=True`) refreshes `runtime/memory-graph-cache.json` asynchronously.
+    When `allow_stale=True`:
+    - If `on_stale` is supplied (e.g. `ContextService` HTTP `/v1/memories/graph`), any valid
+      materialized snapshot is served immediately without synchronous rebuilding and `on_stale()`
+      wakes the lifecycle-managed background materializer if vault files or TTL drifted.
+    - If `on_stale` is `None` (out-of-server readers such as `gateway.py`, `triage.py`, and
+      `memory_search.py`), the materialized snapshot is served directly with zero SQLite queries
+      whenever the vault markdown watermark and day match (letting `ContextService` handle calm
+      periodic behavioral/live signal refreshes without spawning unowned orphan threads).
     """
     base = Path(data_dir)
     if allow_stale and not force_refresh:
@@ -2288,15 +2279,15 @@ def read_memory_graph(
             now_ts = time.time() if now is None else float(now)
             today = dt.date.fromtimestamp(now_ts)
             md_wm, _ = _compute_vault_watermark(memory_home(base) / "memories")
-            if _is_materialized_stale(cached, today=today, now_ts=now_ts, md_wm=md_wm):
-                if callable(on_stale):
+            if callable(on_stale):
+                if _is_materialized_stale(cached, today=today, now_ts=now_ts, md_wm=md_wm):
                     try:
                         on_stale()
                     except Exception as exc:
                         log.warning("memory_graph: on_stale hook failed: %s", exc)
-                elif background_refresh:
-                    _spawn_background_refresh(base)
-            return _filter_snapshot_fields(cached, include_prompt=include_prompt, include_internal=include_internal)
+                return _filter_snapshot_fields(cached, include_prompt=include_prompt, include_internal=include_internal)
+            if _is_materialized_vault_fresh(cached, today=today, md_wm=md_wm):
+                return _filter_snapshot_fields(cached, include_prompt=include_prompt, include_internal=include_internal)
 
     snap, _ = refresh_memory_graph(base, store=store, now=now, force=force_refresh)
     return _filter_snapshot_fields(snap, include_prompt=include_prompt, include_internal=include_internal)
@@ -2328,14 +2319,12 @@ def format_active_focus_prompt(
     max_chars: int = 1400,
 ) -> tuple[str, str]:
     """Return `(active_focus_markdown, daily_stable_fingerprint)` for LLM prompt injection."""
-    use_materialized = now is None
     snap = read_memory_graph(
         data_dir,
         store=store,
         now=now,
         include_prompt=True,
-        allow_stale=use_materialized,
-        background_refresh=use_materialized,
+        allow_stale=(now is None),
     )
     text = str(snap.get("active_focus_prompt") or "").strip()
     if max_chars > 0 and len(text) > max_chars:
@@ -2364,14 +2353,12 @@ def format_entity_ego_context_with_ids(
     if len(q) < 2:
         return "", []
     try:
-        use_materialized = now is None
         snap = read_memory_graph(
             data_dir,
             now=now,
             include_prompt=False,
             include_internal=True,
-            allow_stale=use_materialized,
-            background_refresh=use_materialized,
+            allow_stale=(now is None),
         )
     except (sqlite3.Error, json.JSONDecodeError, OSError, ValueError) as exc:
         log.warning("memory_graph: ego subgraph recall failed: %s", exc)
@@ -2464,13 +2451,11 @@ def related_nodes_for_path(
         rel = str(relative_path or "").strip().lstrip("/")
         if not rel:
             return []
-        use_materialized = now is None
         snap = read_memory_graph(
             data_dir,
             now=now,
             include_prompt=False,
-            allow_stale=use_materialized,
-            background_refresh=use_materialized,
+            allow_stale=(now is None),
         )
         nodes = snap.get("nodes") or {}
         if rel not in nodes:
