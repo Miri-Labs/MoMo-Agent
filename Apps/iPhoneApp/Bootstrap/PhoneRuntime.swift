@@ -55,6 +55,7 @@ final class PhoneRuntime {
     @ObservationIgnored private var libraryPresentationDeferred = false
     @ObservationIgnored private var isChatTabActive = false
     @ObservationIgnored private var pendingSummariesRefresh = false
+    @ObservationIgnored private var pendingRemoteSummaryLookup = false
     @ObservationIgnored private var deferredLibraryTask: Task<Void, Never>?
     @ObservationIgnored private var deferredLibraryCompletionTask: Task<Void, Never>?
     @ObservationIgnored private var deferredUpdateCheckTask: Task<Void, Never>?
@@ -164,6 +165,9 @@ final class PhoneRuntime {
         library.timeline.summaryWaitingMessage = { [weak remoteAgent] revision in
             remoteAgent?.context?.recordingSummaries?.waitingMessage(for: revision)
         }
+        library.timeline.isSummaryPending = { [weak remoteAgent] revision in
+            remoteAgent?.context?.recordingSummaries?.isPending(for: revision) ?? false
+        }
         library.timeline.loadCompletedSummaries = { [weak remoteAgent] windows in
             try await remoteAgent?.context?.recordingSummaries?.loadCompletedSummaries(for: windows)
         }
@@ -174,6 +178,14 @@ final class PhoneRuntime {
                 return
             }
             self.library.timeline.refreshCachedSummaries()
+        }
+        remoteAgent.onRemoteSummariesInvalidated = { [weak self] in
+            guard let self else { return }
+            if self.isChatTabActive {
+                self.pendingRemoteSummaryLookup = true
+                return
+            }
+            self.library.timeline.refreshSummariesFromRemote()
         }
 
         receiver.onChanged = { [weak self] in await self?.archiveChanged() }
@@ -558,9 +570,14 @@ final class PhoneRuntime {
     }
 
     private func flushPendingSummariesIfNeeded() {
-        guard pendingSummariesRefresh else { return }
-        pendingSummariesRefresh = false
-        library.timeline.refreshCachedSummaries()
+        if pendingSummariesRefresh {
+            pendingSummariesRefresh = false
+            library.timeline.refreshCachedSummaries()
+        }
+        if pendingRemoteSummaryLookup {
+            pendingRemoteSummaryLookup = false
+            library.timeline.refreshSummariesFromRemote()
+        }
     }
 
     func refreshLibraryOnAppear() async {

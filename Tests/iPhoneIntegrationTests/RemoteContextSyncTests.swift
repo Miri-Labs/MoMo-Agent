@@ -663,6 +663,58 @@ final class RemoteContextSyncTests: XCTestCase {
         XCTAssertEqual(relaunched.memoryGraph?.watermark, "v2:2026-12-22:wm2")
         XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests + 1)
     }
+
+    func testCanonicalContentFingerprintLookupAndPendingStateHonesty() async throws {
+        let speakerPrefixed = "[说话人 2] 讨论了发布计划。\n\n[说话人 1] 。\n\n[我] 决定周五交付。"
+        let bare = "讨论了发布计划。\n\n决定周五交付。"
+        XCTAssertEqual(
+            PhoneRecordingSummaries.contentFingerprint(for: speakerPrefixed),
+            PhoneRecordingSummaries.contentFingerprint(for: bare),
+            "Speaker brackets and punctuation-only paragraphs must normalize to the exact bare content digest"
+        )
+        XCTAssertEqual(
+            PhoneRecordingSummaries.contentFingerprint(for: bare),
+            ContentHash.sha256(Data(bare.utf8))
+        )
+        let datePrefixed = "[2026-12-22] 保留日期前缀。"
+        XCTAssertEqual(
+            PhoneRecordingSummaries.contentFingerprint(for: datePrefixed),
+            ContentHash.sha256(Data(datePrefixed.utf8)),
+            "Non-speaker date brackets must not be stripped"
+        )
+
+        let (sync, root, archive, _) = try fixture()
+        let window = try await summaryWindow(archive: archive, root: root)
+        let summaries = try XCTUnwrap(sync.recordingSummaries)
+        let canonicalFP = PhoneRecordingSummaries.contentFingerprint(for: window.text)
+
+        // 1. Lookup hydrates Mac-completed summary using canonical content fingerprint.
+        MemoryResponse.state.completedLookupByFingerprint[canonicalFP] = "Mac 后台已完成的总结"
+        try await summaries.loadCompletedSummaries(for: [window])
+        XCTAssertEqual(
+            summaries.cachedSummaries(for: [window.summaryRevision])[window.summaryRevision],
+            "Mac 后台已完成的总结"
+        )
+        XCTAssertFalse(summaries.isPending(for: window.summaryRevision))
+
+        // 2. When not yet completed, queueing marks the revision honestly pending until done.
+        MemoryResponse.state.completedLookupByFingerprint.removeAll()
+        let (sync2, root2, archive2, _) = try fixture()
+        let window2 = try await summaryWindow(archive: archive2, root: root2)
+        let summaries2 = try XCTUnwrap(sync2.recordingSummaries)
+        _ = try await summaries2.summaries(for: [window2])
+        XCTAssertTrue(summaries2.isPending(for: window2.summaryRevision))
+        let doneReceived = expectation(description: "Pending summary transitions to done")
+        summaries2.onChanged = { doneReceived.fulfill() }
+        summaries2.foreground()
+        await fulfillment(of: [doneReceived], timeout: 8)
+        summaries2.background()
+        XCTAssertFalse(summaries2.isPending(for: window2.summaryRevision))
+        XCTAssertEqual(
+            summaries2.cachedSummaries(for: [window2.summaryRevision])[window2.summaryRevision],
+            "团队决定周五交付。"
+        )
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }
@@ -709,6 +761,7 @@ private final class MemoryResponses: @unchecked Sendable {
     private let lock = NSLock()
     private var workspace = UUID(), count = 0, synced: [String] = []
     private var summaryRevision: String?
+    private var completedLookup: [String: String] = [:]
     private var payloads: [SourceEnvelope] = []
     private var rejected = false
     private var memoriesRejected = false
@@ -795,8 +848,12 @@ private final class MemoryResponses: @unchecked Sendable {
     var requests: Int { lock.withLock { count } }
     var syncedSourceIDs: [String] { lock.withLock { synced } }
     var sourcePayloads: [SourceEnvelope] { lock.withLock { payloads } }
+    var completedLookupByFingerprint: [String: String] {
+        get { lock.withLock { completedLookup } }
+        set { lock.withLock { completedLookup = newValue } }
+    }
     func reset(_ workspace: UUID) { lock.withLock {
-        self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil
+        self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil; completedLookup = [:]
         rejected = false; memoriesRejected = false; statusRejected = false; forgetAllowed = false; forgotten = false; sourceCount = 0
         graphCount = 0; graphWM = nil
         waitingForSource = nil; heldResponse = nil; waitingForMemory = nil; heldMemory = nil
@@ -809,6 +866,19 @@ private final class MemoryResponses: @unchecked Sendable {
             if request.url?.path == "/v1/sources", request.httpMethod == "POST" {
                 sourceCount += 1
                 if let sourceStatus { return (sourceStatus, "{}") }
+            }
+            if request.url?.path == "/v1/summaries/lookup", request.httpMethod == "POST",
+               let body = request.BodyData,
+               let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let revisions = json["revisions"] as? [String: String] {
+                var matched: [String: [String: String]] = [:]
+                for (_, fp) in revisions {
+                    if let text = completedLookup[fp] {
+                        matched[fp] = ["id": "lookup-\(fp.prefix(8))", "text": text]
+                    }
+                }
+                let encoded = (try? JSONSerialization.data(withJSONObject: matched)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                return (200, encoded)
             }
             if request.url?.path == "/v1/summaries", request.httpMethod == "POST",
                let body = request.BodyData,

@@ -374,10 +374,10 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
     passages, versions, pending = [], {}, False
     matched_source_acoustics = []
     if include_summaries:
-        summaries = {row['fingerprint']: row['result'] for row in context.db.execute(
-            "SELECT fingerprint,result FROM recording_summaries WHERE state='done' AND result IS NOT NULL")}
+        import recording_summary
+        done_by_fp, done_by_norm_fp, _, _ = recording_summary.load_summary_index(context)
     else:
-        summaries = {}
+        done_by_fp, done_by_norm_fp = {}, {}
     entries = _preload_source_entries(context) if source_entries is None else source_entries
     for entry in entries:
         source_id, revision, all_spans, pending_ranges, min_ts, max_ts = entry[:6]
@@ -404,8 +404,11 @@ def evidence_for(context, start, end, source_entries=None, include_summaries=Tru
                     groups[-1].append(span)
                 else:
                     groups.append([span])
-            fingerprints = [digest('\n\n'.join(span['text'] for span in group)) for group in groups]
-            complete_summaries = [summaries[fingerprint] for fingerprint in fingerprints if fingerprint in summaries]
+            for group in groups:
+                w_text = '\n\n'.join(span['text'] for span in group)
+                summary_text = done_by_fp.get(digest(w_text)) or done_by_norm_fp.get(recording_summary.content_fingerprint(w_text))
+                if summary_text:
+                    complete_summaries.append(summary_text)
         passages.append(dict(source_id=source_id, source_revision=revision,
                              summary='\n\n'.join(complete_summaries) or None, spans=spans))
     visits = visit_evidence(context, start, end)

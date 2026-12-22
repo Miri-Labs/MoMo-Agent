@@ -98,6 +98,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteTranscriptsInvalidated: (@MainActor () -> Void)?
+    @ObservationIgnored var onRemoteSummariesInvalidated: (@MainActor () -> Void)?
     private(set) var connection: AgentConnection?
     private(set) var learnedPreferencesRefreshToken = 0
     var failure: String?
@@ -1049,6 +1050,7 @@ final class PhoneRemoteAgent {
             break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
+            onRemoteSummariesInvalidated?()
         case .today:
             Task { [weak self] in await self?.interestReading.refresh(minimumInterval: 0) }
         case .transcripts:
@@ -1116,6 +1118,7 @@ final class PhoneRemoteAgent {
             contextDelivery.request()
         }
         refreshAncillaryConnectedContent()
+        onRemoteSummariesInvalidated?()
         scheduleDeferredAncillarySync()
         // Pre-warm the compact voiceprint roster silently in the background so opening the
         // speaker picker renders immediately with zero blank loading spinner.

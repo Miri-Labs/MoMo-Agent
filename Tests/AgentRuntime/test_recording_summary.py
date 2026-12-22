@@ -10,7 +10,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'Apps/MacApp/Context')]
-from context_store import ContextStore, Conflict, digest
+from context_store import ContextStore, Conflict, canonical, digest
 import recording_summary as summary
 from context_server import ContextService
 
@@ -363,6 +363,240 @@ class RecordingSummaryTests(unittest.TestCase):
                 {'id': 'mr-1', 'attempt': 0},
                 {'error': 'content_rejected', 'non_retryable': True},
             )
+
+    def test_speaker_prefixed_mac_summary_matches_iphone_bare_lookup_and_enqueue_without_rerun(self):
+        mac_lib = str(uuid.uuid4())
+        phone_lib = str(uuid.uuid4())
+        mac_text = '[说话人 2] 讨论了发布计划，核心架构已确认。\n\n[说话人 1] 。\n\n[说话人 1] 决定周五交付。'
+        iphone_bare = '讨论了发布计划，核心架构已确认。\n\n决定周五交付。'
+        norm_fp = summary.content_fingerprint(mac_text)
+        self.assertEqual(norm_fp, digest(iphone_bare))
+        self.assertEqual(norm_fp, summary.content_fingerprint(iphone_bare))
+
+        # 1. Mac auto-background summarizes the speaker-prefixed transcript.
+        mac_receipt = summary.enqueue(
+            self.store,
+            dict(library_id=mac_lib, window_id='1792049198-28800', revision=norm_fp, text=mac_text),
+            auto_background=True,
+            window_end_at=1_792_049_198.0,
+        )
+        self.advance()
+        self.assertEqual('done', summary.read(self.store, mac_receipt['id'])['state'])
+        self.assertEqual(1, len(self.native.runs))
+
+        # 2. iPhone lookup with bare text SHA-256 hits immediately (same library AND restored different library), read-only.
+        phone_rev = digest('ios-summary-revision-1')
+        before_changes = self.store.db.total_changes
+        same_lib_lookup = summary.completed_summaries(self.store, mac_lib, {phone_rev: digest(iphone_bare)})
+        cross_lib_lookup = summary.completed_summaries(self.store, phone_lib, {phone_rev: digest(iphone_bare)})
+        self.assertEqual(self.store.db.total_changes, before_changes)
+        self.assertEqual('讨论了发布计划，决定周五交付。', same_lib_lookup[digest(iphone_bare)]['text'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', cross_lib_lookup[digest(iphone_bare)]['text'])
+
+        # 3. iPhone explicit detail tap (`POST /v1/summaries`) reuses Mac's done summary immediately with 0 extra LLM runs.
+        phone_receipt = summary.enqueue(
+            self.store,
+            dict(library_id=phone_lib, window_id='1792049198-28800', revision=phone_rev, text=iphone_bare),
+            auto_background=False,
+        )
+        self.assertEqual('done', phone_receipt['state'])
+        self.assertEqual(phone_rev, phone_receipt['revision'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', phone_receipt['text'])
+        self.assertEqual(1, len(self.native.runs))
+        self.assertIsNone(summary.next_job(self.store))
+
+    def test_speaker_relabel_preserves_mac_summary_and_does_not_orphan_pending_auto_job(self):
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+        span1_id = str(uuid.uuid4())
+        span2_id = str(uuid.uuid4())
+        spans_v1 = [
+            dict(id=span1_id, text='[说话人 302] 不吃早饭了，先去公司处理发布。', recorded_at=base_ts, end_at=base_ts + 12.0, timezone_offset=28800),
+            dict(id=span2_id, text='[说话人 303] 好的，那我们十点对齐进度。', recorded_at=base_ts + 15.0, end_at=base_ts + 25.0, timezone_offset=28800),
+        ]
+        payload1 = dict(
+            library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+            recorded_at=base_ts, spans=spans_v1, text_sha256=digest('\n'.join(s['text'] for s in spans_v1)),
+        )
+        self.store.sync_source(payload1)
+        self.store.list_sources(summarize=True)
+
+        # Relabel speakers BEFORE the pending summary runs: orphan pruner must keep the job alive.
+        spans_v2 = [
+            dict(id=span1_id, text='[我] 不吃早饭了，先去公司处理发布。', speaker='我', is_owner=True, recorded_at=base_ts, end_at=base_ts + 12.0, timezone_offset=28800),
+            dict(id=span2_id, text='[明樟] 好的，那我们十点对齐进度。', speaker='明樟', is_owner=False, recorded_at=base_ts + 15.0, end_at=base_ts + 25.0, timezone_offset=28800),
+        ]
+        payload2 = dict(payload1, version=2, spans=spans_v2, text_sha256=digest('\n'.join(s['text'] for s in spans_v2)))
+        self.store.sync_source(payload2)
+        self.assertEqual(0, summary.prune_orphaned_auto_jobs(self.store))
+
+        # Run summary to completion.
+        job = summary.next_job(self.store, now=base_ts + summary.LIVE_WINDOW_SETTLE_SECONDS + 60.0)
+        self.assertIsNotNone(job)
+        summary.advance(self.store, job, self.native)
+
+        # Relabel again after completion: Mac list_sources MUST still return the completed summary and enqueue 0 new runs.
+        spans_v3 = [
+            dict(id=span1_id, text='[我] 不吃早饭了，先去公司处理发布。', speaker='我', is_owner=True, recorded_at=base_ts, end_at=base_ts + 12.0, timezone_offset=28800),
+            dict(id=span2_id, text='[同事A] 好的，那我们十点对齐进度。', speaker='同事A', is_owner=False, recorded_at=base_ts + 15.0, end_at=base_ts + 25.0, timezone_offset=28800),
+        ]
+        payload3 = dict(payload1, version=3, spans=spans_v3, text_sha256=digest('\n'.join(s['text'] for s in spans_v3)))
+        self.store.sync_source(payload3)
+        listed = self.store.list_sources(summarize=True)['items']
+        self.assertEqual(1, len(listed))
+        self.assertEqual('讨论了发布计划，决定周五交付。', listed[0]['windows'][0]['summary'])
+        self.assertIsNone(summary.next_job(self.store, now=base_ts + 10_000.0))
+
+    def test_active_mac_auto_job_coalesces_with_iphone_manual_tap_and_promotes_priority(self):
+        lib = str(uuid.uuid4())
+        mac_text = '[说话人 1] 第一段讨论技术方案。\n\n[说话人 2] 第二段敲定交付时间。'
+        iphone_text = '第一段讨论技术方案。\n\n第二段敲定交付时间。'
+        norm_fp = summary.content_fingerprint(mac_text)
+        now = 1_795_000_000.0
+
+        # Mac enqueues a background job that is waiting for live settle window.
+        mac_job = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795000000-28800', revision=norm_fp, text=mac_text),
+            auto_background=True,
+            window_end_at=now - 10.0,
+        )
+        self.assertIsNone(summary.next_job(self.store, now=now))
+
+        # User taps the recording on iPhone: must coalesce onto Mac's job, promote it immediately, and NOT supersede it.
+        phone_rev = digest('phone-rev-coalesce')
+        phone_receipt = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='1795000000-28800', revision=phone_rev, text=iphone_text),
+            auto_background=False,
+        )
+        self.assertEqual('pending', phone_receipt['state'])
+        self.assertEqual(phone_rev, phone_receipt['revision'])
+        self.assertEqual('pending', summary.read(self.store, mac_job['id'])['state'])
+
+        # Promoted canonical Mac job now runs immediately (bypassing settle window).
+        due = summary.next_job(self.store, now=now)
+        self.assertIsNotNone(due)
+        self.assertEqual(mac_job['id'], due['id'])
+        summary.advance(self.store, due, self.native)
+
+        # Polling either the iPhone alias receipt or the Mac canonical ID sees `done` with its own revision and 1 total LLM run.
+        phone_done = summary.read(self.store, phone_receipt['id'])
+        self.assertEqual('done', phone_done['state'])
+        self.assertEqual(phone_rev, phone_done['revision'])
+        self.assertEqual('讨论了发布计划，决定周五交付。', phone_done['text'])
+        self.assertEqual(1, len(self.native.runs))
+        self.assertIsNone(summary.next_job(self.store, now=now + 1000.0))
+
+    def test_backfill_normalized_fingerprints_recovers_stage0_stage1_and_heals_corrupted_rows(self):
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+
+        # Create a long source window whose legacy stage=1 summary already overwrote `parts` with partial summaries.
+        long_span_text = '[说话人 1] ' + ('长会议讨论架构与发版计划。' * 150)
+        long_fp = digest(long_span_text)
+        long_norm = summary.content_fingerprint(long_span_text)
+        payload = dict(
+            library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+            recorded_at=base_ts,
+            spans=[dict(id=str(uuid.uuid4()), text=long_span_text, recorded_at=base_ts, end_at=base_ts + 60.0, timezone_offset=28800)],
+            text_sha256=long_fp,
+        )
+        self.store.sync_source(payload)
+
+        # 1. Legacy stage=0 done row with normalized_fp=NULL
+        s0_text = '[说话人 5] 简短站会记录内容足够二十字。'
+        s0_id = summary.summary_id(lib, digest(s0_text))
+        # 2. Legacy stage=1 done row with normalized_fp=NULL and partial summary in parts
+        s1_id = summary.summary_id(lib, long_fp)
+        # 3. Legacy stale-skeleton corrupted auto row (input.revision != fingerprint) that would brick future enqueue
+        corrupt_text = '[说话人 9] 今天十二点的两小时会议讨论核心增长计划。'
+        corrupt_rev = summary.content_fingerprint(corrupt_text)
+        corrupt_id = summary.summary_id(lib, corrupt_rev)
+
+        with self.store.write():
+            self.store.db.execute(
+                """INSERT INTO recording_summaries(id,fingerprint,normalized_fp,input,state,parts,stage,result,finished,auto_background)
+                   VALUES(?,?,NULL,?,'done',?,0,'站会总结',?,1)""",
+                (s0_id, digest(s0_text), canonical({'library_id': lib, 'window_id': '100-28800', 'revision': digest(s0_text)}), canonical([s0_text]), base_ts),
+            )
+            self.store.db.execute(
+                """INSERT INTO recording_summaries(id,fingerprint,normalized_fp,input,state,parts,stage,result,finished,auto_background)
+                   VALUES(?,?,NULL,?,'done','["## 阶段摘要"]',1,'长会议总结',?,1)""",
+                (s1_id, long_fp, canonical({'library_id': lib, 'window_id': f'{int(base_ts)}-28800', 'revision': long_fp}), base_ts + 10),
+            )
+            self.store.db.execute(
+                """INSERT INTO recording_summaries(id,fingerprint,normalized_fp,input,state,parts,stage,auto_background)
+                   VALUES(?,?,NULL,?,'superseded','["[说话人 9] 错位旧文本"]',0,1)""",
+                (corrupt_id, digest('[说话人 9] 错位旧文本'), canonical({'library_id': lib, 'window_id': '200-28800', 'revision': corrupt_rev})),
+            )
+
+        changed = summary.backfill_normalized_fingerprints(self.store)
+        self.assertGreaterEqual(changed, 3)
+        # Marker-gated idempotency: second run is an O(1) no-op.
+        self.assertEqual(0, summary.backfill_normalized_fingerprints(self.store))
+
+        # Both stage=0 and stage=1 rows now match bare-text iPhone lookups!
+        s0_lookup = summary.completed_summaries(self.store, lib, {digest('r0'): summary.content_fingerprint(s0_text)})
+        s1_lookup = summary.completed_summaries(self.store, lib, {digest('r1'): long_norm})
+        self.assertEqual('站会总结', s0_lookup[summary.content_fingerprint(s0_text)]['text'])
+        self.assertEqual('长会议总结', s1_lookup[long_norm]['text'])
+
+        # Corrupted row was purged, so enqueueing the real text now succeeds instead of raising Conflict.
+        healed = summary.enqueue(
+            self.store,
+            dict(library_id=lib, window_id='200-28800', revision=corrupt_rev, text=corrupt_text),
+            auto_background=True,
+        )
+        self.assertEqual('pending', healed['state'])
+
+    def test_explain_query_plan_uses_normalized_fp_index(self):
+        plan_rows = self.store.db.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT normalized_fp, id, result FROM recording_summaries
+               WHERE state='done'
+                 AND normalized_fp IN (SELECT value FROM json_each(?))
+                 AND result IS NOT NULL AND result != ''""",
+            (canonical([digest('probe')]),),
+        ).fetchall()
+        plan_text = ' | '.join(str(r[3]) for r in plan_rows)
+        self.assertIn('recording_summaries_norm_fp', plan_text, f'Expected index scan, got: {plan_text}')
+
+    def test_list_sources_skips_stale_skeleton_enqueue_when_source_mutates_concurrently(self):
+        import context_store as cs
+        lib = str(uuid.uuid4())
+        session = str(uuid.uuid4())
+        device = str(uuid.uuid4())
+        base_ts = 1_795_000_000.0
+        span_v1 = dict(id=str(uuid.uuid4()), text='[说话人 1] 第一版会议讨论需要总结的完整内容。', recorded_at=base_ts, end_at=base_ts + 20.0, timezone_offset=28800)
+        p1 = dict(library_id=lib, session_id=session, device_id=device, generation=1, version=1, deleted=False,
+                  recorded_at=base_ts, spans=[span_v1], text_sha256=digest(span_v1['text']))
+        r1 = self.store.sync_source(p1)
+        # Prime skeleton cache at version 1 without summarizing.
+        self.store.list_sources(summarize=False)
+
+        # Simulate concurrent DB update to version 2 right before list_sources slices payload for v1:
+        # inject a stale cache entry keyed by v2's revision/updated pointing to v1's skeleton.
+        span_v2 = dict(id=str(uuid.uuid4()), text='[说话人 1] 第二版完全不同的会议转录文字内容。', recorded_at=base_ts, end_at=base_ts + 25.0, timezone_offset=28800)
+        p2 = dict(p1, version=2, spans=[span_v2], text_sha256=digest(span_v2['text']))
+        r2 = self.store.sync_source(p2)
+        row2 = self.store.db.execute("SELECT revision, updated FROM sources WHERE id=?", (r2['source_id'],)).fetchone()
+        day_start = cs.read_early_transcript_hour(self.directory)
+        local_zone = (cs.time.tzname, cs.time.timezone, cs.time.daylight)
+        cache_key = (*self.store._db_id, r2['source_id'], day_start, local_zone)
+        stale_skel = cs.ContextStore._build_source_skeleton(r1['source_id'], len(span_v1['text']), span_v1['text'], p1, day_start)
+        with cs._CACHE_LOCK:
+            cs._SOURCE_SKELETON_CACHE[cache_key] = (row2['revision'], row2['updated'], stale_skel)
+
+        self.store.list_sources(summarize=True)
+        bad_rows = self.store.db.execute(
+            "SELECT id FROM recording_summaries WHERE auto_background=1 AND json_extract(input,'$.revision') != normalized_fp"
+        ).fetchall()
+        self.assertEqual([], bad_rows, "Stale skeleton cache must never enqueue mismatched revision/text rows")
 
 
 if __name__ == '__main__': unittest.main()
