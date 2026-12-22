@@ -48630,6 +48630,36 @@
         }
       }
     },
+    "等待系统传送（长时间无进展）": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for system transfer (no recent progress)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "システム転送待ち（長時間進捗なし）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "시스템 전송 대기 중(장시간 진행 없음)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待系统传送（长时间无进展）"
+          }
+        }
+      }
+    },
     "等待索引": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -48762,6 +48792,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "等待连接"
+          }
+        }
+      }
+    },
+    "等待连接手机资料库": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting to link iPhone library"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhoneライブラリの接続待ち"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 라이브러리 연결 대기 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待连接手机资料库"
           }
         }
       }
