@@ -608,6 +608,61 @@ final class RemoteContextSyncTests: XCTestCase {
         try await sync.prepareSubmission(input: staleLocalCitation, attachments: [])
         XCTAssertEqual(MemoryResponse.state.sourceAttempts, 1, "Already-acknowledged session referenced inline must not redundantly re-POST")
     }
+
+    func testMemoryGraphHydratesFromDiskOnLaunchAndSyncsViaStatusWatermark() async throws {
+        let (sync, root, archive, connection) = try fixture()
+        MemoryResponse.state.graphWatermark = "v2:2026-12-22:wm1"
+
+        // 1. Initial fetch populates memoryGraph and persists memory-graph-cache.json on disk.
+        await sync.refreshMemoryGraph(force: false, minimumInterval: 0)
+        XCTAssertEqual(sync.memoryGraph?.watermark, "v2:2026-12-22:wm1")
+        XCTAssertEqual(MemoryResponse.state.graphRequests, 1)
+
+        // Wait briefly for detached cache writer to flush to disk.
+        let cacheURL = root.appendingPathComponent("memory-graph-cache.json")
+        for _ in 0..<40 where !FileManager.default.fileExists(atPath: cacheURL.path) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+        sync.background()
+
+        // 2. Cold relaunch with deferHeavyDiskLoad: true hydrates cached graph from disk with zero network traffic.
+        let beforeRelaunchRequests = MemoryResponse.state.graphRequests
+        let relaunched = try PhoneContextSync(
+            directory: root,
+            archive: archive,
+            deviceID: UUID(),
+            connection: connection,
+            key: "fixture",
+            configuration: configuration(),
+            deferHeavyDiskLoad: true
+        )
+        defer { relaunched.background() }
+        await relaunched.ensureMemoryGraphHydrated()
+        XCTAssertEqual(relaunched.memoryGraph?.watermark, "v2:2026-12-22:wm1")
+        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
+                       "Startup disk hydration must not hit the network")
+
+        // 3. Calling refreshMemoryGraph within minimumInterval after relaunch respects persisted syncedAt.
+        await relaunched.refreshMemoryGraph(force: false, minimumInterval: 300)
+        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
+                       "Persisted syncedAt must prevent redundant graph fetches after relaunch")
+
+        // 4. Matching memory_graph_watermark in /v1/status must fire zero /v1/memories/graph calls.
+        await relaunched.refreshMemories()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
+                       "Matching /v1/status memory_graph_watermark must skip /v1/memories/graph")
+
+        // 5. Advancing memory_graph_watermark in /v1/status triggers silent background graph sync.
+        MemoryResponse.state.graphWatermark = "v2:2026-12-22:wm2"
+        await relaunched.refreshMemories()
+        for _ in 0..<40 where relaunched.memoryGraph?.watermark != "v2:2026-12-22:wm2" {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(relaunched.memoryGraph?.watermark, "v2:2026-12-22:wm2")
+        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests + 1)
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }
@@ -661,6 +716,8 @@ private final class MemoryResponses: @unchecked Sendable {
     private var forgetAllowed = false
     private var forgotten = false
     private var sourceCount = 0
+    private var graphCount = 0
+    private var graphWM: String?
     private var sourceStatus: Int?
     private var legacyNotebook = false
     private var waitingForStatus: XCTestExpectation?
@@ -702,6 +759,11 @@ private final class MemoryResponses: @unchecked Sendable {
         response?()
     }
     var sourceAttempts: Int { lock.withLock { sourceCount } }
+    var graphRequests: Int { lock.withLock { graphCount } }
+    var graphWatermark: String? {
+        get { lock.withLock { graphWM } }
+        set { lock.withLock { graphWM = newValue } }
+    }
     var legacyMemory: Bool {
         get { lock.withLock { legacyNotebook } }
         set { lock.withLock { legacyNotebook = newValue } }
@@ -736,6 +798,7 @@ private final class MemoryResponses: @unchecked Sendable {
     func reset(_ workspace: UUID) { lock.withLock {
         self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil
         rejected = false; memoriesRejected = false; statusRejected = false; forgetAllowed = false; forgotten = false; sourceCount = 0
+        graphCount = 0; graphWM = nil
         waitingForSource = nil; heldResponse = nil; waitingForMemory = nil; heldMemory = nil
         waitingForStatus = nil; heldStatus = nil; sourceStatus = nil
         legacyNotebook = false
@@ -759,7 +822,42 @@ private final class MemoryResponses: @unchecked Sendable {
             }
             if request.url?.path == "/v1/status" {
                 if statusRejected { return (503, "{}") }
+                if let graphWM {
+                    return (200, "{\"workspace_id\":\"\(workspace)\",\"source_sync\":true,\"memory_writer\":\"SuperAgent\",\"memory_graph_watermark\":\"\(graphWM)\"}")
+                }
                 return (200, "{\"workspace_id\":\"\(workspace)\",\"source_sync\":true,\"memory_writer\":\"SuperAgent\"}")
+            }
+            if request.url?.path == "/v1/memories/graph" {
+                graphCount += 1
+                let wm = graphWM ?? "v2:2026-12-22:default"
+                let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let since = queryItems.first(where: { $0.name == "since_watermark" })?.value
+                let force = queryItems.first(where: { $0.name == "refresh" })?.value == "1"
+                if !force, let since, since == wm {
+                    return (200, "{\"version\":2,\"unchanged\":true,\"watermark\":\"\(wm)\",\"workspace_id\":\"\(workspace)\"}")
+                }
+                let body = """
+                {
+                  "version": 2,
+                  "unchanged": false,
+                  "generated_at": "2026-12-22",
+                  "watermark": "\(wm)",
+                  "workspace_id": "\(workspace)",
+                  "hubs": {
+                    "threads": { "7d": ["projects/alpha.md"], "30d": ["projects/alpha.md"], "all": ["projects/alpha.md"] },
+                    "people": { "7d": ["people/a.md"], "30d": ["people/a.md"], "all": ["people/a.md"] }
+                  },
+                  "nodes": {
+                    "projects/alpha.md": { "id": "projects/alpha.md", "memory_id": "m1", "kind": "project", "label": "Alpha", "full_title": "Alpha 主线" },
+                    "people/a.md": { "id": "people/a.md", "memory_id": "m2", "kind": "person", "label": "林青", "full_title": "林青" }
+                  },
+                  "edges": [
+                    { "a": "people/a.md", "b": "projects/alpha.md", "rel": "推进", "w_7d": 5.0, "w_30d": 5.0, "w_all": 5.0 }
+                  ],
+                  "stats": { "entity_nodes": 2, "total_edges": 1, "active_edges_7d": 1 }
+                }
+                """
+                return (200, body)
             }
             if request.url?.path == "/v1/sources", rejected { return (503, "{}") }
             if request.url?.path == "/v1/sources", request.httpMethod == "POST",

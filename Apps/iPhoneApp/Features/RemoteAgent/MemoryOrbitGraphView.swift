@@ -1,10 +1,10 @@
 import SwiftUI
 import MoMoAgentClient
 
-/// Native iOS Ego-Centric Orbit Walk view for MoMo's derived Project & People Memory Graphs.
+/// Native iOS Ego-Centric Orbit Walk view for MoMo's derived Threads & People Memory Graphs.
 ///
 /// Faithfully implements the calm, zero-clutter radial orbit prototype:
-/// - Top Liquid Glass bar: `<` · `项目 | 人物` · `7 天 ⌄`
+/// - Top Liquid Glass bar: `<` · `主线 | 人物` · `7 天 ⌄`
 /// - Horizontal active Focus Hub strip directly below
 /// - Mathematically symmetric 1-hop elliptical orbit (1 center + up to 6 balanced neighbors)
 /// - Cycle-free walk history (re-tapping an already visited node smoothly rewinds instead of looping)
@@ -23,12 +23,16 @@ struct MemoryOrbitGraphView: View {
     init(
         sync: PhoneContextSync,
         taskStore: RemoteTaskStore?,
-        initialScope: MemoryGraphScope = .projects
+        initialScope: MemoryGraphScope = .threads
     ) {
         self.sync = sync
         self.taskStore = taskStore
         self.initialScope = initialScope
-        _walk = State(initialValue: MemoryGraphWalkState(scope: initialScope, window: .sevenDays))
+        var initialWalk = MemoryGraphWalkState(scope: initialScope, window: .sevenDays)
+        if let cached = sync.memoryGraph {
+            initialWalk.align(with: cached)
+        }
+        _walk = State(initialValue: initialWalk)
     }
 
     private var snapshot: MemoryGraphSnapshot? {
@@ -108,11 +112,13 @@ struct MemoryOrbitGraphView: View {
             RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: memoryID)
         }
         .task {
-            await sync.hydrateMemoryGraphCacheIfNeeded()
+            await sync.ensureMemoryGraphHydrated()
             if let snap = sync.memoryGraph {
                 walk.align(with: snap)
             }
-            await sync.refreshMemoryGraph(force: false, minimumInterval: 10)
+            // Serve local cache instantaneously; only revalidate silently if missing or stale (>= 5 min).
+            let interval: TimeInterval = sync.memoryGraph == nil ? 0 : 300
+            await sync.refreshMemoryGraph(force: false, minimumInterval: interval)
             if let snap = sync.memoryGraph {
                 withAnimation(.spring(duration: 0.36, bounce: 0.06)) {
                     walk.align(with: snap)
@@ -123,11 +129,6 @@ struct MemoryOrbitGraphView: View {
             guard let updated else { return }
             withAnimation(.spring(duration: 0.36, bounce: 0.06)) {
                 walk.align(with: updated)
-            }
-        }
-        .onChange(of: openedMemoryID) { oldID, newID in
-            if oldID != nil, newID == nil {
-                Task { await sync.refreshMemoryGraph(force: false, minimumInterval: 5) }
             }
         }
     }
@@ -204,6 +205,12 @@ struct MemoryOrbitGraphView: View {
                         }
                     }
                 }
+                Divider()
+                Button {
+                    Task { await sync.refreshMemoryGraph(force: true) }
+                } label: {
+                    Label("刷新图谱", systemImage: "arrow.clockwise")
+                }
             } label: {
                 HStack(spacing: 4) {
                     Text(walk.window.compactLabel)
@@ -250,7 +257,7 @@ struct MemoryOrbitGraphView: View {
                                         .background(tone.bg, in: Circle())
                                         .padding(.leading, -3)
                                 } else {
-                                    Image(systemName: hub.isLife ? "heart.fill" : "folder.fill")
+                                    Image(systemName: Self.threadSymbolName(for: hub))
                                         .font(.system(size: 10.5, weight: .medium))
                                         .foregroundStyle(isActive ? palette.tint : palette.label3)
                                 }
@@ -463,18 +470,15 @@ struct MemoryOrbitGraphView: View {
                     .lineLimit(1)
             }
         } else {
-            let showLeadingIcon = isCenter || node.isProject || node.isLife
-            let symbolName = node.isLife ? "heart.fill" : "folder.fill"
+            let symbolName = Self.threadSymbolName(for: node)
             let iconTint: Color = isCenter
                 ? palette.tint
-                : (node.isLife ? OrbitPastelTone.resolve("rose", dark: scheme == .dark).fg : palette.mutedFolder)
+                : Self.threadOrbitIconTint(for: node, dark: scheme == .dark, palette: palette)
 
             HStack(spacing: isCenter ? 7 : 5) {
-                if showLeadingIcon {
-                    Image(systemName: symbolName)
-                        .font(.system(size: isCenter ? 13.5 : 11, weight: .semibold))
-                        .foregroundStyle(iconTint)
-                }
+                Image(systemName: symbolName)
+                    .font(.system(size: isCenter ? 13.5 : 11, weight: .semibold))
+                    .foregroundStyle(iconTint)
                 Text(node.label)
                     .font(.system(size: isCenter ? 14.5 : 12.2, weight: isCenter ? .semibold : .medium, design: .rounded))
                     .foregroundStyle(isCenter ? palette.label : palette.label2)
@@ -648,7 +652,7 @@ struct MemoryOrbitGraphView: View {
                         .frame(width: 36, height: 36)
                         .background(tone.bg, in: Circle())
                 } else {
-                    Image(systemName: center.isLife ? "heart.fill" : (center.isProject ? "folder.fill" : "book.closed.fill"))
+                    Image(systemName: Self.threadSymbolName(for: center))
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(palette.tint)
                         .frame(width: 36, height: 36)
@@ -739,10 +743,12 @@ struct MemoryOrbitGraphView: View {
 
     @ViewBuilder
     private func emptyOrLoadingState(palette: OrbitGraphPalette) -> some View {
-        if sync.isRefreshingMemoryGraph && snapshot == nil {
+        if sync.isHydratingMemoryGraph && snapshot == nil {
+            Color.clear
+        } else if sync.isRefreshingMemoryGraph && snapshot == nil {
             VStack(spacing: 12) {
                 ProgressView()
-                Text("正在整理近期关注图谱…")
+                Text("正在加载图谱…")
                     .font(.system(size: 13.5))
                     .foregroundStyle(palette.label2)
             }
@@ -750,7 +756,7 @@ struct MemoryOrbitGraphView: View {
             ContentUnavailableView {
                 Label("Mac 端需要更新", systemImage: "arrow.triangle.2.circlepath")
             } description: {
-                Text("请将 Mac 端 MoMo Agent 更新至最新版本后查看项目与人物记忆图谱。")
+                Text("请将 Mac 端 MoMo Agent 更新至最新版本后查看记忆图谱。")
             }
         } else if let failure = sync.memoryGraphFailure {
             ContentUnavailableView {
@@ -767,9 +773,26 @@ struct MemoryOrbitGraphView: View {
             ContentUnavailableView {
                 Label("还没有足够的记忆关联", systemImage: "point.3.connected.trianglepath.dotted")
             } description: {
-                Text("等 MoMo 沉淀更多项目与人物笔记后，这里会自动浮现你的近期关注脉络。")
+                Text("等 MoMo 沉淀更多主线与人物笔记后，这里会自动浮现你的近期关注脉络。")
             }
         }
+    }
+
+    private static func threadSymbolName(for node: MemoryGraphNode) -> String {
+        if node.isLife { return "heart.fill" }
+        if node.isProject { return "folder.fill" }
+        if node.isTopic { return "book.closed.fill" }
+        return "doc.text.fill"
+    }
+
+    private static func threadOrbitIconTint(
+        for node: MemoryGraphNode,
+        dark: Bool,
+        palette: OrbitGraphPalette
+    ) -> Color {
+        if node.isLife { return OrbitPastelTone.resolve("rose", dark: dark).fg }
+        if node.isTopic { return OrbitPastelTone.resolve("lavender", dark: dark).fg }
+        return palette.mutedFolder
     }
 
     // MARK: - Balanced Portrait Mobile Orbit Geometry
@@ -781,7 +804,7 @@ struct MemoryOrbitGraphView: View {
         let units = node.label.unicodeScalars.reduce(CGFloat(0)) { acc, scalar in
             acc + (scalar.value > 127 ? 12.4 : 7.0)
         }
-        let iconAllowance: CGFloat = (node.isProject || node.isLife) ? 18 : 0
+        let iconAllowance: CGFloat = 18
         let estimated = min(148, units + iconAllowance + 24)
         return estimated * 0.5
     }

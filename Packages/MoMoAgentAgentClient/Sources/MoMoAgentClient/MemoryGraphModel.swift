@@ -1,15 +1,15 @@
 import Foundation
 
-/// Separate Project and People views of MoMo's derived memory graph.
+/// Separate Threads (projects, life, topics, ongoing matters) and People views of MoMo's derived memory graph.
 public enum MemoryGraphScope: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
-    case projects
+    case threads
     case people
 
     public var id: String { rawValue }
 
     public var displayTitle: String {
         switch self {
-        case .projects: return String(localized: "项目")
+        case .threads: return String(localized: "主线")
         case .people: return String(localized: "人物")
         }
     }
@@ -125,6 +125,8 @@ public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
     public var isPerson: Bool { kind == "person" }
     public var isProject: Bool { kind == "project" }
     public var isLife: Bool { kind == "life" }
+    public var isTopic: Bool { kind == "topic" }
+    public var isThread: Bool { !isPerson }
 
     public var statusDisplayLabel: String? {
         status?.displayLabel
@@ -243,17 +245,33 @@ public struct MemoryGraphHubBuckets: Codable, Equatable, Sendable {
 }
 
 public struct MemoryGraphHubs: Codable, Equatable, Sendable {
-    public let projects: MemoryGraphHubBuckets
+    public let threads: MemoryGraphHubBuckets
     public let people: MemoryGraphHubBuckets
 
-    public init(projects: MemoryGraphHubBuckets = .init(), people: MemoryGraphHubBuckets = .init()) {
-        self.projects = projects
+    public init(threads: MemoryGraphHubBuckets = .init(), people: MemoryGraphHubBuckets = .init()) {
+        self.threads = threads
         self.people = people
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: MemoryGraphDynamicKey.self)
+        // Accept v2 canonical `threads` and gracefully fall back to v1 `projects` for older Macs / disk caches.
+        threads = (try? c.decode(MemoryGraphHubBuckets.self, forKey: MemoryGraphDynamicKey("threads")))
+            ?? (try? c.decode(MemoryGraphHubBuckets.self, forKey: MemoryGraphDynamicKey("projects")))
+            ?? .init()
+        people = (try? c.decode(MemoryGraphHubBuckets.self, forKey: MemoryGraphDynamicKey("people")))
+            ?? .init()
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: MemoryGraphDynamicKey.self)
+        try c.encode(threads, forKey: MemoryGraphDynamicKey("threads"))
+        try c.encode(people, forKey: MemoryGraphDynamicKey("people"))
     }
 
     public func ids(scope: MemoryGraphScope, window: MemoryGraphWindow) -> [String] {
         switch scope {
-        case .projects: return projects.ids(for: window)
+        case .threads: return threads.ids(for: window)
         case .people: return people.ids(for: window)
         }
     }
@@ -313,7 +331,7 @@ public struct MemoryGraphOrbitEntry: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Complete derived Project & People graph snapshot returned by `GET /v1/memories/graph`.
+/// Complete derived Threads & People graph snapshot returned by `GET /v1/memories/graph`.
 public struct MemoryGraphSnapshot: Codable, Equatable, Sendable {
     public let version: Int
     public let generatedAt: String
@@ -325,7 +343,7 @@ public struct MemoryGraphSnapshot: Codable, Equatable, Sendable {
     public let stats: MemoryGraphStats?
 
     public init(
-        version: Int = 1,
+        version: Int = 2,
         generatedAt: String = "",
         watermark: String = "",
         workspaceId: UUID? = nil,
@@ -502,7 +520,7 @@ public struct MemoryGraphWalkState: Equatable, Sendable {
     public var inspectedEdgeTargetID: String?
 
     public init(
-        scope: MemoryGraphScope = .projects,
+        scope: MemoryGraphScope = .threads,
         window: MemoryGraphWindow = .sevenDays,
         centerID: String? = nil,
         walkHistory: [String] = [],
