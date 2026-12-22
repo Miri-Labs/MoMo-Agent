@@ -1027,18 +1027,20 @@ class ContextService:
                     self.next_connector_sync = time.monotonic() + 900
                     if has_connector_config(self.data):
                         self.trigger_connector_sync("all")
-                vault_wm = self.memory.stat_watermark()
-                if vault_wm != getattr(self, "_graph_vault_wm", None):
-                    self._graph_vault_wm = vault_wm
-                    self.next_graph_refresh = 0
-                if time.monotonic() >= getattr(self, "next_graph_refresh", 0):
-                    self.next_graph_refresh = time.monotonic() + 900
-                    try:
-                        _, graph_changed = refresh_memory_graph(self.data, store=store, now=now)
-                        if graph_changed:
-                            self.notify_domain_changed("memories")
-                    except Exception as exc:
-                        logging.warning("MoMo memory graph refresh failed: %s", type(exc).__name__)
+                memory = getattr(self, "memory", None)
+                if memory is not None:
+                    vault_wm = memory.stat_watermark()
+                    if vault_wm != getattr(self, "_graph_vault_wm", None):
+                        self._graph_vault_wm = vault_wm
+                        self.next_graph_refresh = 0
+                    if time.monotonic() >= getattr(self, "next_graph_refresh", 0):
+                        self.next_graph_refresh = time.monotonic() + 900
+                        try:
+                            _, graph_changed = refresh_memory_graph(self.data, store=store, now=now)
+                            if graph_changed:
+                                self.notify_domain_changed("memories")
+                        except Exception as exc:
+                            logging.warning("MoMo memory graph refresh failed: %s", type(exc).__name__)
                 blocked = self.background_provider_paused(now)
                 # Reconcile a known active run once even while the provider is unavailable.
                 # Parked or unadmitted work becomes eligible again only after recovery.
