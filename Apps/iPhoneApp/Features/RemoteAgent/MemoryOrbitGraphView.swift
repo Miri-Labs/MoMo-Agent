@@ -694,7 +694,7 @@ struct MemoryOrbitGraphView: View {
                 if let prevNode {
                     Button {
                         withAnimation(.spring(duration: 0.40, bounce: 0.08)) {
-                            walk.stepBack()
+                            _ = walk.stepBack()
                         }
                     } label: {
                         HStack(spacing: 3) {
