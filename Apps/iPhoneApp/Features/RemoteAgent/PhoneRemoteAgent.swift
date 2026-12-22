@@ -41,6 +41,7 @@ final class PhoneRemoteAgent {
     func updateWatchStatus(_ observation: WatchStatusObservation?) {
         latestWatchStatus = observation
         deviceTelemetry?.updateWatchStatus(observation, expectedLibraryID: archive.libraryInstanceID)
+        sources?.ingestWatchLocationAnchor(from: observation, expectedLibraryID: archive.libraryInstanceID)
     }
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let deviceID: UUID
@@ -261,6 +262,10 @@ final class PhoneRemoteAgent {
                     let restored = try makeTransportServices(connection, key: key, existingStore: nil)
                     let s = restored.services
                     store = restored.tasks; context = s.sync; deviceTelemetry = s.telemetry; health = s.health; sources = s.sources; network = s.network; relayTransport = s.relay; mainEndpoint = s.mainEndpoint; dataEndpoint = s.dataEndpoint; desktopClient = s.desktop; backendDataClient = s.dataClient; speechStatus = s.speechStatus
+                    if let latestWatchStatus {
+                        s.telemetry?.updateWatchStatus(latestWatchStatus, expectedLibraryID: archive.libraryInstanceID)
+                        s.sources?.ingestWatchLocationAnchor(from: latestWatchStatus, expectedLibraryID: archive.libraryInstanceID)
+                    }
                     routeCatalog = ConnectionRouteCatalog(primary: connection.primaryRoute, alternates: connection.alternateRoutes ?? [])
                     connectionManager.activeRouteKind = connection.primaryRoute.kind
                     if !restored.tasks.canContactServer { connectionManager.reset(authenticationRequired: true) }

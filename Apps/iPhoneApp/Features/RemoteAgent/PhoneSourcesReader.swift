@@ -155,6 +155,45 @@ import MoMoAgentClient
         updateMonitoring()
     }
 
+    func recordWatchLocationAnchor(
+        latitude: Double,
+        longitude: Double,
+        accuracy: Double,
+        sampledAt: TimeInterval
+    ) {
+        guard enabled,
+              latitude.isFinite, (-90.0...90.0).contains(latitude),
+              longitude.isFinite, (-180.0...180.0).contains(longitude),
+              accuracy.isFinite, (0.0...10_000.0).contains(accuracy),
+              sampledAt.isFinite, sampledAt > 0 else { return }
+        let sourceName = "Watch coarse_location"
+        if let prior = visits.filter({ $0.sourceName == sourceName }).max(by: { ($0.start ?? 0) < ($1.start ?? 0) }),
+           let priorTime = prior.start, let priorLat = prior.latitude, let priorLon = prior.longitude {
+            let distance = CLLocation(latitude: latitude, longitude: longitude)
+                .distance(from: CLLocation(latitude: priorLat, longitude: priorLon))
+            if distance < 500 && abs(sampledAt - priorTime) < 600 { return }
+        }
+        let id = Self.digest("watch:\(latitude):\(longitude):\(sampledAt)")
+        guard !visits.contains(where: { $0.id == id }) else { return }
+        let record = PhoneSourceSnapshot.Record(
+            id: id,
+            title: nil,
+            sourceName: sourceName,
+            start: sampledAt,
+            end: sampledAt,
+            latitude: latitude,
+            longitude: longitude,
+            accuracy: accuracy
+        )
+        visits.append(record)
+        pruneVisits()
+        do { try saveVisits() } catch { locationFailed = true }
+        notifyChanged([.visits])
+        Task { @MainActor [weak self] in
+            await self?.enrichVisit(record)
+        }
+    }
+
     private func updateMonitoring() {
         if enabled && ["enabled", "foreground_only"].contains(authorization(.visits)) {
             if !monitoringActive {

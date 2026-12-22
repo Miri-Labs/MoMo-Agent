@@ -15,6 +15,7 @@ import MoMoContracts
     func authorize(_ kind: PhoneSourceKind) async throws
     func setVisitsEnabled(_ enabled: Bool) throws
     func foregroundVisitsIfEnabled()
+    func recordWatchLocationAnchor(latitude: Double, longitude: Double, accuracy: Double, sampledAt: TimeInterval)
     func canPromptBackgroundVisits() -> Bool
     func requestBackgroundVisits()
     func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record]
@@ -26,6 +27,7 @@ extension PhoneSourcesReading {
         set { }
     }
     func foregroundVisitsIfEnabled() {}
+    func recordWatchLocationAnchor(latitude: Double, longitude: Double, accuracy: Double, sampledAt: TimeInterval) {}
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool { false }
     func canPromptBackgroundVisits() -> Bool { true }
 }
@@ -171,6 +173,23 @@ final class PhoneSourcesSync {
         polling?.cancel(); polling = nil
         coalescedChangeTask?.cancel(); coalescedChangeTask = nil
         dirtyKinds.removeAll()
+    }
+
+    func ingestWatchLocationAnchor(from observation: WatchStatusObservation?, expectedLibraryID: UUID) {
+        guard preference(.visits).enabled,
+              let observation,
+              case .watch(let status) = observation.snapshot.payload else { return }
+        if let receiverID = status.receiverLibraryInstanceID, receiverID != expectedLibraryID { return }
+        guard let latitude = status.locationLatitude,
+              let longitude = status.locationLongitude,
+              let accuracy = status.locationAccuracy,
+              let sampledAt = status.locationSampledAt else { return }
+        reader.recordWatchLocationAnchor(
+            latitude: latitude,
+            longitude: longitude,
+            accuracy: accuracy,
+            sampledAt: sampledAt
+        )
     }
     func refreshAll(skipIfUnchanged: Bool = false) async {
         for kind in PhoneSourceKind.allCases {

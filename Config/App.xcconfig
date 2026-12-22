@@ -2,8 +2,8 @@
 // Gmail clients are supplied by the user in Settings; no shared OAuth credentials ship in the app.
 
 // Shared by iPhone and Watch. Update both values before delivering a new app.
-MARKETING_VERSION = 0.8.57
-CURRENT_PROJECT_VERSION = 183
+MARKETING_VERSION = 1.0.0
+CURRENT_PROJECT_VERSION = 184
 
 MOMO_PHONE_BUNDLE_ID = com.momoagent.ios
 MOMO_MAC_BUNDLE_ID = com.momoagent.mac.dev
@@ -16,6 +16,8 @@ MOMO_MAC_LOCAL_PORT = 8765
 
 // Direct device builds use Apple development push; distribution switches this explicitly.
 MOMO_PUSH_ENVIRONMENT = development
+// Update channel detection: "auto" (receipt-based), "testflight", or "appstore" for App Store Review builds.
+MOMO_DISTRIBUTION_CHANNEL = auto
 
 // Override only for personal-team local installs; release distribution retains APNs.
 MOMO_PHONE_ENTITLEMENTS = Apps/iPhoneApp/Resources/MoMoAgent.entitlements
