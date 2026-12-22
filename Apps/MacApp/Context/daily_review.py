@@ -2,6 +2,7 @@
 from contextlib import closing
 import datetime as _dt
 import json
+import math
 import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -177,6 +178,172 @@ def _acoustic_timeline_summary(store, now):
     }
 
 
+_WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    earth_r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * earth_r * math.asin(math.sqrt(min(1.0, a)))
+
+
+def _location_timeline_summary(
+    store,
+    now: float,
+    *,
+    max_days: int = 7,
+    cluster_radius_m: float = 450.0,
+    max_gap_sec: float = 6 * 3600,
+    max_stays_per_day: int = 16,
+):
+    """Build a domain-free chronological location timeline from the freshest active visits snapshot.
+
+    Uses pure geometric proximity + time-gap run-length compression with zero semantic labels
+    (never infers home/office/weekday/commute in Python; pattern synthesis belongs to Dream).
+    """
+    rows = store.db.execute(
+        "SELECT payload FROM phone_source_snapshots WHERE kind='visits' ORDER BY device_id"
+    ).fetchall()
+    active_docs = []
+    for row in rows:
+        try:
+            doc = json.loads(row["payload"])
+        except Exception:
+            continue
+        if (
+            isinstance(doc, dict)
+            and doc.get("state") in ("enabled", "foreground_only")
+            and isinstance(doc.get("records"), list)
+            and doc["records"]
+        ):
+            active_docs.append(doc)
+    if not active_docs:
+        return None
+
+    # Prefer the freshest active device snapshot to avoid double-counting duplicate devices.
+    doc = max(active_docs, key=lambda d: float(d.get("observed_at") or 0.0))
+    tz_name = str(doc.get("timezone") or "").strip()
+    tz: _dt.tzinfo = _dt.datetime.fromtimestamp(now).astimezone().tzinfo or _dt.timezone.utc
+    if tz_name:
+        try:
+            tz = ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            tz_name = str(tz)
+    else:
+        tz_name = str(tz)
+
+    cutoff = float(now) - max(1, int(max_days)) * 86400.0
+    upper = float(now) + 300.0
+    recs = []
+    for raw in doc.get("records") or []:
+        if not isinstance(raw, dict):
+            continue
+        t_start = raw.get("start")
+        t_end = raw.get("end")
+        if t_start is None and t_end is None:
+            continue
+        try:
+            # An incomplete visit only supports its observed endpoint, never an unbounded duration.
+            start_ts = float(t_start if t_start is not None else t_end)
+            end_ts = float(t_end if t_end is not None else t_start)
+            lat = float(raw["latitude"])
+            lon = float(raw["longitude"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (start_ts, end_ts, lat, lon)):
+            continue
+        if end_ts < start_ts:
+            end_ts = start_ts
+        if end_ts < cutoff or start_ts > upper:
+            continue
+        title = str(raw.get("title") or "").strip()[:48]
+        recs.append({
+            "start": start_ts,
+            "end": end_ts,
+            "lat": lat,
+            "lon": lon,
+            "title": title,
+        })
+    if not recs:
+        return None
+
+    recs.sort(key=lambda r: (r["start"], r["end"]))
+    by_day: dict[str, list[dict]] = {}
+    for r in recs:
+        dt_s = _dt.datetime.fromtimestamp(r["start"], tz)
+        day_key = f"{dt_s.strftime('%Y-%m-%d')} ({_WEEKDAYS_ZH[dt_s.weekday()]})"
+        stays = by_day.setdefault(day_key, [])
+        if stays:
+            prev = stays[-1]
+            dist = _haversine_meters(prev["_lat"], prev["_lon"], r["lat"], r["lon"])
+            gap = r["start"] - prev["_end"]
+            if dist <= cluster_radius_m and gap <= max_gap_sec:
+                prev["_end"] = max(prev["_end"], r["end"])
+                prev["samples"] += 1
+                n = prev["samples"]
+                prev["_lat"] = (prev["_lat"] * (n - 1) + r["lat"]) / n
+                prev["_lon"] = (prev["_lon"] * (n - 1) + r["lon"]) / n
+                if r["title"] and r["title"] not in prev["_titles"]:
+                    prev["_titles"].append(r["title"])
+                continue
+        stays.append({
+            "_start": r["start"],
+            "_end": r["end"],
+            "_lat": r["lat"],
+            "_lon": r["lon"],
+            "_titles": [r["title"]] if r["title"] else [],
+            "samples": 1,
+        })
+
+    timeline_by_day: dict[str, list[dict]] = {}
+    for day_key in list(by_day.keys())[-max(1, int(max_days)):]:
+        stays = by_day[day_key]
+        if len(stays) > max_stays_per_day:
+            # Keep day endpoints plus the highest-signal stays in chronological order.
+            indexed = list(enumerate(stays))
+            keep_idxs = {0, len(stays) - 1}
+            ranked = sorted(
+                indexed[1:-1],
+                key=lambda pair: (pair[1]["samples"], pair[1]["_end"] - pair[1]["_start"]),
+                reverse=True,
+            )
+            for idx, _ in ranked[: max(0, max_stays_per_day - 2)]:
+                keep_idxs.add(idx)
+            stays = [stays[i] for i in sorted(keep_idxs)]
+
+        day_items = []
+        for st in stays:
+            s_dt = _dt.datetime.fromtimestamp(st["_start"], tz)
+            e_dt = _dt.datetime.fromtimestamp(st["_end"], tz)
+            s_hm = s_dt.strftime("%H:%M")
+            e_hm = e_dt.strftime("%H:%M")
+            if e_dt.date() != s_dt.date():
+                window = f"{s_hm}–{e_dt.strftime('%m-%d %H:%M')}"
+            elif s_hm == e_hm:
+                window = s_hm
+            else:
+                window = f"{s_hm}–{e_hm}"
+            place = " / ".join(st["_titles"][:2]) if st["_titles"] else f"{st['_lat']:.4f},{st['_lon']:.4f}"
+            day_items.append({"window": window, "place": place, "samples": st["samples"]})
+        timeline_by_day[day_key] = day_items
+
+    return {
+        "timezone": tz_name,
+        "days_covered": len(timeline_by_day),
+        "total_observations": len(recs),
+        "timeline_by_day": timeline_by_day,
+        "guidance": (
+            "Chronological phone location observations compressed by spatial proximity (raw factual timeline; "
+            "sparse gaps reflect CoreLocation significant-change sampling and missing departures are not proof of continued stay). "
+            "Combine with recordings, sleep, and activity timestamps across multiple days to spot recurring spatio-temporal patterns "
+            "without generalizing from a single day."
+        ),
+    }
+
+
 def _reconcile_pending_source_jobs_in_transaction(store):
     """Supersede unadmitted pending jobs whose source was deleted or revised,
     and ensure the current live revision has a pending job when non-excluded."""
@@ -274,9 +441,10 @@ def enqueue(store, data, now, manual=False):
         page = 0
         health_summary = _health_and_activity_summary(store, now)
         acoustic_summary = _acoustic_timeline_summary(store, now)
+        location_summary = _location_timeline_summary(store, now)
 
         def append(job_id, batch):
-            nonlocal page, health_summary, acoustic_summary
+            nonlocal page, health_summary, acoustic_summary, location_summary
             page += 1
             if health_summary is not None:
                 batch = {**batch, "health_and_activity_summary": health_summary}
@@ -284,6 +452,9 @@ def enqueue(store, data, now, manual=False):
             if acoustic_summary is not None:
                 batch = {**batch, "acoustic_timeline_summary": acoustic_summary}
                 acoustic_summary = None
+            if location_summary is not None:
+                batch = {**batch, "location_timeline_summary": location_summary}
+                location_summary = None
             store.db.execute("INSERT INTO daily_review_pages(review_id,page,job_id,evidence) VALUES(?,?,?,?)",
                              (job["id"], page, job_id, canonical(batch)))
 
@@ -319,7 +490,7 @@ def enqueue(store, data, now, manual=False):
                     store.db.execute("UPDATE jobs SET input=? WHERE id=?", (canonical(batch), job_id))
                     ingestion.finish_in_transaction(store, source_job, None)
                 job_id = ingestion.next_page_job_id(job_id)
-        if page == 0 and (health_summary is not None or acoustic_summary is not None):
+        if page == 0 and (health_summary is not None or acoustic_summary is not None or location_summary is not None):
             append(None, {})
         return job, True
 
@@ -426,6 +597,7 @@ def prompt(store, job):
         synth_rhythm = compute_health_rhythm_digest(store, now_ts)
         synth_recs = recent_recordings_digest(store, now_ts, window_hours=30.0, max_items=6)
         synth_acoustics = _acoustic_timeline_summary(store, now_ts)
+        synth_location = _location_timeline_summary(store, now_ts)
         synth_proactive_fb = compute_proactive_engagement_feedback(store.directory.parent, now_ts=now_ts)
         # Single-writer governance: Dream consumes chat_feedback strictly as read-only context;
         # FeedbackConsolidator owns distilled_at cursors, side-table rules, and managed Markdown blocks.
@@ -441,6 +613,7 @@ def prompt(store, job):
             **({"health_rhythm": synth_rhythm} if synth_rhythm else {}),
             **({"recent_recordings_30h": synth_recs} if synth_recs else {}),
             **({"acoustic_timeline_summary": synth_acoustics} if synth_acoustics else {}),
+            **({"location_timeline_summary": synth_location} if synth_location else {}),
             **({"proactive_feedback": synth_proactive_fb} if synth_proactive_fb else {}),
             **({"chat_feedback": synth_chat_fb} if synth_chat_fb else {}),
         }
