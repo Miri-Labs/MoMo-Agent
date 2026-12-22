@@ -174,7 +174,11 @@ class TimelineDayContextTests(unittest.TestCase):
         )
         thread = threading.Thread(target=service.server.serve_forever, daemon=True)
         thread.start()
-        self.addCleanup(service.close)
+        def _cleanup_service() -> None:
+            service.server.shutdown()
+            service.server.server_close()
+            thread.join(timeout=5)
+        self.addCleanup(_cleanup_service)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         port = service.server.server_address[1]
         base = f"http://127.0.0.1:{port}"
