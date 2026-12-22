@@ -896,6 +896,7 @@ input[type=checkbox] { accent-color: var(--ink); }
 #jump:hover { background: var(--elevated); }
 #jump:active { transform: scale(.94); }
 #jump.has-new { left: 50%; transform: translateX(-50%); width: auto; height: 34px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 500; white-space: nowrap; }
+:root[data-native-jump=true] #jump { opacity: 0; pointer-events: none; visibility: hidden; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .activity-mark { width: 28px; height: 26px; flex: none; display: grid; place-items: center; }
 .brand-thinking { display: block; width: 28px; height: 26px; object-fit: contain; background: transparent; border-radius: 7px; }

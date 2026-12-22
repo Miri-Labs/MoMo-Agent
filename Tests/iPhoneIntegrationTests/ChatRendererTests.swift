@@ -1480,6 +1480,60 @@ final class ChatRendererTests: XCTestCase {
         try await renderer.attachScrollEvents(to:self)
     }
 
+    func testNativeJumpBridgeHidesWebButtonSyncsNewMessageStateAndJumpsAnimated() async throws {
+        let renderer = try RendererHarness()
+        defer { renderer.close() }
+        var jumpStates: [ChatJumpButtonState] = []
+        renderer.coordinator.onJumpStateChange = { jumpStates.append($0) }
+        try await renderer.ready()
+
+        let session = UUID()
+        let body = (1...60).map { "第\($0)段：用于验证原生液态玻璃回底按钮桥接。" }.joined(separator: "\n\n")
+        func renderNative(_ messages: [AgentChatMessage]) {
+            renderer.coordinator.update(.init(
+                snapshot: .init(sessionID: session, messages: messages, busy: false),
+                appearance: .init(dark: false, reduceMotion: true, scale: 1, headerInset: 0, nativeJump: true)
+            ))
+        }
+
+        renderNative([user("长内容"), assistant([.init(id: "body", content: .text(body))])])
+        try await renderer.wait("document.documentElement.dataset.nativeJump === 'true' && window.scrollY > 500")
+        try await renderer.check("getComputedStyle(document.querySelector('#jump')).visibility === 'hidden'")
+        try await renderer.check("document.querySelector('#jump').getAttribute('aria-hidden') === 'true'")
+
+        _ = try await renderer.web.evaluateJavaScript("window.scrollTo(0, 0); true")
+        for _ in 0..<40 {
+            if jumpStates.last?.visible == true { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(jumpStates.last?.visible, true, "Scrolling up must publish visible native jump state")
+        XCTAssertEqual(jumpStates.last?.hasNew, false)
+
+        // New assistant message arriving while scrolled up should promote the native jump button to capsule mode.
+        renderNative([
+            user("长内容"),
+            assistant([.init(id: "body", content: .text(body))]),
+            AgentChatMessage(id: "msg-new-below", turnID: "msg-new-below", role: "assistant",
+                             blocks: [.init(id: "new-reply", content: .text("一条刚到达的新消息"))], state: .complete)
+        ])
+        for _ in 0..<40 {
+            if jumpStates.last?.hasNew == true { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(jumpStates.last?.visible, true)
+        XCTAssertEqual(jumpStates.last?.hasNew, true)
+        XCTAssertFalse((jumpStates.last?.label ?? "").isEmpty)
+
+        // Invoking jumpToBottomAnimated() scrolls to bottom and hides the native jump button.
+        renderer.coordinator.jumpToBottomAnimated()
+        for _ in 0..<40 {
+            if jumpStates.last?.visible == false { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(jumpStates.last?.visible, false, "Jumping to bottom must hide native jump button")
+        try await renderer.wait("window.scrollY > 500")
+    }
+
     func testCancelledTouchDoesNotBlockJumpToLatest() async throws {
         let renderer = try RendererHarness()
         defer { renderer.close() }

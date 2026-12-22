@@ -45,6 +45,7 @@
   };
   let jumpMotion = null;
   const jump = document.querySelector('#jump');
+  let nativeJumpEnabled = false, lastPostedJumpSig = null;
   let lastJumpHidden = jump.hidden, lastJumpText = jump.textContent, lastJumpHasNew = false, lastJumpAria = jump.getAttribute('aria-label') || '';
   let cachedScrollHeight = 0;
   let bubbleSyncFrame = null, bubbleSyncTimer = null, lastBubbleRegionsSig = null;
@@ -1455,6 +1456,18 @@
       openingChat = false;
     }
   }
+  function postNativeJumpState(visible, hasNew, label, ariaLabel) {
+    if (!nativeJumpEnabled) return;
+    const sig = `${visible ? 1 : 0}|${hasNew ? 1 : 0}|${label}|${ariaLabel}`;
+    if (sig === lastPostedJumpSig) return;
+    lastPostedJumpSig = sig;
+    post('jumpState', {
+      visible,
+      hasNew,
+      label,
+      accessibilityLabel: ariaLabel
+    });
+  }
   function updateJump() {
     const nextHidden = pin.pinned || maximumScrollTop() - scrollY <= 8;
     if (nextHidden !== lastJumpHidden) {
@@ -1479,6 +1492,7 @@
       jump.setAttribute('aria-label', nextAria);
       lastJumpAria = nextAria;
     }
+    postNativeJumpState(!nextHidden, hasNew, label, nextAria);
   }
   function firstVisibleTurnIndex(children, minBottom) {
     let lo = 0, hi = children.length;
@@ -1533,6 +1547,7 @@
       root.setAttribute('aria-label', t('聊天记录'));
       lastJumpAria = t('回到最新消息');
       jump.setAttribute('aria-label', lastJumpAria);
+      lastPostedJumpSig = null;
       closeReactionPopover();
       views.clear(); root.replaceChildren();
       choiceSpecs.clear(); choiceCardContext.clear();
@@ -1587,10 +1602,23 @@
     const isDesktop = !!snapshot.appearance.desktopHeader;
     document.documentElement.toggleAttribute('data-desktop', isDesktop);
     document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && nextInset > 0);
+    const nextNativeJump = !!snapshot.appearance.nativeJump;
+    const nativeJumpChanged = nextNativeJump !== nativeJumpEnabled;
+    nativeJumpEnabled = nextNativeJump;
+    document.documentElement.dataset.nativeJump = String(nextNativeJump);
+    if (nextNativeJump) {
+      jump.setAttribute('aria-hidden', 'true');
+      jump.tabIndex = -1;
+    } else {
+      jump.removeAttribute('aria-hidden');
+      jump.removeAttribute('tabindex');
+    }
+    if (nativeJumpChanged) lastPostedJumpSig = null;
     document.documentElement.style.setProperty('--header-inset', nextInset + 'px');
     document.documentElement.style.setProperty('--scale',Math.max(.8,Math.min(3.2,snapshot.appearance.scale)));
     const wasFirst = first;
     renderTurns(first); first = false;
+    if (nativeJumpChanged) updateJump();
     const prependedOlderPage = previousFirstID !== null && snapshot.messages.length > previousMessageCount && snapshot.messages[0]?.id !== previousFirstID;
     if (prependedOlderPage || !snapshot.hasOlderMessages || (!snapshot.loadingOlderMessages && snapshot.olderMessagesError)) {
       loadingOlder = false;
@@ -2120,7 +2148,11 @@
     }
     follow();
   }
-  jump.addEventListener('click',() => { hasUserScrolled = true; scrollToBottom(true); });
+  function jumpToBottom() {
+    hasUserScrolled = true;
+    scrollToBottom(true);
+  }
+  jump.addEventListener('click', jumpToBottom);
   function requestOlderMessages() {
     if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || loadingOlder) return;
     loadingOlder = true;
@@ -2235,6 +2267,8 @@
       pageSuspended = false;
       brandMotion.resume();
       syncActivityMotion();
+      lastPostedJumpSig = null;
+      updateJump();
     }
   }
   window.addEventListener('pagehide',suspend);
@@ -2242,6 +2276,6 @@
     pageSuspended = false; brandMotion.resume();
     if (latest) renderTurns(false); else syncActivityMotion();
   });
-  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
+  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, jumpToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
   post('ready',true);
 })();

@@ -19,8 +19,19 @@ final class ComposerScroll {
     private(set) var revision = 0
     @ObservationIgnored private(set) var bottomInset: CGFloat = 0
     @ObservationIgnored var onBottomInsetChange: ((CGFloat) -> Void)?
+    @ObservationIgnored var onAnimatedJumpToBottom: (() -> Void)?
 
     func requestLatest() { revision &+= 1 }
+
+    /// Smoothly jumps to the latest message using the renderer's native jump motion (used by the
+    /// iOS floating Liquid Glass jump-to-bottom button without triggering SwiftUI view diffs).
+    func requestAnimatedJumpToBottom() {
+        if let onAnimatedJumpToBottom {
+            onAnimatedJumpToBottom()
+        } else {
+            requestLatest()
+        }
+    }
 
     /// Updates CSS bottom clearance imperatively without triggering SwiftUI diffs or WKWebView frame resizes.
     func setBottomInset(_ inset: CGFloat) {
@@ -38,6 +49,12 @@ struct ChatRendererView: View {
     var isChatVisible = true
     var isChatSelected = true
     var headerInset: CGFloat = 0
+    var bottomInset: CGFloat = 0
+    #if os(iOS)
+    var useNativeJumpButton = false
+    var onJumpStateChange: ((ChatJumpButtonState) -> Void)? = nil
+    var receiveHapticTracker: ChatReceiveHapticTracker? = nil
+    #endif
     var onRegenerate: (String) -> Void = { _ in }
     var onReadingPosition: (ChatReadingPosition) -> Void = { _ in }
     var onSystemAction: (UUID) -> Void = { _ in }
@@ -72,11 +89,33 @@ struct ChatRendererView: View {
             } else {
                 ZStack(alignment: .top) {
                     ChatWebSurface(snapshot: snapshot, scrollRequest: scrollRequest, composerScroll: composerScroll, dark: colorScheme == .dark,
-                        reduceMotion: reduceMotion, scale: fontSize / Double(PhoneTextStyle.body.size), headerInset: headerInset, active: isChatVisible && scenePhase == .active,
+                        reduceMotion: reduceMotion, scale: fontSize / Double(PhoneTextStyle.body.size), headerInset: headerInset, baseBottomInset: bottomInset,
+                        useNativeJumpButton: {
+                            #if os(iOS)
+                            return useNativeJumpButton
+                            #else
+                            return false
+                            #endif
+                        }(),
+                        active: isChatVisible && scenePhase == .active,
                         failed: { renderingFailed = true }, rendered: { rendererReady = true },
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
-                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, messageFeedback: onMessageFeedback, choiceDecision: onChoiceDecision, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard)
+                        readingPosition: onReadingPosition, systemAction: onSystemAction, attachment: onAttachment, retryMessage: onRetryMessage, quickReply: onQuickReply, messageFeedback: onMessageFeedback, choiceDecision: onChoiceDecision, loadOlder: onLoadOlder, dismissKeyboard: onDismissKeyboard,
+                        onJumpStateChange: {
+                            #if os(iOS)
+                            return onJumpStateChange
+                            #else
+                            return nil
+                            #endif
+                        }(),
+                        receiveHapticTracker: {
+                            #if os(iOS)
+                            return receiveHapticTracker
+                            #else
+                            return nil
+                            #endif
+                        }())
                         .opacity(rendererReady ? 1 : 0)
                         .accessibilityHidden(!rendererReady)
                         .accessibilityIdentifier("assistant.transcript")
@@ -239,6 +278,7 @@ struct ChatRendererView: View {
             .scrollBounceBehavior(.always, axes: .vertical)
             #if os(iOS)
             .safeAreaPadding(.top, renderingFailed ? 0 : headerInset)
+            .safeAreaPadding(.bottom, renderingFailed ? 0 : bottomInset)
             .scrollDismissesKeyboard(.immediately)
             #endif
             #if os(macOS)
@@ -384,6 +424,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let reduceMotion: Bool
     let scale: Double
     let headerInset: CGFloat
+    let baseBottomInset: CGFloat
+    let useNativeJumpButton: Bool
     let active: Bool
     let failed: () -> Void
     let rendered: () -> Void
@@ -399,6 +441,13 @@ private struct ChatWebSurface: ChatWebRepresentable {
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
+    #if os(iOS)
+    let onJumpStateChange: ((ChatJumpButtonState) -> Void)?
+    let receiveHapticTracker: ChatReceiveHapticTracker?
+    #else
+    let onJumpStateChange: ((Never) -> Void)?
+    let receiveHapticTracker: Never?
+    #endif
 
     func makeCoordinator() -> ChatWebCoordinator {
         let coordinator = ChatWebCoordinator(failed: failed, open: open, regenerate: regenerate, readingPosition: readingPosition, systemAction: systemAction)
@@ -412,10 +461,17 @@ private struct ChatWebSurface: ChatWebRepresentable {
         coordinator.onChoiceDecision = choiceDecision
         coordinator.onLoadOlder = loadOlder
         coordinator.onDismissKeyboard = dismissKeyboard
+        #if os(iOS)
+        coordinator.onJumpStateChange = onJumpStateChange
+        #endif
+        coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
-            coordinator.setBottomInset(composerScroll.bottomInset)
+            coordinator.setKeyboardBottomInset(composerScroll.bottomInset)
             composerScroll.onBottomInsetChange = { [weak coordinator] inset in
-                coordinator?.setBottomInset(inset)
+                coordinator?.setKeyboardBottomInset(inset)
+            }
+            composerScroll.onAnimatedJumpToBottom = { [weak coordinator] in
+                coordinator?.jumpToBottomAnimated()
             }
         }
         return coordinator
@@ -460,6 +516,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         if #available(iOS 26, *) {
             web.scrollView.contentInsetAdjustmentBehavior = .always
             web.scrollView.topEdgeEffect.style = .soft
+            web.scrollView.bottomEdgeEffect.style = .soft
         } else {
             web.scrollView.contentInsetAdjustmentBehavior = .never
         }
@@ -506,15 +563,28 @@ private struct ChatWebSurface: ChatWebRepresentable {
         context.coordinator.onChoiceDecision = choiceDecision
         context.coordinator.onLoadOlder = loadOlder
         context.coordinator.onDismissKeyboard = dismissKeyboard
+        #if os(iOS)
+        context.coordinator.onJumpStateChange = onJumpStateChange
+        receiveHapticTracker?.observe(snapshot: snapshot, isVisible: active)
+        #endif
+        context.coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
             let coordinator = context.coordinator
-            coordinator.setBottomInset(composerScroll.bottomInset)
+            coordinator.setKeyboardBottomInset(composerScroll.bottomInset)
             composerScroll.onBottomInsetChange = { [weak coordinator] inset in
-                coordinator?.setBottomInset(inset)
+                coordinator?.setKeyboardBottomInset(inset)
+            }
+            composerScroll.onAnimatedJumpToBottom = { [weak coordinator] in
+                coordinator?.jumpToBottomAnimated()
             }
         }
         if !active { context.coordinator.setActive(false) }
-        context.coordinator.update(.init(snapshot: snapshot, appearance: .init(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)), scrollRequest: scrollRequest)
+        #if os(iOS)
+        let appearance = ChatRenderPayload.Appearance(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset, nativeJump: useNativeJumpButton)
+        #else
+        let appearance = ChatRenderPayload.Appearance(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)
+        #endif
+        context.coordinator.update(.init(snapshot: snapshot, appearance: appearance), scrollRequest: scrollRequest)
         if active { context.coordinator.setActive(true) }
     }
 
@@ -548,6 +618,7 @@ private struct ChatWebSurface: ChatWebRepresentable {
         }
         #else
         coordinator.dismissActiveBubbleSelection(animated: false)
+        coordinator.onJumpStateChange?(.hidden)
         if let interaction = coordinator.contextMenuInteraction {
             web.removeInteraction(interaction)
             coordinator.contextMenuInteraction = nil
@@ -612,6 +683,8 @@ struct ChatRenderPayload: Encodable, Equatable, Sendable {
         var headerInset: CGFloat = 0
         #if os(macOS)
         let desktopHeader = true
+        #else
+        var nativeJump: Bool = false
         #endif
     }
     let snapshot: ChatRenderSnapshot
@@ -645,6 +718,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
+    #if os(iOS)
+    var onJumpStateChange: ((ChatJumpButtonState) -> Void)? = nil
+    #endif
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
     var bubbleRegions: [ChatBubbleRegion] = []
@@ -685,7 +761,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     private var sending = false
     private var pendingScroll: ChatScrollRequest?
     private var sentScroll: ChatScrollRequest?
-    private var bottomInset: CGFloat = 0
+    private var baseBottomInset: CGFloat = 0
+    private var keyboardBottomInset: CGFloat = 0
+    private var bottomInset: CGFloat { baseBottomInset + keyboardBottomInset }
     private var sentBottomInset: CGFloat = 0
     private var lastFlushTime: ContinuousClock.Instant?
     private var coalescedFlushTask: Task<Void, Never>?
@@ -736,10 +814,31 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     }
     #endif
 
-    func setBottomInset(_ inset: CGFloat) {
+    func setBaseBottomInset(_ inset: CGFloat) {
         let clamped = max(0, inset.rounded())
-        bottomInset = clamped
+        guard abs(baseBottomInset - clamped) > 0.5 else { return }
+        baseBottomInset = clamped
         applyBottomInsetIfNeeded()
+    }
+
+    func setKeyboardBottomInset(_ inset: CGFloat) {
+        let clamped = max(0, inset.rounded())
+        guard abs(keyboardBottomInset - clamped) > 0.5 else { return }
+        keyboardBottomInset = clamped
+        applyBottomInsetIfNeeded()
+    }
+
+    func setBottomInset(_ inset: CGFloat) {
+        setKeyboardBottomInset(inset)
+    }
+
+    func jumpToBottomAnimated() {
+        guard ready, let webView else { return }
+        webView.callAsyncJavaScript(
+            "if (window.MoMoChat?.jumpToBottom) window.MoMoChat.jumpToBottom(); else if (window.MoMoChat?.scrollToBottom) window.MoMoChat.scrollToBottom(true);",
+            arguments: [:],
+            in: nil, in: .page, completionHandler: nil
+        )
     }
 
     private func applyBottomInsetIfNeeded() {
@@ -804,6 +903,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         dismissActiveBubbleSelection(animated: false)
         cachedSelectionRawLayout = nil
         entryScrollSyncTask?.cancel(); entryScrollSyncTask = nil; entryScrollSyncEpoch = 0
+        onJumpStateChange?(.hidden)
         #endif
         coalescedFlushTask?.cancel(); coalescedFlushTask = nil
         reloads += 1; needsReload = false; ready = false; sending = false
@@ -976,6 +1076,18 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                }) { systemAction(id) }
         case "readingPosition":
             if let value = body["value"] as? [String: Any] { receiveReadingPosition(value) }
+        case "jumpState":
+            #if os(iOS)
+            if active, let value = body["value"] as? [String: Any] {
+                let state = ChatJumpButtonState(
+                    visible: (value["visible"] as? Bool) ?? false,
+                    hasNew: (value["hasNew"] as? Bool) ?? false,
+                    label: (value["label"] as? String) ?? "",
+                    accessibilityLabel: (value["accessibilityLabel"] as? String) ?? String(localized: "回到最新消息")
+                )
+                onJumpStateChange?(state)
+            }
+            #endif
         case "syncEntryScroll":
             #if os(iOS)
             if let value = body["value"] as? [String: Any],
