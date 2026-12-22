@@ -1606,7 +1606,12 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         [message] = gw.store.page()["data"]
         self.assertEqual(message["run_id"], "current")
-        self.assertEqual([item["text"] for item in message["attachments"]], ["new"])
+        self.assertEqual(len(message["attachments"]), 1)
+        self.assertNotIn("text", message["attachments"][0])
+        self.assertEqual(
+            (gw.attachment_assets / message["attachments"][0]["asset_sha256"]).read_text(encoding="utf-8"),
+            "new",
+        )
         self.assertEqual(gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='first'").fetchone()[0], "started")
 
     async def test_agy_direct_chat_delivers_only_workspace_references(self) -> None:
@@ -1662,7 +1667,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 previous = await send("MENTION_PREVIOUS_CHAT_FILE")
             [notes] = legacy.get("attachments", [])
             self.assertEqual(notes["name"], "legacy.md")
-            self.assertEqual(notes["text"], "# AGY updated notes")
+            self.assertNotIn("text", notes)
+            self.assertEqual(
+                (gw.attachment_assets / notes["asset_sha256"]).read_text(encoding="utf-8"),
+                "# AGY updated notes",
+            )
             self.assertNotIn(str(workspace), legacy["content"])
 
             self.assertFalse(previous.get("attachments"))

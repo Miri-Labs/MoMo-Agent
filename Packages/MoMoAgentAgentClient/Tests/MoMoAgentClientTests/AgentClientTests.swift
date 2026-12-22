@@ -372,6 +372,19 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(resolvedHTML.needsRemotePayload)
         XCTAssertEqual(resolvedHTML.text, "<html><body>ok</body></html>")
         XCTAssertNil(resolvedHTML.data)
+
+        let storyJSON = """
+        {"id":"22222222-2222-2222-2222-222222222222","name":"MoMo-周记-2026-12-14.html","kind":"document","media_type":"text/html","byte_count":28,"asset_sha256":"\(digest)","presentation":"story"}
+        """
+        let decodedStory = try JSONDecoder().decode(AgentAttachment.self, from: Data(storyJSON.utf8))
+        XCTAssertEqual(decodedStory.presentation, "story")
+        XCTAssertTrue(decodedStory.needsRemotePayload)
+        XCTAssertTrue(decodedStory.isImmersiveStory)
+        let resolvedStory = decodedStory.withResolvedPayload(Data("<html><body>hi</body></html>".utf8))
+        XCTAssertFalse(resolvedStory.needsRemotePayload)
+        XCTAssertEqual(resolvedStory.presentation, "story")
+        XCTAssertTrue(resolvedStory.isImmersiveStory)
+        XCTAssertEqual(resolvedStory.text, "<html><body>hi</body></html>")
     }
 
     func testPrivateTransportNeverFallsBackForTasksSyncOrSSE() async throws {

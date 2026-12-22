@@ -78,10 +78,9 @@ _MESSAGE_PAGE_BYTES = 6 * 1024 * 1024
 _DELIVERABLE_WIRE_BYTES = _MESSAGE_PAGE_BYTES - 256 * 1024
 # Raw binaries up to 4 MiB (~5.33 MiB base64) stay inline for 0-RTT & older-client compatibility;
 # larger deliverables up to 50 MiB (100 MiB total per message) offload to content-addressed
-# /momo/v1/conversation/attachments/<sha256>. Non-story text/HTML deliverables above 32 KiB
-# offload to asset_sha256 when an asset store is available so timeline snapshots stay small.
+# /momo/v1/conversation/attachments/<sha256>. When an asset store is available, ALL text/HTML/Story
+# deliverables offload to asset_sha256 so snapshots, message pages, and SQLite never inline bodies.
 _INLINE_FILE_BYTES = 4 * 1024 * 1024
-_INLINE_ASSET_TEXT_BYTES = 32 * 1024
 _STORY_PRESENTATION_META = re.compile(
     r"""<meta\b[^>]*name\s*=\s*["']?momo-presentation["']?[^>]*content\s*=\s*["']?story["']?"""
     r"""|<meta\b[^>]*content\s*=\s*["']?story["']?[^>]*name\s*=\s*["']?momo-presentation["']?""",
@@ -435,6 +434,57 @@ def _store_deliverable_asset(asset_directory: Path, payload: bytes) -> str:
     return digest
 
 
+def is_immersive_story_html(name: str, media_type: str, text: str) -> bool:
+    mime = str(media_type or "").lower()
+    ext = Path(str(name or "")).suffix.lower()
+    if "html" not in mime and ext not in {".html", ".htm"}:
+        return False
+    return bool(_STORY_PRESENTATION_META.search(text[:4096]))
+
+
+def is_text_document_attachment(item: dict) -> bool:
+    """Match client AgentAttachment.isTextDocumentMediaType so resolved bytes decode back to text."""
+    if item.get("kind") != "document":
+        return False
+    mime = str(item.get("media_type") or "").lower()
+    if mime.startswith("text/") or mime == "application/json" or "html" in mime or "markdown" in mime:
+        return True
+    ext = Path(str(item.get("name") or "")).suffix.lower()
+    return ext in {".html", ".htm", ".md", ".markdown"}
+
+
+def externalize_text_attachments(attachments: list[dict], asset_directory: Path) -> tuple[list[dict], bool]:
+    """Move inline text/HTML/Story document payloads into content-addressed asset files."""
+    updated: list[dict] = []
+    changed = False
+    for item in attachments:
+        if (
+            isinstance(item, dict)
+            and item.get("asset_sha256") is None
+            and item.get("data") is None
+            and item.get("recording") is None
+            and isinstance(item.get("text"), str)
+            and item["text"]
+            and is_text_document_attachment(item)
+        ):
+            raw = item["text"].encode("utf-8")
+            digest = _store_deliverable_asset(asset_directory, raw)
+            rewritten = {k: v for k, v in item.items() if k != "text"}
+            rewritten["byte_count"] = len(raw)
+            rewritten["asset_sha256"] = digest
+            if not rewritten.get("presentation") and is_immersive_story_html(
+                str(item.get("name") or ""),
+                str(item.get("media_type") or ""),
+                item["text"],
+            ):
+                rewritten["presentation"] = "story"
+            updated.append(rewritten)
+            changed = True
+        else:
+            updated.append(item)
+    return updated, changed
+
+
 def collect_deliverable_attachments(
     text: str | None,
     *,
@@ -720,26 +770,7 @@ def collect_deliverable_attachments(
                 _file_failure(rp, "文件为空。")
                 continue
             encoded_bytes = len(raw_bytes)
-            is_immersive_story = ext in {'.html', '.htm'} and bool(_STORY_PRESENTATION_META.search(decoded[:4096]))
-            inline_text_cap = (
-                min(max_text_bytes, _INLINE_ASSET_TEXT_BYTES)
-                if asset_directory is not None and not is_immersive_story
-                else max_text_bytes
-            )
-            can_inline_text = encoded_bytes <= inline_text_cap and total_text_bytes + encoded_bytes <= max_text_bytes * 2
-            if can_inline_text:
-                item = {
-                    "id": att_id,
-                    "name": rp.name,
-                    "kind": "document",
-                    "media_type": _DELIVERABLE_DOC_TYPES[ext],
-                    "byte_count": encoded_bytes,
-                    "text": decoded,
-                }
-                if _append(item):
-                    total_text_bytes += encoded_bytes
-                    total_attachment_bytes += encoded_bytes
-                    continue
+            is_immersive_story = is_immersive_story_html(rp.name, _DELIVERABLE_DOC_TYPES[ext], decoded)
             if asset_directory is not None:
                 try:
                     digest = _store_deliverable_asset(asset_directory, raw_bytes)
@@ -754,14 +785,30 @@ def collect_deliverable_attachments(
                     "byte_count": encoded_bytes,
                     "asset_sha256": digest,
                 }
+                if is_immersive_story:
+                    item["presentation"] = "story"
                 if _append(item):
                     total_attachment_bytes += encoded_bytes
                 else:
                     _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
-            elif not can_inline_text:
-                _file_failure(rp, too_large)
+            elif encoded_bytes <= max_text_bytes and total_text_bytes + encoded_bytes <= max_text_bytes * 2:
+                item = {
+                    "id": att_id,
+                    "name": rp.name,
+                    "kind": "document",
+                    "media_type": _DELIVERABLE_DOC_TYPES[ext],
+                    "byte_count": encoded_bytes,
+                    "text": decoded,
+                }
+                if is_immersive_story:
+                    item["presentation"] = "story"
+                if _append(item):
+                    total_text_bytes += encoded_bytes
+                    total_attachment_bytes += encoded_bytes
+                else:
+                    _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
             else:
-                _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
+                _file_failure(rp, too_large)
         else:
             media_type = image_type or _DELIVERABLE_BINARY_TYPES[ext]
             kind = "image" if image_type else "document"
@@ -815,8 +862,9 @@ class ProductStore:
     # stable for the lifetime of the paired instance, including across upgrades.
     MESSAGE_RETENTION_SECONDS = 86400
 
-    def __init__(self, path, connection):
+    def __init__(self, path, connection, *, asset_directory=None):
         self.notification_available = False
+        self.asset_directory = Path(asset_directory) if asset_directory is not None else None
         db_path = Path(path)
         self.db = sqlite3.connect(db_path)
         self.db.row_factory = sqlite3.Row
@@ -882,6 +930,38 @@ class ProductStore:
             with _CONVERSATION_SCHEMA_LOCK:
                 _CONVERSATION_SCHEMA_READY_KEYS.add(final_ident)
 
+    def _prepare_message_attachments(self, attachments):
+        if not attachments:
+            return None
+        if self.asset_directory is None:
+            return attachments
+        externalized, _ = externalize_text_attachments(attachments, self.asset_directory)
+        return externalized
+
+    def externalize_inline_text_attachments(self, asset_directory=None) -> int:
+        target_dir = Path(asset_directory) if asset_directory is not None else self.asset_directory
+        if target_dir is None:
+            return 0
+        rows = self.db.execute(
+            """SELECT id, attachments_json FROM messages
+               WHERE attachments_json IS NOT NULL AND instr(attachments_json, '"text"') > 0"""
+        ).fetchall()
+        updates: list[tuple[str, str]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row['attachments_json'])
+            except ValueError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            rewritten, changed = externalize_text_attachments(parsed, target_dir)
+            if changed:
+                updates.append((json.dumps(rewritten, ensure_ascii=False), row['id']))
+        if updates:
+            with self.db:
+                self.db.executemany('UPDATE messages SET attachments_json=? WHERE id=?', updates)
+        return len(updates)
+
     def accept(self, operation, content, scope, target=None, generation=None, work_id=None, active_context=None, attachments=None):
         with self.db:
             existing = self.db.execute('SELECT * FROM inputs WHERE operation_id=?', (operation,)).fetchone()
@@ -892,6 +972,7 @@ class ProductStore:
             run = 'run_momo_' + operation.replace('-', '')
             attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
             msg_attachments = [{k: v for k, v in item.items() if k != 'data' or not item.get('preview')} for item in attachments] if attachments else None
+            msg_attachments = self._prepare_message_attachments(msg_attachments)
             msg_attachments_json = json.dumps(msg_attachments, ensure_ascii=False) if msg_attachments else None
             if target is None:
                 work_id = 'work-' + operation
@@ -1629,7 +1710,8 @@ class ProductStore:
             }
 
     def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None):
-        attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
+        prepared = self._prepare_message_attachments(attachments)
+        attachments_json = json.dumps(prepared, ensure_ascii=False) if prepared else None
         with self.db:
             found = self.db.execute('SELECT id, attachments_json FROM messages WHERE source_key=?', (key,)).fetchone()
             if found:
@@ -1658,7 +1740,8 @@ class ProductStore:
         # Interim callbacks and native persisted messages have independent ordinals.
         # Never let the first acknowledgement consume the final answer's identity.
         key = f'native-turn:{admission}:{ordinal}'
-        attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
+        prepared = self._prepare_message_attachments(attachments)
+        attachments_json = json.dumps(prepared, ensure_ascii=False) if prepared else None
         with self.db:
             found = self.db.execute('SELECT id, attachments_json FROM messages WHERE source_key=?', (key,)).fetchone()
             if found:

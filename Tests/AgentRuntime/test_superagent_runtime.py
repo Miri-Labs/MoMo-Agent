@@ -4053,8 +4053,14 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     ["startup-roadmap.html", "market-research.md"],
                 )
                 self.assertEqual(latest_assistant["attachments"][0]["media_type"], "text/html")
-                self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", latest_assistant["attachments"][0]["text"])
+                self.assertNotIn("text", latest_assistant["attachments"][0])
+                html_sha = latest_assistant["attachments"][0]["asset_sha256"]
+                async with client.get(f"/momo/v1/conversation/attachments/{html_sha}", headers=auth) as html_resp:
+                    self.assertEqual(html_resp.status, 200)
+                    self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", (await html_resp.read()).decode("utf-8"))
                 self.assertEqual(latest_assistant["attachments"][1]["media_type"], "text/markdown")
+                self.assertNotIn("text", latest_assistant["attachments"][1])
+                self.assertTrue(latest_assistant["attachments"][1].get("asset_sha256"))
 
                 dream_png = b"\x89PNG\r\n\x1a\n" + (b"d" * (1_800_000 - 8))
                 poster_png = b"\x89PNG\r\n\x1a\n" + (b"p" * (5 * 1024 * 1024 - 8))
