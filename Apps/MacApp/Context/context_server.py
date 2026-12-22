@@ -26,6 +26,7 @@ from life_illustrations import LifeIllustrations
 from device_telemetry import read_device_telemetry, sync_device_telemetry
 from health_store import read_health, sync_health
 from phone_sources import read_phone_sources, sync_phone_source
+from timeline_day_context import read_timeline_day_contexts, sync_timeline_day_contexts
 from connectors import (
     ComposioKeyRejectedError,
     ConnectorError,
@@ -519,6 +520,8 @@ class ContextService:
                         elif url.path == "/v1/phone-sources":
                             result = sync_phone_source(store, body)
                             service.maybe_emit_life_pulse(store)
+                        elif url.path == "/v1/timeline-day-context":
+                            result = sync_timeline_day_contexts(store, body)
                         elif url.path == "/v1/summaries":
                             result = recording_summary.enqueue(store, body, auto_background=body.get("user_requested") is not True,
                                                                hold=service.background_provider_hold())
@@ -589,6 +592,9 @@ class ContextService:
                         result = read_health(store, after, limit=min(limit, 50), category=query.get("category", ["all"])[0])
                     elif url.path == "/v1/phone-sources":
                         result = read_phone_sources(store, query.get("kind", [""])[0], after, limit=min(limit, 100))
+                    elif url.path == "/v1/timeline-day-context":
+                        raw_limit = int(query.get("limit", ["90"])[0])
+                        result = read_timeline_day_contexts(store, limit=min(max(raw_limit, 1), 400))
                     elif url.path == "/v1/memories":
                         revision = query.get("revision", [None])[0]
                         since = query.get("since_revision", [None])[0]

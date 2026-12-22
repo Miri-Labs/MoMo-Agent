@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import XCTest
+import MoMoAgentClient
 import MoMoArchive
 import MoMoContracts
 import MoMoRecording
@@ -219,5 +220,119 @@ final class MarkdownReadingTests: XCTestCase {
         )
         let image = try XCTUnwrap(renderer.uiImage)
         XCTAssertGreaterThan(image.size.height, 80)
+    }
+
+    func testSummaryDigestExtractsTitleAndLeadForTimeline() throws {
+        let structured = """
+        ## MoMo 个人上下文与时间线评审
+
+        三人梳理了转录页列表过密的问题，确认列表改用主题标题配简短导语，原音回听与手表标记留在详情页。
+
+        ### 核心要点
+
+        - 确认 **周五下午** 完成联调
+        - 跟进手表的跨版本无感同步
+        """
+        let digest = MarkdownDocument.summaryDigest(structured)
+        XCTAssertEqual(digest.title, "MoMo 个人上下文与时间线评审")
+        XCTAssertEqual(digest.lead, "三人梳理了转录页列表过密的问题，确认列表改用主题标题配简短导语，原音回听与手表标记留在详情页。")
+        XCTAssertFalse(digest.lead.contains("##"))
+        XCTAssertFalse(digest.lead.contains("**"))
+
+        let headingWithSubheadingAndTrailingNote = """
+        ## 晚间复盘
+
+        ### 要点
+
+        - 核对音频窗口回归项
+        - 确认下周真机联调
+
+        > 备注：下周再复核。
+        """
+        let bulletDigest = MarkdownDocument.summaryDigest(headingWithSubheadingAndTrailingNote)
+        XCTAssertEqual(bulletDigest.title, "晚间复盘")
+        XCTAssertEqual(bulletDigest.lead, "核对音频窗口回归项")
+
+        let legacyMarkdown = """
+        本周对齐了产品首发节奏。
+
+        ### 核心结论
+
+        - 确认 **周五下午** 完成联调
+        - 跟进手表的跨版本无感同步
+        """
+        let legacyMarkdownDigest = MarkdownDocument.summaryDigest(legacyMarkdown)
+        XCTAssertNil(legacyMarkdownDigest.title)
+        XCTAssertFalse(legacyMarkdownDigest.lead.contains("###"))
+        XCTAssertFalse(legacyMarkdownDigest.lead.contains("**"))
+        XCTAssertFalse(legacyMarkdownDigest.lead.contains("- "))
+        XCTAssertTrue(legacyMarkdownDigest.lead.contains("本周对齐了产品首发节奏"))
+
+        let legacy = "昨天讨论了这周的安排，决定周三交付。"
+        let legacyDigest = MarkdownDocument.summaryDigest(legacy)
+        XCTAssertNil(legacyDigest.title)
+        XCTAssertEqual(legacyDigest.lead, legacy)
+
+        let empty = MarkdownDocument.summaryDigest("   \n  ")
+        XCTAssertNil(empty.title)
+        XCTAssertEqual(empty.lead, "")
+    }
+
+    func testTimelineSpineEntriesPlaceSunsetChronologicallyAndExerciseAtEnd() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        let tz = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+        calendar.timeZone = tz
+        let t1 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 14, minute: 30)))
+        let tSunset = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 17, minute: 1)))
+        let t2 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 20, minute: 53)))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SpineEntries-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: UUID())
+        for (idx, timestamp) in [t1, t2].enumerated() {
+            var writer = try PCM16SegmentWriter(
+                directory: root.appendingPathComponent("fixture-\(idx)"),
+                sessionID: UUID(),
+                epochID: UUID(),
+                sourceDeviceID: UUID(),
+                sourceBuild: "spine-test",
+                sourceKind: .fixture,
+                targetFrames: 1600,
+                wallClockAnchor: timestamp,
+                timezoneOffset: 28_800
+            )
+            let chunk = try XCTUnwrap(writer.append([Int16](repeating: 0, count: 1600)).first)
+            let item = try archive.inbox.preserve(fileURL: chunk.audioURL, envelope: chunk.envelope)
+            _ = try await archive.commitReceivedChunk(item)
+            if let ticket = try await archive.claimAnalysisJob(configurationHash: "spine-test") {
+                _ = try await archive.commitTranscript(ticket: ticket, spans: [
+                    TranscriptSpan(chunkID: ticket.chunkID, frames: ticket.manifest.frames, text: "记录 \(idx)")
+                ])
+            }
+        }
+
+        let day = TimelineDay(t1, calendar: calendar, startHour: 0)
+        let snapshot = try await archive.timelineDaySnapshot(day, configurationFingerprint: nil)
+        XCTAssertEqual(snapshot.windows.count, 2)
+        let w1 = snapshot.windows[0]
+        let w2 = snapshot.windows[1]
+
+        let context = TimelineDayContext(
+            dayKey: "2026-12-20",
+            weather: DayWeatherSummary(symbolName: "cloud.snow.fill", conditionCode: "snow", highCelsius: 5, lowCelsius: 1),
+            sun: DaySunSummary(sunrise: nil, sunset: tSunset, timezoneOffsetSeconds: 28_800, source: "local_noaa"),
+            exercise: DayExerciseSummary(totalMinutes: 15, workoutCount: 1),
+            updatedAt: t2,
+            isFinalized: true
+        )
+
+        let entries = TimelinePresentation.spineEntries(windows: [w1, w2], dayContext: context, fallbackTimeZone: tz)
+        XCTAssertEqual(entries.count, 4)
+        guard case .window(let e0) = entries[0], e0.id == w1.id else { return XCTFail("Expected first window at index 0") }
+        guard case .sunset(let label, _) = entries[1], label == "17:01" else { return XCTFail("Expected sunset 17:01 at index 1") }
+        guard case .window(let e2) = entries[2], e2.id == w2.id else { return XCTFail("Expected second window at index 2") }
+        guard case .exercise(let minutes, let count) = entries[3], minutes == 15, count == 1 else {
+            return XCTFail("Expected all-day exercise at index 3")
+        }
     }
 }

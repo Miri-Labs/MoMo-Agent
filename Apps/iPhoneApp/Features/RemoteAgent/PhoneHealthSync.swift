@@ -74,6 +74,7 @@ final class PhoneHealthSync {
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
     @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
+    @ObservationIgnored var onDisabled: (@MainActor () -> Void)?
     private var state: State
     private(set) var isSyncing = false
     private(set) var failure: String?
@@ -146,6 +147,11 @@ final class PhoneHealthSync {
         return Date().timeIntervalSince(lastSynced) >= minimumInterval
     }
 
+    func readDayExercise(for dayKey: String, calendar: Calendar = .current) async throws -> DayExerciseSummary? {
+        guard state.enabled, available else { return nil }
+        return try await reader.readDayExercise(for: dayKey, calendar: calendar)
+    }
+
     func disable() async {
         guard !isSyncing else { return }
         isSyncing = true
@@ -155,6 +161,7 @@ final class PhoneHealthSync {
             next.lastSyncedDigest = nil
             next.pending = snapshot(revision: next.revision, state: "disabled", observations: [])
             try await commit(next)
+            onDisabled?()
             do {
                 try await deliverPending()
             } catch let AgentClientError.http(code, _, _, _) where code == 409 {

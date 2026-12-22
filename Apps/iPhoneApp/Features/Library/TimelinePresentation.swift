@@ -1,4 +1,5 @@
 import SwiftUI
+import MoMoAgentClient
 import MoMoArchive
 import MoMoContracts
 
@@ -35,6 +36,25 @@ enum TimelineDate {
         let formatted = day.year == today.year ? date.formatted(style) : date.formatted(style.year())
         return prefix + formatted
     }
+
+    static func monthWeekday(_ day: TimelineDay, calendar: Calendar = .current) -> String {
+        let date = day.date(calendar: calendar)
+        let locale = AppLanguage.current.locale
+        let monthText = date.formatted(.dateTime.locale(locale).month(.abbreviated))
+        let weekdayText = date.formatted(.dateTime.locale(locale).weekday(.abbreviated))
+        return "\(monthText) · \(weekdayText)"
+    }
+
+    static func yearDay(_ day: TimelineDay, calendar: Calendar = .current) -> String {
+        let date = day.date(calendar: calendar)
+        let ordinal = calendar.ordinality(of: .day, in: .year, for: date) ?? 1
+        let currentYear = calendar.component(.year, from: Date())
+        if day.year == currentYear {
+            return String(localized: "今年第 \(ordinal) 天")
+        }
+        return String(localized: "\(day.year) 年第 \(ordinal) 天")
+    }
+
     static func time(_ date: Date, offset: Int, seconds: Bool = false) -> String {
         let key = Clock(offset: offset, seconds: seconds)
         let formatter: DateFormatter
@@ -49,12 +69,14 @@ enum TimelineDate {
         }
         return formatter.string(from: date)
     }
+
     static func range(_ id: TimelineWindowID, end: Date, includeUTCOffset: Bool = true) -> String {
         let first = time(id.start, offset: id.timezoneOffset)
         let last = time(end, offset: id.timezoneOffset)
         let clock = first == last ? first : "\(first)–\(last)"
         return includeUTCOffset ? "\(clock) · \(utcOffset(id.timezoneOffset))" : clock
     }
+
     nonisolated static func repeatedClockRanges(in windows: [TimelineWindow]) -> Set<TimelineWindowID> {
         // The archive stores capture offsets, not zone identifiers. Compare recorded wall
         // minutes instead of guessing a historical zone from the phone's current settings.
@@ -87,11 +109,13 @@ enum TimelineDate {
         }
         return repeated
     }
+
     private static func utcOffset(_ offset: Int) -> String {
         let magnitude = abs(offset)
         let result = String(format: "UTC%@%02d:%02d", offset < 0 ? "−" : "+", magnitude / 3_600, magnitude % 3_600 / 60)
         return magnitude % 60 == 0 ? result : result + String(format: ":%02d", magnitude % 60)
     }
+
     static func duration(_ seconds: TimeInterval) -> String {
         if seconds < 60 { return String(localized: "\(max(1, Int(seconds.rounded()))) 秒") }
         let totalMinutes = Int((seconds / 60).rounded())
@@ -100,6 +124,21 @@ enum TimelineDate {
         let minutes = totalMinutes % 60
         if minutes == 0 { return String(localized: "\(hours) 小时") }
         return String(localized: "\(hours) 小时 \(minutes) 分钟")
+    }
+
+    static func compactDuration(_ seconds: TimeInterval) -> String {
+        guard seconds > 0 else { return "" }
+        if seconds < 60 { return "\(max(1, Int(seconds.rounded())))s" }
+        let totalMinutes = Int((seconds / 60).rounded())
+        return compactMinutes(totalMinutes)
+    }
+
+    static func compactMinutes(_ minutes: Int) -> String {
+        guard minutes > 0 else { return "" }
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        let mins = minutes % 60
+        return mins == 0 ? "\(hours)h" : String(format: "%dh%02dm", hours, mins)
     }
 
     static func liveDuration(_ seconds: TimeInterval) -> String {
@@ -114,6 +153,20 @@ enum TimelineDate {
             return String(localized: "\(hours) 小时 \(minutes) 分 \(String(format: "%02d", secs)) 秒")
         }
         return String(localized: "\(minutes) 分 \(String(format: "%02d", secs)) 秒")
+    }
+}
+
+enum TimelineSpineEntry: Identifiable {
+    case window(TimelineWindow)
+    case sunset(timeLabel: String, timestamp: Date)
+    case exercise(minutes: Int, workoutCount: Int)
+
+    var id: String {
+        switch self {
+        case .window(let w): return "window:\(w.id.key)"
+        case .sunset(_, let date): return "sunset:\(Int(date.timeIntervalSince1970))"
+        case .exercise(let minutes, _): return "exercise:\(minutes)"
+        }
     }
 }
 
@@ -143,6 +196,71 @@ enum TimelinePresentation {
             full += fullBins[index]
             return min(1, max(0, edges[index] + full))
         }
+    }
+
+    static func digest(_ window: TimelineWindow, summary: String?) -> MarkdownDocument.SummaryDigest {
+        if window.canSummarize, let summary {
+            let parsed = MarkdownDocument.summaryDigest(summary)
+            if parsed.title != nil || !parsed.lead.isEmpty {
+                return parsed
+            }
+        }
+        let fallback = preview(window, summary: nil)
+        return MarkdownDocument.SummaryDigest(title: nil, lead: fallback)
+    }
+
+    static func speakerSummary(_ window: TimelineWindow) -> String? {
+        var names: [String] = []
+        var seen = Set<String>()
+        for paragraph in window.paragraphs where paragraph.hasReadableText {
+            guard let raw = paragraph.speaker?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { continue }
+            if seen.insert(raw).inserted {
+                names.append(raw)
+                if names.count == 4 { break }
+            }
+        }
+        guard !names.isEmpty else { return nil }
+        return names.joined(separator: "、")
+    }
+
+    /// Merges chronological transcript windows with the day's sunset anchor (positioned at its true time)
+    /// and all-day exercise summary (placed cleanly at the bottom).
+    static func spineEntries(
+        windows: [TimelineWindow],
+        dayContext: TimelineDayContext?,
+        fallbackTimeZone: TimeZone = .current
+    ) -> [TimelineSpineEntry] {
+        var entries: [TimelineSpineEntry] = []
+        var sunsetInserted = false
+        let sunsetDate = dayContext?.sun?.sunset
+        let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
+            ?? sunsetDate.map { fallbackTimeZone.secondsFromGMT(for: $0) }
+            ?? fallbackTimeZone.secondsFromGMT()
+
+        for window in windows {
+            if !sunsetInserted, let sunset = sunsetDate, sunset <= window.id.start {
+                entries.append(.sunset(
+                    timeLabel: TimelineDate.time(sunset, offset: sunsetOffset),
+                    timestamp: sunset
+                ))
+                sunsetInserted = true
+            }
+            entries.append(.window(window))
+        }
+
+        if !sunsetInserted, let sunset = sunsetDate, (!windows.isEmpty || (dayContext?.exercise?.totalMinutes ?? 0) > 0 || dayContext?.weather != nil) {
+            entries.append(.sunset(
+                timeLabel: TimelineDate.time(sunset, offset: sunsetOffset),
+                timestamp: sunset
+            ))
+        }
+
+        if let exercise = dayContext?.exercise, exercise.totalMinutes > 0 {
+            entries.append(.exercise(minutes: exercise.totalMinutes, workoutCount: exercise.workoutCount))
+        }
+
+        return entries
     }
 
     static func preview(_ window: TimelineWindow, summary: String?) -> String {
@@ -177,9 +295,11 @@ enum TimelinePresentation {
             }
         }
     }
+
     static func status(_ window: TimelineWindow) -> String? {
         statusKind(window)?.title
     }
+
     private static func statusKind(_ window: TimelineWindow) -> PreparationStatus? {
         switch window.state {
         case .failed: return window.paragraphs.contains(where: \.hasReadableText) ? .partialFailure : .failed
@@ -188,6 +308,7 @@ enum TimelinePresentation {
         case .waitingForTranscription: return .pending
         }
     }
+
     static func explanation(_ window: TimelineWindow) -> String? {
         switch statusKind(window) {
         case .waitingForSync: String(localized: "还有原音尚未传到手机，已收到的文字和原音可以先查看。")
@@ -205,33 +326,37 @@ struct TimelineRow: View {
     let connected: Bool
     var continuesFromPrevious = false
     var includeUTCOffset = false
-    var body: some View {
-        ClientTranscriptRow(time: TimelineDate.range(window.id, end: window.end, includeUTCOffset: includeUTCOffset),
-            preview: TimelinePresentation.preview(window, summary: summary), status: status,
-            connected: connected, isFinal: window.isFinal, continuesFromPrevious: continuesFromPrevious,
-            bottomSpacing: window.marks.isEmpty ? 26 : 2) {
-            if window.speechDuration > 0, window.state == .complete {
-                TimelineActivityStrip(window: window).frame(height: 8).accessibilityHidden(true)
-                Text("说话约 \(TimelineDate.duration(window.speechDuration))")
-                    .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                    .accessibilityIdentifier("timeline.speechDuration")
-            }
-        }
-    }
-}
 
-private struct TimelineActivityStrip: View {
-    let window: TimelineWindow
     var body: some View {
-        let bins = TimelinePresentation.activity(window.speechIntervals, from: window.id.start, to: window.end, count: 36)
-        return Canvas { context, size in
-            for (index, activity) in bins.enumerated() {
-                let diameter = 2 + 4 * activity
-                let center = (Double(index) + 0.5) * size.width / Double(bins.count)
-                context.fill(Path(ellipseIn: CGRect(x: center - diameter / 2, y: (size.height - diameter) / 2,
-                    width: diameter, height: diameter)), with: .color(MoMoPalette.ink.opacity(0.12 + 0.7 * activity)))
-            }
+        let digest = TimelinePresentation.digest(window, summary: summary)
+        let startClock = TimelineDate.time(window.id.start, offset: window.id.timezoneOffset)
+        let trailing: String? = if let status {
+            status
+        } else if window.speechDuration > 0, window.state == .complete {
+            TimelineDate.compactDuration(window.speechDuration)
+        } else {
+            nil
         }
+        let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
+            title
+        } else if includeUTCOffset {
+            TimelineDate.range(window.id, end: window.end, includeUTCOffset: true)
+        } else {
+            nil
+        }
+        return TimelineTranscriptSpineRow(
+            timeLabel: startClock,
+            title: resolvedTitle,
+            lead: digest.lead,
+            trailingLabel: trailing,
+            isStatusTrailing: status != nil,
+            speakersText: TimelinePresentation.speakerSummary(window),
+            markCount: window.marks.count,
+            connected: connected,
+            continuesFromPrevious: continuesFromPrevious,
+            canvasColor: MoMoPalette.canvas,
+            bottomSpacing: 22
+        )
     }
 }
 

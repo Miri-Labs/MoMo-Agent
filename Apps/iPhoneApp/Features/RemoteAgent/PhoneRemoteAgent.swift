@@ -17,6 +17,7 @@ final class PhoneRemoteAgent {
         didSet { context?.configurationFingerprint = transcriptionFingerprint }
     }
     @ObservationIgnored var onSummariesChanged: (() -> Void)?
+    @ObservationIgnored var onHealthDisabled: (@MainActor () -> Void)?
 
     func cachedRecordingSummaries(_ revisions: [String]) -> [String: String] {
         context?.recordingSummaries?.cachedSummaries(for: revisions) ?? [:]
@@ -1827,6 +1828,9 @@ final class PhoneRemoteAgent {
             health?.onLinkFailure = { [weak self, weak tasks] error in
                 guard let self, let tasks, self.store === tasks else { return }
                 self.connectionManager.requestFailed(error)
+            }
+            health?.onDisabled = { [weak self] in
+                self?.onHealthDisabled?()
             }
             sources?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
             sources?.onLinkFailure = { [weak self, weak tasks] error in

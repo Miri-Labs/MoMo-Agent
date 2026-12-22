@@ -221,6 +221,7 @@ final class DesktopModel {
     }
     var memories: [ContextMemory] = []
     var sources: [ContextSource] = []
+    var dayContexts: [String: TimelineDayContext] = [:]
     var vaultSnapshot: MemoryVaultSnapshot = .empty
     var transcriptSnapshot: DesktopTranscriptSnapshot = .empty
     @ObservationIgnored private var transcriptVersionCounter: UInt64 = 0
@@ -316,6 +317,67 @@ final class DesktopModel {
         }
         loadDayBoundaryConfiguration()
         loadLifePulseConfiguration()
+        loadCachedDayContexts()
+    }
+
+    private var dayContextsCacheURL: URL {
+        dataDirectory.appendingPathComponent("timeline-day-contexts-cache.json")
+    }
+
+    private func loadCachedDayContexts() {
+        guard let data = try? Data(contentsOf: dayContextsCacheURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        guard let items = try? decoder.decode([TimelineDayContext].self, from: data) else { return }
+        var map: [String: TimelineDayContext] = [:]
+        for item in items { map[item.dayKey] = item }
+        dayContexts = map
+    }
+
+    private func saveCachedDayContexts(_ map: [String: TimelineDayContext]) {
+        let items = Array(map.values.sorted { $0.dayKey > $1.dayKey }.prefix(180))
+        let target = dayContextsCacheURL
+        Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            encoder.outputFormatting = [.sortedKeys]
+            guard let data = try? encoder.encode(items) else { return }
+            try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: target, options: .atomic)
+        }
+    }
+
+    /// Resolves day ambient context synced from iPhone, falling back to zero-network local NOAA solar
+    /// times when a day's life illustrations carry verified GPS coordinates.
+    func resolvedDayContext(forDayKey key: String) -> TimelineDayContext? {
+        let synced = dayContexts[key]
+        if synced?.sun?.sunset != nil {
+            return synced
+        }
+        guard let coord = lifeIllustrations.readyItems(forDay: key).compactMap(\.coordinate).first,
+              let solar = SolarCalculator.solarTimes(
+                forDayKey: key,
+                latitude: coord.latitude,
+                longitude: coord.longitude,
+                timeZone: .current
+              ),
+              solar.sunrise != nil || solar.sunset != nil else {
+            return synced
+        }
+        let sun = DaySunSummary(
+            sunrise: solar.sunrise,
+            sunset: solar.sunset,
+            timezoneOffsetSeconds: solar.sunset.map { TimeZone.current.secondsFromGMT(for: $0) } ?? TimeZone.current.secondsFromGMT(),
+            source: "local_noaa"
+        )
+        return TimelineDayContext(
+            dayKey: key,
+            weather: synced?.weather,
+            sun: sun,
+            exercise: synced?.exercise,
+            updatedAt: synced?.updatedAt ?? Date(),
+            isFinalized: synced?.isFinalized ?? false
+        )
     }
 
     private static func sha256Hex(of file: URL) -> String? {
@@ -1626,6 +1688,14 @@ final class DesktopModel {
                         sources = recordings
                         transcriptSnapshot = builtTranscripts
                         transcriptSnapshotDayHour = currentStartHour
+                    }
+                }
+                if let fetchedDayContexts = try? await client.timelineDayContexts(limit: 120) {
+                    var nextMap: [String: TimelineDayContext] = [:]
+                    for item in fetchedDayContexts { nextMap[item.dayKey] = item }
+                    if nextMap != dayContexts {
+                        dayContexts = nextMap
+                        saveCachedDayContexts(nextMap)
                     }
                 }
                 if memoryError != nil {

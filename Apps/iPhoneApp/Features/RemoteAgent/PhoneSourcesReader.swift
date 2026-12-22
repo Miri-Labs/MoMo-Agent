@@ -155,6 +155,58 @@ import MoMoAgentClient
         updateMonitoring()
     }
 
+    func bestVisitCoordinate(forDayKey dayKey: String, calendar: Calendar) -> (latitude: Double, longitude: Double)? {
+        guard enabled, ["enabled", "foreground_only"].contains(authorization(.visits)), !visits.isEmpty else {
+            return nil
+        }
+        let parts = dayKey.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3,
+              let dayStartDate = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])),
+              let dayEndDate = calendar.date(byAdding: .day, value: 1, to: dayStartDate) else {
+            return nil
+        }
+        let dayStart = dayStartDate.timeIntervalSince1970
+        let dayEnd = dayEndDate.timeIntervalSince1970
+        let dayMid = (dayStart + dayEnd) * 0.5
+
+        let located = visits.compactMap { record -> (record: PhoneSourceSnapshot.Record, lat: Double, lon: Double, start: Double, end: Double)? in
+            guard let lat = record.latitude, let lon = record.longitude,
+                  lat.isFinite, lon.isFinite, (-90.0...90.0).contains(lat), (-180.0...180.0).contains(lon),
+                  let start = record.start ?? record.end else {
+                return nil
+            }
+            let end = max(start, record.end ?? start)
+            return (record, lat, lon, start, end)
+        }
+        guard !located.isEmpty else { return nil }
+
+        let sameDay = located.filter { $0.end >= dayStart && $0.start < dayEnd }
+        if let bestSameDay = sameDay.max(by: { lhs, rhs in
+            let lhsVisit = lhs.record.sourceName == "CoreLocation visits"
+            let rhsVisit = rhs.record.sourceName == "CoreLocation visits"
+            if lhsVisit != rhsVisit { return !lhsVisit && rhsVisit }
+            let lhsOverlap = max(0, min(lhs.end, dayEnd) - max(lhs.start, dayStart))
+            let rhsOverlap = max(0, min(rhs.end, dayEnd) - max(rhs.start, dayStart))
+            if lhsOverlap != rhsOverlap { return lhsOverlap < rhsOverlap }
+            return lhs.start < rhs.start
+        }) {
+            return (bestSameDay.lat, bestSameDay.lon)
+        }
+
+        // Fall back to the nearest known visit within ±3 days so adjacent days still have sun/weather context.
+        let maxDistanceSeconds: Double = 3 * 86_400
+        let nearby = located.compactMap { item -> (lat: Double, lon: Double, delta: Double)? in
+            let anchor = (item.start + item.end) * 0.5
+            let delta = abs(anchor - dayMid)
+            guard delta <= maxDistanceSeconds else { return nil }
+            return (item.lat, item.lon, delta)
+        }
+        if let closest = nearby.min(by: { $0.delta < $1.delta }) {
+            return (closest.lat, closest.lon)
+        }
+        return nil
+    }
+
     func recordWatchLocationAnchor(
         latitude: Double,
         longitude: Double,
