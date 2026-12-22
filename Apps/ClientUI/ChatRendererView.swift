@@ -658,6 +658,9 @@ private struct ChatWebSurface: ChatWebRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false
+        #if os(iOS)
+        configuration.ignoresViewportScaleLimits = false
+        #endif
         configuration.userContentController.add(context.coordinator, name: "chat")
         let web = ChatWKWebView(frame: .zero, configuration: configuration)
         #if os(iOS)
@@ -671,6 +674,8 @@ private struct ChatWebSurface: ChatWebRepresentable {
         }
         web.scrollView.keyboardDismissMode = .none
         web.scrollView.alwaysBounceVertical = true
+        web.scrollView.bouncesZoom = false
+        web.scrollView.pinchGestureRecognizer?.isEnabled = false
         let dismissKeyboard = UIPanGestureRecognizer(target: context.coordinator, action: #selector(ChatWebCoordinator.dismissKeyboardOnDrag(_:)))
         dismissKeyboard.delegate = context.coordinator
         dismissKeyboard.cancelsTouchesInView = false
