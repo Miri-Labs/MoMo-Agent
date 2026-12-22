@@ -116,13 +116,8 @@ struct MemoryOrbitGraphView: View {
             if let snap = sync.memoryGraph {
                 walk.align(with: snap)
             }
-            // Serve local cache instantaneously; only revalidate silently if missing or stale (>= 5 min).
-            let interval: TimeInterval = sync.memoryGraph == nil ? 0 : 300
-            await sync.refreshMemoryGraph(force: false, minimumInterval: interval)
-            if let snap = sync.memoryGraph {
-                withAnimation(.spring(duration: 0.36, bounce: 0.06)) {
-                    walk.align(with: snap)
-                }
+            if sync.memoryGraph == nil || (sync.memoryGraph?.version ?? 0) < 2 {
+                await sync.refreshMemoryGraph(force: false)
             }
         }
         .onChange(of: sync.memoryGraph) { _, updated in
@@ -743,9 +738,7 @@ struct MemoryOrbitGraphView: View {
 
     @ViewBuilder
     private func emptyOrLoadingState(palette: OrbitGraphPalette) -> some View {
-        if sync.isHydratingMemoryGraph && snapshot == nil {
-            Color.clear
-        } else if sync.isRefreshingMemoryGraph && snapshot == nil {
+        if sync.isRefreshingMemoryGraph && snapshot == nil {
             VStack(spacing: 12) {
                 ProgressView()
                 Text("正在加载图谱…")
