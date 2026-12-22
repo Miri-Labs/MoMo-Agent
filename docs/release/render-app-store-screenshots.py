@@ -3,11 +3,12 @@
 
 Usage:
   python3 docs/release/render-app-store-screenshots.py \
-      --bezels /Users/syh/Workspace/WatchMyLife-web/assets/devices \
-      --watch-ready-dir /Users/syh/Workspace/WatchMyLife-web/assets/guide \
+      --bezels <path-to-WatchMyLife-web>/assets/devices \
+      --watch-ready-dir <path-to-WatchMyLife-web>/assets/guide \
       --out /path/to/output-dir
 """
 import argparse
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -16,7 +17,10 @@ from PIL import Image
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SCREENS = REPO / "docs/design/readme-showcase/screens"
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+DEFAULT_CHROME = os.environ.get(
+    "MOMO_CHROME_BIN",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+)
 
 # CSS viewport 660x1434 at 2x scale => exact 1320x2868 px (Apple APP_IPHONE_67 6.9" spec).
 CSS_W = 660
@@ -26,6 +30,7 @@ LOCALES = {
     "zh-Hans": {
         "lang": "zh-CN",
         "screen_loc": "zh",
+        "watch_pills": ["Apple Watch", "iPhone", "Mac 本地转写"],
         "slides": [
             ("01-chat", "phone", "chat", "MoMo Agent", "问 MoMo，无需重述背景", "结合全天对话与记录，直接帮你推进事项"),
             ("02-today", "phone", "today", "今日专刊", "每天醒来的专属简报", "睡眠节律、今日脉络与待办，一页清晰呈现"),
@@ -37,6 +42,7 @@ LOCALES = {
     "en-US": {
         "lang": "en",
         "screen_loc": "en",
+        "watch_pills": ["Apple Watch", "iPhone", "Local Mac CoreML"],
         "slides": [
             ("01-chat", "phone", "chat", "MoMo Agent", "Ask MoMo Anything", "Real answers from your day—no need to repeat context"),
             ("02-today", "phone", "today", "Today Digest", "Your Calm Daily Briefing", "Sleep rhythm, daily pulse, and action items in one view"),
@@ -48,6 +54,7 @@ LOCALES = {
     "ja": {
         "lang": "ja",
         "screen_loc": "en",
+        "watch_pills": ["Apple Watch", "iPhone", "Mac ローカル文字起こし"],
         "slides": [
             ("01-chat", "phone", "chat", "MoMo Agent", "MoMo にそのまま相談", "日々の会話と記録をもとに、背景を説明し直さず次の一手へ"),
             ("02-today", "phone", "today", "今日ダイジェスト", "毎朝のパーソナル簡報", "睡眠リズム・予定・やることを 1 画面で整理"),
@@ -59,6 +66,7 @@ LOCALES = {
     "ko": {
         "lang": "ko",
         "screen_loc": "en",
+        "watch_pills": ["Apple Watch", "iPhone", "Mac 로컬 전사"],
         "slides": [
             ("01-chat", "phone", "chat", "MoMo Agent", "배경 설명 없이 바로 질문", "하루의 대화와 기록을 바탕으로 자연스럽게 이어갑니다"),
             ("02-today", "phone", "today", "오늘 브리핑", "매일 아침 맞춤형 요약", "수면 리듬, 핵심 맥락, 오늘의 할 일을 한 화면에"),
@@ -172,7 +180,7 @@ def watch_markup(screen_path, bezels, left, top, width):
 </div>"""
 
 
-def build_slide_html(lang, screen_loc, kind, screen_key, eyebrow, title, sub, bezels):
+def build_slide_html(lang, screen_loc, kind, screen_key, eyebrow, title, sub, bezels, watch_pills=None):
     if kind == "phone":
         phone_w = 510.0
         left = (CSS_W - phone_w) / 2
@@ -190,7 +198,7 @@ def build_slide_html(lang, screen_loc, kind, screen_key, eyebrow, title, sub, be
             watch_markup(SCREENS / f"watch-recording-{screen_loc}.png", bezels, watch_left, watch_top, watch_w)
             + phone_markup(SCREENS / f"iphone-{screen_key}-{screen_loc}.png", bezels, phone_left, phone_top, phone_w)
         )
-        pills = (
+        pills = watch_pills or (
             ["Apple Watch", "iPhone", "Mac 本地转写"]
             if screen_loc == "zh"
             else ["Apple Watch", "iPhone", "Local Mac CoreML"]
@@ -208,13 +216,13 @@ def build_slide_html(lang, screen_loc, kind, screen_key, eyebrow, title, sub, be
     return f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><style>{CSS}</style></head><body>{body}</body></html>'
 
 
-def render_png(html, out_path):
+def render_png(html, out_path, chrome_bin=DEFAULT_CHROME):
     with tempfile.TemporaryDirectory() as tmp:
         src = pathlib.Path(tmp) / "slide.html"
         shot = pathlib.Path(tmp) / "shot.png"
         src.write_text(html, encoding="utf-8")
         subprocess.run([
-            CHROME,
+            chrome_bin,
             "--headless=new",
             "--disable-gpu",
             "--hide-scrollbars",
@@ -235,6 +243,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bezels", required=True, type=pathlib.Path)
     ap.add_argument("--watch-ready-dir", type=pathlib.Path, default=None)
+    ap.add_argument("--chrome", default=DEFAULT_CHROME, help="Path to Chrome/Chromium executable (or set MOMO_CHROME_BIN)")
     ap.add_argument("--out", required=True, type=pathlib.Path)
     args = ap.parse_args()
     bezels = args.bezels.resolve()
@@ -243,9 +252,12 @@ def main():
         sloc = cfg["screen_loc"]
         iphone_dir = args.out / locale / "APP_IPHONE_67"
         for slug, kind, screen_key, eyebrow, title, sub in cfg["slides"]:
-            html = build_slide_html(cfg["lang"], sloc, kind, screen_key, eyebrow, title, sub, bezels)
+            html = build_slide_html(
+                cfg["lang"], sloc, kind, screen_key, eyebrow, title, sub, bezels,
+                watch_pills=cfg.get("watch_pills"),
+            )
             out_file = iphone_dir / f"{slug}.png"
-            render_png(html, out_file)
+            render_png(html, out_file, chrome_bin=args.chrome)
             print("rendered", out_file)
 
         watch_dir = args.out / locale / "APP_WATCH_SERIES_10"

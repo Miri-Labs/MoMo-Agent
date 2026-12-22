@@ -59,12 +59,14 @@ class ReleaseVerifierTests(unittest.TestCase):
                 "com.momoagent.ios.context.delivery", "com.momoagent.ios.chat.refresh"]))
         self.write_plist(self.watch / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios.watchkitapp", CFBundleExecutable="MoMoAgentWatch",
+            ITSAppUsesNonExemptEncryption=False,
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
-            UIBackgroundModes=["audio"], NSMicrophoneUsageDescription="Synthetic verifier fixture.",
+            UIBackgroundModes=["audio", "location"], NSMicrophoneUsageDescription="Synthetic verifier fixture.",
             WKApplication=True, WKCompanionAppBundleIdentifier="com.momoagent.ios",
             WKRunsIndependentlyOfCompanionApp=True))
         self.write_plist(self.widget / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios.watchkitapp.widget", CFBundleExecutable="MoMoAgentWatchWidget",
+            ITSAppUsesNonExemptEncryption=False,
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
             NSExtension=dict(NSExtensionPointIdentifier="com.apple.widgetkit-extension")))
         self.write_plist(self.app / "PrivacyInfo.xcprivacy", self.privacy(
@@ -316,6 +318,8 @@ class ReleaseVerifierTests(unittest.TestCase):
                      "com.momoagent.ios.transcription.processing", "com.momoagent.ios.transcription.continued.*",
                      "com.momoagent.ios.insights.processing"])),
                  (self.watch, "watch_audio_background_declared", dict(UIBackgroundModes=[])),
+                 (self.watch, "watch_audio_background_declared", dict(UIBackgroundModes=["location"])),
+                 (self.watch, "watch_audio_background_declared", dict(UIBackgroundModes=["audio", "workout-processing"])),
                  (self.watch, "watch_companion_declared", dict(WKApplication=False)),
                  (self.watch, "watch_companion_declared", dict(WKCompanionAppBundleIdentifier="other.app")),
                  (self.watch, "watch_companion_declared", dict(WKRunsIndependentlyOfCompanionApp=False))]
@@ -326,6 +330,11 @@ class ReleaseVerifierTests(unittest.TestCase):
                 self.change_info(bundle, **changes)
                 self.assert_rejected(check)
                 path.write_bytes(original)
+
+        self.change_info(self.watch, UIBackgroundModes=["audio"])
+        self.assertEqual(self.audit()["status"], "passed")
+        self.change_info(self.watch, UIBackgroundModes=["audio", "location"])
+        self.assertEqual(self.audit()["status"], "passed")
 
     def test_watch_microphone_description_requires_nonempty_string(self):
         for value in ("", "  ", 42, ["invalid"], {"invalid": True}):
@@ -354,9 +363,19 @@ class ReleaseVerifierTests(unittest.TestCase):
             path.write_bytes(b"not a plist")
             self.assert_rejected(check, "input_or_tool_unavailable")
             path.write_bytes(original)
-        self.change_info(self.app, ITSAppUsesNonExemptEncryption=True)
-        self.assert_rejected("phone_export_compliance_declared")
-        self.change_info(self.app, ITSAppUsesNonExemptEncryption=False)
+        for role, bundle in (("phone", self.app), ("watch", self.watch), ("widget", self.widget)):
+            with self.subTest(role=role, fault="export_compliance"):
+                self.change_info(bundle, ITSAppUsesNonExemptEncryption=True)
+                self.assert_rejected(role + "_export_compliance_declared")
+                self.change_info(bundle, ITSAppUsesNonExemptEncryption=False)
+            with self.subTest(role=role, fault="tracking_domains_nonempty"):
+                privacy_path = bundle / "PrivacyInfo.xcprivacy"
+                original_privacy = privacy_path.read_bytes()
+                tampered = plistlib.loads(original_privacy)
+                tampered["NSPrivacyTrackingDomains"] = ["track.example.com"]
+                self.write_plist(privacy_path, tampered)
+                self.assert_rejected(role + "_privacy_tracking_disabled")
+                privacy_path.write_bytes(original_privacy)
         self.assertEqual(self.audit()["status"], "passed")
 
     def test_architecture_tool_error_timeout_or_invalid_output_never_passes(self):

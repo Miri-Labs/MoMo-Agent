@@ -332,4 +332,58 @@ private final class LockedTestBox<Value>: @unchecked Sendable {
         _ = try PhoneUpdateManifestParser.parse(invalidStoreHost, for: .appStoreProduction)
     }
 }
+
+@Test func distributionChannelOverrideSupersedesSandboxReceiptAndFallsBackWhenAuto() {
+    // Verify Info.plist build-setting expansion wired MOMO_DISTRIBUTION_CHANNEL into the app bundle.
+    let bundledChannel = Bundle.main.object(forInfoDictionaryKey: "MoMoDistributionChannel") as? String
+    #expect(bundledChannel == "auto" || bundledChannel == "testflight" || bundledChannel == "appstore")
+
+    // Explicit App Store build setting prevents App Review sandboxReceipt from prompting TestFlight links.
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "appstore",
+        receiptFilename: "sandboxReceipt",
+        isDebugBuild: false
+    ) == .appStoreProduction)
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: " App-Store ",
+        receiptFilename: "sandboxReceipt",
+        isDebugBuild: true
+    ) == .appStoreProduction)
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "production",
+        receiptFilename: "sandboxReceipt",
+        isDebugBuild: false
+    ) == .appStoreProduction)
+
+    // Explicit TestFlight/Beta channel overrides production receipt.
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "testflight",
+        receiptFilename: "receipt",
+        isDebugBuild: false
+    ) == .developmentOrTestFlight)
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "beta",
+        receiptFilename: "receipt",
+        isDebugBuild: false
+    ) == .developmentOrTestFlight)
+
+    // Default "auto", empty, nil, or unexpanded placeholder fall back to build/receipt detection.
+    for fallback in [nil, "", "auto", "$(MOMO_DISTRIBUTION_CHANNEL)"] {
+        #expect(PhoneInstallDistribution.resolve(
+            configuredChannel: fallback,
+            receiptFilename: "sandboxReceipt",
+            isDebugBuild: false
+        ) == .developmentOrTestFlight)
+        #expect(PhoneInstallDistribution.resolve(
+            configuredChannel: fallback,
+            receiptFilename: "receipt",
+            isDebugBuild: false
+        ) == .appStoreProduction)
+        #expect(PhoneInstallDistribution.resolve(
+            configuredChannel: fallback,
+            receiptFilename: "receipt",
+            isDebugBuild: true
+        ) == .developmentOrTestFlight)
+    }
+}
 }

@@ -12,7 +12,7 @@
 | Watch Bundle ID | `com.xiyee.momoagent.ios.watchkitapp` |
 | Watch Widget Bundle ID | `com.xiyee.momoagent.ios.watchkitapp.widget` |
 | 最低系统版本 | iOS 18.0 / watchOS 10.0 |
-| 审核联系人 | 皓予 郑（`2995571554@qq.com` / `+86 13306418176`） |
+| 审核联系人 | 仅在 App Store Connect → App Review Information 填写真实姓名与联系电话（不提交至公开 Git 仓库）；公开支持邮箱：`2995571554@qq.com` |
 | 需要演示账号 | 否（无需注册或登录 MoMo Agent 账号） |
 | 隐私政策 URL | `https://momoagent.im/privacy/`（中文） / `https://momoagent.im/en/privacy/`（英文） |
 | 支持与下载 URL | `https://momoagent.im/download/`（中文） / `https://momoagent.im/en/download/`（英文） |

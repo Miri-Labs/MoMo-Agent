@@ -111,7 +111,7 @@ MoMo Agent **不运营开发者云端数据收集服务器**，不含广告 SDK 
    - 中国工信部与 Apple 政策要求在中国大陆 App Store 上架联网类 App 须在 App Store Connect 填写 **App ICP 备案号**。
    - **建议分两阶段上线（最快拿到上架资格）**：
      - **阶段 1（海外全球首发）**：在「定价与销售范围」中选择**除中国大陆以外的全部国家/地区**，无需等待 ICP 备案即可直接提审并在美区、港区、日区、台区等 170+ 地区上线！
-     - **阶段 2（补齐中国大陆）**：通过阿里云/腾讯云等接入商完成主体域名 `momoagent.im` 及 iOS App（Bundle ID `com.xiyee.momoagent.ios`、公钥/指纹）的工信部 App ICP 备案，取得备案号后填入 App Store Connect →「中国大陆合规信息」，再勾选开放中国大陆区。
+     - **阶段 2（补齐中国大陆）**：因 `.im` 域名不可办理工信部 ICP 备案，需使用列入工信部白名单的域名（如 `.cn` / `.com`）及中国大陆境内云服务器，通过阿里云/腾讯云等接入商完成 iOS App（Bundle ID `com.xiyee.momoagent.ios`、公钥/指纹）的工信部 App ICP 备案与 AIGC 合规材料（详见 [china-icp-and-compliance-guide.md](china-icp-and-compliance-guide.md)），取得备案号后填入 App Store Connect →「中国大陆合规信息」，再勾选开放中国大陆区。
 
 ---
 
@@ -145,7 +145,7 @@ MoMo Agent **不运营开发者云端数据收集服务器**，不含广告 SDK 
 2. **确认官网 `momoagent.im/privacy/` 已同步更新**（移除旧 Watch HealthKit 描述，补齐 `diag.momoagent.im` 可选脱敏诊断上传说明）。
 3. **仅在明确准备发版时**，按 `AGENTS.md` 规则更新 `Config/App.xcconfig` 版本号（例如 `MARKETING_VERSION = 1.0.0`，递增 `CURRENT_PROJECT_VERSION`）。
 4. **使用 App Store 专用构建配置防止审核沙盒误弹 TestFlight 横幅**：
-   - 在本地发布 xcconfig（或 Archive 参数）设置 `INFOPLIST_KEY_MoMoDistributionChannel=appstore`（或待 `versions.json` 切换到 `iosAppStore` 字段）：
+   - `project.yml` 与 `Apps/iPhoneApp/Resources/Info.plist` 已显式声明 `MoMoDistributionChannel = "$(MOMO_DISTRIBUTION_CHANNEL)"`（`Config/App.xcconfig` 默认为 `auto`，`Config/Beta.xcconfig` 设为 `testflight`）。在 App Store 正式包发布 xcconfig（或 `xcodebuild archive` 构建参数）中设置 `MOMO_DISTRIBUTION_CHANNEL=appstore`，即可将 `appstore` 写入打包后的 `Info.plist`，强制走 App Store 通道（同时在 `versions.json` 补齐 `iosAppStore` 字段）：
    ```json
    {
      "schemaVersion": 1,

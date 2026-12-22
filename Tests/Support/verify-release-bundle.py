@@ -47,7 +47,8 @@ CHECKS = (
     "release_app_exists", "bundle_has_only_regular_files", "phone_bundle_identity", "watch_app_embedded",
     "watch_bundle_identity", "phone_executable_checked", "watch_executable_checked", "binary_architectures_read",
     "test_fixtures_absent", "debug_entry_strings_absent", "mac_speech_models_absent",
-    "gmail_user_oauth_mode", "gmail_shared_client_absent", "phone_export_compliance_declared",
+    "gmail_user_oauth_mode", "gmail_shared_client_absent",
+    "phone_export_compliance_declared", "watch_export_compliance_declared", "widget_export_compliance_declared",
     "background_processing_declared", "background_identifiers_declared",
     "phone_privacy_tracking_disabled", "phone_disk_display_reason", "phone_disk_write_reason",
     "phone_user_defaults_reason", "phone_file_timestamp_reason", "phone_boot_time_reason",
@@ -205,9 +206,9 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
                     main_paths[role] = bundle / name
                 else:
                     checks[role + "_executable_checked"] = False
+                checks[role + "_export_compliance_declared"] = info.get("ITSAppUsesNonExemptEncryption") is False
                 if role == "phone":
                     checks.update(gmail_oauth_checks(info))
-                    checks["phone_export_compliance_declared"] = info.get("ITSAppUsesNonExemptEncryption") is False
                     modes = info.get("UIBackgroundModes")
                     checks["background_processing_declared"] = (
                         isinstance(modes, list) and all(isinstance(mode, str) for mode in modes)
@@ -220,7 +221,10 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
                             phone_id + ".context.delivery",
                             phone_id + ".chat.refresh"})
                 elif role == "watch":
-                    checks["watch_audio_background_declared"] = info.get("UIBackgroundModes") == ["audio"]
+                    watch_modes = info.get("UIBackgroundModes")
+                    checks["watch_audio_background_declared"] = (
+                        isinstance(watch_modes, list) and all(isinstance(mode, str) for mode in watch_modes)
+                        and "audio" in watch_modes and set(watch_modes) <= {"audio", "location"})
                     description = info.get("NSMicrophoneUsageDescription")
                     checks["watch_microphone_usage_declared"] = isinstance(description, str) and bool(description.strip())
                     checks["watch_companion_declared"] = info.get("WKApplication") is True and info.get(
@@ -251,7 +255,7 @@ def audit(app, version_config=VERSION_CONFIG, variant="release"):
             if privacy is not None:
                 checks[role + "_privacy_tracking_disabled"] = (
                     privacy.get("NSPrivacyTracking") is False
-                    and isinstance(privacy.get("NSPrivacyTrackingDomains"), list)
+                    and privacy.get("NSPrivacyTrackingDomains") == []
                     and isinstance(privacy.get("NSPrivacyCollectedDataTypes"), list)
                 )
                 for key, category, reason in requirements:

@@ -16,6 +16,8 @@ MOMO_MAC_LOCAL_PORT = 8765
 
 // Direct device builds use Apple development push; distribution switches this explicitly.
 MOMO_PUSH_ENVIRONMENT = development
+// Update channel detection: "auto" (receipt-based), "testflight", or "appstore" for App Store Review builds.
+MOMO_DISTRIBUTION_CHANNEL = auto
 
 // Override only for personal-team local installs; release distribution retains APNs.
 MOMO_PHONE_ENTITLEMENTS = Apps/iPhoneApp/Resources/MoMoAgent.entitlements

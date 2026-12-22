@@ -158,7 +158,21 @@ enum PhoneInstallDistribution: Equatable, Sendable {
     case appStoreProduction
 
     static func detect(bundle: Bundle = .main) -> PhoneInstallDistribution {
-        if let configured = (bundle.object(forInfoDictionaryKey: "MoMoDistributionChannel") as? String)?
+        let configured = bundle.object(forInfoDictionaryKey: "MoMoDistributionChannel") as? String
+        let receiptFilename = bundle.appStoreReceiptURL?.lastPathComponent
+        #if DEBUG
+        return resolve(configuredChannel: configured, receiptFilename: receiptFilename, isDebugBuild: true)
+        #else
+        return resolve(configuredChannel: configured, receiptFilename: receiptFilename, isDebugBuild: false)
+        #endif
+    }
+
+    static func resolve(
+        configuredChannel: String?,
+        receiptFilename: String?,
+        isDebugBuild: Bool
+    ) -> PhoneInstallDistribution {
+        if let configured = configuredChannel?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() {
             switch configured {
@@ -170,14 +184,13 @@ enum PhoneInstallDistribution: Equatable, Sendable {
                 break
             }
         }
-        #if DEBUG
-        return .developmentOrTestFlight
-        #else
-        if bundle.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt" {
+        if isDebugBuild {
+            return .developmentOrTestFlight
+        }
+        if receiptFilename == "sandboxReceipt" {
             return .developmentOrTestFlight
         }
         return .appStoreProduction
-        #endif
     }
 
     /// Never prompt App Store production installs with TestFlight beta links.

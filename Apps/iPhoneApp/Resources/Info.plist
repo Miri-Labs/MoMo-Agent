@@ -36,6 +36,8 @@
 	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>MoMoDistributionChannel</key>
+	<string>$(MOMO_DISTRIBUTION_CHANNEL)</string>
 	<key>MoMoGmailAuthentication</key>
 	<string>userProvided</string>
 	<key>MoMoPushEnvironment</key>
@@ -66,9 +68,9 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>允许通过加密连接直接与附近的 Mac 通信，减少连接延迟。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>允许后台接收低功耗的到访报告，保留到达和离开的大致时间。你可以随时停用或清空地点记录。相关片段会发送到你选用的 AI 服务。</string>
+	<string>允许后台接收低功耗的到访报告，保留到达和离开的大致时间并同步到配对的 Mac。你可以随时停用或清空地点记录。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>在你启用地点上下文后记录手机到访的位置、精度和时间。相关片段会发送到你选用的 AI 服务，与日历和录音一起帮助 MoMo 理解生活事件。</string>
+	<string>在你启用地点上下文后记录手机到访的位置、精度和时间并同步到配对的 Mac，与日历和录音一起帮助 MoMo 理解生活事件。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>选择蓝牙耳机作为录音设备后持续录制音频并同步至 Mac 转录；录入声纹或点击语音输入时录制声音。</string>
 	<key>NSMotionUsageDescription</key>
