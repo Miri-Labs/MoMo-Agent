@@ -12,6 +12,7 @@ from contextlib import closing
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -20,8 +21,11 @@ import sqlite3
 import threading
 import time
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from momo_memory import _page_id, memory_home
+
+log = logging.getLogger("momo.memory_graph")
 
 GRAPH_SCHEMA_VERSION = 1
 
@@ -132,7 +136,7 @@ _SECTION_HEADING_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 _MEM_CACHE_LOCK = threading.Lock()
-_MEM_GRAPH_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
+_MEM_GRAPH_CACHE: dict[str, tuple[str, dict[str, Any], tuple[Any, ...]]] = {}
 
 
 def _clean_markdown_inline(text: str, path_labels: dict[str, str] | None = None) -> str:
@@ -176,41 +180,138 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     return meta, raw[m.end():]
 
 
-def _normalize_lifecycle_status(raw: str) -> str | None:
+_STATUS_H1_TAG_RE = re.compile(r"[（(\[【]([^）)\]】]{2,10})[）)\]】]")
+_CJK_ASCII_GAP_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z0-9])|(?<=[A-Za-z0-9])\s+(?=[\u4e00-\u9fff])")
+
+_STATUS_ARCHIVED_RE = re.compile(r"\b(?:archived|deprecated|cancelled|canceled)\b|已归档|已离职|历史状态|已放弃|已取消")
+_STATUS_DONE_RE = re.compile(r"\b(?:done|completed|finished|closed)\b|已完成|已完结|已结束|已结案|已上线收尾|已收官")
+_STATUS_WAITING_RE = re.compile(r"\b(?:waiting|blocked|paused|on[-_ ]hold)\b|等待中|待反馈|待确认|已暂停|已搁置|阻塞中")
+_STATUS_ACTIVE_RE = re.compile(r"\b(?:active|in[-_ ]progress|ongoing)\b|进行中|推进中|活跃|跟进中")
+
+_STATUS_LABELS_ZH: dict[str, str] = {
+    "waiting": "等待中",
+    "done": "已完成",
+    "archived": "已归档",
+}
+
+_EVIDENCE_PRIORITY_BY_SIGNAL: dict[str, int] = {
+    "live_events": 0,
+    "live_todos": 0,
+    "live_reminders": 1,
+    "person_overlap": 2,
+    "journal_co": 3,
+    "brief_co": 3,
+    "person_co_section": 4,
+    "person_overlap_peer": 4,
+    "behavioral_co": 5,
+    "hierarchy": 6,
+    "explicit_ref": 7,
+}
+
+
+def _normalize_match_text(text: str) -> str:
+    """Lowercase and collapse whitespace between CJK and ASCII so 'AI 访谈平台' matches 'AI访谈平台'."""
+    return _CJK_ASCII_GAP_RE.sub("", str(text or "").lower())
+
+
+def _normalize_lifecycle_status(raw: str, *, strict_exact: bool = False) -> str | None:
     s = str(raw or "").strip().lower()
     if not s:
         return None
-    if any(k in s for k in ("archived", "deprecated", "已归档", "归档", "已离职", "离职", "历史状态", "已放弃", "取消")):
+    if strict_exact:
+        # Used for explicit frontmatter/status-line values where short words like "归档" / "结案" / "hold" are unambiguous.
+        if s in ("归档", "离职", "历史", "取消", "废弃"):
+            return "archived"
+        if s in ("完成", "完结", "结束", "结案"):
+            return "done"
+        if s in ("hold", "等待", "暂停", "搁置", "阻塞"):
+            return "waiting"
+    if _STATUS_ARCHIVED_RE.search(s):
         return "archived"
-    if any(k in s for k in ("done", "completed", "finished", "closed", "已完成", "已完结", "已结束", "结案", "已上线收尾", "已收官")):
+    if _STATUS_DONE_RE.search(s):
         return "done"
-    if any(k in s for k in ("waiting", "blocked", "paused", "on_hold", "on-hold", "hold", "等待", "待反馈", "待确认", "阻塞", "卡点", "暂停", "搁置")):
+    if _STATUS_WAITING_RE.search(s):
         return "waiting"
-    if any(k in s for k in ("active", "in_progress", "in-progress", "ongoing", "进行中", "推进中", "活跃", "跟进中")):
+    if _STATUS_ACTIVE_RE.search(s):
         return "active"
     return None
 
 
 def _extract_lifecycle_status(frontmatter: dict[str, str], body: str, h1: str) -> str:
-    fm_status = _normalize_lifecycle_status(frontmatter.get("status", ""))
+    fm_status = _normalize_lifecycle_status(frontmatter.get("status", ""), strict_exact=True)
     if fm_status:
         return fm_status
     for ln in body.splitlines()[:14]:
         m = _STATUS_LINE_RE.match(ln.strip())
         if m:
-            parsed = _normalize_lifecycle_status(m.group(1))
+            parsed = _normalize_lifecycle_status(m.group(1), strict_exact=True)
             if parsed:
                 return parsed
-    h1_status = _normalize_lifecycle_status(h1)
-    if h1_status in ("done", "archived", "waiting"):
-        return h1_status
+    # On H1 headings, only parse explicit bracketed/parenthetical tags like `（已完成）` or `[已归档]`
+    # so active titles like "订单归档系统" or "Stakeholder 沟通" are never misclassified.
+    for m_tag in _STATUS_H1_TAG_RE.finditer(h1 or ""):
+        h1_status = _normalize_lifecycle_status(m_tag.group(1), strict_exact=True)
+        if h1_status in ("done", "archived", "waiting"):
+            return h1_status
     return "active"
+
+
+def _iter_incident_edges(edges: Any, node_id: str):
+    """Yield `(other_id, edge)` for every edge touching `node_id`."""
+    edge_iter = edges.values() if isinstance(edges, dict) else (edges or ())
+    for e in edge_iter:
+        if e["a"] == node_id:
+            yield e["b"], e
+        elif e["b"] == node_id:
+            yield e["a"], e
+
+
+def _match_entities_in_text(
+    text: str,
+    entity_terms: dict[str, list[str]],
+    nodes: dict[str, dict[str, Any]],
+) -> list[tuple[float, str]]:
+    """Unified high-precision entity matcher shared by Signal F live ingestion and Worker 1-hop ego recall."""
+    q_norm = _normalize_match_text(text)
+    if len(q_norm) < 2:
+        return []
+    matched: list[tuple[float, str]] = []
+    for nid, nd in nodes.items():
+        kind = str(nd.get("kind") or "")
+        terms = entity_terms.get(nid)
+        if not terms:
+            lbl = str(nd.get("label") or "").rstrip("…").strip()
+            terms = [lbl] if len(lbl) >= 2 else []
+        best_len = 0
+        for term in terms:
+            t_norm = _normalize_match_text(term)
+            if not t_norm:
+                continue
+            hit = False
+            if t_norm.isascii():
+                min_ascii = 3 if kind == "person" else 4
+                if len(t_norm) >= min_ascii:
+                    hit = bool(re.search(rf"\b{re.escape(t_norm)}\b", q_norm))
+            else:
+                if len(t_norm) >= 2:
+                    hit = t_norm in q_norm
+            if hit and len(t_norm) > best_len:
+                best_len = len(t_norm)
+        if best_len > 0:
+            days = int(nd.get("days_since_active") or 999)
+            rec_bonus = 2.0 if days <= 7 else (1.0 if days <= 30 else 0.0)
+            st = str(nd.get("status") or "active")
+            life_mult = 0.25 if st in ("done", "archived") else 1.0
+            score = (min(6.0, float(best_len)) + rec_bonus) * life_mult
+            matched.append((score, nid))
+    matched.sort(key=lambda x: (-x[0], x[1]))
+    return matched
 
 
 def _smart_short_label(raw: str, max_units: float = 7.5, explicit_short: str = "") -> str:
     """Domain-agnostic short label compressor for mixed CJK/ASCII titles."""
     def _width(t: str) -> float:
-        return sum(1.0 if ord(c) > 127 else 0.55 for c in t)
+        return sum(1.0 if ord(c) > 127 else 0.52 for c in t)
 
     if explicit_short and explicit_short.strip():
         cand = explicit_short.strip()
@@ -264,6 +365,19 @@ def _smart_short_label(raw: str, max_units: float = 7.5, explicit_short: str = "
     for tok in tokens:
         tw = _width(tok)
         if used + tw > max_units - 0.8:
+            # Avoid stubby 2-char truncations like "访谈…" or "Agent…" when the next ASCII word
+            # still fits comfortably within a slight allowance or can be partially retained.
+            if tok.isascii() and len(tok) > 1 and used < max_units * 0.55:
+                if used + tw <= max_units + 0.6:
+                    out += tok
+                    used += tw
+                else:
+                    for ch in tok:
+                        cw = _width(ch)
+                        if used + cw > max_units - 0.8:
+                            break
+                        out += ch
+                        used += cw
             break
         out += tok
         used += tw
@@ -449,7 +563,7 @@ def _extract_non_person_meta(path: str, text: str) -> dict[str, Any]:
     summary = ""
     for ln in lines[1:]:
         s = ln.strip()
-        if not s or s.startswith(("#", "|", "---")) or _STATUS_LINE_RE.match(s):
+        if not s or s.startswith(("#", "|", "---", ">")) or _STATUS_LINE_RE.match(s):
             continue
         cleaned = _clean_markdown_inline(re.sub(r"^[-*]\s+", "", s))
         cleaned = re.sub(r"^20\d{2}-\d{2}-\d{2}\s*[：:]\s*", "", cleaned)
@@ -508,44 +622,118 @@ def _compute_vault_watermark(mem_dir: Path) -> tuple[str, list[tuple[str, Path, 
     return h.hexdigest()[:20], entries
 
 
-def _read_sqlite_watermark(con: sqlite3.Connection, tables: set[str], data_dir: Path | None = None) -> str:
+def _stat_sqlite_with_wal(path: Path, *, bucket_seconds: int = 0) -> str | None:
+    """Stat both main SQLite file and its `-wal` sibling so uncheckpointed WAL writes invalidate caches."""
+    max_mtime_ns = 0
+    total_size = 0
+    found = False
+    for candidate in (path, Path(f"{path}-wal")):
+        try:
+            st = candidate.stat()
+        except OSError:
+            continue
+        found = True
+        total_size += st.st_size
+        if st.st_mtime_ns > max_mtime_ns:
+            max_mtime_ns = st.st_mtime_ns
+    if not found:
+        return None
+    if bucket_seconds > 0:
+        return str(int((max_mtime_ns // 1_000_000_000) // bucket_seconds))
+    return f"{total_size}:{max_mtime_ns}"
+
+
+def _read_sqlite_watermark(
+    con: sqlite3.Connection | None,
+    tables: set[str],
+    data_dir: Path,
+    now_ts: float,
+) -> str:
     parts: list[str] = []
-    if "sources" in tables:
-        row = con.execute("SELECT COUNT(*), COALESCE(MAX(updated), 0) FROM sources WHERE deleted=0").fetchone()
-        parts.append(f"s:{row[0]}:{int(row[1])}")
-    if "span_speaker_overrides" in tables:
-        row = con.execute("SELECT COUNT(*) FROM span_speaker_overrides").fetchone()
-        parts.append(f"ov:{row[0]}")
-    if "voice_profiles" in tables:
-        row = con.execute("SELECT COUNT(*) FROM voice_profiles").fetchone()
-        parts.append(f"vp:{row[0]}")
-    if "connector_items" in tables:
-        row = con.execute(
-            "SELECT COUNT(*), COALESCE(MAX(occurred_at), 0) FROM connector_items WHERE connector='feishu'"
-        ).fetchone()
-        parts.append(f"c:{row[0]}:{int(row[1])}")
-    if "phone_source_snapshots" in tables:
-        row = con.execute(
-            "SELECT COUNT(*), COALESCE(MAX(synced_at), 0) FROM phone_source_snapshots WHERE kind IN ('calendar','reminders')"
-        ).fetchone()
-        parts.append(f"ps:{row[0]}:{int(row[1])}")
-    if data_dir is not None:
-        todo_db = data_dir / "runtime" / "interest_reading.sqlite"
-        if todo_db.is_file():
-            try:
-                st = todo_db.stat()
-                parts.append(f"td:{st.st_size}:{st.st_mtime_ns}")
-            except OSError:
-                pass
-        conv_db = data_dir / "runtime" / "conversation.sqlite"
-        if conv_db.is_file():
-            try:
-                st = conv_db.stat()
-                # 5-minute bucket keeps chat responsiveness fast without rebuilding on every single turn.
-                parts.append(f"cv:{int(st.st_mtime // 300)}")
-            except OSError:
-                pass
+    if con is not None:
+        if "sources" in tables:
+            row = con.execute("SELECT COUNT(*), COALESCE(MAX(updated), 0) FROM sources WHERE deleted=0").fetchone()
+            parts.append(f"s:{row[0]}:{int(row[1])}")
+        if "span_speaker_overrides" in tables:
+            row = con.execute("SELECT COUNT(*) FROM span_speaker_overrides").fetchone()
+            parts.append(f"ov:{row[0]}")
+        if "voice_profiles" in tables:
+            row = con.execute("SELECT COUNT(*) FROM voice_profiles").fetchone()
+            parts.append(f"vp:{row[0]}")
+        if "connector_items" in tables:
+            row = con.execute(
+                "SELECT COUNT(*), COALESCE(MAX(occurred_at), 0) FROM connector_items WHERE connector='feishu'"
+            ).fetchone()
+            parts.append(f"c:{row[0]}:{int(row[1])}")
+        if "phone_source_snapshots" in tables:
+            row = con.execute(
+                "SELECT COUNT(*), COALESCE(MAX(synced_at), 0) FROM phone_source_snapshots WHERE kind IN ('calendar','reminders')"
+            ).fetchone()
+            parts.append(f"ps:{row[0]}:{int(row[1])}")
+            if row[0] > 0:
+                # Hourly bucket so elapsed 48h calendar events age out without waiting until midnight.
+                parts.append(f"hr:{int(now_ts // 3600)}")
+    td_stamp = _stat_sqlite_with_wal(data_dir / "runtime" / "interest_reading.sqlite")
+    if td_stamp is not None:
+        parts.append(f"td:{td_stamp}")
+    cv_stamp = _stat_sqlite_with_wal(data_dir / "runtime" / "conversation.sqlite", bucket_seconds=300)
+    if cv_stamp is not None:
+        parts.append(f"cv:{cv_stamp}")
     return "|".join(parts) or "nosql"
+
+
+def _load_open_todos_readonly(data_dir: Path, today: dt.date, now_ts: float) -> list[dict[str, Any]]:
+    """Reuse situational_context's rollover-aware open todo loader with minimal-schema read-only fallback."""
+    todo_db = data_dir / "runtime" / "interest_reading.sqlite"
+    if not todo_db.is_file():
+        return []
+    try:
+        from situational_context import _load_open_today_todos
+
+        loaded = _load_open_today_todos(data_dir, now_ts, limit=30)
+        if loaded:
+            return [
+                {
+                    "day": str(item.get("day") or today.isoformat()),
+                    "title": str(item.get("title") or "").strip(),
+                    "text": f"{item.get('title') or ''} {item.get('detail') or ''}".strip(),
+                    "due": str(item.get("due") or "").strip(),
+                }
+                for item in loaded
+                if str(item.get("title") or "").strip()
+            ]
+    except (ImportError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        log.warning("memory_graph: situational today_todos loader fallback: %s", exc)
+
+    # Lightweight fallback for minimal/legacy `today_todos` schemas (aligns with `day <= today` rollover).
+    try:
+        with closing(sqlite3.connect(f"{todo_db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as tcon:
+            tcon.row_factory = sqlite3.Row
+            if not tcon.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='today_todos'").fetchone():
+                return []
+            rows = tcon.execute(
+                """
+                SELECT day, title, detail, due
+                FROM today_todos
+                WHERE completed = 0 AND dismissed = 0 AND day <= ?
+                ORDER BY day DESC, sort_order ASC
+                LIMIT 30
+                """,
+                (today.isoformat(),),
+            ).fetchall()
+            return [
+                {
+                    "day": str(r["day"] or today.isoformat()),
+                    "title": str(r["title"] or "").strip(),
+                    "text": f"{r['title'] or ''} {r['detail'] or ''}".strip(),
+                    "due": str(r["due"] or "").strip(),
+                }
+                for r in rows
+                if str(r["title"] or "").strip()
+            ]
+    except (sqlite3.Error, OSError) as exc:
+        log.warning("memory_graph: failed reading today_todos: %s", exc)
+        return []
 
 
 def _extract_live_signals(
@@ -557,43 +745,15 @@ def _extract_live_signals(
 ) -> dict[str, list[dict[str, Any]]]:
     """Read-only extraction of real-time open todos, upcoming 48h calendar/reminders, and 24h chat topics."""
     out: dict[str, list[dict[str, Any]]] = {
-        "todos": [],
+        "todos": _load_open_todos_readonly(data_dir, today, now_ts),
         "events": [],
         "reminders": [],
         "chats": [],
     }
-    yesterday_s = (today - dt.timedelta(days=1)).isoformat()
-
-    # 1. Open Today Todos (runtime/interest_reading.sqlite)
-    todo_db = data_dir / "runtime" / "interest_reading.sqlite"
-    if todo_db.is_file():
-        try:
-            with closing(sqlite3.connect(f"file:{todo_db}?mode=ro", uri=True, timeout=1.0)) as tcon:
-                tcon.row_factory = sqlite3.Row
-                if tcon.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='today_todos'").fetchone():
-                    for r in tcon.execute(
-                        """
-                        SELECT day, title, detail, due
-                        FROM today_todos
-                        WHERE completed = 0 AND dismissed = 0 AND day >= ?
-                        ORDER BY day DESC, sort_order ASC
-                        LIMIT 40
-                        """,
-                        (yesterday_s,),
-                    ):
-                        title = str(r["title"] or "").strip()
-                        detail = str(r["detail"] or "").strip()
-                        if title:
-                            out["todos"].append({
-                                "day": str(r["day"] or today.isoformat()),
-                                "title": title,
-                                "text": f"{title} {detail}".strip(),
-                                "due": str(r["due"] or "").strip(),
-                            })
-        except Exception:
-            pass
 
     # 2. Upcoming 48h Calendar Events & Open Reminders (context.sqlite -> phone_source_snapshots)
+    # Wire contract matches `phone_sources.py` FIELDS (`id, title, source_name, start, end, all_day`)
+    # and `situational_context.py` (reminder due timestamp lives in `start`).
     if con is not None and "phone_source_snapshots" in tables:
         try:
             rows = con.execute(
@@ -612,73 +772,95 @@ def _extract_live_signals(
                 kind = str(row["kind"] or "")
                 try:
                     doc = json.loads(row["payload"] or "{}")
-                except Exception:
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    log.warning("memory_graph: malformed phone_source_snapshots(%s): %s", kind, exc)
                     continue
                 if doc.get("state") != "enabled":
                     continue
+                tz_name = str(doc.get("timezone") or "").strip()
+                tz: dt.tzinfo | None = None
+                if tz_name:
+                    try:
+                        tz = ZoneInfo(tz_name)
+                    except ZoneInfoNotFoundError:
+                        tz = None
                 records = doc.get("records") or []
                 if kind == "calendar" and not cal_seen:
                     cal_seen = True
+                    cal_matches: list[tuple[float, dict[str, Any]]] = []
                     for ev in records:
                         try:
-                            s_ts = float(ev.get("start") or 0.0)
-                            e_ts = float(ev.get("end") or s_ts)
-                        except (TypeError, ValueError):
+                            s_ts = float(ev["start"])
+                            e_ts = float(ev.get("end", s_ts))
+                        except (KeyError, TypeError, ValueError):
                             continue
                         if e_ts >= now_ts - 3600.0 and s_ts <= horizon_48h:
                             title = str(ev.get("title") or "").strip()
                             if title:
-                                start_lbl = dt.datetime.fromtimestamp(s_ts).strftime("%m/%d %H:%M")
-                                out["events"].append({
-                                    "title": title,
-                                    "text": f"{title} {ev.get('location') or ''} {ev.get('notes') or ''}".strip(),
-                                    "start_label": start_lbl,
-                                })
+                                dt_start = dt.datetime.fromtimestamp(s_ts, tz=tz)
+                                start_lbl = (
+                                    dt_start.strftime("%m/%d 全天")
+                                    if ev.get("all_day")
+                                    else dt_start.strftime("%m/%d %H:%M")
+                                )
+                                cal_matches.append((
+                                    s_ts,
+                                    {
+                                        "title": title,
+                                        "text": title,
+                                        "start_label": start_lbl,
+                                    },
+                                ))
+                    cal_matches.sort(key=lambda x: x[0])
+                    out["events"] = [item for _, item in cal_matches[:20]]
                 elif kind == "reminders" and not rem_seen:
                     rem_seen = True
+                    rem_candidates: list[tuple[int, float, str, dict[str, Any]]] = []
                     for rem in records:
-                        if rem.get("completed") or rem.get("is_completed"):
-                            continue
-                        due_ts = rem.get("due") or rem.get("due_at")
-                        if isinstance(due_ts, (int, float)) and due_ts > horizon_rem:
-                            continue
+                        raw_start = rem.get("start")
+                        due_ts: float | None = None
+                        if isinstance(raw_start, (int, float)):
+                            due_ts = float(raw_start)
+                            if due_ts > horizon_rem:
+                                continue
                         title = str(rem.get("title") or "").strip()
-                        if title:
-                            out["reminders"].append({
-                                "title": title,
-                                "text": f"{title} {rem.get('notes') or ''}".strip(),
-                            })
-                        if len(out["reminders"]) >= 25:
-                            break
-        except Exception:
-            pass
+                        if not title:
+                            continue
+                        bucket = 0 if due_ts is not None else 1
+                        sort_ts = due_ts if due_ts is not None else float("inf")
+                        rem_candidates.append((bucket, sort_ts, str(rem.get("id") or ""), {"title": title, "text": title}))
+                    rem_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+                    out["reminders"] = [item for _, _, _, item in rem_candidates[:25]]
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            log.warning("memory_graph: failed reading phone_source_snapshots: %s", exc)
 
     # 3. Recent 24h User Chat Messages (runtime/conversation.sqlite)
+    # Bounded PK reverse scan (`ORDER BY seq DESC LIMIT 200`) avoids full-table scans on large conversation histories.
     conv_db = data_dir / "runtime" / "conversation.sqlite"
     if conv_db.is_file():
         try:
-            with closing(sqlite3.connect(f"file:{conv_db}?mode=ro", uri=True, timeout=1.0)) as ccon:
+            with closing(sqlite3.connect(f"{conv_db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as ccon:
                 ccon.row_factory = sqlite3.Row
                 if ccon.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
                     cutoff_24h = now_ts - 24 * 3600.0
                     for r in ccon.execute(
-                        """
-                        SELECT content, created_at
-                        FROM messages
-                        WHERE role = 'user' AND created_at >= ?
-                        ORDER BY seq DESC
-                        LIMIT 30
-                        """,
-                        (cutoff_24h,),
+                        "SELECT role, content, created_at FROM messages ORDER BY seq DESC LIMIT 200"
                     ):
+                        created = r["created_at"]
+                        if isinstance(created, (int, float)) and created < cutoff_24h:
+                            break
+                        if str(r["role"] or "") != "user":
+                            continue
                         content = str(r["content"] or "").strip()
                         if len(content) >= 6:
                             out["chats"].append({
                                 "title": _trim_summary_clause(content.splitlines()[0], 60),
                                 "text": content[:400],
                             })
-        except Exception:
-            pass
+                            if len(out["chats"]) >= 30:
+                                break
+        except (sqlite3.Error, OSError) as exc:
+            log.warning("memory_graph: failed reading conversation.sqlite: %s", exc)
 
     return out
 
@@ -1103,7 +1285,8 @@ def _build_graph_uncached(
                 "rel": None,
                 "rel_priority": 99,
                 "last_date": "",
-                "snippets": [],
+                "best_ev_key": None,
+                "best_ev": None,
                 "co_count": 0,
             }
             edges[key] = e
@@ -1116,8 +1299,13 @@ def _build_graph_uncached(
             e["rel_priority"] = rel_priority
         if ev_date and ev_date > e["last_date"]:
             e["last_date"] = ev_date
-        if ev_snippet and len(e["snippets"]) < 3 and ev_snippet not in e["snippets"]:
-            e["snippets"].append(ev_snippet)
+        if ev_snippet:
+            ev_pri = _EVIDENCE_PRIORITY_BY_SIGNAL.get(signal, 8)
+            inv_date = _invert_iso_date(ev_date) if ev_date else "9999-99-99"
+            cand_key = (ev_pri, inv_date)
+            if e["best_ev_key"] is None or cand_key < e["best_ev_key"]:
+                e["best_ev_key"] = cand_key
+                e["best_ev"] = ev_snippet
         if signal in ("journal_co", "brief_co"):
             e["co_count"] += 1
 
@@ -1322,6 +1510,7 @@ def _build_graph_uncached(
             if m:
                 dated_docs.append((rel, m.group(1), "brief_co", txt))
 
+    dated_docs.sort(key=lambda item: item[1], reverse=True)
     for _, date_str, sig_kind, txt in dated_docs:
         age = _parse_date_to_days(date_str, today)
         if age is None:
@@ -1374,7 +1563,7 @@ def _build_graph_uncached(
                     if age <= 7:
                         nd["direct_7d"] += 1.4 + 2.0 * decay
                     if age <= 21:
-                        nd["recent_bullets"].append((date_str, bullet_summary))
+                        nd["recent_bullets"].append((date_str, 0, bullet_summary))
 
                 ent_list = sorted(ents)
                 if 2 <= len(ent_list) <= 6:
@@ -1424,64 +1613,36 @@ def _build_graph_uncached(
             ev_snippet=ev_snip,
         )
 
-    # Build lightweight entity match index for Signal F (live signals) & runtime 1-hop ego recall
-    given_name_counts: Counter[str] = Counter()
-    for nid, nd in nodes.items():
-        if nd["kind"] == "person":
-            dn = str(nd["display_name"] or "").strip()
-            if len(dn) == 3 and all("\u4e00" <= ch <= "\u9fff" for ch in dn):
-                given_name_counts[dn[1:]] += 1
-
+    # Build unified entity match index (explicit aliases & titles only — no auto 2-char given-name substring guesses)
     entity_match_terms: dict[str, list[str]] = {}
-    non_person_term_pairs: list[tuple[str, str]] = []
     for nid, nd in nodes.items():
         terms: list[str] = []
         if nd["kind"] == "person":
             for al in nd["aliases"]:
                 a = str(al or "").strip()
-                if len(a) >= 2 and not _ANON_FEISHU_ID_RE.match(a) and a not in terms:
+                min_len = 3 if a.isascii() else 2
+                if len(a) >= min_len and not _ANON_FEISHU_ID_RE.match(a) and a not in terms:
                     terms.append(a)
-            dn = str(nd["display_name"] or "").strip()
-            # Unique 2-char Chinese given names (e.g. "鹏坤" -> "覃鹏坤") enable natural chat matching without collisions.
-            if (
-                len(dn) == 3
-                and all("\u4e00" <= ch <= "\u9fff" for ch in dn)
-                and given_name_counts[dn[1:]] == 1
-                and dn[1:] not in _GENERIC_ENTITY_STOPWORDS
-                and dn[1:] not in terms
-            ):
-                terms.append(dn[1:])
-                person_alias_pairs.append((dn[1:], nid))
         else:
-            for cand in (nd["label"].rstrip("…"), nd["display_name"]):
+            label_cand = "" if nd["label"].endswith("…") else nd["label"]
+            for cand in (label_cand, nd["display_name"]):
                 c = re.sub(r"[（(][^）)]+[）)]", "", str(cand or "")).strip()
-                if len(c) >= 3 and c not in _GENERIC_ENTITY_STOPWORDS and c not in terms:
+                min_len = 4 if c.isascii() else 2
+                if len(c) >= min_len and c not in _GENERIC_ENTITY_STOPWORDS and c not in terms:
                     terms.append(c)
-                    non_person_term_pairs.append((c, nid))
-            # Also allow compact distinctive stem token for brand/project headings (e.g. "欧莱雅 POC", "Deep Interview v2")
-            head_tok = re.split(r"[·：:|｜、,，/]", nd["display_name"], maxsplit=1)[0].strip()
-            if len(head_tok) >= 3 and head_tok not in _GENERIC_ENTITY_STOPWORDS and head_tok not in terms:
+            clean_dn = re.sub(r"[（(][^）)]+[）)]", "", str(nd["display_name"] or "")).strip()
+            head_tok = re.split(r"[·：:|｜、,，/]", clean_dn, maxsplit=1)[0].strip()
+            min_head = 4 if head_tok.isascii() else 2
+            if len(head_tok) >= min_head and head_tok not in _GENERIC_ENTITY_STOPWORDS and head_tok not in terms:
                 terms.append(head_tok)
-                non_person_term_pairs.append((head_tok, nid))
         if terms:
             entity_match_terms[nid] = terms
-    non_person_term_pairs.sort(key=lambda x: -len(x[0]))
-
-    def match_all_entities_in_text(text: str) -> set[str]:
-        matched = match_people_in_text(text)
-        low = text.lower()
-        for term, eid in non_person_term_pairs:
-            t_low = term.lower()
-            if term.isascii():
-                if len(term) >= 4 and re.search(rf"\b{re.escape(t_low)}\b", low):
-                    matched.add(eid)
-            elif t_low in low:
-                matched.add(eid)
-        return matched
 
     # Signal F: Real-time "Now + Next 48h" live signals (open today todos, 48h calendar/reminders, 24h user chats)
     live_sig = _extract_live_signals(data_dir, today, now_ts, con, tables)
     today_iso = today.isoformat()
+
+    live_bullets_added: Counter[str] = Counter()
 
     def _apply_live_items(
         items: list[dict[str, Any]],
@@ -1495,7 +1656,7 @@ def _build_graph_uncached(
     ) -> None:
         per_node_boost: Counter[str] = Counter()
         for item in items:
-            ents = match_all_entities_in_text(item["text"])
+            ents = {eid for _, eid in _match_entities_in_text(item["text"], entity_match_terms, nodes)}
             if not ents:
                 continue
             snippet = prefix_fn(item)
@@ -1510,8 +1671,9 @@ def _build_graph_uncached(
                     per_node_boost[eid] += delta
                 if touch_date and today_iso > nd["last_evidence_date"]:
                     nd["last_evidence_date"] = today_iso
-                if live_key in ("todos", "events") and len(nd["recent_bullets"]) < 4:
-                    nd["recent_bullets"].append((today_iso, snippet))
+                if live_key in ("todos", "events") and live_bullets_added[eid] < 2:
+                    nd["recent_bullets"].append((today_iso, 1, snippet))
+                    live_bullets_added[eid] += 1
             ent_list = sorted(ents)
             if 2 <= len(ent_list) <= 5 and live_key in ("todos", "events", "reminders"):
                 for i in range(len(ent_list)):
@@ -1593,10 +1755,10 @@ def _build_graph_uncached(
     for nid, nd in nodes.items():
         age = _parse_date_to_days(nd["last_evidence_date"], today)
         nd["days_since_active"] = age if age is not None else 999
-        nd["recent_bullets"].sort(key=lambda x: x[0], reverse=True)
+        nd["recent_bullets"].sort(key=lambda x: (x[0], x[1]), reverse=True)
         seen_b: set[str] = set()
         uniq_b: list[tuple[str, str]] = []
-        for d_s, t_s in nd["recent_bullets"]:
+        for d_s, _, t_s in nd["recent_bullets"]:
             if t_s not in seen_b:
                 seen_b.add(t_s)
                 uniq_b.append((d_s, t_s))
@@ -1612,10 +1774,7 @@ def _build_graph_uncached(
         w_key = f"w_{window}"
         center_kind = nodes[center_id]["kind"]
         cands = []
-        for e in edges.values():
-            other = e["b"] if e["a"] == center_id else (e["a"] if e["b"] == center_id else None)
-            if not other:
-                continue
+        for other, e in _iter_incident_edges(edges, center_id):
             w = e[w_key]
             if window == "7d" and w < 0.8 and nodes[other]["days_since_active"] > 10:
                 continue
@@ -1748,8 +1907,9 @@ def _build_graph_uncached(
             latest = nd["recent_bullets"][0][1] if nd["recent_bullets"] else nd["summary"][:52]
             live_parts = _format_live_cue(nd)
             meta_bits = [f"`{pid}`", nd["last_evidence_date"]]
-            if nd.get("status") == "waiting":
-                meta_bits.append("等待中")
+            st_lbl = _STATUS_LABELS_ZH.get(str(nd.get("status") or ""))
+            if st_lbl:
+                meta_bits.append(st_lbl)
             if live_parts:
                 meta_bits.append("/".join(live_parts))
             seg = [f"- **{nd['label']}**（{'，'.join(meta_bits)}）：{latest}"]
@@ -1829,9 +1989,8 @@ def _build_graph_uncached(
             "w_30d": round(e["w_30d"], 2),
             "w_all": round(e["w_all"], 2),
         }
-        snips = e.get("snippets") or []
-        if snips:
-            edge_obj["evidence"] = _trim_summary_clause(str(snips[0]), 90)
+        if e.get("best_ev"):
+            edge_obj["evidence"] = _trim_summary_clause(str(e["best_ev"]), 90)
         if e.get("last_date"):
             ed_days = _parse_date_to_days(e["last_date"], today)
             if ed_days is not None:
@@ -1869,45 +2028,40 @@ def read_memory_graph(
     today = dt.date.fromtimestamp(now_ts)
     mem_dir = memory_home(base) / "memories"
     md_wm, entries = _compute_vault_watermark(mem_dir)
+    cache_key = str(base.resolve())
+    db_path = base / "context" / "context.sqlite"
+    ctx_stat = _stat_sqlite_with_wal(db_path)
+    td_stat = _stat_sqlite_with_wal(base / "runtime" / "interest_reading.sqlite")
+    cv_stat = _stat_sqlite_with_wal(base / "runtime" / "conversation.sqlite", bucket_seconds=300)
+    fast_key: tuple[Any, ...] = (today.isoformat(), md_wm, ctx_stat, td_stat, cv_stat, int(now_ts // 3600))
+
+    # Fast warm-hit path: avoid reopening SQLite & scanning connector_items when neither vault nor DB/WAL changed.
+    if store is None or ctx_stat is not None:
+        with _MEM_CACHE_LOCK:
+            hit = _MEM_GRAPH_CACHE.get(cache_key)
+            if hit and hit[2] == fast_key:
+                return _filter_snapshot_fields(hit[1], include_prompt=include_prompt, include_internal=include_internal)
 
     con: sqlite3.Connection | None = None
     owns_con = False
     tables: set[str] = set()
-    sql_wm = "nosql"
     try:
         if store is not None and getattr(store, "db", None) is not None:
             con = store.db
         else:
-            db_path = base / "context" / "context.sqlite"
             if db_path.is_file():
-                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
                 con.row_factory = sqlite3.Row
                 owns_con = True
         if con is not None:
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            sql_wm = _read_sqlite_watermark(con, tables, data_dir=base)
-        else:
-            # Even without context.sqlite, still include local todo/chat watermarks if present.
-            live_parts: list[str] = []
-            for key, relp, bucket in (
-                ("td", "runtime/interest_reading.sqlite", False),
-                ("cv", "runtime/conversation.sqlite", True),
-            ):
-                p = base / relp
-                if p.is_file():
-                    try:
-                        st = p.stat()
-                        live_parts.append(f"{key}:{int(st.st_mtime // 300)}" if bucket else f"{key}:{st.st_size}:{st.st_mtime_ns}")
-                    except OSError:
-                        pass
-            if live_parts:
-                sql_wm = "|".join(live_parts)
+        sql_wm = _read_sqlite_watermark(con, tables, data_dir=base, now_ts=now_ts)
 
         watermark = f"v{GRAPH_SCHEMA_VERSION}p2:{today.isoformat()}:{md_wm}:{sql_wm}"
-        cache_key = str(base.resolve())
         with _MEM_CACHE_LOCK:
             hit = _MEM_GRAPH_CACHE.get(cache_key)
             if hit and hit[0] == watermark:
+                _MEM_GRAPH_CACHE[cache_key] = (watermark, hit[1], fast_key)
                 return _filter_snapshot_fields(hit[1], include_prompt=include_prompt, include_internal=include_internal)
 
         disk_cache_path = base / "runtime" / "memory-graph-cache.json"
@@ -1916,10 +2070,10 @@ def read_memory_graph(
                 loaded = json.loads(disk_cache_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict) and loaded.get("watermark") == watermark and loaded.get("version") == GRAPH_SCHEMA_VERSION:
                     with _MEM_CACHE_LOCK:
-                        _MEM_GRAPH_CACHE[cache_key] = (watermark, loaded)
+                        _MEM_GRAPH_CACHE[cache_key] = (watermark, loaded, fast_key)
                     return _filter_snapshot_fields(loaded, include_prompt=include_prompt, include_internal=include_internal)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                log.warning("memory_graph: ignoring unreadable disk cache: %s", exc)
 
         built = _build_graph_uncached(
             base,
@@ -1931,7 +2085,7 @@ def read_memory_graph(
             tables=tables,
         )
         with _MEM_CACHE_LOCK:
-            _MEM_GRAPH_CACHE[cache_key] = (watermark, built)
+            _MEM_GRAPH_CACHE[cache_key] = (watermark, built, fast_key)
         _atomic_write_json(disk_cache_path, built)
         return _filter_snapshot_fields(built, include_prompt=include_prompt, include_internal=include_internal)
     finally:
@@ -1973,67 +2127,52 @@ def format_active_focus_prompt(
     return text, fp
 
 
-def format_entity_ego_context(
+def _invert_iso_date(date_str: str) -> str:
+    """Invert an ISO date string lexicographically so min() selects newest date first."""
+    return "".join(chr(ord("9") - ord(c) + ord("0")) if "0" <= c <= "9" else c for c in date_str)
+
+
+def format_entity_ego_context_with_ids(
     data_dir: str | Path,
     query_text: str,
     *,
     max_entities: int = 3,
     max_neighbors: int = 5,
     max_chars: int = 900,
+    exclude_ids: set[str] | frozenset[str] = frozenset(),
     now: float | None = None,
-) -> str:
-    """Match entities mentioned in `query_text` and format a compact 1-hop Ego Subgraph for Worker bootstrap."""
+) -> tuple[str, list[str]]:
+    """Match entities mentioned in `query_text` and return `(markdown_block, matched_node_ids)`."""
     q = str(query_text or "").strip()
     if len(q) < 2:
-        return ""
+        return "", []
     try:
         snap = read_memory_graph(data_dir, now=now, include_prompt=False, include_internal=True)
-    except Exception:
-        return ""
+    except (sqlite3.Error, json.JSONDecodeError, OSError, ValueError) as exc:
+        log.warning("memory_graph: ego subgraph recall failed: %s", exc)
+        return "", []
     nodes: dict[str, Any] = snap.get("nodes") or {}
     edges: list[dict[str, Any]] = snap.get("edges") or []
     term_map: dict[str, list[str]] = snap.get("_entity_terms") or {}
     if not nodes:
-        return ""
+        return "", []
 
-    q_low = q.lower()
-    matched_scores: list[tuple[float, str]] = []
-    for nid, nd in nodes.items():
-        terms = list(term_map.get(nid) or ())
-        if not terms:
-            lbl = str(nd.get("label") or "").rstrip("…").strip()
-            if len(lbl) >= (2 if nd.get("kind") == "person" else 3):
-                terms.append(lbl)
-        best_len = 0
-        for term in terms:
-            t_low = term.lower()
-            hit = False
-            if term.isascii():
-                if len(term) >= (3 if nd.get("kind") == "person" else 4):
-                    hit = bool(re.search(rf"\b{re.escape(t_low)}\b", q_low))
-            else:
-                hit = t_low in q_low
-            if hit and len(term) > best_len:
-                best_len = len(term)
-        if best_len > 0:
-            days = int(nd.get("days_since_active") or 999)
-            rec_bonus = 2.0 if days <= 7 else (1.0 if days <= 30 else 0.0)
-            matched_scores.append((best_len + rec_bonus, nid))
-
+    matched_scores = [
+        (score, nid)
+        for score, nid in _match_entities_in_text(q, term_map, nodes)
+        if nid not in exclude_ids
+    ]
     if not matched_scores:
-        return ""
+        return "", []
 
-    matched_scores.sort(key=lambda x: (-x[0], x[1]))
     picked_ids = [nid for _, nid in matched_scores[: max(1, max_entities)]]
-
-    status_labels = {"waiting": "等待中", "done": "已完成", "archived": "已归档"}
     lines = ["## 相关实体局部图谱（按当前话题自动召回 · 1-hop）"]
     for nid in picked_ids:
         nd = nodes[nid]
         meta_bits: list[str] = []
-        st = str(nd.get("status") or "")
-        if st in status_labels:
-            meta_bits.append(f"状态：{status_labels[st]}")
+        st_lbl = _STATUS_LABELS_ZH.get(str(nd.get("status") or ""))
+        if st_lbl:
+            meta_bits.append(f"状态：{st_lbl}")
         act = str(nd.get("activity_hint") or "").strip()
         if act:
             meta_bits.append(act)
@@ -2047,9 +2186,8 @@ def format_entity_ego_context(
             lines.append(f"  近况：{_trim_summary_clause(summary, 96)}")
 
         nbs: list[tuple[float, str]] = []
-        for e in edges:
-            other = e["b"] if e["a"] == nid else (e["a"] if e["b"] == nid else None)
-            if not other or other not in nodes:
+        for other, e in _iter_incident_edges(edges, nid):
+            if other not in nodes:
                 continue
             w = float(e.get("w_7d") or 0.0) * 1.4 + float(e.get("w_30d") or 0.0) * 0.6 + float(e.get("w_all") or 0.0) * 0.2
             if w <= 0.1:
@@ -2064,6 +2202,27 @@ def format_entity_ego_context(
     rendered = "\n".join(lines).strip()
     if max_chars > 0 and len(rendered) > max_chars:
         rendered = _trim_summary_clause(rendered, max_chars - 1)
+    return rendered, picked_ids
+
+
+def format_entity_ego_context(
+    data_dir: str | Path,
+    query_text: str,
+    *,
+    max_entities: int = 3,
+    max_neighbors: int = 5,
+    max_chars: int = 900,
+    now: float | None = None,
+) -> str:
+    """Match entities mentioned in `query_text` and format a compact 1-hop Ego Subgraph for Worker bootstrap."""
+    rendered, _ = format_entity_ego_context_with_ids(
+        data_dir,
+        query_text,
+        max_entities=max_entities,
+        max_neighbors=max_neighbors,
+        max_chars=max_chars,
+        now=now,
+    )
     return rendered
 
 
@@ -2086,9 +2245,8 @@ def related_nodes_for_path(
             return []
         w_key = f"w_{window}" if window in ("7d", "30d", "all") else "w_30d"
         ranked: list[tuple[float, dict[str, str]]] = []
-        for e in snap.get("edges") or []:
-            other = e["b"] if e["a"] == rel else (e["a"] if e["b"] == rel else None)
-            if not other or other not in nodes:
+        for other, e in _iter_incident_edges(snap.get("edges") or [], rel):
+            if other not in nodes:
                 continue
             w = float(e.get(w_key) or 0.0)
             if w <= 0.1:
@@ -2105,5 +2263,6 @@ def related_nodes_for_path(
             ranked.append((w, entry))
         ranked.sort(key=lambda item: (-item[0], item[1]["path"]))
         return [item[1] for item in ranked[: max(1, limit)]]
-    except Exception:
+    except (sqlite3.Error, json.JSONDecodeError, OSError, ValueError) as exc:
+        log.warning("memory_graph: related_nodes_for_path(%s) failed: %s", relative_path, exc)
         return []

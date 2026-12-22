@@ -38,6 +38,23 @@ public enum MemoryGraphWindow: String, CaseIterable, Codable, Hashable, Sendable
     }
 }
 
+/// Lifecycle status derived from note frontmatter/headers (unknown wire values decode gracefully to `nil`).
+public enum MemoryGraphNodeStatus: String, CaseIterable, Codable, Hashable, Sendable {
+    case active
+    case waiting
+    case done
+    case archived
+
+    public var displayLabel: String? {
+        switch self {
+        case .active: return nil
+        case .waiting: return String(localized: "等待中")
+        case .done: return String(localized: "已完成")
+        case .archived: return String(localized: "已归档")
+        }
+    }
+}
+
 public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let memoryId: String
@@ -50,7 +67,7 @@ public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
     public let dateLabel: String
     public let activityHint: String
     public let summary: String
-    public let status: String?
+    public let status: MemoryGraphNodeStatus?
 
     public init(
         id: String,
@@ -64,7 +81,7 @@ public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
         dateLabel: String = "今天",
         activityHint: String = "",
         summary: String = "",
-        status: String? = nil
+        status: MemoryGraphNodeStatus? = nil
     ) {
         self.id = id
         self.memoryId = memoryId
@@ -80,17 +97,37 @@ public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
         self.status = status
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, memoryId, kind, label, fullTitle, mono, tone
+        case daysSinceActive, dateLabel, activityHint, summary, status
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        memoryId = try c.decode(String.self, forKey: .memoryId)
+        kind = try c.decode(String.self, forKey: .kind)
+        label = try c.decode(String.self, forKey: .label)
+        fullTitle = try c.decode(String.self, forKey: .fullTitle)
+        mono = try c.decodeIfPresent(String.self, forKey: .mono)
+        tone = (try? c.decode(String.self, forKey: .tone)) ?? "sky"
+        daysSinceActive = (try? c.decode(Int.self, forKey: .daysSinceActive)) ?? 0
+        dateLabel = (try? c.decode(String.self, forKey: .dateLabel)) ?? "近期"
+        activityHint = (try? c.decode(String.self, forKey: .activityHint)) ?? ""
+        summary = (try? c.decode(String.self, forKey: .summary)) ?? ""
+        if let rawStatus = try c.decodeIfPresent(String.self, forKey: .status) {
+            status = MemoryGraphNodeStatus(rawValue: rawStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        } else {
+            status = nil
+        }
+    }
+
     public var isPerson: Bool { kind == "person" }
     public var isProject: Bool { kind == "project" }
     public var isLife: Bool { kind == "life" }
 
     public var statusDisplayLabel: String? {
-        switch status?.lowercased() {
-        case "waiting": return String(localized: "等待中")
-        case "done": return String(localized: "已完成")
-        case "archived": return String(localized: "已归档")
-        default: return nil
-        }
+        status?.displayLabel
     }
 }
 
@@ -320,17 +357,13 @@ public struct MemoryGraphSnapshot: Codable, Equatable, Sendable {
         }.prefix(6).map { $0 }
     }
 
-    /// Computes a balanced 1-hop radial orbit (up to `limit` neighbors) so Person orbits
-    /// preserve Projects/Life alongside peers and Project orbits preserve People alongside sub-tracks.
-    public func orbit(
+    private func incidentEntries(
         for centerID: String,
         window: MemoryGraphWindow,
-        limit: Int = 6
-    ) -> (entries: [MemoryGraphOrbitEntry], totalCount: Int) {
-        guard let center = nodes[centerID] else { return ([], 0) }
-        var candidates: [MemoryGraphOrbitEntry] = []
-        candidates.reserveCapacity(16)
-
+        fallbackAll: Bool
+    ) -> [MemoryGraphOrbitEntry] {
+        var result: [MemoryGraphOrbitEntry] = []
+        result.reserveCapacity(16)
         for edge in edges {
             let otherID: String
             if edge.a == centerID {
@@ -341,11 +374,13 @@ public struct MemoryGraphSnapshot: Codable, Equatable, Sendable {
                 continue
             }
             guard let other = nodes[otherID] else { continue }
-            let weight = edge.weight(for: window)
-            if window == .sevenDays, weight < 0.8, other.daysSinceActive > 10 { continue }
-            if window == .thirtyDays, weight < 0.6, other.daysSinceActive > 35 { continue }
+            let weight = fallbackAll ? edge.wAll : edge.weight(for: window)
+            if !fallbackAll {
+                if window == .sevenDays, weight < 0.8, other.daysSinceActive > 10 { continue }
+                if window == .thirtyDays, weight < 0.6, other.daysSinceActive > 35 { continue }
+            }
             guard weight > 0.1 else { continue }
-            candidates.append(
+            result.append(
                 MemoryGraphOrbitEntry(
                     node: other,
                     rel: edge.rel,
@@ -355,25 +390,22 @@ public struct MemoryGraphSnapshot: Codable, Equatable, Sendable {
                 )
             )
         }
+        return result
+    }
+
+    /// Computes a balanced 1-hop radial orbit (up to `limit` neighbors) so Person orbits
+    /// preserve Projects/Life alongside peers and Project orbits preserve People alongside sub-tracks.
+    public func orbit(
+        for centerID: String,
+        window: MemoryGraphWindow,
+        limit: Int = 6
+    ) -> (entries: [MemoryGraphOrbitEntry], totalCount: Int) {
+        guard let center = nodes[centerID] else { return ([], 0) }
+        var candidates = incidentEntries(for: centerID, window: window, fallbackAll: false)
 
         // Fallback to all-time edges if the narrow window yields zero neighbors for a selected node.
         if candidates.isEmpty, window != .all {
-            for edge in edges {
-                let otherID: String
-                if edge.a == centerID { otherID = edge.b }
-                else if edge.b == centerID { otherID = edge.a }
-                else { continue }
-                guard let other = nodes[otherID], edge.wAll > 0.1 else { continue }
-                candidates.append(
-                    MemoryGraphOrbitEntry(
-                        node: other,
-                        rel: edge.rel,
-                        weight: edge.wAll,
-                        evidence: edge.evidence,
-                        lastDate: edge.lastDate
-                    )
-                )
-            }
+            candidates = incidentEntries(for: centerID, window: window, fallbackAll: true)
         }
 
         candidates.sort { lhs, rhs in
@@ -467,27 +499,42 @@ public struct MemoryGraphWalkState: Equatable, Sendable {
     public var window: MemoryGraphWindow
     public var centerID: String?
     public var walkHistory: [String]
+    public var inspectedEdgeTargetID: String?
 
     public init(
         scope: MemoryGraphScope = .projects,
         window: MemoryGraphWindow = .sevenDays,
         centerID: String? = nil,
-        walkHistory: [String] = []
+        walkHistory: [String] = [],
+        inspectedEdgeTargetID: String? = nil
     ) {
         self.scope = scope
         self.window = window
         self.centerID = centerID
         self.walkHistory = walkHistory
+        self.inspectedEdgeTargetID = inspectedEdgeTargetID
     }
 
     public var previousNodeID: String? { walkHistory.last }
 
+    public mutating func toggleEdgeInspection(_ targetID: String) {
+        inspectedEdgeTargetID = (inspectedEdgeTargetID == targetID) ? nil : targetID
+    }
+
+    public mutating func clearEdgeInspection() {
+        inspectedEdgeTargetID = nil
+    }
+
     public mutating func align(with snapshot: MemoryGraphSnapshot) {
         if let centerID, snapshot.nodes[centerID] != nil {
             walkHistory = walkHistory.filter { snapshot.nodes[$0] != nil && $0 != centerID }
+            if let inspected = inspectedEdgeTargetID, snapshot.nodes[inspected] == nil {
+                inspectedEdgeTargetID = nil
+            }
             return
         }
         walkHistory = []
+        inspectedEdgeTargetID = nil
         centerID = snapshot.hubNodes(scope: scope, window: window).first?.id
             ?? snapshot.nodes.keys.sorted().first
     }
@@ -502,12 +549,14 @@ public struct MemoryGraphWalkState: Equatable, Sendable {
             walkHistory.append(current)
         }
         centerID = targetID
+        inspectedEdgeTargetID = nil
     }
 
     @discardableResult
     public mutating func stepBack() -> Bool {
         guard let previous = walkHistory.popLast() else { return false }
         centerID = previous
+        inspectedEdgeTargetID = nil
         return true
     }
 
@@ -515,12 +564,14 @@ public struct MemoryGraphWalkState: Equatable, Sendable {
         guard snapshot.nodes[hubID] != nil else { return }
         walkHistory = []
         centerID = hubID
+        inspectedEdgeTargetID = nil
     }
 
     public mutating func switchScope(_ newScope: MemoryGraphScope, in snapshot: MemoryGraphSnapshot) {
         guard scope != newScope else { return }
         scope = newScope
         walkHistory = []
+        inspectedEdgeTargetID = nil
         centerID = snapshot.hubNodes(scope: newScope, window: window).first?.id
             ?? snapshot.nodes.keys.sorted().first
     }
@@ -528,6 +579,7 @@ public struct MemoryGraphWalkState: Equatable, Sendable {
     public mutating func switchWindow(_ newWindow: MemoryGraphWindow, in snapshot: MemoryGraphSnapshot) {
         guard window != newWindow else { return }
         window = newWindow
+        inspectedEdgeTargetID = nil
         if let centerID, snapshot.nodes[centerID] != nil {
             return
         }
