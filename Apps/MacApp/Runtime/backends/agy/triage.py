@@ -396,6 +396,17 @@ def build_proactive_trigger_prompt(
     return "\n\n".join(sections)
 
 
+def _extract_ego_query_probe(title: str, scope: str, context_text: str) -> str:
+    """Build a focused query probe for Worker 1-hop ego recall using only the current user turn."""
+    ctx = str(context_text or "")
+    current_msg_marker = "[主人本轮原始消息"
+    marker_idx = ctx.find(current_msg_marker)
+    # Extract ONLY the current user turn (skipping prior `[近期对话脉络]` turns) so old chat entities
+    # never pollute generic tasks or displace the current turn's real entities.
+    focused_context = ctx[marker_idx : marker_idx + 1200] if marker_idx != -1 else ctx[:1200]
+    return "\n".join(p for p in (title, scope, focused_context) if p)
+
+
 def _parse_triage_decision_json(raw_text: str, *, fallback_title: str) -> tuple[TriageDecision | None, str]:
     try:
         parsed = extract_json_payload(raw_text, prefer_object=True)
@@ -728,11 +739,29 @@ class AgyWorkerRunner:
                 )
             )
 
+        recalled_ego_ids: set[str] = set()
+        ego_graph_section = ""
+        try:
+            from memory_graph import format_entity_ego_context_with_ids
+
+            query_probe = _extract_ego_query_probe(title, scope, context_text)
+            ego_graph_section, matched_ids = format_entity_ego_context_with_ids(
+                self.data_dir,
+                query_probe,
+                max_entities=3,
+                max_neighbors=5,
+                max_chars=900,
+            )
+            recalled_ego_ids.update(matched_ids)
+        except Exception as ego_exc:
+            log.warning("agy.worker_ego_graph_skipped ticket_id=%s err=%s", tid, ego_exc)
+
         prompt = (
             f"任务标题：{title}\n"
             f"执行范围：{scope}\n"
             + (f"关联录音 source_id：{source_id}\n" if source_id else "")
             + (f"\n触发上下文：\n{context_text}\n" if context_text.strip() else "")
+            + (f"\n{ego_graph_section}\n" if ego_graph_section else "")
             + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
         )
         client: AgyAcpClient | None = None
@@ -844,16 +873,32 @@ class AgyWorkerRunner:
                     if on_trace is not None:
                         on_trace(trace)
                     merged_chunks = _clip_preserving_trailing_markers("\n\n---\n\n".join(chunks), 8000)
+                    followup_ego = ""
+                    try:
+                        from memory_graph import format_entity_ego_context_with_ids
+
+                        followup_ego, new_ids = format_entity_ego_context_with_ids(
+                            self.data_dir,
+                            merged_chunks[:1200],
+                            max_entities=2,
+                            max_neighbors=4,
+                            max_chars=600,
+                            exclude_ids=recalled_ego_ids,
+                        )
+                        recalled_ego_ids.update(new_ids)
+                    except Exception as ego_exc:
+                        log.warning("agy.worker_followup_ego_skipped ticket_id=%s err=%s", tid, ego_exc)
+                    ego_suffix = f"\n\n{followup_ego}" if followup_ego else ""
                     if is_explicit_chat:
                         followup_prompt = (
                             "[主人刚刚补充/纠偏的新消息]\n"
-                            f"{merged_chunks}\n\n"
+                            f"{merged_chunks}{ego_suffix}\n\n"
                             "请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，输出更新后的完整 Momo 管家答复。"
                         )
                     else:
                         followup_prompt = (
                             "[新到达的关联补充上下文]\n"
-                            f"{merged_chunks}\n\n"
+                            f"{merged_chunks}{ego_suffix}\n\n"
                             "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
                             "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
                         )

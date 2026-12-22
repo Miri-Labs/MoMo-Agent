@@ -107,6 +107,41 @@ final class MemoryGraphModelTests: XCTestCase {
         XCTAssertFalse(walk.stepBack())
     }
 
+    func testWalkStateEdgeInspectionTogglesAndResetsOnNavigation() {
+        let snap = makeSnapshot()
+        var walk = MemoryGraphWalkState(scope: .people, window: .sevenDays)
+        walk.align(with: snap)
+
+        walk.toggleEdgeInspection("projects/alpha.md")
+        XCTAssertEqual(walk.inspectedEdgeTargetID, "projects/alpha.md")
+
+        // Tapping same edge again dismisses inspection
+        walk.toggleEdgeInspection("projects/alpha.md")
+        XCTAssertNil(walk.inspectedEdgeTargetID)
+
+        // Navigating clears edge inspection automatically
+        walk.toggleEdgeInspection("people/b.md")
+        walk.walkTo("people/b.md", in: snap)
+        XCTAssertNil(walk.inspectedEdgeTargetID)
+
+        walk.toggleEdgeInspection("people/a.md")
+        XCTAssertTrue(walk.stepBack())
+        XCTAssertNil(walk.inspectedEdgeTargetID)
+
+        walk.toggleEdgeInspection("people/b.md")
+        walk.switchWindow(.thirtyDays, in: snap)
+        XCTAssertNil(walk.inspectedEdgeTargetID)
+
+        walk.toggleEdgeInspection("people/b.md")
+        walk.switchScope(.projects, in: snap)
+        XCTAssertNil(walk.inspectedEdgeTargetID)
+
+        // Aligning against a refreshed snapshot where the inspected node disappeared clears it
+        walk.toggleEdgeInspection("deleted/node.md")
+        walk.align(with: snap)
+        XCTAssertNil(walk.inspectedEdgeTargetID)
+    }
+
     func testWireDecodingFullAndUnchangedResponses() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -133,8 +168,9 @@ final class MemoryGraphModelTests: XCTestCase {
               "tone": "sky",
               "days_since_active": 0,
               "date_label": "今天",
-              "activity_hint": "",
-              "summary": "进行中"
+              "activity_hint": "今日待办 2 项",
+              "summary": "进行中",
+              "status": "waiting"
             },
             "people/u1.md": {
               "id": "people/u1.md",
@@ -147,11 +183,21 @@ final class MemoryGraphModelTests: XCTestCase {
               "days_since_active": 0,
               "date_label": "今天",
               "activity_hint": "近7天私聊 12 条",
-              "summary": "统筹推进"
+              "summary": "统筹推进",
+              "status": "future_unknown_status"
             }
           },
           "edges": [
-            { "a": "people/u1.md", "b": "projects/p1.md", "rel": "统筹推进", "w_7d": 12.5, "w_30d": 12.5, "w_all": 14.0 }
+            {
+              "a": "people/u1.md",
+              "b": "projects/p1.md",
+              "rel": "统筹推进",
+              "w_7d": 12.5,
+              "w_30d": 12.5,
+              "w_all": 14.0,
+              "evidence": "[今日待办] 与林青对齐星火项目里程碑",
+              "last_date": "今天"
+            }
           ],
           "stats": { "entity_nodes": 2, "total_edges": 1, "active_edges_7d": 1 }
         }
@@ -159,11 +205,20 @@ final class MemoryGraphModelTests: XCTestCase {
         let full = try decoder.decode(MemoryGraphResponse.self, from: Data(fullJSON.utf8))
         XCTAssertFalse(full.unchanged)
         let snap = try XCTUnwrap(full.snapshot)
+        XCTAssertEqual(snap.nodes["projects/p1.md"]?.status, .waiting)
+        XCTAssertEqual(snap.nodes["projects/p1.md"]?.statusDisplayLabel, "等待中")
+        XCTAssertNil(snap.nodes["people/u1.md"]?.status)
+        XCTAssertNil(snap.nodes["people/u1.md"]?.statusDisplayLabel)
         XCTAssertEqual(snap.nodes["people/u1.md"]?.activityHint, "近7天私聊 12 条")
         XCTAssertEqual(snap.edges.first?.w7d, 12.5)
         XCTAssertEqual(snap.edges.first?.w30d, 12.5)
         XCTAssertEqual(snap.edges.first?.wAll, 14.0)
+        XCTAssertEqual(snap.edges.first?.evidence, "[今日待办] 与林青对齐星火项目里程碑")
+        XCTAssertEqual(snap.edges.first?.lastDate, "今天")
         XCTAssertEqual(snap.stats?.activeEdges7d, 1)
+        let orbit = snap.orbit(for: "projects/p1.md", window: .sevenDays)
+        XCTAssertEqual(orbit.entries.first?.evidence, "[今日待办] 与林青对齐星火项目里程碑")
+        XCTAssertEqual(orbit.entries.first?.lastDate, "今天")
 
         // Verify disk-cache round-trip using standard JSONEncoder / JSONDecoder.
         let cachedData = try JSONEncoder().encode(snap)

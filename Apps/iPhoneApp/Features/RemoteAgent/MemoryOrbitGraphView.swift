@@ -70,18 +70,25 @@ struct MemoryOrbitGraphView: View {
             topNavigationBar(palette: palette)
 
             if let snapshot, !snapshot.isEmpty, let center = centerNode {
+                let orbit = currentOrbit
+                let inspectedEntry = walk.inspectedEdgeTargetID.flatMap { targetID in
+                    orbit.entries.first { $0.node.id == targetID }
+                }
+
                 focusHubStrip(hubs: activeHubs, palette: palette)
 
                 orbitCanvasStage(
                     center: center,
-                    orbitEntries: currentOrbit.entries,
+                    orbitEntries: orbit.entries,
+                    inspectedTargetID: inspectedEntry?.node.id,
                     palette: palette
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 bottomContextCard(
                     center: center,
-                    totalConnections: currentOrbit.totalCount,
+                    inspectedEntry: inspectedEntry,
+                    totalConnections: orbit.totalCount,
                     snapshot: snapshot,
                     palette: palette
                 )
@@ -96,6 +103,7 @@ struct MemoryOrbitGraphView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .sensoryFeedback(.selection, trigger: walk.centerID)
+        .sensoryFeedback(.selection, trigger: walk.inspectedEdgeTargetID)
         .navigationDestination(item: $openedMemoryID) { memoryID in
             RemoteMemoryDetail(sync: sync, taskStore: taskStore, memoryID: memoryID)
         }
@@ -286,6 +294,7 @@ struct MemoryOrbitGraphView: View {
     private func orbitCanvasStage(
         center: MemoryGraphNode,
         orbitEntries: [MemoryGraphOrbitEntry],
+        inspectedTargetID: String?,
         palette: OrbitGraphPalette
     ) -> some View {
         GeometryReader { geo in
@@ -317,32 +326,66 @@ struct MemoryOrbitGraphView: View {
 
                     let centerPt = CGPoint(x: cx, y: cy)
                     let spokeStyle = StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [2, 5.5])
+                    let activeSpokeStyle = StrokeStyle(lineWidth: 2.0, lineCap: .round)
                     for item in positions {
                         var path = Path()
                         path.move(to: centerPt)
                         path.addLine(to: item.point)
-                        context.stroke(path, with: .color(palette.ray), style: spokeStyle)
+                        let isInspected = inspectedTargetID == item.entry.node.id
+                        if isInspected {
+                            context.stroke(path, with: .color(palette.tint.opacity(0.85)), style: activeSpokeStyle)
+                        } else {
+                            let dim: Double = inspectedTargetID == nil ? 1.0 : 0.45
+                            context.stroke(path, with: .color(palette.ray.opacity(dim)), style: spokeStyle)
+                        }
                     }
                 }
                 .allowsHitTesting(false)
 
-                // 2. Whisper-quiet unboxed midpoint relation micro-captions
+                // 2. Whisper-quiet interactive midpoint relation micro-captions (tap to inspect evidence)
                 ForEach(positions, id: \.entry.id) { item in
                     let goingDown = item.point.y > cy + 10
                     let frac: CGFloat = (goingDown && center.isPerson) ? 0.62 : 0.55
                     let mx = cx + (item.point.x - cx) * frac
                     let my = cy + (item.point.y - cy) * frac
-                    Text(item.entry.rel)
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(palette.relTxt)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(palette.bg.opacity(0.94), in: Capsule())
-                        .position(x: mx, y: my)
-                        .allowsHitTesting(false)
+                    let isInspected = inspectedTargetID == item.entry.node.id
+                    Button {
+                        withAnimation(.spring(duration: 0.28, bounce: 0.06)) {
+                            walk.toggleEdgeInspection(item.entry.node.id)
+                        }
+                    } label: {
+                        Text(item.entry.rel)
+                            .font(.system(size: 10, weight: isInspected ? .semibold : .medium, design: .rounded))
+                            .foregroundStyle(isInspected ? palette.tint : palette.relTxt)
+                            .padding(.horizontal, isInspected ? 7 : 5)
+                            .padding(.vertical, isInspected ? 2.5 : 1.5)
+                            .background {
+                                if isInspected {
+                                    Capsule()
+                                        .fill(palette.bg)
+                                        .overlay(Capsule().fill(palette.tintSoft))
+                                } else {
+                                    Capsule()
+                                        .fill(palette.bg.opacity(0.94))
+                                }
+                            }
+                            .overlay(
+                                Capsule()
+                                    .stroke(isInspected ? palette.tint.opacity(0.45) : .clear, lineWidth: 0.75)
+                            )
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .position(x: mx, y: my)
+                    .zIndex(isInspected ? 5 : 4)
+                    .accessibilityLabel("\(center.label) 与 \(item.entry.node.label) 的关联：\(item.entry.rel)")
+                    .accessibilityHint(String(localized: "轻点查看关联依据"))
+                    .accessibilityIdentifier("memoryGraph.edgeCaption.\(item.entry.node.id)")
                 }
 
-                // 3. Orbiting interactive neighbor nodes
+                // 3. Orbiting interactive neighbor nodes (above edge captions so node taps are never occluded)
                 ForEach(positions, id: \.entry.id) { item in
                     Button {
                         guard let snapshot else { return }
@@ -354,12 +397,20 @@ struct MemoryOrbitGraphView: View {
                     }
                     .buttonStyle(OrbitNodePressStyle())
                     .position(item.point)
+                    .zIndex(6)
                     .transition(.scale(scale: 0.72).combined(with: .opacity))
                     .accessibilityIdentifier("memoryGraph.orbitNode.\(item.entry.node.id)")
                 }
 
                 // 4. Center hero node on top
                 orbitNodeView(node: center, isCenter: true, palette: palette)
+                    .onTapGesture {
+                        if inspectedTargetID != nil {
+                            withAnimation(.spring(duration: 0.28, bounce: 0.06)) {
+                                walk.clearEdgeInspection()
+                            }
+                        }
+                    }
                     .position(x: cx, y: cy)
                     .zIndex(10)
                     .id("center:\(center.id)")
@@ -454,13 +505,139 @@ struct MemoryOrbitGraphView: View {
 
     private func bottomContextCard(
         center: MemoryGraphNode,
+        inspectedEntry: MemoryGraphOrbitEntry?,
+        totalConnections: Int,
+        snapshot: MemoryGraphSnapshot,
+        palette: OrbitGraphPalette
+    ) -> some View {
+        Group {
+            if let inspectedEntry {
+                edgeEvidenceCard(
+                    center: center,
+                    inspectedEntry: inspectedEntry,
+                    snapshot: snapshot,
+                    palette: palette
+                )
+            } else {
+                nodeContextCard(
+                    center: center,
+                    totalConnections: totalConnections,
+                    snapshot: snapshot,
+                    palette: palette
+                )
+            }
+        }
+        .padding(.horizontal, 17)
+        .padding(.vertical, 14)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(palette.surface)
+                .shadow(color: palette.cardShadow, radius: 18, x: 0, y: 4)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(palette.surfaceBorder, lineWidth: 0.5)
+        )
+    }
+
+    private func edgeEvidenceCard(
+        center: MemoryGraphNode,
+        inspectedEntry: MemoryGraphOrbitEntry,
+        snapshot: MemoryGraphSnapshot,
+        palette: OrbitGraphPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(palette.tint)
+                    .frame(width: 36, height: 36)
+                    .background(palette.tintSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(center.label) · \(inspectedEntry.node.label)")
+                        .font(.system(size: 15.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(palette.label)
+                        .lineLimit(1)
+                    let metaBits = [inspectedEntry.rel, inspectedEntry.lastDate].compactMap { $0 }.filter { !$0.isEmpty }
+                    Text(metaBits.joined(separator: " · "))
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.tint)
+                        .lineLimit(1)
+                }
+            }
+
+            Text(inspectedEntry.evidence?.isEmpty == false
+                 ? (inspectedEntry.evidence ?? "")
+                 : String(localized: "通过近期记忆与活跃信号建立关联"))
+                .font(.system(size: 13.5))
+                .foregroundStyle(palette.label2)
+                .lineLimit(3)
+                .lineSpacing(3)
+                .accessibilityIdentifier("memoryGraph.edgeEvidenceText")
+
+            Divider()
+                .overlay(palette.sep)
+
+            HStack {
+                Button {
+                    withAnimation(.spring(duration: 0.28, bounce: 0.06)) {
+                        walk.clearEdgeInspection()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("返回 \(center.label)")
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(palette.label2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("memoryGraph.edgeDismissButton")
+
+                Spacer(minLength: 8)
+
+                Button {
+                    withAnimation(.spring(duration: 0.42, bounce: 0.08)) {
+                        walk.walkTo(inspectedEntry.node.id, in: snapshot)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("前往 \(inspectedEntry.node.label)")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.tint)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("memoryGraph.edgeWalkTargetButton")
+            }
+        }
+    }
+
+    private func nodeContextCard(
+        center: MemoryGraphNode,
         totalConnections: Int,
         snapshot: MemoryGraphSnapshot,
         palette: OrbitGraphPalette
     ) -> some View {
         let tone = OrbitPastelTone.resolve(center.tone, dark: scheme == .dark)
         let prevNode = walk.previousNodeID.flatMap { snapshot.nodes[$0] }
-        let headerSubtitle = "\(String(localized: "更新于 \(center.dateLabel)")) · \(String(localized: "\(totalConnections) 条关联"))"
+        let headerSubtitle: String = {
+            var pieces = [
+                String(localized: "更新于 \(center.dateLabel)"),
+                String(localized: "\(totalConnections) 条关联"),
+            ]
+            if let statusLabel = center.statusDisplayLabel {
+                pieces.append(statusLabel)
+            }
+            return pieces.joined(separator: " · ")
+        }()
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
@@ -532,7 +709,7 @@ struct MemoryOrbitGraphView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("memoryGraph.stepBackButton")
                 } else {
-                    Text("点外圈节点继续探索")
+                    Text("点连线看依据，点节点继续探索")
                         .font(.system(size: 12))
                         .foregroundStyle(palette.label3)
                 }
@@ -556,17 +733,6 @@ struct MemoryOrbitGraphView: View {
                 }
             }
         }
-        .padding(.horizontal, 17)
-        .padding(.vertical, 14)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(palette.surface)
-                .shadow(color: palette.cardShadow, radius: 18, x: 0, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(palette.surfaceBorder, lineWidth: 0.5)
-        )
     }
 
     // MARK: - Empty / Loading / Older Mac States
@@ -687,7 +853,7 @@ private struct OrbitGraphPalette {
     var tintSoft: Color { tint.opacity(dark ? 0.16 : 0.11) }
     var orbitGuide: Color { dark ? Color.white.opacity(0.055) : Color.black.opacity(0.055) }
     var ray: Color { tint.opacity(dark ? 0.34 : 0.30) }
-    var relTxt: Color { dark ? .orbitHex(0x7C808B) : .orbitHex(0x9699A0) }
+    var relTxt: Color { dark ? .orbitHex(0x8E93A0) : .orbitHex(0x686C75) }
     var rim: Color { dark ? .orbitHex(0x1A1B1F) : .white }
     var mutedFolder: Color { dark ? .orbitHex(0x8E929B) : .orbitHex(0x9AA0AA) }
     var segThumb: Color { dark ? Color(red: 96/255, green: 100/255, blue: 110/255).opacity(0.58) : .white }
