@@ -138,7 +138,12 @@ final class AudioUploadCoordinator {
         consecutiveFastBatches = 0
     }
 
-    private func recordSuccessfulTransfer(bytes: Int, elapsedSeconds: TimeInterval, fromBatch: Bool = false) {
+    private func recordSuccessfulTransfer(
+        bytes: Int,
+        elapsedSeconds: TimeInterval,
+        fromBatch: Bool = false,
+        batchChunkCount: Int = 1
+    ) {
         guard bytes > 0 else { return }
         if fromBatch {
             consecutiveBatchTimeouts = 0
@@ -164,16 +169,21 @@ final class AudioUploadCoordinator {
                 adaptiveMaxBytesPerBatch = Self.initialBatchBytes
                 adaptiveMaxConcurrentBatches = 1
                 adaptiveMaxConcurrentSingles = 2
-                consecutiveFastBatches = fromBatch ? 1 : 0
+                consecutiveFastBatches = (fromBatch && batchChunkCount >= 2) ? 1 : 0
             } else if fromBatch {
-                // Require two consecutive fast multi-chunk batches before scaling up to 12x2
-                // so a single transient burst on DERP never triggers dual 2.5 MB 408 storms.
-                consecutiveFastBatches += 1
-                if consecutiveFastBatches >= 2 {
-                    adaptiveMaxChunksPerBatch = Self.maxChunksPerHTTPBatch
-                    adaptiveMaxBytesPerBatch = Self.maxBytesPerHTTPBatch
-                    adaptiveMaxConcurrentBatches = Self.maxConcurrentBatchUploads
-                    adaptiveMaxConcurrentSingles = Self.maxConcurrentSingleUploads
+                // Raise medium byte budget to 900 KB first so large (~300 KB) Watch chunks actually
+                // prove a multi-chunk medium batch before escalating to 12x2 (3.2 MB x 2).
+                if adaptiveMaxBytesPerBatch < Self.mediumBatchBytes {
+                    adaptiveMaxBytesPerBatch = Self.mediumBatchBytes
+                }
+                if batchChunkCount >= 2 {
+                    consecutiveFastBatches += 1
+                    if consecutiveFastBatches >= 2 {
+                        adaptiveMaxChunksPerBatch = Self.maxChunksPerHTTPBatch
+                        adaptiveMaxBytesPerBatch = Self.maxBytesPerHTTPBatch
+                        adaptiveMaxConcurrentBatches = Self.maxConcurrentBatchUploads
+                        adaptiveMaxConcurrentSingles = Self.maxConcurrentSingleUploads
+                    }
                 }
             }
             slowLinkBreatherRequired = false
@@ -388,8 +398,11 @@ final class AudioUploadCoordinator {
             // OS background grant is never saturated by concurrent uploads + source fetches.
             let failure = try await runBackgroundUploadPass(uploadCutoff: uploadCutoff)
             try Task.checkCancellation()
-            let linkFailed = failure.map { AgentTransportFailure.isSocketOrLinkFailure($0) } ?? false
-            if !linkFailed {
+            let skipSync = failure.map {
+                let kind = Self.classifyUploadError($0)
+                return kind == .transportOutage || kind == .unauthorized
+            } ?? false
+            if !skipSync {
                 await syncRemoteTranscriptsFromMac(maxWait: .seconds(8), cancelOnTimeout: true, quickBackground: true)
                 try Task.checkCancellation()
             }
@@ -859,7 +872,12 @@ final class AudioUploadCoordinator {
                             Self.removeCachedTranscodeIfPresent(for: chunk)
                         }
                         if !hitTransportOutage && firstBlockingError == nil && fallbackSingles.isEmpty {
-                            recordSuccessfulTransfer(bytes: succeededBatchBytes, elapsedSeconds: batchElapsed, fromBatch: true)
+                            recordSuccessfulTransfer(
+                                bytes: succeededBatchBytes,
+                                elapsedSeconds: batchElapsed,
+                                fromBatch: true,
+                                batchChunkCount: verifiedReceipts.count
+                            )
                             consecutiveTransportOutages = 0
                             lastError = nil
                         }
@@ -1753,7 +1771,8 @@ final class AudioUploadCoordinator {
         client: AgentClient,
         timeout: TimeInterval,
         restoreIfMissing: Bool = false,
-        notifyImmediately: Bool = true
+        notifyImmediately: Bool = true,
+        quickBackground: Bool = false
     ) async throws -> Bool {
         var currentSource = initialSource
         var retriedConflict = false
@@ -1790,10 +1809,19 @@ final class AudioUploadCoordinator {
                 while pageGuard < 512 {
                     if Task.isCancelled { break }
                     pageGuard += 1
-                    // Request up to 96,000 chars per compact page on large-payload transports (older Macs
-                    // safely clamp to 24,000); gzipped compact JSON stays well under 150 KB and pulls a
-                    // full day's active recording in 1 round-trip, avoiding mid-pagination 409 livelocks.
-                    let pageLimit = client.supportsLargePayloads ? 96_000 : 16_000
+                    // Pick page size by transport cap + link speed/budget:
+                    // - Relay (!supportsLargePayloads): 16,000 chars (~35-42 KB gzipped)
+                    // - Slow DERP or short quickBackground (10s timeout): 24,000 chars (~45-65 KB gzipped)
+                    //   so pages checkpoint promptly while Mac's 180s snapshot pinning prevents 409 livelocks
+                    // - Fast Tailscale/direct foreground: 96,000 chars (1 round-trip; older Macs clamp to 24,000).
+                    let pageLimit: Int
+                    if !client.supportsLargePayloads {
+                        pageLimit = 16_000
+                    } else if quickBackground || slowLinkBreatherRequired {
+                        pageLimit = 24_000
+                    } else {
+                        pageLimit = 96_000
+                    }
                     let textPage = try await client.sourceText(
                         currentSource,
                         offset: textOffset,
@@ -2041,7 +2069,8 @@ final class AudioUploadCoordinator {
                             client: client,
                             timeout: sourceTextTimeout,
                             restoreIfMissing: restoreIfMissing,
-                            notifyImmediately: shouldNotifyNow
+                            notifyImmediately: shouldNotifyNow,
+                            quickBackground: quickBackground
                         )
                         if cached {
                             syncedOrCurrentSessions.insert(sessionUUID)

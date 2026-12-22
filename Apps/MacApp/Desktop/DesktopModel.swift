@@ -52,12 +52,12 @@ struct AccessStatus: Decodable, Equatable, Sendable {
     let devices: [Device]
     let invitation: Invitation?
     let pairedDeviceID: String?
-    let lastInboundGoodputAt: Double?
+    let tailnetGoodputAgeSec: Double?
     enum CodingKeys: String, CodingKey {
         case agentOnline = "agent_online"
         case backupRelay = "backup_relay"
         case pairedDeviceID = "paired_device_id"
-        case lastInboundGoodputAt = "last_inbound_goodput_at"
+        case tailnetGoodputAgeSec = "tailnet_goodput_age_s"
         case tunnel, devices, invitation
     }
 }
@@ -115,6 +115,7 @@ final class DesktopModel {
     @ObservationIgnored var readingPosition: ChatReadingPosition?
     private(set) var isAgentOnline = false
     var status: AccessStatus?
+    @ObservationIgnored private var lastTailnetGoodputAt: ContinuousClock.Instant?
     var busy: String?
     var preparationPhase: DesktopPreparationPhase?
     var preparationDownload: DesktopDownloadProgress?
@@ -1108,6 +1109,7 @@ final class DesktopModel {
         busy = String(localized: "正在更新连接…"); defer { busy = nil }
         do {
             let next = try await controlRequest(path, body: body)
+            recordTailnetGoodputAge(next.tailnetGoodputAgeSec)
             status = next
             let nextOnline = next.agentOnline
             if isAgentOnline != nextOnline { isAgentOnline = nextOnline }
@@ -1152,6 +1154,7 @@ final class DesktopModel {
     }
 
     private func updateStatus(_ next: AccessStatus?) {
+        recordTailnetGoodputAge(next?.tailnetGoodputAgeSec)
         let nextOnline = next?.agentOnline == true
         if isAgentOnline != nextOnline {
             isAgentOnline = nextOnline
@@ -1236,9 +1239,13 @@ final class DesktopModel {
         try JSONDecoder().decode(AccessStatus.self, from: data)
     }
 
+    private func recordTailnetGoodputAge(_ ageSeconds: Double?) {
+        guard let ageSeconds, ageSeconds.isFinite, ageSeconds >= 0 else { return }
+        lastTailnetGoodputAt = ContinuousClock.now - .seconds(ageSeconds)
+    }
+
     private func hasRecentInboundGoodput(within windowSeconds: TimeInterval = 45) async -> Bool {
-        let now = Date().timeIntervalSince1970
-        if let cached = status?.lastInboundGoodputAt, cached > 0, (now - cached) <= windowSeconds {
+        if let observed = lastTailnetGoodputAt, observed.duration(to: .now) <= .seconds(windowSeconds) {
             return true
         }
         guard let connection, let port = connection.baseURL.port, !key.isEmpty,
@@ -1251,10 +1258,11 @@ final class DesktopModel {
         guard let (data, response) = try? await controlSession.data(for: request, delegate: ControlNoRedirects.shared),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let fresh = try? Self.decodeAccessStatus(data),
-              let ts = fresh.lastInboundGoodputAt, ts > 0 else {
+              let age = fresh.tailnetGoodputAgeSec, age.isFinite, age >= 0 else {
             return false
         }
-        return (Date().timeIntervalSince1970 - ts) <= windowSeconds
+        recordTailnetGoodputAge(age)
+        return age <= windowSeconds
     }
 
     private func controlRequest(_ path: String, body: [String: Any]? = nil) async throws -> AccessStatus {

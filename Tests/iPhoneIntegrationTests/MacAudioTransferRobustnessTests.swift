@@ -1261,5 +1261,95 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         try await uploader.deliverInBackgroundPass()
         XCTAssertTrue(cap.batchSizes.isEmpty, "Background delivery pass must never emit multi-chunk batches; got \(cap.batchSizes)")
         XCTAssertEqual(cap.singleCount, 3, "Background delivery pass must upload all 3 chunks serially via single-chunk endpoint")
+
+        // Verify /v1/source compact pageLimit adapts between quickBackground (24_000) and fast foreground (96_000).
+        let remoteSessionID = UUID()
+        _ = try await stagePCMChunk(
+            in: archive,
+            root: root,
+            sessionID: remoteSessionID,
+            seconds: 1,
+            wallClock: now.addingTimeInterval(-60)
+        )
+        let remoteSourceID = "\(archive.libraryInstanceID.uuidString.lowercased())/\(remoteSessionID.uuidString.lowercased())"
+        let spanID = UUID().uuidString.lowercased()
+        final class LimitCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var limits: [Int] = []
+            func record(_ limit: Int) { lock.withLock { limits.append(limit) } }
+            var snapshot: [Int] { lock.withLock { limits } }
+        }
+        let limitCap = LimitCapture()
+        let rev1 = "1:1:abc1:0"
+        let rev2 = "1:2:abc2:0"
+        final class RevToggle: @unchecked Sendable {
+            private let lock = NSLock()
+            var current = "1:1:abc1:0"
+            func set(_ v: String) { lock.withLock { current = v } }
+            var get: String { lock.withLock { current } }
+        }
+        let revToggle = RevToggle()
+        revToggle.set(rev1)
+        let sourceClient = try makeStubClient { req, _ in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/v1/sources") {
+                let rev = revToggle.get
+                let body: [String: Any] = [
+                    "revision": 2,
+                    "items": [[
+                        "id": remoteSourceID,
+                        "revision": rev,
+                        "text_sha256": "deadbeef",
+                        "total_characters": 4,
+                        "preview": "你好世界",
+                        "recorded_at": now.timeIntervalSince1970 - 60,
+                    ]],
+                ]
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/source") {
+                let comps = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
+                if let limitStr = comps?.queryItems?.first(where: { $0.name == "limit" })?.value,
+                   let limitVal = Int(limitStr) {
+                    limitCap.record(limitVal)
+                }
+                let rev = revToggle.get
+                let body: [String: Any] = [
+                    "source_id": remoteSourceID,
+                    "source_revision": rev,
+                    "text_sha256": "deadbeef",
+                    "offset": 0,
+                    "end": 4,
+                    "total_characters": 4,
+                    "truncated": false,
+                    "next_offset": NSNull(),
+                    "text": "",
+                    "spans": [[
+                        "id": spanID,
+                        "recorded_at": now.timeIntervalSince1970 - 60,
+                        "end_at": now.timeIntervalSince1970 - 55,
+                        "text": "你好世界",
+                        "speaker": "我",
+                        "is_owner": true,
+                        "timezone_offset": 28800,
+                    ]],
+                ]
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/audio/chunks") && req.httpMethod == "GET" {
+                return (200, ["Content-Type": "application/json"], Data("{\"chunks\":[]}".utf8))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"statuses\":{},\"files_verified\":true}".utf8))
+        }
+        let sourceUploader = AudioUploadCoordinator(
+            archive: archive,
+            deviceID: deviceID,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: sourceClient)] in probe }
+        )
+        await sourceUploader.syncRemoteTranscriptsFromMac(force: true, quickBackground: true)
+        revToggle.set(rev2)
+        await sourceUploader.syncRemoteTranscriptsFromMac(force: true, quickBackground: false)
+        XCTAssertEqual(limitCap.snapshot, [24_000, 96_000],
+                       "quickBackground must use 24_000 compact page limit while fast foreground uses 96_000")
     }
 }

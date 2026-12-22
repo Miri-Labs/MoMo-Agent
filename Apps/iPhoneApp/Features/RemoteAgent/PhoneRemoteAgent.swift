@@ -996,6 +996,9 @@ final class PhoneRemoteAgent {
                 existingStore.foreground()
                 if ancillaryStarted {
                     contextDelivery.request()
+                    if !deferredAncillaryForegroundStarted {
+                        scheduleDeferredAncillarySync()
+                    }
                 }
             }
             connectionManager.markRoutePromoted()
@@ -1106,7 +1109,23 @@ final class PhoneRemoteAgent {
             contextDelivery.request()
         }
         refreshAncillaryConnectedContent()
-        // Stagger non-interactive telemetry/health/sources/diagnostics syncs by 3s after reconnect
+        scheduleDeferredAncillarySync()
+        // Pre-warm the compact voiceprint roster silently in the background so opening the
+        // speaker picker renders immediately with zero blank loading spinner.
+        Task { [weak self] in
+            _ = try? await self?.refreshVoiceprintProfiles(compact: true, timeout: 15)
+        }
+        // Pre-warm user-defined scheduled tasks once the link is settled so opening the
+        // Tasks sheet renders immediately without waiting on a cold fetch.
+        if let taskStore = store, !taskStore.scheduledTasksLoaded, taskStore.canContactServer {
+            Task { @MainActor [weak taskStore] in
+                _ = try? await taskStore?.refreshScheduledTasks()
+            }
+        }
+    }
+
+    private func scheduleDeferredAncillarySync() {
+        // Stagger non-interactive telemetry/health/sources/diagnostics syncs by 3s after connect/promotion
         // so slow DERP links don't face a simultaneous 10-way fan-out alongside chat and audio uploads.
         deferredAncillarySyncTask?.cancel()
         deferredAncillarySyncTask = Task { @MainActor [weak self] in
@@ -1120,18 +1139,6 @@ final class PhoneRemoteAgent {
                 self.sources?.foreground()
             }
             self.uploadKeyboardDiagnosticsIfNeeded()
-        }
-        // Pre-warm the compact voiceprint roster silently in the background so opening the
-        // speaker picker renders immediately with zero blank loading spinner.
-        Task { [weak self] in
-            _ = try? await self?.refreshVoiceprintProfiles(compact: true, timeout: 15)
-        }
-        // Pre-warm user-defined scheduled tasks once the link is settled so opening the
-        // Tasks sheet renders immediately without waiting on a cold fetch.
-        if let taskStore = store, !taskStore.scheduledTasksLoaded, taskStore.canContactServer {
-            Task { @MainActor [weak taskStore] in
-                _ = try? await taskStore?.refreshScheduledTasks()
-            }
         }
     }
 

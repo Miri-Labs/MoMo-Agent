@@ -287,11 +287,15 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
         from aiohttp import ClientSession
 
         async def upstream_ok(request):
+            if request.method == 'POST':
+                async for _ in request.content.iter_chunked(64 * 1024):
+                    pass
             return web.json_response({'ok': True})
 
         upstream_app = web.Application()
         upstream_app.router.add_get('/v1/capabilities', upstream_ok)
         upstream_app.router.add_post('/v1/audio/chunks', upstream_ok)
+        upstream_app.router.add_post('/momo/v1/conversation/attachments', upstream_ok)
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -323,28 +327,61 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                     service.rtc.status.return_value = {'active': False}
                     service.last_stall = None
                     service.runtime_epoch = 'epoch-test'
-                    service.last_inbound_goodput_at = 0.0
+                    service.last_tailnet_goodput_mono = None
                     service.body_read_idle_timeout = 0.25
 
                     auth = {'Authorization': 'Bearer phone-token'}
                     async with TestClient(TestServer(public_application(service))) as client:
-                        # 1) A 200 response updates last_inbound_goodput_at and surfaces it in status().
+                        # 1) Relay/loopback traffic (no Tailscale X-Forwarded-For), unauthenticated /pair/identity,
+                        #    and spoofed non-Tailscale rightmost X-Forwarded-For MUST NEVER contaminate Tailnet goodput.
                         async with client.get('/v1/capabilities', headers=auth) as resp:
                             self.assertEqual(resp.status, 200)
-                        self.assertGreater(service.last_inbound_goodput_at, 0.0)
-                        status_payload = await service.status()
-                        self.assertEqual(status_payload['last_inbound_goodput_at'], service.last_inbound_goodput_at)
+                        self.assertIsNone(service.last_tailnet_goodput_mono)
 
-                        # 2) A stalled request body (zombie connection after initial chunk) returns HTTP 408
-                        #    promptly once body_read_idle_timeout elapses instead of hanging forever.
+                        async with client.get('/pair/identity', headers={'X-Forwarded-For': '100.118.16.18'}) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIsNone(service.last_tailnet_goodput_mono)
+
+                        async with client.get(
+                            '/v1/capabilities',
+                            headers={**auth, 'X-Forwarded-For': '100.118.16.18, 203.0.113.5'},
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIsNone(service.last_tailnet_goodput_mono)
+                        status_before = await service.status()
+                        self.assertIsNone(status_before['tailnet_goodput_age_s'])
+
+                        # 2) Authenticated Tailscale request updates monotonic tailnet_goodput_age_s in status().
+                        async with client.get(
+                            '/v1/capabilities',
+                            headers={**auth, 'X-Forwarded-For': '100.118.16.18'},
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIsNotNone(service.last_tailnet_goodput_mono)
+                        status_after = await service.status()
+                        self.assertIsNotNone(status_after['tailnet_goodput_age_s'])
+                        self.assertGreaterEqual(status_after['tailnet_goodput_age_s'], 0.0)
+                        self.assertLess(status_after['tailnet_goodput_age_s'], 5.0)
+
+                        # 3) Stalled POST bodies on BOTH standard routes and streaming attachment uploads
+                        #    return HTTP 408 promptly once body_read_idle_timeout elapses.
                         async def stalled_body():
-                            yield b'partial-audio-header'
+                            yield b'partial-payload'
                             await asyncio.sleep(5.0)
                             yield b'never-arrives'
 
                         async with client.post(
                             '/context/v1/audio/chunks',
                             headers={**auth, 'Content-Type': 'application/octet-stream'},
+                            data=stalled_body(),
+                        ) as resp:
+                            self.assertEqual(resp.status, 408)
+                            body = await resp.json()
+                            self.assertEqual(body['error']['code'], 'request_timeout')
+
+                        async with client.post(
+                            '/momo/v1/conversation/attachments',
+                            headers={**auth, 'Content-Type': 'image/png', 'Idempotency-Key': 'op-stalled'},
                             data=stalled_body(),
                         ) as resp:
                             self.assertEqual(resp.status, 408)

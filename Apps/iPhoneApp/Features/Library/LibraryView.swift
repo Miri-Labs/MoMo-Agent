@@ -308,6 +308,9 @@ struct LibraryView: View {
         }
         if uploader?.isUploading == true {
             if uploader?.isBackfillingOlderAudio == true {
+                if (uploader?.macStatus?.queue.processing ?? 0) > 0 {
+                    return Text("正在转录 · \(TimelineDate.liveDuration(remaining))待完成")
+                }
                 return Text("正在补传较早录音 · \(TimelineDate.liveDuration(remaining))待转录")
             }
             return Text("正在上传 · \(TimelineDate.liveDuration(remaining))待转录")

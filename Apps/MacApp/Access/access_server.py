@@ -3,6 +3,7 @@ import argparse
 import base64
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -28,12 +29,15 @@ AUDIO_UPLOAD_PATHS = {'/context/v1/audio/chunks', '/context/v1/audio/chunks/batc
 ATTACHMENT_UPLOAD_PATH = '/momo/v1/conversation/attachments'
 MAX_ATTACHMENT_UPLOAD_BYTES = 50 * 1024 * 1024
 BODY_READ_IDLE_TIMEOUT = 30.0
+TAILNET_IPV4_NET = ipaddress.ip_network('100.64.0.0/10')
+TAILNET_IPV6_NET = ipaddress.ip_network('fd7a:115c:a1e0::/48')
+TAILNET_AUTHENTICATED = web.RequestKey('tailnet-authenticated', bool)
 UPLOAD_STAGE = web.RequestKey('audio-upload-stage', str)
 UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 
 class AccessService:
-    last_inbound_goodput_at = 0.0
+    last_tailnet_goodput_mono = None
     body_read_idle_timeout = BODY_READ_IDLE_TIMEOUT
 
     def __init__(self, data, *, native_relay=False):
@@ -51,12 +55,28 @@ class AccessService:
         self.rtc = RTCTransport(self)
         self.desktop = DesktopBridge(self)
         self.last_stall = None
-        self.last_inbound_goodput_at = 0.0
+        self.last_tailnet_goodput_mono = None
         # Per-process epoch token (Orca stale-handle guard): clients detect daemon restarts and resync state.
         self.runtime_epoch = secrets.token_hex(8)
 
-    def note_inbound_goodput(self):
-        self.last_inbound_goodput_at = time.time()
+    @staticmethod
+    def _is_tailnet_forwarded(request):
+        xff = request.headers.get('X-Forwarded-For', '')
+        if not xff:
+            return False
+        # Go ReverseProxy (`momo_proxy.go`) and `tailscale serve` append the verified peer IP rightmost.
+        peer = xff.split(',')[-1].strip()
+        if not peer:
+            return False
+        try:
+            ip = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        return ip in TAILNET_IPV4_NET or ip in TAILNET_IPV6_NET
+
+    def note_tailnet_goodput(self, request):
+        if request.get(TAILNET_AUTHENTICATED):
+            self.last_tailnet_goodput_mono = time.monotonic()
 
     async def _read_body_with_idle_timeout(self, request, *, idle_timeout=None):
         timeout = self.body_read_idle_timeout if idle_timeout is None else idle_timeout
@@ -66,7 +86,7 @@ class AccessService:
         if type(request).read is not web.BaseRequest.read:
             data = await asyncio.wait_for(request.read(), timeout=timeout)
             if data:
-                self.note_inbound_goodput()
+                self.note_tailnet_goodput(request)
             return data
         buf = bytearray()
         iterator = request.content.iter_chunked(64 * 1024).__aiter__()
@@ -80,7 +100,7 @@ class AccessService:
             buf.extend(chunk)
             if max_size and len(buf) > max_size:
                 raise web.HTTPRequestEntityTooLarge(max_size=max_size, actual_size=len(buf))
-            self.note_inbound_goodput()
+            self.note_tailnet_goodput(request)
         return bytes(buf)
 
     async def monitor_event_loop_stall(self):
@@ -193,11 +213,15 @@ class AccessService:
         if self.invitation and (self.invitation['expires'] <= time.time() or
                 self.invitation['endpoint'] != url and not self.invitation['endpoint'].startswith('http://127.0.0.1:')):
             self.store.invalidate_invitations(); self.invitation = None
+        goodput_age = (
+            round(max(0.0, time.monotonic() - self.last_tailnet_goodput_mono), 3)
+            if self.last_tailnet_goodput_mono is not None else None
+        )
         return {'agent_online': online, 'tunnel': self.provider.state, 'backup_relay': self.tunnel.backup_relay_state(),
                 'devices': self.store.devices(),
                 'invitation': self.invitation, 'paired_device_id': self.paired_device_id,
                 'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status(),
-                'last_inbound_goodput_at': self.last_inbound_goodput_at}
+                'tailnet_goodput_age_s': goodput_age}
 
     def token(self, request):
         auth = request.headers.get('Authorization', '')
@@ -220,6 +244,8 @@ class AccessService:
                 result['connection'] = self.public_connection(row['endpoint'])
             return web.json_response(result)
         if not self.store.authorized(self.token(request)): raise web.HTTPUnauthorized()
+        if self._is_tailnet_forwarded(request):
+            request[TAILNET_AUTHENTICATED] = True
         if path == '/transport/v1/config' and request.method == 'GET':
             return web.json_response(self.rtc.configuration())
         if path == '/transport/v1/offer' and request.method == 'POST':
@@ -323,7 +349,12 @@ class AccessService:
             total = 0
             request[UPLOAD_STAGE] = 'receive-body'
             try:
-                async for chunk in request.content.iter_chunked(64 * 1024):
+                iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(iterator.__anext__(), timeout=self.body_read_idle_timeout)
+                    except StopAsyncIteration:
+                        break
                     if not chunk:
                         continue
                     total += len(chunk)
@@ -333,7 +364,7 @@ class AccessService:
                             max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
                             actual_size=total,
                         )
-                    self.note_inbound_goodput()
+                    self.note_tailnet_goodput(request)
                     yield chunk
             except web.HTTPRequestEntityTooLarge:
                 raise
@@ -634,7 +665,7 @@ def public_application(service):
 
     async def record_headers(request, response):
         if 200 <= response.status < 300:
-            service.note_inbound_goodput()
+            service.note_tailnet_goodput(request)
         if attempt := request.get(attempt_key):
             log.info('%.3f %s response %d', time.time(), attempt, response.status)
 

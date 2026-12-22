@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 import Observation
 import Network
@@ -32,6 +33,7 @@ final class EmbeddedTailnet {
     @ObservationIgnored var homeDERPCheckInterval: Duration = .seconds(45)
     @ObservationIgnored var homeDERPMapLoader: (@Sendable () async -> [String: [String]])?
     @ObservationIgnored var homeDERPHostProber: (@Sendable (String, Bool) async -> Bool)?
+    @ObservationIgnored var systemProxyActiveChecker: (@Sendable () -> Bool)?
     @ObservationIgnored var recentInboundGoodputProvider: (@Sendable () async -> Bool)?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let hostname: String
@@ -201,7 +203,17 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var peerWarmupWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var signingOut = false
     @ObservationIgnored private var signedOut = false
-    @ObservationIgnored private var isSuspended = false
+    @ObservationIgnored private var isSuspended = false {
+        didSet {
+            if !isSuspended {
+                suspendEpoch &+= 1
+                suspendResetTask?.cancel()
+                suspendResetTask = nil
+            }
+        }
+    }
+    @ObservationIgnored private var suspendEpoch: UInt64 = 0
+    @ObservationIgnored private var suspendResetTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String?
     @ObservationIgnored private var lastPrimaryInterface: String?
@@ -978,10 +990,10 @@ final class EmbeddedTailnet {
         // Only bypass the OS proxy stack first when the user explicitly chose `.direct` mode.
         // In `.auto` mode, match Go's `resolveAppleProxy` semantics: try the OS proxy/TUN path
         // first (so healthy proxied setups never false-alarm) and fall back to direct public-IP
-        // probing if the proxy path fails (so a flaky local HTTP proxy like Clash does not
-        // falsely break a direct-connected `tsnet` DERP link).
+        // probing only when an OS proxy is actually active (avoiding redundant 5s timeouts when
+        // no proxy exists while preventing a flaky Clash/PAC proxy from triggering false breakDERP).
         let primaryBypassProxy = (settings.mode == .direct)
-        let allowAutoDirectFallback = (settings.mode == .auto)
+        let allowAutoDirectFallback = (settings.mode == .auto) && (systemProxyActiveChecker?() ?? Self.hasActiveSystemProxy())
         let prober = homeDERPHostProber ?? { host, bypassProxy in
             await Self.probeDERPHost(host, bypassProxy: bypassProxy, proxySettings: settings)
         }
@@ -1125,6 +1137,31 @@ final class EmbeddedTailnet {
             }
         }
         return parsed
+    }
+
+    nonisolated static func hasActiveSystemProxy() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            if let value = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return true
+            }
+        }
+        guard let proxyDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return false
+        }
+        let enableKeys = [
+            "HTTPEnable",
+            "HTTPSEnable",
+            "SOCKSEnable",
+            "ProxyAutoConfigEnable",
+            "ProxyAutoDiscoveryEnable"
+        ]
+        for key in enableKeys {
+            if let num = proxyDict[key] as? NSNumber, num.intValue != 0 {
+                return true
+            }
+        }
+        return false
     }
 
     nonisolated private static func probeDERPHost(
@@ -1314,10 +1351,17 @@ final class EmbeddedTailnet {
         resumeAllPeerWarmupWaiters()
         if usesDirectInMemoryStream {
             pendingLaneResets = Set(TailnetLane.allCases)
+            suspendEpoch &+= 1
+            let epoch = suspendEpoch
+            suspendResetTask?.cancel()
+            suspendResetTask = nil
             if let activeNode = node {
                 // Proactively close Go h2c/h1 sockets so the peer sees FIN/RST before iOS freezes
-                // the process instead of holding half-open upload streams until server idle timeout.
-                Task.detached(priority: .userInitiated) {
+                // the process, guarded by `suspendEpoch` + cancellation so a fast resume can never
+                // have its brand-new foreground requests torn down by a late reset.
+                suspendResetTask = Task(priority: .userInitiated) { [weak self, weak activeNode] in
+                    guard let self, let activeNode, !Task.isCancelled,
+                          self.isSuspended, self.suspendEpoch == epoch, self.node === activeNode else { return }
                     await activeNode.resetLane("*")
                 }
             }
@@ -1964,6 +2008,8 @@ final class EmbeddedTailnet {
         readinessPollTask?.cancel(); readinessPollTask = nil; readinessPollID = nil
         resumeAllReadinessWaiters()
         observedTargetPeer = nil
+        suspendEpoch &+= 1
+        suspendResetTask?.cancel(); suspendResetTask = nil
         isSuspended = false
         invalidateCachedSessions(finishTasks: false)
         let pending = startup

@@ -1240,13 +1240,14 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(!cooledDown.shouldWakeBreakDERP && cooledDown.reason == "cooldown")
 
         // 2. Live EmbeddedTailnet integration: Self.Relay="hkg", Health=[].
-        //    (a) .auto mode tries OS proxy (bypass=false) first and falls back to direct (bypass=true) when proxy fails
-        //        (matching Go dialer direct-fallback semantics — zero false brownouts when proxy drops a DERP node!).
+        //    (a) .auto mode with active OS proxy tries proxy (bypass=false) first and falls back to direct (bypass=true)
+        //        when proxy fails (matching Go dialer direct-fallback semantics — zero false brownouts!).
         Probe.configureState("Running", peers: [])
         Probe.setSelfRelay("hkg")
         defer {
             Probe.setSelfRelay(nil)
             directNet.recentInboundGoodputProvider = nil
+            directNet.systemProxyActiveChecker = nil
         }
         directNet.enableHomeDERPMonitor = false
         directNet.homeDERPMapLoader = { ["hkg": ["derp20b.tailscale.com", "derp20c.tailscale.com"]] }
@@ -1258,7 +1259,8 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             var snapshot: [(String, Bool)] { lock.withLock { entries } }
         }
         let recorder = ProbeRecorder()
-        // Proxy rejects derp20c (bypass=false -> false), direct succeeds (bypass=true -> true): must NOT breakDERP!
+        // Proxy active & rejects derp20c (bypass=false -> false), direct succeeds (bypass=true -> true): must NOT breakDERP!
+        directNet.systemProxyActiveChecker = { true }
         directNet.homeDERPHostProber = { host, bypass in
             recorder.record(host, bypass)
             if host == "derp20c.tailscale.com" {
@@ -1275,13 +1277,26 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                      ".auto direct fallback succeeding on derp20c must never trigger false breakDERP; wakes=\(Probe.wakes)")
         let derp20cCalls = recorder.snapshot.filter { $0.0 == "derp20c.tailscale.com" }.map(\.1)
         precondition(derp20cCalls.contains(false) && derp20cCalls.contains(true),
-                     ".auto mode must try proxy (false) then fall back to direct (true) on failure; got \(derp20cCalls)")
+                     ".auto mode with active OS proxy must try proxy (false) then direct (true); got \(derp20cCalls)")
         let derp20bCalls = recorder.snapshot.filter { $0.0 == "derp20b.tailscale.com" }.map(\.1)
         precondition(derp20bCalls.allSatisfy { $0 == false },
                      "Healthy host via proxy must not invoke unnecessary direct fallback; got \(derp20bCalls)")
 
+        //    (a2) .auto mode WITHOUT an active OS proxy must NOT waste a redundant bypass=true probe on failure.
+        recorder.reset()
+        directNet.systemProxyActiveChecker = { false }
+        directNet.homeDERPHostProber = { host, bypass in
+            recorder.record(host, bypass)
+            return host != "derp20c.tailscale.com"
+        }
+        await directNet.checkHomeDERPHealthOnce()
+        let noProxyDerp20cCalls = recorder.snapshot.filter { $0.0 == "derp20c.tailscale.com" }.map(\.1)
+        precondition(noProxyDerp20cCalls == [false],
+                     ".auto mode without active OS proxy must not perform redundant direct fallback; got \(noProxyDerp20cCalls)")
+
         //    (b) True derp20c brownout (both proxy & direct fail): suppressed while active goodput is true,
         //        then triggers wake(breakDERP: true) on 3rd consecutive failure once goodput stops, without thrashing.
+        directNet.systemProxyActiveChecker = { true }
         directNet.homeDERPHostProber = { host, bypass in
             recorder.record(host, bypass)
             return host != "derp20c.tailscale.com"
