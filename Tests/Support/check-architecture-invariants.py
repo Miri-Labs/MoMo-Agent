@@ -3642,6 +3642,91 @@ def _find_unscoped_access_denied_violations(source: str, rel_path: str) -> list[
     return violations
 
 
+def _find_dream_location_timeline_parity_violations(
+    daily_review_src: str,
+    personal_context_src: str,
+    superagent_runtime_src: str,
+) -> list[str]:
+    """Ensure Dream receives domain-free location timelines on parity with health/acoustics,
+    memory curation supports progressive cross-day evidence convergence, and runtime prompts
+    forbid silently substituting generic population priors for unknown personal constraints.
+    """
+    violations: list[str] = []
+
+    try:
+        dr_tree = ast.parse(daily_review_src, filename="daily_review.py")
+    except SyntaxError as exc:
+        return [f"daily_review.py syntax error: {exc}"]
+
+    fn_map = {
+        node.name: node
+        for node in dr_tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    if "_location_timeline_summary" not in fn_map:
+        violations.append("daily_review.py: missing `_location_timeline_summary` helper for Dream visits parity")
+
+    for fn_name in ("enqueue", "prompt"):
+        fn_node = fn_map.get(fn_name)
+        if fn_node is None:
+            violations.append(f"daily_review.py: missing `{fn_name}`")
+            continue
+        calls = {
+            call.func.id
+            for call in ast.walk(fn_node)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+        str_lits = {
+            c.value
+            for c in ast.walk(fn_node)
+            if isinstance(c, ast.Constant) and isinstance(c.value, str)
+        }
+        if "_location_timeline_summary" not in calls or "location_timeline_summary" not in str_lits:
+            violations.append(
+                f"daily_review.py:{fn_name}: must call `_location_timeline_summary` and attach `location_timeline_summary`"
+            )
+
+    try:
+        pc_tree = ast.parse(personal_context_src, filename="personal_context.py")
+    except SyntaxError as exc:
+        return violations + [f"personal_context.py syntax error: {exc}"]
+    pc_instruction = ""
+    for node in pc_tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "INSTRUCTION":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        pc_instruction = node.value.value
+    if "渐进式证据收敛" not in pc_instruction:
+        violations.append(
+            "personal_context.py: INSTRUCTION must declare progressive cross-day evidence convergence (`渐进式证据收敛`)"
+        )
+
+    try:
+        rt_tree = ast.parse(superagent_runtime_src, filename="superagent_runtime.py")
+    except SyntaxError as exc:
+        return violations + [f"superagent_runtime.py syntax error: {exc}"]
+    comm_text = ""
+    for node in rt_tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "MOMO_PROMPT_CONFIG" and isinstance(node.value, ast.Dict):
+                    for k_node, v_node in zip(node.value.keys, node.value.values):
+                        if (
+                            isinstance(k_node, ast.Constant)
+                            and k_node.value == "communication"
+                            and isinstance(v_node, ast.Constant)
+                            and isinstance(v_node.value, str)
+                        ):
+                            comm_text = v_node.value
+    if "不拿大众默认先验代填空白" not in comm_text:
+        violations.append(
+            "superagent_runtime.py: MOMO_PROMPT_CONFIG['communication'] must enforce general anti-population-prior discipline (`不拿大众默认先验代填空白`)"
+        )
+
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -5949,6 +6034,13 @@ def main() -> int:
         remote_store, phone_remote, embedded_tailnet, settings_view, desktop_conn
     ):
         FAILURES.append(f"Chat outbox recovery contract: {violation}")
+
+    # 59. Dream location timeline sensor parity, progressive convergence, and general anti-population-prior discipline
+    personal_ctx_py = read("Apps/MacApp/Context/personal_context.py")
+    for violation in _find_dream_location_timeline_parity_violations(
+        daily_py, personal_ctx_py, sa_rt
+    ):
+        FAILURES.append(f"Dream location timeline & prior discipline: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

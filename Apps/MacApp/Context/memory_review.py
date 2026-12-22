@@ -14,7 +14,7 @@ from personal_context import INSTRUCTION as PERSONAL_CONTEXT
 CHAT_IDLE_SECONDS = 10 * 60
 DREAM_INTERVAL = 24 * 60 * 60
 AUTOMATIC_INTERVAL = DREAM_INTERVAL
-CURATION_POLICY_VERSION = "v13-people-dossier-and-cooccurrence"
+CURATION_POLICY_VERSION = "v14-location-timeline-and-pattern-convergence"
 MAX_BYTES = 32_000
 MAX_PARTS = 48
 RECEIPT = '''最后只返回 JSON：{"memory_review":{"outcome":"updated 或 no_change","reason":"本批保存、合并、清理、目录分层重整或纠正了什么（含记忆、Markdown 活页笔记重组/移动/删除或说话人修正），或为何无需改动"}}。

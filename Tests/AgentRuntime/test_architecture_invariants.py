@@ -1823,6 +1823,40 @@ TOOLS = [
         self.assertEqual(len(v_nested), 1, v_nested)
         self.assertIn("operations.items.properties.action.enum", v_nested[0])
 
+    def test_dream_location_timeline_parity_guard_is_falsifiable(self) -> None:
+        dr_src = (ROOT / "Apps/MacApp/Context/daily_review.py").read_text(encoding="utf-8")
+        pc_src = (ROOT / "Apps/MacApp/Context/personal_context.py").read_text(encoding="utf-8")
+        rt_src = (ROOT / "Apps/MacApp/Runtime/superagent_runtime.py").read_text(encoding="utf-8")
+        self.assertEqual(INV._find_dream_location_timeline_parity_violations(dr_src, pc_src, rt_src), [])
+
+        # Mutation 1: enqueue stops calling _location_timeline_summary
+        bad_enqueue = dr_src.replace(
+            "location_summary = _location_timeline_summary(store, now)",
+            "location_summary = None",
+            1,
+        )
+        v1 = INV._find_dream_location_timeline_parity_violations(bad_enqueue, pc_src, rt_src)
+        self.assertTrue(any("enqueue" in v for v in v1), v1)
+
+        # Mutation 2: prompt stops attaching location_timeline_summary in final_synthesis_context
+        bad_prompt = dr_src.replace(
+            "synth_location = _location_timeline_summary(store, now_ts)",
+            "synth_location = None",
+            1,
+        )
+        v2 = INV._find_dream_location_timeline_parity_violations(bad_prompt, pc_src, rt_src)
+        self.assertTrue(any("prompt" in v for v in v2), v2)
+
+        # Mutation 3: personal_context drops progressive convergence guidance
+        bad_pc = pc_src.replace("渐进式证据收敛", "旧版保守约束")
+        v3 = INV._find_dream_location_timeline_parity_violations(dr_src, bad_pc, rt_src)
+        self.assertTrue(any("personal_context.py" in v for v in v3), v3)
+
+        # Mutation 4: MOMO_PROMPT_CONFIG drops general anti-population-prior discipline
+        bad_rt = rt_src.replace("不拿大众默认先验代填空白", "普通回复规则")
+        v4 = INV._find_dream_location_timeline_parity_violations(dr_src, pc_src, bad_rt)
+        self.assertTrue(any("superagent_runtime.py" in v for v in v4), v4)
+
     def test_architecture_invariant_helpers_are_wired_tested_and_ratcheted(self) -> None:
         """Enforce CODING_STANDARDS.md §6 mechanically: every `_find_*_violations` helper must be
         wired into `main()` and exercised in this test module, and inline raw-substring `check("..." in ...)`
