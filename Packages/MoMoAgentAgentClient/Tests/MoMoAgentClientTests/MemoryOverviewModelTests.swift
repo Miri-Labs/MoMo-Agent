@@ -600,4 +600,54 @@ final class MemoryOverviewModelTests: XCTestCase {
         XCTAssertEqual(projectsCard.chips.first?.fullTitle, "最新版本标题")
         XCTAssertEqual(projectsCard.chips.first?.excerpt, "最新摘要。")
     }
+
+    func testSanitizeExcerptLiftsLeadingDateAndCleansRawMarkdownPaths() {
+        let pathTitles: [String: String] = [
+            "projects/ai-user-research/concept-testing.md": "概念测试重构",
+            "topics/context-aware-meeting-assistant.md": "上下文感知会议助手",
+            "topics/real-time-social-assistant.md": "实时社交辅助产品",
+        ]
+
+        let case1 = MemoryOverviewSnapshot.sanitizeExcerpt(
+            "projects/ai-user-research/concept-testing.md: 概念测试重构已在 Preview 提测；线上旧版已支持全量随机",
+            pathTitles: pathTitles
+        )
+        XCTAssertEqual(case1.text, "概念测试重构已在 Preview 提测；线上旧版已支持全量随机")
+        XCTAssertNil(case1.extractedDateBadge)
+
+        let case2 = MemoryOverviewSnapshot.sanitizeExcerpt(
+            "2026-11-06：外部会议助手体验指出单场纪要不了解个人任务进度，自动待办容易失真。见 topics/context-aware-meeting-assistant.md。",
+            pathTitles: pathTitles
+        )
+        XCTAssertEqual(case2.extractedDateBadge, "11/06")
+        XCTAssertEqual(case2.text, "外部会议助手体验指出单场纪要不了解个人任务进度，自动待办容易失真。见「上下文感知会议助手」。")
+        XCTAssertFalse(case2.text.contains(".md"))
+
+        let case3 = MemoryOverviewSnapshot.sanitizeExcerpt(
+            "实时社交辅助耳机概念（详见 topics/real-time-social-assistant.md）",
+            pathTitles: pathTitles
+        )
+        XCTAssertEqual(case3.text, "实时社交辅助耳机概念（见「实时社交辅助产品」）")
+        XCTAssertFalse(case3.text.contains(".md"))
+
+        let case4 = MemoryOverviewSnapshot.sanitizeExcerpt(
+            "实时社交辅助耳机概念（详见 topics/unindexed-topic.md）",
+            pathTitles: [:]
+        )
+        XCTAssertEqual(case4.text, "实时社交辅助耳机概念")
+        XCTAssertFalse(case4.text.contains(".md"))
+
+        let case5 = MemoryOverviewSnapshot.sanitizeExcerpt(
+            "跟进 [[projects/ai-user-research/concept-testing.md]] 与 [[people/大韵.md|大韵]] 对齐",
+            pathTitles: pathTitles
+        )
+        XCTAssertEqual(case5.text, "跟进 概念测试重构 与 大韵 对齐")
+
+        let case6 = MemoryOverviewSnapshot.sanitizeExcerpt(
+            "重要外部操作仍需授权。落在 `USER.md` 与 [[PROACTIVE_PREFERENCES.md]]。",
+            pathTitles: ["proactive_preferences.md": "主动提醒与晨间简报偏好"]
+        )
+        XCTAssertEqual(case6.text, "重要外部操作仍需授权。落在「用户档案」与 主动提醒与晨间简报偏好。")
+        XCTAssertFalse(case6.text.contains(".md"))
+    }
 }

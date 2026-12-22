@@ -65,6 +65,16 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         }
     }
 
+    public struct SanitizedExcerpt: Equatable, Sendable {
+        public let text: String
+        public let extractedDateBadge: String?
+
+        public init(text: String, extractedDateBadge: String?) {
+            self.text = text
+            self.extractedDateBadge = extractedDateBadge
+        }
+    }
+
     public let categories: [CategoryCard]
 
     public init(categories: [CategoryCard]) {
@@ -229,6 +239,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             let primaryBuckets = sortedBuckets.filter { $0.kind != .journal && $0.kind != .core }
             let chosenBuckets = Array((primaryBuckets.isEmpty ? sortedBuckets : primaryBuckets).prefix(maxOverviewCategories))
 
+            let pathTitles = buildPathTitleMap(from: active)
             categories = chosenBuckets.map { bucket in
                 let bucketItems = bucket.ids.compactMap { analyzedByID[$0] }
                 let hasNonIndex = bucketItems.contains { !$0.isIndexDocument }
@@ -254,12 +265,13 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
                     return lhs.memory.id < rhs.memory.id
                 }
                 let chips = rankedForChips.prefix(max(0, maxChipsPerCategory)).map { item in
-                    CategoryCard.Chip(
+                    let sanitized = sanitizeExcerpt(item.excerpt, pathTitles: pathTitles)
+                    return CategoryCard.Chip(
                         id: item.memory.id,
                         label: item.chipLabel,
                         fullTitle: item.fullTitle,
-                        excerpt: item.excerpt,
-                        dateBadge: item.dateBadge
+                        excerpt: sanitized.text,
+                        dateBadge: item.dateBadge ?? sanitized.extractedDateBadge
                     )
                 }
                 return CategoryCard(
@@ -788,10 +800,210 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         }
         s = s.replacingOccurrences(of: "**", with: "")
             .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "见 「", with: "见「")
+            .replacingOccurrences(of: "详见 「", with: "详见「")
+            .replacingOccurrences(of: "参见 「", with: "参见「")
+        if let regex = cjkSpaceBeforeOpenQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "「")
+        }
+        if let regex = cjkSpaceAfterCloseQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "」")
+        }
         if let regex = multiSpaceRegex {
             s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
         }
         return s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•")))
+    }
+
+    // MARK: - Excerpt Sanitization (Raw `.md` Paths & Leading Date Prefix Lifting)
+
+    private static let leadingExcerptDateRegex = try? NSRegularExpression(
+        pattern: #"^(?:(\d{4})-(\d{2})-(\d{2})|(\d{1,2})/(\d{1,2}))\s*(?:[：:\-—–]|(?=\s))\s*"#
+    )
+    private static let leadingMarkdownPathPrefixRegex = try? NSRegularExpression(
+        pattern: #"^`?(?:[\p{L}\p{N}_.-]+/)+[\p{L}\p{N}_.-]+\.md`?\s*[：:]\s*"#,
+        options: [.caseInsensitive]
+    )
+    private static let parentheticalPathRefRegex = try? NSRegularExpression(
+        pattern: #"[（(]\s*(?:详见|参见|见|参考|来源|see)?\s*`?(?:(?:[\p{L}\p{N}_.-]+/)+[\p{L}\p{N}_.-]+\.md|BRIEFING\.md|MEMORY\.md|USER\.md|PROACTIVE_PREFERENCES\.md|LEARNINGS\.md)`?(?:\s*[、,，]\s*`?(?:(?:[\p{L}\p{N}_.-]+/)+[\p{L}\p{N}_.-]+\.md)`?)*\s*[）)]"#,
+        options: [.caseInsensitive]
+    )
+    private static let inlineMarkdownPathRegex = try? NSRegularExpression(
+        pattern: #"`?((?:[\p{L}\p{N}_.-]+/)+[\p{L}\p{N}_.-]+\.md|BRIEFING\.md|MEMORY\.md|USER\.md|PROACTIVE_PREFERENCES\.md|LEARNINGS\.md)`?"#,
+        options: [.caseInsensitive]
+    )
+    private static let trailingSeeClauseRegex = try? NSRegularExpression(
+        pattern: #"(?:[。；;，,]\s*)?(?:详见|参见|见)\s*$"#
+    )
+    private static let coreNotebookDisplayTitles: [String: String] = [
+        "user.md": "用户档案",
+        "memory.md": "长期记忆",
+        "briefing.md": "今日简报",
+        "learnings.md": "已验证的协作纠偏",
+        "proactive_preferences.md": "主动提醒偏好",
+    ]
+    private static let cjkSpaceBeforeOpenQuoteRegex = try? NSRegularExpression(
+        pattern: #"(?<=[\p{Han}])\s+「"#
+    )
+    private static let cjkSpaceAfterCloseQuoteRegex = try? NSRegularExpression(
+        pattern: #"」\s+(?=[\p{Han}])"#
+    )
+
+    /// Builds a normalized `relativePath -> conciseTitle` lookup table so excerpt cleaning
+    /// can replace raw `.md` references with human-readable note titles off the main thread.
+    public static func buildPathTitleMap(from memories: [ContextMemory]) -> [String: String] {
+        var map: [String: String] = [:]
+        map.reserveCapacity(memories.count)
+        for memory in memories where memory.status != "forgotten" {
+            guard let rawPath = memory.path?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")),
+                  !rawPath.isEmpty else { continue }
+            let key = rawPath.lowercased()
+            let lines = stripLeadingFrontmatter(memory.text.components(separatedBy: .newlines))
+            var heading: String?
+            for rawLine in lines {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty else { continue }
+                if line.hasPrefix("# ") {
+                    heading = cleanText(String(line.dropFirst(2)))
+                    break
+                }
+            }
+            if let heading, !heading.isEmpty {
+                let kind = rootFolderSegment(for: memory).map(categoryKind(forRootSegment:))
+                map[key] = conciseChipLabel(from: heading, categoryKind: kind)
+            }
+        }
+        return map
+    }
+
+    /// Cleans list-row and chip excerpts by lifting leading `YYYY-MM-DD：` prefixes into a
+    /// compact trailing date badge (`MM/dd`) and replacing or removing raw `.md` path leaks.
+    public static func sanitizeExcerpt(
+        _ raw: String,
+        pathTitles: [String: String] = [:]
+    ) -> SanitizedExcerpt {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else {
+            return SanitizedExcerpt(text: "", extractedDateBadge: nil)
+        }
+
+        // 1. Resolve `[[path|alias]]` wikilinks using pathTitles when no explicit alias is present.
+        if let regex = wikiLinkRegex {
+            let ns = s as NSString
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() where match.numberOfRanges > 1 {
+                let inner = ns.substring(with: match.range(at: 1))
+                let parts = inner.components(separatedBy: "|")
+                let display: String
+                if parts.count > 1, !parts.last!.trimmingCharacters(in: .whitespaces).isEmpty {
+                    display = parts.last!.trimmingCharacters(in: .whitespaces)
+                } else {
+                    let target = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                    let normalized = target.lowercased().hasSuffix(".md") ? target.lowercased() : "\(target.lowercased()).md"
+                    display = pathTitles[normalized]
+                        ?? coreNotebookDisplayTitles[normalized]
+                        ?? target.components(separatedBy: "/").last?.replacingOccurrences(of: ".md", with: "")
+                        ?? inner
+                }
+                if let range = Range(match.range, in: s) {
+                    s.replaceSubrange(range, with: display)
+                }
+            }
+        }
+
+        // 2. Lift a leading `YYYY-MM-DD：` / `MM/DD：` prefix into the trailing date badge.
+        var extractedDate: String?
+        if let regex = leadingExcerptDateRegex,
+           let match = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           let fullRange = Range(match.range, in: s) {
+            let remainder = String(s[fullRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !remainder.isEmpty {
+                if let mRange = Range(match.range(at: 2), in: s),
+                   let dRange = Range(match.range(at: 3), in: s) {
+                    extractedDate = "\(s[mRange])/\(s[dRange])"
+                } else if let mRange = Range(match.range(at: 4), in: s),
+                          let dRange = Range(match.range(at: 5), in: s) {
+                    extractedDate = "\(s[mRange])/\(s[dRange])"
+                }
+                s = remainder
+            }
+        }
+
+        // 3. Strip leading raw `folder/file.md:` prefix when substantive prose follows.
+        if let regex = leadingMarkdownPathPrefixRegex,
+           let match = regex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           let fullRange = Range(match.range, in: s) {
+            let remainder = String(s[fullRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if remainder.count >= 4 {
+                s = remainder
+            }
+        }
+
+        // 4. Clean parenthetical path references like `（详见 topics/real-time-social-assistant.md）`.
+        if let regex = parentheticalPathRefRegex {
+            let ns = s as NSString
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                guard let range = Range(match.range, in: s) else { continue }
+                let segment = String(s[range])
+                var resolvedTitles: [String] = []
+                if let pathRx = inlineMarkdownPathRegex {
+                    for pm in pathRx.matches(in: segment, range: NSRange(segment.startIndex..., in: segment)) {
+                        if let pr = Range(pm.range(at: 1), in: segment) {
+                            let key = String(segment[pr]).trimmingCharacters(in: CharacterSet(charactersIn: "/ ")).lowercased()
+                            if let title = pathTitles[key] ?? coreNotebookDisplayTitles[key], !title.isEmpty, !resolvedTitles.contains(title) {
+                                resolvedTitles.append(title)
+                            }
+                        }
+                    }
+                }
+                let replacement = resolvedTitles.isEmpty ? "" : "（见「\(resolvedTitles.joined(separator: "、"))」）"
+                s.replaceSubrange(range, with: replacement)
+            }
+        }
+
+        // 5. Replace any remaining bare or backticked `.md` paths with note titles (or clean humanized stem).
+        if let regex = inlineMarkdownPathRegex {
+            let ns = s as NSString
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() where match.numberOfRanges > 1 {
+                guard let fullRange = Range(match.range, in: s),
+                      let pathRange = Range(match.range(at: 1), in: s) else { continue }
+                let rawRef = String(s[pathRange]).trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                let key = rawRef.lowercased()
+                let replacement: String
+                if let title = pathTitles[key] ?? coreNotebookDisplayTitles[key], !title.isEmpty {
+                    replacement = "「\(title)」"
+                } else if let humanized = humanizedPath(rawRef) {
+                    replacement = humanized
+                } else {
+                    replacement = ""
+                }
+                s.replaceSubrange(fullRange, with: replacement)
+            }
+        }
+
+        // Clean dangling "见 " or double spaces after path removal.
+        if let regex = trailingSeeClauseRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        s = s.replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "见 「", with: "见「")
+            .replacingOccurrences(of: "详见 「", with: "详见「")
+            .replacingOccurrences(of: "参见 「", with: "参见「")
+        if let regex = cjkSpaceBeforeOpenQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "「")
+        }
+        if let regex = cjkSpaceAfterCloseQuoteRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "」")
+        }
+        if let regex = multiSpaceRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+        }
+        s = s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•")))
+
+        return SanitizedExcerpt(text: s, extractedDateBadge: extractedDate)
     }
 }
 
