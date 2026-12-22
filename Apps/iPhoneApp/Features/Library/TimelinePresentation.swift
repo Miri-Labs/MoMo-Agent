@@ -159,12 +159,14 @@ enum TimelineDate {
 enum TimelineSpineEntry: Identifiable {
     case window(TimelineWindow)
     case sunset(timeLabel: String, timestamp: Date)
+    case workout(id: String, timeLabel: String, timestamp: Date, symbolName: String, title: String, durationMinutes: Int)
     case exercise(minutes: Int, workoutCount: Int)
 
     var id: String {
         switch self {
         case .window(let w): return "window:\(w.id.key)"
         case .sunset(_, let date): return "sunset:\(Int(date.timeIntervalSince1970))"
+        case .workout(let id, _, _, _, _, _): return id
         case .exercise(let minutes, _): return "exercise:\(minutes)"
         }
     }
@@ -224,39 +226,71 @@ enum TimelinePresentation {
         return names.joined(separator: "、")
     }
 
-    /// Merges chronological transcript windows with the day's sunset anchor (positioned at its true time)
-    /// and all-day exercise summary (placed cleanly at the bottom).
+    /// Merges chronological transcript windows with timed workouts and the day's sunset anchor
+    /// (each positioned at its real wall-clock timestamp). Falls back to an all-day exercise row at
+    /// the bottom only when the day has Exercise ring minutes without explicit HKWorkout entries.
     static func spineEntries(
         windows: [TimelineWindow],
         dayContext: TimelineDayContext?,
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
-        var entries: [TimelineSpineEntry] = []
-        var sunsetInserted = false
+        let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
+        let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
         let sunsetDate = dayContext?.sun?.sunset
-        let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
-            ?? sunsetDate.map { fallbackTimeZone.secondsFromGMT(for: $0) }
-            ?? fallbackTimeZone.secondsFromGMT()
+        let showSunset = sunsetDate != nil && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
 
-        for window in windows {
-            if !sunsetInserted, let sunset = sunsetDate, sunset <= window.id.start {
-                entries.append(.sunset(
+        var timed: [(timestamp: TimeInterval, priority: Int, order: Int, entry: TimelineSpineEntry)] = []
+        timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))
+
+        if showSunset, let sunset = sunsetDate {
+            let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
+                ?? fallbackTimeZone.secondsFromGMT(for: sunset)
+            timed.append((
+                timestamp: sunset.timeIntervalSince1970,
+                priority: 0,
+                order: 0,
+                entry: .sunset(
                     timeLabel: TimelineDate.time(sunset, offset: sunsetOffset),
                     timestamp: sunset
-                ))
-                sunsetInserted = true
-            }
-            entries.append(.window(window))
-        }
-
-        if !sunsetInserted, let sunset = sunsetDate, (!windows.isEmpty || (dayContext?.exercise?.totalMinutes ?? 0) > 0 || dayContext?.weather != nil) {
-            entries.append(.sunset(
-                timeLabel: TimelineDate.time(sunset, offset: sunsetOffset),
-                timestamp: sunset
+                )
             ))
         }
 
-        if let exercise = dayContext?.exercise, exercise.totalMinutes > 0 {
+        for (idx, workout) in workouts.enumerated() {
+            let offset = workout.timezoneOffsetSeconds
+                ?? fallbackTimeZone.secondsFromGMT(for: workout.startAt)
+            timed.append((
+                timestamp: workout.startAt.timeIntervalSince1970,
+                priority: 1,
+                order: idx,
+                entry: .workout(
+                    id: "workout:\(Int(workout.startAt.timeIntervalSince1970)):\(idx)",
+                    timeLabel: TimelineDate.time(workout.startAt, offset: offset),
+                    timestamp: workout.startAt,
+                    symbolName: workout.symbolName,
+                    title: workout.displayTitle,
+                    durationMinutes: workout.durationMinutes
+                )
+            ))
+        }
+
+        for (idx, window) in windows.enumerated() {
+            timed.append((
+                timestamp: window.id.start.timeIntervalSince1970,
+                priority: 2,
+                order: idx,
+                entry: .window(window)
+            ))
+        }
+
+        timed.sort { lhs, rhs in
+            if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.order < rhs.order
+        }
+
+        var entries = timed.map(\.entry)
+        if let exercise = dayContext?.exercise, exercise.workouts.isEmpty, exercise.totalMinutes > 0 {
             entries.append(.exercise(minutes: exercise.totalMinutes, workoutCount: exercise.workoutCount))
         }
 

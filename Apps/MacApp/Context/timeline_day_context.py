@@ -7,6 +7,7 @@ import uuid
 
 MAX_SYNC_ITEMS = 60
 MAX_RETAINED_DAYS = 400
+MAX_WORKOUTS_PER_DAY = 20
 SUN_SOURCES = frozenset({'weatherkit', 'local_noaa'})
 DAY_KEY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
@@ -97,11 +98,44 @@ def _validate_item(raw):
         if not isinstance(exercise_raw, dict):
             raise ValueError('Invalid exercise')
         total_minutes = _int_in_range(exercise_raw.get('total_minutes'), 0, 1440, 'total_minutes')
-        workout_count = _int_in_range(exercise_raw.get('workout_count', 0), 0, 200, 'workout_count')
-        if total_minutes > 0:
+        workouts_raw = exercise_raw.get('workouts', [])
+        if not isinstance(workouts_raw, list) or len(workouts_raw) > MAX_WORKOUTS_PER_DAY:
+            raise ValueError('Invalid exercise workouts')
+        workouts = []
+        for w_raw in workouts_raw:
+            if not isinstance(w_raw, dict):
+                raise ValueError('Invalid workout item')
+            start_at = _finite_number(w_raw.get('start_at'), 'workout start_at')
+            if not 0 < start_at < 253402300800:
+                raise ValueError('Out-of-range workout start_at')
+            duration_minutes = _int_in_range(w_raw.get('duration_minutes'), 1, 1440, 'workout duration_minutes')
+            activity_type = w_raw.get('activity_type')
+            if not isinstance(activity_type, str):
+                raise ValueError('Invalid workout activity_type')
+            activity_type = activity_type.strip()
+            if not 1 <= len(activity_type) <= 64:
+                raise ValueError('Invalid workout activity_type')
+            w_tz = None
+            if w_raw.get('timezone_offset_seconds') is not None:
+                w_tz = _int_in_range(
+                    w_raw['timezone_offset_seconds'],
+                    -64800,
+                    64800,
+                    'workout timezone_offset_seconds',
+                )
+            workouts.append({
+                'start_at': start_at,
+                'duration_minutes': duration_minutes,
+                'activity_type': activity_type,
+                'timezone_offset_seconds': w_tz,
+            })
+        workouts.sort(key=lambda item: (item['start_at'], item['activity_type'], item['duration_minutes']))
+        workout_count = _int_in_range(exercise_raw.get('workout_count', len(workouts)), 0, 200, 'workout_count')
+        if total_minutes > 0 or workouts:
             exercise = {
                 'total_minutes': total_minutes,
                 'workout_count': workout_count,
+                'workouts': workouts,
             }
 
     return {
@@ -173,7 +207,10 @@ def read_timeline_day_contexts(store, limit=90):
     items = []
     for row in rows:
         try:
-            items.append(json.loads(row['payload']))
+            doc = json.loads(row['payload'])
         except (TypeError, ValueError):
             continue
+        if isinstance(doc, dict) and isinstance(doc.get('exercise'), dict):
+            doc['exercise'].setdefault('workouts', [])
+        items.append(doc)
     return {'items': items}

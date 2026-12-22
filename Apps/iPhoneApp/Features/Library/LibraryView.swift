@@ -981,6 +981,18 @@ private struct TimelineDayPage: View {
                             canvasColor: MoMoPalette.canvas,
                             accessibilityID: "timeline.ambient.sunset"
                         )
+                    case .workout(_, let timeLabel, _, let symbolName, let title, let durationMinutes):
+                        TimelineAmbientSpineRow(
+                            timeLabel: timeLabel,
+                            symbolName: symbolName,
+                            symbolColor: TimelineAccentColors.green,
+                            title: title,
+                            trailingLabel: TimelineDate.compactMinutes(durationMinutes),
+                            connected: connected,
+                            continuesFromPrevious: continues,
+                            canvasColor: MoMoPalette.canvas,
+                            accessibilityID: "timeline.ambient.workout"
+                        )
                     case .exercise(let minutes, _):
                         TimelineAmbientSpineRow(
                             timeLabel: String(localized: "全天"),

@@ -132,8 +132,10 @@ final class TimelineDayContextStore {
         let now = Date()
         let existing = contexts[key]
 
-        // Finalized historical days already carry verified weather; only re-check exercise if Health was enabled later.
-        let needsLateHealthBackfill = healthEnabled && existing?.exercise == nil && lastExerciseReadAt[key] == nil
+        // Finalized historical days already carry verified weather; only re-check exercise if Health was enabled later
+        // or a cached day recorded workouts before timed workout entries were populated.
+        let missingTimedWorkouts = existing?.exercise.map { $0.workoutCount > 0 && $0.workouts.isEmpty } ?? false
+        let needsLateHealthBackfill = healthEnabled && (existing?.exercise == nil || missingTimedWorkouts) && lastExerciseReadAt[key] == nil
         if !forceRefresh, !isToday, let existing, existing.isFinalized, !needsLateHealthBackfill {
             return
         }
@@ -162,7 +164,7 @@ final class TimelineDayContextStore {
             guard healthEnabled else { return false }
             if forceRefresh { return true }
             if !isToday {
-                if existing?.exercise != nil { return false }
+                if existing?.exercise != nil && !missingTimedWorkouts { return false }
                 if let last = lastExerciseReadAt[key], now.timeIntervalSince(last) < Self.historicalRetryCooldown {
                     return false
                 }
@@ -522,16 +524,30 @@ final class TimelineDayContextStore {
         let dayStart = today.date(calendar: calendar)
         let sunset = calendar.date(bySettingHour: 17, minute: 1, second: 0, of: dayStart)
         let sunrise = calendar.date(bySettingHour: 6, minute: 48, second: 0, of: dayStart)
+        let workoutStart = calendar.date(bySettingHour: 18, minute: 30, second: 0, of: dayStart) ?? dayStart
+        let sunOffset = calendar.timeZone.secondsFromGMT(for: sunset ?? dayStart)
+        let workoutOffset = calendar.timeZone.secondsFromGMT(for: workoutStart)
         contexts[key] = TimelineDayContext(
             dayKey: key,
             weather: DayWeatherSummary(symbolName: "cloud.snow", conditionCode: "snow", highCelsius: 5, lowCelsius: 1),
             sun: DaySunSummary(
                 sunrise: sunrise,
                 sunset: sunset,
-                timezoneOffsetSeconds: calendar.timeZone.secondsFromGMT(for: dayStart),
+                timezoneOffsetSeconds: sunOffset,
                 source: "local_noaa"
             ),
-            exercise: DayExerciseSummary(totalMinutes: 15, workoutCount: 1),
+            exercise: DayExerciseSummary(
+                totalMinutes: 40,
+                workoutCount: 1,
+                workouts: [
+                    DayWorkoutItem(
+                        startAt: workoutStart,
+                        durationMinutes: 40,
+                        activityType: "running",
+                        timezoneOffsetSeconds: workoutOffset
+                    )
+                ]
+            ),
             updatedAt: Date(),
             isFinalized: false
         )

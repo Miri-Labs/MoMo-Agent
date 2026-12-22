@@ -92,6 +92,13 @@ final class TimelineDayContextTests: XCTestCase {
         let updated = Date(timeIntervalSince1970: 1_797_931_200)
         let sunrise = Date(timeIntervalSince1970: 1_797_893_280)
         let sunset = Date(timeIntervalSince1970: 1_797_929_760)
+        let workoutStart = Date(timeIntervalSince1970: 1_797_935_400)
+        let running = DayWorkoutItem(
+            startAt: workoutStart,
+            durationMinutes: 40,
+            activityType: "running",
+            timezoneOffsetSeconds: 28_800
+        )
         let original = TimelineDayContext(
             dayKey: "2026-12-20",
             weather: DayWeatherSummary(
@@ -107,8 +114,9 @@ final class TimelineDayContextTests: XCTestCase {
                 source: "weatherkit"
             ),
             exercise: DayExerciseSummary(
-                totalMinutes: 15,
-                workoutCount: 1
+                totalMinutes: 45,
+                workoutCount: 1,
+                workouts: [running]
             ),
             updatedAt: updated,
             isFinalized: true
@@ -122,12 +130,55 @@ final class TimelineDayContextTests: XCTestCase {
         let jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(jsonObject["day_key"] as? String, "2026-12-20")
         XCTAssertEqual(jsonObject["is_finalized"] as? Bool, true)
+        let exerciseJSON = try XCTUnwrap(jsonObject["exercise"] as? [String: Any])
+        let workoutsJSON = try XCTUnwrap(exerciseJSON["workouts"] as? [[String: Any]])
+        XCTAssertEqual(workoutsJSON.count, 1)
+        XCTAssertEqual(workoutsJSON[0]["activity_type"] as? String, "running")
+        XCTAssertEqual(workoutsJSON[0]["duration_minutes"] as? Int, 40)
+        XCTAssertEqual(workoutsJSON[0]["timezone_offset_seconds"] as? Int, 28_800)
 
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         decoder.dateDecodingStrategy = .secondsSince1970
         let decoded = try decoder.decode(TimelineDayContext.self, from: data)
         XCTAssertEqual(decoded, original)
+
+        // Workout-only day (even with totalMinutes == 0) is not empty.
+        let workoutOnly = TimelineDayContext(
+            dayKey: "2026-12-21",
+            exercise: DayExerciseSummary(totalMinutes: 0, workoutCount: 1, workouts: [running]),
+            updatedAt: updated,
+            isFinalized: false
+        )
+        XCTAssertFalse(workoutOnly.isEmpty)
+
+        // Decoding JSON without `workouts` defaults safely to [] in both snake_case wire and camelCase disk cache.
+        let snakeWithoutWorkouts = Data(#"{"total_minutes":15,"workout_count":1}"#.utf8)
+        let decodedSnake = try decoder.decode(DayExerciseSummary.self, from: snakeWithoutWorkouts)
+        XCTAssertEqual(decodedSnake, DayExerciseSummary(totalMinutes: 15, workoutCount: 1, workouts: []))
+
+        let camelDecoder = JSONDecoder()
+        camelDecoder.dateDecodingStrategy = .secondsSince1970
+        let camelWithoutWorkouts = Data(#"{"totalMinutes":20,"workoutCount":0}"#.utf8)
+        let decodedCamel = try camelDecoder.decode(DayExerciseSummary.self, from: camelWithoutWorkouts)
+        XCTAssertEqual(decodedCamel, DayExerciseSummary(totalMinutes: 20, workoutCount: 0, workouts: []))
+
+        // Deterministic tie-breaker when two workouts share an identical timestamp.
+        let wA = DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "cycling")
+        let wB = DayWorkoutItem(startAt: workoutStart, durationMinutes: 20, activityType: "running")
+        XCTAssertTrue(DayWorkoutItem.chronologicalOrder(wA, wB))
+        XCTAssertFalse(DayWorkoutItem.chronologicalOrder(wB, wA))
+
+        // Activity symbol mapping covers explicit workout types and safe fallback.
+        XCTAssertEqual(running.symbolName, "figure.run")
+        XCTAssertEqual(DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "traditional_strength_training").symbolName, "figure.strengthtraining.traditional")
+        XCTAssertEqual(DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "functional_strength_training").symbolName, "figure.strengthtraining.functional")
+        XCTAssertEqual(DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "swimming").symbolName, "figure.pool.swim")
+        XCTAssertEqual(DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "cycling").symbolName, "figure.outdoor.cycle")
+        XCTAssertEqual(DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "yoga").symbolName, "figure.yoga")
+        XCTAssertEqual(DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "badminton").symbolName, "figure.badminton")
+        XCTAssertEqual(DayWorkoutItem(startAt: workoutStart, durationMinutes: 30, activityType: "other").symbolName, "figure.run")
+        XCTAssertFalse(running.displayTitle.isEmpty)
 
         XCTAssertEqual(original.weather?.accentTone, .sky)
         XCTAssertEqual(

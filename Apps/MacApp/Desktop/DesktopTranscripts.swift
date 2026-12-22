@@ -444,32 +444,8 @@ struct DesktopSources: View {
             ))
         }
         let windows = isSearching || expanded ? currentVisible : daytime
-        entries.reserveCapacity(entries.count + windows.count + 2)
 
-        let sunsetDate = isSearching ? nil : dayContext?.sun?.sunset
-        let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
-            ?? sunsetDate.map { calendar.timeZone.secondsFromGMT(for: $0) }
-            ?? calendar.timeZone.secondsFromGMT()
-        var sunsetInserted = false
-
-        func formatClock(_ date: Date, offset: Int) -> String {
-            var fmt = Date.FormatStyle().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
-            fmt.timeZone = TimeZone(secondsFromGMT: offset) ?? calendar.timeZone
-            return date.formatted(fmt)
-        }
-
-        for item in windows {
-            if !sunsetInserted, let sunset = sunsetDate, let rec = item.recordedAt, sunset.timeIntervalSince1970 <= rec {
-                entries.append(.ambient(
-                    id: "ambient|sunset|\(Int(sunset.timeIntervalSince1970))",
-                    timeLabel: formatClock(sunset, offset: sunsetOffset),
-                    symbolName: "sunset.fill",
-                    tone: .amber,
-                    title: String(localized: "日落"),
-                    trailingLabel: ""
-                ))
-                sunsetInserted = true
-            }
+        func makeWindowEntry(_ item: DesktopTranscriptWindow) -> MacTranscriptListEntry {
             let headline: String
             let bodyText: String
             if let title = item.summaryTitle, !title.isEmpty {
@@ -484,38 +460,108 @@ struct DesktopSources: View {
                 headline = split.headline
                 bodyText = split.excerpt
             }
-            entries.append(.window(
+            return .window(
                 item: item,
                 timeLabel: isSearching ? item.datedTimeLabel : item.startTimeLabel,
                 headline: headline,
                 excerpt: bodyText,
                 isSelected: activeWindowID == item.id,
                 durationLabel: isSearching ? "" : item.durationLabel
+            )
+        }
+
+        if isSearching {
+            entries.reserveCapacity(entries.count + windows.count)
+            for item in windows {
+                entries.append(makeWindowEntry(item))
+            }
+            return entries
+        }
+
+        func formatClock(_ date: Date, offset: Int) -> String {
+            var fmt = Date.FormatStyle().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
+            fmt.timeZone = TimeZone(secondsFromGMT: offset) ?? calendar.timeZone
+            return date.formatted(fmt)
+        }
+
+        func formatCompactMinutes(_ mins: Int) -> String {
+            guard mins > 0 else { return "" }
+            return mins < 60 ? "\(mins)m" : (mins % 60 == 0 ? "\(mins / 60)h" : String(format: "%dh%02dm", mins / 60, mins % 60))
+        }
+
+        let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
+        let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
+        let sunsetDate = dayContext?.sun?.sunset
+        let showSunset = sunsetDate != nil && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+
+        var timed: [(timestamp: Double, priority: Int, order: Int, entry: MacTranscriptListEntry)] = []
+        timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))
+
+        if showSunset, let sunset = sunsetDate {
+            let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
+                ?? calendar.timeZone.secondsFromGMT(for: sunset)
+            timed.append((
+                timestamp: sunset.timeIntervalSince1970,
+                priority: 0,
+                order: 0,
+                entry: .ambient(
+                    id: "ambient|sunset|\(Int(sunset.timeIntervalSince1970))",
+                    timeLabel: formatClock(sunset, offset: sunsetOffset),
+                    symbolName: "sunset.fill",
+                    tone: .amber,
+                    title: String(localized: "日落"),
+                    trailingLabel: ""
+                )
             ))
         }
 
-        if !sunsetInserted, let sunset = sunsetDate, !isSearching,
-           (!windows.isEmpty || (dayContext?.exercise?.totalMinutes ?? 0) > 0 || dayContext?.weather != nil) {
-            entries.append(.ambient(
-                id: "ambient|sunset|\(Int(sunset.timeIntervalSince1970))",
-                timeLabel: formatClock(sunset, offset: sunsetOffset),
-                symbolName: "sunset.fill",
-                tone: .amber,
-                title: String(localized: "日落"),
-                trailingLabel: ""
+        for (idx, workout) in workouts.enumerated() {
+            let workoutOffset = workout.timezoneOffsetSeconds
+                ?? calendar.timeZone.secondsFromGMT(for: workout.startAt)
+            timed.append((
+                timestamp: workout.startAt.timeIntervalSince1970,
+                priority: 1,
+                order: idx,
+                entry: .ambient(
+                    id: "ambient|workout|\(Int(workout.startAt.timeIntervalSince1970))|\(idx)",
+                    timeLabel: formatClock(workout.startAt, offset: workoutOffset),
+                    symbolName: workout.symbolName,
+                    tone: .green,
+                    title: workout.displayTitle,
+                    trailingLabel: formatCompactMinutes(workout.durationMinutes)
+                )
             ))
         }
 
-        if !isSearching, let exercise = dayContext?.exercise, exercise.totalMinutes > 0 {
+        for (idx, item) in windows.enumerated() {
+            timed.append((
+                timestamp: item.recordedAt ?? 0,
+                priority: 2,
+                order: idx,
+                entry: makeWindowEntry(item)
+            ))
+        }
+
+        timed.sort { lhs, rhs in
+            if lhs.timestamp != rhs.timestamp { return lhs.timestamp < rhs.timestamp }
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.order < rhs.order
+        }
+
+        entries.reserveCapacity(entries.count + timed.count + 1)
+        for item in timed {
+            entries.append(item.entry)
+        }
+
+        if let exercise = dayContext?.exercise, exercise.workouts.isEmpty, exercise.totalMinutes > 0 {
             let mins = exercise.totalMinutes
-            let label = mins < 60 ? "\(mins)m" : (mins % 60 == 0 ? "\(mins / 60)h" : String(format: "%dh%02dm", mins / 60, mins % 60))
             entries.append(.ambient(
                 id: "ambient|exercise|\(mins)",
                 timeLabel: String(localized: "全天"),
                 symbolName: "figure.run",
                 tone: .green,
                 title: String(localized: "锻炼"),
-                trailingLabel: label
+                trailingLabel: formatCompactMinutes(mins)
             ))
         }
 
@@ -748,86 +794,91 @@ struct DesktopSources: View {
                     }
                 }
             } else if currentVisible.isEmpty || (!hasDaytime && !expanded && query.isEmpty) {
-                VStack(spacing: 14) {
-                    if let first = entries.first, case let .earlyHeader(count, rangeText, isExp) = first {
-                        Button {
-                            expandedDays[selectedDayKey] = !isExp
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: isExp ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("凌晨记录 · \(count) 段")
-                                Spacer()
-                                Text(rangeText).monospacedDigit()
+                GeometryReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            if let first = entries.first, case let .earlyHeader(count, rangeText, isExp) = first {
+                                Button {
+                                    expandedDays[selectedDayKey] = !isExp
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isExp ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                        Text("凌晨记录 · \(count) 段")
+                                        Spacer()
+                                        Text(rangeText).monospacedDigit()
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(MoMoPalette.muted)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 36)
+                                    .momoElevatedCard(cornerRadius: 10, shadowStrength: 0.35)
+                                }
+                                .buttonStyle(.plain)
+                                .frame(maxWidth: 680)
+                                .padding(.horizontal, 24)
+                                .padding(.top, 16)
                             }
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(MoMoPalette.muted)
-                            .padding(.horizontal, 14)
-                            .frame(height: 36)
-                            .momoElevatedCard(cornerRadius: 10, shadowStrength: 0.35)
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: 680)
-                        .padding(.horizontal, 24)
-                        .padding(.top, 16)
-                    }
 
-                    if query.isEmpty {
-                        let ambientOnly = entries.compactMap { entry -> (id: String, timeLabel: String, symbolName: String, tone: MacTranscriptAmbientTone, title: String, trailingLabel: String)? in
-                            guard case let .ambient(id, timeLabel, symbolName, tone, title, trailingLabel) = entry else { return nil }
-                            return (id, timeLabel, symbolName, tone, title, trailingLabel)
-                        }
-                        if !ambientOnly.isEmpty {
-                            VStack(alignment: .leading, spacing: 0) {
-                                ForEach(Array(ambientOnly.enumerated()), id: \.element.id) { idx, item in
-                                    TimelineAmbientSpineRow(
-                                        timeLabel: item.timeLabel,
-                                        symbolName: item.symbolName,
-                                        symbolColor: item.tone == .amber ? TimelineAccentColors.amber : TimelineAccentColors.green,
-                                        title: item.title,
-                                        trailingLabel: item.trailingLabel.isEmpty ? nil : item.trailingLabel,
-                                        connected: idx < ambientOnly.count - 1,
-                                        continuesFromPrevious: idx > 0,
-                                        canvasColor: MoMoPalette.canvas,
-                                        accessibilityID: "desktop.\(item.id)"
-                                    )
+                            if query.isEmpty {
+                                let ambientOnly = entries.compactMap { entry -> (id: String, timeLabel: String, symbolName: String, tone: MacTranscriptAmbientTone, title: String, trailingLabel: String)? in
+                                    guard case let .ambient(id, timeLabel, symbolName, tone, title, trailingLabel) = entry else { return nil }
+                                    return (id, timeLabel, symbolName, tone, title, trailingLabel)
+                                }
+                                if !ambientOnly.isEmpty {
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        ForEach(Array(ambientOnly.enumerated()), id: \.element.id) { idx, item in
+                                            TimelineAmbientSpineRow(
+                                                timeLabel: item.timeLabel,
+                                                symbolName: item.symbolName,
+                                                symbolColor: item.tone == .amber ? TimelineAccentColors.amber : TimelineAccentColors.green,
+                                                title: item.title,
+                                                trailingLabel: item.trailingLabel.isEmpty ? nil : item.trailingLabel,
+                                                connected: idx < ambientOnly.count - 1,
+                                                continuesFromPrevious: idx > 0,
+                                                canvasColor: MoMoPalette.canvas,
+                                                accessibilityID: "desktop.\(item.id)"
+                                            )
+                                        }
+                                    }
+                                    .padding(.horizontal, 28)
+                                    .frame(maxWidth: 720, alignment: .leading)
                                 }
                             }
-                            .padding(.horizontal, 28)
-                            .frame(maxWidth: 720, alignment: .leading)
-                        }
-                    }
 
-                    Spacer(minLength: 24)
-                    if model.contextLoading && currentVisible.isEmpty {
-                        ProgressView("正在读取记录")
-                    } else {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 26, weight: .light))
-                            .foregroundStyle(MoMoPalette.tertiaryInk)
-                        Text(query.isEmpty
-                             ? (!early.isEmpty ? "当天 \(TranscriptReadingBoundary.label(for: model.dayStartHour)) 后暂无记录" : "这一天还没有转录")
-                             : "没有匹配的转录")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(MoMoPalette.ink)
-                        Text(query.isEmpty ? "手机与手腕同步的录音片段会按时间线陈列在这里。" : "试试换个关键词搜索摘要与片段。")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(MoMoPalette.muted)
-                        if query.isEmpty, snapshot.latestRecordedAt != nil,
-                           snapshot.ordered.last?.logicalDayKey != selectedDayKey {
-                            Button("跳转到最近有记录的一天") {
-                                if let key = snapshot.ordered.last?.logicalDayKey { selectSourceDay(key) }
+                            Spacer(minLength: 24)
+                            if model.contextLoading && currentVisible.isEmpty {
+                                ProgressView("正在读取记录")
+                            } else {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 26, weight: .light))
+                                    .foregroundStyle(MoMoPalette.tertiaryInk)
+                                Text(query.isEmpty
+                                     ? (!early.isEmpty ? "当天 \(TranscriptReadingBoundary.label(for: model.dayStartHour)) 后暂无记录" : "这一天还没有转录")
+                                     : "没有匹配的转录")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(MoMoPalette.ink)
+                                Text(query.isEmpty ? "手机与手腕同步的录音片段会按时间线陈列在这里。" : "试试换个关键词搜索摘要与片段。")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(MoMoPalette.muted)
+                                if query.isEmpty, snapshot.latestRecordedAt != nil,
+                                   snapshot.ordered.last?.logicalDayKey != selectedDayKey {
+                                    Button("跳转到最近有记录的一天") {
+                                        if let key = snapshot.ordered.last?.logicalDayKey { selectSourceDay(key) }
+                                    }
+                                    .buttonStyle(MoMoPressableButtonStyle(scale: 0.97))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(MoMoPalette.ink)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 32)
+                                    .momoElevatedCard(cornerRadius: 999, shadowStrength: 0.55)
+                                    .padding(.top, 4)
+                                }
                             }
-                            .buttonStyle(MoMoPressableButtonStyle(scale: 0.97))
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(MoMoPalette.ink)
-                            .padding(.horizontal, 14)
-                            .frame(height: 32)
-                            .momoElevatedCard(cornerRadius: 999, shadowStrength: 0.55)
-                            .padding(.top, 4)
+                            Spacer(minLength: 48)
                         }
+                        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                     }
-                    Spacer(minLength: 48)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
