@@ -77,22 +77,54 @@ _REL_CUES: tuple[tuple[str, str], ...] = (
     ("财务", "财务对接"),
     ("发票", "财务对接"),
     ("行政", "行政合规"),
+    ("法务", "法务合规"),
+    ("合规", "合规协作"),
     ("专利", "合规专利"),
     ("妻子", "家庭同住"),
     ("丈夫", "家庭同住"),
     ("配偶", "家庭同住"),
+    ("伴侣", "家庭同住"),
     ("家庭", "家庭日常"),
+    ("家人", "家庭日常"),
+    ("同行", "结伴同行"),
+    ("旅行", "结伴出行"),
     ("两只猫", "家里猫咪"),
     ("宠物", "家里宠物"),
     ("联调", "工程联调"),
     ("架构", "架构工程"),
-    ("工程", "工程协作"),
+    ("前端", "前端研发"),
+    ("后端", "后端研发"),
+    ("数据", "数据协作"),
+    ("算法", "算法研发"),
     ("模型", "模型研发"),
+    ("工程", "工程协作"),
+    ("设计", "设计协作"),
+    ("产品", "产品共创"),
+    ("需求", "需求对齐"),
+    ("增长", "增长运营"),
+    ("销售", "商务销售"),
+    ("市场", "市场推广"),
+    ("运营", "运营协同"),
+    ("调研", "专题调研"),
+    ("访谈", "访谈共创"),
+    ("评审", "方案评审"),
+    ("规划", "规划对齐"),
     ("发布", "发布协作"),
     ("反馈", "一线反馈"),
     ("适配", "技术适配"),
     ("交付", "交付协作"),
 )
+
+_EXPLICIT_REL_AFTER_LINK_RE = re.compile(
+    r"\[\[([^\]|]+?)(?:\|[^\]]+)?\]\]\s*[（(]([^）)\n]{2,12})[）)]"
+)
+_FRONTMATTER_RE = re.compile(r"^\ufeff?---\s*\n(.*?)\n[ \t]*---(?:\s*\n|$)", re.DOTALL)
+_STATUS_LINE_RE = re.compile(r"^(?:[-*]\s*)?(?:\*\*)?(?:当前)?状态(?:\*\*)?\s*[：:]\s*(.+)$")
+_GENERIC_ENTITY_STOPWORDS = frozenset({
+    "项目", "人物", "生活", "专题", "笔记", "待办", "今日", "本周", "总览", "进展",
+    "方案", "问题", "评审", "总结", "计划", "优化", "改进", "测试", "发布", "协作",
+    "日常", "会议", "沟通", "记录", "分析", "调研", "架构", "设计", "工程", "模型",
+})
 
 # Section-heading hints ONLY match explicit `## ` headings (never loose body mentions like "MoMo 帮你记下").
 _SECTION_HEADING_HINTS: tuple[tuple[str, str], ...] = (
@@ -103,9 +135,19 @@ _MEM_CACHE_LOCK = threading.Lock()
 _MEM_GRAPH_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
 
 
-def _clean_markdown_inline(text: str) -> str:
+def _clean_markdown_inline(text: str, path_labels: dict[str, str] | None = None) -> str:
     s = str(text or "")
-    s = _WIKILINK_RE.sub(lambda m: (m.group(2) or Path(m.group(1)).stem).strip(), s)
+
+    def _replace_wiki(m: re.Match[str]) -> str:
+        if m.group(2) and m.group(2).strip():
+            return m.group(2).strip()
+        raw = m.group(1).strip().lstrip("/")
+        norm = raw if raw.endswith(".md") else f"{raw}.md"
+        if path_labels and norm in path_labels:
+            return path_labels[norm]
+        return Path(raw).stem.strip()
+
+    s = _WIKILINK_RE.sub(_replace_wiki, s)
     s = _MD_LINK_RE.sub(lambda m: m.group(1).strip() if not m.group(2).startswith("momoagent://") else "", s)
     s = _BACKTICK_PATH_RE.sub("", s)
     s = s.replace("**", "").replace("__", "")
@@ -115,10 +157,68 @@ def _clean_markdown_inline(text: str) -> str:
     return s
 
 
-def _smart_short_label(raw: str, max_units: float = 7.5) -> str:
-    """Shorten mixed CJK/ASCII titles cleanly without slicing mid-word."""
+def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Parse lightweight top-level YAML frontmatter key/value pairs without external deps."""
+    raw = (text or "").lstrip("\ufeff \t\r\n")
+    m = _FRONTMATTER_RE.match(raw)
+    if not m:
+        return {}, text or ""
+    meta: dict[str, str] = {}
+    for line in m.group(1).splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or ":" not in s:
+            continue
+        k, v = s.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip().strip("\"'").strip()
+        if key and val:
+            meta[key] = val
+    return meta, raw[m.end():]
+
+
+def _normalize_lifecycle_status(raw: str) -> str | None:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    if any(k in s for k in ("archived", "deprecated", "已归档", "归档", "已离职", "离职", "历史状态", "已放弃", "取消")):
+        return "archived"
+    if any(k in s for k in ("done", "completed", "finished", "closed", "已完成", "已完结", "已结束", "结案", "已上线收尾", "已收官")):
+        return "done"
+    if any(k in s for k in ("waiting", "blocked", "paused", "on_hold", "on-hold", "hold", "等待", "待反馈", "待确认", "阻塞", "卡点", "暂停", "搁置")):
+        return "waiting"
+    if any(k in s for k in ("active", "in_progress", "in-progress", "ongoing", "进行中", "推进中", "活跃", "跟进中")):
+        return "active"
+    return None
+
+
+def _extract_lifecycle_status(frontmatter: dict[str, str], body: str, h1: str) -> str:
+    fm_status = _normalize_lifecycle_status(frontmatter.get("status", ""))
+    if fm_status:
+        return fm_status
+    for ln in body.splitlines()[:14]:
+        m = _STATUS_LINE_RE.match(ln.strip())
+        if m:
+            parsed = _normalize_lifecycle_status(m.group(1))
+            if parsed:
+                return parsed
+    h1_status = _normalize_lifecycle_status(h1)
+    if h1_status in ("done", "archived", "waiting"):
+        return h1_status
+    return "active"
+
+
+def _smart_short_label(raw: str, max_units: float = 7.5, explicit_short: str = "") -> str:
+    """Domain-agnostic short label compressor for mixed CJK/ASCII titles."""
+    def _width(t: str) -> float:
+        return sum(1.0 if ord(c) > 127 else 0.55 for c in t)
+
+    if explicit_short and explicit_short.strip():
+        cand = explicit_short.strip()
+        if _width(cand) <= max_units + 0.5:
+            return cand
+        raw = cand
+
     s = re.sub(r"[（(][^）)]+[）)]", "", raw).strip() or raw.strip()
-    # Trim verbose common prefixes when a clear secondary token exists.
     for sep in (" · ", "｜", " | ", " — ", "：", ": "):
         if sep in s:
             head = s.split(sep, 1)[0].strip()
@@ -126,13 +226,34 @@ def _smart_short_label(raw: str, max_units: float = 7.5) -> str:
                 s = head
                 break
 
-    # Apply compact aliases before width check so verbose core titles stay balanced on orbit pills.
-    compact = re.sub(r"^MoMo\s*个人智能体.*$", "MoMo 智能体", s)
-    compact = re.sub(r"^AI\s*访谈与用研平台.*$", "AI 访谈平台", compact)
-    compact = re.sub(r"^20\d{2}\s*春节返乡行程.*$", "春节返乡", compact)
+    # Generic leading year prefix removal when a meaningful title follows (e.g. "2026 春节返乡行程").
+    year_stripped = re.sub(r"^20\d{2}\s*年?\s*", "", s).strip()
+    if len(year_stripped) >= 4:
+        s = year_stripped
 
-    def _width(t: str) -> float:
-        return sum(1.0 if ord(c) > 127 else 0.55 for c in t)
+    compact = s
+    if _width(compact) > max_units:
+        # Generic CJK/ASCII compound compression without hardcoding any vault-specific project names:
+        # 1) "<Prefix><A>与<B><Platform/System Suffix>" (e.g. "AI访谈与用研平台" -> "AI 访谈平台")
+        m_pair = re.match(
+            r"^([A-Za-z0-9.+-]*)\s*([\u4e00-\u9fff]{2,4})(?:与|及|和)[\u4e00-\u9fff]{2}(平台|系统|引擎|工具|框架|中心|服务|工作台)$",
+            compact,
+        )
+        if m_pair:
+            prefix = (m_pair.group(1).strip() + " ") if m_pair.group(1).strip() else ""
+            cand = f"{prefix}{m_pair.group(2)}{m_pair.group(3)}"
+            if _width(cand) <= max_units:
+                compact = cand
+        # 2) "<Brand> 个人/专属 <Noun> 与 <Secondary...>" (e.g. "MoMo个人智能体与主动上下文" -> "MoMo 智能体")
+        if _width(compact) > max_units:
+            m_brand = re.match(
+                r"^([A-Za-z0-9.+-]+)\s*(?:个人|专属|本地)?([\u4e00-\u9fff]{2,4})(?:与|及|和).+$",
+                compact,
+            )
+            if m_brand:
+                cand = f"{m_brand.group(1)} {m_brand.group(2)}"
+                if _width(cand) <= max_units:
+                    compact = cand
 
     if _width(compact) <= max_units:
         return compact
@@ -225,12 +346,34 @@ def _extract_latest_inline_date(text: str, today: dt.date) -> str | None:
     return best
 
 
+def _extract_explicit_link_rels(text: str, valid_paths: set[str]) -> dict[str, str]:
+    """Extract concise explicit relation annotations written right after wikilinks, e.g. `[[path]]（外聘专家）`."""
+    rels: dict[str, str] = {}
+    for m in _EXPLICIT_REL_AFTER_LINK_RE.finditer(text or ""):
+        target = m.group(1).strip().lstrip("/")
+        if not target.endswith(".md"):
+            target += ".md"
+        if target not in valid_paths:
+            continue
+        tag = m.group(2).strip(" ·—-：:、,，")
+        # Accept concise 2-6 CJK/mixed semantic relation labels; reject dates, URLs, or raw aliases.
+        if not tag or len(tag) < 2 or len(tag) > 6:
+            continue
+        if re.search(r"20\d{2}|^\d{1,2}[/-]\d{1,2}$|https?://|录音|说话人|用户\d+|^[A-Za-z0-9_.-]+$", tag):
+            continue
+        if target not in rels:
+            rels[target] = tag
+    return rels
+
+
 def _extract_person_meta(text: str, stem: str) -> dict[str, Any]:
-    lines = text.splitlines()
-    h1 = next((ln.lstrip("#").strip() for ln in lines if ln.strip().startswith("#")), stem)
+    fm, body = _parse_frontmatter(text)
+    lines = body.splitlines()
+    h1 = next((ln.strip().lstrip("#").strip() for ln in lines if ln.strip().startswith("#")), stem)
     parts = re.split(r"\s*[·｜|]\s*", h1, maxsplit=1)
     name_part = parts[0].strip()
     role_tag = parts[1].strip() if len(parts) > 1 else ""
+    status = _extract_lifecycle_status(fm, body, h1)
 
     aliases: set[str] = {stem}
     m_paren = re.search(r"[（(]([^）)]+)[）)]", name_part)
@@ -265,7 +408,9 @@ def _extract_person_meta(text: str, stem: str) -> dict[str, Any]:
         if ln.strip() and not ln.strip().startswith("#")
     ]
     summary = " ".join(summary_lines)[:180] or role_tag or display_name
-    short_label = display_name.split()[0] if (len(display_name) > 6 and " " in display_name) else display_name
+    short_label = fm.get("short_title") or (
+        display_name.split()[0] if (len(display_name) > 6 and " " in display_name) else display_name
+    )
 
     mono = short_label[0] if short_label else "?"
     if len(display_name) == 2 and display_name.startswith(("大", "小", "老", "阿")):
@@ -282,6 +427,7 @@ def _extract_person_meta(text: str, stem: str) -> dict[str, Any]:
         "mono": mono,
         "full_title": h1,
         "role_tag": role_tag,
+        "status": status,
         "aliases": sorted(aliases),
         "summary": summary,
         "is_family": is_family,
@@ -290,18 +436,20 @@ def _extract_person_meta(text: str, stem: str) -> dict[str, Any]:
 
 
 def _extract_non_person_meta(path: str, text: str) -> dict[str, Any]:
-    lines = text.splitlines()
+    fm, body = _parse_frontmatter(text)
+    lines = body.splitlines()
     stem = Path(path).stem
-    h1 = next((ln.lstrip("#").strip() for ln in lines if ln.strip().startswith("#")), stem)
+    h1 = next((ln.strip().lstrip("#").strip() for ln in lines if ln.strip().startswith("#")), stem)
     parts = re.split(r"\s*[·：:|｜]\s*", h1, maxsplit=1)
     short_raw = parts[0].strip()
     subtitle = parts[1].strip() if len(parts) > 1 else ""
-    short_clean = _smart_short_label(short_raw, max_units=8.5)
+    short_clean = _smart_short_label(short_raw, max_units=7.5, explicit_short=fm.get("short_title", ""))
+    status = _extract_lifecycle_status(fm, body, h1)
 
     summary = ""
     for ln in lines[1:]:
         s = ln.strip()
-        if not s or s.startswith(("#", "|", "---")):
+        if not s or s.startswith(("#", "|", "---")) or _STATUS_LINE_RE.match(s):
             continue
         cleaned = _clean_markdown_inline(re.sub(r"^[-*]\s+", "", s))
         cleaned = re.sub(r"^20\d{2}-\d{2}-\d{2}\s*[：:]\s*", "", cleaned)
@@ -316,6 +464,7 @@ def _extract_non_person_meta(path: str, text: str) -> dict[str, Any]:
         "short_label": short_clean,
         "full_title": h1,
         "role_tag": subtitle[:40],
+        "status": status,
         "summary": summary,
     }
 
@@ -359,7 +508,7 @@ def _compute_vault_watermark(mem_dir: Path) -> tuple[str, list[tuple[str, Path, 
     return h.hexdigest()[:20], entries
 
 
-def _read_sqlite_watermark(con: sqlite3.Connection, tables: set[str]) -> str:
+def _read_sqlite_watermark(con: sqlite3.Connection, tables: set[str], data_dir: Path | None = None) -> str:
     parts: list[str] = []
     if "sources" in tables:
         row = con.execute("SELECT COUNT(*), COALESCE(MAX(updated), 0) FROM sources WHERE deleted=0").fetchone()
@@ -375,7 +524,163 @@ def _read_sqlite_watermark(con: sqlite3.Connection, tables: set[str]) -> str:
             "SELECT COUNT(*), COALESCE(MAX(occurred_at), 0) FROM connector_items WHERE connector='feishu'"
         ).fetchone()
         parts.append(f"c:{row[0]}:{int(row[1])}")
+    if "phone_source_snapshots" in tables:
+        row = con.execute(
+            "SELECT COUNT(*), COALESCE(MAX(synced_at), 0) FROM phone_source_snapshots WHERE kind IN ('calendar','reminders')"
+        ).fetchone()
+        parts.append(f"ps:{row[0]}:{int(row[1])}")
+    if data_dir is not None:
+        todo_db = data_dir / "runtime" / "interest_reading.sqlite"
+        if todo_db.is_file():
+            try:
+                st = todo_db.stat()
+                parts.append(f"td:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                pass
+        conv_db = data_dir / "runtime" / "conversation.sqlite"
+        if conv_db.is_file():
+            try:
+                st = conv_db.stat()
+                # 5-minute bucket keeps chat responsiveness fast without rebuilding on every single turn.
+                parts.append(f"cv:{int(st.st_mtime // 300)}")
+            except OSError:
+                pass
     return "|".join(parts) or "nosql"
+
+
+def _extract_live_signals(
+    data_dir: Path,
+    today: dt.date,
+    now_ts: float,
+    con: sqlite3.Connection | None,
+    tables: set[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Read-only extraction of real-time open todos, upcoming 48h calendar/reminders, and 24h chat topics."""
+    out: dict[str, list[dict[str, Any]]] = {
+        "todos": [],
+        "events": [],
+        "reminders": [],
+        "chats": [],
+    }
+    yesterday_s = (today - dt.timedelta(days=1)).isoformat()
+
+    # 1. Open Today Todos (runtime/interest_reading.sqlite)
+    todo_db = data_dir / "runtime" / "interest_reading.sqlite"
+    if todo_db.is_file():
+        try:
+            with closing(sqlite3.connect(f"file:{todo_db}?mode=ro", uri=True, timeout=1.0)) as tcon:
+                tcon.row_factory = sqlite3.Row
+                if tcon.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='today_todos'").fetchone():
+                    for r in tcon.execute(
+                        """
+                        SELECT day, title, detail, due
+                        FROM today_todos
+                        WHERE completed = 0 AND dismissed = 0 AND day >= ?
+                        ORDER BY day DESC, sort_order ASC
+                        LIMIT 40
+                        """,
+                        (yesterday_s,),
+                    ):
+                        title = str(r["title"] or "").strip()
+                        detail = str(r["detail"] or "").strip()
+                        if title:
+                            out["todos"].append({
+                                "day": str(r["day"] or today.isoformat()),
+                                "title": title,
+                                "text": f"{title} {detail}".strip(),
+                                "due": str(r["due"] or "").strip(),
+                            })
+        except Exception:
+            pass
+
+    # 2. Upcoming 48h Calendar Events & Open Reminders (context.sqlite -> phone_source_snapshots)
+    if con is not None and "phone_source_snapshots" in tables:
+        try:
+            rows = con.execute(
+                """
+                SELECT kind, payload
+                FROM phone_source_snapshots
+                WHERE kind IN ('calendar', 'reminders')
+                ORDER BY synced_at DESC
+                """
+            ).fetchall()
+            cal_seen = False
+            rem_seen = False
+            horizon_48h = now_ts + 48 * 3600.0
+            horizon_rem = now_ts + 72 * 3600.0
+            for row in rows:
+                kind = str(row["kind"] or "")
+                try:
+                    doc = json.loads(row["payload"] or "{}")
+                except Exception:
+                    continue
+                if doc.get("state") != "enabled":
+                    continue
+                records = doc.get("records") or []
+                if kind == "calendar" and not cal_seen:
+                    cal_seen = True
+                    for ev in records:
+                        try:
+                            s_ts = float(ev.get("start") or 0.0)
+                            e_ts = float(ev.get("end") or s_ts)
+                        except (TypeError, ValueError):
+                            continue
+                        if e_ts >= now_ts - 3600.0 and s_ts <= horizon_48h:
+                            title = str(ev.get("title") or "").strip()
+                            if title:
+                                start_lbl = dt.datetime.fromtimestamp(s_ts).strftime("%m/%d %H:%M")
+                                out["events"].append({
+                                    "title": title,
+                                    "text": f"{title} {ev.get('location') or ''} {ev.get('notes') or ''}".strip(),
+                                    "start_label": start_lbl,
+                                })
+                elif kind == "reminders" and not rem_seen:
+                    rem_seen = True
+                    for rem in records:
+                        if rem.get("completed") or rem.get("is_completed"):
+                            continue
+                        due_ts = rem.get("due") or rem.get("due_at")
+                        if isinstance(due_ts, (int, float)) and due_ts > horizon_rem:
+                            continue
+                        title = str(rem.get("title") or "").strip()
+                        if title:
+                            out["reminders"].append({
+                                "title": title,
+                                "text": f"{title} {rem.get('notes') or ''}".strip(),
+                            })
+                        if len(out["reminders"]) >= 25:
+                            break
+        except Exception:
+            pass
+
+    # 3. Recent 24h User Chat Messages (runtime/conversation.sqlite)
+    conv_db = data_dir / "runtime" / "conversation.sqlite"
+    if conv_db.is_file():
+        try:
+            with closing(sqlite3.connect(f"file:{conv_db}?mode=ro", uri=True, timeout=1.0)) as ccon:
+                ccon.row_factory = sqlite3.Row
+                if ccon.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
+                    cutoff_24h = now_ts - 24 * 3600.0
+                    for r in ccon.execute(
+                        """
+                        SELECT content, created_at
+                        FROM messages
+                        WHERE role = 'user' AND created_at >= ?
+                        ORDER BY seq DESC
+                        LIMIT 30
+                        """,
+                        (cutoff_24h,),
+                    ):
+                        content = str(r["content"] or "").strip()
+                        if len(content) >= 6:
+                            out["chats"].append({
+                                "title": _trim_summary_clause(content.splitlines()[0], 60),
+                                "text": content[:400],
+                            })
+        except Exception:
+            pass
+
+    return out
 
 
 def _extract_behavioral_signals(
@@ -638,6 +943,7 @@ def _build_graph_uncached(
     entries: list[tuple[str, Path, float]],
     watermark: str,
     today: dt.date,
+    now_ts: float,
     con: sqlite3.Connection | None,
     tables: set[str],
 ) -> dict[str, Any]:
@@ -701,6 +1007,7 @@ def _build_graph_uncached(
             "display_name": meta["display_name"],
             "mono": meta.get("mono"),
             "role_tag": meta["role_tag"],
+            "status": meta.get("status", "active"),
             "summary": meta["summary"],
             "is_family": meta.get("is_family", False),
             "aliases": meta.get("aliases", []),
@@ -708,6 +1015,7 @@ def _build_graph_uncached(
             "direct_7d": 0.0,
             "direct_30d": 0.0,
             "direct_all": 0.0,
+            "live": {"todos": 0, "events": 0, "reminders": 0, "chats": 0},
             "recent_bullets": [],
             "behavioral": {},
             "_sections": meta.get("sections", {}),
@@ -830,18 +1138,22 @@ def _build_graph_uncached(
                 rel_hint="子线项目",
                 rel_priority=3,
                 ev_date=nd["last_evidence_date"],
+                ev_snippet=f"「{nd['label']}」隶属于「{nodes[parent]['label']}」主线",
             )
 
     # Signal B: Structured `people/*.md` sections (`## 当前交集` & `## 常一起出现`)
+    node_ids_set = set(nodes.keys())
+    path_labels = {nid: nd["label"] for nid, nd in nodes.items()}
     for pid, nd in nodes.items():
         if nd["kind"] != "person":
             continue
         secs = nd["_sections"]
         for ln in secs.get("当前交集", []):
-            refs = _extract_path_refs(ln, set(nodes.keys()))
+            refs = _extract_path_refs(ln, node_ids_set)
             if not refs:
                 continue
-            cleaned = _clean_markdown_inline(ln)
+            explicit_rels = _extract_explicit_link_rels(ln, node_ids_set)
+            cleaned = _clean_markdown_inline(ln, path_labels=path_labels)
             d_inline = _extract_latest_inline_date(ln, today) or nd["last_evidence_date"]
             age = _parse_date_to_days(d_inline, today)
             w7 = 4.6 if (age is not None and age <= 7) else 2.2
@@ -849,8 +1161,15 @@ def _build_graph_uncached(
             for target in refs:
                 if target == pid:
                     continue
-                target_kind = nodes[target]["kind"]
+                tnd = nodes[target]
+                target_kind = tnd["kind"]
+                explicit_tag = explicit_rels.get(target)
                 if target_kind == "person":
+                    rel_lbl = (
+                        explicit_tag
+                        or _infer_rel_label(cleaned, "")
+                        or ("家庭日常" if (nd["is_family"] and tnd["is_family"]) else _infer_rel_label(tnd["role_tag"], "项目协同"))
+                    )
                     add_edge(
                         pid,
                         target,
@@ -858,17 +1177,27 @@ def _build_graph_uncached(
                         w_30d=2.2,
                         w_7d=1.8 if (age is not None and age <= 7) else 0.8,
                         signal="person_overlap_peer",
-                        rel_hint="家庭日常" if (nd["is_family"] and nodes[target]["is_family"]) else "项目协同",
-                        rel_priority=3,
+                        rel_hint=rel_lbl,
+                        rel_priority=0 if explicit_tag else 3,
                         ev_date=d_inline,
-                        ev_snippet=cleaned[:90],
+                        ev_snippet=_trim_summary_clause(cleaned, 90),
                     )
                 else:
-                    # Prefer the person's role_tag + specific clause text; for life nodes default to 日常相关.
+                    # Strong identity/family role cues (e.g. 外聘专家 / 家庭同住) take precedence over topic words,
+                    # otherwise prefer the specific bullet clause so generic role_tags don't flatten every project.
                     default_lbl = "家庭同住" if (target_kind == "life" and nd["is_family"]) else (
                         "日常相关" if target_kind == "life" else "当前交集"
                     )
-                    rel_lbl = _infer_rel_label(nd["role_tag"], "") or _infer_rel_label(cleaned, default_lbl)
+                    strong_role = ""
+                    if any(k in nd["role_tag"] for k in ("外聘", "妻子", "丈夫", "配偶", "伴侣")):
+                        strong_role = _infer_rel_label(nd["role_tag"], "")
+                    rel_lbl = (
+                        explicit_tag
+                        or strong_role
+                        or _infer_rel_label(cleaned, "")
+                        or _infer_rel_label(nd["role_tag"], "")
+                        or _infer_rel_label(tnd["role_tag"], default_lbl)
+                    )
                     add_edge(
                         pid,
                         target,
@@ -877,24 +1206,31 @@ def _build_graph_uncached(
                         w_7d=w7,
                         signal="person_overlap",
                         rel_hint=rel_lbl,
-                        rel_priority=1,
+                        rel_priority=0 if explicit_tag else 1,
                         ev_date=d_inline,
-                        ev_snippet=cleaned[:90],
+                        ev_snippet=_trim_summary_clause(cleaned, 90),
                     )
 
         co_text = "\n".join(secs.get("常一起出现", []))
         if co_text.strip():
             for clause in re.split(r"[。；;\n，,]+", co_text):
-                refs = [r for r in _extract_path_refs(clause, set(nodes.keys())) if r != pid]
+                refs = [r for r in _extract_path_refs(clause, node_ids_set) if r != pid]
                 if not refs:
                     continue
-                cleaned = _clean_markdown_inline(clause)
+                explicit_rels = _extract_explicit_link_rels(clause, node_ids_set)
+                cleaned = _clean_markdown_inline(clause, path_labels=path_labels)
                 for target in refs:
-                    tk = nodes[target]["kind"]
+                    tnd = nodes[target]
+                    tk = tnd["kind"]
+                    explicit_tag = explicit_rels.get(target)
                     fallback = "日常相关" if tk == "life" else (
-                        "家庭日常" if (nd["is_family"] and nodes[target].get("is_family")) else "常一起协作"
+                        "家庭日常" if (nd["is_family"] and tnd.get("is_family")) else "常一起协作"
                     )
-                    rel_lbl = _infer_rel_label(cleaned, fallback)
+                    rel_lbl = (
+                        explicit_tag
+                        or _infer_rel_label(cleaned, "")
+                        or _infer_rel_label(tnd["role_tag"], fallback)
+                    )
                     add_edge(
                         pid,
                         target,
@@ -903,15 +1239,16 @@ def _build_graph_uncached(
                         w_7d=2.0,
                         signal="person_co_section",
                         rel_hint=rel_lbl,
-                        rel_priority=2,
+                        rel_priority=0 if explicit_tag else 2,
                         ev_date=nd["last_evidence_date"],
-                        ev_snippet=cleaned[:90],
+                        ev_snippet=_trim_summary_clause(cleaned, 90),
                     )
 
     # Signal C: Explicit body cross-references across entity notes
     for nid, nd in nodes.items():
         _, txt, _ = all_md[nid]
-        refs = _extract_path_refs(txt, set(nodes.keys()))
+        refs = _extract_path_refs(txt, node_ids_set)
+        explicit_rels = _extract_explicit_link_rels(txt, node_ids_set)
         age = _parse_date_to_days(nd["last_evidence_date"], today)
         w7 = 2.0 if (age is not None and age <= 7) else 0.5
         w30 = 2.2 if (age is not None and age <= 30) else 0.8
@@ -919,6 +1256,7 @@ def _build_graph_uncached(
             if target == nid:
                 continue
             tnd = nodes[target]
+            explicit_tag = explicit_rels.get(target)
             k_pair = {nd["kind"], tnd["kind"]}
             if "life" in k_pair:
                 fallback = "日常相关"
@@ -927,7 +1265,6 @@ def _build_graph_uncached(
                 fallback = "深度关联"
                 cue_src = nd["role_tag"] + " " + tnd["role_tag"]
             elif "person" in k_pair:
-                # Prefer the person's own role_tag rather than generic project body keywords!
                 person_nd = nd if nd["kind"] == "person" else tnd
                 fallback = "关联协作者"
                 cue_src = person_nd["role_tag"]
@@ -941,9 +1278,10 @@ def _build_graph_uncached(
                 w_30d=w30,
                 w_7d=w7,
                 signal="explicit_ref",
-                rel_hint=_infer_rel_label(cue_src, fallback),
-                rel_priority=5,
+                rel_hint=explicit_tag or _infer_rel_label(cue_src, fallback),
+                rel_priority=0 if explicit_tag else 4,
                 ev_date=nd["last_evidence_date"],
+                ev_snippet=f"「{nd['label']}」笔记关联了「{tnd['label']}」",
             )
 
     # Signal D: Dated journal & meeting-brief bullet-level hyperedges
@@ -1018,12 +1356,12 @@ def _build_graph_uncached(
                 raw_first = re.sub(r"^[-*\s]+", "", blk_s.splitlines()[0])
                 m_bold = re.match(r"^\*\*([^*]{2,55})\*\*[：:]\s*(.*)$", raw_first)
                 if m_bold:
-                    headline = _clean_markdown_inline(m_bold.group(1))
-                    body_tail = _clean_markdown_inline(m_bold.group(2))
+                    headline = _clean_markdown_inline(m_bold.group(1), path_labels=path_labels)
+                    body_tail = _clean_markdown_inline(m_bold.group(2), path_labels=path_labels)
                     raw_bullet = f"{headline}：{body_tail}" if body_tail else headline
                     bullet_summary = _trim_summary_clause(raw_bullet, 72)
                 else:
-                    bullet_summary = _trim_summary_clause(_clean_markdown_inline(raw_first), 72)
+                    bullet_summary = _trim_summary_clause(_clean_markdown_inline(raw_first, path_labels=path_labels), 72)
                 ev_label = f"[{date_str[5:]}] {bullet_summary}"
 
                 for eid in ents:
@@ -1069,6 +1407,11 @@ def _build_graph_uncached(
         w7_raw = behav["peer_co_7d"].get((na, nb), 0)
         kinds = behav["peer_co_kind"].get((na, nb), set())
         lbl = "同场录音" if "voice" in kinds else "飞书同群"
+        ev_snip = (
+            f"近7天同场录音共现 {w7_raw} 次"
+            if ("voice" in kinds and w7_raw > 0)
+            else ("近30天同场录音共现" if "voice" in kinds else f"近30天飞书小群共现 {w} 次")
+        )
         add_edge(
             pa,
             pb,
@@ -1077,8 +1420,151 @@ def _build_graph_uncached(
             w_7d=min(3.0, 0.75 * w7_raw),
             signal="behavioral_co",
             rel_hint=lbl,
-            rel_priority=3,
+            rel_priority=5,
+            ev_snippet=ev_snip,
         )
+
+    # Build lightweight entity match index for Signal F (live signals) & runtime 1-hop ego recall
+    given_name_counts: Counter[str] = Counter()
+    for nid, nd in nodes.items():
+        if nd["kind"] == "person":
+            dn = str(nd["display_name"] or "").strip()
+            if len(dn) == 3 and all("\u4e00" <= ch <= "\u9fff" for ch in dn):
+                given_name_counts[dn[1:]] += 1
+
+    entity_match_terms: dict[str, list[str]] = {}
+    non_person_term_pairs: list[tuple[str, str]] = []
+    for nid, nd in nodes.items():
+        terms: list[str] = []
+        if nd["kind"] == "person":
+            for al in nd["aliases"]:
+                a = str(al or "").strip()
+                if len(a) >= 2 and not _ANON_FEISHU_ID_RE.match(a) and a not in terms:
+                    terms.append(a)
+            dn = str(nd["display_name"] or "").strip()
+            # Unique 2-char Chinese given names (e.g. "鹏坤" -> "覃鹏坤") enable natural chat matching without collisions.
+            if (
+                len(dn) == 3
+                and all("\u4e00" <= ch <= "\u9fff" for ch in dn)
+                and given_name_counts[dn[1:]] == 1
+                and dn[1:] not in _GENERIC_ENTITY_STOPWORDS
+                and dn[1:] not in terms
+            ):
+                terms.append(dn[1:])
+                person_alias_pairs.append((dn[1:], nid))
+        else:
+            for cand in (nd["label"].rstrip("…"), nd["display_name"]):
+                c = re.sub(r"[（(][^）)]+[）)]", "", str(cand or "")).strip()
+                if len(c) >= 3 and c not in _GENERIC_ENTITY_STOPWORDS and c not in terms:
+                    terms.append(c)
+                    non_person_term_pairs.append((c, nid))
+            # Also allow compact distinctive stem token for brand/project headings (e.g. "欧莱雅 POC", "Deep Interview v2")
+            head_tok = re.split(r"[·：:|｜、,，/]", nd["display_name"], maxsplit=1)[0].strip()
+            if len(head_tok) >= 3 and head_tok not in _GENERIC_ENTITY_STOPWORDS and head_tok not in terms:
+                terms.append(head_tok)
+                non_person_term_pairs.append((head_tok, nid))
+        if terms:
+            entity_match_terms[nid] = terms
+    non_person_term_pairs.sort(key=lambda x: -len(x[0]))
+
+    def match_all_entities_in_text(text: str) -> set[str]:
+        matched = match_people_in_text(text)
+        low = text.lower()
+        for term, eid in non_person_term_pairs:
+            t_low = term.lower()
+            if term.isascii():
+                if len(term) >= 4 and re.search(rf"\b{re.escape(t_low)}\b", low):
+                    matched.add(eid)
+            elif t_low in low:
+                matched.add(eid)
+        return matched
+
+    # Signal F: Real-time "Now + Next 48h" live signals (open today todos, 48h calendar/reminders, 24h user chats)
+    live_sig = _extract_live_signals(data_dir, today, now_ts, con, tables)
+    today_iso = today.isoformat()
+
+    def _apply_live_items(
+        items: list[dict[str, Any]],
+        *,
+        live_key: str,
+        boost_7d: float,
+        boost_cap: float,
+        rel_default: str,
+        prefix_fn,
+        touch_date: bool,
+    ) -> None:
+        per_node_boost: Counter[str] = Counter()
+        for item in items:
+            ents = match_all_entities_in_text(item["text"])
+            if not ents:
+                continue
+            snippet = prefix_fn(item)
+            for eid in ents:
+                nd = nodes[eid]
+                nd["live"][live_key] += 1
+                if per_node_boost[eid] < boost_cap:
+                    delta = min(boost_7d, boost_cap - per_node_boost[eid])
+                    nd["direct_7d"] += delta
+                    nd["direct_30d"] += delta
+                    nd["direct_all"] += delta * 0.5
+                    per_node_boost[eid] += delta
+                if touch_date and today_iso > nd["last_evidence_date"]:
+                    nd["last_evidence_date"] = today_iso
+                if live_key in ("todos", "events") and len(nd["recent_bullets"]) < 4:
+                    nd["recent_bullets"].append((today_iso, snippet))
+            ent_list = sorted(ents)
+            if 2 <= len(ent_list) <= 5 and live_key in ("todos", "events", "reminders"):
+                for i in range(len(ent_list)):
+                    for j in range(i + 1, len(ent_list)):
+                        add_edge(
+                            ent_list[i],
+                            ent_list[j],
+                            w_all=1.2,
+                            w_30d=1.6,
+                            w_7d=2.2,
+                            signal=f"live_{live_key}",
+                            rel_hint=_infer_rel_label(item["text"], rel_default),
+                            rel_priority=3,
+                            ev_date=today_iso,
+                            ev_snippet=snippet,
+                        )
+
+    _apply_live_items(
+        live_sig["todos"],
+        live_key="todos",
+        boost_7d=2.6,
+        boost_cap=6.0,
+        rel_default="今日待办",
+        prefix_fn=lambda it: f"[今日待办] {_trim_summary_clause(it['title'], 60)}",
+        touch_date=True,
+    )
+    _apply_live_items(
+        live_sig["events"],
+        live_key="events",
+        boost_7d=3.0,
+        boost_cap=6.5,
+        rel_default="近期日程",
+        prefix_fn=lambda it: f"[日程 {it.get('start_label', '')}] {_trim_summary_clause(it['title'], 56)}".strip(),
+        touch_date=True,
+    )
+    _apply_live_items(
+        live_sig["reminders"],
+        live_key="reminders",
+        boost_7d=1.8,
+        boost_cap=4.0,
+        rel_default="待办提醒",
+        prefix_fn=lambda it: f"[提醒] {_trim_summary_clause(it['title'], 60)}",
+        touch_date=False,
+    )
+    _apply_live_items(
+        live_sig["chats"],
+        live_key="chats",
+        boost_7d=1.4,
+        boost_cap=3.5,
+        rel_default="近期对话",
+        prefix_fn=lambda it: f"[对话] {_trim_summary_clause(it['title'], 60)}",
+        touch_date=False,
+    )
 
     # Roll up recent activity from child project files into parent project
     for nid, nd in nodes.items():
@@ -1165,6 +1651,16 @@ def _build_graph_uncached(
         chosen.sort(key=lambda x: (-x["weight"], x["days"], x["label"]))
         return chosen[:limit]
 
+    def _lifecycle_factor(nd: dict[str, Any], window: str) -> float:
+        if window == "all":
+            return 1.0
+        st = nd.get("status", "active")
+        if st in ("done", "archived"):
+            return 0.28
+        if st == "waiting":
+            return 0.95
+        return 1.0
+
     def rank_hubs(scope: str, window: str, limit: int = 7) -> list[str]:
         s_key = f"score_{window}"
         if scope == "projects":
@@ -1184,7 +1680,7 @@ def _build_graph_uncached(
                     1.35 if (nd["kind"] == "project" and nd["parent_project"] is None)
                     else (1.15 if nd["kind"] == "project" else (1.2 if nd["kind"] == "life" else 0.72))
                 )
-                cands.append((nd[s_key] * bonus, nid))
+                cands.append((nd[s_key] * bonus * _lifecycle_factor(nd, window), nid))
             cands.sort(key=lambda x: (-x[0], x[1]))
             selected: list[str] = []
             per_parent: Counter[str] = Counter()
@@ -1209,7 +1705,7 @@ def _build_graph_uncached(
                 continue
             if not build_orbit(nid, window, limit=6):
                 continue
-            cands.append((nd[s_key], nid))
+            cands.append((nd[s_key] * _lifecycle_factor(nd, window), nid))
         cands.sort(key=lambda x: (-x[0], x[1]))
         chosen = [nid for _, nid in cands[:limit]]
         family_cands = [nid for _, nid in cands if nodes[nid].get("is_family") and nid not in chosen]
@@ -1228,6 +1724,17 @@ def _build_graph_uncached(
         if not hubs[scope]["7d"]:
             hubs[scope]["7d"] = hubs[scope]["30d"][:5]
 
+    def _format_live_cue(nd: dict[str, Any]) -> list[str]:
+        lv = nd.get("live") or {}
+        parts: list[str] = []
+        if lv.get("events"):
+            parts.append(f"48h日程 {lv['events']} 场")
+        if lv.get("todos"):
+            parts.append(f"今日待办 {lv['todos']} 项")
+        if lv.get("reminders") and len(parts) < 2:
+            parts.append(f"提醒 {lv['reminders']} 项")
+        return parts
+
     # Compact Active-Focus block for Master / Morning Briefing injection
     focus_lines = [f"## 近期关注脉络（近 7 天，截至 {today.isoformat()}）"]
     proj_hubs_7 = hubs["projects"]["7d"][:5]
@@ -1239,7 +1746,13 @@ def _build_graph_uncached(
             peeps = [x["label"] for x in nbs if x["kind"] == "person"][:3]
             subs = [x["label"] for x in nbs if x["kind"] != "person"][:2]
             latest = nd["recent_bullets"][0][1] if nd["recent_bullets"] else nd["summary"][:52]
-            seg = [f"- **{nd['label']}**（`{pid}`，{nd['last_evidence_date']}）：{latest}"]
+            live_parts = _format_live_cue(nd)
+            meta_bits = [f"`{pid}`", nd["last_evidence_date"]]
+            if nd.get("status") == "waiting":
+                meta_bits.append("等待中")
+            if live_parts:
+                meta_bits.append("/".join(live_parts))
+            seg = [f"- **{nd['label']}**（{'，'.join(meta_bits)}）：{latest}"]
             if peeps:
                 seg.append(f"相关人：{'/'.join(peeps)}")
             if subs:
@@ -1254,14 +1767,14 @@ def _build_graph_uncached(
             nbs = build_orbit(pid, "7d", limit=4)
             projs = [x["label"] for x in nbs if x["kind"] in ("project", "life", "topic")][:2]
             b = nd["behavioral"]
-            sig_parts = []
+            sig_parts = list(_format_live_cue(nd))
             if b.get("dm_msgs_7d"):
                 sig_parts.append(f"私聊{b['dm_msgs_7d']}条")
             if b.get("voice_spans_7d"):
                 sig_parts.append(f"录音{b['voice_spans_7d']}段")
             if b.get("grp_msgs_7d"):
                 sig_parts.append(f"群聊{b['grp_msgs_7d']}条")
-            sig_str = f"（近7天 {'/'.join(sig_parts)}）" if sig_parts else ""
+            sig_str = f"（{'/'.join(sig_parts)}）" if sig_parts else ""
             proj_str = f" · 交集：{'/'.join(projs)}" if projs else ""
             focus_lines.append(f"- **{nd['display_name']}**（{nd['role_tag'] or '联系人'}）{sig_str}{proj_str} [`{pid}`]")
 
@@ -1272,7 +1785,7 @@ def _build_graph_uncached(
     for nid, nd in nodes.items():
         days = nd["days_since_active"]
         b = nd["behavioral"]
-        act_parts = []
+        act_parts = list(_format_live_cue(nd))
         if b.get("dm_msgs_7d"):
             act_parts.append(f"近7天私聊 {b['dm_msgs_7d']} 条")
         if b.get("voice_spans_7d"):
@@ -1287,7 +1800,7 @@ def _build_graph_uncached(
                 summary = f"最新：{latest_b}{sep}{summary}"
             else:
                 summary = f"最新：{latest_b}"
-        wire_nodes[nid] = {
+        node_obj: dict[str, Any] = {
             "id": nid,
             "memory_id": nd["memory_id"],
             "kind": nd["kind"],
@@ -1297,12 +1810,18 @@ def _build_graph_uncached(
             "tone": _pick_tone(nid, nd["kind"], days),
             "days_since_active": days,
             "date_label": _format_date_label(nd["last_evidence_date"], days),
-            "activity_hint": " · ".join(act_parts),
+            "activity_hint": " · ".join(act_parts[:4]),
             "summary": _trim_summary_clause(summary, 140),
         }
+        if nd.get("status") and nd["status"] != "active":
+            node_obj["status"] = nd["status"]
+        wire_nodes[nid] = node_obj
 
-    wire_edges = [
-        {
+    wire_edges: list[dict[str, Any]] = []
+    for e in edges.values():
+        if e["w_all"] <= 0.1:
+            continue
+        edge_obj: dict[str, Any] = {
             "a": e["a"],
             "b": e["b"],
             "rel": e["rel"] or "关联",
@@ -1310,9 +1829,14 @@ def _build_graph_uncached(
             "w_30d": round(e["w_30d"], 2),
             "w_all": round(e["w_all"], 2),
         }
-        for e in edges.values()
-        if e["w_all"] > 0.1
-    ]
+        snips = e.get("snippets") or []
+        if snips:
+            edge_obj["evidence"] = _trim_summary_clause(str(snips[0]), 90)
+        if e.get("last_date"):
+            ed_days = _parse_date_to_days(e["last_date"], today)
+            if ed_days is not None:
+                edge_obj["last_date"] = _format_date_label(e["last_date"], ed_days)
+        wire_edges.append(edge_obj)
 
     return {
         "version": GRAPH_SCHEMA_VERSION,
@@ -1322,6 +1846,7 @@ def _build_graph_uncached(
         "nodes": wire_nodes,
         "edges": wire_edges,
         "active_focus_prompt": active_focus_prompt,
+        "_entity_terms": entity_match_terms,
         "stats": {
             "entity_nodes": len(wire_nodes),
             "total_edges": len(wire_edges),
@@ -1336,10 +1861,12 @@ def read_memory_graph(
     store: Any = None,
     now: float | None = None,
     include_prompt: bool = False,
+    include_internal: bool = False,
 ) -> dict[str, Any]:
     """Return watermark-cached Project & People memory graph snapshot (0 LLM tokens)."""
     base = Path(data_dir)
-    today = dt.date.fromtimestamp(now) if now is not None else dt.date.today()
+    now_ts = time.time() if now is None else float(now)
+    today = dt.date.fromtimestamp(now_ts)
     mem_dir = memory_home(base) / "memories"
     md_wm, entries = _compute_vault_watermark(mem_dir)
 
@@ -1358,15 +1885,30 @@ def read_memory_graph(
                 owns_con = True
         if con is not None:
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            sql_wm = _read_sqlite_watermark(con, tables)
+            sql_wm = _read_sqlite_watermark(con, tables, data_dir=base)
+        else:
+            # Even without context.sqlite, still include local todo/chat watermarks if present.
+            live_parts: list[str] = []
+            for key, relp, bucket in (
+                ("td", "runtime/interest_reading.sqlite", False),
+                ("cv", "runtime/conversation.sqlite", True),
+            ):
+                p = base / relp
+                if p.is_file():
+                    try:
+                        st = p.stat()
+                        live_parts.append(f"{key}:{int(st.st_mtime // 300)}" if bucket else f"{key}:{st.st_size}:{st.st_mtime_ns}")
+                    except OSError:
+                        pass
+            if live_parts:
+                sql_wm = "|".join(live_parts)
 
-        watermark = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{sql_wm}"
+        watermark = f"v{GRAPH_SCHEMA_VERSION}p2:{today.isoformat()}:{md_wm}:{sql_wm}"
         cache_key = str(base.resolve())
         with _MEM_CACHE_LOCK:
             hit = _MEM_GRAPH_CACHE.get(cache_key)
             if hit and hit[0] == watermark:
-                snap = hit[1]
-                return snap if include_prompt else _strip_prompt(snap)
+                return _filter_snapshot_fields(hit[1], include_prompt=include_prompt, include_internal=include_internal)
 
         disk_cache_path = base / "runtime" / "memory-graph-cache.json"
         if disk_cache_path.is_file():
@@ -1375,7 +1917,7 @@ def read_memory_graph(
                 if isinstance(loaded, dict) and loaded.get("watermark") == watermark and loaded.get("version") == GRAPH_SCHEMA_VERSION:
                     with _MEM_CACHE_LOCK:
                         _MEM_GRAPH_CACHE[cache_key] = (watermark, loaded)
-                    return loaded if include_prompt else _strip_prompt(loaded)
+                    return _filter_snapshot_fields(loaded, include_prompt=include_prompt, include_internal=include_internal)
             except Exception:
                 pass
 
@@ -1384,20 +1926,35 @@ def read_memory_graph(
             entries=entries,
             watermark=watermark,
             today=today,
+            now_ts=now_ts,
             con=con,
             tables=tables,
         )
         with _MEM_CACHE_LOCK:
             _MEM_GRAPH_CACHE[cache_key] = (watermark, built)
         _atomic_write_json(disk_cache_path, built)
-        return built if include_prompt else _strip_prompt(built)
+        return _filter_snapshot_fields(built, include_prompt=include_prompt, include_internal=include_internal)
     finally:
         if owns_con and con is not None:
             con.close()
 
 
-def _strip_prompt(snapshot: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in snapshot.items() if k != "active_focus_prompt"}
+def _filter_snapshot_fields(
+    snapshot: dict[str, Any],
+    *,
+    include_prompt: bool,
+    include_internal: bool,
+) -> dict[str, Any]:
+    if include_prompt and include_internal:
+        return snapshot
+    out: dict[str, Any] = {}
+    for k, v in snapshot.items():
+        if k == "active_focus_prompt" and not include_prompt:
+            continue
+        if k.startswith("_") and not include_internal:
+            continue
+        out[k] = v
+    return out
 
 
 def format_active_focus_prompt(
@@ -1412,9 +1969,102 @@ def format_active_focus_prompt(
     text = str(snap.get("active_focus_prompt") or "").strip()
     if max_chars > 0 and len(text) > max_chars:
         text = text[: max_chars - 1].rstrip() + "…"
-    # Fingerprint only changes when the rendered focus block itself meaningfully changes.
     fp = hashlib.sha1(text.encode("utf-8")).hexdigest()[:16] if text else ""
     return text, fp
+
+
+def format_entity_ego_context(
+    data_dir: str | Path,
+    query_text: str,
+    *,
+    max_entities: int = 3,
+    max_neighbors: int = 5,
+    max_chars: int = 900,
+    now: float | None = None,
+) -> str:
+    """Match entities mentioned in `query_text` and format a compact 1-hop Ego Subgraph for Worker bootstrap."""
+    q = str(query_text or "").strip()
+    if len(q) < 2:
+        return ""
+    try:
+        snap = read_memory_graph(data_dir, now=now, include_prompt=False, include_internal=True)
+    except Exception:
+        return ""
+    nodes: dict[str, Any] = snap.get("nodes") or {}
+    edges: list[dict[str, Any]] = snap.get("edges") or []
+    term_map: dict[str, list[str]] = snap.get("_entity_terms") or {}
+    if not nodes:
+        return ""
+
+    q_low = q.lower()
+    matched_scores: list[tuple[float, str]] = []
+    for nid, nd in nodes.items():
+        terms = list(term_map.get(nid) or ())
+        if not terms:
+            lbl = str(nd.get("label") or "").rstrip("…").strip()
+            if len(lbl) >= (2 if nd.get("kind") == "person" else 3):
+                terms.append(lbl)
+        best_len = 0
+        for term in terms:
+            t_low = term.lower()
+            hit = False
+            if term.isascii():
+                if len(term) >= (3 if nd.get("kind") == "person" else 4):
+                    hit = bool(re.search(rf"\b{re.escape(t_low)}\b", q_low))
+            else:
+                hit = t_low in q_low
+            if hit and len(term) > best_len:
+                best_len = len(term)
+        if best_len > 0:
+            days = int(nd.get("days_since_active") or 999)
+            rec_bonus = 2.0 if days <= 7 else (1.0 if days <= 30 else 0.0)
+            matched_scores.append((best_len + rec_bonus, nid))
+
+    if not matched_scores:
+        return ""
+
+    matched_scores.sort(key=lambda x: (-x[0], x[1]))
+    picked_ids = [nid for _, nid in matched_scores[: max(1, max_entities)]]
+
+    status_labels = {"waiting": "等待中", "done": "已完成", "archived": "已归档"}
+    lines = ["## 相关实体局部图谱（按当前话题自动召回 · 1-hop）"]
+    for nid in picked_ids:
+        nd = nodes[nid]
+        meta_bits: list[str] = []
+        st = str(nd.get("status") or "")
+        if st in status_labels:
+            meta_bits.append(f"状态：{status_labels[st]}")
+        act = str(nd.get("activity_hint") or "").strip()
+        if act:
+            meta_bits.append(act)
+        elif nd.get("date_label"):
+            meta_bits.append(f"更新于 {nd['date_label']}")
+        meta_str = f"（{' · '.join(meta_bits)}）" if meta_bits else ""
+        lines.append(f"- **{nd.get('label') or nid}** [`{nid}`]{meta_str}")
+
+        summary = str(nd.get("summary") or "").strip()
+        if summary:
+            lines.append(f"  近况：{_trim_summary_clause(summary, 96)}")
+
+        nbs: list[tuple[float, str]] = []
+        for e in edges:
+            other = e["b"] if e["a"] == nid else (e["a"] if e["b"] == nid else None)
+            if not other or other not in nodes:
+                continue
+            w = float(e.get("w_7d") or 0.0) * 1.4 + float(e.get("w_30d") or 0.0) * 0.6 + float(e.get("w_all") or 0.0) * 0.2
+            if w <= 0.1:
+                continue
+            o_lbl = str(nodes[other].get("label") or other)
+            rel = str(e.get("rel") or "关联")
+            nbs.append((w, f"{o_lbl}（{rel}）"))
+        nbs.sort(key=lambda x: (-x[0], x[1]))
+        if nbs:
+            lines.append("  关联：" + " · ".join(item[1] for item in nbs[: max(1, max_neighbors)]))
+
+    rendered = "\n".join(lines).strip()
+    if max_chars > 0 and len(rendered) > max_chars:
+        rendered = _trim_summary_clause(rendered, max_chars - 1)
+    return rendered
 
 
 def related_nodes_for_path(
@@ -1444,12 +2094,15 @@ def related_nodes_for_path(
             if w <= 0.1:
                 continue
             nd = nodes[other]
-            ranked.append((w, {
+            entry: dict[str, str] = {
                 "path": other,
                 "label": str(nd.get("label") or other),
                 "kind": str(nd.get("kind") or "note"),
                 "rel": str(e.get("rel") or "关联"),
-            }))
+            }
+            if e.get("evidence"):
+                entry["evidence"] = str(e["evidence"])
+            ranked.append((w, entry))
         ranked.sort(key=lambda item: (-item[0], item[1]["path"]))
         return [item[1] for item in ranked[: max(1, limit)]]
     except Exception:

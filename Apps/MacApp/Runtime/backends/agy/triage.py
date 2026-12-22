@@ -728,11 +728,27 @@ class AgyWorkerRunner:
                 )
             )
 
+        ego_graph_section = ""
+        try:
+            from memory_graph import format_entity_ego_context
+
+            query_probe = "\n".join(p for p in (title, scope, context_text[:1200]) if p)
+            ego_graph_section = format_entity_ego_context(
+                self.data_dir,
+                query_probe,
+                max_entities=3,
+                max_neighbors=5,
+                max_chars=900,
+            )
+        except Exception as ego_exc:
+            log.debug("agy.worker_ego_graph_skipped ticket_id=%s err=%s", tid, ego_exc)
+
         prompt = (
             f"任务标题：{title}\n"
             f"执行范围：{scope}\n"
             + (f"关联录音 source_id：{source_id}\n" if source_id else "")
             + (f"\n触发上下文：\n{context_text}\n" if context_text.strip() else "")
+            + (f"\n{ego_graph_section}\n" if ego_graph_section else "")
             + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
         )
         client: AgyAcpClient | None = None

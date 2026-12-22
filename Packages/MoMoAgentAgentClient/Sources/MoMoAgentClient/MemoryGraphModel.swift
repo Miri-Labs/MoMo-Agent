@@ -50,6 +50,7 @@ public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
     public let dateLabel: String
     public let activityHint: String
     public let summary: String
+    public let status: String?
 
     public init(
         id: String,
@@ -62,7 +63,8 @@ public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
         daysSinceActive: Int = 0,
         dateLabel: String = "今天",
         activityHint: String = "",
-        summary: String = ""
+        summary: String = "",
+        status: String? = nil
     ) {
         self.id = id
         self.memoryId = memoryId
@@ -75,11 +77,21 @@ public struct MemoryGraphNode: Identifiable, Codable, Equatable, Sendable {
         self.dateLabel = dateLabel
         self.activityHint = activityHint
         self.summary = summary
+        self.status = status
     }
 
     public var isPerson: Bool { kind == "person" }
     public var isProject: Bool { kind == "project" }
     public var isLife: Bool { kind == "life" }
+
+    public var statusDisplayLabel: String? {
+        switch status?.lowercased() {
+        case "waiting": return String(localized: "等待中")
+        case "done": return String(localized: "已完成")
+        case "archived": return String(localized: "已归档")
+        default: return nil
+        }
+    }
 }
 
 public struct MemoryGraphEdge: Codable, Equatable, Sendable {
@@ -89,14 +101,27 @@ public struct MemoryGraphEdge: Codable, Equatable, Sendable {
     public let w7d: Double
     public let w30d: Double
     public let wAll: Double
+    public let evidence: String?
+    public let lastDate: String?
 
-    public init(a: String, b: String, rel: String, w7d: Double, w30d: Double, wAll: Double) {
+    public init(
+        a: String,
+        b: String,
+        rel: String,
+        w7d: Double,
+        w30d: Double,
+        wAll: Double,
+        evidence: String? = nil,
+        lastDate: String? = nil
+    ) {
         self.a = a
         self.b = b
         self.rel = rel
         self.w7d = w7d
         self.w30d = w30d
         self.wAll = wAll
+        self.evidence = evidence
+        self.lastDate = lastDate
     }
 
     public init(from decoder: Decoder) throws {
@@ -116,6 +141,9 @@ public struct MemoryGraphEdge: Codable, Equatable, Sendable {
         wAll = (try? c.decode(Double.self, forKey: MemoryGraphDynamicKey("wAll")))
             ?? (try? c.decode(Double.self, forKey: MemoryGraphDynamicKey("w_all")))
             ?? 0
+        evidence = try? c.decodeIfPresent(String.self, forKey: MemoryGraphDynamicKey("evidence"))
+        lastDate = (try? c.decodeIfPresent(String.self, forKey: MemoryGraphDynamicKey("lastDate")))
+            ?? (try? c.decodeIfPresent(String.self, forKey: MemoryGraphDynamicKey("last_date")))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -126,6 +154,8 @@ public struct MemoryGraphEdge: Codable, Equatable, Sendable {
         try c.encode(w7d, forKey: MemoryGraphDynamicKey("w7d"))
         try c.encode(w30d, forKey: MemoryGraphDynamicKey("w30d"))
         try c.encode(wAll, forKey: MemoryGraphDynamicKey("wAll"))
+        try c.encodeIfPresent(evidence, forKey: MemoryGraphDynamicKey("evidence"))
+        try c.encodeIfPresent(lastDate, forKey: MemoryGraphDynamicKey("lastDate"))
     }
 
     public func weight(for window: MemoryGraphWindow) -> Double {
@@ -228,11 +258,21 @@ public struct MemoryGraphOrbitEntry: Identifiable, Equatable, Sendable {
     public let node: MemoryGraphNode
     public let rel: String
     public let weight: Double
+    public let evidence: String?
+    public let lastDate: String?
 
-    public init(node: MemoryGraphNode, rel: String, weight: Double) {
+    public init(
+        node: MemoryGraphNode,
+        rel: String,
+        weight: Double,
+        evidence: String? = nil,
+        lastDate: String? = nil
+    ) {
         self.node = node
         self.rel = rel
         self.weight = weight
+        self.evidence = evidence
+        self.lastDate = lastDate
     }
 }
 
@@ -305,7 +345,15 @@ public struct MemoryGraphSnapshot: Codable, Equatable, Sendable {
             if window == .sevenDays, weight < 0.8, other.daysSinceActive > 10 { continue }
             if window == .thirtyDays, weight < 0.6, other.daysSinceActive > 35 { continue }
             guard weight > 0.1 else { continue }
-            candidates.append(MemoryGraphOrbitEntry(node: other, rel: edge.rel, weight: weight))
+            candidates.append(
+                MemoryGraphOrbitEntry(
+                    node: other,
+                    rel: edge.rel,
+                    weight: weight,
+                    evidence: edge.evidence,
+                    lastDate: edge.lastDate
+                )
+            )
         }
 
         // Fallback to all-time edges if the narrow window yields zero neighbors for a selected node.
@@ -316,7 +364,15 @@ public struct MemoryGraphSnapshot: Codable, Equatable, Sendable {
                 else if edge.b == centerID { otherID = edge.a }
                 else { continue }
                 guard let other = nodes[otherID], edge.wAll > 0.1 else { continue }
-                candidates.append(MemoryGraphOrbitEntry(node: other, rel: edge.rel, weight: edge.wAll))
+                candidates.append(
+                    MemoryGraphOrbitEntry(
+                        node: other,
+                        rel: edge.rel,
+                        weight: edge.wAll,
+                        evidence: edge.evidence,
+                        lastDate: edge.lastDate
+                    )
+                )
             }
         }
 

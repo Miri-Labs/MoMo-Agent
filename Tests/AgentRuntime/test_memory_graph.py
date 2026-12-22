@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,7 +23,7 @@ def _write_note(data_dir: Path, rel: str, content: str) -> Path:
     mem_dir = memory_home(data_dir) / "memories"
     path = mem_dir / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content.strip() + "\n", encoding="utf-8")
+    path.write_text(textwrap.dedent(content).strip() + "\n", encoding="utf-8")
     return path
 
 
@@ -418,6 +419,9 @@ class MemoryGraphTests(unittest.TestCase):
     def test_short_labels_and_summary_clause_trimming(self) -> None:
         self.assertEqual(memory_graph._smart_short_label("AI访谈与用研平台 · 产研总览"), "AI 访谈平台")
         self.assertEqual(memory_graph._smart_short_label("MoMo个人智能体与主动上下文"), "MoMo 智能体")
+        self.assertEqual(memory_graph._smart_short_label("数据采集与分析系统"), "数据采集系统")
+        self.assertEqual(memory_graph._smart_short_label("2026 春节返乡行程"), "春节返乡行程")
+        self.assertEqual(memory_graph._smart_short_label("超长自定义标题", explicit_short="短标题"), "短标题")
 
         trimmed = memory_graph._trim_summary_clause(
             "#declaude 与 Robotic 调研：中午关注 GitHub/HN 热榜第一的 Robotic（Cloudflare WAF / 逆向分析与部署要点）",
@@ -426,6 +430,132 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertNotIn("（", trimmed)
         self.assertFalse(trimmed.endswith("/…"))
         self.assertTrue(trimmed.endswith("…"))
+
+    def test_lifecycle_demotion_and_explicit_link_relation_annotations(self) -> None:
+        _write_note(
+            self.data,
+            "projects/completed-sprint.md",
+            """
+            ---
+            status: done
+            short_title: 旧版结案
+            ---
+            # 旧版冲刺项目
+            2026-12-21：已全部收官结案，归档留存。关联 [[people/林青.md]]（项目顾问）与 [[people/周明.md]]。
+            """,
+        )
+        _write_note(
+            self.data,
+            "people/林青.md",
+            """
+            # 林青 · 产品与客户负责人
+            ## 人物与相处要点
+            统筹星火 POC 与大纲共创。
+            ## 当前交集
+            - [[projects/alpha/poc.md]]（客户主理）：2026-12-21 推进客户交付。
+            - [[projects/completed-sprint.md]]（历史顾问）：2026-12-21 收尾归档。
+            ## 常一起出现
+            [[people/陆沉.md]]（算法搭档）负责评测，[[people/周明.md]]（压测支援）保障上线。
+            """,
+        )
+        snap = memory_graph.read_memory_graph(self.data, now=self.now_ts)
+        nodes = snap["nodes"]
+        self.assertEqual(nodes["projects/completed-sprint.md"]["label"], "旧版结案")
+        self.assertEqual(nodes["projects/completed-sprint.md"].get("status"), "done")
+
+        # Done project must be demoted behind active projects in 7d hubs.
+        proj_hubs = snap["hubs"]["projects"]["7d"]
+        if "projects/completed-sprint.md" in proj_hubs:
+            self.assertLess(
+                proj_hubs.index("projects/alpha/poc.md"),
+                proj_hubs.index("projects/completed-sprint.md"),
+            )
+
+        edge_pairs = {(e["a"], e["b"]): e for e in snap["edges"]}
+        poc_edge = edge_pairs[tuple(sorted(("people/林青.md", "projects/alpha/poc.md")))]
+        self.assertEqual(poc_edge["rel"], "客户主理")
+        self.assertTrue(poc_edge.get("evidence"))
+        peer_edge = edge_pairs[tuple(sorted(("people/林青.md", "people/陆沉.md")))]
+        self.assertEqual(peer_edge["rel"], "算法搭档")
+
+    def test_live_todos_calendar_chat_signals_and_ego_subgraph_recall(self) -> None:
+        # 1. Seed runtime/interest_reading.sqlite with an open today todo
+        todo_db = self.data / "runtime" / "interest_reading.sqlite"
+        todo_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(todo_db) as tcon:
+            tcon.execute(
+                """
+                CREATE TABLE today_todos (
+                    id TEXT PRIMARY KEY, day TEXT, category TEXT, title TEXT,
+                    detail TEXT, due TEXT, status TEXT, completed INTEGER,
+                    dismissed INTEGER, sort_order INTEGER, created_at REAL
+                )
+                """
+            )
+            tcon.execute(
+                "INSERT INTO today_todos VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("td-1", "2026-12-22", "work", "与林青复核星火 POC 交付清单", "", "今天", "confirmed", 0, 0, 0, self.now_ts),
+            )
+            tcon.commit()
+
+        # 2. Seed context.sqlite phone_source_snapshots with an upcoming 48h calendar event
+        ctx_db = self.data / "context" / "context.sqlite"
+        with sqlite3.connect(ctx_db) as ccon:
+            ccon.execute(
+                """
+                CREATE TABLE IF NOT EXISTS phone_source_snapshots (
+                    device_id TEXT, kind TEXT, revision INTEGER, payload TEXT, synced_at REAL
+                )
+                """
+            )
+            cal_payload = json.dumps(
+                {
+                    "state": "enabled",
+                    "records": [
+                        {
+                            "id": "ev-1",
+                            "title": "星火 POC 客户评审会",
+                            "notes": "陆沉一起参会",
+                            "start": self.now_ts + 7200,
+                            "end": self.now_ts + 10800,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            ccon.execute(
+                "INSERT INTO phone_source_snapshots VALUES (?,?,?,?,?)",
+                ("phone-1", "calendar", 1, cal_payload, self.now_ts),
+            )
+            ccon.commit()
+
+        snap = memory_graph.read_memory_graph(self.data, now=self.now_ts, include_prompt=True)
+        poc_node = snap["nodes"]["projects/alpha/poc.md"]
+        self.assertIn("48h日程 1 场", poc_node["activity_hint"])
+        self.assertIn("今日待办 1 项", poc_node["activity_hint"])
+        self.assertIn("今日待办 1 项", snap["active_focus_prompt"])
+
+        # Wire snapshot must NOT leak internal _entity_terms.
+        wire = memory_graph.read_memory_graph(self.data, now=self.now_ts, include_prompt=False)
+        self.assertNotIn("_entity_terms", wire)
+        self.assertNotIn("active_focus_prompt", wire)
+
+        # Entity-triggered 1-hop ego subgraph recall for Worker bootstrap
+        ego = memory_graph.format_entity_ego_context(
+            self.data,
+            "明天和林青开星火 POC 评审会需要注意什么？",
+            now=self.now_ts,
+        )
+        self.assertIn("星火 POC", ego)
+        self.assertIn("林青", ego)
+        self.assertIn("今日待办 1 项", ego)
+        self.assertIn("关联：", ego)
+
+        # Generic unrelated query returns empty string (0 extra prompt tokens for generic tasks)
+        self.assertEqual(
+            memory_graph.format_entity_ego_context(self.data, "帮我写一个快速排序函数", now=self.now_ts),
+            "",
+        )
 
 
 if __name__ == "__main__":
