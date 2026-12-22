@@ -74878,64 +74878,6 @@
         }
       }
     },
-    "%lld 年第 %lld 天": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld · Day %lld"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 年 %lld 日目"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld년 %lld일째"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 年第 %lld 天"
-          }
-        }
-      }
-    },
-    "今年第 %lld 天": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Day %lld of the year"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "今年 %lld 日目"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "올해 %lld일째"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "今年第 %lld 天"
-          }
-        }
-      }
-    },
     "凌晨记录 · %lld 段": {
       "extractionState": "manual",
       "localizations": {
@@ -75193,35 +75135,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开全天足迹地图"
-          }
-        }
-      }
-    },
-    "数据来源说明": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Data Sources"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "データ提供元"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "데이터 출처"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "数据来源说明"
           }
         }
       }

@@ -214,7 +214,6 @@ struct DesktopSources: View {
     @State private var searching = false
     @State private var choosingDate = false
     @State private var choosingMastheadDate = false
-    @State private var showingWeatherAttribution = false
     @State private var selectedIllustrationID: String?
     @State private var selectedIllustrationMode: LifeIllustrationDisplayMode = .stickers
     @State private var illustrationError: String?
@@ -575,13 +574,6 @@ struct DesktopSources: View {
         return "\(m) · \(w)"
     }
 
-    private func desktopYearDay(_ date: Date) -> String {
-        let ordinal = calendar.ordinality(of: .day, in: .year, for: date) ?? 1
-        let y = calendar.component(.year, from: date)
-        let curY = calendar.component(.year, from: Date())
-        return y == curY ? String(localized: "今年第 \(ordinal) 天") : String(localized: "\(y) 年第 \(ordinal) 天")
-    }
-
     private func timeline(activeWindowID: String?) -> some View {
         let currentVisible = visible
         let early = currentVisible.filter(isEarly)
@@ -691,13 +683,11 @@ struct DesktopSources: View {
                 TimelineEditorialMastheadView(
                     dayNumber: calendar.component(.day, from: day),
                     monthWeekdayText: desktopMonthWeekday(day),
-                    yearDayText: desktopYearDay(day),
                     isToday: calendar.isDate(day, inSameDayAs: logicalToday),
                     accessibilityDayLabel: dayTitle(day),
                     weather: currentDayContext?.weather,
                     datePickerAccessibilityID: "desktop.transcripts.masthead.datePicker",
-                    onPickDate: { choosingMastheadDate = true },
-                    onTapWeather: currentDayContext?.weather != nil ? { showingWeatherAttribution = true } : nil
+                    onPickDate: { choosingMastheadDate = true }
                 )
                 .popover(isPresented: $choosingMastheadDate, arrowEdge: .bottom) {
                     VStack(spacing: 14) {
@@ -711,44 +701,6 @@ struct DesktopSources: View {
                     }
                     .padding(20)
                     .frame(width: 300)
-                }
-                .popover(isPresented: $showingWeatherAttribution, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if let weather = currentDayContext?.weather {
-                            HStack(spacing: 8) {
-                                Image(systemName: weather.symbolName)
-                                    .symbolRenderingMode(.hierarchical)
-                                    .font(.system(size: 20, weight: .medium))
-                                    .foregroundStyle({
-                                        switch weather.accentTone {
-                                        case .sky: return TimelineAccentColors.sky
-                                        case .amber: return TimelineAccentColors.amber
-                                        case .neutral: return MoMoPalette.muted
-                                        }
-                                    }())
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(weather.shortConditionLabel)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(MoMoPalette.ink)
-                                    Text("最高 \(weather.highCelsius)° · 最低 \(weather.lowCelsius)°")
-                                        .font(.system(size: 12))
-                                        .monospacedDigit()
-                                        .foregroundStyle(MoMoPalette.muted)
-                                }
-                            }
-                        }
-                        Divider()
-                        HStack(spacing: 12) {
-                            Text(verbatim: " Weather")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(MoMoPalette.muted)
-                            Spacer()
-                            Link("数据来源说明", destination: URL(string: "https://weatherkit.apple.com/legal-attribution.html")!)
-                                .font(.caption)
-                        }
-                    }
-                    .padding(14)
-                    .frame(width: 240)
                 }
                 .padding(.horizontal, 28)
                 .padding(.top, 10)

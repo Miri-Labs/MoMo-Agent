@@ -8,11 +8,7 @@ import MoMoArchive
 import WeatherKit
 #endif
 
-struct WeatherAttributionInfo: Equatable, Sendable {
-    let markLightURL: URL?
-    let markDarkURL: URL?
-    let legalURL: URL
-
+enum WeatherAttributionInfo {
     static let fallbackLegalURL = URL(string: "https://weatherkit.apple.com/legal-attribution.html")!
 }
 
@@ -21,7 +17,6 @@ struct WeatherAttributionInfo: Equatable, Sendable {
 @MainActor @Observable
 final class TimelineDayContextStore {
     private(set) var contexts: [String: TimelineDayContext] = [:]
-    private(set) var weatherAttribution: WeatherAttributionInfo?
 
     @ObservationIgnored private let cacheURL: URL
     @ObservationIgnored private let deviceID: UUID
@@ -39,7 +34,6 @@ final class TimelineDayContextStore {
     @ObservationIgnored private var weatherKitBlockedForSession = false
     @ObservationIgnored private var weatherBackoffUntil: Date?
     @ObservationIgnored private var syncUnsupportedOnMac = false
-    @ObservationIgnored private var attributionLoaded = false
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios", category: "TimelineDayContext")
 
     private static let todayWeatherTTL: TimeInterval = 60 * 60
@@ -273,23 +267,6 @@ final class TimelineDayContextStore {
         scheduleRemoteSync(delayNanoseconds: 300_000_000)
     }
 
-    func ensureWeatherAttributionLoaded() async {
-        guard !attributionLoaded else { return }
-        #if canImport(WeatherKit)
-        do {
-            let attr = try await WeatherService.shared.attribution
-            weatherAttribution = WeatherAttributionInfo(
-                markLightURL: attr.combinedMarkLightURL,
-                markDarkURL: attr.combinedMarkDarkURL,
-                legalURL: attr.legalPageURL
-            )
-            attributionLoaded = true
-        } catch {
-            // Keep default Apple WeatherKit legal URL fallback and allow retrying when online.
-        }
-        #endif
-    }
-
     nonisolated static func coarsenCoordinate(latitude: Double, longitude: Double) -> (latitude: Double, longitude: Double) {
         let lat = (latitude * 100.0).rounded() / 100.0
         let lon = (longitude * 100.0).rounded() / 100.0
@@ -383,9 +360,6 @@ final class TimelineDayContextStore {
                 )
                 : nil
             weatherBackoffUntil = nil
-            if !attributionLoaded {
-                Task { [weak self] in await self?.ensureWeatherAttributionLoaded() }
-            }
             return (weather, sun)
         } catch {
             if error is CancellationError || Task.isCancelled { return nil }

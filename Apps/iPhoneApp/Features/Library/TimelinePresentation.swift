@@ -45,16 +45,6 @@ enum TimelineDate {
         return "\(monthText) · \(weekdayText)"
     }
 
-    static func yearDay(_ day: TimelineDay, calendar: Calendar = .current) -> String {
-        let date = day.date(calendar: calendar)
-        let ordinal = calendar.ordinality(of: .day, in: .year, for: date) ?? 1
-        let currentYear = calendar.component(.year, from: Date())
-        if day.year == currentYear {
-            return String(localized: "今年第 \(ordinal) 天")
-        }
-        return String(localized: "\(day.year) 年第 \(ordinal) 天")
-    }
-
     static func time(_ date: Date, offset: Int, seconds: Bool = false) -> String {
         let key = Clock(offset: offset, seconds: seconds)
         let formatter: DateFormatter

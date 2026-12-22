@@ -15,18 +15,16 @@ enum TimelineSpineLayout {
     static let spineLineWidth: CGFloat = 0.75
 }
 
-/// Editorial daily masthead: giant day numeral + optional weather summary + month/weekday and day-of-year.
+/// Editorial daily masthead: bold day numeral + month/weekday on the left, calm non-interactive weather on the right.
 struct TimelineEditorialMastheadView: View {
     let dayNumber: Int
     let monthWeekdayText: String
-    let yearDayText: String
     let isToday: Bool
     let accessibilityDayLabel: String
     let weather: DayWeatherSummary?
     var showsDateChevron: Bool = true
     var datePickerAccessibilityID: String? = "timeline.datePicker"
     let onPickDate: () -> Void
-    var onTapWeather: (() -> Void)? = nil
 
     private func weatherIconColor(for tone: DayWeatherSummary.AccentTone) -> Color {
         switch tone {
@@ -37,14 +35,14 @@ struct TimelineEditorialMastheadView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
                 Button(action: onPickDate) {
                     HStack(alignment: .lastTextBaseline, spacing: 6) {
                         Text("\(dayNumber)")
-                            .font(.system(size: 60, weight: .bold, design: .rounded))
+                            .font(.system(size: 52, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                            .tracking(-1.6)
+                            .tracking(-1.4)
                             .foregroundStyle(MoMoPalette.ink)
                         if showsDateChevron {
                             Image(systemName: "chevron.down")
@@ -59,17 +57,9 @@ struct TimelineEditorialMastheadView: View {
                 .accessibilityLabel(String(localized: "选择日期，\(accessibilityDayLabel)"))
                 .modifier(OptionalAccessibilityIdentifier(id: datePickerAccessibilityID))
 
-                Spacer(minLength: 8)
-
-                if let weather {
-                    weatherSummaryView(weather)
-                }
-            }
-
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 HStack(spacing: 6) {
                     Text(monthWeekdayText)
-                        .font(.system(size: 15, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(MoMoPalette.muted)
                     if isToday {
                         Text("今天")
@@ -80,27 +70,27 @@ struct TimelineEditorialMastheadView: View {
                             .background(TimelineAccentColors.orange.opacity(0.14), in: Capsule())
                     }
                 }
-                Spacer(minLength: 8)
-                Text(yearDayText)
-                    .font(.system(size: 14, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+            }
+
+            Spacer(minLength: 8)
+
+            if let weather {
+                weatherSummaryView(weather)
             }
         }
-        .padding(.top, 4)
-        .padding(.bottom, 12)
+        .padding(.top, 2)
+        .padding(.bottom, 10)
     }
 
-    @ViewBuilder
     private func weatherSummaryView(_ weather: DayWeatherSummary) -> some View {
-        let content = VStack(alignment: .trailing, spacing: 3) {
+        VStack(alignment: .trailing, spacing: 3) {
             HStack(spacing: 6) {
                 Image(systemName: weather.symbolName)
                     .symbolRenderingMode(.hierarchical)
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(weatherIconColor(for: weather.accentTone))
                 Text(weather.shortConditionLabel)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 15.5, weight: .medium))
                     .foregroundStyle(MoMoPalette.muted)
             }
             Text("最高 \(weather.highCelsius)° 最低 \(weather.lowCelsius)°")
@@ -108,19 +98,9 @@ struct TimelineEditorialMastheadView: View {
                 .monospacedDigit()
                 .foregroundStyle(MoMoPalette.muted.opacity(0.8))
         }
-        .padding(.top, 8)
-        .contentShape(Rectangle())
-
-        if let onTapWeather {
-            Button(action: onTapWeather) { content }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("timeline.weather")
-                .accessibilityLabel(String(localized: "天气 \(weather.shortConditionLabel)，最高 \(weather.highCelsius) 度，最低 \(weather.lowCelsius) 度"))
-        } else {
-            content
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("timeline.weather")
-        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("timeline.weather")
+        .accessibilityLabel(String(localized: "天气 \(weather.shortConditionLabel)，最高 \(weather.highCelsius) 度，最低 \(weather.lowCelsius) 度"))
     }
 }
 
