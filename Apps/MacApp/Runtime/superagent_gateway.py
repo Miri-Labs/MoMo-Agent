@@ -121,6 +121,7 @@ CAPABILITIES = dict(
     chat_feedback=True,
 )
 
+MAX_MESSAGE_ATTACHMENT_COUNT = 9
 MAX_ATTACHMENT_ASSET_BYTES = 50 * 1024 * 1024
 MAX_MESSAGE_ATTACHMENTS_BYTES = 100 * 1024 * 1024
 MAX_INLINE_USER_IMAGE_BYTES = 4 * 1024 * 1024
@@ -6146,7 +6147,7 @@ class SuperAgentGateway:
     def _validate_attachments(self, raw):
         if raw is None:
             return None
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 4:
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_MESSAGE_ATTACHMENT_COUNT:
             raise ValueError("Invalid attachments")
         seen = set()
         total_text = 0

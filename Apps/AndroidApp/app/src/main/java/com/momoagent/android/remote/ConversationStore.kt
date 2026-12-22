@@ -118,7 +118,8 @@ class ConversationStore(
     private var subscriptionStarted = false
     private var restoredOutbox = false
     private var savingDraft = false
-    private val dispatching = mutableSetOf<String>()
+    private val dispatchLock = Any()
+    private val dispatching = mutableMapOf<String, UUID>()
 
     fun start() {
         if (job?.isActive == true) return
@@ -167,7 +168,7 @@ class ConversationStore(
         var added = false
         _state.update { current ->
             val currentTotal = current.attachments.sumOf { it.byteCount.toLong() }
-            if (current.attachments.size >= 4 ||
+            if (current.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT ||
                 value.byteCount > AgentAttachment.MAX_ATTACHMENT_BYTES ||
                 currentTotal + value.byteCount.toLong() > AgentAttachment.MAX_TOTAL_ATTACHMENT_BYTES
             ) {
@@ -214,7 +215,7 @@ class ConversationStore(
         if (attachment.recording == null) return false
         val current = _state.value
         val others = current.attachments.filterNot { it.recording != null }
-        if (others.size >= 4) return false
+        if (others.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) return false
         _state.update {
             it.copy(
                 attachments = others + attachment,
@@ -254,17 +255,23 @@ class ConversationStore(
     }
 
     fun retry(operationID: String) {
-        val outgoing = _state.value.outgoing.firstOrNull { it.operationID == operationID } ?: return
-        _state.update { current ->
-            current.copy(
-                outgoing = current.outgoing.map {
-                    if (it.operationID == operationID) it.copy(failed = false, failure = null) else it
-                },
-                failure = null,
-                recordingReferenceFailure = false,
-            )
+        val toDispatch = synchronized(dispatchLock) {
+            if (dispatching.containsKey(operationID)) return
+            val existing = _state.value.outgoing.firstOrNull { it.operationID == operationID } ?: return
+            _state.update { current ->
+                current.copy(
+                    outgoing = current.outgoing.map {
+                        if (it.operationID == operationID) it.copy(failed = false, failure = null) else it
+                    },
+                    failure = null,
+                    recordingReferenceFailure = false,
+                )
+            }
+            val token = UUID.randomUUID()
+            dispatching[operationID] = token
+            existing.copy(failed = false, failure = null) to token
         }
-        dispatch(outgoing.copy(failed = false, failure = null))
+        launchDispatch(toDispatch.first, toDispatch.second)
     }
 
     fun sendQuickReply(text: String) {
@@ -581,7 +588,10 @@ class ConversationStore(
         }
     }
 
-    private fun prepareAttachmentsForSend(attachments: List<AgentAttachment>): List<AgentAttachment> {
+    private fun prepareAttachmentsForSend(
+        operationID: String,
+        attachments: List<AgentAttachment>,
+    ): List<AgentAttachment> {
         if (attachments.none { it.data != null && it.assetSha256 == null }) return attachments
         val inlineImageTotal = attachments
             .filter { it.kind == "image" && it.assetSha256 == null && it.data != null }
@@ -593,11 +603,11 @@ class ConversationStore(
                 item.byteCount <= AgentAttachment.MAX_INLINE_LEGACY_IMAGE_BYTES
         } && inlineImageTotal <= AgentAttachment.MAX_INLINE_LEGACY_TOTAL_IMAGE_BYTES
 
-        val uploaded = ArrayList<AgentAttachment>(attachments.size)
-        for (item in attachments) {
+        val uploaded = attachments.toMutableList()
+        for (index in uploaded.indices) {
+            val item = uploaded[index]
             val rawBase64 = item.data
             if (rawBase64 == null || item.assetSha256 != null) {
-                uploaded.add(item)
                 continue
             }
             val rawBytes = java.util.Base64.getDecoder().decode(rawBase64)
@@ -610,7 +620,24 @@ class ConversationStore(
                     filename = item.name,
                     operationID = item.id,
                 )
-                uploaded.add(item.copy(data = null, byteCount = receipt.byteCount, assetSha256 = receipt.assetSha256))
+                uploaded[index] = item.copy(data = null, byteCount = receipt.byteCount, assetSha256 = receipt.assetSha256)
+                val progress = uploaded.toList()
+                var updatedOutgoing: OutgoingMessage? = null
+                _state.update { current ->
+                    updatedOutgoing = null
+                    current.copy(
+                        outgoing = current.outgoing.map { msg ->
+                            if (msg.operationID == operationID) {
+                                val next = msg.copy(attachments = progress)
+                                updatedOutgoing = next
+                                next
+                            } else msg
+                        },
+                    )
+                }
+                updatedOutgoing?.let { msg ->
+                    runCatching { checkpointSend(operationID, json.encodeToString(msg)) }
+                }
             } catch (error: AgentHttpException) {
                 if (error.status == 404 && legacyInlineAllowed) {
                     return attachments
@@ -622,22 +649,34 @@ class ConversationStore(
     }
 
     private fun dispatch(outgoing: OutgoingMessage) {
-        if (!dispatching.add(outgoing.operationID)) return
+        val token = synchronized(dispatchLock) {
+            if (dispatching.containsKey(outgoing.operationID)) return
+            UUID.randomUUID().also { dispatching[outgoing.operationID] = it }
+        }
+        launchDispatch(outgoing, token)
+    }
+
+    private fun launchDispatch(outgoing: OutgoingMessage, token: UUID) {
         scope.launch {
             try {
                 val run = withContext(Dispatchers.IO) {
-                    val prepared = prepareAttachmentsForSend(outgoing.attachments)
+                    val prepared = prepareAttachmentsForSend(outgoing.operationID, outgoing.attachments)
                     api.sendMessage(connection, credential, outgoing.content, outgoing.operationID, prepared)
                 }
                 // The Mac durably accepted this operation. A lost response replays the same ID.
                 withContext(Dispatchers.IO) { checkpointSend(outgoing.operationID, null) }
-                _state.update { current ->
-                    current.copy(
-                        outgoing = current.outgoing.map {
-                            if (it.operationID == outgoing.operationID) it.copy(runID = run.runID) else it
-                        },
-                        runs = current.runs + (run.runID to run),
-                    )
+                synchronized(dispatchLock) {
+                    if (dispatching[outgoing.operationID] == token) {
+                        dispatching.remove(outgoing.operationID)
+                    }
+                    _state.update { current ->
+                        current.copy(
+                            outgoing = current.outgoing.map {
+                                if (it.operationID == outgoing.operationID) it.copy(runID = run.runID) else it
+                            },
+                            runs = current.runs + (run.runID to run),
+                        )
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -649,7 +688,8 @@ class ConversationStore(
                 if (!retryOnReconnect) {
                     try {
                         withContext(Dispatchers.IO) {
-                            val failed = outgoing.copy(failed = true, failure = message, retryOnReconnect = false)
+                            val latest = _state.value.outgoing.firstOrNull { it.operationID == outgoing.operationID } ?: outgoing
+                            val failed = latest.copy(failed = true, failure = message, retryOnReconnect = false)
                             checkpointSend(outgoing.operationID, json.encodeToString(failed))
                         }
                     } catch (error: CancellationException) {
@@ -658,18 +698,28 @@ class ConversationStore(
                         checkpointFailure = error.message ?: message
                     }
                 }
-                _state.update { current ->
-                    current.copy(
-                        outgoing = current.outgoing.map {
-                            if (it.operationID == outgoing.operationID) {
-                                it.copy(failed = true, failure = message, retryOnReconnect = retryOnReconnect)
-                            } else it
-                        },
-                        failure = checkpointFailure ?: if (referenceChanged) current.failure else message,
-                        recordingReferenceFailure = current.recordingReferenceFailure || referenceChanged,
-                    )
+                synchronized(dispatchLock) {
+                    if (dispatching[outgoing.operationID] != token) return@synchronized
+                    dispatching.remove(outgoing.operationID)
+                    _state.update { current ->
+                        current.copy(
+                            outgoing = current.outgoing.map {
+                                if (it.operationID == outgoing.operationID) {
+                                    it.copy(failed = true, failure = message, retryOnReconnect = retryOnReconnect)
+                                } else it
+                            },
+                            failure = checkpointFailure ?: if (referenceChanged) current.failure else message,
+                            recordingReferenceFailure = current.recordingReferenceFailure || referenceChanged,
+                        )
+                    }
                 }
-            } finally { dispatching.remove(outgoing.operationID) }
+            } finally {
+                synchronized(dispatchLock) {
+                    if (dispatching[outgoing.operationID] == token) {
+                        dispatching.remove(outgoing.operationID)
+                    }
+                }
+            }
         }
     }
 

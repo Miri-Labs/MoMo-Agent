@@ -83,8 +83,9 @@ final class WatchRuntime {
     private(set) var inputLevel: Float = 0
     private(set) var diagnostic: CaptureDiagnostic?
     private(set) var continuityStatus: WatchContinuityStatus = .inactive
+    private(set) var latestLocationAnchor: WatchCoarseLocationAnchor?
     var continuityActive: Bool { continuityStatus == .active }
-    private(set) var continuityEnabled = true
+    private(set) var continuityEnabled = false
     var elapsedSeconds: Double { completedSeconds + (epochID == nil ? 0 : Double(observedFrames) / 16_000) }
     private var observedFrames: Int64 {
         max(captureState.capturedFrames, progressDelivery?.latest?.frames ?? 0)
@@ -278,11 +279,19 @@ final class WatchRuntime {
         self.foregroundMaintenance = foregroundMaintenance
         self.continuityEnabled = Self.loadContinuityEnabled(at: Self.continuityPreferencesURL(for: encoderDirectory))
         self.continuityStatus = self.continuitySession.status
+        self.latestLocationAnchor = self.continuitySession.latestLocationAnchor
         captureMeter.setVisible(false)
         audioSession.onEvent = { [weak self] event in await self?.handleAudioEvent(event) }
         self.continuitySession.onUpdate = { [weak self] in
             guard let self else { return }
             self.continuityStatus = self.continuitySession.status
+            let nextAnchor = self.continuityEnabled ? self.continuitySession.latestLocationAnchor : nil
+            let anchorChanged = self.latestLocationAnchor != nextAnchor
+            self.latestLocationAnchor = nextAnchor
+            if anchorChanged, self.captureReady, self.linkActivated, self.transport.isReachable, !self.connectivityGrant {
+                self.statusDirty = true
+                self.requestStatusPublication()
+            }
         }
         let names: [Notification.Name] = [
             Notification.Name("WKInterfaceDeviceBatteryStateDidChangeNotification"),
@@ -773,7 +782,7 @@ final class WatchRuntime {
               let data = try? Data(contentsOf: url),
               data.count <= 4_096,
               let decoded = try? JSONDecoder().decode(ContinuityPreferences.self, from: data) else {
-            return true
+            return false
         }
         return decoded.enabled
     }
@@ -789,6 +798,7 @@ final class WatchRuntime {
         saveContinuityEnabled(enabled)
         if !enabled {
             cancelInterruptionHoldTimeout()
+            latestLocationAnchor = nil
             await continuitySession.stop()
             return
         }
@@ -2732,6 +2742,7 @@ final class WatchRuntime {
         let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         let thermalState = min(3, max(0, ProcessInfo.processInfo.thermalState.rawValue))
         let freeStorageBytes = Self.currentWatchFreeStorageBytes(near: encoderDirectory)
+        let locationAnchor = continuityEnabled ? latestLocationAnchor : nil
         let payload = try WatchCaptureStatus(receiverLibraryInstanceID: receiver?.libraryInstanceID,
             sessionID: sessionID, epochID: epochID, activity: observedCaptureActivity,
             capturedDuration: sessionID == nil ? 0 : max(elapsedSeconds, sealedSeconds),
@@ -2741,7 +2752,11 @@ final class WatchRuntime {
             audioBatchVersion: 1,
             batteryLevel: batteryLevel, batteryState: batteryState,
             lowPowerMode: lowPowerMode, thermalState: thermalState,
-            freeStorageBytes: freeStorageBytes)
+            freeStorageBytes: freeStorageBytes,
+            locationLatitude: locationAnchor?.latitude,
+            locationLongitude: locationAnchor?.longitude,
+            locationAccuracy: locationAnchor?.horizontalAccuracy,
+            locationSampledAt: locationAnchor?.timestamp.timeIntervalSince1970)
         return try await store.saveStatus(sourceDeviceID: sourceDeviceID, sourceBuild: sourceBuild, payload: payload,
             refreshObservation: refreshObservation)
     }

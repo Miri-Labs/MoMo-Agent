@@ -2,6 +2,7 @@ import Foundation
 
 /// A locally prepared attachment. Only explicit send admits its content to the selected provider.
 public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
+    public static let maxAttachmentCount = 9
     public static let maxAttachmentBytes = 50 * 1_048_576
     public static let maxTotalAttachmentBytes = 100 * 1_048_576
     public static let maxInlineLegacyImageBytes = 4 * 1_048_576
@@ -113,7 +114,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     }
 
     public static func validate(_ attachments: [Self]) throws {
-        guard attachments.count <= 4, Set(attachments.map(\.id)).count == attachments.count,
+        guard attachments.count <= Self.maxAttachmentCount, Set(attachments.map(\.id)).count == attachments.count,
               attachments.compactMap(\.recording).count <= 1 else { throw AttachmentError.invalid }
         var totalAttachmentBytes = 0
         for item in attachments {

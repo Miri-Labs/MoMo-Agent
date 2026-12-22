@@ -4022,92 +4022,62 @@
         }
       }
     },
-    "一次最多添加 4 个附件": {
+    "一次最多添加 9 个附件": {
       "extractionState": "manual",
       "generatesSymbol": false,
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You can add up to 4 attachments at a time"
+            "value": "You can add up to 9 attachments at a time"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "一度に追加できる添付ファイルは 4 件までです"
+            "value": "一度に追加できる添付ファイルは 9 件までです"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "한 번에 최대 4개의 첨부 파일을 추가할 수 있어요"
+            "value": "한 번에 최대 9개의 첨부 파일을 추가할 수 있어요"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一次最多添加 4 个附件"
+            "value": "一次最多添加 9 个附件"
           }
         }
       }
     },
-    "一次最多添加 4 个附件。": {
+    "一次最多添加 9 个附件。": {
       "extractionState": "manual",
       "generatesSymbol": false,
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add up to 4 attachments at a time."
+            "value": "Add up to 9 attachments at a time."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "添付ファイルは一度に 4 つまで追加できます。"
+            "value": "添付ファイルは一度に 9 つまで追加できます。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "한 번에 최대 4개의 첨부 파일을 추가하세요."
+            "value": "한 번에 최대 9개의 첨부 파일을 추가하세요."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "一次最多添加 4 个附件。"
-          }
-        }
-      }
-    },
-    "一次最多添加 4 个附件，文件文字总量不能超过 48 KB。请减少附件后重试。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "A maximum of 4 attachments can be added at a time, and the total text size of the file cannot exceed 48 KB. Please reduce the number of attachments and try again."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一度に最大 4 つの添付ファイルを追加でき、ファイルの合計テキスト サイズは 48 KB を超えることはできません。添付ファイルの数を減らして再試行してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "한 번에 최대 4개의 첨부 파일을 추가할 수 있으며 파일의 전체 텍스트 크기는 48KB를 초과할 수 없습니다. 첨부파일 수를 줄인 후 다시 시도해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一次最多添加 4 个附件，文件文字总量不能超过 48 KB。请减少附件后重试。"
+            "value": "一次最多添加 9 个附件。"
           }
         }
       }
@@ -19934,10 +19904,13 @@
       }
     },
     "已复制": {
-      "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
-      "extractionState": "manual",
-      "generatesSymbol": false,
       "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已复制"
+          }
+        },
         "en": {
           "stringUnit": {
             "state": "translated",
@@ -19947,19 +19920,13 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "コピーしました"
+            "value": "コピー済み"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "복사됨"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已复制"
           }
         }
       }
@@ -69667,28 +69634,28 @@
     },
     "尚未配对 Mac。配对后可从手机一键触发 Mac 打包上传诊断日志，也可直接在 Mac「设置 → 高级与诊断」上传。": {
       "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未配对 Mac。配对后可从手机一键触发 Mac 打包上传诊断日志，也可直接在 Mac「设置 → 高级与诊断」上传。"
+          }
+        },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac not paired yet. Once paired, you can trigger a Mac diagnostic upload from your phone or upload directly in Mac Settings → Advanced & Diagnostics."
+            "value": "No Mac paired yet. Once paired, you can trigger a redacted diagnostics upload from your iPhone, or upload directly in MoMo Mac under Settings → Advanced & Diagnostics."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac がまだペアリングされていません。ペアリングするとスマホから Mac の診断ログをアップロードでき、Mac の「設定 → 詳細と診断」からも直接アップロードできます。"
+            "value": "まだ Mac とペアリングされていません。ペアリング後に iPhone から診断ログのアップロードを実行するか、Mac 側「設定 → 詳細と診断」から直接送信できます。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac이 아직 페어링되지 않았습니다. 페어링하면 휴대폰에서 Mac 진단 로그 업로드를 실행하거나 Mac 설정 → 고급 및 진단에서 직접 업로드할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "尚未配对 Mac。配对后可从手机一键触发 Mac 打包上传诊断日志，也可直接在 Mac「设置 → 高级与诊断」上传。"
+            "value": "아직 Mac이 페어링되지 않았습니다. 페어링 후 iPhone에서 진단 로그 업로드를 실행하거나 Mac 앱의 설정 → 고급 및 진단에서 직접 업로드할 수 있습니다."
           }
         }
       }
@@ -74088,6 +74055,706 @@
           "stringUnit": {
             "state": "translated",
             "value": "개"
+          }
+        }
+      }
+    },
+    "关于与隐私": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关于与隐私"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "About & Privacy"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアプリとプライバシー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "정보 및 개인정보 보호"
+          }
+        }
+      }
+    },
+    "隐私政策": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐私政策"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privacy Policy"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プライバシーポリシー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "개인정보 처리방침"
+          }
+        }
+      }
+    },
+    "帮助与支持": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帮助与支持"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Help & Support"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ヘルプとサポート"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도움말 및 지원"
+          }
+        }
+      }
+    },
+    "一键上传诊断日志": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一键上传诊断日志"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload Diagnostics"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "診断ログをアップロード"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "진단 로그 업로드"
+          }
+        }
+      }
+    },
+    "正在打包上传…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在打包上传…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Packaging & Uploading…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パッケージ作成・アップロード中…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "압축 및 업로드 중…"
+          }
+        }
+      }
+    },
+    "导出本地 ZIP": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出本地 ZIP"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Local ZIP"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカル ZIP を書き出す"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 ZIP 내보내기"
+          }
+        }
+      }
+    },
+    "导出中…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出中…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exporting…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書き出し中…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내보내는 중…"
+          }
+        }
+      }
+    },
+    "遇到响应超时、无法连接或异常报错时，可一键上传脱敏后的诊断日志压缩包，并将返回的诊断码发给开发者定位。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遇到响应超时、无法连接或异常报错时，可一键上传脱敏后的诊断日志压缩包，并将返回的诊断码发给开发者定位。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When experiencing timeouts, connection issues, or errors, upload a redacted diagnostics bundle in one tap and share the returned code with the developer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タイムアウト、接続不良、エラーが発生した場合、機密情報を除去した診断ログをワンタップでアップロードし、表示された診断コードを開発者に共有できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "응답 시간 초과, 연결 실패 또는 오류가 발생하면 민감 정보가 제거된 진단 로그를 원클릭으로 업로드하고 반환된 진단 코드를 개발자에게 공유하세요."
+          }
+        }
+      }
+    },
+    "可选：简单描述遇到的问题（例如：发消息一直超时）": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可选：简单描述遇到的问题（例如：发消息一直超时）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional: briefly describe the issue (e.g., messages timing out)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任意：発生した問題を簡潔に入力（例：メッセージ送信がタイムアウトする）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "선택 사항: 겪고 있는 문제를 간단히 설명하세요 (예: 메시지 전송 시간 초과)"
+          }
+        }
+      }
+    },
+    "已导出 %@（%@，共 %lld 个文件）": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导出 %@（%@，共 %lld 个文件）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exported %@ (%@, %lld files)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ を書き出しました（%@、計 %lld 件のファイル）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 내보내기 완료 (%@, 총 %lld개 파일)"
+          }
+        }
+      }
+    },
+    "隐私保护：仅上传脱敏后的运行日志、错误统计与任务元数据；不包含聊天正文、录音转写、记忆内容与任何密钥，14 天后自动清除。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐私保护：仅上传脱敏后的运行日志、错误统计与任务元数据；不包含聊天正文、录音转写、记忆内容与任何密钥，14 天后自动清除。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privacy: uploads only redacted runtime logs, error counts, and task metadata—never chat messages, transcripts, memories, or secrets. Automatically deleted after 14 days."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プライバシー保護：機密情報を除去した動作ログ、エラー統計、タスクのメタデータのみを送信します。チャット本文、文字起こし、メモリ、認証鍵は含まれず、14 日後に自動削除されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "개인정보 보호: 민감 정보가 제거된 실행 로그, 오류 통계, 작업 메타데이터만 업로드합니다. 채팅 내용, 녹음 전사, 메모리, 키는 포함되지 않으며 14일 후 자동 삭제됩니다."
+          }
+        }
+      }
+    },
+    "上传成功 · 诊断码": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上传成功 · 诊断码"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uploaded · Diagnostics Code"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップロード完了 · 診断コード"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "업로드 완료 · 진단 코드"
+          }
+        }
+      }
+    },
+    "复制诊断码": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制诊断码"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Code"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "診断コードをコピー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "진단 코드 복사"
+          }
+        }
+      }
+    },
+    "已上传 %@（%lld 个脱敏文件），请将上方诊断码发给开发者排查。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已上传 %@（%lld 个脱敏文件），请将上方诊断码发给开发者排查。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uploaded %@ (%lld redacted files). Share the diagnostics code above with the developer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（機密除去済み %lld ファイル）をアップロードしました。上の診断コードを開発者へ共有してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (비식별 파일 %lld개) 업로드 완료. 위 진단 코드를 개발자에게 공유해 주세요."
+          }
+        }
+      }
+    },
+    "正在建立与 Mac 的连接，请稍后再试。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在建立与 Mac 的连接，请稍后再试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting to your Mac. Please try again in a moment."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac に接続しています。しばらくしてから再試行してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac에 연결 중입니다. 잠시 후 다시 시도해 주세요."
+          }
+        }
+      }
+    },
+    "尚未连接到 Mac，请确认 Mac 端 MoMo 正在运行后重试。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未连接到 Mac，请确认 Mac 端 MoMo 正在运行后重试。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not connected to your Mac. Make sure MoMo Agent is running on your Mac and try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac に接続されていません。Mac で MoMo Agent が起動していることを確認して再試行してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac에 연결되어 있지 않습니다. Mac에서 MoMo Agent가 실행 중인지 확인한 뒤 다시 시도해 주세요."
+          }
+        }
+      }
+    },
+    "地点上下文与自动续录": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地点上下文与自动续录"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location Context & Auto-Resume"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所コンテキストと自動再開"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 컨텍스트 및 자동 재개"
+          }
+        }
+      }
+    },
+    "默认关闭。开启后以低功耗记录录音所在大致区域（同步至 iPhone「到访地点」与生活手账），并辅助通话、Siri 等中断后 1 小时内自动续录（电量 ≤10% 自动停用），不写入体能训练或健身圆环。建议在手表「设置 → 通用 → 返回表盘 → MoMo Agent」开启「返回 App」以提升续录稳定性。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。开启后以低功耗记录录音所在大致区域（同步至 iPhone「到访地点」与生活手账），并辅助通话、Siri 等中断后 1 小时内自动续录（电量 ≤10% 自动停用），不写入体能训练或健身圆环。建议在手表「设置 → 通用 → 返回表盘 → MoMo Agent」开启「返回 App」以提升续录稳定性。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off by default. When enabled, records low-power coarse region context during recording (syncing with iPhone Visits & Life Journal) and helps auto-resume for up to 1 hour after calls or Siri (stops at ≤10% battery) without writing workouts or Activity rings. Enable Return to App under Watch Settings → General → Return to Clock → MoMo Agent for best reliability."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デフォルトはオフです。オンにすると録音中におおよそのエリアを低電力で記録し（iPhone「訪問した場所」やライフジャーナルに同期）、通話や Siri による中断後も最大 1 時間自動再開を支援します（バッテリー 10% 以下で自動停止）。ワークアウトやアクティビティリングには書き込みません。安定性向上のため、Watch の「設定 → 一般 → 時計に戻る → MoMo Agent」で「App に戻る」をオンにすることをおすすめします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기본값은 꺼짐입니다. 켜면 녹음 중 저전력으로 대략적인 지역 맥락을 기록하고(iPhone ‘방문 장소’ 및 일상 저널과 동기화), 통화·Siri 중단 후 최대 1시간 동안 자동 재개를 돕습니다(배터리 10% 이하 시 자동 중지). 운동 기록이나 활동 링에는 쓰지 않습니다. 안정성을 높이려면 Watch ‘설정 → 일반 → 시계로 돌아가기 → MoMo Agent’에서 ‘앱으로 돌아가기’를 켜세요."
+          }
+        }
+      }
+    },
+    "地点与自动续录：已关闭": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地点与自动续录：已关闭"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location & Auto-Resume: Off"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所・自動再開：オフ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 및 자동 재개: 꺼짐"
+          }
+        }
+      }
+    },
+    "地点与自动续录：已记录大致区域": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地点与自动续录：已记录大致区域"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location & Auto-Resume: Region Recorded"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所・自動再開：エリア記録済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 및 자동 재개: 지역 기록됨"
+          }
+        }
+      }
+    },
+    "地点与自动续录：已开启": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地点与自动续录：已开启"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location & Auto-Resume: On"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所・自動再開：オン"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 및 자동 재개: 켜짐"
+          }
+        }
+      }
+    },
+    "地点与自动续录：等待定位授权": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地点与自动续录：等待定位授权"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location & Auto-Resume: Awaiting Permission"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所・自動再開：位置情報の許可待ち"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 및 자동 재개: 위치 권한 대기 중"
+          }
+        }
+      }
+    },
+    "地点与自动续录：未开启（需手表定位权限）": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地点与自动续录：未开启（需手表定位权限）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location & Auto-Resume: Off (Watch Location Needed)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所・自動再開：オフ（Watch 位置情報が必要）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 및 자동 재개: 꺼짐(Watch 위치 권한 필요)"
+          }
+        }
+      }
+    },
+    "地点与自动续录：未开启": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地点与自动续录：未开启"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location & Auto-Resume: Inactive"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "場所・自動再開：待機中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 및 자동 재개: 비활성"
+          }
+        }
+      }
+    },
+    "开启后，若在 Apple Watch「录音信息」中同时启用「地点上下文与自动续录」，手表端记录的大致区域也会补充到你的时间轴与手账。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，若在 Apple Watch「录音信息」中同时启用「地点上下文与自动续录」，手表端记录的大致区域也会补充到你的时间轴与手账。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When enabled, coarse region context recorded on Apple Watch (if you also opt in under Watch → Recording Info → Location Context & Auto-Resume) enriches your timeline and life journal too."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オンにすると、Apple Watch の「録音情報 → 場所コンテキストと自動再開」も有効にしている場合、Watch 側で記録されたおおよそのエリアもタイムラインやライフジャーナルに反映されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "켜면 Apple Watch ‘녹음 정보 → 위치 컨텍스트 및 자동 재개’를 함께 활성화한 경우 Watch에서 기록한 대략적인 지역 맥락도 타임라인과 일상 저널에 반영됩니다."
           }
         }
       }

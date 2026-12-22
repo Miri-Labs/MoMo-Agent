@@ -344,6 +344,17 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
             AgentAttachment(name: "c.png", kind: .image, mediaType: "image/png", byteCount: 40 * 1024 * 1024, assetSHA256: digest),
         ]))
 
+        // Up to 9 attachments per message are allowed; 10 must be rejected.
+        let smallPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let nineImages = (1...9).map { idx in
+            AgentAttachment(name: "photo-\(idx).png", kind: .image, mediaType: "image/png", byteCount: smallPNG.count, data: smallPNG)
+        }
+        XCTAssertNoThrow(try AgentAttachment.validate(nineImages))
+        let tenImages = nineImages + [
+            AgentAttachment(name: "photo-10.png", kind: .image, mediaType: "image/png", byteCount: smallPNG.count, data: smallPNG)
+        ]
+        XCTAssertThrowsError(try AgentAttachment.validate(tenImages))
+
         let json = """
         {"id":"11111111-1111-1111-1111-111111111111","name":"dream.png","kind":"image","media_type":"image/png","byte_count":5242880,"asset_sha256":"\(digest)"}
         """

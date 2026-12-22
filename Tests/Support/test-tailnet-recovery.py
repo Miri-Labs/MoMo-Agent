@@ -295,6 +295,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         try await verifyRebuildRateLimit(directory: directory)
         try await verifyZombieRecoverySuite()
         try await testDirectInMemoryFFI()
+        try await verifyLongForegroundBreakDERPCoalescing()
         print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, direct FFI stream & lane reset")
     }
 
@@ -1460,6 +1461,48 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.setWakeDelay(nil)
         await raceNet.close()
         print("PASS: Notification-tap concurrent lane reset race, duplicate statusJSON, and 3s breakDERP coalescing verified")
+    }
+
+    @MainActor private static func verifyLongForegroundBreakDERPCoalescing() async throws {
+        // Verify prepareForLongForegroundWake arms breakDERP synchronously before attachment uploads start
+        // so both immediate (proxyCheck == nil) and in-flight longForeground ensureForegroundReady(breakDERP: true)
+        // calls coalesce with armedFreshBreakDERP == false instead of double-recovering or killing uploads.
+        let fgDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fgDir) }
+        try FileManager.default.createDirectory(at: fgDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"], health: [])
+        let fgNet = EmbeddedTailnet(directory: fgDir, device: "long-fg-wake")
+        try await fgNet.start()
+
+        // Case A: probeMac(.longForeground) runs ensureForegroundReady(breakDERP: true) immediately while proxyCheck == nil.
+        fgNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.setWakeDelay(.milliseconds(60))
+        let armedImmediate = fgNet.prepareForLongForegroundWake(peer: "100.118.16.18")
+        precondition(armedImmediate, "prepareForLongForegroundWake must arm fresh breakDERP after suspension")
+        let immediateReArmed = await fgNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(!immediateReArmed, "Immediate ensureForegroundReady(breakDERP: true) while proxyCheck == nil must coalesce with already-armed wakeBreakDERP instead of returning true")
+        precondition(Probe.wakes == [true], "Immediate longForeground probe must execute exactly one breakDERP=true wake; got \(Probe.wakes)")
+
+        // Case B: .attachments dial starts checkProxyIfNeeded() first, then concurrent ensureForegroundReady arrives in-flight.
+        fgNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.setWakeDelay(.milliseconds(100))
+        let armedLongFG = fgNet.prepareForLongForegroundWake(peer: "100.118.16.18")
+        precondition(armedLongFG, "prepareForLongForegroundWake must arm fresh breakDERP after suspension")
+        let attReq = URLRequest(url: URL(string: "http://100.118.16.18:8767/momo/v1/conversation/attachments")!)
+        let attTask = Task { try await fgNet.openDirectByteStream(attReq, lane: .attachments) }
+        try await Task.sleep(for: .milliseconds(25))
+        let longFGReArmed = await fgNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        let attStream = try await attTask.value
+        attStream.cancel()
+        precondition(!longFGReArmed, "Concurrent longForeground probe must coalesce with prepareForLongForegroundWake instead of firing a second breakDERP")
+        precondition(Probe.wakes == [true], "Long foreground wake + attachment upload must execute exactly one breakDERP=true wake; got \(Probe.wakes)")
+        Probe.setWakeDelay(nil)
+        await fgNet.close()
+        print("PASS: Long-foreground breakDERP coalescing (immediate + in-flight before .attachments upload) verified")
     }
 }
 

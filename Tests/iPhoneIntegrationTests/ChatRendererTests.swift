@@ -1072,6 +1072,62 @@ final class ChatRendererTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(bubbleTop, headerInset, "First short message must start cleanly below the top safeAreaBar soft-edge blur mask")
     }
 
+    func testPhoneHeaderViewportDoesNotExposeInitialZeroInset() async throws {
+        guard #available(iOS 26, *) else { return }
+        @MainActor final class Recorder {
+            var values: [CGFloat] = []
+        }
+        let recorder = Recorder()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let host = UIHostingController(rootView: PhoneHeaderViewport { inset in
+            Color.clear.onChange(of: inset, initial: true) { _, value in
+                recorder.values.append(value)
+            }
+        }.phoneScrollHeader { Color.clear.frame(height: 180) })
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        host.view.layoutIfNeeded()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (recorder.values.last ?? 0) < 180 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(recorder.values.isEmpty)
+        XCTAssertTrue(recorder.values.allSatisfy { $0 >= 98 }, "Every observed inset must reserve the floating header: \(recorder.values)")
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(recorder.values.last), 180, "The measured header inset must replace the initial placeholder")
+    }
+
+    func testPhoneHeaderViewportReportsZeroForZeroOverlap() async throws {
+        guard #available(iOS 26, *) else { return }
+        @MainActor final class Recorder {
+            var values: [CGFloat] = []
+        }
+        let recorder = Recorder()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let host = UIHostingController(rootView: PhoneHeaderViewport { inset in
+            Color.clear.onChange(of: inset, initial: true) { _, value in
+                recorder.values.append(value)
+            }
+        }.ignoresSafeArea(.container, edges: .top))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        host.view.layoutIfNeeded()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (recorder.values.last ?? 160) > 0.5 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(try XCTUnwrap(recorder.values.last), 0, accuracy: 0.5, "A genuine zero overlap must not retain the initial placeholder")
+    }
+
     func testReadingPositionRestoresOnlyItsSessionAcrossRendererRecreation() async throws {
         let first = UUID(), second = UUID()
         let body = (1...80).map { "第\($0)段：这是已保存的长会话内容。" }.joined(separator: "\n\n")

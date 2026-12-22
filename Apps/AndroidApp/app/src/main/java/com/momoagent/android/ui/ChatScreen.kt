@@ -250,23 +250,30 @@ fun ChatScreen(
         }
     }
 
-    fun addImage(uri: Uri) {
-        if (store.state.value.attachments.size >= 4) {
+    fun addImages(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (store.state.value.attachments.size + uris.size > AgentAttachment.MAX_ATTACHMENT_COUNT) {
             attachmentFailure = context.getString(R.string.chat_attachment_limit)
             return
         }
         scope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { imageAttachment(context, uri) } }
-            result.onSuccess { item ->
-                if (!store.addAttachment(item)) {
-                    attachmentFailure = context.getString(R.string.chat_attachment_invalid)
+            for (uri in uris) {
+                if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
+                    attachmentFailure = context.getString(R.string.chat_attachment_limit)
+                    break
                 }
-            }.onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+                val result = withContext(Dispatchers.IO) { runCatching { imageAttachment(context, uri) } }
+                result.onSuccess { item ->
+                    if (!store.addAttachment(item)) {
+                        attachmentFailure = context.getString(R.string.chat_attachment_invalid)
+                    }
+                }.onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+            }
         }
     }
 
     fun addDocument(uri: Uri) {
-        if (store.state.value.attachments.size >= 4) {
+        if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
             attachmentFailure = context.getString(R.string.chat_attachment_limit)
             return
         }
@@ -277,8 +284,10 @@ fun ChatScreen(
         }
     }
 
-    val photoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let(::addImage)
+    val photoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(AgentAttachment.MAX_ATTACHMENT_COUNT),
+    ) { uris ->
+        addImages(uris)
     }
     val documentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(::addDocument)

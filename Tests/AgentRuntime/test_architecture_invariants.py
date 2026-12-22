@@ -1605,6 +1605,117 @@ fun renderViaUnsafe(web: WebView, payload: String) {
             self.assertEqual(len(v_json), 1, v_json)
             self.assertIn("invalid JSON", v_json[0])
 
+    def test_attachment_count_limit_parity_guard_is_falsifiable(self) -> None:
+        self.assertEqual(INV._find_attachment_count_limit_parity_violations(ROOT), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "Apps/MacApp/Runtime/superagent_gateway.py": (
+                    "MAX_MESSAGE_ATTACHMENT_COUNT = 9\n"
+                    "class GW:\n"
+                    "    def _validate_attachments(self, raw):\n"
+                    "        if not 1 <= len(raw) <= MAX_MESSAGE_ATTACHMENT_COUNT:\n"
+                    "            raise ValueError('bad')\n"
+                ),
+                "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift": "public static let maxAttachmentCount = 9\n",
+                "Apps/AndroidApp/app/src/main/java/com/momoagent/android/data/AgentModels.kt": "const val MAX_ATTACHMENT_COUNT: Int = 9\n",
+                "Apps/ClientUI/ClientControls.swift": "let ok = attachments.count < AgentAttachment.maxAttachmentCount\n",
+                "Apps/ClientUI/ComposerSurface.swift": "let ok = attachments.count < AgentAttachment.maxAttachmentCount\n",
+                "Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ConversationStore.kt": "val ok = list.size < AgentAttachment.MAX_ATTACHMENT_COUNT\n",
+                "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt": "val ok = list.size < AgentAttachment.MAX_ATTACHMENT_COUNT\n",
+            }
+            for rel, content in files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            self.assertEqual(INV._find_attachment_count_limit_parity_violations(root), [])
+
+            # Mutation 1: Python drifts back to 4 while clients stay at 9
+            (root / "Apps/MacApp/Runtime/superagent_gateway.py").write_text(
+                files["Apps/MacApp/Runtime/superagent_gateway.py"].replace("= 9", "= 4"),
+                encoding="utf-8",
+            )
+            v_drift = INV._find_attachment_count_limit_parity_violations(root)
+            self.assertEqual(len(v_drift), 1, v_drift)
+            self.assertIn("drift or regression", v_drift[0])
+
+            # Mutation 2: _validate_attachments ignores MAX_MESSAGE_ATTACHMENT_COUNT
+            (root / "Apps/MacApp/Runtime/superagent_gateway.py").write_text(
+                "MAX_MESSAGE_ATTACHMENT_COUNT = 9\n"
+                "class GW:\n"
+                "    def _validate_attachments(self, raw):\n"
+                "        if len(raw) > 4:\n"
+                "            raise ValueError('bad')\n",
+                encoding="utf-8",
+            )
+            v_val = INV._find_attachment_count_limit_parity_violations(root)
+            self.assertEqual(len(v_val), 1, v_val)
+            self.assertIn("_validate_attachments", v_val[0])
+
+            # Mutation 3: UI file references shared constant AND leaves a stray hardcoded `4` guard
+            (root / "Apps/MacApp/Runtime/superagent_gateway.py").write_text(
+                files["Apps/MacApp/Runtime/superagent_gateway.py"], encoding="utf-8"
+            )
+            (root / "Apps/ClientUI/ComposerSurface.swift").write_text(
+                "let ok = attachments.count < AgentAttachment.maxAttachmentCount\nlet bad = attachmentsCount < 4\n",
+                encoding="utf-8",
+            )
+            v_stray = INV._find_attachment_count_limit_parity_violations(root)
+            self.assertEqual(len(v_stray), 1, v_stray)
+            self.assertIn("stray hardcoded `4`", v_stray[0])
+
+            # Mutation 4: missing required UI file must fail instead of silently passing
+            (root / "Apps/ClientUI/ComposerSurface.swift").unlink()
+            v_missing = INV._find_attachment_count_limit_parity_violations(root)
+            self.assertEqual(len(v_missing), 1, v_missing)
+            self.assertIn("missing required", v_missing[0])
+
+    def test_chat_outbox_recovery_guard_is_falsifiable(self) -> None:
+        real_store = (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RemoteTaskStore.swift").read_text(encoding="utf-8")
+        real_phone = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8")
+        real_tailnet = (ROOT / "Apps/ClientUI/Network/EmbeddedTailnet.swift").read_text(encoding="utf-8")
+        real_settings = (ROOT / "Apps/iPhoneApp/Features/Settings/SettingsView.swift").read_text(encoding="utf-8")
+        real_desktop = (ROOT / "Apps/MacApp/Desktop/DesktopModelConnection.swift").read_text(encoding="utf-8")
+        self.assertEqual(
+            INV._find_chat_outbox_recovery_violations(
+                real_store, real_phone, real_tailnet, real_settings, real_desktop
+            ),
+            [],
+        )
+
+        # Mutation 1: deleting cancelPendingAttachmentUploads() call inside stopActiveNetworkTasks()
+        mut_store = real_store.replace("cancelPendingAttachmentUploads()", "// removed", 1)
+        v1 = INV._find_chat_outbox_recovery_violations(
+            mut_store, real_phone, real_tailnet, real_settings, real_desktop
+        )
+        self.assertTrue(any("cancelPendingAttachmentUploads" in m for m in v1), v1)
+
+        # Mutation 2: calling prepareForLongForegroundWake AFTER store.foreground()
+        mut_phone = real_phone.replace(
+            "if wasLongSuspension, let connection, connection.network == \"tailscale\" {\n"
+            "            if tailnet.prepareForLongForegroundWake(peer: connection.baseURL.host) {\n"
+            "                store?.noteTransportRecovery()\n"
+            "            }\n"
+            "        }",
+            "// moved after",
+            1,
+        ).replace(
+            "store.foreground()",
+            "store.foreground()\n            _ = tailnet.prepareForLongForegroundWake(peer: nil)",
+            1,
+        )
+        v2 = INV._find_chat_outbox_recovery_violations(
+            real_store, mut_phone, real_tailnet, real_settings, real_desktop
+        )
+        self.assertTrue(any("BEFORE store.foreground()" in m for m in v2), v2)
+
+        # Mutation 3: dropping outboxDiagnosticsSummary() from iOS SettingsView
+        mut_settings = real_settings.replace("store.outboxDiagnosticsSummary()", "[:]")
+        v3 = INV._find_chat_outbox_recovery_violations(
+            real_store, real_phone, real_tailnet, mut_settings, real_desktop
+        )
+        self.assertTrue(any("SettingsView.swift" in m for m in v3), v3)
+
     def test_phone_header_viewport_guard_is_falsifiable(self) -> None:
         real_src = (ROOT / "Apps/ClientUI/ClientPageSurface.swift").read_text(encoding="utf-8")
         self.assertEqual(INV._find_phone_header_viewport_violations(real_src), [])

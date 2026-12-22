@@ -53,21 +53,29 @@ class ReleaseVerifierTests(unittest.TestCase):
         self.write_plist(self.app / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios", CFBundleExecutable="MoMoAgent",
             MoMoGmailAuthentication="userProvided",
+            MoMoDistributionChannel="auto",
+            MoMoPushEnvironment="development",
+            ITSAppUsesNonExemptEncryption=False,
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
             UIBackgroundModes=["audio", "processing", "fetch", "remote-notification"], BGTaskSchedulerPermittedIdentifiers=[
                 "com.momoagent.ios.context.delivery", "com.momoagent.ios.chat.refresh"]))
         self.write_plist(self.watch / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios.watchkitapp", CFBundleExecutable="MoMoAgentWatch",
+            ITSAppUsesNonExemptEncryption=False,
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
-            UIBackgroundModes=["audio"], NSMicrophoneUsageDescription="Synthetic verifier fixture.",
+            UIBackgroundModes=["audio", "location"], NSMicrophoneUsageDescription="Synthetic verifier fixture.",
             WKApplication=True, WKCompanionAppBundleIdentifier="com.momoagent.ios",
             WKRunsIndependentlyOfCompanionApp=True))
         self.write_plist(self.widget / "Info.plist", dict(
             CFBundleIdentifier="com.momoagent.ios.watchkitapp.widget", CFBundleExecutable="MoMoAgentWatchWidget",
+            ITSAppUsesNonExemptEncryption=False,
             CFBundleShortVersionString="1.2.3", CFBundleVersion="42",
             NSExtension=dict(NSExtensionPointIdentifier="com.apple.widgetkit-extension")))
-        self.write_plist(self.app / "PrivacyInfo.xcprivacy", self.privacy(DiskSpace="85F4.1"))
-        self.write_plist(self.watch / "PrivacyInfo.xcprivacy", self.privacy(DiskSpace="E174.1", SystemBootTime="35F9.1"))
+        self.write_plist(self.app / "PrivacyInfo.xcprivacy", self.privacy(
+            DiskSpace=["85F4.1", "E174.1"], UserDefaults="CA92.1", FileTimestamp="C617.1", SystemBootTime="35F9.1"))
+        self.write_plist(self.watch / "PrivacyInfo.xcprivacy", self.privacy(
+            DiskSpace="E174.1", SystemBootTime="35F9.1", FileTimestamp="C617.1", UserDefaults="CA92.1"))
+        self.write_plist(self.widget / "PrivacyInfo.xcprivacy", self.privacy(UserDefaults="CA92.1"))
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -78,9 +86,14 @@ class ReleaseVerifierTests(unittest.TestCase):
 
     @staticmethod
     def privacy(**entries):
-        return dict(NSPrivacyAccessedAPITypes=[dict(
-            NSPrivacyAccessedAPIType="NSPrivacyAccessedAPICategory" + category,
-            NSPrivacyAccessedAPITypeReasons=[reason]) for category, reason in entries.items()])
+        return dict(
+            NSPrivacyTracking=False,
+            NSPrivacyTrackingDomains=[],
+            NSPrivacyCollectedDataTypes=[],
+            NSPrivacyAccessedAPITypes=[dict(
+                NSPrivacyAccessedAPIType="NSPrivacyAccessedAPICategory" + category,
+                NSPrivacyAccessedAPITypeReasons=reason if isinstance(reason, list) else [reason])
+                for category, reason in entries.items()])
 
     def change_info(self, bundle, **changes):
         path = bundle / "Info.plist"
@@ -121,8 +134,9 @@ class ReleaseVerifierTests(unittest.TestCase):
 
     def test_beta_requires_its_own_identity_background_tasks_and_companion(self):
         beta_id = "com.momoagent.ios.beta"
-        self.change_info(self.app, CFBundleIdentifier=beta_id, BGTaskSchedulerPermittedIdentifiers=[
-            beta_id + ".context.delivery", beta_id + ".chat.refresh"])
+        self.change_info(self.app, CFBundleIdentifier=beta_id, MoMoDistributionChannel="testflight",
+                         BGTaskSchedulerPermittedIdentifiers=[
+                             beta_id + ".context.delivery", beta_id + ".chat.refresh"])
         self.change_info(self.watch, CFBundleIdentifier=beta_id + ".watchkitapp",
                          WKCompanionAppBundleIdentifier=beta_id)
         self.change_info(self.widget, CFBundleIdentifier=beta_id + ".watchkitapp.widget")
@@ -131,6 +145,34 @@ class ReleaseVerifierTests(unittest.TestCase):
         self.change_info(self.watch, WKCompanionAppBundleIdentifier="com.momoagent.ios")
         result = verifier.audit(self.app, self.version_config, variant="beta")
         self.assertFalse(result["checks"]["watch_companion_declared"])
+
+    def test_appstore_variant_requires_appstore_identity_channel_and_production_push(self):
+        appstore_id = "com.xiyee.momoagent.ios"
+        self.change_info(
+            self.app,
+            CFBundleIdentifier=appstore_id,
+            MoMoDistributionChannel="appstore",
+            MoMoPushEnvironment="production",
+            BGTaskSchedulerPermittedIdentifiers=[
+                appstore_id + ".context.delivery", appstore_id + ".chat.refresh",
+            ],
+        )
+        self.change_info(self.watch, CFBundleIdentifier=appstore_id + ".watchkitapp",
+                         WKCompanionAppBundleIdentifier=appstore_id)
+        self.change_info(self.widget, CFBundleIdentifier=appstore_id + ".watchkitapp.widget")
+        self.assertEqual(verifier.audit(self.app, self.version_config, variant="appstore")["status"], "passed")
+
+        for bad_channel in ("auto", "testflight", "$(MOMO_DISTRIBUTION_CHANNEL)", ""):
+            self.change_info(self.app, MoMoDistributionChannel=bad_channel)
+            result = verifier.audit(self.app, self.version_config, variant="appstore")
+            self.assertEqual(result["status"], "failed")
+            self.assertFalse(result["checks"]["phone_distribution_channel_valid"])
+        self.change_info(self.app, MoMoDistributionChannel="appstore")
+
+        self.change_info(self.app, MoMoPushEnvironment="development")
+        result = verifier.audit(self.app, self.version_config, variant="appstore")
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["checks"]["phone_push_environment_valid"])
 
     def test_local_upgrade_preserves_legacy_identity_without_weakening_release_checks(self):
         legacy = "com.watchmylife.ios"
@@ -307,6 +349,8 @@ class ReleaseVerifierTests(unittest.TestCase):
                      "com.momoagent.ios.transcription.processing", "com.momoagent.ios.transcription.continued.*",
                      "com.momoagent.ios.insights.processing"])),
                  (self.watch, "watch_audio_background_declared", dict(UIBackgroundModes=[])),
+                 (self.watch, "watch_audio_background_declared", dict(UIBackgroundModes=["location"])),
+                 (self.watch, "watch_audio_background_declared", dict(UIBackgroundModes=["audio", "workout-processing"])),
                  (self.watch, "watch_companion_declared", dict(WKApplication=False)),
                  (self.watch, "watch_companion_declared", dict(WKCompanionAppBundleIdentifier="other.app")),
                  (self.watch, "watch_companion_declared", dict(WKRunsIndependentlyOfCompanionApp=False))]
@@ -318,6 +362,11 @@ class ReleaseVerifierTests(unittest.TestCase):
                 self.assert_rejected(check)
                 path.write_bytes(original)
 
+        self.change_info(self.watch, UIBackgroundModes=["audio"])
+        self.assertEqual(self.audit()["status"], "passed")
+        self.change_info(self.watch, UIBackgroundModes=["audio", "location"])
+        self.assertEqual(self.audit()["status"], "passed")
+
     def test_watch_microphone_description_requires_nonempty_string(self):
         for value in ("", "  ", 42, ["invalid"], {"invalid": True}):
             with self.subTest(description=value):
@@ -326,7 +375,15 @@ class ReleaseVerifierTests(unittest.TestCase):
 
     def test_each_privacy_reason_is_checked_and_malformed_plists_fail_closed(self):
         for bundle, check in [(self.app, "phone_disk_display_reason"),
-                              (self.watch, "watch_disk_write_reason"), (self.watch, "watch_elapsed_time_reason")]:
+                              (self.app, "phone_disk_write_reason"),
+                              (self.app, "phone_user_defaults_reason"),
+                              (self.app, "phone_file_timestamp_reason"),
+                              (self.app, "phone_boot_time_reason"),
+                              (self.watch, "watch_disk_write_reason"),
+                              (self.watch, "watch_elapsed_time_reason"),
+                              (self.watch, "watch_file_timestamp_reason"),
+                              (self.watch, "watch_user_defaults_reason"),
+                              (self.widget, "widget_user_defaults_reason")]:
             path = bundle / "PrivacyInfo.xcprivacy"
             original = path.read_bytes()
             for value in (self.privacy(), [], dict(NSPrivacyAccessedAPITypes=42),
@@ -337,6 +394,20 @@ class ReleaseVerifierTests(unittest.TestCase):
             path.write_bytes(b"not a plist")
             self.assert_rejected(check, "input_or_tool_unavailable")
             path.write_bytes(original)
+        for role, bundle in (("phone", self.app), ("watch", self.watch), ("widget", self.widget)):
+            with self.subTest(role=role, fault="export_compliance"):
+                self.change_info(bundle, ITSAppUsesNonExemptEncryption=True)
+                self.assert_rejected(role + "_export_compliance_declared")
+                self.change_info(bundle, ITSAppUsesNonExemptEncryption=False)
+            with self.subTest(role=role, fault="tracking_domains_nonempty"):
+                privacy_path = bundle / "PrivacyInfo.xcprivacy"
+                original_privacy = privacy_path.read_bytes()
+                tampered = plistlib.loads(original_privacy)
+                tampered["NSPrivacyTrackingDomains"] = ["track.example.com"]
+                self.write_plist(privacy_path, tampered)
+                self.assert_rejected(role + "_privacy_tracking_disabled")
+                privacy_path.write_bytes(original_privacy)
+        self.assertEqual(self.audit()["status"], "passed")
 
     def test_architecture_tool_error_timeout_or_invalid_output_never_passes(self):
         for outcome in (subprocess.CompletedProcess([], 1, b"", b"synthetic error"),
