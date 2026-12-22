@@ -113,24 +113,25 @@ import UIKit
         if app.buttons["onboarding.finish"].waitForExistence(timeout: 5) { app.buttons["onboarding.finish"].tap() }
         let input = app.textViews["remote.input"]
         XCTAssertTrue(input.waitForExistence(timeout: 30), app.debugDescription)
-        input.tap(); input.typeText("Keep this draft")
         let start = app.buttons["assistant.voice.start"]
+        let send = app.buttons["remote.send"]
         let cancel = app.buttons["assistant.voice.cancel"]
         let finish = app.buttons["assistant.voice.finish"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(send.exists, "Empty composer should show microphone button instead of send button.")
         XCTAssertGreaterThanOrEqual(start.frame.width, 44)
-        capture(app, "Voice input beside the editable draft")
+        capture(app, "Liquid Glass composer showing microphone when empty")
 
         start.tap()
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
         if allow.waitForExistence(timeout: 5) { allow.tap() }
         XCTAssertTrue(finish.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertFalse(app.buttons["remote.send"].exists)
-        XCTAssertFalse(input.exists, "Keep the existing draft out of the recording panel.")
-        capture(app, "Recording panel with draft hidden")
+        XCTAssertFalse(send.exists)
+        XCTAssertFalse(input.exists, "Keep the composer input out of the recording panel.")
+        capture(app, "Recording panel active")
         cancel.tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
-        XCTAssertEqual(input.value as? String, "Keep this draft")
 
         start.tap()
         XCTAssertTrue(finish.waitForExistence(timeout: 10))
@@ -138,7 +139,6 @@ import UIKit
         app.buttons["完成"].firstMatch.tap()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
         XCTAssertFalse(cancel.exists)
-        XCTAssertEqual(input.value as? String, "Keep this draft")
 
         start.tap()
         XCTAssertTrue(finish.waitForExistence(timeout: 10))
@@ -146,8 +146,7 @@ import UIKit
         app.activate()
         XCTAssertTrue(start.waitForExistence(timeout: 5))
         XCTAssertFalse(cancel.exists)
-        XCTAssertEqual(input.value as? String, "Keep this draft")
-        capture(app, "Draft retained after backgrounding")
+        capture(app, "Voice recording cancelled after backgrounding")
 
         app.terminate()
         app.resetAuthorizationStatus(for: .microphone)
@@ -158,9 +157,11 @@ import UIKit
         XCTAssertTrue(deny.waitForExistence(timeout: 5), springboard.debugDescription)
         deny.tap()
         XCTAssertTrue(app.buttons["打开设置"].waitForExistence(timeout: 5))
-        XCTAssertEqual(input.value as? String, "Keep this draft")
         XCTAssertFalse(finish.exists)
-        capture(app, "Microphone permission denial preserves the draft")
+        capture(app, "Microphone permission denial prompt")
+        input.tap(); input.typeText("Keep this draft")
+        XCTAssertTrue(send.waitForExistence(timeout: 5), "Typing text should switch the trailing button to Send.")
+        XCTAssertFalse(start.exists, "Microphone button should yield to Send while text is entered.")
         let (data, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:19277/test/status")!)
         let receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(receipt["submission_attempts"] as? Int, 0, "Dictation must not submit a message.")
