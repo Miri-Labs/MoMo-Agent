@@ -1947,7 +1947,9 @@ public final class RemoteTaskStore {
     /// or `PhoneInboxRefresh`) without starting a foreground SSE subscription or putting foreground
     /// connection state into backoff on transient wake failures.
     @discardableResult public func deliverPendingInBackground() async throws -> Bool {
+        guard observing == nil else { return false }
         guard hasPendingOutboxDelivery else { return false }
+        guard inFlightSubmissions.isEmpty && !serialSubmissionInFlight else { return false }
         guard canContactServer, !serverIsThrottling else { throw URLError(.resourceUnavailable) }
         let previousConnectionState = connectionState
         let previousConnectionFailures = connectionFailures
@@ -1956,6 +1958,8 @@ public final class RemoteTaskStore {
             await discoverConversation(bestEffort: true, timeout: 12)
             try Task.checkCancellation()
         }
+        guard observing == nil else { return false }
+        guard inFlightSubmissions.isEmpty && !serialSubmissionInFlight else { return false }
         guard canContactServer, !serverIsThrottling else { throw URLError(.resourceUnavailable) }
         // Background wakes own their own OS retry schedule; never inherit a stale foreground
         // backoff deadline or poison foreground `connectionState` on a transient wake failure.
@@ -1965,21 +1969,23 @@ public final class RemoteTaskStore {
         let pendingBefore = Set(tasks.filter { Self.isEligibleForOutboxDelivery($0) }.map(\.id))
         guard !pendingBefore.isEmpty else { return false }
         await deliverPending(userInitiated: false)
+        try Task.checkCancellation()
         if observing == nil && !serverIsThrottling && connectionState == .retrying {
-            connectionState = previousConnectionState == .ready ? .ready : previousConnectionState
+            connectionState = previousConnectionState
             connectionFailures = previousConnectionFailures
             nextConnectionAttempt = previousNextAttempt
         }
         if connectionState == .authenticationRequired {
             throw URLError(.userAuthenticationRequired)
         }
+        guard observing == nil else { return false }
+        if !inFlightSubmissions.isEmpty || serialSubmissionInFlight {
+            return false
+        }
         let stillPending = tasks.filter {
             pendingBefore.contains($0.id) && Self.isEligibleForOutboxDelivery($0)
         }
         if !stillPending.isEmpty {
-            if stillPending.allSatisfy({ inFlightSubmissions.contains($0.id) }) {
-                return false
-            }
             throw URLError(.networkConnectionLost)
         }
         return true
@@ -2980,15 +2986,11 @@ public final class RemoteTaskStore {
         while let next = tasks.first(where: { task in
             let laneBusy = !inFlightSubmissions.isEmpty || serialSubmissionInFlight
             let allowedWhileBusy = userInitiated && canSubmitConcurrently(task) && freshUserTaskIDs.contains(task.id)
-            return task.run == nil
-                && task.steeringRecovered != true
-                && !task.needsReview
+            return Self.isEligibleForOutboxDelivery(task)
                 && !inFlightSubmissions.contains(task.id)
                 && !attempted.contains(task.id)
                 && (!laneBusy || allowedWhileBusy)
                 && (canSubmitConcurrently(task) || !serialSubmissionInFlight)
-                && (!task.deliveryFailed || task.backgroundMessageIDs != nil)
-                && (task.backgroundMessageIDs == nil || task.firstAttemptAt != nil)
         }) {
             guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
             if nextConnectionAttempt != nil {

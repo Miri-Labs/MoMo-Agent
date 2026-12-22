@@ -1907,6 +1907,37 @@ import XCTest
         let totalUploads = await wire.attachmentUploadAttempts
         XCTAssertEqual(totalUploads, 9)
     }
+
+    func testDeliverPendingInBackgroundSkipsCleanlyWhenObservingOrMultiItemSerialUploadInFlight() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableBinaryAttachmentUpload()
+        await wire.setHoldAttachmentUploads(true)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { await wire.streams.count == 1 && store.connectionState == .ready }
+
+        // Enqueue 2 attachment tasks: M1 starts uploading serially while M2 waits queued behind it.
+        let img1 = AgentAttachment(name: "m1.png", kind: .image, mediaType: "image/png", byteCount: 32, data: Data(repeating: 0x11, count: 32))
+        let img2 = AgentAttachment(name: "m2.png", kind: .image, mediaType: "image/png", byteCount: 32, data: Data(repeating: 0x22, count: 32))
+        try store.addAttachments([img1])
+        store.setDraft("第一条图")
+        _ = try store.enqueue()
+        let firstUpload = Task { await store.refresh(userInitiated: true) }
+        try await eventually { await wire.attachmentUploadAttempts == 1 }
+
+        try store.addAttachments([img2])
+        store.setDraft("第二条图")
+        _ = try store.enqueue()
+
+        // While foreground observation + M1 upload are active, deliverPendingInBackground() must
+        // return false cleanly instead of throwing networkConnectionLost and aborting PhoneContextDelivery.
+        let bgDeliveredWhileObserving = try await store.deliverPendingInBackground()
+        XCTAssertFalse(bgDeliveredWhileObserving)
+        XCTAssertEqual(store.connectionState, .ready)
+
+        await wire.setHoldAttachmentUploads(false)
+        await firstUpload.value
+    }
 }
 
 private actor LiveWire: AgentTransport {

@@ -3151,7 +3151,7 @@ def _find_phone_background_delivery_violations(source: str) -> list[str]:
                                 violations.append(
                                     f"PhoneRemoteAgent.swift: {caller_label} passes hardcoded `true` to "
                                     f"{fn_name}{call_args}; pass dynamic background state (e.g. `!self.active`) "
-                                    "because contextDelivery.request() also executes in foreground"
+                                    "for readiness gating because contextDelivery.request() also executes in foreground"
                                 )
                 worklist.append((fn_name, fn_body))
 
@@ -3189,6 +3189,155 @@ def _find_phone_background_delivery_violations(source: str) -> list[str]:
                         f"`{norm_clause}` from contextDelivery.needsDelivery (offline queue would never schedule BGTask)"
                     )
 
+    # 3. Warm `leavingForeground()` vs cold BGTask wake boundary: `contextDelivery.deliver` also runs
+    #    during foreground and warm grace-period transitions where `active == false` while `store.isObserving`
+    #    still keeps live uploads and SSE open. Destructive transport resets (`breakDERP:` != `false` or
+    #    `relayTransport?.resetConnection()`) must be gated by a cold-wake predicate checking `isObserving`.
+    cold_wake_vars: set[str] = set()
+    for decl in re.finditer(r"\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\n;]+)", deliver_body):
+        if re.search(r"\bisObserving\b", decl.group(2)):
+            cold_wake_vars.add(decl.group(1))
+    cold_wake_tokens = [r"\bisObserving\b"] + [rf"\b{re.escape(v)}\b" for v in sorted(cold_wake_vars)]
+    cold_wake_re = re.compile("|".join(cold_wake_tokens))
+
+    def _position_gated_by_cold_wake(block: str, pos: int) -> bool:
+        prefix = block[:pos]
+        # Preceding `guard ... else { ... return/throw ... }` containing a cold-wake token.
+        for gm in re.finditer(r"\bguard\b", prefix):
+            else_m = re.search(r"\belse\s*\{", prefix[gm.end() :])
+            if not else_m:
+                continue
+            cond = prefix[gm.end() : gm.end() + else_m.start()]
+            if not cold_wake_re.search(cond):
+                continue
+            body_ext = _extract_brace_block(prefix, gm.end() + else_m.end() - 1)
+            if body_ext and re.search(r"\b(?:return|throw)\b", body_ext[0]):
+                return True
+        # Enclosing `if ... { ... }` whose header checks a cold-wake token.
+        for im in re.finditer(r"\bif\b", prefix):
+            brace_idx = prefix.find("{", im.end())
+            if brace_idx == -1:
+                continue
+            cond = prefix[im.end() : brace_idx]
+            if not cold_wake_re.search(cond):
+                continue
+            ext = _extract_brace_block(block, brace_idx)
+            if ext and brace_idx < pos < ext[1]:
+                return True
+        return False
+
+    for bm in re.finditer(r"\bbreakDERP\s*:", deliver_body):
+        arg_expr = _extract_swift_arg_expr(deliver_body, bm.end()).strip()
+        norm_arg = re.sub(r"\s+", " ", arg_expr)
+        if norm_arg == "false":
+            continue
+        if norm_arg == "true":
+            if not _position_gated_by_cold_wake(deliver_body, bm.start()):
+                violations.append(
+                    "PhoneRemoteAgent.swift: contextDelivery.deliver passes unguarded `breakDERP: true`; "
+                    "leavingForeground() invokes contextDelivery.request() while active uploads/SSE are still live — "
+                    "gate destructive transport resets on cold-wake state checking `store?.isObserving != true`"
+                )
+        elif re.fullmatch(r"!\s*(?:self\s*\??\.)?active", norm_arg):
+            violations.append(
+                "PhoneRemoteAgent.swift: contextDelivery.deliver passes bare `breakDERP: !self.active`; "
+                "leavingForeground() flips `active = false` synchronously while `store.isObserving` is still live — "
+                "gate destructive transport resets on cold-wake state checking `store?.isObserving != true`"
+            )
+        elif not cold_wake_re.search(norm_arg) and not _position_gated_by_cold_wake(deliver_body, bm.start()):
+            violations.append(
+                f"PhoneRemoteAgent.swift: contextDelivery.deliver arms `breakDERP: {norm_arg}` without gating on "
+                "`isObserving` (warm leavingForeground() keeps active uploads/SSE alive while `active == false`)"
+            )
+
+    for rm in re.finditer(r"\brelayTransport\s*\??\.\s*resetConnection\s*\(", deliver_body):
+        if not _position_gated_by_cold_wake(deliver_body, rm.start()):
+            violations.append(
+                "PhoneRemoteAgent.swift: contextDelivery.deliver invokes `relayTransport?.resetConnection()` "
+                "without gating on cold-wake state checking `store?.isObserving != true` "
+                "(leavingForeground() sets `needsRelayForegroundReset = true` while live uploads/SSE are still running)"
+            )
+
+    return violations
+
+
+def _extract_swift_arg_expr(source: str, start: int) -> str:
+    """Extract a Swift call argument expression from `start` up to the next top-level `,` or `)`."""
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
+    i = start
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            if depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+                break
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "," and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+            break
+        i += 1
+    return source[start:i]
+
+
+def _find_phone_header_viewport_violations(source: str) -> list[str]:
+    """Verify `PhoneHeaderViewport` tracks `minY` via `onGeometryChange` (no `GeometryReader`),
+    measures `drawingMinY` before `.ignoresSafeArea(.container, edges: .top)`, and never silently
+    suppresses a real measured `0` inset back to a hardcoded non-zero fallback.
+    """
+    cleaned = _strip_swift_comments_and_strings(source)
+    struct_match = re.search(r"\bstruct\s+PhoneHeaderViewport\b[^{]*\{", cleaned)
+    if not struct_match:
+        return ["ClientPageSurface.swift: missing `struct PhoneHeaderViewport`"]
+    extracted = _extract_brace_block(cleaned, struct_match.end() - 1)
+    if not extracted:
+        return ["ClientPageSurface.swift: unbalanced `struct PhoneHeaderViewport` body"]
+    viewport_src, _ = extracted
+
+    violations: list[str] = []
+    if re.search(r"\bGeometryReader\b", viewport_src):
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must not use GeometryReader height rebuilds during keyboard animation"
+        )
+    if "onGeometryChange(for: CGFloat.self)" not in viewport_src or "visibleMinY" not in viewport_src:
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange(for: CGFloat.self) and visibleMinY"
+        )
+
+    drawing_idx = viewport_src.find("drawingMinY = value")
+    ignores_idx = viewport_src.find(".ignoresSafeArea(.container, edges: .top)")
+    if drawing_idx == -1 or ignores_idx == -1 or drawing_idx >= ignores_idx:
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE "
+            ".ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0"
+        )
+
+    # Reject silent zero-inset suppression (e.g. `measuredInset.flatMap { $0 > 0.5 ? $0 : nil }` or
+    # `measuredInset > 0.5 ? measuredInset : Self.initialInset`): once both geometry callbacks fire,
+    # a measured 0 must propagate rather than silently masking regressions or locking zero-overlap layouts.
+    silent_zero_patterns = (
+        re.compile(r"\.flatMap\s*\{[^}]*[<>]=?\s*[0-9.]+[^}]*\bnil\b"),
+        re.compile(r"\b(?:measuredInset|inset|headerInset)\b(?:\s*\?\?\s*[0-9.]+\s*\))?\s*(?:>|>=|<=|<)\s*[0-9.]+\s*\?"),
+        re.compile(r"\bguard\s+(?:let\s+)?(?:measuredInset|inset|headerInset)\b[^;{]*[<>]=?\s*[0-9.]+[^;{]*\belse\s*\{\s*return\s+nil\b"),
+        re.compile(r"\bif\s+(?:measuredInset|inset|headerInset)\s*<=?\s*[0-9.]+\s*\{\s*return\s+nil\b"),
+    )
+    if any(pat.search(viewport_src) for pat in silent_zero_patterns):
+        violations.append(
+            "ClientPageSurface.swift: PhoneHeaderViewport must not silently suppress measured `<= 0.5` / `0` insets "
+            "back to a hardcoded non-zero fallback (masks `drawingMinY == visibleMinY` regressions and traps genuine "
+            "zero-overlap layouts; fall back only while `measuredInset == nil`)"
+        )
+
     return violations
 
 
@@ -3220,6 +3369,22 @@ def _find_attachment_count_limit_parity_violations(root: Path) -> list[str]:
             summary = ", ".join(f"{k}={v}" for k, v in limits.items())
             violations.append(f"Per-message attachment count limit drift or regression (< 9): {summary}")
 
+    gw_path = root / "Apps/MacApp/Runtime/superagent_gateway.py"
+    if gw_path.is_file():
+        gw_text = gw_path.read_text(encoding="utf-8")
+        validate_fn = _extract_python_function(gw_text, "_validate_attachments")
+        if validate_fn is None or "MAX_MESSAGE_ATTACHMENT_COUNT" not in validate_fn:
+            violations.append(
+                "Apps/MacApp/Runtime/superagent_gateway.py: _validate_attachments must enforce MAX_MESSAGE_ATTACHMENT_COUNT"
+            )
+
+    stray_four_guard_re = re.compile(
+        r"(?:\battachments(?:Count)?\s*\.\s*(?:count|size)\s*(?:>=|<=|<|>)\s*4\b"
+        r"|\battachmentsCount\s*<\s*4\b"
+        r"|\b4\s*-\s*attachments(?:Count|\s*\.\s*count)\b"
+        r"|\bdraftAttachments\s*\.\s*count\s*\?\?\s*0\)\s*<=\s*4\b"
+        r"|\bothers\s*\.\s*size\s*>=\s*4\b)"
+    )
     ui_checks = (
         ("Apps/ClientUI/ClientControls.swift", "AgentAttachment.maxAttachmentCount"),
         ("Apps/ClientUI/ComposerSurface.swift", "AgentAttachment.maxAttachmentCount"),
@@ -3228,10 +3393,103 @@ def _find_attachment_count_limit_parity_violations(root: Path) -> list[str]:
     )
     for rel_path, token in ui_checks:
         path = root / rel_path
-        if path.is_file():
-            text = path.read_text(encoding="utf-8")
-            if token not in text:
-                violations.append(f"{rel_path}: must reference shared {token} instead of a hardcoded attachment count limit")
+        if not path.is_file():
+            violations.append(f"{rel_path}: missing required attachment-limit UI/store file")
+            continue
+        text = path.read_text(encoding="utf-8")
+        if token not in text:
+            violations.append(f"{rel_path}: must reference shared {token} instead of a hardcoded attachment count limit")
+        if stray_four_guard_re.search(text):
+            violations.append(f"{rel_path}: contains stray hardcoded `4` attachment-count guard")
+    return violations
+
+
+def _find_chat_outbox_recovery_violations(
+    remote_store_src: str,
+    phone_remote_src: str,
+    embedded_tailnet_src: str,
+    settings_view_src: str,
+    desktop_conn_src: str,
+) -> list[str]:
+    """Falsifiable call-site and lifecycle contract checks for chat outbox disconnect recovery,
+    background outbox delivery, long-foreground breakDERP coalescing, and diagnostics export.
+    """
+    violations: list[str] = []
+
+    store_funcs = {name: body for name, _, body in _extract_swift_functions(remote_store_src)}
+    for fn_name in ("stopActiveNetworkTasks", "noteTransportRecovery", "cancelBackgroundOutboxDelivery"):
+        body = store_funcs.get(fn_name)
+        if not body or not _has_swift_call_site(body, "cancelPendingAttachmentUploads"):
+            violations.append(
+                f"RemoteTaskStore.swift: {fn_name}() must invoke cancelPendingAttachmentUploads(...)"
+            )
+    submit_body = store_funcs.get("submit")
+    if not submit_body or "pendingAttachmentUploads" not in _strip_swift_comments_and_strings(submit_body):
+        violations.append("RemoteTaskStore.swift: submit() must register in-flight uploads in pendingAttachmentUploads")
+
+    bg_body = store_funcs.get("deliverPendingInBackground")
+    if not bg_body:
+        violations.append("RemoteTaskStore.swift: missing deliverPendingInBackground()")
+    else:
+        bg_clean = _strip_swift_comments_and_strings(bg_body)
+        if not re.search(r"\bguard\s+observing\s*==\s*nil\b", bg_clean):
+            violations.append("RemoteTaskStore.swift: deliverPendingInBackground() must guard `observing == nil`")
+        if not re.search(r"\binFlightSubmissions\s*\.\s*isEmpty\b", bg_clean):
+            violations.append("RemoteTaskStore.swift: deliverPendingInBackground() must yield when submissions are in flight")
+
+    req_body = store_funcs.get("request")
+    if not req_body or not re.search(r"AgentClientError\s*\.\s*http\s*\(\s*408\b", _strip_swift_comments_and_strings(req_body)):
+        violations.append("RemoteTaskStore.swift: request() must isolate HTTP 408 on healthy live SSE")
+
+    if not store_funcs.get("outboxDiagnosticsSummary"):
+        violations.append("RemoteTaskStore.swift: missing outboxDiagnosticsSummary()")
+
+    phone_funcs = {name: body for name, _, body in _extract_swift_functions(phone_remote_src)}
+    fg_body = phone_funcs.get("foreground")
+    if not fg_body:
+        violations.append("PhoneRemoteAgent.swift: missing foreground()")
+    else:
+        fg_clean = _strip_swift_comments_and_strings(fg_body)
+        wake_pos = fg_clean.find("prepareForLongForegroundWake(")
+        store_fg_pos = fg_clean.find("store.foreground(")
+        if wake_pos == -1 or store_fg_pos == -1 or wake_pos >= store_fg_pos:
+            violations.append(
+                "PhoneRemoteAgent.swift: foreground() must call prepareForLongForegroundWake(...) BEFORE store.foreground()"
+            )
+        if not _has_swift_call_site(fg_body, "noteTransportRecovery"):
+            violations.append(
+                "PhoneRemoteAgent.swift: foreground() must call store?.noteTransportRecovery() when prepareForLongForegroundWake arms a fresh breakDERP"
+            )
+
+    bg_refresh_body = phone_funcs.get("refreshInboxInBackground")
+    if not bg_refresh_body or not _has_swift_call_site(bg_refresh_body, "deliverPendingInBackground"):
+        violations.append("PhoneRemoteAgent.swift: refreshInboxInBackground() must drain pending outbox via deliverPendingInBackground()")
+    if bg_refresh_body and not re.search(r"\bguard\b[^\n{]*\bisObserving\b", _strip_swift_comments_and_strings(bg_refresh_body)):
+        violations.append("PhoneRemoteAgent.swift: refreshInboxInBackground() must guard `!store.isObserving` before transport resets")
+
+    cleaned_phone = _strip_swift_comments_and_strings(phone_remote_src)
+    cd_match = re.search(r"\bPhoneContextDelivery\s*\(", cleaned_phone)
+    cd_ext = _extract_balanced_parens(cleaned_phone, cd_match.end() - 1) if cd_match else None
+    cd_args = cd_ext[0] if cd_ext else ""
+    if "hasPendingOutboxDelivery" not in cd_args or not _has_swift_call_site(cd_args, "deliverPendingInBackground"):
+        violations.append(
+            "PhoneRemoteAgent.swift: PhoneContextDelivery must check hasPendingOutboxDelivery and invoke deliverPendingInBackground()"
+        )
+
+    tailnet_funcs = {name: body for name, _, body in _extract_swift_functions(embedded_tailnet_src)}
+    if "prepareForLongForegroundWake" not in tailnet_funcs:
+        violations.append("EmbeddedTailnet.swift: missing prepareForLongForegroundWake(peer:)")
+    ensure_fg_body = tailnet_funcs.get("ensureForegroundReady", "")
+    if not re.search(r"\bwakeBreakDERP\b", _strip_swift_comments_and_strings(ensure_fg_body)):
+        violations.append(
+            "EmbeddedTailnet.swift: ensureForegroundReady() must coalesce with already-armed pending wakeBreakDERP"
+        )
+
+    if not _has_swift_call_site(settings_view_src, "outboxDiagnosticsSummary"):
+        violations.append("SettingsView.swift: iOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
+    if not _has_swift_call_site(desktop_conn_src, "outboxDiagnosticsSummary"):
+        violations.append("DesktopModelConnection.swift: macOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
+
     return violations
 
 
@@ -3825,14 +4083,8 @@ def main() -> int:
           and "@State private var viewport = CGRect.zero" not in phone_remote_view,
           "PhoneRemoteView.swift: must isolate transcript/suggestions/viewport hosts so typing and keyboard animations never rebuild the conversation or WKWebView")
     page_surface = read("Apps/ClientUI/ClientPageSurface.swift")
-    check("onGeometryChange(for: CGFloat.self)" in page_surface and "visibleMinY" in page_surface,
-          "ClientPageSurface.swift: PhoneHeaderViewport must track minY via onGeometryChange instead of GeometryReader height rebuilds during keyboard animation")
-    viewport_start = page_surface.find("struct PhoneHeaderViewport")
-    viewport_src = page_surface[viewport_start:] if viewport_start != -1 else ""
-    drawing_idx = viewport_src.find("drawingMinY = value")
-    ignores_idx = viewport_src.find(".ignoresSafeArea(.container, edges: .top)")
-    check(drawing_idx != -1 and ignores_idx != -1 and drawing_idx < ignores_idx,
-          "ClientPageSurface.swift: PhoneHeaderViewport must place drawingMinY onGeometryChange BEFORE .ignoresSafeArea(.container, edges: .top) so headerInset does not collapse to 0")
+    for violation in _find_phone_header_viewport_violations(page_surface):
+        FAILURES.append(f"PhoneHeaderViewport contract: {violation}")
 
     provider_quota = read("Apps/MacApp/Runtime/provider_quota.py")
     codex_reader_src = _extract_python_function(provider_quota, "_read_codex_oauth_credentials") or ""
@@ -5693,21 +5945,10 @@ def main() -> int:
     #     long-foreground breakDERP coalescing, and privacy-safe outbox diagnostics summary
     settings_view = read("Apps/iPhoneApp/Features/Settings/SettingsView.swift")
     desktop_conn = read("Apps/MacApp/Desktop/DesktopModelConnection.swift")
-    check(
-        "pendingAttachmentUploads" in remote_store
-        and "cancelPendingAttachmentUploads(" in remote_store
-        and "public var hasPendingOutboxDelivery: Bool" in remote_store
-        and "public func deliverPendingInBackground()" in remote_store
-        and "public func outboxDiagnosticsSummary(" in remote_store
-        and "AgentClientError.http(408," in remote_store
-        and "hasPendingOutboxDelivery" in phone_remote
-        and "deliverPendingInBackground()" in phone_remote
-        and "prepareForLongForegroundWake(" in phone_remote
-        and "func prepareForLongForegroundWake(" in embedded_tailnet
-        and "outboxDiagnosticsSummary()" in settings_view
-        and "outboxDiagnosticsSummary()" in desktop_conn,
-        "Chat outbox disconnect recovery: must track/cancel pendingAttachmentUploads across background/rebind/recovery, isolate single 408 on healthy SSE, wire hasPendingOutboxDelivery + deliverPendingInBackground into PhoneRemoteAgent, arm prepareForLongForegroundWake synchronously, and export outboxDiagnosticsSummary in iOS/Mac diagnostics",
-    )
+    for violation in _find_chat_outbox_recovery_violations(
+        remote_store, phone_remote, embedded_tailnet, settings_view, desktop_conn
+    ):
+        FAILURES.append(f"Chat outbox recovery contract: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

@@ -1385,10 +1385,11 @@ final class EmbeddedTailnet {
             let checkLoopbackBridge = !usesDirectInMemoryStream || clientProxy != nil
             let requestedWake: RecoveryState.WakeLevel = breakDERP ? .breakDERP : .rebindAndRestun
             let coveredByInFlightWake = !forceWake && proxyCheck != nil && activeProxyCheckWakeLevel >= requestedWake
+            let coveredByPendingArmedWake = !forceWake && needsProxyCheck && needsWake && (!breakDERP || wakeBreakDERP)
             let coveredByRecentBreakDERP = !forceWake && !checkLoopbackBridge
                 && !needsProxyCheck && !localProxyDead && !needsRestart
                 && (lastBreakDERPCompletedAt.map { $0.duration(to: .now) < .seconds(3) } ?? false)
-            if !coveredByInFlightWake && !coveredByRecentBreakDERP {
+            if !coveredByInFlightWake && !coveredByPendingArmedWake && !coveredByRecentBreakDERP {
                 if breakDERP {
                     if !usesDirectInMemoryStream {
                         pendingLaneResets = Set(TailnetLane.allCases)

@@ -711,7 +711,7 @@ class ConversationStoreAttachmentTest {
                 "/momo/v1/conversation/attachments" -> {
                     when (uploadCalls.incrementAndGet()) {
                         1 -> MockResponse().setBody("""{"asset_sha256":"$sha1","byte_count":${b1.size},"media_type":"image/png"}""")
-                        2 -> MockResponse().setResponseCode(408).setBody("""{"error":"timeout"}""")
+                        2 -> MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}""")
                         else -> MockResponse().setBody("""{"asset_sha256":"$sha2","byte_count":${b2.size},"media_type":"image/png"}""")
                     }
                 }

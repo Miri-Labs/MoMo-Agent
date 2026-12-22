@@ -118,7 +118,8 @@ class ConversationStore(
     private var subscriptionStarted = false
     private var restoredOutbox = false
     private var savingDraft = false
-    private val dispatching = mutableSetOf<String>()
+    private val dispatchLock = Any()
+    private val dispatching = mutableMapOf<String, UUID>()
 
     fun start() {
         if (job?.isActive == true) return
@@ -254,17 +255,23 @@ class ConversationStore(
     }
 
     fun retry(operationID: String) {
-        val outgoing = _state.value.outgoing.firstOrNull { it.operationID == operationID } ?: return
-        _state.update { current ->
-            current.copy(
-                outgoing = current.outgoing.map {
-                    if (it.operationID == operationID) it.copy(failed = false, failure = null) else it
-                },
-                failure = null,
-                recordingReferenceFailure = false,
-            )
+        val toDispatch = synchronized(dispatchLock) {
+            if (dispatching.containsKey(operationID)) return
+            val existing = _state.value.outgoing.firstOrNull { it.operationID == operationID } ?: return
+            _state.update { current ->
+                current.copy(
+                    outgoing = current.outgoing.map {
+                        if (it.operationID == operationID) it.copy(failed = false, failure = null) else it
+                    },
+                    failure = null,
+                    recordingReferenceFailure = false,
+                )
+            }
+            val token = UUID.randomUUID()
+            dispatching[operationID] = token
+            existing.copy(failed = false, failure = null) to token
         }
-        dispatch(outgoing.copy(failed = false, failure = null))
+        launchDispatch(toDispatch.first, toDispatch.second)
     }
 
     fun sendQuickReply(text: String) {
@@ -617,6 +624,7 @@ class ConversationStore(
                 val progress = uploaded.toList()
                 var updatedOutgoing: OutgoingMessage? = null
                 _state.update { current ->
+                    updatedOutgoing = null
                     current.copy(
                         outgoing = current.outgoing.map { msg ->
                             if (msg.operationID == operationID) {
@@ -641,7 +649,14 @@ class ConversationStore(
     }
 
     private fun dispatch(outgoing: OutgoingMessage) {
-        if (!dispatching.add(outgoing.operationID)) return
+        val token = synchronized(dispatchLock) {
+            if (dispatching.containsKey(outgoing.operationID)) return
+            UUID.randomUUID().also { dispatching[outgoing.operationID] = it }
+        }
+        launchDispatch(outgoing, token)
+    }
+
+    private fun launchDispatch(outgoing: OutgoingMessage, token: UUID) {
         scope.launch {
             try {
                 val run = withContext(Dispatchers.IO) {
@@ -650,13 +665,18 @@ class ConversationStore(
                 }
                 // The Mac durably accepted this operation. A lost response replays the same ID.
                 withContext(Dispatchers.IO) { checkpointSend(outgoing.operationID, null) }
-                _state.update { current ->
-                    current.copy(
-                        outgoing = current.outgoing.map {
-                            if (it.operationID == outgoing.operationID) it.copy(runID = run.runID) else it
-                        },
-                        runs = current.runs + (run.runID to run),
-                    )
+                synchronized(dispatchLock) {
+                    if (dispatching[outgoing.operationID] == token) {
+                        dispatching.remove(outgoing.operationID)
+                    }
+                    _state.update { current ->
+                        current.copy(
+                            outgoing = current.outgoing.map {
+                                if (it.operationID == outgoing.operationID) it.copy(runID = run.runID) else it
+                            },
+                            runs = current.runs + (run.runID to run),
+                        )
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -678,18 +698,28 @@ class ConversationStore(
                         checkpointFailure = error.message ?: message
                     }
                 }
-                _state.update { current ->
-                    current.copy(
-                        outgoing = current.outgoing.map {
-                            if (it.operationID == outgoing.operationID) {
-                                it.copy(failed = true, failure = message, retryOnReconnect = retryOnReconnect)
-                            } else it
-                        },
-                        failure = checkpointFailure ?: if (referenceChanged) current.failure else message,
-                        recordingReferenceFailure = current.recordingReferenceFailure || referenceChanged,
-                    )
+                synchronized(dispatchLock) {
+                    if (dispatching[outgoing.operationID] != token) return@synchronized
+                    dispatching.remove(outgoing.operationID)
+                    _state.update { current ->
+                        current.copy(
+                            outgoing = current.outgoing.map {
+                                if (it.operationID == outgoing.operationID) {
+                                    it.copy(failed = true, failure = message, retryOnReconnect = retryOnReconnect)
+                                } else it
+                            },
+                            failure = checkpointFailure ?: if (referenceChanged) current.failure else message,
+                            recordingReferenceFailure = current.recordingReferenceFailure || referenceChanged,
+                        )
+                    }
                 }
-            } finally { dispatching.remove(outgoing.operationID) }
+            } finally {
+                synchronized(dispatchLock) {
+                    if (dispatching[outgoing.operationID] == token) {
+                        dispatching.remove(outgoing.operationID)
+                    }
+                }
+            }
         }
     }
 

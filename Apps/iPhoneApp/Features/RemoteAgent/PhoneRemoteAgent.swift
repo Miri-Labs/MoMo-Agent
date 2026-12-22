@@ -143,11 +143,19 @@ final class PhoneRemoteAgent {
                     || self.interestReading.hasPendingMutations
             }, deliver: { [weak self] in
                 guard let self else { throw CancellationError() }
+                let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive
                 if self.connection?.network == "tailscale" {
-                    await self.tailnet.ensureForegroundReady(peer: self.connection?.baseURL.host, breakDERP: !self.active)
+                    let armedFreshBreakDERP = await self.tailnet.ensureForegroundReady(
+                        peer: self.connection?.baseURL.host,
+                        breakDERP: isColdBackgroundWake
+                    )
+                    if isColdBackgroundWake && armedFreshBreakDERP {
+                        self.store?.noteTransportRecovery()
+                    }
                 } else if self.connection?.network == "relay" {
-                    if self.needsRelayForegroundReset {
+                    if isColdBackgroundWake && self.needsRelayForegroundReset {
                         self.needsRelayForegroundReset = false
+                        self.store?.noteTransportRecovery()
                         await self.relayTransport?.resetConnection()
                     }
                 } else {
@@ -1359,7 +1367,9 @@ final class PhoneRemoteAgent {
         replyContinuation.foreground()
         let wasLongSuspension = connectionManager.foreground()
         if wasLongSuspension, let connection, connection.network == "tailscale" {
-            tailnet.prepareForLongForegroundWake(peer: connection.baseURL.host)
+            if tailnet.prepareForLongForegroundWake(peer: connection.baseURL.host) {
+                store?.noteTransportRecovery()
+            }
         }
         if let store, store.canContactServer {
             if let connection {
@@ -1424,16 +1434,20 @@ final class PhoneRemoteAgent {
     func refreshInboxInBackground() async throws -> Bool {
         guard !active else { return false }
         guard let store, store.canContactServer else { throw URLError(.resourceUnavailable) }
+        guard !store.isObserving else { return false }
         backgroundInboxReads += 1
         defer {
             backgroundInboxReads -= 1
             suspendTransportIfIdle()
         }
         if connection?.network == "tailscale" {
-            await tailnet.ensureForegroundReady(peer: connection?.baseURL.host, breakDERP: true)
+            if await tailnet.ensureForegroundReady(peer: connection?.baseURL.host, breakDERP: true) {
+                store.noteTransportRecovery()
+            }
         } else if connection?.network == "relay" {
             if needsRelayForegroundReset {
                 needsRelayForegroundReset = false
+                store.noteTransportRecovery()
                 await relayTransport?.resetConnection()
             }
         } else {
