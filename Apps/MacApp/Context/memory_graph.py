@@ -115,7 +115,7 @@ def _clean_markdown_inline(text: str) -> str:
     return s
 
 
-def _smart_short_label(raw: str, max_units: float = 8.5) -> str:
+def _smart_short_label(raw: str, max_units: float = 7.5) -> str:
     """Shorten mixed CJK/ASCII titles cleanly without slicing mid-word."""
     s = re.sub(r"[（(][^）)]+[）)]", "", raw).strip() or raw.strip()
     # Trim verbose common prefixes when a clear secondary token exists.
@@ -126,17 +126,15 @@ def _smart_short_label(raw: str, max_units: float = 8.5) -> str:
                 s = head
                 break
 
-    def _width(t: str) -> float:
-        return sum(1.0 if ord(c) > 127 else 0.55 for c in t)
-
-    if _width(s) <= max_units:
-        return s
-
-    # Compact well-known verbose phrasing while preserving distinctive words.
+    # Apply compact aliases before width check so verbose core titles stay balanced on orbit pills.
     compact = re.sub(r"^MoMo\s*个人智能体.*$", "MoMo 智能体", s)
     compact = re.sub(r"^AI\s*访谈与用研平台.*$", "AI 访谈平台", compact)
     compact = re.sub(r"^20\d{2}\s*春节返乡行程.*$", "春节返乡", compact)
-    if compact != s and _width(compact) <= max_units:
+
+    def _width(t: str) -> float:
+        return sum(1.0 if ord(c) > 127 else 0.55 for c in t)
+
+    if _width(compact) <= max_units:
         return compact
 
     tokens = re.findall(r"[A-Za-z0-9.+-]+|.", compact)
@@ -150,6 +148,25 @@ def _smart_short_label(raw: str, max_units: float = 8.5) -> str:
         used += tw
     trimmed = out.strip(" ·—-：:、,，/")
     return (trimmed or out.strip() or compact[:6]) + "…"
+
+
+def _trim_summary_clause(text: str, max_len: int = 72) -> str:
+    """Trim a summary snippet cleanly without leaving unclosed parens or dangling slashes."""
+    s = str(text or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len]
+    # Drop any trailing unclosed parenthetical fragment like `(Cloudflare WAF /` or `（#1965`.
+    for open_ch, close_ch in (("(", ")"), ("（", "）")):
+        last_open = cut.rfind(open_ch)
+        if last_open != -1 and cut.rfind(close_ch) < last_open and last_open >= max_len // 3:
+            cut = cut[:last_open]
+    cut = cut.rstrip(" /、，,；;：:·—-（(")
+    if not cut:
+        cut = s[:max_len].rstrip()
+    if cut[-1] in "。！？.!?…":
+        return cut
+    return cut + "…"
 
 
 def _parse_date_to_days(date_str: str | None, today: dt.date) -> int | None:
@@ -1003,9 +1020,10 @@ def _build_graph_uncached(
                 if m_bold:
                     headline = _clean_markdown_inline(m_bold.group(1))
                     body_tail = _clean_markdown_inline(m_bold.group(2))
-                    bullet_summary = f"{headline}：{body_tail}"[:68] if body_tail else headline
+                    raw_bullet = f"{headline}：{body_tail}" if body_tail else headline
+                    bullet_summary = _trim_summary_clause(raw_bullet, 72)
                 else:
-                    bullet_summary = _clean_markdown_inline(raw_first)[:68]
+                    bullet_summary = _trim_summary_clause(_clean_markdown_inline(raw_first), 72)
                 ev_label = f"[{date_str[5:]}] {bullet_summary}"
 
                 for eid in ents:
@@ -1264,7 +1282,11 @@ def _build_graph_uncached(
         summary = nd["summary"]
         if nd["recent_bullets"]:
             latest_b = nd["recent_bullets"][0][1]
-            summary = f"最新：{latest_b}" + (f"。{summary}" if summary and summary != nd["full_title"] else "")
+            if not latest_b.endswith("…") and len(latest_b) < 48 and summary and summary != nd["full_title"]:
+                sep = "" if latest_b.endswith(("。", "！", "？", ".", "!", "?")) else "。"
+                summary = f"最新：{latest_b}{sep}{summary}"
+            else:
+                summary = f"最新：{latest_b}"
         wire_nodes[nid] = {
             "id": nid,
             "memory_id": nd["memory_id"],
@@ -1276,7 +1298,7 @@ def _build_graph_uncached(
             "days_since_active": days,
             "date_label": _format_date_label(nd["last_evidence_date"], days),
             "activity_hint": " · ".join(act_parts),
-            "summary": summary[:160],
+            "summary": _trim_summary_clause(summary, 140),
         }
 
     wire_edges = [

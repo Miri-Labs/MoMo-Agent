@@ -415,6 +415,18 @@ class MemoryGraphTests(unittest.TestCase):
         )
         self.assertIsNone(permitted_route("POST", "/context/v1/memories/graph"))
 
+    def test_short_labels_and_summary_clause_trimming(self) -> None:
+        self.assertEqual(memory_graph._smart_short_label("AI访谈与用研平台 · 产研总览"), "AI 访谈平台")
+        self.assertEqual(memory_graph._smart_short_label("MoMo个人智能体与主动上下文"), "MoMo 智能体")
+
+        trimmed = memory_graph._trim_summary_clause(
+            "#declaude 与 Robotic 调研：中午关注 GitHub/HN 热榜第一的 Robotic（Cloudflare WAF / 逆向分析与部署要点）",
+            max_len=58,
+        )
+        self.assertNotIn("（", trimmed)
+        self.assertFalse(trimmed.endswith("/…"))
+        self.assertTrue(trimmed.endswith("…"))
+
 
 if __name__ == "__main__":
     unittest.main()

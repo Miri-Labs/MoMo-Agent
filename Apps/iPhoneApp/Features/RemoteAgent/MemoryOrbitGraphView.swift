@@ -296,8 +296,13 @@ struct MemoryOrbitGraphView: View {
             let rx = min(116, max(78, w * 0.31))
             let ry = min(142, max(92, h * 0.355))
             let angles = Self.orbitAngles(count: orbitEntries.count)
+            let edgeMargin: CGFloat = 16
             let positions: [(entry: MemoryGraphOrbitEntry, point: CGPoint)] = zip(orbitEntries, angles).map { entry, ang in
-                (entry, CGPoint(x: cx + cos(ang) * rx, y: cy + sin(ang) * ry))
+                let rawX = cx + cos(ang) * rx
+                let rawY = cy + sin(ang) * ry
+                let halfW = Self.estimatedOrbitHalfWidth(for: entry.node)
+                let clampedX = min(max(rawX, edgeMargin + halfW), max(edgeMargin + halfW, w - edgeMargin - halfW))
+                return (entry, CGPoint(x: clampedX, y: rawY))
             }
 
             ZStack {
@@ -423,6 +428,7 @@ struct MemoryOrbitGraphView: View {
                     .font(.system(size: isCenter ? 14.5 : 12.2, weight: isCenter ? .semibold : .medium, design: .rounded))
                     .foregroundStyle(isCenter ? palette.label : palette.label2)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
             .padding(.horizontal, isCenter ? 16 : 12)
             .frame(height: isCenter ? 42 : 31)
@@ -440,6 +446,7 @@ struct MemoryOrbitGraphView: View {
                 Capsule()
                     .stroke(isCenter ? palette.tint : palette.surfaceBorder, lineWidth: isCenter ? 1.8 : 0.6)
             )
+            .frame(maxWidth: isCenter ? 224 : 148)
         }
     }
 
@@ -453,13 +460,7 @@ struct MemoryOrbitGraphView: View {
     ) -> some View {
         let tone = OrbitPastelTone.resolve(center.tone, dark: scheme == .dark)
         let prevNode = walk.previousNodeID.flatMap { snapshot.nodes[$0] }
-        let subtitle: String = {
-            var pieces = [String(localized: "更新于 \(center.dateLabel)"), String(localized: "\(totalConnections) 条关联")]
-            if !center.activityHint.isEmpty {
-                pieces.append(center.activityHint)
-            }
-            return pieces.joined(separator: " · ")
-        }()
+        let headerSubtitle = "\(String(localized: "更新于 \(center.dateLabel)")) · \(String(localized: "\(totalConnections) 条关联"))"
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
@@ -482,12 +483,23 @@ struct MemoryOrbitGraphView: View {
                         .font(.system(size: 15.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(palette.label)
                         .lineLimit(1)
-                    Text(subtitle)
+                    Text(headerSubtitle)
                         .font(.system(size: 12))
                         .monospacedDigit()
                         .foregroundStyle(palette.label2)
                         .lineLimit(1)
                 }
+            }
+
+            if !center.activityHint.isEmpty {
+                Text(center.activityHint)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.label2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(palette.fill, in: Capsule())
+                    .lineLimit(1)
             }
 
             if !center.summary.isEmpty {
@@ -595,6 +607,18 @@ struct MemoryOrbitGraphView: View {
     }
 
     // MARK: - Balanced Portrait Mobile Orbit Geometry
+
+    private static func estimatedOrbitHalfWidth(for node: MemoryGraphNode) -> CGFloat {
+        if node.isPerson {
+            return 32
+        }
+        let units = node.label.unicodeScalars.reduce(CGFloat(0)) { acc, scalar in
+            acc + (scalar.value > 127 ? 12.4 : 7.0)
+        }
+        let iconAllowance: CGFloat = (node.isProject || node.isLife) ? 18 : 0
+        let estimated = min(148, units + iconAllowance + 24)
+        return estimated * 0.5
+    }
 
     private static func orbitAngles(count: Int) -> [Double] {
         switch count {
