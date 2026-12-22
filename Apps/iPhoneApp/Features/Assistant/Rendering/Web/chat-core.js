@@ -513,6 +513,49 @@
     };
   }
 
+  function computeBubblePositions(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    const results = new Array(entries.length).fill(null);
+    let runStart = -1;
+    let runRole = null;
+    const flushRun = (endExclusive) => {
+      if (runStart < 0) return;
+      const count = endExclusive - runStart;
+      for (let i = runStart; i < endExclusive; i++) {
+        const offset = i - runStart;
+        const pos = count === 1 ? 'single'
+          : offset === 0 ? 'first'
+          : offset === count - 1 ? 'last'
+          : 'middle';
+        const hasNextInRun = i + 1 < endExclusive;
+        const continuesToNextTurn = hasNextInRun
+          && entries[i].turnKey != null
+          && entries[i + 1].turnKey != null
+          && entries[i].turnKey !== entries[i + 1].turnKey;
+        results[i] = { pos, continuesToNextTurn };
+      }
+      runStart = -1;
+      runRole = null;
+    };
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || entry.kind !== 'bubble' || (entry.role !== 'user' && entry.role !== 'assistant')) {
+        flushRun(i);
+        continue;
+      }
+      if (runStart < 0) {
+        runStart = i;
+        runRole = entry.role;
+      } else if (entry.role !== runRole) {
+        flushRun(i);
+        runStart = i;
+        runRole = entry.role;
+      }
+    }
+    flushRun(entries.length);
+    return results;
+  }
+
   function setLocale(locale) {
     globalThis.MoMoChatLocalization?.setLocale(locale);
     const language = String(locale || 'en').toLowerCase().split(/[-_]/)[0];
@@ -520,5 +563,5 @@
       (language === 'zh' ? 'zh-Hans' : ['en', 'ja', 'ko'].includes(language) ? language : 'en');
     segmenter = new Intl.Segmenter(locale || 'en', {granularity:'grapheme'});
   }
-  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks, isMemoryNotePath, parseChoiceSpec, resolveChoiceCardKey, choiceStateKey, formatChoiceReply, buildChoiceDecisionPayload, choiceCardId };
+  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, computeBubblePositions, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks, isMemoryNotePath, parseChoiceSpec, resolveChoiceCardKey, choiceStateKey, formatChoiceReply, buildChoiceDecisionPayload, choiceCardId };
 })();

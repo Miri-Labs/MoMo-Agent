@@ -272,6 +272,33 @@ class DeliverableAttachmentTests(unittest.TestCase):
         self.assertNotIn('data', pair[1])
         self.assertEqual((assets / pair[1]['asset_sha256']).read_bytes(), part_b)
 
+    def test_large_non_story_html_offloads_to_asset_while_story_stays_inline(self):
+        assets = self.root / 'assets'
+        normal_html = ('<!doctype html><html><body>' + ('<div>bubble</div>' * 3000) + '</body></html>').encode('utf-8')
+        story_html = (
+            '<!doctype html><html><head><meta name="momo-presentation" content="story"></head>'
+            '<body>' + ('<section>slide</section>' * 2500) + '</body></html>'
+        ).encode('utf-8')
+        small_md = b'# Short note\nStill inline.\n'
+        self.assertGreater(len(normal_html), 32 * 1024)
+        self.assertGreater(len(story_html), 32 * 1024)
+        self.file('preview.html', normal_html)
+        self.file('story.html', story_html)
+        self.file('note.md', small_md)
+        errors = []
+        items = self.collect(
+            '附件：`preview.html`\n附件：`story.html`\n附件：`note.md`',
+            asset_directory=assets,
+            delivery_errors=errors,
+        )
+        self.assertEqual(errors, [])
+        by_name = {item['name']: item for item in items}
+        self.assertNotIn('text', by_name['preview.html'])
+        self.assertEqual((assets / by_name['preview.html']['asset_sha256']).read_bytes(), normal_html)
+        self.assertIn('text', by_name['story.html'])
+        self.assertEqual(by_name['story.html']['text'].encode('utf-8'), story_html)
+        self.assertEqual(by_name['note.md']['text'].encode('utf-8'), small_md)
+
     def test_history_pages_respect_wire_budget_in_both_directions(self):
         payload = b'a' * (4 * 1024 * 1024)
         self.file('report.zip', payload)

@@ -2325,14 +2325,18 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 initial = await get('/snapshot')
                 self.assertEqual(initial['cursor'], anchor)
                 self.assertEqual(gateway.store.events.cursor, anchor, 'Reading a snapshot must not publish historic runs')
-                self.assertEqual(initial['runs'][0]['run_id'], 'run-0', 'Legacy cold clients still see older active work')
-                self.assertEqual(initial['runs'][-1]['run_id'], 'run-6999')
+                self.assertNotIn('runs_before', initial, 'Initial snapshot must bound historic runs instead of paging all 7000')
+                initial_ids = {r['run_id'] for r in initial['runs']}
+                self.assertIn('run-0', initial_ids, 'Legacy cold clients still see older active work')
+                self.assertIn('run-6999', initial_ids)
+                self.assertLessEqual(len(initial['runs']), 40)
                 message_page = initial['messages']
                 self.assertTrue(message_page['has_more'])
                 self.assertEqual([r['id'] for r in message_page['data']], ids[-1:])
                 self.assertEqual(message_page['data'][0]['attachments'][0]['data'], archive)
-                continuation = initial['runs_before']
-                recovered = {r['run_id'] for r in initial['runs']}
+                # Explicit ?runs_before= continuation still pages older history without advancing the anchor.
+                continuation = 7001
+                recovered = set(initial_ids)
                 # Mutations in between independent HTTP pages must replay after the first response's anchor.
                 appended = gateway.store.append_assistant('raced', 'written during pagination', 3)
                 states = dict(initial['message_states'])
@@ -2357,6 +2361,9 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(older['data'][1]['attachments'][0]['data'], archive)
                 self.assertFalse(older['has_more'])
                 self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&runs_before=2'))
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&after_seq=1'))
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?after_seq=1&after_seq=2'))
+                self.assertIsNotNone(permitted_route('GET', path + '/snapshot?after_seq=0'))
                 # A legacy single message past the soft page limit is still readable
                 # losslessly when its actual UTF-8 representation fits the transport.
                 text = '归' * (2200 * 1024)
@@ -2366,6 +2373,67 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(message['content']), len(text))
                 self.assertEqual(message['content'], text)
                 self.assertTrue(legacy['messages']['has_more'])
+
+    async def test_snapshot_after_seq_returns_incremental_delta_and_falls_back_on_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            conn = momo_agent.initialize(data, 19830)
+            gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            session = gateway.store.identity['root']
+            with gateway.bridge.db:
+                gateway.bridge.db.executemany(
+                    '''INSERT INTO chat_runs(run_id,session_id,work_id,title,status,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?)''',
+                    [(f'run-{n}', session, f'work-{n}', f'Task {n}', 'started' if n == 0 else 'completed', n, n)
+                     for n in range(120)],
+                )
+            for i in range(60):
+                gateway.store.append_assistant(f'msg-{i}', f'body {i}', i + 1, run_id=f'run-{i}')
+            path = '/momo/v1/conversation'
+            auth = {'Authorization': f'Bearer {gateway.api_key}'}
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                conv = await (await client.get(path, headers=auth)).json()
+                self.assertTrue(conv['capabilities']['snapshot_delta'])
+
+                # 1. Already caught up (after_seq == 60): 0 messages, active + recent runs only.
+                resp = await client.get(path + '/snapshot?after_seq=60', headers=auth)
+                self.assertEqual(resp.status, 200)
+                up_to_date = await resp.json()
+                self.assertEqual(up_to_date['messages']['data'], [])
+                self.assertFalse(up_to_date['messages']['has_more'])
+                self.assertEqual(up_to_date['messages_after_seq'], 60)
+                self.assertNotIn('runs_before', up_to_date)
+                up_run_ids = {r['run_id'] for r in up_to_date['runs']}
+                self.assertIn('run-0', up_run_ids)
+                self.assertIn('run-119', up_run_ids)
+                self.assertLessEqual(len(up_to_date['runs']), 35)
+
+                # 2. Small delta (after_seq == 58): only seq 59 and 60 plus their referenced runs.
+                delta = await (await client.get(path + '/snapshot?after_seq=58', headers=auth)).json()
+                self.assertEqual([m['seq'] for m in delta['messages']['data']], [59, 60])
+                self.assertFalse(delta['messages']['has_more'])
+                self.assertEqual(delta['messages_after_seq'], 58)
+                delta_run_ids = {r['run_id'] for r in delta['runs']}
+                self.assertTrue({'run-0', 'run-58', 'run-59', 'run-119'} <= delta_run_ids)
+
+                # 3. Gap > 50 messages (after_seq == 5): falls back to 50-message tail without messages_after_seq.
+                gap = await (await client.get(path + '/snapshot?after_seq=5', headers=auth)).json()
+                self.assertEqual(len(gap['messages']['data']), 50)
+                self.assertEqual(gap['messages']['data'][0]['seq'], 11)
+                self.assertTrue(gap['messages']['has_more'])
+                self.assertNotIn('messages_after_seq', gap)
+
+                # 4. Cursor ahead of server (e.g. DB reset): falls back cleanly to tail.
+                ahead = await (await client.get(path + '/snapshot?after_seq=9999', headers=auth)).json()
+                self.assertEqual(len(ahead['messages']['data']), 50)
+                self.assertNotIn('messages_after_seq', ahead)
+
+                # 5. Invalid combinations rejected.
+                bad = await client.get(path + '/snapshot?runs_before=10&after_seq=5', headers=auth)
+                self.assertEqual(bad.status, 400)
+                bad_neg = await client.get(path + '/snapshot?after_seq=-1', headers=auth)
+                self.assertEqual(bad_neg.status, 400)
 
     async def test_long_recording_reference_preserves_exact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:

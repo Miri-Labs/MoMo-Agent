@@ -1375,7 +1375,7 @@ final class ChatRendererTests: XCTestCase {
         try await renderer.check("!document.querySelector('[data-action=copy-reply]') && !document.querySelector('[data-action=copy-code]')")
         try await renderer.check("document.querySelector('.assistant .prose').dataset.copyText.includes('第一段已完成。') && document.querySelector('.assistant .prose').dataset.bubbleId.length > 0")
         try await renderer.check("getComputedStyle(document.querySelector('.user-bubble')).backgroundColor !== getComputedStyle(document.querySelector('.assistant .prose')).backgroundColor")
-        try await renderer.check("getComputedStyle(document.querySelector('.assistant .prose')).borderTopLeftRadius === '18px' && getComputedStyle(document.querySelector('.assistant .prose')).backgroundColor !== 'rgba(0, 0, 0, 0)'")
+        try await renderer.check("getComputedStyle(document.querySelector('.assistant .prose')).borderTopLeftRadius === '21px' && getComputedStyle(document.querySelector('.assistant .prose')).borderBottomLeftRadius === '7px' && getComputedStyle(document.querySelector('.assistant .prose')).backgroundColor !== 'rgba(0, 0, 0, 0)'")
         try await renderer.check("getComputedStyle(document.querySelector('.prose')).fontFamily.includes('system') && getComputedStyle(document.querySelector('.prose')).fontSize === '16px' && parseFloat(getComputedStyle(document.querySelector('.prose')).lineHeight) >= 24")
         await renderer.attach(to:self,name:"streaming-completed-with-stable-blocks")
     }
@@ -1617,9 +1617,9 @@ final class ChatRendererTests: XCTestCase {
         renderer.render([user("整理一下刚才的录音")],busy:true,reduceMotion:false)
         try await renderer.wait("!document.querySelector('#working').hidden && document.querySelector('#working').dataset.animating === String(!matchMedia('(prefers-reduced-motion: reduce)').matches)")
         try await renderer.wait("document.querySelector('#working img.brand-thinking')?.complete && document.querySelector('#working img.brand-thinking').naturalWidth > 0")
-        try await renderer.check("getComputedStyle(document.querySelector('.typing-bubble')).width === '56px' && getComputedStyle(document.querySelector('.typing-dots > span')).width === '8px'")
+        try await renderer.check("getComputedStyle(document.querySelector('.typing-bubble')).width === '56px' && getComputedStyle(document.querySelector('.typing-bubble')).height === '38px' && getComputedStyle(document.querySelector('.typing-dots > span')).width === '6px'")
         try await renderer.check("document.querySelectorAll('img.brand-thinking').length === 1 && !document.querySelector('svg.life-avatar')")
-        try await renderer.check("getComputedStyle(document.querySelector('.typing-dots > span')).animationName === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'typing-pulse')")
+        try await renderer.check("getComputedStyle(document.querySelector('.typing-dots > span')).animationName === (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'typing-wave')")
         _ = try await renderer.web.evaluateJavaScript("""
         window.sharedActivityMark = document.querySelector('img.brand-thinking');
         window.originalMarkSource = window.sharedActivityMark.src;
