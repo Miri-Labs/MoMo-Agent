@@ -74,6 +74,7 @@ final class PhoneHealthSync {
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
     @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
+    @ObservationIgnored var onDisabled: (@MainActor () -> Void)?
     private var state: State
     private(set) var isSyncing = false
     private(set) var failure: String?
@@ -160,6 +161,7 @@ final class PhoneHealthSync {
             next.lastSyncedDigest = nil
             next.pending = snapshot(revision: next.revision, state: "disabled", observations: [])
             try await commit(next)
+            onDisabled?()
             do {
                 try await deliverPending()
             } catch let AgentClientError.http(code, _, _, _) where code == 409 {

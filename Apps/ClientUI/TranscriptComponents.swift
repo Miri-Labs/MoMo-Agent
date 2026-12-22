@@ -267,7 +267,7 @@ struct TimelineTranscriptSpineRow: View {
                 .monospacedDigit()
                 .foregroundStyle(isStatusTrailing ? TimelineAccentColors.orange : MoMoPalette.muted)
                 .lineLimit(1)
-                .accessibilityIdentifier("timeline.speechDuration")
+                .modifier(OptionalAccessibilityIdentifier(id: isStatusTrailing ? nil : "timeline.speechDuration"))
         }
     }
 

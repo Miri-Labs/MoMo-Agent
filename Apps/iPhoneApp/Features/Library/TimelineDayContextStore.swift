@@ -30,6 +30,7 @@ final class TimelineDayContextStore {
     @ObservationIgnored private let illustrationsProvider: @MainActor () -> LifeIllustrationStore?
     @ObservationIgnored private let clientProvider: @MainActor () -> AgentClient?
     @ObservationIgnored private var inFlightDays: Set<String> = []
+    @ObservationIgnored private var pendingForceRefreshDays: Set<String> = []
     @ObservationIgnored private var lastWeatherReadAt: [String: Date] = [:]
     @ObservationIgnored private var lastExerciseReadAt: [String: Date] = [:]
     @ObservationIgnored private var dirtyDayKeys: Set<String> = []
@@ -93,11 +94,31 @@ final class TimelineDayContextStore {
         syncUnsupportedOnMac = false
     }
 
+    func handleHealthDisabled() {
+        stripCachedExerciseWhenHealthDisabled()
+    }
+
     func load(day: TimelineDay, forceRefresh: Bool = false) async {
         let key = Self.dayKey(for: day)
-        guard !inFlightDays.contains(key) else { return }
+        if inFlightDays.contains(key) {
+            if forceRefresh {
+                pendingForceRefreshDays.insert(key)
+            }
+            return
+        }
         inFlightDays.insert(key)
-        defer { inFlightDays.remove(key) }
+        do {
+            defer { inFlightDays.remove(key) }
+            await performLoad(day: day, key: key, forceRefresh: forceRefresh)
+        }
+
+        // If an explicit pull-to-refresh arrived while an automatic load was in flight, execute it once now.
+        if pendingForceRefreshDays.remove(key) != nil, !Task.isCancelled {
+            await load(day: day, forceRefresh: true)
+        }
+    }
+
+    private func performLoad(day: TimelineDay, key: String, forceRefresh: Bool) async {
 
         let healthEnabled = healthProvider()?.enabled == true
         if !healthEnabled {
@@ -164,7 +185,7 @@ final class TimelineDayContextStore {
                 lastExerciseReadAt[key] = now
                 if let fetchedExercise {
                     nextExercise = fetchedExercise
-                } else if isToday {
+                } else if isToday || forceRefresh {
                     nextExercise = nil
                 }
             } catch {
@@ -177,9 +198,10 @@ final class TimelineDayContextStore {
         guard !Task.isCancelled else { return }
 
         if shouldQueryWeather, let coarse {
+            let fetched = await fetchWeatherKitDay(day: day, latitude: coarse.latitude, longitude: coarse.longitude, calendar: calendar)
+            guard !Task.isCancelled else { return }
             lastWeatherReadAt[key] = now
-            if let fetched = await fetchWeatherKitDay(day: day, latitude: coarse.latitude, longitude: coarse.longitude, calendar: calendar) {
-                guard !Task.isCancelled else { return }
+            if let fetched {
                 nextWeather = fetched.weather
                 if let sun = fetched.sun {
                     nextSun = sun
@@ -290,6 +312,7 @@ final class TimelineDayContextStore {
             )
             if cleaned.isEmpty {
                 contexts.removeValue(forKey: key)
+                dirtyDayKeys.remove(key)
             } else {
                 contexts[key] = cleaned
                 dirtyDayKeys.insert(key)
@@ -443,17 +466,36 @@ final class TimelineDayContextStore {
     }
 
     private func pushDirtyToMac() async {
-        guard !syncUnsupportedOnMac, !dirtyDayKeys.isEmpty, let client = clientProvider() else { return }
+        guard !syncUnsupportedOnMac else { return }
+        // Defensive egress invariant: never POST cached HealthKit exercise after Health has been disabled.
+        if healthProvider()?.enabled != true {
+            stripCachedExerciseWhenHealthDisabled()
+        }
+        guard !dirtyDayKeys.isEmpty, let client = clientProvider() else { return }
         let keys = Array(dirtyDayKeys.sorted(by: >).prefix(60))
         let batch = keys.compactMap { contexts[$0] }.filter { !$0.isEmpty }
+        let sentVersions = Dictionary(uniqueKeysWithValues: batch.map { ($0.dayKey, $0.updatedAt) })
         guard !batch.isEmpty else {
-            dirtyDayKeys.subtract(keys)
+            for key in keys where contexts[key]?.isEmpty != false {
+                dirtyDayKeys.remove(key)
+            }
             scheduleDiskSave()
             return
         }
+        func clearMatchingVersions() {
+            for key in keys {
+                guard let current = contexts[key], !current.isEmpty else {
+                    dirtyDayKeys.remove(key)
+                    continue
+                }
+                if sentVersions[key] == current.updatedAt {
+                    dirtyDayKeys.remove(key)
+                }
+            }
+        }
         do {
             _ = try await client.syncTimelineDayContexts(batch, deviceID: deviceID)
-            dirtyDayKeys.subtract(keys)
+            clearMatchingVersions()
             scheduleDiskSave()
             if !dirtyDayKeys.isEmpty {
                 scheduleRemoteSync(delayNanoseconds: 500_000_000)
@@ -461,13 +503,13 @@ final class TimelineDayContextStore {
         } catch let AgentClientError.http(code, _, _, _) where code == 404 {
             // Older Mac server without /v1/timeline-day-context: pause until next reconnect.
             syncUnsupportedOnMac = true
-        } catch let AgentClientError.http(code, _, _, _) where code == 400 || code == 401 || code == 422 {
-            // Permanent rejection: drop this batch instead of retrying a poisoned payload forever.
-            dirtyDayKeys.subtract(keys)
+        } catch let AgentClientError.http(code, _, _, _) where code == 400 || code == 413 || code == 422 {
+            // Permanent payload rejection (matches PhoneHealthSync): drop matching versions only; keep 401 for re-auth retry.
+            clearMatchingVersions()
             scheduleDiskSave()
             logger.debug("Dropped timeline day context batch on permanent HTTP \(code)")
         } catch {
-            // Transient error: keep dirty keys queued for the next reconnect.
+            // Transient error or 401 auth failure: keep dirty keys queued for the next reconnect / re-auth.
         }
     }
 

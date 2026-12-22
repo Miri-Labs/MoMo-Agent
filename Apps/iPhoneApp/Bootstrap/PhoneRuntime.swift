@@ -142,6 +142,9 @@ final class PhoneRuntime {
             uploader?.handleNetworkPathRecovered()
             dayContext?.flushPendingSyncToMac()
         }
+        remoteAgent.onHealthDisabled = { [weak dayContext] in
+            dayContext?.handleHealthDisabled()
+        }
         remoteAgent.onRemoteTranscriptsInvalidated = { [weak uploader] in
             Task { await uploader?.syncRemoteTranscriptsFromMac() }
         }

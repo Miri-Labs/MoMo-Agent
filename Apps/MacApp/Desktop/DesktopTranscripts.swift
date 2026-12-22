@@ -747,7 +747,7 @@ struct DesktopSources: View {
                         }.buttonStyle(.plain)
                     }
                 }
-            } else if currentVisible.isEmpty || (entries.count == 1 && !hasDaytime && !expanded && query.isEmpty) {
+            } else if currentVisible.isEmpty || (!hasDaytime && !expanded && query.isEmpty) {
                 VStack(spacing: 14) {
                     if let first = entries.first, case let .earlyHeader(count, rangeText, isExp) = first {
                         Button {
@@ -770,6 +770,32 @@ struct DesktopSources: View {
                         .frame(maxWidth: 680)
                         .padding(.horizontal, 24)
                         .padding(.top, 16)
+                    }
+
+                    if query.isEmpty {
+                        let ambientOnly = entries.compactMap { entry -> (id: String, timeLabel: String, symbolName: String, tone: MacTranscriptAmbientTone, title: String, trailingLabel: String)? in
+                            guard case let .ambient(id, timeLabel, symbolName, tone, title, trailingLabel) = entry else { return nil }
+                            return (id, timeLabel, symbolName, tone, title, trailingLabel)
+                        }
+                        if !ambientOnly.isEmpty {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(ambientOnly.enumerated()), id: \.element.id) { idx, item in
+                                    TimelineAmbientSpineRow(
+                                        timeLabel: item.timeLabel,
+                                        symbolName: item.symbolName,
+                                        symbolColor: item.tone == .amber ? TimelineAccentColors.amber : TimelineAccentColors.green,
+                                        title: item.title,
+                                        trailingLabel: item.trailingLabel.isEmpty ? nil : item.trailingLabel,
+                                        connected: idx < ambientOnly.count - 1,
+                                        continuesFromPrevious: idx > 0,
+                                        canvasColor: MoMoPalette.canvas,
+                                        accessibilityID: "desktop.\(item.id)"
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 28)
+                            .frame(maxWidth: 720, alignment: .leading)
+                        }
                     }
 
                     Spacer(minLength: 24)
@@ -1371,11 +1397,14 @@ final class MacTranscriptRowCellView: NSTableCellView {
         timeBadgeLabel.sizeToFit()
         let timeH = ceil(timeBadgeLabel.frame.height)
         let measuredTimeW = ceil(timeBadgeLabel.frame.width)
-        let railW: CGFloat = max(56, min(128, measuredTimeW + 4))
+        let isWideSearchLabel = measuredTimeW > 56
+        let railW: CGFloat = isWideSearchLabel ? 116 : 56
         let railX = sideInset
-        let spineX = floor(railX + min(56, railW) * 0.5)
+        let spineX = floor(railX + railW * 0.5)
         let bodyLeft = railX + railW + 12
         let timeW = railW
+        timeBadgeLabel.alignment = isWideSearchLabel ? .left : .center
+        timeBadgeLabel.lineBreakMode = isWideSearchLabel ? .byTruncatingTail : .byClipping
 
         switch currentEntry {
         case .earlyHeader:
@@ -1475,8 +1504,15 @@ final class MacTranscriptRowCellView: NSTableCellView {
             }
 
             timeBadgeLabel.frame = NSRect(x: railX, y: anchorY, width: timeW, height: timeH)
-            spineTopView.frame = NSRect(x: spineX, y: anchorY + timeH + 4, width: 1, height: max(0, h - (anchorY + timeH + 4)))
-            spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, anchorY - 4))
+            if isWideSearchLabel {
+                spineTopView.isHidden = true
+                spineBottomView.isHidden = true
+            } else {
+                spineTopView.isHidden = !continuesFromPrevious
+                spineBottomView.isHidden = !connectsToNext
+                spineTopView.frame = NSRect(x: spineX, y: anchorY + timeH + 4, width: 1, height: max(0, h - (anchorY + timeH + 4)))
+                spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, anchorY - 4))
+            }
 
             let compactRow = h <= 58
             if !durationLabel.isHidden {
