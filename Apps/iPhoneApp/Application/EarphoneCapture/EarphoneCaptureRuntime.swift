@@ -42,6 +42,11 @@ final class EarphoneCaptureRuntime {
     @ObservationIgnored var onWillClaimAudioSession: (@MainActor () async -> Void)?
     @ObservationIgnored var onDelivered: (@MainActor ([UUID]) async -> Void)?
     @ObservationIgnored var onYieldShutdownForTesting: (@MainActor () async -> Void)?
+    /// 16 kHz frames of earphone microphone audio while it is being saved; silent in standby.
+    @ObservationIgnored let liveAudio = LiveAudioHub()
+    /// Debug builds and test installs: `-MoMoDebugLiveAudioWAV YES` writes the live stream to WAV files.
+    static let liveAudioWAVDefaultsKey = "MoMoDebugLiveAudioWAV"
+    @ObservationIgnored private var liveAudioRecorder: LiveAudioWAVRecorder?
 
     @ObservationIgnored private let store: RecordingStore
     @ObservationIgnored private let delivery: EarphoneLocalDelivery
@@ -87,6 +92,10 @@ final class EarphoneCaptureRuntime {
                                          stagingURL: directory.appendingPathComponent("Staging", isDirectory: true))
         route.onEvent = { [weak self] event in self?.handle(event) }
         route.onHint = { [weak self] in self?.evaluate(trigger: "hint") }
+        if UserDefaults.standard.bool(forKey: Self.liveAudioWAVDefaultsKey) {
+            liveAudioRecorder = LiveAudioWAVRecorder(hub: liveAudio,
+                                                     directory: directory.appendingPathComponent("LiveAudioDebug", isDirectory: true))
+        }
     }
 
     // MARK: Lifecycle
@@ -393,7 +402,7 @@ final class EarphoneCaptureRuntime {
         let engine = AudioCaptureEngine()
         let gate = route.gate
         let input: AudioCaptureInput
-        do { input = try engine.start(inputAllowed: { gate.allowsInput() }) }
+        do { input = try engine.start(inputAllowed: { gate.allowsInput() }, live: liveAudio) }
         catch {
             try await store.recordEpochInterruption(sessionID: sessionID, epochID: epochID,
                                                     sourceDeviceID: deviceID, reason: .failed)
@@ -455,6 +464,9 @@ final class EarphoneCaptureRuntime {
 
     private func recordEnd(of epoch: Epoch, result: Result<Int64, any Error>, reason: CaptureEndReason,
                            observedFrames: Int64) async {
+        let live = liveAudio.snapshot
+        log.record("live.stats", ["frames": "\(live.frames)", "discontinuities": "\(live.discontinuities)",
+                                  "droppedBlocks": "\(live.droppedBlocks)", "subscribers": "\(live.subscribers)"])
         do {
             switch result {
             case .success(let frames):

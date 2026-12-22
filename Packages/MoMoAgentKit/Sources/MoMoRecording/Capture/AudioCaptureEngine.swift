@@ -25,6 +25,7 @@ public struct AudioCaptureInput: Sendable {
     private var continuation: AsyncThrowingStream<CapturedAudioBlock, any Error>.Continuation?
     private var installed = false
     private var tapHealth = CaptureTapHealth()
+    private var liveSink: LiveAudioSink?
 
     /// Nonempty tap arrivals, independent of encoder consumption; remains readable after stop.
     public var healthSnapshot: CaptureDiagnosticTapSnapshot { tapHealth.snapshot() }
@@ -34,9 +35,11 @@ public struct AudioCaptureInput: Sendable {
     public init() {}
 
     /// onLevel runs on the audio tap at most once per 100ms bucket and must return immediately.
+    /// `live` receives the same gated input as 16 kHz frames; it can never stall or stop this capture.
     public func start(inputAllowed: @escaping @Sendable () -> Bool = { true },
                       levelDeliveryAllowed: @escaping @Sendable () -> Bool = { true },
-                      onLevel: (@Sendable (Float, TimeInterval) -> Void)? = nil) throws -> AudioCaptureInput {
+                      onLevel: (@Sendable (Float, TimeInterval) -> Void)? = nil,
+                      live: LiveAudioHub? = nil) throws -> AudioCaptureInput {
         guard !installed else { throw AudioCaptureError.alreadyRunning }
         let health = CaptureTapHealth()
         let levels = CaptureLevelRelay(onLevel: onLevel, deliveryAllowed: levelDeliveryAllowed)
@@ -48,6 +51,8 @@ public struct AudioCaptureInput: Sendable {
               !format.isInterleaved else { throw AudioCaptureError.unsupportedInput }
         let pair = AsyncThrowingStream<CapturedAudioBlock, any Error>.makeStream(bufferingPolicy: .bufferingOldest(32))
         let sink = pair.continuation
+        let liveSink = live?.makeSink(inputSampleRate: format.sampleRate)
+        self.liveSink = liveSink
         // Each tap owns its health counters, so a late old callback cannot affect a new start.
         input.installTap(onBus: 0, bufferSize: 4_096, format: format) { @Sendable buffer, time in
             let count = Int(buffer.frameLength)
@@ -77,6 +82,7 @@ public struct AudioCaptureInput: Sendable {
             }
             // Metering must not wait for the consumer to encode, seal or persist a chunk.
             levels.receive(rms: block.normalizedLevel, at: uptime)
+            liveSink?.receive(block)
             if case .dropped = sink.yield(block) {
                 health.dropped()
                 sink.finish(throwing: AudioCaptureError.bufferOverflow)
@@ -93,6 +99,8 @@ public struct AudioCaptureInput: Sendable {
         if installed { engine.inputNode.removeTap(onBus: 0); installed = false }
         continuation?.finish()
         continuation = nil
+        liveSink?.finish()
+        liveSink = nil
     }
 }
 
