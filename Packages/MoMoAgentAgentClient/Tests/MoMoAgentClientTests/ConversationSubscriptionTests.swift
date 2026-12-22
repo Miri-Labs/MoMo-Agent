@@ -65,6 +65,74 @@ import XCTest
         XCTAssertEqual(reopened.messages.map(\.content), ["delivery", "after snapshot"])
     }
 
+    func testDeltaSnapshotUsesAfterSeqOnReconnectAndPreservesOlderMessagesBefore() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableSnapshotDelta()
+        await wire.seed(55)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.messages.count == 50 && store.hasOlderMessages && store.messageCursor == 55 }
+        let coldQueries = await wire.snapshotQueries
+        XCTAssertEqual(coldQueries, [nil], "Cold start must request a full tail snapshot without after_seq")
+
+        // SSE drops while already caught up -> recovery snapshot sends after_seq=55, gets 0 messages,
+        // and preserves hasOlderMessages so scrolling up still loads seq 1..5.
+        await wire.disconnect()
+        try await eventually { await wire.snapshots >= 2 }
+        try await eventually { await wire.streams.count == 1 }
+        XCTAssertEqual(store.messages.count, 50)
+        XCTAssertTrue(store.hasOlderMessages, "Empty delta snapshot must not erase scroll-up history boundary")
+        let queriesAfterEmpty = await wire.snapshotQueries
+        XCTAssertEqual(queriesAfterEmpty.last ?? nil, "after_seq=55")
+
+        // New message arrives before background refresh -> delta snapshot fetches only seq 56 and preserves older history.
+        store.background()
+        await wire.appendMessage("delta message", broadcast: false)
+        let changed = try await store.refreshInboxInBackground()
+        XCTAssertTrue(changed)
+        XCTAssertEqual(store.messages.count, 51)
+        XCTAssertEqual(store.messages.last?.content, "delta message")
+        XCTAssertEqual(store.messageCursor, 56)
+        XCTAssertTrue(store.hasOlderMessages, "Non-empty delta snapshot must preserve scroll-up history boundary")
+        let queriesAfterDelta = await wire.snapshotQueries
+        XCTAssertEqual(queriesAfterDelta.last ?? nil, "after_seq=55")
+
+        // Proving scroll-up actually still reaches seq 1..5 cleanly.
+        let loadedOlder = await store.loadOlderPage(limit: 50)
+        XCTAssertTrue(loadedOlder)
+        XCTAssertEqual(store.messages.first?.seq, 1)
+        XCTAssertEqual(store.messages.count, 56)
+    }
+
+    func testDeltaSnapshotGapFallsBackToTailWindow() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.enableSnapshotDelta()
+        await wire.seed(55)
+        _ = try await store.refreshInboxInBackground()
+        XCTAssertEqual(store.messages.count, 50)
+        XCTAssertTrue(store.hasOlderMessages)
+        // Simulate long offline gap (>50 missed messages): server falls back to 50-message tail without messages_after_seq.
+        await wire.seed(60)
+        let changed = try await store.refreshInboxInBackground()
+        XCTAssertTrue(changed)
+        XCTAssertEqual(store.messages.count, 50)
+        XCTAssertEqual(store.messages.first?.seq, 66)
+        XCTAssertEqual(store.messages.last?.seq, 115)
+        XCTAssertTrue(store.hasOlderMessages)
+    }
+
+    func testDeltaSnapshotNeverSendsAfterSeqToOlderServerWithoutCapability() async throws {
+        let (wire, store, _, _) = try fixture()
+        await wire.seed(5)
+        store.foreground()
+        defer { store.background() }
+        try await eventually { store.messages.count == 5 && store.messageCursor == 5 }
+        await wire.disconnect()
+        try await eventually { await wire.snapshots >= 2 }
+        let queries = await wire.snapshotQueries
+        XCTAssertTrue(queries.allSatisfy { $0 == nil }, "Older servers without snapshot_delta must receive bare /snapshot")
+    }
+
     func testSnapshotRejectsNonAdvancingRunContinuation() async throws {
         let (wire, _, _, client) = try fixture()
         await wire.paginateSnapshot(repeatCursor: true)
@@ -1984,12 +2052,15 @@ private actor LiveWire: AgentTransport {
     func delayPostResponses() { delayResponses = true }
     var holdCompletion = false
     var binaryAttachmentUploadEnabled = false
+    var snapshotDeltaEnabled = false
+    var snapshotQueries: [String?] = []
     var holdAttachmentUploads = false
     var attachmentUploadAttempts = 0
     var cancelledAttachmentUploads = 0
     var attachmentStatuses: [Int] = []
     var attachmentErrors: [Error] = []
     func enableBinaryAttachmentUpload() { binaryAttachmentUploadEnabled = true }
+    func enableSnapshotDelta() { snapshotDeltaEnabled = true }
     func setHoldAttachmentUploads(_ hold: Bool) { holdAttachmentUploads = hold }
     func enqueueAttachmentStatuses(_ statuses: [Int]) { attachmentStatuses.append(contentsOf: statuses) }
     func enqueueAttachmentErrors(_ errors: [Error]) { attachmentErrors.append(contentsOf: errors) }
@@ -2065,6 +2136,7 @@ private actor LiveWire: AgentTransport {
                 "message_idempotency": ["supported": true, "durable": true, "retention_seconds": 86400]
             ]
             if binaryAttachmentUploadEnabled { caps["binary_attachment_upload"] = true }
+            if snapshotDeltaEnabled { caps["snapshot_delta"] = true }
             return try json(["conversation_id": conversationID, "session_id": root,
                              "assistant_id": connection.assistantID.uuidString,
                              "instance_id": connection.instanceID.uuidString,
@@ -2097,15 +2169,43 @@ private actor LiveWire: AgentTransport {
         }
         if path == "/momo/v1/conversation/snapshot" {
             snapshots += 1
+            snapshotQueries.append(request.url?.query)
             if let code = snapshotFailure { snapshotFailure = nil; throw URLError(code) }
             if let status = snapshotStatusFailure { snapshotStatusFailure = nil; return try json(["error": "temporary"], status: status) }
             let number = snapshots
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let continuation = request.url?.query == "runs_before=2"
-            let tail = continuation ? [] : Array(messages.suffix(50))
+            let afterSeq = queryItems.first(where: { $0.name == "after_seq" })?.value.flatMap(Int.init)
+            let tail: [[String: Any]]
+            let hasMore: Bool
+            let nextCursor: Any
+            var messagesAfterSeq: Int? = nil
+            if continuation {
+                tail = []
+                hasMore = false
+                nextCursor = 0
+            } else if snapshotDeltaEnabled, let afterSeq, afterSeq <= messages.count {
+                let newer = messages.filter { ($0["seq"] as! Int) > afterSeq }
+                if newer.count <= 50 {
+                    tail = newer
+                    hasMore = false
+                    nextCursor = newer.last?["seq"] ?? afterSeq
+                    messagesAfterSeq = afterSeq
+                } else {
+                    tail = Array(messages.suffix(50))
+                    hasMore = messages.count > 50
+                    nextCursor = tail.first?["seq"] ?? 0
+                }
+            } else {
+                tail = Array(messages.suffix(50))
+                hasMore = messages.count > 50
+                nextCursor = tail.first?["seq"] ?? 0
+            }
             let pageRuns = !pagedSnapshot ? runs : continuation ? Array(runs.prefix(2)) : runs.filter { ($0["run_id"] as? String) != "older" }
             var page: [String: Any] = ["conversation_id":conversationID,"cursor":events.count,
-                "messages":["data":tail,"next_cursor":tail.first?["seq"] ?? 0,"has_more":!continuation && messages.count>50],
+                "messages":["data":tail,"next_cursor":nextCursor,"has_more":hasMore],
                 "runs":pageRuns,"background_work":[],"message_states":[:]]
+            if let messagesAfterSeq { page["messages_after_seq"] = messagesAfterSeq }
             if pagedSnapshot && (!continuation || repeatedRunCursor) { page["runs_before"] = 2 }
             let result = try json(page)
             if betweenSnapshot { betweenSnapshot = false; appendMessage("between snapshot and subscribe") }

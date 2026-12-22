@@ -136,6 +136,15 @@ public final class RemoteTaskStore {
         conversation?.capabilities.chatFeedback == true
     }
     @ObservationIgnored private var chatFeedbackCapabilityProbed = false
+    @ObservationIgnored private var snapshotDeltaCapabilityProbed = false
+
+    private var deltaSnapshotAfterSeq: Int? {
+        guard conversation?.capabilities.snapshotDelta == true,
+              eventCursor != nil,
+              messageCursor > 0,
+              !messages.isEmpty else { return nil }
+        return messageCursor
+    }
     @ObservationIgnored private var feedbackRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var feedbackRefreshPending = false
     @ObservationIgnored private var feedbackMutationCounter: UInt64 = 0
@@ -1515,7 +1524,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil || (self?.chatFeedbackCapabilityProbed == false && self?.conversation?.capabilities.chatFeedback == nil))
+            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil || (self?.chatFeedbackCapabilityProbed == false && self?.conversation?.capabilities.chatFeedback == nil) || (self?.snapshotDeltaCapabilityProbed == false && self?.conversation?.capabilities.snapshotDelta == nil))
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -1811,8 +1820,9 @@ public final class RemoteTaskStore {
 
     private func readInboxSnapshot(lane: InboxReadLane) async throws -> Bool {
         let timeout: TimeInterval? = lane == .notification ? 10 : nil
+        let afterSeq = deltaSnapshotAfterSeq
         let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) {
-            try await client.conversationSnapshot(timeout: timeout)
+            try await client.conversationSnapshot(afterSeq: afterSeq, timeout: timeout)
         }
         guard canContactServer, !serverIsThrottling else { return false }
         let previousConfirmationGuard = inNotificationSnapshotConfirmation
@@ -1935,8 +1945,9 @@ public final class RemoteTaskStore {
         guard observing == nil else { return false }
         guard conversation != nil else { throw URLError(.resourceUnavailable) }
         let previous = eventCursor
+        let afterSeq = deltaSnapshotAfterSeq
         let snapshot = try await request(source: "backgroundInboxRefresh", bestEffort: true) {
-            try await client.conversationSnapshot(timeout: 12)
+            try await client.conversationSnapshot(afterSeq: afterSeq, timeout: 12)
         }
         guard observing == nil, previous == eventCursor else { return false }
         try applyConversationSnapshot(snapshot, persistImmediately: true)
@@ -2142,7 +2153,8 @@ public final class RemoteTaskStore {
                     isRefreshing = true
                     defer { isRefreshing = false }
                     let before = eventCursor
-                    if let snapshot = try? await request(source: "recoveryProbe", { try await client.conversationSnapshot() }),
+                    let afterSeq = deltaSnapshotAfterSeq
+                    if let snapshot = try? await request(source: "recoveryProbe", { try await client.conversationSnapshot(afterSeq: afterSeq) }),
                        eventCursor == before {
                         try? applyConversationSnapshot(snapshot)
                     }
@@ -2241,6 +2253,7 @@ public final class RemoteTaskStore {
             lastSeenMessageSequence = max(lastSeenMessageSequence ?? found.readThrough ?? messageCursor, visibleReadSeq)
             conversation = found
             chatFeedbackCapabilityProbed = true
+            snapshotDeltaCapabilityProbed = true
             do { try persist(tasks: tasks, draft: draft) } catch { conversation = nil }
         } catch {
             // Legacy journals remain readable and reconcile their original run identities.
@@ -3366,6 +3379,7 @@ public final class RemoteTaskStore {
               canContactServer, connectionState != .unavailable, let owner = observationID else { return }
         let includeDomains = conversation?.capabilities.domainEvents == true
         subscription = ConversationSubscription(client: client, includeDomains: includeDomains, cursor: { [weak self] in self?.eventCursor },
+            deltaAfterSeq: { [weak self] in self?.deltaSnapshotAfterSeq },
             snapshot: { [weak self] value in
                 guard let self, self.observationID == owner, self.canContactServer else { throw CancellationError() }
                 try self.applyConversationSnapshot(value)
@@ -3510,9 +3524,10 @@ public final class RemoteTaskStore {
         let oldMessageFeedback = messageFeedback, oldChoiceStates = choiceStates, oldFeedbackServerTs = feedbackServerTs
         var needsRetainedFeedbackDelta = false
         do {
+            let isContiguousDelta = value.messagesAfterSeq != nil && !value.messages.hasMore
             let snapshotMin = value.messages.data.map(\.seq).min()
             let localBridgesSnapshot = !oldMessages.isEmpty && snapshotMin != nil && oldMessageCursor >= snapshotMin! - 1
-            if value.messages.hasMore, let snapshotMin, !localBridgesSnapshot {
+            if !isContiguousDelta, value.messages.hasMore, let snapshotMin, !localBridgesSnapshot {
                 // Disconnected gap (or cold fresh client): keep a single contiguous tail window
                 // and let on-demand `loadOlderPage()` fetch intermediate pages when scrolling up.
                 let droppedOps = Set(oldMessages.compactMap(\.operationID))
@@ -3538,7 +3553,10 @@ public final class RemoteTaskStore {
                 olderMessagesBefore = snapshotMin
             } else {
                 try mergeConversationMessages(value.messages.data, fromHistory: true)
-                if value.messages.hasMore, let snapshotMin {
+                if isContiguousDelta {
+                    // Contiguous delta after `messageCursor`: preserve existing scroll-up boundary.
+                    olderMessagesBefore = oldBefore
+                } else if value.messages.hasMore, let snapshotMin {
                     let hasEarlierThanSnapshot = oldMessages.first.map { $0.seq < snapshotMin } ?? false
                     if oldBefore == nil && localBridgesSnapshot && hasEarlierThanSnapshot {
                         olderMessagesBefore = nil
