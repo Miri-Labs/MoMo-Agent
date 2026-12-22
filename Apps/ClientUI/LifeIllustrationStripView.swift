@@ -29,6 +29,13 @@ extension LifeIllustration {
 
     var compactPlaceLabel: String {
         if let place = stampPlaceLabel {
+            if place.count > 5,
+               let range = place.range(of: "·", options: .backwards) {
+                let tail = place[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty {
+                    return tail
+                }
+            }
             return place
         }
         return stampStartClock.replacingOccurrences(of: "\n", with: " ")
@@ -124,7 +131,7 @@ struct LifeIllustrationStripView: View {
 
 struct LifeIllustrationStickerShelfItem: View {
     static let artworkSize: CGFloat = 52
-    static let itemWidth: CGFloat = 64
+    static let itemWidth: CGFloat = 68
 
     let illustration: LifeIllustration
     let thumbnailURL: URL

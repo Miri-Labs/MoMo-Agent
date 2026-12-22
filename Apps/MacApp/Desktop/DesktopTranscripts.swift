@@ -150,7 +150,7 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
                     durationLabel = ""
                 }
                 let dayPrefix = logicalStart.formatted(.dateTime.locale(locale).month().day())
-                datedLabel = "\(dayPrefix) \(rText)"
+                datedLabel = "\(dayPrefix) \(sText)"
             } else {
                 dayKeyValue = ""
                 startLabel = unknownLabel
@@ -1614,10 +1614,10 @@ struct MacTranscriptTimelineListView: NSViewRepresentable {
                 return 42
             case let .window(_, _, headline, excerpt, _, _):
                 if headline.isEmpty {
-                    return excerpt.count > 36 ? 64 : 48
+                    return excerpt.count > 26 ? 68 : 48
                 }
                 if excerpt.isEmpty { return 48 }
-                return excerpt.count > 44 ? 84 : 68
+                return excerpt.count > 28 ? 88 : 68
             }
         }
 
