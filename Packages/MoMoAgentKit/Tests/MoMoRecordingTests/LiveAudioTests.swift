@@ -74,4 +74,19 @@ struct LiveAudioTests {
         _ = await task.value
         #expect(hub.snapshot.subscribers == 0)
     }
+
+    @Test func pruningRemovesOnlyTheOldestAudioFilesBeyondTheLimit() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (index, name) in ["b.wav", "a.wav", "c.wav", "notes.txt"].enumerated() {
+            try Data(count: 100).write(to: directory.appendingPathComponent(name))
+            try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: Double(index))],
+                                                  ofItemAtPath: directory.appendingPathComponent(name).path)
+        }
+        DebugAudioFiles.prune(directory, toBytes: 300)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).count == 4, "exactly at the limit")
+        DebugAudioFiles.prune(directory, toBytes: 250)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == ["a.wav", "c.wav", "notes.txt"])
+    }
 }

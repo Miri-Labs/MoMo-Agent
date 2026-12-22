@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import Testing
 @testable import MoMoRecording
@@ -52,24 +53,15 @@ struct WakeWordDetectorTests {
 
     /// Runs a real model package against its reference scores. Models are never in the repository:
     /// `MOMO_WAKEWORD_PACKAGE=/path/to/package swift test --filter matchesReferenceVectors`
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["MOMO_WAKEWORD_PACKAGE"] != nil))
+    @Test(.enabled(if: ReferencePackage.isAvailable))
     func matchesReferenceVectors() throws {
-        struct Reference: Decodable {
-            struct Row: Decodable { let n: Int; let s1: Float; let s2: Float?; let wake: Bool }
-            let rows: [Row]
-        }
-        let package = URL(fileURLWithPath: ProcessInfo.processInfo.environment["MOMO_WAKEWORD_PACKAGE"]!)
-        let files = try FileManager.default.contentsOfDirectory(at: package.appendingPathComponent("vectors"),
-                                                                includingPropertiesForKeys: nil)
-        let clips = files.filter { $0.pathExtension == "f32" }.sorted { $0.path < $1.path }
-        #expect(!clips.isEmpty)
+        let package = try ReferencePackage()
+        let threshold = try WakeWordSpec(contentsOf: package.url.appendingPathComponent("spec.json")).thresholds.stage1
         var worst1: Float = 0, worst2: Float = 0, scores = 0, verified = 0, wakes = 0
         var busy: Duration = .zero, seconds = 0.0
-        for clip in clips {
-            let audio = try Data(contentsOf: clip).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-            let reference = try JSONDecoder().decode(Reference.self, from:
-                Data(contentsOf: clip.deletingPathExtension().appendingPathExtension("json")))
-            var detector = try WakeWordDetector(directory: package)
+        for clip in package.clips {
+            let audio = try package.audio(clip)
+            var detector = try WakeWordDetector(directory: package.url)
             var got: [WakeWordScore] = []
             busy += try ContinuousClock().measure {
                 for start in stride(from: 0, to: audio.count - 319, by: 320) {
@@ -77,46 +69,37 @@ struct WakeWordDetectorTests {
                 }
             }
             seconds += Double(audio.count) / 16_000
-            #expect(got.map { Int(($0.time * 16_000).rounded()) } == reference.rows.map(\.n), "\(clip.lastPathComponent)")
-            #expect(got.map(\.wake) == reference.rows.map(\.wake), "\(clip.lastPathComponent)")
-            #expect(got.map { $0.stage2 != nil } == reference.rows.map { $0.s2 != nil }, "\(clip.lastPathComponent)")
-            for (score, row) in zip(got, reference.rows) {
-                worst1 = max(worst1, abs(score.stage1 - row.s1))
-                if let a = score.stage2, let b = row.s2 { worst2 = max(worst2, abs(a - b)); verified += 1 }
+            #expect(got.count == clip.steps.count && zip(got, clip.steps).allSatisfy { abs($0.time - $1.t) < 0.001 }, "\(clip.file)")
+            #expect(got.map(\.wake) == clip.steps.map(\.wake), "\(clip.file)")
+            // The reference gives stage 2 on every step; the detector only runs it above the first threshold.
+            #expect(got.map { $0.stage2 != nil } == clip.steps.map { $0.s1 >= threshold }, "\(clip.file)")
+            for (score, step) in zip(got, clip.steps) {
+                worst1 = max(worst1, abs(score.stage1 - step.s1))
+                if let second = score.stage2 { worst2 = max(worst2, abs(second - step.s2)); verified += 1 }
                 if score.wake { wakes += 1 }
             }
             scores += got.count
         }
-        print("wake word parity: \(clips.count) clips, \(scores) scores, stage 2 ran \(verified) times, \(wakes) wakes, "
+        print("wake word parity: \(package.clips.count) clips, \(scores) scores, stage 2 ran \(verified) times, \(wakes) wakes, "
               + "largest difference stage 1 \(worst1), stage 2 \(worst2), "
               + "CPU \(busy / .seconds(seconds) * 100) % of real time")
-        #expect(worst1 <= 0.001 && worst2 <= 0.001)
+        #expect(scores > 0 && worst1 <= 0.001 && worst2 <= 0.001)
     }
 
     /// The same package through the live stream: every reference wake arrives and leaves a clip.
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["MOMO_WAKEWORD_PACKAGE"] != nil))
+    @Test(.enabled(if: ReferencePackage.isAvailable))
     func listenerReportsReferenceWakesFromTheLiveStream() async throws {
-        struct Reference: Decodable {
-            struct Row: Decodable { let wake: Bool }
-            let rows: [Row]
-        }
-        let package = URL(fileURLWithPath: ProcessInfo.processInfo.environment["MOMO_WAKEWORD_PACKAGE"]!)
-        let vectors = package.appendingPathComponent("vectors")
+        let package = try ReferencePackage()
         let clips = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: clips) }
-        let names = try FileManager.default.contentsOfDirectory(atPath: vectors.path).filter { $0.hasSuffix(".json") }.sorted()
-        let expected = try names.map { name in
-            try JSONDecoder().decode(Reference.self, from: Data(contentsOf: vectors.appendingPathComponent(name))).rows.filter(\.wake).count
-        }
         let hub = LiveAudioHub()
         let wakes = AsyncStream<String?>.makeStream()
-        let listener = WakeWordListener(hub: hub, model: package, clips: clips) { event in
+        let listener = WakeWordListener(hub: hub, model: package.url, clips: clips) { event in
             if case .candidate(let score, let clip) = event, score.wake { wakes.continuation.yield(clip) }
         }
         while hub.snapshot.subscribers == 0 { try await Task.sleep(for: .milliseconds(5)) }
-        for name in names {
-            let audio = try Data(contentsOf: vectors.appendingPathComponent(name.replacingOccurrences(of: ".json", with: ".f32")))
-                .withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        for clip in package.clips {
+            let audio = try package.audio(clip)
             hub.markDiscontinuity()
             for start in stride(from: 0, to: audio.count - 319, by: 320) {
                 hub.publish(Array(audio[start..<start + 320]), uptime: Double(hub.snapshot.frames) / 50)
@@ -127,7 +110,7 @@ struct WakeWordDetectorTests {
         wakes.continuation.finish()
         var saved: [String?] = []
         for await clip in wakes.stream { saved.append(clip) }
-        #expect(saved.count == expected.reduce(0, +))
+        #expect(saved.count == package.clips.flatMap(\.steps).filter(\.wake).count)
         #expect(saved.allSatisfy { $0 != nil && FileManager.default.fileExists(atPath: clips.appendingPathComponent($0!).path) })
         withExtendedLifetime(listener) {}
     }
@@ -167,6 +150,33 @@ struct WakeWordDetectorTests {
                               refractory: Double = 2) throws -> WakeWordDetector {
         WakeWordDetector(spec: try makeSpec(refractory: refractory),
                          models: .init(mel: mel, embedding: embedding, stage1: StubModel { _ in [stage1] }, stage2: stage2))
+    }
+}
+
+/// A model package with the training side's `vectors/vectors.json` and its 16-bit WAV files.
+private struct ReferencePackage {
+    struct Clip: Decodable { let file: String; let steps: [Step] }
+    struct Step: Decodable { let t: Double; let s1: Float; let s2: Float; let wake: Bool }
+    private struct Vectors: Decodable { let vectors: [Clip] }
+
+    private static let path = ProcessInfo.processInfo.environment["MOMO_WAKEWORD_PACKAGE"]
+    static var isAvailable: Bool { path != nil }
+    let url: URL
+    let clips: [Clip]
+
+    init() throws {
+        url = URL(fileURLWithPath: Self.path!)
+        clips = try JSONDecoder().decode(Vectors.self, from: Data(contentsOf: url.appendingPathComponent("vectors/vectors.json"))).vectors
+    }
+
+    func audio(_ clip: Clip) throws -> [Float] {
+        let file = try AVAudioFile(forReading: url.appendingPathComponent("vectors").appendingPathComponent(clip.file))
+        let format = file.processingFormat
+        guard format.sampleRate == 16_000, format.channelCount == 1,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(file.length))
+        else { throw WakeWordError.unsupportedPackage(clip.file) }
+        try file.read(into: buffer)
+        return Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength)))
     }
 }
 

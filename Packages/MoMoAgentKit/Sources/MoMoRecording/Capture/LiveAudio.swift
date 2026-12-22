@@ -184,11 +184,12 @@ struct LiveAudioFramer: @unchecked Sendable {
 }
 
 /// Debug only: writes the live stream as 16-bit 16 kHz WAV files so it can be checked by ear.
-/// A new file starts at each discontinuity and after `maximumSeconds`.
+/// A new file starts at each discontinuity and after `maximumSeconds`; the oldest files go first beyond `maximumBytes`.
 public final class LiveAudioWAVRecorder: @unchecked Sendable {
     private let task: Task<Void, Never>
 
-    public init(hub: LiveAudioHub, directory: URL, maximumSeconds: TimeInterval = 600) {
+    public init(hub: LiveAudioHub, directory: URL, maximumSeconds: TimeInterval = 600,
+                maximumBytes: Int = 500_000_000) {
         let stream = hub.frames(buffering: 250)
         task = Task.detached(priority: .utility) {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -199,6 +200,7 @@ public final class LiveAudioWAVRecorder: @unchecked Sendable {
             var framesInFile = 0
             for await frame in stream {
                 if file == nil || frame.discontinuity || framesInFile >= maximumFrames {
+                    DebugAudioFiles.prune(directory, toBytes: maximumBytes)
                     let name = names.string(from: Date()).replacingOccurrences(of: ":", with: "-")
                     file = try? AVAudioFile(forWriting: directory.appendingPathComponent("live-\(name)-\(frame.sequence).wav"),
                                             settings: [AVFormatIDKey: kAudioFormatLinearPCM,

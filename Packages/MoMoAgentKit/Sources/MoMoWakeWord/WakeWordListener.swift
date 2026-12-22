@@ -15,6 +15,8 @@ public final class WakeWordListener: Sendable {
 
     /// One utterance passes stage 1 on several scores in a row; only a wake saves another clip within this time.
     private static let clipInterval: TimeInterval = 2
+    /// About 2,000 clips.
+    private static let clipBytes = 100_000_000
     private let task: Task<Void, Never>
 
     /// `clips` receives what stage 2 heard as WAV files: private audio that must stay on this device.
@@ -38,6 +40,7 @@ public final class WakeWordListener: Sendable {
                         // Diagnostics must never stop detection, so a failed write is dropped.
                         if (try? Self.write(detector.recentAudio, to: clips.appendingPathComponent(name))) != nil {
                             clip = name
+                            DebugAudioFiles.prune(clips, toBytes: Self.clipBytes)
                             lastClip = frame.uptime
                         }
                     }

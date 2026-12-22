@@ -1,6 +1,7 @@
 import Foundation
 
-enum ArchiveFilePolicy {
+/// Private recordings stay out of device backups and are encrypted until the first unlock.
+public enum ArchiveFilePolicy {
     static func isPermissionDenied(_ error: any Error) -> Bool {
         let nsError = error as NSError
         if nsError.domain == NSCocoaErrorDomain && (nsError.code == NSFileWriteNoPermissionError || nsError.code == NSFileReadNoPermissionError) {
@@ -16,7 +17,7 @@ enum ArchiveFilePolicy {
     }
 
     @discardableResult
-    static func prepareDirectory(_ url: URL) throws -> Bool {
+    public static func prepareDirectory(_ url: URL) throws -> Bool {
         #if os(iOS)
         let attributes: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         #else

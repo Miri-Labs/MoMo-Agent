@@ -95,6 +95,14 @@ final class EarphoneCaptureRuntime {
                                          stagingURL: directory.appendingPathComponent("Staging", isDirectory: true))
         route.onEvent = { [weak self] event in self?.handle(event) }
         route.onHint = { [weak self] in self?.evaluate(trigger: "hint") }
+        // Every directory below holds microphone audio, and excluding this one covers what is inside,
+        // including files older builds wrote. Debug audio is only written once that succeeded.
+        do {
+            guard try ArchiveFilePolicy.prepareDirectory(directory) else { throw CocoaError(.fileWriteNoPermission) }
+        } catch {
+            log.record("filePolicy.failed", ["error": EarphoneCaptureLog.describe(error)])
+            return
+        }
         if UserDefaults.standard.bool(forKey: Self.liveAudioWAVDefaultsKey) {
             liveAudioRecorder = LiveAudioWAVRecorder(hub: liveAudio,
                                                      directory: directory.appendingPathComponent("LiveAudioDebug", isDirectory: true))
