@@ -298,7 +298,8 @@ def _match_entities_in_text(
             if hit and len(t_norm) > best_len:
                 best_len = len(t_norm)
         if best_len > 0:
-            days = int(nd.get("days_since_active") or 999)
+            raw_days = nd.get("days_since_active")
+            days = int(raw_days) if raw_days is not None else 999
             rec_bonus = 2.0 if days <= 7 else (1.0 if days <= 30 else 0.0)
             st = str(nd.get("status") or "active")
             life_mult = 0.25 if st in ("done", "archived") else 1.0

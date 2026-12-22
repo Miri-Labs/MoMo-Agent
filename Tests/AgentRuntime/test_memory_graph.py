@@ -737,6 +737,26 @@ class MemoryGraphTests(unittest.TestCase):
             "",
         )
 
+    def test_ego_recall_preserves_today_zero_day_recency_bonus_over_older_entities(self) -> None:
+        # Four equal-length entities: one updated TODAY (days_since_active == 0) and three updated 40+ days ago.
+        # With max_entities=3, the today entity MUST win recency bonus (never misread 0 as falsy -> 999).
+        _write_note(self.data, "projects/today-hot.md", "# 蓝鲸引擎\n2026-12-22：今日热推。")
+        _write_note(self.data, "projects/old-a.md", "# 红狐引擎\n2026-10-01：历史版本。")
+        _write_note(self.data, "projects/old-b.md", "# 白鹤引擎\n2026-10-02：历史版本。")
+        _write_note(self.data, "projects/old-c.md", "# 青松引擎\n2026-10-03：历史版本。")
+
+        snap = memory_graph.read_memory_graph(self.data, now=self.now_ts)
+        self.assertEqual(snap["nodes"]["projects/today-hot.md"]["days_since_active"], 0)
+
+        ego, matched_ids = memory_graph.format_entity_ego_context_with_ids(
+            self.data,
+            "对比红狐引擎、白鹤引擎、青松引擎和蓝鲸引擎的方案",
+            max_entities=3,
+            now=self.now_ts,
+        )
+        self.assertEqual(matched_ids[0], "projects/today-hot.md")
+        self.assertIn("蓝鲸引擎", ego)
+
     def test_edge_evidence_prefers_newest_journal_over_template_and_older_entry(self) -> None:
         _write_note(
             self.data,

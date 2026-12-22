@@ -4744,6 +4744,104 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         finally:
             gw._close_acp_resources()
 
+    def test_worker_run_task_injects_ego_subgraph_in_user_prompt_and_fails_open(self):
+        import queue
+        from backends.agy.triage import AcpTurnResult
+        import memory_graph
+        from momo_memory import memory_home
+
+        mem_root = memory_home(self.data) / "memories"
+        (mem_root / "projects").mkdir(parents=True, exist_ok=True)
+        (mem_root / "people").mkdir(parents=True, exist_ok=True)
+        (mem_root / "projects" / "spark.md").write_text(
+            "# 星火引擎 · 核心重构\n2026-12-22：与 [[people/林青.md|林青]] 对齐压测基线。\n",
+            encoding="utf-8",
+        )
+        (mem_root / "people" / "林青.md").write_text(
+            "# 林青 · 统筹负责人\n## 人物与相处要点\n统筹星火引擎交付。\n## 当前交集\n- [[projects/spark.md]]：2026-12-22 推进交付。\n",
+            encoding="utf-8",
+        )
+        (mem_root / "people" / "周明.md").write_text(
+            "# 周明 · 稳定性工程师\n## 人物与相处要点\n负责线上稳定性。\n## 当前交集\n- [[projects/spark.md]]：2026-12-22 联调压测。\n",
+            encoding="utf-8",
+        )
+        memory_graph._MEM_GRAPH_CACHE.clear()
+
+        captured: list[dict] = []
+
+        class _RecordingWorkerClient:
+            def __init__(self, _cwd):
+                self.sys_prompts: list[str] = []
+                self.user_prompts: list[str] = []
+                captured.append({"sys": self.sys_prompts, "user": self.user_prompts})
+
+            def start(self):
+                pass
+
+            def new_session(self, **kwargs):
+                self.sys_prompts.append(str(kwargs.get("system_prompt_append") or ""))
+                return "sid-worker"
+
+            def prompt(self, _sid, prompt_text, **_kwargs):
+                self.user_prompts.append(str(prompt_text))
+                return AcpTurnResult(text="已完成核查", stop_reason="end_turn")
+
+            def close_session(self, _sid, timeout=3.0):
+                pass
+
+            def close(self):
+                pass
+
+        runner = AgyWorkerRunner(self.data, client_factory=_RecordingWorkerClient, timeout=30.0)
+
+        # 1. Entity hit + follow-up incremental recall: ego subgraph lives ONLY in user turns (never system_prompt_append).
+        fq: queue.Queue = queue.Queue()
+        fq.put((1, "顺便让林青拉上周明一起看线上稳定性"))
+        res1 = runner.run_task(
+            ticket_id="tk-ego-1",
+            title="核查星火引擎进展",
+            scope="汇总林青同步的星火引擎最新基线",
+            context_text="[主人本轮原始消息（完整原件）]\n帮我看下林青和星火引擎的最新进展",
+            followup_queue=fq,
+            is_explicit_chat=True,
+        )
+        self.assertEqual(res1.status, "completed")
+        self.assertEqual(len(captured[-1]["sys"]), 1)
+        self.assertNotIn("相关实体局部图谱", captured[-1]["sys"][0])
+        self.assertEqual(len(captured[-1]["user"]), 2)
+        self.assertIn("相关实体局部图谱", captured[-1]["user"][0])
+        self.assertIn("星火引擎", captured[-1]["user"][0])
+        self.assertIn("林青", captured[-1]["user"][0])
+        # Follow-up recalls newly introduced 周明 while deduplicating already-recalled 林青.
+        self.assertIn("周明", captured[-1]["user"][1])
+        self.assertNotIn("**林青**", captured[-1]["user"][1])
+
+        # 2. Generic turn after entity-heavy chat history: isolated to current turn (0 ego tokens injected).
+        res2 = runner.run_task(
+            ticket_id="tk-ego-2",
+            title="写快速排序",
+            scope="实现 Python 快速排序",
+            context_text=(
+                "[近期对话脉络]\n主人：刚和林青聊完星火引擎\n\n"
+                "[主人本轮原始消息（完整原件）]\n帮我写一个快速排序函数"
+            ),
+            is_explicit_chat=True,
+        )
+        self.assertEqual(res2.status, "completed")
+        self.assertNotIn("相关实体局部图谱", captured[-1]["user"][0])
+
+        # 3. Fail-open when memory_graph raises an unexpected error.
+        with patch.object(memory_graph, "format_entity_ego_context_with_ids", side_effect=RuntimeError("boom")):
+            res3 = runner.run_task(
+                ticket_id="tk-ego-3",
+                title="核查星火引擎",
+                scope="继续核查",
+                context_text="[主人本轮原始消息（完整原件）]\n林青那边怎么样了",
+                is_explicit_chat=True,
+            )
+        self.assertEqual(res3.status, "completed")
+        self.assertNotIn("相关实体局部图谱", captured[-1]["user"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
