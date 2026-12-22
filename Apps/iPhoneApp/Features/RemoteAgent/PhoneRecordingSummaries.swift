@@ -177,69 +177,6 @@ final class PhoneRecordingSummaries {
         if let hydrationError { throw hydrationError }
     }
 
-    nonisolated private static let nonSpeakerBracketPrefixes = [
-        "MoMo ", "近期", "日期参考", "说话人归属提醒", "本次新增", "⚠️"
-    ]
-
-    /// Canonical spoken-content digest matching Mac `recording_summary.content_fingerprint`.
-    /// Strips any legacy leading `[speaker]` bracket, trims edges, drops punctuation-only paragraphs,
-    /// and hashes the normalized `\n\n`-joined text.
-    nonisolated static func contentFingerprint(for text: String) -> String {
-        let ignored = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
-        var paragraphs: [String] = []
-        for rawSlice in text.components(separatedBy: "\n\n") {
-            let trimmed = rawSlice.trimmingCharacters(in: .whitespacesAndNewlines)
-            var body = trimmed
-            if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
-                let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
-                    .trimmingCharacters(in: .whitespaces)
-                let looksLikeNonSpeaker = tag.isEmpty
-                    || tag.count > 32
-                    || tag.contains("[")
-                    || tag.contains("\n")
-                    || tag.contains("\r")
-                    || nonSpeakerBracketPrefixes.contains(where: { tag.hasPrefix($0) })
-                    || isDateOrClockBracketTag(tag)
-                if !looksLikeNonSpeaker {
-                    body = String(trimmed[trimmed.index(after: close)...])
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            }
-            if !body.isEmpty && body.unicodeScalars.contains(where: { !ignored.contains($0) }) {
-                paragraphs.append(body)
-            }
-        }
-        let normalized = paragraphs.isEmpty
-            ? text.trimmingCharacters(in: .whitespacesAndNewlines)
-            : paragraphs.joined(separator: "\n\n")
-        return ContentHash.sha256(Data(normalized.utf8))
-    }
-
-    nonisolated private static func isDateOrClockBracketTag(_ tag: String) -> Bool {
-        let chars = Array(tag)
-        if chars.count >= 10,
-           chars[0].isASCII && chars[0].isNumber,
-           chars[1].isASCII && chars[1].isNumber,
-           chars[2].isASCII && chars[2].isNumber,
-           chars[3].isASCII && chars[3].isNumber,
-           chars[4] == "-",
-           chars[5].isASCII && chars[5].isNumber,
-           chars[6].isASCII && chars[6].isNumber,
-           chars[7] == "-",
-           chars[8].isASCII && chars[8].isNumber,
-           chars[9].isASCII && chars[9].isNumber {
-            return true
-        }
-        if chars.count >= 4, let colon = chars.firstIndex(of: ":"), (colon == 1 || colon == 2),
-           chars[0..<colon].allSatisfy({ $0.isASCII && $0.isNumber }),
-           colon + 2 < chars.count,
-           chars[colon + 1].isASCII && chars[colon + 1].isNumber,
-           chars[colon + 2].isASCII && chars[colon + 2].isNumber {
-            return true
-        }
-        return false
-    }
-
     func waitingMessage(for revision: String) -> String? {
         guard let receipt = saved.items[revision]?.receipt, !Self.isTerminal(receipt.state) else { return nil }
         switch receipt.error {
@@ -278,7 +215,7 @@ final class PhoneRecordingSummaries {
                 guard window.canSummarize else { return nil }
                 let revision = window.summaryRevision
                 guard !completed.contains(revision) else { return nil }
-                return (window, revision, Self.contentFingerprint(for: window.text))
+                return (window, revision, TranscriptText.canonicalContentFingerprint(for: window.text))
             }
         }.value
         guard !missing.isEmpty else { return }

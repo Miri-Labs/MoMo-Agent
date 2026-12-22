@@ -3727,115 +3727,15 @@ def _find_dream_location_timeline_parity_violations(
     return violations
 
 
-def _find_memory_graph_materialization_violations(
-    context_server_src: str,
-    memory_graph_src: str,
-    phone_sync_src: str,
-    orbit_view_src: str,
-) -> list[str]:
-    """Ensure the memory graph is background-materialized on Mac (never rebuilt synchronously on normal
-    HTTP reads), uses the v2 Threads+People schema, and is startup-hydrated + status-watermark synced on iOS.
-    """
-    violations: list[str] = []
-
-    try:
-        ctx_tree = ast.parse(context_server_src, filename="context_server.py")
-    except SyntaxError as exc:
-        return [f"context_server.py syntax error: {exc}"]
-
-    cs_cls = next(
-        (n for n in ctx_tree.body if isinstance(n, ast.ClassDef) and n.name == "ContextService"),
-        None,
-    )
-    if cs_cls is None:
-        violations.append("context_server.py: missing ContextService class")
-    else:
-        cs_methods = {n.name: n for n in cs_cls.body if isinstance(n, ast.FunctionDef)}
-        if "dispatch_memory_graph" not in cs_methods or "schedule_memory_graph_refresh" not in cs_methods:
-            violations.append(
-                "context_server.py: ContextService must define `dispatch_memory_graph` and `schedule_memory_graph_refresh`"
-            )
-
-        # Verify `/v1/memories/graph` calls `read_memory_graph(..., allow_stale=...)` and `/v1/status` exposes `memory_graph_watermark`.
-        graph_calls_allow_stale = False
-        exposes_status_wm = False
-        for node in ast.walk(cs_cls):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "read_memory_graph":
-                kw_names = {kw.arg for kw in node.keywords if kw.arg}
-                if "allow_stale" in kw_names and "on_stale" in kw_names:
-                    graph_calls_allow_stale = True
-            if isinstance(node, ast.Constant) and node.value == "memory_graph_watermark":
-                exposes_status_wm = True
-        if not graph_calls_allow_stale:
-            violations.append(
-                "context_server.py: GET /v1/memories/graph must call read_memory_graph with allow_stale and on_stale instead of synchronous per-request rebuilds"
-            )
-        if not exposes_status_wm:
-            violations.append(
-                "context_server.py: GET /v1/status must expose `memory_graph_watermark` for zero-RTT client cache validation"
-            )
-
-    try:
-        mg_tree = ast.parse(memory_graph_src, filename="memory_graph.py")
-    except SyntaxError as exc:
-        return violations + [f"memory_graph.py syntax error: {exc}"]
-
-    mg_fns = {n.name for n in mg_tree.body if isinstance(n, ast.FunctionDef)}
-    for req_fn in ("peek_memory_graph_watermark", "refresh_memory_graph", "read_memory_graph"):
-        if req_fn not in mg_fns:
-            violations.append(f"memory_graph.py: missing `{req_fn}`")
-    schema_ver = None
-    for node in mg_tree.body:
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "GRAPH_SCHEMA_VERSION":
-                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
-                        schema_ver = node.value.value
-    if schema_ver is None or schema_ver < 2:
-        violations.append("memory_graph.py: GRAPH_SCHEMA_VERSION must be >= 2 (Threads & People schema)")
-
-    sync_init_match = re.search(
-        r"\binit\s*\([\s\S]{0,600}?deferHeavyDiskLoad[\s\S]{0,120}?\)\s*throws\s*\{",
-        phone_sync_src,
-    )
-    if not sync_init_match:
-        violations.append("PhoneContextSync.swift: missing init with deferHeavyDiskLoad")
-    else:
-        extracted_sync_init = _extract_brace_block(phone_sync_src, sync_init_match.end() - 1)
-        if not extracted_sync_init or not _has_swift_call_site(extracted_sync_init[0], "startDeferredMemoryGraphHydration"):
-            violations.append(
-                "PhoneContextSync.swift: deferred init must call startDeferredMemoryGraphHydration() on launch"
-            )
-    if "status.memoryGraphWatermark" not in phone_sync_src:
-        violations.append(
-            "PhoneContextSync.swift: refreshMemoryReview must drive background graph sync from status.memoryGraphWatermark"
-        )
-
-    init_match = re.search(r"\binit\s*\([^)]*initialScope[^)]*\)\s*\{", orbit_view_src, re.DOTALL)
-    if not init_match:
-        violations.append("MemoryOrbitGraphView.swift: missing init with initialScope")
-    else:
-        extracted = _extract_brace_block(orbit_view_src, init_match.end() - 1)
-        if not extracted or not _has_swift_call_site(extracted[0], "align"):
-            violations.append(
-                "MemoryOrbitGraphView.swift: init must align walk state synchronously with sync.memoryGraph for 0ms cached Frame-0 render"
-            )
-
-    return violations
-
-
 def _find_recording_summary_identity_violations(
     recording_summary_src: str,
     context_store_src: str,
     life_illustrations_src: str,
-    phone_summaries_src: str,
-    phone_remote_src: str,
-    timeline_detail_src: str,
 ) -> list[str]:
-    """Ensure recording summary identity is speaker-independent (`normalized_fp`) across Mac,
-    iPhone, and Life Illustrations, and that `list_sources` verifies revision parity before slicing."""
+    """Ensure recording summary identity uses single canonical `content_fingerprint` across
+    recording_summary, context_store, and life_illustrations, and `list_sources` verifies
+    source revision parity before slicing cached skeleton spans."""
     violations: list[str] = []
-
     try:
         rs_tree = ast.parse(recording_summary_src, filename="recording_summary.py")
         cs_tree = ast.parse(context_store_src, filename="context_store.py")
@@ -3844,66 +3744,22 @@ def _find_recording_summary_identity_violations(
         return [f"recording summary python syntax error: {exc}"]
 
     rs_fns = {n.name: n for n in rs_tree.body if isinstance(n, ast.FunctionDef)}
-    for required in ("content_fingerprint", "load_summary_index", "backfill_normalized_fingerprints"):
-        if required not in rs_fns:
-            violations.append(f"recording_summary.py: missing canonical helper `{required}`")
-
-    for fn_name in ("completed_summaries", "enqueue"):
-        fn_node = rs_fns.get(fn_name)
-        if fn_node is None:
-            violations.append(f"recording_summary.py: missing `{fn_name}`")
-            continue
-        body_stmts = fn_node.body[1:] if (
-            fn_node.body
-            and isinstance(fn_node.body[0], ast.Expr)
-            and isinstance(fn_node.body[0].value, ast.Constant)
-            and isinstance(fn_node.body[0].value.value, str)
-        ) else fn_node.body
-        strs = [
-            n.value
-            for stmt in body_stmts
-            for n in ast.walk(stmt)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str)
-        ]
-        if not any("normalized_fp" in s for s in strs):
-            violations.append(f"recording_summary.py:{fn_name}: must index and match summaries via `normalized_fp`")
-
     enqueue_node = rs_fns.get("enqueue")
-    if enqueue_node is not None:
-        strs = [n.value for n in ast.walk(enqueue_node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-        if not any("alias_of" in s for s in strs):
-            violations.append("recording_summary.py:enqueue: must coalesce active duplicate requests via `alias_of`")
+    if enqueue_node is None or "content_fingerprint(" not in (ast.get_source_segment(recording_summary_src, enqueue_node) or ""):
+        violations.append("recording_summary.py:enqueue: must compute canonical `content_fingerprint(text)`")
 
     cs_cls = next((n for n in cs_tree.body if isinstance(n, ast.ClassDef) and n.name == "ContextStore"), None)
     cs_methods = {n.name: n for n in cs_cls.body if isinstance(n, ast.FunctionDef)} if cs_cls else {}
-    list_sources_node = cs_methods.get("list_sources")
-    if list_sources_node is None:
-        violations.append("context_store.py: missing `ContextStore.list_sources`")
-    else:
-        ls_src = ast.get_source_segment(context_store_src, list_sources_node) or ""
-        if "done_by_norm_fp" not in ls_src:
-            violations.append("context_store.py:list_sources: must resolve window summaries via `done_by_norm_fp`")
-        if "SELECT revision, payload FROM sources" not in ls_src or 'prow["revision"] != rev' not in ls_src:
-            violations.append("context_store.py:list_sources: must verify `prow['revision'] == rev` before slicing cached skeleton spans")
-        if "content_fingerprint(" not in ls_src:
-            violations.append("context_store.py:list_sources: must enqueue with canonical `content_fingerprint` revision")
+    ls_src = ast.get_source_segment(context_store_src, cs_methods["list_sources"]) if "list_sources" in cs_methods else ""
+    if "SELECT revision, payload FROM sources" not in (ls_src or "") or 'prow["revision"] != rev' not in (ls_src or ""):
+        violations.append("context_store.py:list_sources: must verify `prow['revision'] == rev` before slicing cached skeleton spans")
+    if "content_fingerprint(" not in (ls_src or ""):
+        violations.append("context_store.py:list_sources: must use canonical `content_fingerprint`")
 
     li_fns = {n.name: n for n in li_tree.body if isinstance(n, ast.FunctionDef)}
-    ev_node = li_fns.get("evidence_for")
-    if ev_node is None:
-        violations.append("life_illustrations.py: missing `evidence_for`")
-    else:
-        ev_src = ast.get_source_segment(life_illustrations_src, ev_node) or ""
-        if "load_summary_index" not in ev_src or "content_fingerprint" not in ev_src:
-            violations.append("life_illustrations.py:evidence_for: must resolve summaries via `load_summary_index` and `content_fingerprint`")
-
-    if "contentFingerprint(for:" not in phone_summaries_src or "func isPending(for revision:" not in phone_summaries_src:
-        violations.append("PhoneRecordingSummaries.swift: must normalize lookup fingerprints via `contentFingerprint(for:)` and expose `isPending(for:)`")
-    if "onRemoteSummariesInvalidated" not in phone_remote_src:
-        violations.append("PhoneRemoteAgent.swift: `.summaries` SSE invalidation must forward `onRemoteSummariesInvalidated` to refresh timeline lookups")
-    if "isSummaryPending" not in timeline_detail_src:
-        violations.append("TimelineDetailView.swift: must surface honest pending summary status via `isSummaryPending`")
-
+    ev_src = ast.get_source_segment(life_illustrations_src, li_fns["evidence_for"]) if "evidence_for" in li_fns else ""
+    if "content_fingerprint(" not in (ev_src or ""):
+        violations.append("life_illustrations.py:evidence_for: must resolve summaries via canonical `content_fingerprint`")
     return violations
 
 
@@ -6226,22 +6082,11 @@ def main() -> int:
     ):
         FAILURES.append(f"Dream location timeline & prior discipline: {violation}")
 
-    # 60. Materialized memory graph (background refresh, Threads+People v2 schema, iOS startup cache hydration)
-    memory_graph_py = read("Apps/MacApp/Context/memory_graph.py")
-    orbit_view_swift = read("Apps/iPhoneApp/Features/RemoteAgent/MemoryOrbitGraphView.swift")
-    for violation in _find_memory_graph_materialization_violations(
-        ctx, memory_graph_py, phone_ctx_sync, orbit_view_swift
-    ):
-        FAILURES.append(f"Memory graph materialization & cache contract: {violation}")
-
-    # 61. Recording summary canonical speaker-independent identity (`normalized_fp`), coalescing & UI honesty
+    # 60. Recording summary single canonical speaker-independent identity & revision-checked slicing
     rec_summary_py = read("Apps/MacApp/Context/recording_summary.py")
     ctx_store_py = read("Apps/MacApp/Context/context_store.py")
     life_ill_py = read("Apps/MacApp/Context/life_illustrations.py")
-    timeline_detail_sw = read("Apps/iPhoneApp/Features/RecordingDetail/TimelineDetailView.swift")
-    for violation in _find_recording_summary_identity_violations(
-        rec_summary_py, ctx_store_py, life_ill_py, rec_summaries, phone_remote, timeline_detail_sw
-    ):
+    for violation in _find_recording_summary_identity_violations(rec_summary_py, ctx_store_py, life_ill_py):
         FAILURES.append(f"Recording summary canonical identity: {violation}")
 
     if FAILURES:

@@ -20,7 +20,7 @@ _SOURCE_SKELETON_CACHE: OrderedDict[tuple, tuple[str, float, dict]] = OrderedDic
 _SOURCE_SNAPSHOT_CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict]] = OrderedDict()
 _SOURCE_SNAPSHOT_MAX_ENTRIES = 24
 _SOURCE_SNAPSHOT_TTL_SEC = 180.0
-_DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str], tuple[str, str | None, str, float, int]] = {}
+_DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str, str], tuple[str, float, int]] = {}
 
 
 def _db_identity(db_path: Path):
@@ -499,29 +499,26 @@ class ContextStore:
                     selected.append(dict(span, citation_url=citation))
         return sorted(selected, key=lambda span: span["recorded_at"])
 
-    def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, done_by_norm_fp, active_fps, summarize=False, cutoff=0.0, active_norm_fps=None):
+    def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, active_fps, summarize=False, cutoff=0.0):
         spans = payload.get("spans") or []
         if not spans:
             return []
         import recording_summary
         library_id = str(uuid.UUID(payload["library_id"]))
         groups = natural_groups(spans, read_early_transcript_hour(self.directory))
-        active_norms = active_norm_fps if active_norm_fps is not None else set()
         windows = []
         for g in groups:
             w_spans = g["spans"]
             w_text = "\n\n".join(s["text"] for s in w_spans)
-            fp = digest(w_text)
-            norm_fp = recording_summary.content_fingerprint(w_text)
+            fp = recording_summary.content_fingerprint(w_text)
             w_summary = None
             if not excluded:
-                w_summary = done_by_fp.get(fp) or done_by_norm_fp.get(norm_fp)
+                w_summary = done_by_fp.get(fp)
                 if (
                     w_summary is None
                     and summarize
                     and g["recorded_at"] >= cutoff
                     and fp not in active_fps
-                    and norm_fp not in active_norms
                     and sum(1 for c in w_text if c.isalnum()) >= 20
                     and len(w_text.encode()) <= 2_000_000
                 ):
@@ -532,7 +529,7 @@ class ContextStore:
                     try:
                         receipt = recording_summary.enqueue(
                             self,
-                            {"library_id": library_id, "window_id": win_key, "revision": norm_fp, "text": w_text},
+                            {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                             auto_background=True,
                             window_end_at=g["end_at"],
                             source_id=source_id,
@@ -540,9 +537,7 @@ class ContextStore:
                         if receipt.get("state") == "done" and receipt.get("text"):
                             w_summary = receipt["text"]
                             done_by_fp[fp] = w_summary
-                            done_by_norm_fp[norm_fp] = w_summary
                         active_fps.add(fp)
-                        active_norms.add(norm_fp)
                     except Exception:
                         pass
             preview = "  ".join(s["text"] for s in w_spans)[:256].replace("\n", " ")
@@ -583,8 +578,7 @@ class ContextStore:
         for g in groups:
             texts = g["texts"]
             w_text = "\n\n".join(texts)
-            fp = digest(w_text)
-            norm_fp = recording_summary.content_fingerprint(w_text)
+            fp = recording_summary.content_fingerprint(w_text)
             can_enqueue = sum(1 for c in w_text if c.isalnum()) >= 20 and len(w_text.encode()) <= 2_000_000
             w_preview = "  ".join(texts)[:256].replace("\n", " ")
             win_skeletons.append({
@@ -598,7 +592,6 @@ class ContextStore:
                 "total_characters": g["end"] - g["offset"],
                 "preview": w_preview,
                 "fp": fp,
-                "norm_fp": norm_fp,
                 "can_enqueue": can_enqueue,
                 "span_start_idx": g["span_start_idx"],
                 "span_end_idx": g["span_end_idx"],
@@ -727,7 +720,7 @@ class ContextStore:
             except sqlite3.Error:
                 pass
 
-        done_by_fp, done_by_norm_fp, active_fps, active_norm_fps = self._load_summary_index()
+        done_by_fp, active_fps = self._load_summary_index()
         page_ids = [hrow["id"] for hrow in page_rows]
         id_placeholders = ",".join("?" for _ in page_ids)
         excluded_ids = {
@@ -760,10 +753,9 @@ class ContextStore:
             windows = []
             for w in skel["windows"]:
                 fp = w["fp"]
-                norm_fp = w["norm_fp"]
                 w_summary = None
                 if not excluded:
-                    w_summary = done_by_fp.get(fp) or done_by_norm_fp.get(norm_fp)
+                    w_summary = done_by_fp.get(fp)
                     if (
                         w_summary is None
                         and summarize
@@ -771,7 +763,6 @@ class ContextStore:
                         and w["can_enqueue"]
                         and w["recorded_at"] >= cutoff
                         and fp not in active_fps
-                        and norm_fp not in active_norm_fps
                         and library_id is not None
                     ):
                         import recording_summary
@@ -785,8 +776,7 @@ class ContextStore:
                         if not payload_stale and current_payload is not None:
                             w_spans = (current_payload.get("spans") or [])[w["span_start_idx"]:w["span_end_idx"]]
                             w_text = "\n\n".join(s["text"] for s in w_spans)
-                            if w_text and digest(w_text) == fp:
-                                actual_norm_fp = recording_summary.content_fingerprint(w_text)
+                            if w_text and recording_summary.content_fingerprint(w_text) == fp:
                                 tz_offset = w.get("timezone_offset")
                                 if not isinstance(tz_offset, int):
                                     tz_offset = int(_dt.datetime.fromtimestamp(w["recorded_at"]).astimezone().utcoffset().total_seconds())
@@ -794,7 +784,7 @@ class ContextStore:
                                 try:
                                     receipt = recording_summary.enqueue(
                                         self,
-                                        {"library_id": library_id, "window_id": win_key, "revision": actual_norm_fp, "text": w_text},
+                                        {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
                                         auto_background=True,
                                         window_end_at=w["end_at"],
                                         source_id=sid,
@@ -802,9 +792,7 @@ class ContextStore:
                                     if receipt.get("state") == "done" and receipt.get("text"):
                                         w_summary = receipt["text"]
                                         done_by_fp[fp] = w_summary
-                                        done_by_norm_fp[actual_norm_fp] = w_summary
                                     active_fps.add(fp)
-                                    active_norm_fps.add(actual_norm_fp)
                                 except Exception:
                                     pass
                 windows.append({
