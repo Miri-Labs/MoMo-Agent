@@ -1340,6 +1340,7 @@ def _cmd_summaries(data: Path, args: argparse.Namespace) -> dict:
                     """SELECT id, fingerprint, input, state, attempt, error, result, finished,
                               first_attempt, window_end_at, auto_background
                        FROM recording_summaries
+                       WHERE state != 'aliased'
                        ORDER BY COALESCE(finished, window_end_at, first_attempt, 0) DESC
                        LIMIT ?""",
                     (limit,),

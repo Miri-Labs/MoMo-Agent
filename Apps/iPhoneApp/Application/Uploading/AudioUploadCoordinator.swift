@@ -2289,6 +2289,24 @@ final class AudioUploadCoordinator {
         if let speaker, !speaker.isEmpty, tag == speaker {
             return String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespaces)
         }
+        // Legacy Mac spans may embed anonymous diarization labels (`[说话人 1]`) without a separate `speaker` field.
+        if (speaker == nil || speaker?.isEmpty == true), isAnonymousSpeakerBracketTag(tag) {
+            return String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+        }
         return trimmed
+    }
+
+    private nonisolated static func isAnonymousSpeakerBracketTag(_ tag: String) -> Bool {
+        if tag == "身份待确认" { return true }
+        let lower = tag.lowercased()
+        for prefix in ["说话人", "发言人", "speaker", "spk"] where lower.hasPrefix(prefix) {
+            let suffix = lower.dropFirst(prefix.count)
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -#"))
+            if !suffix.isEmpty,
+               suffix.allSatisfy({ $0.isASCII && $0.isNumber }) || (suffix.count == 1 && suffix.first?.isASCII == true && suffix.first?.isLetter == true) {
+                return true
+            }
+        }
+        return false
     }
 }

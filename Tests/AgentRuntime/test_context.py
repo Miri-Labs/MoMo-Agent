@@ -420,10 +420,10 @@ class ContextTests(unittest.TestCase):
             "Expected _SOURCE_SKELETON_CACHE to overwrite stale revisions per source instead of leaking old keys",
         )
 
-        done_by_fp, done_by_window, _ = self.store._load_summary_index()
+        done_by_fp, done_by_norm_fp, _, _ = self.store._load_summary_index()
         self.assertEqual('整理好的摘要', done_by_fp.get(good_fp))
         self.assertEqual('损坏输入摘要', done_by_fp.get(bad_fp))
-        self.assertIn((1796000000, '整理好的摘要'), done_by_window.get(lib_id, []))
+        self.assertIsInstance(done_by_norm_fp, dict)
 
     def test_compact_source_snapshot_pinning_and_higher_limit(self):
         # 1. compact=True allows limit up to 120_000 while compact=False stays capped at 24_000.

@@ -1857,6 +1857,40 @@ TOOLS = [
         v4 = INV._find_dream_location_timeline_parity_violations(dr_src, pc_src, bad_rt)
         self.assertTrue(any("superagent_runtime.py" in v for v in v4), v4)
 
+    def test_recording_summary_identity_guard_is_falsifiable(self) -> None:
+        rs_src = (ROOT / "Apps/MacApp/Context/recording_summary.py").read_text(encoding="utf-8")
+        cs_src = (ROOT / "Apps/MacApp/Context/context_store.py").read_text(encoding="utf-8")
+        li_src = (ROOT / "Apps/MacApp/Context/life_illustrations.py").read_text(encoding="utf-8")
+        ps_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift").read_text(encoding="utf-8")
+        pr_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8")
+        td_src = (ROOT / "Apps/iPhoneApp/Features/RecordingDetail/TimelineDetailView.swift").read_text(encoding="utf-8")
+        self.assertEqual(
+            INV._find_recording_summary_identity_violations(rs_src, cs_src, li_src, ps_src, pr_src, td_src),
+            [],
+        )
+
+        # Mutation 1: completed_summaries drops normalized_fp lookup
+        bad_rs = rs_src.replace("AND normalized_fp IN (SELECT value FROM json_each(?))", "AND id IN (SELECT value FROM json_each(?))", 1)
+        bad_rs = bad_rs.replace('nfp = row["normalized_fp"]', 'nfp = row["id"]', 1)
+        bad_rs = bad_rs.replace("SELECT normalized_fp, id, result", "SELECT fingerprint, id, result", 1)
+        v1 = INV._find_recording_summary_identity_violations(bad_rs, cs_src, li_src, ps_src, pr_src, td_src)
+        self.assertTrue(any("completed_summaries" in v for v in v1), v1)
+
+        # Mutation 2: context_store.list_sources stops checking prow["revision"] != rev
+        bad_cs = cs_src.replace('SELECT revision, payload FROM sources', 'SELECT payload FROM sources', 1)
+        v2 = INV._find_recording_summary_identity_violations(rs_src, bad_cs, li_src, ps_src, pr_src, td_src)
+        self.assertTrue(any("list_sources" in v for v in v2), v2)
+
+        # Mutation 3: life_illustrations reverts to raw fingerprint query
+        bad_li = li_src.replace("recording_summary.load_summary_index(context)", "({}, {}, set(), set())", 1)
+        v3 = INV._find_recording_summary_identity_violations(rs_src, cs_src, bad_li, ps_src, pr_src, td_src)
+        self.assertTrue(any("life_illustrations.py" in v for v in v3), v3)
+
+        # Mutation 4: TimelineDetailView hides pending state again
+        bad_td = td_src.replace("isSummaryPending", "removedPendingHook")
+        v4 = INV._find_recording_summary_identity_violations(rs_src, cs_src, li_src, ps_src, pr_src, bad_td)
+        self.assertTrue(any("TimelineDetailView.swift" in v for v in v4), v4)
+
     def test_architecture_invariant_helpers_are_wired_tested_and_ratcheted(self) -> None:
         """Enforce CODING_STANDARDS.md §6 mechanically: every `_find_*_violations` helper must be
         wired into `main()` and exercised in this test module, and inline raw-substring `check("..." in ...)`

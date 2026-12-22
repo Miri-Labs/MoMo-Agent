@@ -30,14 +30,27 @@ final class TimelineModel {
     @ObservationIgnored private var lookupTask: Task<Void, Never>?
     @ObservationIgnored private var lastLookup: (day: TimelineDay, time: Date)?
     @ObservationIgnored var summaryWaitingMessage: (@MainActor (String) -> String?)?
+    @ObservationIgnored var isSummaryPending: (@MainActor (String) -> Bool)?
     @ObservationIgnored var loadCompletedSummaries: (@MainActor ([TimelineWindow]) async throws -> Void)?
 
-    private func requestSummaries(_ day: TimelineDay) {
+    private func requestSummaries(_ day: TimelineDay, force: Bool = false) {
         guard let loadCompletedSummaries, let windows = snapshots[day], !windows.isEmpty else { return }
-        if let lastLookup, day == lastLookup.day, Date().timeIntervalSince(lastLookup.time) < 45 { return }
-        lastLookup = (day, Date())
+        if !force, let lastLookup, day == lastLookup.day, Date().timeIntervalSince(lastLookup.time) < 45 { return }
         lookupTask?.cancel()
-        lookupTask = Task { try? await loadCompletedSummaries(windows) }
+        lookupTask = Task { [weak self] in
+            do {
+                try await loadCompletedSummaries(windows)
+                guard !Task.isCancelled else { return }
+                self?.lastLookup = (day, Date())
+            } catch {
+                // Keep `lastLookup` unset on failure so reconnects or tab returns retry immediately.
+            }
+        }
+    }
+
+    func refreshSummariesFromRemote() {
+        lastLookup = nil
+        requestSummaries(selectedDay, force: true)
     }
 
     @ObservationIgnored var preparePlayback: (@MainActor ([TimelineWindow]) -> Void)?

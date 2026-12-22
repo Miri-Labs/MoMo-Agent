@@ -1074,10 +1074,17 @@ class ContextService:
                 store.close()
 
     def dispatch_summaries(self):
+        import context_store as _context_store
         while not self.stopped.wait(2):
             store = ContextStore(self.directory)
             try:
                 recording_summary.recover_provider_failures(store, self.data)
+                if recording_summary.backfill_normalized_fingerprints(
+                    store,
+                    cache=_context_store._DONE_SUMMARY_CACHE,
+                    cache_lock=_context_store._CACHE_LOCK,
+                ):
+                    self.notify_domain_changed("summaries")
                 recording_summary.prune_orphaned_auto_jobs(store)
                 job = recording_summary.next_job(store, provider_blocked=self.background_provider_paused(time.time()))
                 if job:

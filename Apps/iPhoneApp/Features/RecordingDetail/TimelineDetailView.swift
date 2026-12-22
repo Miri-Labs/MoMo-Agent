@@ -70,6 +70,14 @@ struct TimelineDetailView: View {
                         TimelineSummaryView(text: summary).padding(.top, 10)
                     } else if let window, let waiting = library.timeline.summaryWaitingMessage?(window.summaryRevision) {
                         Text(waiting).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                    } else if let window, window.canSummarize, library.timeline.isSummaryPending?(window.summaryRevision) == true {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在生成总结…")
+                                .phoneText(.metadata)
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                        .accessibilityIdentifier("timeline.detail.summaryPending")
                     }
                     if let window, !window.marks.isEmpty {
                         markPicker(window)

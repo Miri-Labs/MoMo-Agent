@@ -20,7 +20,7 @@ _SOURCE_SKELETON_CACHE: OrderedDict[tuple, tuple[str, float, dict]] = OrderedDic
 _SOURCE_SNAPSHOT_CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict]] = OrderedDict()
 _SOURCE_SNAPSHOT_MAX_ENTRIES = 24
 _SOURCE_SNAPSHOT_TTL_SEC = 180.0
-_DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str], tuple[str, str | None, int | None, str]] = {}
+_DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str], tuple[str, str | None, str, float, int]] = {}
 
 
 def _db_identity(db_path: Path):
@@ -253,15 +253,8 @@ class ContextStore:
             with self.write():
                 if 'checkpoint_page' not in {row[1] for row in self.db.execute('PRAGMA table_info(memory_reviews)')}:
                     self.db.execute('ALTER TABLE memory_reviews ADD COLUMN checkpoint_page INTEGER NOT NULL DEFAULT 0')
-                summary_cols = {row[1] for row in self.db.execute('PRAGMA table_info(recording_summaries)')}
-                if 'auto_background' not in summary_cols:
-                    self.db.execute('ALTER TABLE recording_summaries ADD COLUMN auto_background INTEGER NOT NULL DEFAULT 0')
-                if 'window_end_at' not in summary_cols:
-                    self.db.execute('ALTER TABLE recording_summaries ADD COLUMN window_end_at REAL')
-                if 'defer_until' not in summary_cols:
-                    self.db.execute('ALTER TABLE recording_summaries ADD COLUMN defer_until REAL DEFAULT 0')
-                if 'resume_failed_at' not in summary_cols:
-                    self.db.execute('ALTER TABLE recording_summaries ADD COLUMN resume_failed_at REAL')
+                import recording_summary
+                recording_summary.ensure_schema(self.db)
             initialized_id = _db_identity(db_path)
             if initialized_id is not None:
                 with _CACHE_LOCK:
@@ -506,33 +499,50 @@ class ContextStore:
                     selected.append(dict(span, citation_url=citation))
         return sorted(selected, key=lambda span: span["recorded_at"])
 
-    def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, done_by_window, active_fps, summarize=False, cutoff=0.0):
+    def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, done_by_norm_fp, active_fps, summarize=False, cutoff=0.0, active_norm_fps=None):
         spans = payload.get("spans") or []
         if not spans:
             return []
+        import recording_summary
         library_id = str(uuid.UUID(payload["library_id"]))
         groups = natural_groups(spans, read_early_transcript_hour(self.directory))
+        active_norms = active_norm_fps if active_norm_fps is not None else set()
         windows = []
         for g in groups:
             w_spans = g["spans"]
             w_text = "\n\n".join(s["text"] for s in w_spans)
             fp = digest(w_text)
+            norm_fp = recording_summary.content_fingerprint(w_text)
             w_summary = None
             if not excluded:
-                w_summary = done_by_fp.get(fp)
-                if w_summary is None and summarize and g["recorded_at"] >= cutoff and fp not in active_fps and sum(1 for c in w_text if c.isalnum()) >= 20 and len(w_text.encode()) <= 2_000_000:
-                    import datetime as _dt, recording_summary
-                    tz_offset = int(_dt.datetime.fromtimestamp(g["recorded_at"]).astimezone().utcoffset().total_seconds())
+                w_summary = done_by_fp.get(fp) or done_by_norm_fp.get(norm_fp)
+                if (
+                    w_summary is None
+                    and summarize
+                    and g["recorded_at"] >= cutoff
+                    and fp not in active_fps
+                    and norm_fp not in active_norms
+                    and sum(1 for c in w_text if c.isalnum()) >= 20
+                    and len(w_text.encode()) <= 2_000_000
+                ):
+                    tz_offset = g.get("timezone_offset")
+                    if not isinstance(tz_offset, int):
+                        tz_offset = int(_dt.datetime.fromtimestamp(g["recorded_at"]).astimezone().utcoffset().total_seconds())
                     win_key = f"{int(g['recorded_at'])}-{tz_offset}"
                     try:
-                        recording_summary.enqueue(
+                        receipt = recording_summary.enqueue(
                             self,
-                            {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
+                            {"library_id": library_id, "window_id": win_key, "revision": norm_fp, "text": w_text},
                             auto_background=True,
                             window_end_at=g["end_at"],
                             source_id=source_id,
                         )
+                        if receipt.get("state") == "done" and receipt.get("text"):
+                            w_summary = receipt["text"]
+                            done_by_fp[fp] = w_summary
+                            done_by_norm_fp[norm_fp] = w_summary
                         active_fps.add(fp)
+                        active_norms.add(norm_fp)
                     except Exception:
                         pass
             preview = "  ".join(s["text"] for s in w_spans)[:256].replace("\n", " ")
@@ -565,6 +575,7 @@ class ContextStore:
                 "latest_span_at": 0.0,
                 "windows": (),
             }
+        import recording_summary
         library_id = str(uuid.UUID(payload["library_id"]))
         groups = natural_groups(spans, day_start_hour)
         latest_span_at = max((float(span["recorded_at"]) for span in spans), default=0.0)
@@ -573,6 +584,7 @@ class ContextStore:
             texts = g["texts"]
             w_text = "\n\n".join(texts)
             fp = digest(w_text)
+            norm_fp = recording_summary.content_fingerprint(w_text)
             can_enqueue = sum(1 for c in w_text if c.isalnum()) >= 20 and len(w_text.encode()) <= 2_000_000
             w_preview = "  ".join(texts)[:256].replace("\n", " ")
             win_skeletons.append({
@@ -586,6 +598,7 @@ class ContextStore:
                 "total_characters": g["end"] - g["offset"],
                 "preview": w_preview,
                 "fp": fp,
+                "norm_fp": norm_fp,
                 "can_enqueue": can_enqueue,
                 "span_start_idx": g["span_start_idx"],
                 "span_end_idx": g["span_end_idx"],
@@ -600,75 +613,8 @@ class ContextStore:
         }
 
     def _load_summary_index(self):
-        srows = self.db.execute(
-            "SELECT id, fingerprint, state FROM recording_summaries WHERE state IN ('done','pending','running','waiting_provider')"
-        ).fetchall()
-        active_fps = {r["fingerprint"] for r in srows}
-        done_ids = [r["id"] for r in srows if r["state"] == "done"]
-        if not done_ids:
-            return {}, {}, active_fps
-        db_id = self._db_id
-        cached_entries = {}
-        missing_ids = []
-        if db_id is not None:
-            with _CACHE_LOCK:
-                for sid in done_ids:
-                    entry = _DONE_SUMMARY_CACHE.get((*db_id, sid))
-                    if entry is not None:
-                        cached_entries[sid] = entry
-                    else:
-                        missing_ids.append(sid)
-        else:
-            missing_ids = done_ids
-        if missing_ids:
-            fetched_entries = {}
-            for batch_start in range(0, len(missing_ids), 400):
-                chunk_ids = missing_ids[batch_start:batch_start + 400]
-                placeholders = ",".join("?" for _ in chunk_ids)
-                cursor = self.db.execute(
-                    f"""SELECT id, fingerprint, result,
-                               CASE WHEN result IS NOT NULL AND result != '' AND json_valid(input)
-                                    THEN json_extract(input, '$.library_id') END AS library_id,
-                               CASE WHEN result IS NOT NULL AND result != '' AND json_valid(input)
-                                    THEN json_extract(input, '$.window_id') END AS window_id
-                        FROM recording_summaries WHERE id IN ({placeholders})""",
-                    chunk_ids,
-                )
-                for drow in cursor:
-                    res = drow["result"]
-                    lib, w_start = None, None
-                    if res:
-                        try:
-                            raw_lib = drow["library_id"]
-                            raw_win = drow["window_id"]
-                            if raw_lib and raw_win:
-                                lib = str(uuid.UUID(str(raw_lib)))
-                                w_start = int(str(raw_win).rsplit("-", 1)[0])
-                        except Exception:
-                            lib, w_start = None, None
-                    fetched_entries[drow["id"]] = (drow["fingerprint"], lib, w_start, res or "")
-            if db_id is not None and fetched_entries:
-                with _CACHE_LOCK:
-                    if len(_DONE_SUMMARY_CACHE) >= 8_192:
-                        _DONE_SUMMARY_CACHE.clear()
-                    for sid, entry in fetched_entries.items():
-                        _DONE_SUMMARY_CACHE[(*db_id, sid)] = entry
-            cached_entries.update(fetched_entries)
-            try:
-                self.db.execute("PRAGMA shrink_memory")
-            except sqlite3.Error:
-                pass
-        done_by_fp, done_by_window = {}, {}
-        for sid in done_ids:
-            entry = cached_entries.get(sid)
-            if not entry:
-                continue
-            fp, lib, w_start, res = entry
-            if res:
-                done_by_fp[fp] = res
-                if lib is not None and w_start is not None:
-                    done_by_window.setdefault(lib, []).append((w_start, res))
-        return done_by_fp, done_by_window, active_fps
+        import recording_summary
+        return recording_summary.load_summary_index(self, cache=_DONE_SUMMARY_CACHE, cache_lock=_CACHE_LOCK)
 
     def list_sources(self, after="", limit=50, summarize=False, include_organization=True, metadata_only=False, order="id"):
         if not 1 <= limit <= 200:
@@ -781,7 +727,7 @@ class ContextStore:
             except sqlite3.Error:
                 pass
 
-        done_by_fp, done_by_window, active_fps = self._load_summary_index()
+        done_by_fp, done_by_norm_fp, active_fps, active_norm_fps = self._load_summary_index()
         page_ids = [hrow["id"] for hrow in page_rows]
         id_placeholders = ",".join("?" for _ in page_ids)
         excluded_ids = {
@@ -810,39 +756,57 @@ class ContextStore:
             excluded = sid in excluded_ids
             library_id = skel["library_id"]
             current_payload = None
+            payload_stale = False
             windows = []
             for w in skel["windows"]:
                 fp = w["fp"]
+                norm_fp = w["norm_fp"]
                 w_summary = None
                 if not excluded:
-                    w_summary = done_by_fp.get(fp)
+                    w_summary = done_by_fp.get(fp) or done_by_norm_fp.get(norm_fp)
                     if (
                         w_summary is None
                         and summarize
+                        and not payload_stale
                         and w["can_enqueue"]
                         and w["recorded_at"] >= cutoff
                         and fp not in active_fps
+                        and norm_fp not in active_norm_fps
                         and library_id is not None
                     ):
                         import recording_summary
                         if current_payload is None:
-                            prow = self.db.execute("SELECT payload FROM sources WHERE id=?", (sid,)).fetchone()
-                            current_payload = json.loads(prow["payload"]) if prow else {}
-                        w_spans = (current_payload.get("spans") or [])[w["span_start_idx"]:w["span_end_idx"]]
-                        w_text = "\n\n".join(s["text"] for s in w_spans)
-                        tz_offset = int(_dt.datetime.fromtimestamp(w["recorded_at"]).astimezone().utcoffset().total_seconds())
-                        win_key = f"{int(w['recorded_at'])}-{tz_offset}"
-                        try:
-                            recording_summary.enqueue(
-                                self,
-                                {"library_id": library_id, "window_id": win_key, "revision": fp, "text": w_text},
-                                auto_background=True,
-                                window_end_at=w["end_at"],
-                                source_id=sid,
-                            )
-                            active_fps.add(fp)
-                        except Exception:
-                            pass
+                            prow = self.db.execute("SELECT revision, payload FROM sources WHERE id=?", (sid,)).fetchone()
+                            if prow is None or prow["revision"] != rev:
+                                # Source mutated after skeleton was captured; never slice a mismatched payload.
+                                payload_stale = True
+                            else:
+                                current_payload = json.loads(prow["payload"])
+                        if not payload_stale and current_payload is not None:
+                            w_spans = (current_payload.get("spans") or [])[w["span_start_idx"]:w["span_end_idx"]]
+                            w_text = "\n\n".join(s["text"] for s in w_spans)
+                            if w_text and digest(w_text) == fp:
+                                actual_norm_fp = recording_summary.content_fingerprint(w_text)
+                                tz_offset = w.get("timezone_offset")
+                                if not isinstance(tz_offset, int):
+                                    tz_offset = int(_dt.datetime.fromtimestamp(w["recorded_at"]).astimezone().utcoffset().total_seconds())
+                                win_key = f"{int(w['recorded_at'])}-{tz_offset}"
+                                try:
+                                    receipt = recording_summary.enqueue(
+                                        self,
+                                        {"library_id": library_id, "window_id": win_key, "revision": actual_norm_fp, "text": w_text},
+                                        auto_background=True,
+                                        window_end_at=w["end_at"],
+                                        source_id=sid,
+                                    )
+                                    if receipt.get("state") == "done" and receipt.get("text"):
+                                        w_summary = receipt["text"]
+                                        done_by_fp[fp] = w_summary
+                                        done_by_norm_fp[actual_norm_fp] = w_summary
+                                    active_fps.add(fp)
+                                    active_norm_fps.add(actual_norm_fp)
+                                except Exception:
+                                    pass
                 windows.append({
                     "id": w["id"],
                     "source_id": sid,
