@@ -646,4 +646,66 @@ struct MacAudioUploadStoreTests {
         try await store.markMacRestoredAudioUnavailable(sessionID: unavailableSessionID)
         #expect(try await store.macRestoredPlaceholderSessions(limit: 16).isEmpty)
     }
+
+    @Test func macAudioUploadAgeSummaryReportsRelativeAgesAndUnsettledCount() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let now = Date(timeIntervalSince1970: 1_796_100_000)
+
+        let olderPendingID = UUID()
+        let olderEnv = try fixture.envelope(chunkID: olderPendingID, startFrame: 0, frameCount: 16_000, sequence: 0, sealedAt: now.addingTimeInterval(-3600))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(olderEnv, to: store))
+
+        let newerPendingID = UUID()
+        let newerEnv = try fixture.envelope(chunkID: newerPendingID, startFrame: 16_000, frameCount: 16_000, sequence: 1, sealedAt: now.addingTimeInterval(-120))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(newerEnv, to: store))
+
+        let unsettledID = UUID()
+        let unsettledEnv = try fixture.envelope(chunkID: unsettledID, startFrame: 32_000, frameCount: 16_000, sequence: 2, sealedAt: now.addingTimeInterval(-60))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(unsettledEnv, to: store))
+
+        let settledID = UUID()
+        let settledEnv = try fixture.envelope(chunkID: settledID, startFrame: 48_000, frameCount: 16_000, sequence: 3, sealedAt: now.addingTimeInterval(-30))
+        _ = try await store.commitReceivedChunk(try fixture.deliver(settledEnv, to: store))
+
+        let sourceID = "\(store.libraryInstanceID.uuidString.lowercased())/\(fixture.sessionID.uuidString.lowercased())"
+        try await store.markMacAudioChunkUploaded(chunkID: unsettledID, remoteSHA256: unsettledEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        try await store.markMacAudioChunkUploaded(chunkID: settledID, remoteSHA256: settledEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        _ = try await store.markMacAudioChunksStatus([settledID: "done"])
+
+        let summary = try await store.macAudioUploadAgeSummary(now: now)
+        #expect(summary.oldestPendingAgeSec == 3600)
+        #expect(summary.newestPendingAgeSec == 120)
+        #expect(summary.unsettledCount == 1)
+
+        // Verify EXPLAIN QUERY PLAN for the age summary avoids full-table scans on chunks/mac_audio_uploads.
+        let plan = try await store.database.rows("""
+            EXPLAIN QUERY PLAN
+            WITH candidates(chunk_id) AS MATERIALIZED (
+                SELECT chunk_id FROM mac_audio_uploads
+                WHERE upload_state IN ('pending', 'failed')
+                UNION
+                SELECT chunk_id FROM transcription_jobs
+                WHERE state != 'complete'
+            )
+            SELECT MIN(c.sealed_at), MAX(c.sealed_at)
+            FROM candidates cand
+            CROSS JOIN chunks c ON c.id = cand.chunk_id
+            CROSS JOIN sessions s ON s.id = c.session_id
+            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+            WHERE s.deleted = 0 AND c.retention = 'present'
+            """).compactMap { $0.string(3) }.joined(separator: "\n")
+        #expect(!plan.contains("SCAN chunks"), "Age summary query must never full-scan chunks: \(plan)")
+        #expect(!plan.contains("SCAN mac_audio_uploads\n"), "Age summary query must use partial index on mac_audio_uploads: \(plan)")
+
+        // Draining the remaining pending chunks clears oldest/newest ages while preserving unsettled count.
+        try await store.markMacAudioChunkUploaded(chunkID: olderPendingID, remoteSHA256: olderEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        try await store.markMacAudioChunkUploaded(chunkID: newerPendingID, remoteSHA256: newerEnv.manifest.audioSHA256, remoteSourceID: sourceID)
+        let drained = try await store.macAudioUploadAgeSummary(now: now)
+        #expect(drained.oldestPendingAgeSec == nil)
+        #expect(drained.newestPendingAgeSec == nil)
+        #expect(drained.unsettledCount == 3)
+    }
 }

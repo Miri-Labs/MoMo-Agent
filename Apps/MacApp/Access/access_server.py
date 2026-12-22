@@ -3,6 +3,7 @@ import argparse
 import base64
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -27,11 +28,19 @@ from desktop_control import DesktopBridge, DesktopFrameFeed
 AUDIO_UPLOAD_PATHS = {'/context/v1/audio/chunks', '/context/v1/audio/chunks/batch'}
 ATTACHMENT_UPLOAD_PATH = '/momo/v1/conversation/attachments'
 MAX_ATTACHMENT_UPLOAD_BYTES = 50 * 1024 * 1024
+BODY_READ_IDLE_TIMEOUT = 30.0
+TAILNET_IPV4_NET = ipaddress.ip_network('100.64.0.0/10')
+TAILNET_IPV6_NET = ipaddress.ip_network('fd7a:115c:a1e0::/48')
+TAILNET_AUTHENTICATED = web.RequestKey('tailnet-authenticated', bool)
 UPLOAD_STAGE = web.RequestKey('audio-upload-stage', str)
 UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 
 class AccessService:
+    last_tailnet_goodput_mono = None
+    last_tailnet_goodput_wall = None
+    body_read_idle_timeout = BODY_READ_IDLE_TIMEOUT
+
     def __init__(self, data, *, native_relay=False):
         self.data = Path(data)
         self.connection = json.loads((self.data / 'connection.json').read_text())
@@ -47,8 +56,56 @@ class AccessService:
         self.rtc = RTCTransport(self)
         self.desktop = DesktopBridge(self)
         self.last_stall = None
+        self.last_tailnet_goodput_mono = None
+        self.last_tailnet_goodput_wall = None
         # Per-process epoch token (Orca stale-handle guard): clients detect daemon restarts and resync state.
         self.runtime_epoch = secrets.token_hex(8)
+
+    @staticmethod
+    def _is_tailnet_forwarded(request):
+        xff_headers = request.headers.getall('X-Forwarded-For', ())
+        if not xff_headers:
+            return False
+        # Go ReverseProxy (`momo_proxy.go`) and `tailscale serve` append the verified peer IP rightmost.
+        peer = xff_headers[-1].split(',')[-1].strip()
+        if not peer:
+            return False
+        try:
+            ip = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
+        return ip in TAILNET_IPV4_NET or ip in TAILNET_IPV6_NET
+
+    def note_tailnet_goodput(self, request):
+        if request.get(TAILNET_AUTHENTICATED):
+            self.last_tailnet_goodput_mono = time.monotonic()
+            self.last_tailnet_goodput_wall = time.time()
+
+    async def _read_body_with_idle_timeout(self, request, *, idle_timeout=None):
+        timeout = self.body_read_idle_timeout if idle_timeout is None else idle_timeout
+        max_size = getattr(request, '_client_max_size', 8 * 1024 * 1024 + 65536)
+        if request.content_length is not None and max_size and request.content_length > max_size:
+            raise web.HTTPRequestEntityTooLarge(max_size=max_size, actual_size=request.content_length)
+        if type(request).read is not web.BaseRequest.read:
+            data = await asyncio.wait_for(request.read(), timeout=timeout)
+            if data:
+                self.note_tailnet_goodput(request)
+            return data
+        buf = bytearray()
+        iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
+            except StopAsyncIteration:
+                break
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if max_size and len(buf) > max_size:
+                raise web.HTTPRequestEntityTooLarge(max_size=max_size, actual_size=len(buf))
+            self.note_tailnet_goodput(request)
+        return bytes(buf)
 
     async def monitor_event_loop_stall(self):
         """Record severe Mac event-loop/CPU stalls so mobile clients distinguish host freeze from network drops."""
@@ -160,10 +217,20 @@ class AccessService:
         if self.invitation and (self.invitation['expires'] <= time.time() or
                 self.invitation['endpoint'] != url and not self.invitation['endpoint'].startswith('http://127.0.0.1:')):
             self.store.invalidate_invitations(); self.invitation = None
+        goodput_age = None
+        if self.last_tailnet_goodput_mono is not None:
+            mono_age = max(0.0, time.monotonic() - self.last_tailnet_goodput_mono)
+            # Python `time.monotonic()` (`mach_absolute_time`) pauses during macOS system sleep;
+            # take max with forward wall-clock delta so post-sleep age never under-reports, while
+            # ignoring backward NTP wall-clock jumps.
+            wall_ts = self.last_tailnet_goodput_wall
+            wall_age = (time.time() - wall_ts) if wall_ts is not None else -1.0
+            goodput_age = round(max(mono_age, wall_age) if wall_age >= 0 else mono_age, 3)
         return {'agent_online': online, 'tunnel': self.provider.state, 'backup_relay': self.tunnel.backup_relay_state(),
                 'devices': self.store.devices(),
                 'invitation': self.invitation, 'paired_device_id': self.paired_device_id,
-                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status()}
+                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status(),
+                'tailnet_goodput_age_s': goodput_age}
 
     def token(self, request):
         auth = request.headers.get('Authorization', '')
@@ -186,6 +253,8 @@ class AccessService:
                 result['connection'] = self.public_connection(row['endpoint'])
             return web.json_response(result)
         if not self.store.authorized(self.token(request)): raise web.HTTPUnauthorized()
+        if self._is_tailnet_forwarded(request):
+            request[TAILNET_AUTHENTICATED] = True
         if path == '/transport/v1/config' and request.method == 'GET':
             return web.json_response(self.rtc.configuration())
         if path == '/transport/v1/offer' and request.method == 'POST':
@@ -221,7 +290,7 @@ class AccessService:
         has_body = request.method in ('POST', 'PATCH', 'PUT', 'DELETE')
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
-        body = await request.read() if has_body else None
+        body = await self._read_body_with_idle_timeout(request) if has_body else None
         if has_body:
             request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, target, body, context, headers) as response:
@@ -290,7 +359,12 @@ class AccessService:
             total = 0
             request[UPLOAD_STAGE] = 'receive-body'
             try:
-                async for chunk in request.content.iter_chunked(64 * 1024):
+                iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(iterator.__anext__(), timeout=self.body_read_idle_timeout)
+                    except StopAsyncIteration:
+                        break
                     if not chunk:
                         continue
                     total += len(chunk)
@@ -300,6 +374,7 @@ class AccessService:
                             max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
                             actual_size=total,
                         )
+                    self.note_tailnet_goodput(request)
                     yield chunk
             except web.HTTPRequestEntityTooLarge:
                 raise
@@ -392,7 +467,7 @@ class AccessService:
         has_body = request.method == 'POST'
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
-        body = await request.read() if has_body else None
+        body = await self._read_body_with_idle_timeout(request) if has_body else None
         if has_body:
             request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, path, body=body, headers=headers, streaming=True) as upstream:
@@ -475,6 +550,8 @@ class AccessService:
             else:
                 await self.tunnel.configure_backup_relay(body.get('endpoint'), body.get('registration_key', ''))
         elif path == '/tunnel/wake':
+            self.last_tailnet_goodput_mono = None
+            self.last_tailnet_goodput_wall = None
             if self.tunnel.enabled:
                 if isinstance(self.provider, RelayTunnel):
                     await self.provider.wake()
@@ -522,6 +599,7 @@ async def errors(request, handler):
                 {'error': {'code': 'request_timeout', 'message': '请求体传输中断，请重试。'}},
                 status=408,
             )
+            response.force_close()
         else:
             response = web.json_response(
                 {'error': {'code': 'unavailable', 'message': 'Mac Agent 暂时不可用，请检查运行状态。'}},
@@ -599,6 +677,8 @@ def public_application(service):
         return response
 
     async def record_headers(request, response):
+        if 200 <= response.status < 300:
+            service.note_tailnet_goodput(request)
         if attempt := request.get(attempt_key):
             log.info('%.3f %s response %d', time.time(), attempt, response.status)
 

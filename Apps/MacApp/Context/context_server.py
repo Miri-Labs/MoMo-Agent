@@ -626,8 +626,9 @@ class ContextService:
                         for item in result["items"]:
                             item["summary"] = item.pop("recorded_summary", None); item["organization"] = None
                     elif url.path == "/v1/source":
-                        source_limit = min(int(query.get("limit", ["12000"])[0]), 24_000)
                         compact = query.get("compact", ["0"])[0] == "1"
+                        max_source_limit = 120_000 if compact else 24_000
+                        source_limit = min(int(query.get("limit", ["12000"])[0]), max_source_limit)
                         result = store.read_source(
                             query["source_id"][0],
                             query["revision"][0],
@@ -683,6 +684,10 @@ class ContextService:
                     self.respond(404, {'error': {'code': 'not_found', 'message': msg}})
                 except (ValueError, KeyError, TypeError) as error:
                     self.respond(400, {"error": {"code": "invalid_source", "message": str(error)}})
+                except (BrokenPipeError, ConnectionResetError) as error:
+                    self.close_connection = True
+                    path_only = urllib.parse.urlsplit(self.path).path
+                    logging.debug("MoMo context client disconnected during %s: %s", path_only, type(error).__name__)
                 except Exception as error:
                     logging.error("MoMo context transaction failed: %s", type(error).__name__)
                     self.respond(500, {"error": {"code": "storage_failure", "message": "MoMo context could not be committed"}})

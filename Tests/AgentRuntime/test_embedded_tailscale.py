@@ -282,4 +282,119 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                             payload = await resp.json()
                             self.assertEqual(payload['error']['code'], 'unavailable')
 
+    async def test_access_server_tracks_inbound_goodput_and_times_out_stalled_bodies(self):
+        import asyncio
+        from aiohttp import ClientSession
+
+        async def upstream_ok(request):
+            if request.method == 'POST':
+                async for _ in request.content.iter_chunked(64 * 1024):
+                    pass
+            return web.json_response({'ok': True})
+
+        upstream_app = web.Application()
+        upstream_app.router.add_get('/v1/capabilities', upstream_ok)
+        upstream_app.router.add_post('/v1/audio/chunks', upstream_ok)
+        upstream_app.router.add_post('/momo/v1/conversation/attachments', upstream_ok)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'access').mkdir()
+            async with TestServer(upstream_app) as upstream_srv:
+                async with ClientSession() as session:
+                    service = object.__new__(AccessService)
+                    service.data = root
+                    service.key = 'upstream-key'
+                    service.port = 8767
+                    service.connection = {
+                        'workspace_id': 'w1',
+                        'assistant_id': 'a1',
+                        'instance_id': 'i1',
+                        'base_url': f'http://127.0.0.1:{upstream_srv.port}',
+                        'data_url': f'http://127.0.0.1:{upstream_srv.port}',
+                    }
+                    service.session = session
+                    service.tunnel = Mock(enabled=True, backup_relay=None, backup_relay_enabled=False)
+                    service.tunnel.provider = Mock(state={'state': 'connected', 'endpoint': 'http://100.64.0.1:8767'})
+                    service.tunnel.backup_relay_state.return_value = {'enabled': False}
+                    service.store = Mock()
+                    service.store.authorized.return_value = True
+                    service.store.device_id.return_value = 'fixture-device'
+                    service.store.devices.return_value = []
+                    service.invitation = None
+                    service.paired_device_id = None
+                    service.rtc = Mock()
+                    service.rtc.status.return_value = {'active': False}
+                    service.last_stall = None
+                    service.runtime_epoch = 'epoch-test'
+                    service.last_tailnet_goodput_mono = None
+                    service.body_read_idle_timeout = 0.25
+
+                    auth = {'Authorization': 'Bearer phone-token'}
+                    async with TestClient(TestServer(public_application(service))) as client:
+                        # 1) Relay/loopback traffic (no Tailscale X-Forwarded-For), unauthenticated /pair/identity,
+                        #    and spoofed non-Tailscale rightmost X-Forwarded-For MUST NEVER contaminate Tailnet goodput.
+                        async with client.get('/v1/capabilities', headers=auth) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIsNone(service.last_tailnet_goodput_mono)
+
+                        async with client.get('/pair/identity', headers={'X-Forwarded-For': '100.118.16.18'}) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIsNone(service.last_tailnet_goodput_mono)
+
+                        async with client.get(
+                            '/v1/capabilities',
+                            headers={**auth, 'X-Forwarded-For': '100.118.16.18, 203.0.113.5'},
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIsNone(service.last_tailnet_goodput_mono)
+                        status_before = await service.status()
+                        self.assertIsNone(status_before['tailnet_goodput_age_s'])
+
+                        # 2) Authenticated Tailscale request (including IPv4-mapped IPv6) updates
+                        #    tailnet_goodput_age_s and respects forward wall-clock sleep elapsed time.
+                        async with client.get(
+                            '/v1/capabilities',
+                            headers={**auth, 'X-Forwarded-For': '::ffff:100.118.16.18'},
+                        ) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertIsNotNone(service.last_tailnet_goodput_mono)
+                        status_after = await service.status()
+                        self.assertIsNotNone(status_after['tailnet_goodput_age_s'])
+                        self.assertGreaterEqual(status_after['tailnet_goodput_age_s'], 0.0)
+                        self.assertLess(status_after['tailnet_goodput_age_s'], 5.0)
+                        # Simulate macOS system sleep where mach_absolute_time pauses while wall clock advances 1h.
+                        service.last_tailnet_goodput_wall -= 3600.0
+                        status_post_sleep = await service.status()
+                        self.assertGreaterEqual(status_post_sleep['tailnet_goodput_age_s'], 3599.0)
+
+                        # 3) Stalled POST bodies on BOTH standard routes and streaming attachment uploads
+                        #    return HTTP 408 with Connection: close promptly (no 10s aiohttp lingering drain).
+                        async def stalled_body():
+                            yield b'partial-payload'
+                            await asyncio.sleep(5.0)
+                            yield b'never-arrives'
+
+                        t_start = asyncio.get_running_loop().time()
+                        async with client.post(
+                            '/context/v1/audio/chunks',
+                            headers={**auth, 'Content-Type': 'application/octet-stream'},
+                            data=stalled_body(),
+                        ) as resp:
+                            self.assertEqual(resp.status, 408)
+                            self.assertEqual(resp.headers.get('Connection', '').lower(), 'close')
+                            body = await resp.json()
+                            self.assertEqual(body['error']['code'], 'request_timeout')
+                        self.assertLess(asyncio.get_running_loop().time() - t_start, 2.0)
+
+                        async with client.post(
+                            '/momo/v1/conversation/attachments',
+                            headers={**auth, 'Content-Type': 'image/png', 'Idempotency-Key': 'op-stalled'},
+                            data=stalled_body(),
+                        ) as resp:
+                            self.assertEqual(resp.status, 408)
+                            self.assertEqual(resp.headers.get('Connection', '').lower(), 'close')
+                            body = await resp.json()
+                            self.assertEqual(body['error']['code'], 'request_timeout')
+
 if __name__ == '__main__': unittest.main()

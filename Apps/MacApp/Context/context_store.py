@@ -17,6 +17,9 @@ DEFAULT_DAY_START_HOUR = 8
 _CACHE_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[tuple[str, int, int]] = set()
 _SOURCE_SKELETON_CACHE: OrderedDict[tuple, tuple[str, float, dict]] = OrderedDict()
+_SOURCE_SNAPSHOT_CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict]] = OrderedDict()
+_SOURCE_SNAPSHOT_MAX_ENTRIES = 24
+_SOURCE_SNAPSHOT_TTL_SEC = 180.0
 _DONE_SUMMARY_CACHE: dict[tuple[str, int, int, str], tuple[str, str | None, int | None, str]] = {}
 
 
@@ -405,7 +408,67 @@ class ContextStore:
                 self.db.execute("DELETE FROM analyses WHERE source_id=?", (source_id,))
                 self.db.execute("DELETE FROM evidence WHERE source_id=?", (source_id,))
             current = self.advance()
-            return {"source_id": source_id, "source_revision": revision, "revision": current}
+        if deleted:
+            self._purge_source_snapshots(source_id)
+        elif previous:
+            self._cache_source_snapshot(previous)
+        return {"source_id": source_id, "source_revision": revision, "revision": current}
+
+    def _snapshot_cache_dir(self) -> str:
+        return str(self.directory.resolve())
+
+    def _cache_source_snapshot(self, row) -> None:
+        if not row or int(row["deleted"] or 0):
+            return
+        revision = row["revision"]
+        source_id = row["id"]
+        if not revision or not source_id:
+            return
+        snapshot = {
+            "id": source_id,
+            "generation": int(row["generation"]),
+            "version": int(row["version"]),
+            "revision": revision,
+            "payload": row["payload"],
+        }
+        now_mono = time.monotonic()
+        cutoff = now_mono - _SOURCE_SNAPSHOT_TTL_SEC
+        key = (self._snapshot_cache_dir(), source_id, revision)
+        with _CACHE_LOCK:
+            expired = [k for k, (ts, _) in _SOURCE_SNAPSHOT_CACHE.items() if ts < cutoff]
+            for k in expired:
+                _SOURCE_SNAPSHOT_CACHE.pop(k, None)
+            _SOURCE_SNAPSHOT_CACHE[key] = (now_mono, snapshot)
+            _SOURCE_SNAPSHOT_CACHE.move_to_end(key)
+            while len(_SOURCE_SNAPSHOT_CACHE) > _SOURCE_SNAPSHOT_MAX_ENTRIES:
+                _SOURCE_SNAPSHOT_CACHE.popitem(last=False)
+
+    def _lookup_source_snapshot(self, source_id: str, revision: str, *, expected_generation: int) -> dict | None:
+        now_mono = time.monotonic()
+        cutoff = now_mono - _SOURCE_SNAPSHOT_TTL_SEC
+        key = (self._snapshot_cache_dir(), source_id, revision)
+        with _CACHE_LOCK:
+            entry = _SOURCE_SNAPSHOT_CACHE.get(key)
+            if entry is None:
+                return None
+            ts, snapshot = entry
+            if ts < cutoff:
+                _SOURCE_SNAPSHOT_CACHE.pop(key, None)
+                return None
+            if int(snapshot["generation"]) != expected_generation:
+                return None
+            _SOURCE_SNAPSHOT_CACHE.move_to_end(key)
+            return snapshot
+
+    def _purge_source_snapshots(self, source_id: str | None = None) -> None:
+        dir_key = self._snapshot_cache_dir()
+        with _CACHE_LOCK:
+            if source_id is None:
+                stale = [k for k in _SOURCE_SNAPSHOT_CACHE if k[0] == dir_key]
+            else:
+                stale = [k for k in _SOURCE_SNAPSHOT_CACHE if k[0] == dir_key and k[1] == source_id]
+            for k in stale:
+                _SOURCE_SNAPSHOT_CACHE.pop(k, None)
 
     def source(self, source_id, expected_revision=None):
         row = self.db.execute("SELECT * FROM sources WHERE id=? AND deleted=0", (source_id,)).fetchone()
@@ -949,9 +1012,10 @@ class ContextStore:
         if not source_ids:
             return 0
         updated_count = 0
+        normalized_ids = sorted(set(source_ids))
         now = time.time()
         with (nullcontext() if self.db.in_transaction else self.write()):
-            for source_id in sorted(set(source_ids)):
+            for source_id in normalized_ids:
                 row = self.db.execute("SELECT * FROM sources WHERE id=? AND deleted=0", (source_id,)).fetchone()
                 if not row:
                     continue
@@ -1033,15 +1097,32 @@ class ContextStore:
                 updated_count += 1
             if updated_count:
                 self.advance()
+        # Speaker/exclusion mutations alter prefix lengths and labels; always purge pinned
+        # snapshots so mid-pagination readers get a clean 409 instead of shifted offsets or 400.
+        for source_id in normalized_ids:
+            self._purge_source_snapshots(source_id)
         return updated_count
 
     def read_source(self, source_id, expected_revision=None, offset=0, limit=12_000, location_offset=0, compact=False):
         from personal_context import recording_locations
-        row = self.source(source_id, expected_revision)
+        if compact and expected_revision:
+            live_row = self.source(source_id)
+            if live_row["revision"] == expected_revision:
+                row = live_row
+            else:
+                snapshot = self._lookup_source_snapshot(
+                    source_id, expected_revision, expected_generation=int(live_row["generation"])
+                )
+                if snapshot is None:
+                    raise Conflict("Source changed; read the current version before continuing")
+                row = snapshot
+        else:
+            row = self.source(source_id, expected_revision)
         payload = json.loads(row["payload"])
         effective = self._apply_speaker_overrides(source_id, payload["spans"])
         text = "\n".join(sp["text"] for sp in effective)
-        if type(offset) is not int or type(limit) is not int or not 0 <= offset <= len(text) or not 1 <= limit <= 24_000:
+        max_limit = 120_000 if compact else 24_000
+        if type(offset) is not int or type(limit) is not int or not 0 <= offset <= len(text) or not 1 <= limit <= max_limit:
             raise ValueError("Invalid character range")
         end = min(len(text), offset + limit)
         # Span metadata is bounded by the same character range; every span has a source citation.
@@ -1108,6 +1189,7 @@ class ContextStore:
                                        (ident, speaker, source_id, canonical(ids), since, applied_on_phone)).rowcount
             if inserted:
                 self.advance()
+                self._purge_source_snapshots(source_id)
         return {"success": True, "exclusion_id": ident, "speaker": speaker, "recorded_from": since, "span_count": len(ids)}
 
     def pending_speaker_exclusions(self):
@@ -1203,6 +1285,7 @@ class ContextStore:
                          int(bool(is_owner)), clean_scope, clean_reason, now),
                     )
                 self.advance()
+                self._purge_source_snapshots(source_id)
         return {
             "success": True,
             "relabel_id": relabel_id,

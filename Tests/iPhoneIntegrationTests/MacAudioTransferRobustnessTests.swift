@@ -1011,6 +1011,8 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
             private let lock = NSLock()
             var batchAttempts = 0
             var singleAttempts = 0
+            var inFlightSingles = 0
+            var maxInFlightSingles = 0
             var requiresExclusiveRouting: Bool { true }
 
             func open(_ request: URLRequest) async throws -> AgentByteStream? {
@@ -1020,7 +1022,13 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                     throw URLError(.timedOut)
                 }
                 if path.hasSuffix("/v1/audio/chunks") {
-                    lock.withLock { singleAttempts += 1 }
+                    lock.withLock {
+                        singleAttempts += 1
+                        inFlightSingles += 1
+                        maxInFlightSingles = max(maxInFlightSingles, inFlightSingles)
+                    }
+                    defer { lock.withLock { inFlightSingles -= 1 } }
+                    try? await Task.sleep(for: .milliseconds(15))
                     let body = request.httpBody ?? Data()
                     let b64 = request.value(forHTTPHeaderField: "X-MoMo-Chunk-Meta") ?? ""
                     let meta = (Data(base64Encoded: b64).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
@@ -1081,6 +1089,7 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(counts.pending, 0)
         XCTAssertEqual(counts.failed, 0)
         XCTAssertGreaterThanOrEqual(transport.singleAttempts, 4, "Timed-out batch must immediately fall back to serial single-chunk uploads")
+        XCTAssertEqual(transport.maxInFlightSingles, 1, "Fallback after batch timeout must stay strictly serial (concurrency == 1), not use stale pre-batch concurrency")
         XCTAssertNil(uploader.lastError, "Clearing the queue must clear transient lastError")
     }
 
@@ -1153,5 +1162,203 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         try await playback.play(.recording(sessionID, 0), startPaused: true)
         XCTAssertEqual(counter.value, 1, "Cached remote chunk must replay locally without re-downloading from Mac")
         await playback.stop()
+    }
+
+    /// AIMD hysteresis & background safety:
+    /// 1) 1 fast single chunk ramps 1 -> 4 (concurrency 1), 1 fast batch stays at 4x1, and only 2 consecutive
+    ///    fast multi-chunk batches escalate to 12x2.
+    /// 2) `deliverInBackgroundPass()` caps uploads strictly to serial single-chunk requests (never multi-chunk batches).
+    /// 3) `relayDiagnosticsSummary(now:)` reports queue counters & relative `*_age_s` only (no absolute timestamps).
+    func testAIMDHysteresisBackgroundSingleChunkCapAndDiagnosticsPrivacy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoAIMD-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let deviceID = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: deviceID)
+        let now = Date()
+
+        // Stage 10 chunks (~16 KB each): 1 single -> 4-chunk batch #1 -> 4-chunk batch #2 (escalates to 12x2) -> 1 remaining.
+        for i in 0..<10 {
+            _ = try await stagePCMChunk(
+                in: archive,
+                root: root,
+                sessionID: UUID(),
+                seconds: 1,
+                wallClock: now.addingTimeInterval(Double(-7200 + i * 60))
+            )
+            try await Task.sleep(for: .milliseconds(3))
+        }
+
+        final class Capture: @unchecked Sendable {
+            private let lock = NSLock()
+            var batchSizes: [Int] = []
+            var singleCount = 0
+            func recordBatch(_ size: Int) { lock.withLock { batchSizes.append(size) } }
+            func recordSingle() { lock.withLock { singleCount += 1 } }
+            func reset() { lock.withLock { batchSizes.removeAll(); singleCount = 0 } }
+        }
+        let cap = Capture()
+        let client = try makeStubClient { req, body in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/v1/audio/chunks/batch") {
+                guard body.count >= 4 else { return (400, [:], Data()) }
+                let headerLen = Int(body.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+                let manifest = (try? JSONSerialization.jsonObject(with: body.subdata(in: 4..<(4 + headerLen))) as? [String: Any])
+                let entries = manifest?["chunks"] as? [[String: Any]] ?? []
+                cap.recordBatch(entries.count)
+                var offset = 4 + headerLen
+                var results: [[String: Any]] = []
+                for entry in entries {
+                    let sz = (entry["byte_size"] as? Int) ?? 0
+                    let slice = body.subdata(in: offset..<(offset + sz))
+                    offset += sz
+                    results.append([
+                        "accepted": true,
+                        "deduplicated": false,
+                        "chunk_id": (entry["chunk_id"] as? String ?? "").lowercased(),
+                        "source_id": "\(entry["library_id"] ?? "")/\(entry["session_id"] ?? "")",
+                        "sha256": Self.sha256Hex(slice),
+                        "transcription_status": "pending",
+                    ])
+                }
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: ["results": results]))
+            }
+            if path.hasSuffix("/v1/audio/chunks") {
+                cap.recordSingle()
+                guard let meta = Self.decodeMeta(from: req) else { return (400, [:], Data()) }
+                let receipt: [String: Any] = [
+                    "accepted": true, "deduplicated": false, "chunk_id": meta["chunk_id"] ?? "",
+                    "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                    "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: receipt))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"items\":[],\"next_cursor\":null}".utf8))
+        }
+
+        let uploader = AudioUploadCoordinator(archive: archive, deviceID: deviceID, speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe })
+
+        // Pre-upload diagnostics summary checks relative ages & absence of absolute Unix epoch values.
+        let diagBefore = await uploader.relayDiagnosticsSummary(now: now)
+        XCTAssertEqual(diagBefore["audio_pending_count"], "10")
+        XCTAssertNotNil(diagBefore["audio_oldest_pending_age_s"])
+        XCTAssertNotNil(diagBefore["audio_newest_pending_age_s"])
+        for (k, v) in diagBefore {
+            if let num = Double(v), k.hasSuffix("_age_s") {
+                XCTAssertLessThan(num, 100_000, "Relative age key \(k) must never contain an absolute epoch timestamp: \(v)")
+            }
+        }
+
+        await uploader.drainUploadQueue()
+        XCTAssertEqual(cap.singleCount, 2, "Expected 1 cold single + 1 tail single after two 4-chunk batches (not premature 12x2)")
+        XCTAssertEqual(cap.batchSizes, [4, 4], "First fast batch must stay at medium (4 chunks) before escalating on 2nd fast batch")
+        XCTAssertEqual(uploader.adaptiveMaxChunksPerBatch, 12, "Two consecutive fast batches must escalate AIMD to 12")
+        XCTAssertEqual(uploader.adaptiveMaxConcurrentBatches, 2)
+
+        // Stage 3 fresh chunks while AIMD is already ramped to 12x2 and run a background delivery pass:
+        // background grants MUST force serial single-chunk uploads (zero multi-chunk batch requests).
+        cap.reset()
+        for i in 0..<3 {
+            _ = try await stagePCMChunk(
+                in: archive,
+                root: root,
+                sessionID: UUID(),
+                seconds: 1,
+                wallClock: now.addingTimeInterval(Double(-180 + i * 30))
+            )
+            try await Task.sleep(for: .milliseconds(3))
+        }
+        try await uploader.deliverInBackgroundPass()
+        XCTAssertTrue(cap.batchSizes.isEmpty, "Background delivery pass must never emit multi-chunk batches; got \(cap.batchSizes)")
+        XCTAssertEqual(cap.singleCount, 3, "Background delivery pass must upload all 3 chunks serially via single-chunk endpoint")
+
+        // Verify /v1/source compact pageLimit adapts between quickBackground (24_000) and fast foreground (96_000).
+        let remoteSessionID = UUID()
+        _ = try await stagePCMChunk(
+            in: archive,
+            root: root,
+            sessionID: remoteSessionID,
+            seconds: 1,
+            wallClock: now.addingTimeInterval(-60)
+        )
+        let remoteSourceID = "\(archive.libraryInstanceID.uuidString.lowercased())/\(remoteSessionID.uuidString.lowercased())"
+        let spanID = UUID().uuidString.lowercased()
+        final class LimitCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var limits: [Int] = []
+            func record(_ limit: Int) { lock.withLock { limits.append(limit) } }
+            var snapshot: [Int] { lock.withLock { limits } }
+        }
+        let limitCap = LimitCapture()
+        let rev1 = "1:1:abc1:0"
+        let rev2 = "1:2:abc2:0"
+        final class RevToggle: @unchecked Sendable {
+            private let lock = NSLock()
+            var current = "1:1:abc1:0"
+            func set(_ v: String) { lock.withLock { current = v } }
+            var get: String { lock.withLock { current } }
+        }
+        let revToggle = RevToggle()
+        revToggle.set(rev1)
+        let sourceClient = try makeStubClient { req, _ in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/v1/sources") {
+                let rev = revToggle.get
+                let body: [String: Any] = [
+                    "revision": 2,
+                    "items": [[
+                        "id": remoteSourceID,
+                        "revision": rev,
+                        "text_sha256": "deadbeef",
+                        "total_characters": 4,
+                        "preview": "你好世界",
+                        "recorded_at": now.timeIntervalSince1970 - 60,
+                    ]],
+                ]
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/source") {
+                let comps = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
+                if let limitStr = comps?.queryItems?.first(where: { $0.name == "limit" })?.value,
+                   let limitVal = Int(limitStr) {
+                    limitCap.record(limitVal)
+                }
+                let rev = revToggle.get
+                let body: [String: Any] = [
+                    "source_id": remoteSourceID,
+                    "source_revision": rev,
+                    "text_sha256": "deadbeef",
+                    "offset": 0,
+                    "end": 4,
+                    "total_characters": 4,
+                    "truncated": false,
+                    "next_offset": NSNull(),
+                    "text": "",
+                    "spans": [[
+                        "id": spanID,
+                        "recorded_at": now.timeIntervalSince1970 - 60,
+                        "end_at": now.timeIntervalSince1970 - 55,
+                        "text": "你好世界",
+                        "speaker": "我",
+                        "is_owner": true,
+                        "timezone_offset": 28800,
+                    ]],
+                ]
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/audio/chunks") && req.httpMethod == "GET" {
+                return (200, ["Content-Type": "application/json"], Data("{\"chunks\":[]}".utf8))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"statuses\":{},\"files_verified\":true}".utf8))
+        }
+        let sourceUploader = AudioUploadCoordinator(
+            archive: archive,
+            deviceID: deviceID,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: sourceClient)] in probe }
+        )
+        await sourceUploader.syncRemoteTranscriptsFromMac(force: true, quickBackground: true)
+        revToggle.set(rev2)
+        await sourceUploader.syncRemoteTranscriptsFromMac(force: true, quickBackground: false)
+        XCTAssertEqual(limitCap.snapshot, [24_000, 96_000],
+                       "quickBackground must use 24_000 compact page limit while fast foreground uses 96_000")
     }
 }
