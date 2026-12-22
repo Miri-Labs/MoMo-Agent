@@ -302,6 +302,26 @@ struct CaptureView: View {
                     }
                 }
                 Section {
+                    Toggle("地点上下文与自动续录", isOn: Binding(
+                        get: { runtime.continuityEnabled },
+                        set: { enabled in Task { await runtime.setContinuityEnabled(enabled) } }
+                    ))
+                    .tint(.green)
+                    .accessibilityIdentifier("capture.continuityToggle")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if runtime.continuityEnabled && (runtime.continuityStatus == .awaitingPermission || runtime.continuityStatus == .unavailable) {
+                            Text(continuityStatusLabel)
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("capture.more.continuityStatus")
+                        }
+                        Text("默认关闭。开启后以低功耗记录录音所在大致区域（同步至 iPhone「到访地点」与生活手账），并辅助通话、Siri 等中断后 1 小时内自动续录（电量 ≤10% 自动停用），不写入体能训练或健身圆环。建议在手表「设置 → 通用 → 返回表盘 → MoMo Agent」开启「返回 App」以提升续录稳定性。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("capture.returnToClockGuidance")
+                    }
+                }
+                Section {
                     Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
                         .font(.footnote).foregroundStyle(.secondary)
                         .accessibilityIdentifier("capture.build")
@@ -425,17 +445,6 @@ struct CaptureView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                             .accessibilityIdentifier("capture.automaticSync")
                     }
-                    Divider()
-                    Toggle("地点上下文与自动续录", isOn: Binding(
-                        get: { runtime.continuityEnabled },
-                        set: { enabled in Task { await runtime.setContinuityEnabled(enabled) } }
-                    ))
-                    .tint(.green)
-                    .accessibilityIdentifier("capture.continuityToggle")
-                    Text("默认关闭。开启后以低功耗记录录音所在大致区域（同步至 iPhone「到访地点」与生活手账），并辅助通话、Siri 等中断后 1 小时内自动续录（电量 ≤10% 自动停用），不写入体能训练或健身圆环。建议在手表「设置 → 通用 → 返回表盘 → MoMo Agent」开启「返回 App」以提升续录稳定性。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("capture.returnToClockGuidance")
                 }.padding()
             }
             .navigationTitle("录音信息")
