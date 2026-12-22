@@ -217,17 +217,20 @@ enum TimelinePresentation {
     }
 
     /// Merges chronological transcript windows with timed workouts and the day's sunset anchor
-    /// (each positioned at its real wall-clock timestamp). Falls back to an all-day exercise row at
-    /// the bottom only when the day has Exercise ring minutes without explicit HKWorkout entries.
+    /// (positioned at their real wall-clock timestamps; sunset is only shown once `sunset <= now`).
+    /// Falls back to an all-day exercise row at the bottom only when the day has Exercise ring
+    /// minutes without explicit HKWorkout entries.
     static func spineEntries(
         windows: [TimelineWindow],
         dayContext: TimelineDayContext?,
+        now: Date = Date(),
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
         let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
         let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
         let sunsetDate = dayContext?.sun?.sunset
-        let showSunset = sunsetDate != nil && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+        let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
+        let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
 
         var timed: [(timestamp: TimeInterval, priority: Int, order: Int, entry: TimelineSpineEntry)] = []
         timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))

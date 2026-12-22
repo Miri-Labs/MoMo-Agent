@@ -220,6 +220,7 @@ struct DesktopSources: View {
     @State private var expandedDays: [String: Bool] = [:]
     @State private var selectedSpanID: String?
     @State private var revealWindowID: String?
+    @State private var sunsetClockTick = 0
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     private let calendar = Calendar.current
     private let defaultLocalOffset = TimeZone.current.secondsFromGMT()
@@ -403,6 +404,18 @@ struct DesktopSources: View {
             guard isActive else { return }
             await model.loadContextIfStale(maxAge: 10)
         }
+        .task(id: model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset) {
+            guard let sunset = model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset else { return }
+            let delay = sunset.timeIntervalSinceNow
+            guard delay > 0, delay <= 86_400 else { return }
+            do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
+            sunsetClockTick &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if let sunset = model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset, sunset <= Date() {
+                sunsetClockTick &+= 1
+            }
+        }
         .onChange(of: model.dayStartHour) {
             expandedDays.removeAll()
             expandedDays[selectedDayKey] = TranscriptReadingBoundary.initiallyExpanded(
@@ -431,7 +444,8 @@ struct DesktopSources: View {
         daytime: [DesktopTranscriptWindow],
         expanded: Bool,
         activeWindowID: String?,
-        dayContext: TimelineDayContext?
+        dayContext: TimelineDayContext?,
+        now: Date = Date()
     ) -> [MacTranscriptListEntry] {
         var entries: [MacTranscriptListEntry] = []
         let isSearching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -491,7 +505,8 @@ struct DesktopSources: View {
         let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
         let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
         let sunsetDate = dayContext?.sun?.sunset
-        let showSunset = sunsetDate != nil && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+        let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
+        let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
 
         var timed: [(timestamp: Double, priority: Int, order: Int, entry: MacTranscriptListEntry)] = []
         timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))
@@ -585,13 +600,15 @@ struct DesktopSources: View {
             hour: model.dayStartHour
         )
         let currentDayContext = query.isEmpty ? model.resolvedDayContext(forDayKey: selectedDayKey) : nil
+        let _ = sunsetClockTick
         let entries = buildTimelineEntries(
             currentVisible: currentVisible,
             early: early,
             daytime: daytime,
             expanded: expanded,
             activeWindowID: activeWindowID,
-            dayContext: currentDayContext
+            dayContext: currentDayContext,
+            now: Date()
         )
         let currentDayIllustrations = (!searching && query.isEmpty) ? dayIllustrations : []
 

@@ -346,7 +346,7 @@ final class MarkdownReadingTests: XCTestCase {
             isFinalized: true
         )
 
-        let timedEntries = TimelinePresentation.spineEntries(windows: [w1, w2], dayContext: timedContext, fallbackTimeZone: tz)
+        let timedEntries = TimelinePresentation.spineEntries(windows: [w1, w2], dayContext: timedContext, now: t2, fallbackTimeZone: tz)
         XCTAssertEqual(timedEntries.count, 5)
         guard case .workout(_, let w0Time, _, let w0Symbol, _, let w0Mins) = timedEntries[0],
               w0Time == "07:20", w0Symbol == "figure.strengthtraining.traditional", w0Mins == 30 else {
@@ -360,6 +360,19 @@ final class MarkdownReadingTests: XCTestCase {
         }
         guard case .window(let e4) = timedEntries[4], e4.id == w2.id else { return XCTFail("Expected second window at index 4") }
 
+        // 1b. Before sunset occurs (e.g. 14:45 on the same day), future sunset must not appear on the timeline.
+        let tBeforeSunset = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 14, minute: 45)))
+        let beforeSunsetEntries = TimelinePresentation.spineEntries(
+            windows: [w1],
+            dayContext: timedContext,
+            now: tBeforeSunset,
+            fallbackTimeZone: tz
+        )
+        XCTAssertFalse(beforeSunsetEntries.contains {
+            if case .sunset = $0 { return true }
+            return false
+        }, "Future sunset must stay hidden until sunset <= now.")
+
         // 2. Ambient Exercise ring minutes without HKWorkout sessions fall back to bottom "全天" row.
         let ringOnlyContext = TimelineDayContext(
             dayKey: "2026-12-20",
@@ -370,7 +383,7 @@ final class MarkdownReadingTests: XCTestCase {
             isFinalized: true
         )
 
-        let ringEntries = TimelinePresentation.spineEntries(windows: [w1, w2], dayContext: ringOnlyContext, fallbackTimeZone: tz)
+        let ringEntries = TimelinePresentation.spineEntries(windows: [w1, w2], dayContext: ringOnlyContext, now: t2, fallbackTimeZone: tz)
         XCTAssertEqual(ringEntries.count, 4)
         guard case .window(let r0) = ringEntries[0], r0.id == w1.id else { return XCTFail("Expected first window at index 0") }
         guard case .sunset(let r1Label, _) = ringEntries[1], r1Label == "17:01" else { return XCTFail("Expected sunset 17:01 at index 1") }
@@ -395,7 +408,7 @@ final class MarkdownReadingTests: XCTestCase {
             updatedAt: t2,
             isFinalized: false
         )
-        let emptyDayEntries = TimelinePresentation.spineEntries(windows: [], dayContext: simultaneousContext, fallbackTimeZone: tz)
+        let emptyDayEntries = TimelinePresentation.spineEntries(windows: [], dayContext: simultaneousContext, now: t2, fallbackTimeZone: tz)
         XCTAssertEqual(emptyDayEntries.count, 3)
         XCTAssertEqual(Set(emptyDayEntries.map(\.id)).count, 3)
         guard case .sunset(let sLabel, _) = emptyDayEntries[0], sLabel == "17:01" else {

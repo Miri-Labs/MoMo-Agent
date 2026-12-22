@@ -831,6 +831,8 @@ private struct TimelineDayPage: View {
     let illustrationFailure: (String) -> Void
 
     @AppStorage(TranscriptReadingBoundary.defaultsKey) private var earlyHour = TranscriptReadingBoundary.defaultHour
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var sunsetClockTick = 0
 
     private var isToday: Bool { day == TimelineDay(Date()) }
     private var hasIllustrations: Bool { illustrations != nil && !dayIllustrations.isEmpty }
@@ -874,7 +876,8 @@ private struct TimelineDayPage: View {
         let expanded = reading.earlyExpanded ?? TranscriptReadingBoundary.initiallyExpanded(
             hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
         let visible = expanded ? windows : daytime
-        let spineEntries = TimelinePresentation.spineEntries(windows: visible, dayContext: dayContext)
+        let _ = sunsetClockTick
+        let spineEntries = TimelinePresentation.spineEntries(windows: visible, dayContext: dayContext, now: Date())
         let hasEarlyRow = !early.isEmpty
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -1046,6 +1049,18 @@ private struct TimelineDayPage: View {
         // regrouping replaces a row ID, scrollTo(id:) can otherwise align that
         // inset target horizontally and consume the 24pt page margin.
         .padding(.horizontal, 24)
+        .task(id: dayContext?.sun?.sunset) {
+            guard let sunset = dayContext?.sun?.sunset else { return }
+            let delay = sunset.timeIntervalSinceNow
+            guard delay > 0, delay <= 86_400 else { return }
+            do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
+            sunsetClockTick &+= 1
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, let sunset = dayContext?.sun?.sunset, sunset <= Date() {
+                sunsetClockTick &+= 1
+            }
+        }
     }
 }
 
@@ -1053,6 +1068,7 @@ private struct TimelineDayPage: View {
 // or pulling to refresh never drags the date header off-screen. Soften content crossing its bottom edge.
 private struct TimelineReadingEdge: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pastTop = false
 
     func body(content: Content) -> some View {
@@ -1063,20 +1079,20 @@ private struct TimelineReadingEdge: ViewModifier {
                 self.pastTop = pastTop
             }
             .overlay(alignment: .top) {
-                if pastTop {
-                    VStack(spacing: 0) {
-                        Rectangle()
-                            .fill(reduceTransparency ? MoMoPalette.line : MoMoPalette.line.opacity(0.65))
-                            .frame(height: 0.5)
-                        if !reduceTransparency {
-                            LinearGradient(colors: [MoMoPalette.canvas, MoMoPalette.canvas.opacity(0)],
-                                startPoint: .top, endPoint: .bottom)
-                                .frame(height: 16)
-                        }
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(reduceTransparency ? MoMoPalette.line : MoMoPalette.line.opacity(0.65))
+                        .frame(height: 0.5)
+                    if !reduceTransparency {
+                        LinearGradient(colors: [MoMoPalette.canvas, MoMoPalette.canvas.opacity(0)],
+                            startPoint: .top, endPoint: .bottom)
+                            .frame(height: 16)
                     }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
                 }
+                .opacity(pastTop ? 1 : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: pastTop)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
     }
 }

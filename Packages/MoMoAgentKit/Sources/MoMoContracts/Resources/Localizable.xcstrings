@@ -75197,35 +75197,6 @@
         }
       }
     },
-    "最高 %lld° · 最低 %lld°": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "High %lld° · Low %lld°"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最高 %lld° · 最低 %lld°"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "최고 %lld° · 최저 %lld°"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最高 %lld° · 最低 %lld°"
-          }
-        }
-      }
-    },
     "最高 %lld° 最低 %lld°": {
       "extractionState": "manual",
       "localizations": {
