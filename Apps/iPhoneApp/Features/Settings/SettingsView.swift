@@ -114,7 +114,7 @@ struct SettingsView: View {
             }
             Section {
                 settingsLink("问题诊断", symbol: "doc.text.magnifyingglass", id: "settings.diagnostics") {
-                    PhoneDiagnosticsView(remoteAgent: remoteAgent)
+                    PhoneDiagnosticsView(remoteAgent: remoteAgent, uploader: uploader)
                 }
                 settingsLink("储存空间", symbol: "internaldrive", id: "settings.storage") {
                     StorageUsageView(archive: archive)
@@ -359,6 +359,7 @@ private struct DayStartSettingsView: View {
 
 private struct PhoneDiagnosticsView: View {
     let remoteAgent: PhoneRemoteAgent
+    var uploader: AudioUploadCoordinator? = nil
 
     private var canUpload: Bool {
         remoteAgent.connection != nil && remoteAgent.store != nil
@@ -403,6 +404,14 @@ private struct PhoneDiagnosticsView: View {
                         }
                         for (key, value) in store.outboxDiagnosticsSummary() {
                             clientDiag[key] = value
+                        }
+                        for (key, value) in remoteAgent.watchStatusDiagnosticsSummary() {
+                            clientDiag[key] = value
+                        }
+                        if let uploader {
+                            for (key, value) in await uploader.relayDiagnosticsSummary() {
+                                clientDiag[key] = value
+                            }
                         }
                         let payload = DiagnosticsUploadPayload(
                             note: note,

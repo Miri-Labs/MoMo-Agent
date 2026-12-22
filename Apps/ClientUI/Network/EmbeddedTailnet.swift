@@ -32,6 +32,7 @@ final class EmbeddedTailnet {
     @ObservationIgnored var homeDERPCheckInterval: Duration = .seconds(45)
     @ObservationIgnored var homeDERPMapLoader: (@Sendable () async -> [String: [String]])?
     @ObservationIgnored var homeDERPHostProber: (@Sendable (String, Bool) async -> Bool)?
+    @ObservationIgnored var recentInboundGoodputProvider: (@Sendable () async -> Bool)?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let hostname: String
     @ObservationIgnored private let controlURL: String
@@ -974,18 +975,23 @@ final class EmbeddedTailnet {
         }
         let hosts = Array(rawHosts.prefix(4))
         let settings = proxySettings
-        // Only bypass the OS proxy stack when the user explicitly chose `.direct` mode.
-        // In `.auto` and `.system` modes, obey the effective OS proxy/TUN routing table so
-        // healthy DERP connections riding a system HTTP/PAC/SOCKS5 proxy are never falsely
-        // killed as silent brownouts.
+        // Only bypass the OS proxy stack first when the user explicitly chose `.direct` mode.
+        // In `.auto` mode, match Go's `resolveAppleProxy` semantics: try the OS proxy/TUN path
+        // first (so healthy proxied setups never false-alarm) and fall back to direct public-IP
+        // probing if the proxy path fails (so a flaky local HTTP proxy like Clash does not
+        // falsely break a direct-connected `tsnet` DERP link).
         let primaryBypassProxy = (settings.mode == .direct)
+        let allowAutoDirectFallback = (settings.mode == .auto)
         let prober = homeDERPHostProber ?? { host, bypassProxy in
             await Self.probeDERPHost(host, bypassProxy: bypassProxy, proxySettings: settings)
         }
         let results: [String: Bool] = await withTaskGroup(of: (String, Bool).self) { group in
             for host in hosts {
                 group.addTask {
-                    let ok = await prober(host, primaryBypassProxy)
+                    var ok = await prober(host, primaryBypassProxy)
+                    if !ok && allowAutoDirectFallback {
+                        ok = await prober(host, true)
+                    }
                     return (host, ok)
                 }
             }
@@ -1003,13 +1009,23 @@ final class EmbeddedTailnet {
             // never thrashes its Tailscale sockets.
             let controlHost = URL(string: controlURL)?.host ?? "controlplane.tailscale.com"
             hasExternalConnectivity = await prober(controlHost, primaryBypassProxy)
+            if !hasExternalConnectivity && allowAutoDirectFallback {
+                hasExternalConnectivity = await prober(controlHost, true)
+            }
         }
         guard !Task.isCancelled, generation == expectedGen, self.node === node else { return }
+
+        var hasRecentInboundGoodput = false
+        if results.values.contains(false), let goodputProvider = recentInboundGoodputProvider {
+            hasRecentInboundGoodput = await goodputProvider()
+            guard !Task.isCancelled, generation == expectedGen, self.node === node else { return }
+        }
 
         let evaluation = homeDERPPolicy.recordProbe(
             region: region,
             hostReachability: results,
-            hasExternalConnectivity: hasExternalConnectivity
+            hasExternalConnectivity: hasExternalConnectivity,
+            hasRecentInboundGoodput: hasRecentInboundGoodput
         )
         guard evaluation.shouldWakeBreakDERP else { return }
         diagnostics.recordLink(
@@ -1120,12 +1136,12 @@ final class EmbeddedTailnet {
         let session = makeExternalProbeSession(
             bypassProxy: bypassProxy,
             proxySettings: proxySettings,
-            timeout: 2.5
+            timeout: 5.0
         )
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 2.5
+        request.timeoutInterval = 5.0
         guard let (_, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse else {
             return false
@@ -1298,6 +1314,13 @@ final class EmbeddedTailnet {
         resumeAllPeerWarmupWaiters()
         if usesDirectInMemoryStream {
             pendingLaneResets = Set(TailnetLane.allCases)
+            if let activeNode = node {
+                // Proactively close Go h2c/h1 sockets so the peer sees FIN/RST before iOS freezes
+                // the process instead of holding half-open upload streams until server idle timeout.
+                Task.detached(priority: .userInitiated) {
+                    await activeNode.resetLane("*")
+                }
+            }
         }
         invalidateCachedSessions(finishTasks: false)
         if node != nil {
@@ -2022,7 +2045,7 @@ struct HomeDERPHealthPolicy: Sendable {
     let wholeRegionBackoff: [Duration]
 
     init(
-        consecutiveFailureThreshold: Int = 2,
+        consecutiveFailureThreshold: Int = 3,
         partialWakeCooldown: Duration = .seconds(90),
         wholeRegionBackoff: [Duration] = [.seconds(90), .seconds(300), .seconds(600)]
     ) {
@@ -2042,6 +2065,7 @@ struct HomeDERPHealthPolicy: Sendable {
         region: String,
         hostReachability: [String: Bool],
         hasExternalConnectivity: Bool,
+        hasRecentInboundGoodput: Bool = false,
         now: ContinuousClock.Instant = .now
     ) -> Evaluation {
         let normalizedRegion = region.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2093,6 +2117,11 @@ struct HomeDERPHealthPolicy: Sendable {
         let newlyDegraded = confirmedFailed.subtracting(handledDegradedHosts)
         guard !newlyDegraded.isEmpty else {
             return Evaluation(shouldWakeBreakDERP: false, reason: "already-handled", failedHosts: sortedFailed)
+        }
+        if hasRecentInboundGoodput {
+            // In-band inbound traffic is actively succeeding; suppress out-of-band partial-brownout
+            // breaks without marking the host handled so a real stall later still triggers recovery.
+            return Evaluation(shouldWakeBreakDERP: false, reason: "active-goodput", failedHosts: sortedFailed)
         }
         if let lastWakeAt, lastWakeAt.duration(to: now) < partialWakeCooldown {
             return Evaluation(shouldWakeBreakDERP: false, reason: "cooldown", failedHosts: sortedFailed)

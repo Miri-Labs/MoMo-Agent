@@ -282,4 +282,73 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                             payload = await resp.json()
                             self.assertEqual(payload['error']['code'], 'unavailable')
 
+    async def test_access_server_tracks_inbound_goodput_and_times_out_stalled_bodies(self):
+        import asyncio
+        from aiohttp import ClientSession
+
+        async def upstream_ok(request):
+            return web.json_response({'ok': True})
+
+        upstream_app = web.Application()
+        upstream_app.router.add_get('/v1/capabilities', upstream_ok)
+        upstream_app.router.add_post('/v1/audio/chunks', upstream_ok)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'access').mkdir()
+            async with TestServer(upstream_app) as upstream_srv:
+                async with ClientSession() as session:
+                    service = object.__new__(AccessService)
+                    service.data = root
+                    service.key = 'upstream-key'
+                    service.port = 8767
+                    service.connection = {
+                        'workspace_id': 'w1',
+                        'assistant_id': 'a1',
+                        'instance_id': 'i1',
+                        'base_url': f'http://127.0.0.1:{upstream_srv.port}',
+                        'data_url': f'http://127.0.0.1:{upstream_srv.port}',
+                    }
+                    service.session = session
+                    service.tunnel = Mock(enabled=True, backup_relay=None, backup_relay_enabled=False)
+                    service.tunnel.provider = Mock(state={'state': 'connected', 'endpoint': 'http://100.64.0.1:8767'})
+                    service.tunnel.backup_relay_state.return_value = {'enabled': False}
+                    service.store = Mock()
+                    service.store.authorized.return_value = True
+                    service.store.device_id.return_value = 'fixture-device'
+                    service.store.devices.return_value = []
+                    service.invitation = None
+                    service.paired_device_id = None
+                    service.rtc = Mock()
+                    service.rtc.status.return_value = {'active': False}
+                    service.last_stall = None
+                    service.runtime_epoch = 'epoch-test'
+                    service.last_inbound_goodput_at = 0.0
+                    service.body_read_idle_timeout = 0.25
+
+                    auth = {'Authorization': 'Bearer phone-token'}
+                    async with TestClient(TestServer(public_application(service))) as client:
+                        # 1) A 200 response updates last_inbound_goodput_at and surfaces it in status().
+                        async with client.get('/v1/capabilities', headers=auth) as resp:
+                            self.assertEqual(resp.status, 200)
+                        self.assertGreater(service.last_inbound_goodput_at, 0.0)
+                        status_payload = await service.status()
+                        self.assertEqual(status_payload['last_inbound_goodput_at'], service.last_inbound_goodput_at)
+
+                        # 2) A stalled request body (zombie connection after initial chunk) returns HTTP 408
+                        #    promptly once body_read_idle_timeout elapses instead of hanging forever.
+                        async def stalled_body():
+                            yield b'partial-audio-header'
+                            await asyncio.sleep(5.0)
+                            yield b'never-arrives'
+
+                        async with client.post(
+                            '/context/v1/audio/chunks',
+                            headers={**auth, 'Content-Type': 'application/octet-stream'},
+                            data=stalled_body(),
+                        ) as resp:
+                            self.assertEqual(resp.status, 408)
+                            body = await resp.json()
+                            self.assertEqual(body['error']['code'], 'request_timeout')
+
 if __name__ == '__main__': unittest.main()

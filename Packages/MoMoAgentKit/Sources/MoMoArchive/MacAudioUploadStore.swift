@@ -46,6 +46,18 @@ public struct MacAudioUploadCounts: Sendable, Equatable {
     }
 }
 
+public struct MacAudioUploadAgeSummary: Sendable, Equatable {
+    public let oldestPendingAgeSec: Int?
+    public let newestPendingAgeSec: Int?
+    public let unsettledCount: Int
+
+    public init(oldestPendingAgeSec: Int? = nil, newestPendingAgeSec: Int? = nil, unsettledCount: Int = 0) {
+        self.oldestPendingAgeSec = oldestPendingAgeSec
+        self.newestPendingAgeSec = newestPendingAgeSec
+        self.unsettledCount = unsettledCount
+    }
+}
+
 public struct MacRemoteTranscriptSpanInput: Sendable, Equatable {
     public let id: UUID
     public let text: String
@@ -577,6 +589,66 @@ extension ArchiveStore {
         )
         cachedMacAudioUploadCounts = (version.dataVersion, version.revision, counts)
         return counts
+    }
+
+    /// Returns privacy-safe relative age bounds (in seconds) for pending/retrying audio uploads
+    /// and the number of uploaded-but-unsettled chunks. Uses indexed CTE scans to avoid full-table scans.
+    public func macAudioUploadAgeSummary(now: Date = Date()) throws -> MacAudioUploadAgeSummary {
+        let version = try currentMacUploadVersion()
+        let nowTimestamp = now.timeIntervalSince1970
+        let pendingRow: SQLRow?
+        if try !hasOrphanChunksWithoutJob(version: version) {
+            pendingRow = try database.rows("""
+                WITH candidates(chunk_id) AS MATERIALIZED (
+                    SELECT chunk_id FROM mac_audio_uploads
+                    WHERE upload_state IN ('pending', 'failed')
+                    UNION
+                    SELECT chunk_id FROM transcription_jobs
+                    WHERE state != 'complete'
+                )
+                SELECT MIN(c.sealed_at), MAX(c.sealed_at)
+                FROM candidates cand
+                CROSS JOIN chunks c ON c.id = cand.chunk_id
+                CROSS JOIN sessions s ON s.id = c.session_id
+                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+                WHERE s.deleted = 0
+                  AND c.retention = 'present'
+                  AND (
+                    u.upload_state IN ('pending', 'failed')
+                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+                  )
+                """).first
+        } else {
+            pendingRow = try database.rows("""
+                SELECT MIN(c.sealed_at), MAX(c.sealed_at)
+                FROM chunks c
+                JOIN sessions s ON s.id = c.session_id
+                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+                WHERE s.deleted = 0
+                  AND c.retention = 'present'
+                  AND (
+                    u.upload_state IN ('pending', 'failed')
+                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+                  )
+                """).first
+        }
+        let unsettledCount = try database.rows("""
+            SELECT COUNT(*)
+            FROM transcription_jobs j
+            CROSS JOIN mac_audio_uploads u ON u.chunk_id = j.chunk_id
+            CROSS JOIN chunks c ON c.id = j.chunk_id
+            CROSS JOIN sessions s ON s.id = c.session_id
+            WHERE j.state != 'complete' AND u.upload_state = 'uploaded' AND s.deleted = 0
+            """).first?.integer(0) ?? 0
+        let oldestAge = pendingRow?.double(0).map { max(0, Int((nowTimestamp - $0).rounded())) }
+        let newestAge = pendingRow?.double(1).map { max(0, Int((nowTimestamp - $0).rounded())) }
+        return MacAudioUploadAgeSummary(
+            oldestPendingAgeSec: oldestAge,
+            newestPendingAgeSec: newestAge,
+            unsettledCount: Int(unsettledCount)
+        )
     }
 
     /// Returns session IDs whose audio has been uploaded to Mac so Mac owns their authoritative transcripts.

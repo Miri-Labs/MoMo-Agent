@@ -52,10 +52,12 @@ struct AccessStatus: Decodable, Equatable, Sendable {
     let devices: [Device]
     let invitation: Invitation?
     let pairedDeviceID: String?
+    let lastInboundGoodputAt: Double?
     enum CodingKeys: String, CodingKey {
         case agentOnline = "agent_online"
         case backupRelay = "backup_relay"
         case pairedDeviceID = "paired_device_id"
+        case lastInboundGoodputAt = "last_inbound_goodput_at"
         case tunnel, devices, invitation
     }
 }
@@ -300,6 +302,9 @@ final class DesktopModel {
         lifeIllustrations = LifeIllustrationStore(directory: dataDirectory.appendingPathComponent("life-illustrations-cache"))
         interestReading = InterestReadingStore(directory: dataDirectory.appendingPathComponent("interest-reading-cache"))
         tailnet = EmbeddedTailnet(directory: dataDirectory.appendingPathComponent("tailscale"), device: "mac")
+        tailnet.recentInboundGoodputProvider = { [weak self] in
+            await self?.hasRecentInboundGoodput() ?? false
+        }
         if isLivePreviewClient {
             setupStep = .completed
         } else {
@@ -1229,6 +1234,27 @@ final class DesktopModel {
 
     nonisolated private static func decodeAccessStatus(_ data: Data) throws -> AccessStatus {
         try JSONDecoder().decode(AccessStatus.self, from: data)
+    }
+
+    private func hasRecentInboundGoodput(within windowSeconds: TimeInterval = 45) async -> Bool {
+        let now = Date().timeIntervalSince1970
+        if let cached = status?.lastInboundGoodputAt, cached > 0, (now - cached) <= windowSeconds {
+            return true
+        }
+        guard let connection, let port = connection.baseURL.port, !key.isEmpty,
+              let url = URL(string: "http://127.0.0.1:\(port + 3)/status") else {
+            return false
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 1.5
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await controlSession.data(for: request, delegate: ControlNoRedirects.shared),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let fresh = try? Self.decodeAccessStatus(data),
+              let ts = fresh.lastInboundGoodputAt, ts > 0 else {
+            return false
+        }
+        return (Date().timeIntervalSince1970 - ts) <= windowSeconds
     }
 
     private func controlRequest(_ path: String, body: [String: Any]? = nil) async throws -> AccessStatus {

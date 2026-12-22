@@ -1154,4 +1154,112 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(counter.value, 1, "Cached remote chunk must replay locally without re-downloading from Mac")
         await playback.stop()
     }
+
+    /// AIMD hysteresis & background safety:
+    /// 1) 1 fast single chunk ramps 1 -> 4 (concurrency 1), 1 fast batch stays at 4x1, and only 2 consecutive
+    ///    fast multi-chunk batches escalate to 12x2.
+    /// 2) `deliverInBackgroundPass()` caps uploads strictly to serial single-chunk requests (never multi-chunk batches).
+    /// 3) `relayDiagnosticsSummary(now:)` reports queue counters & relative `*_age_s` only (no absolute timestamps).
+    func testAIMDHysteresisBackgroundSingleChunkCapAndDiagnosticsPrivacy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoAIMD-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let deviceID = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: deviceID)
+        let now = Date()
+
+        // Stage 10 chunks (~16 KB each): 1 single -> 4-chunk batch #1 -> 4-chunk batch #2 (escalates to 12x2) -> 1 remaining.
+        for i in 0..<10 {
+            _ = try await stagePCMChunk(
+                in: archive,
+                root: root,
+                sessionID: UUID(),
+                seconds: 1,
+                wallClock: now.addingTimeInterval(Double(-7200 + i * 60))
+            )
+            try await Task.sleep(for: .milliseconds(3))
+        }
+
+        final class Capture: @unchecked Sendable {
+            private let lock = NSLock()
+            var batchSizes: [Int] = []
+            var singleCount = 0
+            func recordBatch(_ size: Int) { lock.withLock { batchSizes.append(size) } }
+            func recordSingle() { lock.withLock { singleCount += 1 } }
+            func reset() { lock.withLock { batchSizes.removeAll(); singleCount = 0 } }
+        }
+        let cap = Capture()
+        let client = try makeStubClient { req, body in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/v1/audio/chunks/batch") {
+                guard body.count >= 4 else { return (400, [:], Data()) }
+                let headerLen = Int(body.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+                let manifest = (try? JSONSerialization.jsonObject(with: body.subdata(in: 4..<(4 + headerLen))) as? [String: Any])
+                let entries = manifest?["chunks"] as? [[String: Any]] ?? []
+                cap.recordBatch(entries.count)
+                var offset = 4 + headerLen
+                var results: [[String: Any]] = []
+                for entry in entries {
+                    let sz = (entry["byte_size"] as? Int) ?? 0
+                    let slice = body.subdata(in: offset..<(offset + sz))
+                    offset += sz
+                    results.append([
+                        "accepted": true,
+                        "deduplicated": false,
+                        "chunk_id": (entry["chunk_id"] as? String ?? "").lowercased(),
+                        "source_id": "\(entry["library_id"] ?? "")/\(entry["session_id"] ?? "")",
+                        "sha256": Self.sha256Hex(slice),
+                        "transcription_status": "pending",
+                    ])
+                }
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: ["results": results]))
+            }
+            if path.hasSuffix("/v1/audio/chunks") {
+                cap.recordSingle()
+                guard let meta = Self.decodeMeta(from: req) else { return (400, [:], Data()) }
+                let receipt: [String: Any] = [
+                    "accepted": true, "deduplicated": false, "chunk_id": meta["chunk_id"] ?? "",
+                    "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                    "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: receipt))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"items\":[],\"next_cursor\":null}".utf8))
+        }
+
+        let uploader = AudioUploadCoordinator(archive: archive, deviceID: deviceID, speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe })
+
+        // Pre-upload diagnostics summary checks relative ages & absence of absolute Unix epoch values.
+        let diagBefore = await uploader.relayDiagnosticsSummary(now: now)
+        XCTAssertEqual(diagBefore["audio_pending_count"], "10")
+        XCTAssertNotNil(diagBefore["audio_oldest_pending_age_s"])
+        XCTAssertNotNil(diagBefore["audio_newest_pending_age_s"])
+        for (k, v) in diagBefore {
+            if let num = Double(v), k.hasSuffix("_age_s") {
+                XCTAssertLessThan(num, 100_000, "Relative age key \(k) must never contain an absolute epoch timestamp: \(v)")
+            }
+        }
+
+        await uploader.drainUploadQueue()
+        XCTAssertEqual(cap.singleCount, 2, "Expected 1 cold single + 1 tail single after two 4-chunk batches (not premature 12x2)")
+        XCTAssertEqual(cap.batchSizes, [4, 4], "First fast batch must stay at medium (4 chunks) before escalating on 2nd fast batch")
+        XCTAssertEqual(uploader.adaptiveMaxChunksPerBatch, 12, "Two consecutive fast batches must escalate AIMD to 12")
+        XCTAssertEqual(uploader.adaptiveMaxConcurrentBatches, 2)
+
+        // Stage 3 fresh chunks while AIMD is already ramped to 12x2 and run a background delivery pass:
+        // background grants MUST force serial single-chunk uploads (zero multi-chunk batch requests).
+        cap.reset()
+        for i in 0..<3 {
+            _ = try await stagePCMChunk(
+                in: archive,
+                root: root,
+                sessionID: UUID(),
+                seconds: 1,
+                wallClock: now.addingTimeInterval(Double(-180 + i * 30))
+            )
+            try await Task.sleep(for: .milliseconds(3))
+        }
+        try await uploader.deliverInBackgroundPass()
+        XCTAssertTrue(cap.batchSizes.isEmpty, "Background delivery pass must never emit multi-chunk batches; got \(cap.batchSizes)")
+        XCTAssertEqual(cap.singleCount, 3, "Background delivery pass must upload all 3 chunks serially via single-chunk endpoint")
+    }
 }

@@ -1157,29 +1157,46 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
     }
 
     @MainActor private static func verifyHomeDERPBrownoutRecovery(_ directNet: EmbeddedTailnet) async throws {
-        // 1. Pure state machine tests: transient single failure, partial brownout one-shot + no-thrash,
-        //    recovery re-arm, offline suppression, and whole-region backoff.
+        // 1. Pure state machine tests: default threshold (3), transient failure, partial brownout one-shot + no-thrash,
+        //    active-goodput suppression for partial brownout (not region outage), recovery re-arm, offline suppression,
+        //    and whole-region backoff.
         let t0 = ContinuousClock.now
+        let defaultPolicy = HomeDERPHealthPolicy()
+        precondition(defaultPolicy.consecutiveFailureThreshold == 3,
+                     "Default HomeDERPHealthPolicy consecutiveFailureThreshold must be 3; got \(defaultPolicy.consecutiveFailureThreshold)")
         var policy = HomeDERPHealthPolicy(
             consecutiveFailureThreshold: 2,
             partialWakeCooldown: .seconds(90),
             wholeRegionBackoff: [.seconds(90), .seconds(300)]
         )
-        let e1 = policy.recordProbe(
+        // Active inbound goodput suppresses partial-brownout wake without marking the host handled.
+        let g1 = policy.recordProbe(
             region: "hkg",
             hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
             hasExternalConnectivity: true,
+            hasRecentInboundGoodput: true,
             now: t0
         )
-        precondition(!e1.shouldWakeBreakDERP, "Single transient DERP timeout must not trigger wake")
+        precondition(!g1.shouldWakeBreakDERP)
+        let g2 = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
+            hasExternalConnectivity: true,
+            hasRecentInboundGoodput: true,
+            now: t0.advanced(by: .seconds(45))
+        )
+        precondition(!g2.shouldWakeBreakDERP && g2.reason == "active-goodput",
+                     "Active inbound goodput must suppress partial-brownout wake; got \(g2)")
+        // Once active goodput ceases, the still-degraded host immediately triggers partial-brownout recovery.
         let e2 = policy.recordProbe(
             region: "hkg",
             hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
             hasExternalConnectivity: true,
-            now: t0.advanced(by: .seconds(45))
+            hasRecentInboundGoodput: false,
+            now: t0.advanced(by: .seconds(90))
         )
         precondition(e2.shouldWakeBreakDERP && e2.reason == "partial-brownout" && e2.failedHosts == ["derp20c.tailscale.com"],
-                     "Two consecutive failures on derp20c must trigger partial-brownout wake; got \(e2)")
+                     "After active goodput ceases, degraded derp20c must trigger partial-brownout wake; got \(e2)")
         let e3 = policy.recordProbe(
             region: "hkg",
             hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
@@ -1211,44 +1228,86 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(e6.shouldWakeBreakDERP && e6.reason == "partial-brownout",
                      "Recovered host degrading again must trigger fresh recovery")
         // Whole-region outage while completely offline must never thrash.
-        var offlinePolicy = HomeDERPHealthPolicy()
+        var offlinePolicy = HomeDERPHealthPolicy(consecutiveFailureThreshold: 2)
         _ = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: false, now: t0)
         let off2 = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: false, now: t0.advanced(by: .seconds(45)))
         precondition(!off2.shouldWakeBreakDERP && off2.reason == "offline")
-        // Same whole-region direct outage WITH system proxy / external connectivity MUST trigger region-outage wake.
-        let onlineOutage = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, now: t0.advanced(by: .seconds(90)))
+        // Same whole-region direct outage WITH system proxy / external connectivity MUST trigger region-outage wake
+        // even if recent goodput was recorded (true total outage overrides goodput suppression).
+        let onlineOutage = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, hasRecentInboundGoodput: true, now: t0.advanced(by: .seconds(90)))
         precondition(onlineOutage.shouldWakeBreakDERP && onlineOutage.reason == "region-outage")
         let cooledDown = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, now: t0.advanced(by: .seconds(120)))
         precondition(!cooledDown.shouldWakeBreakDERP && cooledDown.reason == "cooldown")
 
-        // 2. Live EmbeddedTailnet integration: Self.Relay="hkg", Health=[], derp20c silent brownout.
-        //    Also assert .auto mode does NOT force bypassProxy=true (preventing false brownouts on HTTP/PAC proxies).
+        // 2. Live EmbeddedTailnet integration: Self.Relay="hkg", Health=[].
+        //    (a) .auto mode tries OS proxy (bypass=false) first and falls back to direct (bypass=true) when proxy fails
+        //        (matching Go dialer direct-fallback semantics — zero false brownouts when proxy drops a DERP node!).
         Probe.configureState("Running", peers: [])
         Probe.setSelfRelay("hkg")
-        defer { Probe.setSelfRelay(nil) }
+        defer {
+            Probe.setSelfRelay(nil)
+            directNet.recentInboundGoodputProvider = nil
+        }
         directNet.enableHomeDERPMonitor = false
         directNet.homeDERPMapLoader = { ["hkg": ["derp20b.tailscale.com", "derp20c.tailscale.com"]] }
-        final class BypassRecorder: @unchecked Sendable {
+        final class ProbeRecorder: @unchecked Sendable {
             private let lock = NSLock()
-            private var values: [Bool] = []
-            func record(_ v: Bool) { lock.withLock { values.append(v) } }
-            var snapshot: [Bool] { lock.withLock { values } }
+            private var entries: [(String, Bool)] = []
+            func record(_ host: String, _ bypass: Bool) { lock.withLock { entries.append((host, bypass)) } }
+            func reset() { lock.withLock { entries.removeAll() } }
+            var snapshot: [(String, Bool)] { lock.withLock { entries } }
         }
-        let bypassRecorder = BypassRecorder()
+        let recorder = ProbeRecorder()
+        // Proxy rejects derp20c (bypass=false -> false), direct succeeds (bypass=true -> true): must NOT breakDERP!
         directNet.homeDERPHostProber = { host, bypass in
-            bypassRecorder.record(bypass)
-            return host != "derp20c.tailscale.com"
+            recorder.record(host, bypass)
+            if host == "derp20c.tailscale.com" {
+                return bypass
+            }
+            return true
         }
         await directNet.refreshStatus()
         Probe.resetWakes()
+        for _ in 0..<4 {
+            await directNet.checkHomeDERPHealthOnce()
+        }
+        precondition(Probe.wakes.isEmpty,
+                     ".auto direct fallback succeeding on derp20c must never trigger false breakDERP; wakes=\(Probe.wakes)")
+        let derp20cCalls = recorder.snapshot.filter { $0.0 == "derp20c.tailscale.com" }.map(\.1)
+        precondition(derp20cCalls.contains(false) && derp20cCalls.contains(true),
+                     ".auto mode must try proxy (false) then fall back to direct (true) on failure; got \(derp20cCalls)")
+        let derp20bCalls = recorder.snapshot.filter { $0.0 == "derp20b.tailscale.com" }.map(\.1)
+        precondition(derp20bCalls.allSatisfy { $0 == false },
+                     "Healthy host via proxy must not invoke unnecessary direct fallback; got \(derp20bCalls)")
+
+        //    (b) True derp20c brownout (both proxy & direct fail): suppressed while active goodput is true,
+        //        then triggers wake(breakDERP: true) on 3rd consecutive failure once goodput stops, without thrashing.
+        directNet.homeDERPHostProber = { host, bypass in
+            recorder.record(host, bypass)
+            return host != "derp20c.tailscale.com"
+        }
+        directNet.recentInboundGoodputProvider = { true }
+        Probe.resetWakes()
+        for _ in 0..<4 {
+            await directNet.checkHomeDERPHealthOnce()
+        }
+        precondition(Probe.wakes.isEmpty,
+                     "Active inbound goodput must suppress partial-brownout breakDERP; got \(Probe.wakes)")
+
+        directNet.recentInboundGoodputProvider = { false }
+        // Reset healthy first so we test exact 3-strike threshold cleanly.
+        directNet.homeDERPHostProber = { _, _ in true }
         await directNet.checkHomeDERPHealthOnce()
-        precondition(bypassRecorder.snapshot.allSatisfy { $0 == false },
-                     ".auto mode must probe DERP via effective OS proxy/TUN stack (bypassProxy == false), got \(bypassRecorder.snapshot)")
+        directNet.homeDERPHostProber = { host, _ in host != "derp20c.tailscale.com" }
+        Probe.resetWakes()
+        await directNet.checkHomeDERPHealthOnce()
         precondition(Probe.wakes.isEmpty, "1st failed Home DERP probe must not break DERP")
         await directNet.checkHomeDERPHealthOnce()
-        precondition(Probe.wakes == [true], "2nd consecutive Home DERP brownout probe must call wake(breakDERP: true); got \(Probe.wakes)")
+        precondition(Probe.wakes.isEmpty, "2nd failed Home DERP probe must not break DERP under 3-strike threshold")
         await directNet.checkHomeDERPHealthOnce()
-        precondition(Probe.wakes == [true], "3rd probe on already-handled brownout must not thrash wake(breakDERP: true); got \(Probe.wakes)")
+        precondition(Probe.wakes == [true], "3rd consecutive Home DERP brownout probe must call wake(breakDERP: true); got \(Probe.wakes)")
+        await directNet.checkHomeDERPHealthOnce()
+        precondition(Probe.wakes == [true], "4th probe on already-handled brownout must not thrash wake(breakDERP: true); got \(Probe.wakes)")
 
         // 3. NetworkPathChangeEvaluator: VPN/TUN toggles trigger reset while Wi-Fi Assist cellular churn does not.
         let assist = NetworkPathChangeEvaluator.evaluate(

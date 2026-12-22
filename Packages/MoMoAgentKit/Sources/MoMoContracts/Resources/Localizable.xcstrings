@@ -41015,6 +41015,36 @@
         }
       }
     },
+    "正在补传较早录音 · %@待转录": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backfilling earlier audio · %@ awaiting transcription"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前の録音を同期中 · 文字起こし待ち%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 녹음 동기화 중 · 텍스트 변환 대기 %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在补传较早录音 · %@待转录"
+          }
+        }
+      }
+    },
     "正在下载…": {
       "localizations": {
         "en": {

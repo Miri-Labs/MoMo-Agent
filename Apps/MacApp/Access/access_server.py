@@ -27,11 +27,15 @@ from desktop_control import DesktopBridge, DesktopFrameFeed
 AUDIO_UPLOAD_PATHS = {'/context/v1/audio/chunks', '/context/v1/audio/chunks/batch'}
 ATTACHMENT_UPLOAD_PATH = '/momo/v1/conversation/attachments'
 MAX_ATTACHMENT_UPLOAD_BYTES = 50 * 1024 * 1024
+BODY_READ_IDLE_TIMEOUT = 30.0
 UPLOAD_STAGE = web.RequestKey('audio-upload-stage', str)
 UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 
 class AccessService:
+    last_inbound_goodput_at = 0.0
+    body_read_idle_timeout = BODY_READ_IDLE_TIMEOUT
+
     def __init__(self, data, *, native_relay=False):
         self.data = Path(data)
         self.connection = json.loads((self.data / 'connection.json').read_text())
@@ -47,8 +51,37 @@ class AccessService:
         self.rtc = RTCTransport(self)
         self.desktop = DesktopBridge(self)
         self.last_stall = None
+        self.last_inbound_goodput_at = 0.0
         # Per-process epoch token (Orca stale-handle guard): clients detect daemon restarts and resync state.
         self.runtime_epoch = secrets.token_hex(8)
+
+    def note_inbound_goodput(self):
+        self.last_inbound_goodput_at = time.time()
+
+    async def _read_body_with_idle_timeout(self, request, *, idle_timeout=None):
+        timeout = self.body_read_idle_timeout if idle_timeout is None else idle_timeout
+        max_size = getattr(request, '_client_max_size', 8 * 1024 * 1024 + 65536)
+        if request.content_length is not None and max_size and request.content_length > max_size:
+            raise web.HTTPRequestEntityTooLarge(max_size=max_size, actual_size=request.content_length)
+        if type(request).read is not web.BaseRequest.read:
+            data = await asyncio.wait_for(request.read(), timeout=timeout)
+            if data:
+                self.note_inbound_goodput()
+            return data
+        buf = bytearray()
+        iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
+            except StopAsyncIteration:
+                break
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if max_size and len(buf) > max_size:
+                raise web.HTTPRequestEntityTooLarge(max_size=max_size, actual_size=len(buf))
+            self.note_inbound_goodput()
+        return bytes(buf)
 
     async def monitor_event_loop_stall(self):
         """Record severe Mac event-loop/CPU stalls so mobile clients distinguish host freeze from network drops."""
@@ -163,7 +196,8 @@ class AccessService:
         return {'agent_online': online, 'tunnel': self.provider.state, 'backup_relay': self.tunnel.backup_relay_state(),
                 'devices': self.store.devices(),
                 'invitation': self.invitation, 'paired_device_id': self.paired_device_id,
-                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status()}
+                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status(),
+                'last_inbound_goodput_at': self.last_inbound_goodput_at}
 
     def token(self, request):
         auth = request.headers.get('Authorization', '')
@@ -221,7 +255,7 @@ class AccessService:
         has_body = request.method in ('POST', 'PATCH', 'PUT', 'DELETE')
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
-        body = await request.read() if has_body else None
+        body = await self._read_body_with_idle_timeout(request) if has_body else None
         if has_body:
             request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, target, body, context, headers) as response:
@@ -299,6 +333,7 @@ class AccessService:
                             max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
                             actual_size=total,
                         )
+                    self.note_inbound_goodput()
                     yield chunk
             except web.HTTPRequestEntityTooLarge:
                 raise
@@ -391,7 +426,7 @@ class AccessService:
         has_body = request.method == 'POST'
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
-        body = await request.read() if has_body else None
+        body = await self._read_body_with_idle_timeout(request) if has_body else None
         if has_body:
             request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, path, body=body, headers=headers, streaming=True) as upstream:
@@ -598,6 +633,8 @@ def public_application(service):
         return response
 
     async def record_headers(request, response):
+        if 200 <= response.status < 300:
+            service.note_inbound_goodput()
         if attempt := request.get(attempt_key):
             log.info('%.3f %s response %d', time.time(), attempt, response.status)
 
