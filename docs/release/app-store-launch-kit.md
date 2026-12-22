@@ -141,7 +141,7 @@ MoMo Agent **不运营开发者云端数据收集服务器**，不含广告 SDK 
 
 在准备正式提交 `1.0.0` 前，按顺序核对：
 
-1. **核对 Apple Watch「通话防断保护」与审核策略**：PR #348 已移除 Watch HealthKit 改为低功耗 CoreLocation 连续性；正式提审前结合 [app-review-notes.md](app-review-notes.md) 评估 2.5.4 / 5.1.5 风险（默认关闭并联动地点功能，或首发包先仅保留 `audio`）。
+1. **核对 Apple Watch「地点上下文与自动续录」**：已默认关闭（普通录音仅走 `audio` 且不弹定位窗），开启后记录 3 km 粗略区域上下文补充时间轴/手账并辅助 1 小时内中断续录；如审核仍有问询按 [app-review-notes.md](app-review-notes.md) 回复或切换纯 `audio` 预案。
 2. **确认官网 `momoagent.im/privacy/` 已同步更新**（移除旧 Watch HealthKit 描述，补齐 `diag.momoagent.im` 可选脱敏诊断上传说明）。
 3. **仅在明确准备发版时**，按 `AGENTS.md` 规则更新 `Config/App.xcconfig` 版本号（例如 `MARKETING_VERSION = 1.0.0`，递增 `CURRENT_PROJECT_VERSION`）。
 4. **使用 App Store 专用构建配置防止审核沙盒误弹 TestFlight 横幅**：

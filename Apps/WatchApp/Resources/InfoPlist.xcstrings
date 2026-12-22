@@ -38,25 +38,25 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在手表录音期间使用低功耗定位维持后台连续性，帮助通话等中断后自动续录，不写入体能训练或健身圆环。"
+            "value": "录音期间低功耗记录大致区域，为录音时间轴与生活手账补充地点上下文，并在通话等中断后辅助自动续录；不写入体能训练或健身圆环。"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Uses low-power location during Apple Watch recording to keep recording alive across phone calls and interruptions without writing workouts or Activity ring data."
+            "value": "Optionally records coarse region context at low power during Apple Watch recording to annotate your transcript timeline and life journal, and helps resume recording after phone calls or interruptions without writing workouts or Activity rings."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Watch の録音中に低電力の位置情報を使用して通話などの中断後も自動再開できるようにします。ワークアウトやアクティビティリングには一切記録されません。"
+            "value": "Apple Watch での録音中に低電力でおおよそのエリアを記録し、文字起こしタイムラインやライフジャーナルに場所の文脈を添えるとともに、通話などの中断後の自動再開を支援します。ワークアウトやアクティビティリングには書き込みません。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Watch 녹음 중 저전력 위치를 사용해 통화 등 중단 이후에도 자동으로 녹음을 이어갑니다. 운동 기록이나 활동 링에는 저장되지 않습니다."
+            "value": "Apple Watch 녹음 중 저전력으로 대략적인 지역 맥락을 기록해 전사 타임라인과 일상 저널에 위치를 보완하고, 통화 등 중단 후 자동 재개를 돕습니다. 운동 기록이나 활동 링에는 쓰지 않습니다."
           }
         }
       }

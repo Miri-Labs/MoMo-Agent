@@ -47,7 +47,7 @@ All sensitive permissions are strictly optional, off by default, and requested o
 - Local Network: Used for low-latency encrypted LAN sync between paired Apple Watch, iPhone, and Mac.
 - HealthKit (Optional, iPhone only): Read-only sync (`toShare: []`) of user-selected 7-day wellness metrics (sleep, workouts, Activity rings, steps, heart rate, HRV, SpO2, respiratory rate, environmental audio) to the user's own Mac for personal context. Never used for advertising, marketing, or data brokering. Apple Watch does NOT link or use HealthKit.
 - Calendar & Reminders (Optional): Read-only sync of schedule and incomplete reminders to the user's paired Mac; never modified by the iPhone app.
-- Location & Motion (Optional): On iPhone, low-power visit and transit activity context synced strictly to the user's own Mac (can be disabled or cleared anytime in Settings). On Apple Watch, optional coarse low-power background location continuity (`Watch -> More -> Call-Interruption Protection`) is used without writing HealthKit workouts or storing Watch coordinates.
+- Location & Motion (Optional): All location features are OFF by default. On iPhone, low-power visit and transit activity context syncs strictly to the user's own Mac (can be disabled or cleared anytime in Settings). On Apple Watch, "Location Context & Auto-Resume" (`Watch -> Recording Info`) is OFF by default so standard Watch recording runs purely on `UIBackgroundModes: audio` with zero location prompt; when a user explicitly enables it, Watch records low-power coarse (~3 km) region anchors to annotate the transcript timeline and life journal (syncing with iPhone Visits when enabled) while also helping resume recording for up to 1 hour after calls or Siri interruptions (stops automatically at ≤10% battery, never writes workouts or Activity rings).
 - Background Processing / Fetch / Remote Notifications: Used to deliver queued audio/context sync to the paired Mac and receive APNs notifications for completed agent replies and reminders via `push.momoagent.im`.
 - Optional Diagnostics Upload: Users can manually tap "Upload Diagnostics" in Settings to upload a redacted technical diagnostics ZIP (zero chat text, transcripts, memories, or secrets) to `diag.momoagent.im` (auto-deleted after 14 days). Nothing is uploaded automatically.
 
@@ -67,13 +67,13 @@ MoMo Agent 是一款面向 Apple Watch、iPhone 与 Apple Silicon Mac 的开源�
 
 > ⚠️ 以下两项在 TestFlight 公测审核时通常较宽松，但在 **App Store 正式审核** 时是高频重点检查项，请提前确认应对方案：
 
-### 1. Apple Watch `UIBackgroundModes: [audio, location]` + `CLBackgroundActivitySession`（Guideline 2.5.4 & 5.1.5）
-- **当前实现（PR #348 已移除 Watch HealthKit / `HKWorkoutSession`）**：
+### 1. Apple Watch `UIBackgroundModes: [audio, location]`（Guideline 2.5.4 & 5.1.5，已对标同类过审方案完成整改）
+- **当前实现（默认关闭 + 真实地点上下文闭环）**：
   - Watch 端已零 HealthKit 链接、零 `workout-processing`，不会污染 Apple 健身圆环或体能训练记录。
-  - 当前通过 `CLBackgroundActivitySession` + 3km 粗定位实现「通话防断保护」（不读取或保存手表坐标，手表端「更多 → 通话防断保护」可关闭，1 小时超时及低电量自动释放）。
-- **残留审核风险与应对策略**：
-  - 当前 `continuityEnabled` 默认为 `true` 且手表 `NSLocationWhenInUseUsageDescription` 直接描述为“用低功耗定位维持后台连续性”，App Store 正式审核易以 2.5.4 / 5.1.5 质疑定位未直接服务于位置功能。
-  - 提审前建议参考同类已过审产品做法（默认关闭 + 与用户主动开启的地点上下文功能联动，或在首发包中移除 Watch `location` 后台模式仅保留 `audio`）。
+  - `WatchRuntime.continuityEnabled` **默认 `false`**：首次安装并在 Watch 开始录音时**仅使用标准 `audio` 后台模式，不会弹出任何定位权限请求**。
+  - 用户需主动进入 Watch「录音信息 → 地点上下文与自动续录」打开开关并授权后，才启动低功耗粗定位（3 km / 500 m）：一方面将录音期间的大致区域锚点回传至 iPhone「到访地点」与生活手账以补充独立戴表出门时的地点上下文，另一方面在通话/Siri 中断后 1 小时内辅助自动续录（电量 ≤10% 自动停用）。
+- **应急预案**：
+  - 如 App Store 审核仍针对 Watch `location` 后台模式提出额外问询，在审核回复中重申默认关闭与时间轴地点上下文用途；若仍被要求移除，可在 1 天内切回纯 `audio` 模式复审。
 
 ### 2. 伴侣型 App 的独立可用性与完整演示（Guideline 2.1 & 4.2）
 - **现状**：iPhone 端核心 AI 对话、今日专刊、转写与记忆依赖配对的 Mac 后端；未配对 Mac 时审核员只能体验引导页、手表/蓝牙录音、时间轴列表与设置。

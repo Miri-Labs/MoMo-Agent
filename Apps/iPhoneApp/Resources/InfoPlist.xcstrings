@@ -1,36 +1,6 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
-    "NSAlarmKitUsageDescription": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "按你的指令设置和管理 MoMo Agent 闹钟。"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Set and manage MoMo Agent alarms at your command."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "MoMo Agent アラームをコマンドで設定および管理します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "명령으로 MoMo Agent 알람을 설정하고 관리하세요."
-          }
-        }
-      }
-    },
     "NSCalendarsFullAccessUsageDescription": {
       "extractionState": "manual",
       "generatesSymbol": false,

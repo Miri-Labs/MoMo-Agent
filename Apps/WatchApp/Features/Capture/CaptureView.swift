@@ -426,13 +426,13 @@ struct CaptureView: View {
                             .accessibilityIdentifier("capture.automaticSync")
                     }
                     Divider()
-                    Toggle("通话防断保护", isOn: Binding(
+                    Toggle("地点上下文与自动续录", isOn: Binding(
                         get: { runtime.continuityEnabled },
                         set: { enabled in Task { await runtime.setContinuityEnabled(enabled) } }
                     ))
                     .tint(.green)
                     .accessibilityIdentifier("capture.continuityToggle")
-                    Text("使用低功耗定位维持通话等中断后的自动续录，不写入体能训练或健身圆环。若希望录音时始终停留在系统表盘，可在手表「设置 → 通用 → 返回表盘 → MoMo Agent」关闭「返回 App」，不会中断后台录音。")
+                    Text("默认关闭。开启后以低功耗记录录音所在大致区域（同步至 iPhone「到访地点」与生活手账），并辅助通话、Siri 等中断后 1 小时内自动续录（电量 ≤10% 自动停用），不写入体能训练或健身圆环。建议在手表「设置 → 通用 → 返回表盘 → MoMo Agent」开启「返回 App」以提升续录稳定性。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("capture.returnToClockGuidance")
@@ -453,17 +453,19 @@ struct CaptureView: View {
 
     private var continuityStatusLabel: String {
         guard runtime.continuityEnabled else {
-            return String(localized: "通话防断保护：已关闭")
+            return String(localized: "地点与自动续录：已关闭")
         }
         switch runtime.continuityStatus {
         case .active:
-            return String(localized: "通话防断保护：已开启")
+            return runtime.latestLocationAnchor != nil
+                ? String(localized: "地点与自动续录：已记录大致区域")
+                : String(localized: "地点与自动续录：已开启")
         case .awaitingPermission:
-            return String(localized: "通话防断保护：等待定位授权")
+            return String(localized: "地点与自动续录：等待定位授权")
         case .unavailable:
-            return String(localized: "通话防断保护：未开启（需手表定位权限）")
+            return String(localized: "地点与自动续录：未开启（需手表定位权限）")
         case .inactive:
-            return String(localized: "通话防断保护：未开启")
+            return String(localized: "地点与自动续录：未开启")
         }
     }
 

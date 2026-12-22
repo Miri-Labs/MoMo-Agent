@@ -42,8 +42,6 @@
 	<string>userProvided</string>
 	<key>MoMoPushEnvironment</key>
 	<string>$(MOMO_PUSH_ENVIRONMENT)</string>
-	<key>NSAlarmKitUsageDescription</key>
-	<string>按你的指令设置和管理 MoMo Agent 闹钟。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

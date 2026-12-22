@@ -111,7 +111,6 @@
 		52FF8A2F8B223AFD9D23A4D0 /* RemoteTaskRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24C91D431FD2ECDA02BD7000 /* RemoteTaskRecoveryView.swift */; };
 		53F5C4A7E7A2568F87267635 /* MoMoAgentRTC in Frameworks */ = {isa = PBXBuildFile; productRef = B483B927F54A60317D80D67A /* MoMoAgentRTC */; };
 		54B33861BDD61CD0852DDE4E /* ModelQuotaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79F1A26531D461B52602AC31 /* ModelQuotaView.swift */; };
-		55B96FB1FB8EF76E19F2A5C6 /* AlarmKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C298B358D159E5FA8BBDF040 /* AlarmKit.framework */; settings = {ATTRIBUTES = (Weak, ); }; };
 		56084C4D76C0BFA22109EAF2 /* Web in Resources */ = {isa = PBXBuildFile; fileRef = FA10F6C45D0A8891855D65E6 /* Web */; };
 		5667A0A977926F31D35F5065 /* PhoneContextDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06A6D259DBBFB760583A19A8 /* PhoneContextDelivery.swift */; };
 		56E7D9F65C3F09FD3C7423B9 /* AudioPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58D2C110600BC76211BC7216 /* AudioPlayerView.swift */; };
@@ -656,7 +655,6 @@
 		BEAD203425C79A9F1AB78096 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		BFC5309D44377EF2C454DE66 /* RecordingDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingDetailView.swift; sourceTree = "<group>"; };
 		C28DBD2BB8B4F4A37C7848B0 /* WatchApplicationDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchApplicationDelegate.swift; sourceTree = "<group>"; };
-		C298B358D159E5FA8BBDF040 /* AlarmKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AlarmKit.framework; path = System/Library/Frameworks/AlarmKit.framework; sourceTree = SDKROOT; };
 		C344DF43B4B8063BA06BE00D /* GmailSetup */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GmailSetup; path = Apps/iPhoneApp/Resources/GmailSetup; sourceTree = SOURCE_ROOT; };
 		C3EC6738F46C706323D53A34 /* DesktopCompanionMenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCompanionMenuBar.swift; sourceTree = "<group>"; };
 		C4DF38885A8189E67965756C /* WatchFaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchFaceView.swift; sourceTree = "<group>"; };
@@ -747,7 +745,6 @@
 				68CA7B3A14A26EB16AD4E622 /* EventKit.framework in Frameworks */,
 				92CA9BDA92AF3E1CE861FDEA /* TailscaleKit.xcframework in Frameworks */,
 				6C59B2459D61483C4AF67B39 /* HealthKit.framework in Frameworks */,
-				55B96FB1FB8EF76E19F2A5C6 /* AlarmKit.framework in Frameworks */,
 				632ABEE754AC8EEE251C048F /* MoMoContracts in Frameworks */,
 				F9BBB1214621076B1E06AAB7 /* MoMoLink in Frameworks */,
 				68C179D96930EA5E9BC9A5C3 /* MoMoArchive in Frameworks */,
@@ -1254,7 +1251,6 @@
 		9DB6FDDED133DA3D173608C9 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
-				C298B358D159E5FA8BBDF040 /* AlarmKit.framework */,
 				D690DBDCCA3A4D583759786B /* EventKit.framework */,
 				7C769EABD78F2A466F4F5BAE /* HealthKit.framework */,
 				9E278D8A24AEF374FEF628A8 /* SwiftUI.framework */,
@@ -1469,7 +1465,7 @@
 			path = SharedUI;
 			sourceTree = "<group>";
 		};
-		"TEMP_1410884C-E385-4C06-A4C7-B338DE1372E2" /* Rendering */ = {
+		"TEMP_46B9E4BF-3668-467F-A7B5-449A713557DA" /* Rendering */ = {
 			isa = PBXGroup;
 			children = (
 			);
