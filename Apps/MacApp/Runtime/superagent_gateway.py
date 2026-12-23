@@ -9076,15 +9076,17 @@ class SuperAgentGateway:
                 self.bridge.db.execute("INSERT OR IGNORE INTO outbound_receipts VALUES(?,?,?,?,?,?)",
                                        (alias, "progress" if intermediate else kind, channel_id, ticket_id, msg_id, now))
             if intermediate:
+                intermediate_wait_reason = str(body.get("wait_reason") or "").strip() or None
                 self.bridge.db.execute(
                     """UPDATE chat_runs SET ticket_id=coalesce(ticket_id, ?), updated_at=?,
+                       wait_reason=coalesce(?, wait_reason),
                        status=CASE WHEN status='queued' THEN 'started' ELSE status END WHERE run_id=?""",
-                    (ticket_id, now, run_id),
+                    (ticket_id, now, intermediate_wait_reason, run_id),
                 )
             elif is_ack:
                 self.bridge.db.execute(
                     """UPDATE chat_runs SET status='started', ticket_id=coalesce(?, ticket_id), updated_at=?,
-                       wait_reason=CASE WHEN wait_reason='fanout' AND ? IS NOT NULL THEN NULL ELSE wait_reason END
+                       wait_reason=CASE WHEN wait_reason IN ('fanout', 'segmented_reply') AND ? IS NOT NULL THEN NULL ELSE wait_reason END
                        WHERE run_id=?""",
                     (ticket_id, now, ticket_id, run_id),
                 )

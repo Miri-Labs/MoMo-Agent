@@ -205,6 +205,53 @@ import XCTest
         XCTAssertFalse(try restored(status: "completed", output: "Hello back", answer: true).waitingForReply)
     }
 
+    func testSegmentedReplyWaitReasonKeepsTypingWaveAliveBetweenBubblesAndClearsOnCompletionOrBargeIn() async throws {
+        let (_, connection, client, folder) = try fixture()
+        let file = folder.appendingPathComponent("segmented-waiting.json")
+        let seed = try RemoteTaskStore(file: file, connection: connection, client: client)
+        await seed.refresh(); seed.setDraft("Tell me more"); let id = try seed.enqueue(); seed.background()
+        var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        var tasks = journal["tasks"] as! [[String: Any]]
+        let session = tasks[0]["sessionID"] as! String
+        let user1: [String: Any] = ["id": "u1", "seq": 1, "role": "user", "content": "Tell me more", "created_at": 1.0,
+                                    "run_id": "run-seg-1", "operation_id": id.uuidString]
+        let bubble1: [String: Any] = ["id": "a1", "seq": 2, "role": "assistant", "content": "第一条气泡先落地～",
+                                      "created_at": 2.0, "run_id": "run-seg-1"]
+        let bubble2: [String: Any] = ["id": "a2", "seq": 3, "role": "assistant", "content": "第二条气泡紧随其后。",
+                                      "created_at": 3.2, "run_id": "run-seg-1"]
+        let user2: [String: Any] = ["id": "u2", "seq": 4, "role": "user", "content": "先等等", "created_at": 3.5,
+                                    "run_id": "run-seg-2"]
+
+        func restored(status: String, waitReason: String?, messages: [[String: Any]]) throws -> RemoteTaskStore {
+            var run: [String: Any] = ["run_id": "run-seg-1", "session_id": session, "status": status]
+            if let waitReason { run["wait_reason"] = waitReason }
+            tasks[0]["run"] = run
+            journal["tasks"] = tasks
+            journal["messages"] = messages
+            journal["messageCursor"] = messages.count
+            try JSONSerialization.data(withJSONObject: journal).write(to: file)
+            return try RemoteTaskStore(file: file, connection: connection, client: client)
+        }
+
+        // After Bubble 1 arrives with wait_reason="segmented_reply", 3-dot wave MUST stay lit.
+        let pacing = try restored(status: "running", waitReason: "segmented_reply", messages: [user1, bubble1])
+        XCTAssertTrue(pacing.waitingForReply, "Centered 3-dot wave must stay visible between segmented bubbles")
+        XCTAssertTrue(pacing.hasActiveTask)
+
+        // Without segmented_reply wait_reason, an assistant bubble clears waitingForReply as before.
+        let regular = try restored(status: "running", waitReason: nil, messages: [user1, bubble1])
+        XCTAssertFalse(regular.waitingForReply)
+
+        // Once the final bubble lands and run settles as completed (wait_reason cleared), wave turns off.
+        let finished = try restored(status: "completed", waitReason: nil, messages: [user1, bubble1, bubble2])
+        XCTAssertFalse(finished.waitingForReply)
+        XCTAssertFalse(finished.hasActiveTask)
+
+        // If the user barges in with a newer user message, the older pacing run is immediately superseded.
+        let bargedIn = try restored(status: "running", waitReason: "segmented_reply", messages: [user1, bubble1, user2])
+        XCTAssertFalse(bargedIn.waitingForReply, "Newer user message must supersede older segmented pacing run")
+    }
+
     func testRepeatedVisibleFramesCoalesceReadReceiptsWithoutHoldingSend() async throws {
         let (wire, connection, client, folder) = try fixture()
         let store = try RemoteTaskStore(file: folder.appendingPathComponent("read.json"), connection: connection, client: client)

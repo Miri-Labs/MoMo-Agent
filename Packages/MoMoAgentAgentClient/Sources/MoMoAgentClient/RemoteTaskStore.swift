@@ -1078,6 +1078,7 @@ public final class RemoteTaskStore {
         var runIDsInMessages: Set<String> = []
         var assistantRunIDs: Set<String> = []
         var lastUserSeqByRunID: [String: Int] = [:]
+        var lastUserSeq = 0
         var lastAssistantSeq = 0
         for msg in messages {
             if let opID = msg.operationID {
@@ -1094,7 +1095,9 @@ public final class RemoteTaskStore {
                     lastUserSeqByRunID[rid] = msg.seq
                 }
             }
-            if msg.role == "assistant" {
+            if msg.role == "user" {
+                lastUserSeq = max(lastUserSeq, msg.seq)
+            } else if msg.role == "assistant" {
                 lastAssistantSeq = msg.seq
             }
         }
@@ -1112,9 +1115,21 @@ public final class RemoteTaskStore {
             if let origin = work.originRunID { liveOriginRunIDs.insert(origin) }
         }
 
+        func isPacingSegmented(_ run: AgentRun?) -> Bool {
+            guard let run,
+                  run.waitReason == "segmented_reply",
+                  ["started", "queued", "running"].contains(run.status),
+                  run.pendingControls?.isEmpty != false else { return false }
+            if let userSeq = lastUserSeqByRunID[run.runID], lastUserSeq > userSeq {
+                return false
+            }
+            return true
+        }
+
         func isSuperseded(_ run: AgentRun) -> Bool {
             guard run.pendingControls?.isEmpty != false,
                   !["computer", "computer_human"].contains(run.waitReason ?? "") else { return false }
+            if isPacingSegmented(run) { return false }
             if let wid = run.workID, liveWorkIDs.contains(wid) { return false }
             if liveOriginRunIDs.contains(run.runID) { return false }
             if let userSeq = lastUserSeqByRunID[run.runID] {
@@ -1142,10 +1157,11 @@ public final class RemoteTaskStore {
             }
             if !waiting,
                !task.needsReview, !task.stopRequested, task.lastError == nil, task.steeringRecovered != true {
-                if let runID = task.run?.runID ?? firstRunIDByOperationID[task.id],
-                   !assistantRunIDs.contains(runID) {
+                if let runID = task.run?.runID ?? firstRunIDByOperationID[task.id] {
                     let run = task.run?.isTerminal == true ? task.run : (sharedRunsByID[runID] ?? task.run)
-                    if run?.pendingControls?.isEmpty != false {
+                    let pacingSegmented = isPacingSegmented(run)
+                    if (!assistantRunIDs.contains(runID) || pacingSegmented),
+                       run?.pendingControls?.isEmpty != false {
                         let usesSharedMessages = operationIDsInMessages.contains(task.id) || runIDsInMessages.contains(runID)
                         if usesSharedMessages {
                             if run?.status == "completed" {
@@ -1169,7 +1185,7 @@ public final class RemoteTaskStore {
                       run.pendingControls?.isEmpty != false,
                       !isSuperseded(run) else { continue }
                 active = true
-                if !waiting && !taskRunIDs.contains(run.runID) && !assistantRunIDs.contains(run.runID) {
+                if !waiting && ((!taskRunIDs.contains(run.runID) && !assistantRunIDs.contains(run.runID)) || isPacingSegmented(run)) {
                     waiting = true
                 }
                 if waiting && active { break }
@@ -1189,6 +1205,12 @@ public final class RemoteTaskStore {
         }
         if hasLiveWork { return false }
         if let userMsg = messages.last(where: { $0.role == "user" && $0.runID == run.runID }) {
+            let lastUserSeq = messages.last(where: { $0.role == "user" })?.seq ?? 0
+            if run.waitReason == "segmented_reply",
+               ["started", "queued", "running"].contains(run.status),
+               lastUserSeq <= userMsg.seq {
+                return false
+            }
             let lastAssistantSeq = messages.last(where: { $0.role == "assistant" })?.seq ?? 0
             return lastAssistantSeq > userMsg.seq
         }
