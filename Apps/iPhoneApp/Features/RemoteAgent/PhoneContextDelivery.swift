@@ -21,6 +21,7 @@ import UIKit
     private var requested = false
     private var systemCompletions: [UUID: (Bool) -> Void] = [:]
     private(set) var isActive = false
+    private(set) var currentPassDeadline: ContinuousClock.Instant?
 
     convenience init(needsDelivery: @escaping @MainActor () -> Bool,
                      deliver: @escaping @MainActor () async throws -> Void,
@@ -75,6 +76,7 @@ import UIKit
         requested = true
         guard !isActive else { return }
         let owner = UUID(); generation = owner; isActive = true
+        currentPassDeadline = ContinuousClock.now.advanced(by: budget)
         if systemID == nil {
             let id = begin { [weak self] in
                 guard let self, self.generation == owner else { return }
@@ -117,6 +119,7 @@ import UIKit
     private func finish(owner: UUID, success: Bool) {
         guard isActive, generation == owner else { return }
         isActive = false
+        currentPassDeadline = nil
         task = nil; timeout?.cancel(); timeout = nil
         let id = identifier; identifier = .invalid
         if id != .invalid { end(id) }

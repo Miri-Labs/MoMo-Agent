@@ -1361,4 +1361,72 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(limitCap.snapshot, [24_000, 96_000],
                        "quickBackground must use 24_000 compact page limit while fast foreground uses 96_000")
     }
+
+    func testBackgroundUploadRespectsPassDeadlineAndAvoidsMidFlight408Cutoff() async throws {
+        // 1. Unit check on throughput-aware budget helper (e.g. 39 KB/s slow DERP with 205 KB chunk needs ~8.1s).
+        XCTAssertTrue(AudioUploadCoordinator.canFitNextBackgroundUpload(
+            chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 9.0, uploadedAny: true
+        ))
+        XCTAssertFalse(AudioUploadCoordinator.canFitNextBackgroundUpload(
+            chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 6.0, uploadedAny: true
+        ))
+        XCTAssertTrue(AudioUploadCoordinator.canFitNextBackgroundUpload(
+            chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 4.0, uploadedAny: false
+        ))
+        XCTAssertFalse(AudioUploadCoordinator.canFitNextBackgroundUpload(
+            chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 2.0, uploadedAny: false
+        ))
+
+        // 2. Integration check: when pass deadline only leaves room for 1 slow chunk, deliverInBackgroundPass(deadline:)
+        // uploads 1 chunk and stops cleanly without failing or cancelling the remaining chunks.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoBgDeadline-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let deviceID = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: deviceID)
+        let now = Date()
+        for i in 0..<3 {
+            _ = try await stagePCMChunk(
+                in: archive, root: root, sessionID: UUID(),
+                seconds: 1, wallClock: now.addingTimeInterval(Double(-180 + i * 30))
+            )
+            try await Task.sleep(for: .milliseconds(3))
+        }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var uploads = 0
+            func inc() -> Int { lock.withLock { uploads += 1; return uploads } }
+            var value: Int { lock.withLock { uploads } }
+        }
+        let counter = Counter()
+        let client = try makeStubClient { req, body in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/v1/audio/chunks") {
+                _ = counter.inc()
+                Thread.sleep(forTimeInterval: 1.3) // simulate slow DERP upload (~24 KB/s on 32 KB chunk)
+                guard let meta = Self.decodeMeta(from: req) else { return (400, [:], Data()) }
+                let receipt: [String: Any] = [
+                    "accepted": true, "deduplicated": false, "chunk_id": meta["chunk_id"] ?? "",
+                    "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                    "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: receipt))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"items\":[],\"next_cursor\":null}".utf8))
+        }
+
+        let uploader = AudioUploadCoordinator(
+            archive: archive, deviceID: deviceID,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe }
+        )
+        // Deadline 6.0s from now => uploadDeadline = +4.0s.
+        // After 1st chunk (~1.3s), remaining (~2.7s) >= 2.5s so loop inspects chunk 2, where
+        // remaining (~2.7s) < estimatedNeeded (~3.1s = 1.3*1.25 + 1.5), stopping cleanly via canFitNextBackgroundUpload.
+        try await uploader.deliverInBackgroundPass(deadline: ContinuousClock.now.advanced(by: .seconds(6)))
+        XCTAssertEqual(counter.value, 1, "Background pass must stop cleanly after 1st chunk once deadline leaves insufficient budget")
+        let counts = try await archive.macAudioUploadCounts()
+        XCTAssertEqual(counts.uploaded, 1)
+        XCTAssertEqual(counts.failed, 0, "Graceful deadline stop must never mark remaining chunks failed")
+        XCTAssertEqual(counts.pending, 2)
+    }
 }

@@ -208,6 +208,7 @@ final class WatchRuntime {
     @ObservationIgnored private var localSyncRetryAt: TimeInterval = 0
     @ObservationIgnored private var localSyncBackoff = LinkRetryBackoff()
     @ObservationIgnored private var lastObservedLocalSyncEndpoint: LocalSyncEndpoint?
+    @ObservationIgnored private var lastPhoneStatusReceivedUptime: TimeInterval?
     private static let reconciliationGraceInterval: TimeInterval = 90
     private static let storageCompactionInterval: TimeInterval = 3_600
     @ObservationIgnored private var reconciliationRequested = true
@@ -1080,7 +1081,7 @@ final class WatchRuntime {
             scheduleAutomaticRecovery()
         case .controlSubmissionChanged: break
         case .selectedWatchChanged, .selectedWatchStatusReceived, .selectedWatchStatusFailed: return // iPhone-local selection events.
-        case .statusReceived(let snapshot, _):
+        case .statusReceived(let snapshot, let origin):
             guard case .phone = snapshot.payload else { return }
             var unlockedAudioBlockRecovery = false
             do {
@@ -1097,6 +1098,9 @@ final class WatchRuntime {
                 }()
                 try phoneStatuses.receive(snapshot)
                 phoneStatus = phoneStatuses.boundStatus
+                if origin != .restoredApplicationContext, phoneStatus != nil {
+                    lastPhoneStatusReceivedUptime = ProcessInfo.processInfo.systemUptime
+                }
                 if case .phone(let currentPayload) = phoneStatus?.payload,
                    currentPayload.localSync != lastObservedLocalSyncEndpoint {
                     lastObservedLocalSyncEndpoint = currentPayload.localSync
@@ -1928,8 +1932,8 @@ final class WatchRuntime {
                 guard grantID == startingGrant else { return }
                 if linkActivated, pendingReceiver == nil, !connectivityGrant || !grantSubmitted {
                     if connectivityGrant { grantSubmitted = true }
-                    if !connectivityGrant, transport.isReachable, phoneStatus == nil, pendingChunkCount > 0 {
-                        transport.requestPeerStatus(viewing: false, passive: true)
+                    if !connectivityGrant {
+                        refreshPeerStatusForBacklogIfNeeded()
                     }
                     // Single-channel discipline: launch Wi-Fi bulk sync BEFORE handing chunks to BLE
                     // WCSession.transferFile so both channels never race on the same chunks and cancel each other.
@@ -1970,6 +1974,29 @@ final class WatchRuntime {
                 refreshSyncFailure()
             }
         } while reconcileAgain && (!connectivityGrant || grantControlsRemaining > 0 || (linkActivated && (!grantSubmitted || !grantStatusAttempted))) && grantID == startingGrant
+    }
+
+    private func refreshPeerStatusForBacklogIfNeeded() {
+        let statusAge: TimeInterval? = {
+            if let lastUptime = lastPhoneStatusReceivedUptime {
+                return max(0, ProcessInfo.processInfo.systemUptime - lastUptime)
+            }
+            return phoneStatus.map { max(0, Date().timeIntervalSince($0.sampledAt)) }
+        }()
+        let hasLocalSync: Bool = {
+            if case .phone(let payload) = phoneStatus?.payload {
+                return payload.localSync != nil
+            }
+            return false
+        }()
+        if WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: pendingChunkCount,
+            phoneStatusAge: statusAge,
+            hasLocalSync: hasLocalSync,
+            isReachable: transport.isReachable
+        ) {
+            transport.requestPeerStatus(viewing: false, passive: true)
+        }
     }
 
     private func updateSynchronizationState() {
@@ -2033,6 +2060,12 @@ final class WatchRuntime {
         let startingRound = try await store.reconciliationRoundIsComplete()
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let interactive = presentationActive || statusBudget.isPeerViewing(now: nowUptime)
+        let phonePendingReceiptCount: Int = {
+            if case .phone(let payload) = phoneStatus?.payload {
+                return payload.pendingReceiptCount
+            }
+            return 0
+        }()
         let timing = WatchTransportPolicy.reconciliationTiming(
             interactive: interactive,
             baseGraceInterval: Self.reconciliationGraceInterval
@@ -2067,7 +2100,11 @@ final class WatchRuntime {
             }
             let routes = try transport.transferControlRoutes(
                 message,
-                allowInteractive: WatchTransportPolicy.shouldAllowInteractiveControl(interactive: interactive)
+                allowInteractive: WatchTransportPolicy.shouldAllowInteractiveControl(
+                    interactive: interactive,
+                    phonePendingReceiptCount: phonePendingReceiptCount,
+                    isReachable: !connectivityGrant && transport.isReachable
+                )
             )
             if routes.interactive == .submitted { sentInteractiveControl = true }
             if routes.background == .deferred && routes.interactive != .submitted && routes.interactive != .alreadySubmitted {
@@ -2984,6 +3021,21 @@ enum WatchTransportPolicy {
         return interactive ? FileAttemptLedger.interactiveStallLease : 300
     }
 
+    static func shouldRefreshPeerStatusForBacklog(
+        pendingChunkCount: Int,
+        phoneStatusAge: TimeInterval?,
+        hasLocalSync: Bool,
+        isReachable: Bool
+    ) -> Bool {
+        guard isReachable, pendingChunkCount > 0 else { return false }
+        guard let phoneStatusAge else { return true }
+        // When WCSession.updateApplicationContext is blocked during a staged companion update,
+        // passively pull status via sendMessage replyHandler so Watch discovers fresh LocalSync URLs
+        // and live pendingReceiptCount without waiting for user foreground interaction.
+        let stalenessThreshold: TimeInterval = hasLocalSync ? 180 : 120
+        return pendingChunkCount >= 6 && phoneStatusAge >= stalenessThreshold
+    }
+
     static func reconciliationTiming(
         interactive: Bool,
         baseGraceInterval: TimeInterval = 90
@@ -2994,8 +3046,14 @@ enum WatchTransportPolicy {
         return ReconciliationTiming(roundInterval: 300, graceInterval: max(baseGraceInterval, 300))
     }
 
-    static func shouldAllowInteractiveControl(interactive: Bool) -> Bool {
-        interactive
+    static func shouldAllowInteractiveControl(
+        interactive: Bool,
+        phonePendingReceiptCount: Int = 0,
+        isReachable: Bool = false
+    ) -> Bool {
+        // Above the <5 deferred receiptApplied batching threshold, allow one interactive reconcileRequest
+        // when reachable so blocked outbound transferUserInfo (e.g. staged companion update) drains via replyHandler.
+        interactive || (isReachable && phonePendingReceiptCount >= 6)
     }
 
     /// Once a receipt-applied batch has matured (5+ items or 300s old, or interactive/stopped/charging),

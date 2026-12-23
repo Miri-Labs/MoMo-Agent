@@ -386,35 +386,42 @@ final class AudioUploadCoordinator {
     }
 
     /// Background delivery entry point owned by `PhoneContextDelivery` (single 25s OS background grant).
-    /// Strictly serializes against any in-flight upload without spawning concurrent passes, uses a
-    /// bounded 20s per-request timeout, skips full history transcript pulls during the upload pass,
-    /// and throws on transient/auth failures so `PhoneContextDelivery` reports `success = false`
-    /// and keeps `BGProcessingTask` scheduled.
-    func deliverInBackgroundPass() async throws {
-        let passStartedAt = ContinuousClock.now
-        let uploadCutoff = passStartedAt.advanced(by: .seconds(13))
+    /// Strictly serializes against any in-flight upload without spawning concurrent passes, respects the
+    /// overall pass deadline so chunks are never launched only to be killed mid-body into HTTP 408 at
+    /// `expire()`, skips full history transcript pulls during the upload pass, and throws on
+    /// transient/auth failures so `PhoneContextDelivery` reports `success = false` and keeps
+    /// `BGProcessingTask` scheduled.
+    func deliverInBackgroundPass(deadline: ContinuousClock.Instant? = nil) async throws {
+        let passDeadline = deadline ?? ContinuousClock.now.advanced(by: .seconds(25))
+        let uploadDeadline = passDeadline.advanced(by: .seconds(-2))
         if slowLinkBreatherRequired {
             // On slow DERP links, serialize audio upload before transcript pull so a 25s
             // OS background grant is never saturated by concurrent uploads + source fetches.
-            let failure = try await runBackgroundUploadPass(uploadCutoff: uploadCutoff)
+            let failure = try await runBackgroundUploadPass(deadline: uploadDeadline)
             try Task.checkCancellation()
             let skipSync = failure.map {
                 let kind = Self.classifyUploadError($0)
                 return kind == .transportOutage || kind == .unauthorized
             } ?? false
-            if !skipSync {
-                await syncRemoteTranscriptsFromMac(maxWait: .seconds(8), cancelOnTimeout: true, quickBackground: true)
+            let remainingForSync = Self.secondsRemaining(until: passDeadline.advanced(by: .seconds(-1.5)))
+            if !skipSync && remainingForSync >= 3.0 {
+                await syncRemoteTranscriptsFromMac(
+                    maxWait: .seconds(min(8.0, remainingForSync)),
+                    cancelOnTimeout: true,
+                    quickBackground: true
+                )
                 try Task.checkCancellation()
             }
             if let failure { throw failure }
             return
         }
+        let syncBudget = max(3.0, min(22.0, Self.secondsRemaining(until: uploadDeadline)))
         async let transcriptSync: Void = syncRemoteTranscriptsFromMac(
-            maxWait: .seconds(22), cancelOnTimeout: true, quickBackground: true
+            maxWait: .seconds(syncBudget), cancelOnTimeout: true, quickBackground: true
         )
         let failure: Error?
         do {
-            failure = try await runBackgroundUploadPass(uploadCutoff: uploadCutoff)
+            failure = try await runBackgroundUploadPass(deadline: uploadDeadline)
         } catch {
             await transcriptSync
             throw error
@@ -425,7 +432,37 @@ final class AudioUploadCoordinator {
         if let failure { throw failure }
     }
 
-    private func runBackgroundUploadPass(uploadCutoff: ContinuousClock.Instant) async throws -> Error? {
+    nonisolated static func secondsRemaining(
+        until deadline: ContinuousClock.Instant,
+        now: ContinuousClock.Instant = .now
+    ) -> Double {
+        let delta = now.duration(to: deadline)
+        let (secs, atto) = delta.components
+        return Double(secs) + Double(atto) / 1e18
+    }
+
+    /// Estimates whether another background chunk upload can complete before `PhoneContextDelivery`
+    /// expires and calls `suspendSessions()` (which otherwise strands the Mac body read into HTTP 408).
+    nonisolated static func canFitNextBackgroundUpload(
+        chunkBytes: Int,
+        measuredBytesPerSec: Double?,
+        remainingSeconds: Double,
+        uploadedAny: Bool
+    ) -> Bool {
+        if !uploadedAny {
+            return remainingSeconds >= 3.0
+        }
+        let estimatedNeeded: Double
+        if let bps = measuredBytesPerSec, bps.isFinite, bps > 0 {
+            let rawSeconds = Double(max(1, chunkBytes)) / bps
+            estimatedNeeded = min(20.0, max(2.5, rawSeconds * 1.25 + 1.5))
+        } else {
+            estimatedNeeded = 4.0
+        }
+        return remainingSeconds >= estimatedNeeded
+    }
+
+    private func runBackgroundUploadPass(deadline: ContinuousClock.Instant) async throws -> Error? {
         // Prevent any active foreground pass's defer from spawning an extra foreground grant behind our back.
         retryScheduled = false
         while let existing = uploadTask {
@@ -452,12 +489,12 @@ final class AudioUploadCoordinator {
                     ownsBackgroundGrant: false,
                     requestTimeout: 20,
                     syncAfterUpload: false,
-                    backgroundUploadCutoff: uploadCutoff
+                    backgroundDeadline: deadline
                 ) {
                     lastFailure = err
                     break
                 }
-            } while self.retryScheduled && !Task.isCancelled && ContinuousClock.now < uploadCutoff
+            } while self.retryScheduled && !Task.isCancelled && ContinuousClock.now < deadline
             return lastFailure
         }
         uploadTask = task
@@ -520,7 +557,7 @@ final class AudioUploadCoordinator {
         ownsBackgroundGrant: Bool,
         requestTimeout: TimeInterval,
         syncAfterUpload: Bool,
-        backgroundUploadCutoff: ContinuousClock.Instant? = nil
+        backgroundDeadline: ContinuousClock.Instant? = nil
     ) async -> Error? {
         await refreshCounts()
         guard uploadTaskToken == token, !Task.isCancelled else { return nil }
@@ -606,9 +643,8 @@ final class AudioUploadCoordinator {
         let effectiveTimeout: TimeInterval = ownsBackgroundGrant ? max(requestTimeout, 60) : requestTimeout
 
         while !Task.isCancelled {
-            if let cutoff = backgroundUploadCutoff, uploadedAny, ContinuousClock.now >= cutoff {
-                // Leave the remaining seconds of the 25s OS background grant for transcript pull
-                // instead of starting another 200 KB upload that will be cancelled mid-flight.
+            if let deadline = backgroundDeadline, uploadedAny, Self.secondsRemaining(until: deadline) < 2.5 {
+                // Stop before disk read/transcode once remaining grant cannot fit even a fast chunk.
                 break
             }
             let effectiveMaxChunks = allowMultiChunkBatches ? adaptiveMaxChunksPerBatch : 1
@@ -693,6 +729,7 @@ final class AudioUploadCoordinator {
             }
 
             var hitTransportOutage = false
+            var hitBackgroundDeadline = false
             var fallbackSingles: [ReadyUploadItem] = []
 
             if allowMultiChunkBatches && client.supportsLargePayloads && batchEndpointSupported != false && effectiveMaxChunks >= 2 && readyItems.count >= 2 {
@@ -900,12 +937,27 @@ final class AudioUploadCoordinator {
                     // immediately on the first transport outage without hammering a congested/dead link.
                     for (idx, item) in fallbackSingles.enumerated() {
                         if Task.isCancelled { break }
+                        var chunkTimeout = effectiveTimeout
+                        if let deadline = backgroundDeadline {
+                            let remaining = Self.secondsRemaining(until: deadline)
+                            if !Self.canFitNextBackgroundUpload(
+                                chunkBytes: item.payload.data.count,
+                                measuredBytesPerSec: lastUploadBytesPerSec,
+                                remainingSeconds: remaining,
+                                uploadedAny: uploadedAny
+                            ) {
+                                // Stop cleanly before PhoneContextDelivery expires and resets the socket into HTTP 408.
+                                hitBackgroundDeadline = true
+                                break
+                            }
+                            chunkTimeout = min(effectiveTimeout, max(3.0, remaining + 1.0))
+                        }
                         let singleStart = Date()
                         do {
                             let receipt = try await client.uploadAudioChunk(
                                 meta: item.meta,
                                 audioData: item.payload.data,
-                                timeout: effectiveTimeout
+                                timeout: chunkTimeout
                             )
                             let singleElapsed = Date().timeIntervalSince(singleStart)
                             let expectedChunkID = item.chunk.chunkID.uuidString.lowercased()
@@ -1113,7 +1165,7 @@ final class AudioUploadCoordinator {
             }
 
             await refreshCounts()
-            if hitTransportOutage { break }
+            if hitTransportOutage || hitBackgroundDeadline { break }
             if slowLinkBreatherRequired && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
             }

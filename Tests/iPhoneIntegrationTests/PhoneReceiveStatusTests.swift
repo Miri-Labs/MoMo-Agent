@@ -969,6 +969,71 @@ final class PhoneReceiveStatusTests: XCTestCase {
         let scopedDelays = await sleeper.durations
         XCTAssertEqual(scopedDelays, [.seconds(30)])
     }
+
+    func testInlineControlReplyDrainsPendingReceiptsDuringStagedCompanionUpdate() async throws {
+        let fixture = try await Fixture()
+        // Stage a second chunk from the same Watch (new epoch) so receipt_outbox has 2 pending receipts.
+        var writer = try PCM16SegmentWriter(
+            directory: fixture.root.appendingPathComponent("capture-second"),
+            sessionID: fixture.session, epochID: UUID(),
+            sourceDeviceID: fixture.source, sourceBuild: "182",
+            sourceKind: .watch, wallClockAnchor: Date().addingTimeInterval(60), timezoneOffset: 28800
+        )
+        _ = try writer.append([Int16](repeating: 1, count: 1600))
+        let secondChunk = try XCTUnwrap(writer.finish())
+        guard case .accepted(let secondReceipt) = try await fixture.archive.commitReceivedChunk(
+            fixture.archive.inbox.preserve(fileURL: secondChunk.audioURL, envelope: secondChunk.envelope)
+        ) else {
+            return XCTFail("Expected second chunk to commit")
+        }
+
+        let coordinator = fixture.coordinator()
+        let clock = SelectedWatchEventClock()
+        await coordinator.receive(.selectedWatchChanged(clock.select(
+            activation: .activated, peerState: .companionNotInstalled, directoryURL: nil)))
+        XCTAssertEqual(coordinator.peerState, .companionNotInstalled)
+
+        // Any interactive Watch control (e.g. captureMark) during companionNotInstalled keeps the event
+        // in controls for reconcile() AND piggybacks pending receipts onto the replyHandler.
+        let mark = try CaptureMark(sessionID: fixture.session, epochID: fixture.epoch, sourceDeviceID: fixture.source, sourceFrame: 1600)
+        try fixture.controls.preserve(.captureMark(mark))
+        let markReply = await coordinator.inlineControlReply(for: .captureMark(mark))
+        guard case .receiptBatch(let initialBatch) = markReply else {
+            return XCTFail("Expected piggybacked receiptBatch reply during companionNotInstalled, got \(String(describing: markReply))")
+        }
+        XCTAssertEqual(Set(initialBatch.items.map(\.chunkID)), Set([fixture.receipt.chunkID, secondReceipt.chunkID]))
+        XCTAssertTrue(try fixture.controls.pending().contains(.captureMark(mark)),
+                      "Capture events must remain in ControlInbox so reconcile() still projects them")
+
+        // When Watch acknowledges the first receipt interactively, inlineControlReply applies it immediately
+        // and chains the remaining unacknowledged receipt onto the replyHandler.
+        let appliedFirst = ReceiptApplied(receipt: fixture.receipt)
+        try fixture.controls.preserve(.receiptApplied(appliedFirst))
+        let chainedReply = await coordinator.inlineControlReply(for: .receiptApplied(appliedFirst))
+        guard case .receipt(let remaining) = chainedReply else {
+            return XCTFail("Expected remaining receipt chained in reply, got \(String(describing: chainedReply))")
+        }
+        XCTAssertEqual(remaining.chunkID, secondReceipt.chunkID)
+        XCTAssertFalse(try fixture.controls.pending().contains(.receiptApplied(appliedFirst)),
+                       "Inline-applied receiptApplied must be removed from ControlInbox")
+
+        // Acknowledging the last receipt drains the outbox cleanly (reply == nil).
+        let appliedSecond = ReceiptApplied(receipt: secondReceipt)
+        try fixture.controls.preserve(.receiptApplied(appliedSecond))
+        let finalReply = await coordinator.inlineControlReply(for: .receiptApplied(appliedSecond))
+        XCTAssertNil(finalReply)
+        let pendingCount = try await fixture.archive.pendingReceiptCount(sourceDeviceID: fixture.source)
+        XCTAssertEqual(pendingCount, 0)
+
+        // When peerState == .available, inlineControlReply stays out of receiptApplied's way (normal transferUserInfo owns it).
+        let directory = fixture.root.appendingPathComponent("selected-watch-available", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        await coordinator.receive(.selectedWatchChanged(clock.select(
+            activation: .activated, peerState: .available, directoryURL: directory)))
+        XCTAssertEqual(coordinator.peerState, .available)
+        let normalReply = await coordinator.inlineControlReply(for: .captureMark(mark))
+        XCTAssertNil(normalReply)
+    }
 }
 
 private actor PhoneReceiptRecoverySleeper {

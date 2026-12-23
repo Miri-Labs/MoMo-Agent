@@ -133,8 +133,8 @@ final class PhoneRuntime {
         remoteAgent.hasPendingAudioUpload = { [weak uploader] in
             uploader?.hasPendingWork == true
         }
-        remoteAgent.onAudioRelayCycle = { [weak uploader] in
-            try await uploader?.deliverInBackgroundPass()
+        remoteAgent.onAudioRelayCycle = { [weak uploader] deadline in
+            try await uploader?.deliverInBackgroundPass(deadline: deadline)
         }
         remoteAgent.onAudioRelayCancel = { [weak uploader] in
             uploader?.cancelActiveNetworkWork()
@@ -216,6 +216,13 @@ final class PhoneRuntime {
                case .watch(let status) = observation.snapshot.payload, status.audioBatchVersion == 1 {
                 self.pendingForegroundBatchFlush = false
                 self.transport?.requestPeerStatus(viewing: true)
+            }
+        }
+        remoteAgent.watchPeerStateLabel = { [weak receiver] in
+            switch receiver?.peerState ?? .notPaired {
+            case .available: "available"
+            case .notPaired: "not_paired"
+            case .companionNotInstalled: "companion_not_installed"
             }
         }
         library.timeline.preparePlayback = { [weak self] windows in

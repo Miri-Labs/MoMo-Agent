@@ -66,7 +66,10 @@ final class PhoneReceiveCoordinator {
         backgroundSyncRelease?()
     }
 
-    func attach(_ transport: WatchConnectivityTransport) { self.transport = transport }
+    func attach(_ transport: WatchConnectivityTransport) {
+        self.transport = transport
+        peerState = transport.peerState
+    }
     func attachLocalSync(_ server: LocalSyncServer?) { self.localSyncServer = server }
     func ensureLocalSyncListening() { localSyncServer?.ensureListening() }
 
@@ -152,33 +155,93 @@ final class PhoneReceiveCoordinator {
     }
 
     /// Answers interactive Watch control requests over `replyHandler` even while a staged companion update reports `companionNotInstalled`.
+    /// When outbound WatchConnectivity (`transferUserInfo` / `updateApplicationContext`) is blocked by `peerState != .available`,
+    /// also applies incoming receipt acknowledgements inline and chains/piggybacks up to `ReceiptBatchLimits.maximumItems` pending
+    /// receipts onto the reply so already-deployed Watch builds drain queued receipts without requiring matching app versions.
     func inlineControlReply(for message: ControlMessage) async -> ControlMessage? {
-        guard case .reconcileRequest(let request) = message else { return nil }
         holdBackgroundSyncWindow(seconds: 15)
         if let transport { peerState = transport.peerState }
+        switch message {
+        case .reconcileRequest(let request):
+            do {
+                let response = try await archive.receiveReconcileRequest(request)
+                // Interactive replyHandler directly delivers the ReconcileResponse to Watch; marking it
+                // submitted prevents reconcile() from flooding WatchConnectivity transferUserInfo with
+                // hundreds of duplicate responses ahead of outbound receipts. If the reply is lost in
+                // transit, Watch retains its reconciliation_round.request_id and retries the request.
+                try await archive.markReconcileResponseSubmitted(messageID: response.messageID)
+                try? controls.remove(message)
+                return .reconcileResponse(response)
+            } catch ArchiveReconciliationError.receiverMismatch {
+                receiverIdentityDispatch.markReplayRequired()
+                try? transport?.allowControlReplay(.receiverIdentity(identity))
+                try? controls.remove(message)
+                onStatusFailure(String(localized: "已忽略发给其他手机的对账请求，将发送本机接收身份。"))
+                return .receiverIdentity(identity)
+            } catch ArchiveReconciliationError.libraryMismatch {
+                receiverIdentityDispatch.markReplayRequired()
+                try? transport?.allowControlReplay(.receiverIdentity(identity))
+                try? controls.remove(message)
+                onStatusFailure(String(localized: "手表的对账请求属于旧资料库，将发送当前资料库身份。"))
+                return .receiverIdentity(identity)
+            } catch {
+                logger.error("Inline reconcile reply deferred: \(String(describing: error), privacy: .public)")
+                return nil
+            }
+        case .receiptApplied(let value):
+            guard peerState != .available else { return nil }
+            return await applyInlineReceipts([value], removing: message)
+        case .receiptAppliedBatch(let batch):
+            guard peerState != .available else { return nil }
+            return await applyInlineReceipts(batch.items, removing: message)
+        case .epochEnded(let value):
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
+        case .epochInterrupted(let value):
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
+        case .captureMark(let value):
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
+        case .deleteApplied(let value):
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.deviceID)
+        default:
+            return nil
+        }
+    }
+
+    private func applyInlineReceipts(_ items: [ReceiptApplied], removing message: ControlMessage) async -> ControlMessage? {
         do {
-            let response = try await archive.receiveReconcileRequest(request)
-            // Interactive replyHandler directly delivers the ReconcileResponse to Watch; marking it
-            // submitted prevents reconcile() from flooding WatchConnectivity transferUserInfo with
-            // hundreds of duplicate responses ahead of outbound receipts. If the reply is lost in
-            // transit, Watch retains its reconciliation_round.request_id and retries the request.
-            try await archive.markReconcileResponseSubmitted(messageID: response.messageID)
+            var sourceDeviceID: UUID?
+            for item in items {
+                if let resolved = try? await archive.sourceDeviceID(for: item.receipt) {
+                    sourceDeviceID = resolved
+                    break
+                }
+            }
+            guard let sourceDeviceID else { return nil }
+            _ = try await archive.applyReceipts(items)
+            for item in items {
+                try? confirmControlDelivery(.receipt(item.receipt))
+            }
+            if items.count > 1, let packed = try? ControlMessage.packReceipts(items.map(\.receipt)) {
+                try? confirmControlDelivery(packed)
+            }
             try? controls.remove(message)
-            return .reconcileResponse(response)
-        } catch ArchiveReconciliationError.receiverMismatch {
-            receiverIdentityDispatch.markReplayRequired()
-            try? transport?.allowControlReplay(.receiverIdentity(identity))
-            try? controls.remove(message)
-            onStatusFailure(String(localized: "已忽略发给其他手机的对账请求，将发送本机接收身份。"))
-            return .receiverIdentity(identity)
-        } catch ArchiveReconciliationError.libraryMismatch {
-            receiverIdentityDispatch.markReplayRequired()
-            try? transport?.allowControlReplay(.receiverIdentity(identity))
-            try? controls.remove(message)
-            onStatusFailure(String(localized: "手表的对账请求属于旧资料库，将发送当前资料库身份。"))
-            return .receiverIdentity(identity)
+            return await nextInlinePendingReceiptReply(sourceDeviceID: sourceDeviceID)
         } catch {
-            logger.error("Inline reconcile reply deferred: \(String(describing: error), privacy: .public)")
+            logger.error("Inline receipt acknowledgement reply deferred: \(String(describing: error), privacy: .public)")
+            return nil
+        }
+    }
+
+    private func nextInlinePendingReceiptReply(sourceDeviceID: UUID) async -> ControlMessage? {
+        do {
+            let page = try await archive.pendingReceiptPage(
+                after: 0,
+                limit: ReceiptBatchLimits.maximumItems,
+                sourceDeviceID: sourceDeviceID)
+            guard !page.entries.isEmpty else { return nil }
+            return try ControlMessage.packReceipts(page.entries.map(\.receipt))
+        } catch {
+            logger.notice("Inline pending receipt reply deferred: \(String(describing: error), privacy: .public)")
             return nil
         }
     }
@@ -354,6 +417,7 @@ final class PhoneReceiveCoordinator {
         guard context.sequence > (selectedWatchContext?.sequence ?? 0) else { return false }
         let changed = selectedWatchContext?.epoch != context.epoch
         selectedWatchContext = context
+        peerState = context.peerState
         if changed {
             pendingWatchStatusSequence = 0
             receiverIdentityDispatch.markReplayRequired()
@@ -853,8 +917,12 @@ final class PhoneReceiveCoordinator {
     func publishStatus(refreshObservation: Bool = false) async {
         do { try await archive.writeSyncDiagnostic(minimumInterval: 600, skipIfUnchanged: !refreshObservation) }
         catch { logger.notice("Receive diagnostic deferred: \(String(describing: error), privacy: .public)") }
+        if active {
+            // Keep LocalSyncServer listening even when WCSession reports `companionNotInstalled`
+            // during a staged Watch update so Watch's `statusRequest` replies carry a live Wi-Fi endpoint.
+            localSyncServer?.ensureListening()
+        }
         guard active, let transport, transport.peerState == .available else { return }
-        localSyncServer?.ensureListening()
         do {
             let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
             let snapshot = try await archive.phoneStatus(sourceBuild: build, sourceDeviceID: selectedWatchWatermark?.sourceDeviceID,
