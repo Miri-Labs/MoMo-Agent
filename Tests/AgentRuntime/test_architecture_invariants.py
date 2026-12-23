@@ -1873,6 +1873,38 @@ TOOLS = [
         bad_li = li_src.replace("recording_summary.content_fingerprint(w_text)", "digest(w_text)", 1)
         self.assertTrue(any("life_illustrations.py" in v for v in INV._find_recording_summary_identity_violations(rs_src, cs_src, bad_li)))
 
+    def test_mobile_summary_cache_sync_guard_is_falsifiable(self) -> None:
+        args = [
+            (ROOT / "Apps/MacApp/Context/recording_summary.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/MacApp/Context/context_server.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/MacApp/Access/access_server.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/MacApp/Access/rtc_transport.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/ClientUI/Network/TailnetDiagnostics.swift").read_text(encoding="utf-8"),
+            (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RecordingSummaryClient.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/iPhoneApp/Features/Library/TimelineModel.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ContextStore.kt").read_text(encoding="utf-8"),
+            (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/AppViewModel.kt").read_text(encoding="utf-8"),
+        ]
+        self.assertEqual(INV._find_mobile_summary_cache_sync_violations(*args), [])
+
+        bad_rs = list(args)
+        bad_rs[0] = bad_rs[0].replace("math.isfinite(cursor_ts)", "True", 1)
+        self.assertTrue(any("list_completed_summaries" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_rs)))
+
+        bad_phone = list(args)
+        bad_phone[6] = bad_phone[6].replace("byFingerprint", "legacyOnly")
+        self.assertTrue(any("PhoneRecordingSummaries.swift" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_phone)))
+
+        bad_timeline = list(args)
+        bad_timeline[7] = bad_timeline[7].replace("let summaries: [String: String]?", "")
+        self.assertTrue(any("TimelineModel.swift" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_timeline)))
+
+        bad_android = list(args)
+        bad_android[9] = bad_android[9].replace('"sources-cache-v1.json"', '"none"')
+        self.assertTrue(any("Android ContextStore.kt" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_android)))
+
     def test_conversation_events_migration_parity_guard_is_falsifiable(self) -> None:
         conv_src = (ROOT / "Apps/MacApp/Runtime/conversation_store.py").read_text(encoding="utf-8")
         # Positive control: current origin/main conversation_store.py has only single-row upserts.

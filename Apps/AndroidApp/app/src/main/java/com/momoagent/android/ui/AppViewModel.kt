@@ -2,6 +2,7 @@ package com.momoagent.android.ui
 
 import android.app.Application
 import android.os.Build
+import java.io.File
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -191,6 +192,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         conversationStore = null
         contextStore = null
         storedPairing = null
+        File(getApplication<Application>().filesDir, "context-cache").deleteRecursively()
         store.clear()
         pairing.clear()
         advance(SetupStep.Connect)
@@ -238,7 +240,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun createStores(saved: StoredPairing) {
         conversationStore?.stop()
-        val createdContext = ContextStore(api, viewModelScope, saved.connection, saved.credential)
+        val createdContext = ContextStore(
+            api = api,
+            scope = viewModelScope,
+            connection = saved.connection,
+            credential = saved.credential,
+            cacheDir = File(getApplication<Application>().filesDir, "context-cache"),
+        )
         contextStore = createdContext
         conversationStore = ConversationStore(
             api = api,
@@ -255,7 +263,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         createdContext.loadMemories()
                         createdContext.loadLearnedPreferences()
                     }
-                    "transcripts" -> createdContext.loadSources()
+                    "transcripts", "summaries" -> createdContext.loadSources()
                 }
             },
         )

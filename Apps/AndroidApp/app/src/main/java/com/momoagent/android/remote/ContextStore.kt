@@ -12,6 +12,7 @@ import com.momoagent.android.data.LearnedPreferencesCounts
 import com.momoagent.android.data.LearnedPreferencesResponse
 import com.momoagent.android.data.RecordingLink
 import com.momoagent.android.data.parseAgentLink
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -28,6 +29,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -87,15 +90,27 @@ data class ContextState(
     val busyPreferenceIDs: Set<String> = emptySet(),
 )
 
+@Serializable
+private data class SourcesDiskCache(
+    val schemaVersion: Int = 1,
+    val instanceID: String,
+    val workspaceID: String,
+    val sources: List<ContextSource> = emptyList(),
+)
+
 /** Read-only view of the Mac context APIs used by the Memory and Transcripts tabs. */
 class ContextStore(
     private val api: AgentApi,
     private val scope: CoroutineScope,
     private val connection: AgentConnection,
     private val credential: String,
+    private val cacheDir: File? = null,
 ) {
     private val _state = MutableStateFlow(ContextState())
     val state: StateFlow<ContextState> = _state
+    private val cacheJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val diskWriteLock = Any()
+    @Volatile private var hasLiveSources = false
     private var memoriesJob: Job? = null
     private var learnedPreferencesJob: Job? = null
     private var sourcesJob: Job? = null
@@ -104,6 +119,70 @@ class ContextStore(
     private var detailRequest = 0
     private var searchGeneration = 0
     private val fullSources = LinkedHashMap<String, TranscriptDetail>()
+
+    init {
+        hydrateSourcesDiskCache()
+    }
+
+    private fun sourcesCacheFile(): File? = cacheDir?.let { File(it, "sources-cache-v1.json") }
+
+    private fun hydrateSourcesDiskCache() {
+        val file = sourcesCacheFile() ?: return
+        scope.launch {
+            val cached = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!file.isFile || file.length() > MAX_SOURCES_CACHE_BYTES) return@runCatching null
+                    val decoded = cacheJson.decodeFromString<SourcesDiskCache>(file.readText())
+                    if (decoded.schemaVersion != 1 ||
+                        decoded.instanceID != connection.instanceID ||
+                        decoded.workspaceID != connection.workspaceID ||
+                        decoded.sources.isEmpty()
+                    ) {
+                        null
+                    } else {
+                        decoded.sources
+                    }
+                }.getOrNull()
+            }
+            if (cached != null && !hasLiveSources) {
+                _state.update { current ->
+                    if (hasLiveSources || current.sources.isNotEmpty()) current
+                    else current.copy(sources = cached, sourcesLoading = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun persistSourcesDiskCache(items: List<ContextSource>) {
+        val file = sourcesCacheFile() ?: return
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = cacheJson.encodeToString(
+                    SourcesDiskCache(
+                        schemaVersion = 1,
+                        instanceID = connection.instanceID,
+                        workspaceID = connection.workspaceID,
+                        sources = items,
+                    ),
+                )
+                val bytes = payload.toByteArray(Charsets.UTF_8)
+                if (bytes.size > MAX_SOURCES_CACHE_BYTES) return@runCatching
+                synchronized(diskWriteLock) {
+                    file.parentFile?.mkdirs()
+                    val temp = File(file.parentFile, "${file.name}.tmp")
+                    temp.writeBytes(bytes)
+                    if (!temp.renameTo(file)) {
+                        file.writeBytes(bytes)
+                        temp.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_SOURCES_CACHE_BYTES = 16 * 1024 * 1024
+    }
 
     fun loadAll() {
         loadMemories()
@@ -326,12 +405,14 @@ class ContextStore(
     fun loadSources() {
         sourcesJob?.cancel()
         sourcesJob = scope.launch {
-            _state.update { it.copy(sourcesLoading = true, sourcesFailure = null) }
+            _state.update { it.copy(sourcesLoading = it.sources.isEmpty(), sourcesFailure = null) }
             try {
                 val items = fetchSources()
+                hasLiveSources = true
                 _state.update {
                     it.copy(sources = items, sourcesLoading = false, sourcesFailure = null)
                 }
+                persistSourcesDiskCache(items)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {

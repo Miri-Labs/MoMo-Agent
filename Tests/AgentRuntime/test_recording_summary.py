@@ -607,5 +607,145 @@ class RecordingSummaryTests(unittest.TestCase):
         ).fetchall()
         self.assertEqual([], bad_rows, "Stale skeleton cache must never enqueue mismatched revision/text rows")
 
+    def test_list_completed_summaries_paginates_losslessly_and_deduplicates_fingerprints(self):
+        lib = str(uuid.uuid4())
+        fp_zero = summary.content_fingerprint('最早的历史总结内容超过二十字用于测试零时间戳。')
+        fp_tie1 = summary.content_fingerprint('同时间戳第一条会议总结内容超过二十字用于测试。')
+        fp_tie2 = summary.content_fingerprint('同时间戳第二条会议总结内容超过二十字用于测试。')
+        fp_dup = summary.content_fingerprint('重复指纹会议总结内容超过二十字用于测试最新覆盖。')
+        fp_pending = summary.content_fingerprint('尚未完成的待处理录音总结内容超过二十字用于测试。')
+
+        ts_tie = 1_795_100_000.1234567
+        with self.store.write():
+            rows = [
+                (summary.summary_id(lib, digest('z')), fp_zero, 'done', '零时间戳总结', 0.0),
+                (summary.summary_id(lib, digest('d1')), fp_dup, 'done', '旧版重复总结', 1_795_099_000.5),
+                (summary.summary_id(lib, digest('t1')), fp_tie1, 'done', '同秒总结一', ts_tie),
+                (summary.summary_id(lib, digest('t2')), fp_tie2, 'done', '同秒总结二', ts_tie),
+                (summary.summary_id(lib, digest('d2')), fp_dup, 'done', '新版重复总结', 1_795_100_500.25),
+                (summary.summary_id(lib, digest('p1')), fp_pending, 'pending', None, None),
+            ]
+            for sid, fp, state, res, fin in rows:
+                self.store.db.execute(
+                    """INSERT INTO recording_summaries(id,fingerprint,input,state,parts,result,finished)
+                       VALUES(?,?,?,?,'[]',?,?)""",
+                    (sid, fp, canonical({'library_id': lib, 'window_id': '100-28800', 'revision': fp}), state, res, fin),
+                )
+
+        collected = {}
+        cursor = ""
+        pages = 0
+        while True:
+            page = summary.list_completed_summaries(self.store, after=cursor, limit=2)
+            pages += 1
+            for item in page['items']:
+                collected[item['fingerprint']] = item['text']
+            cursor = page['cursor'] or ""
+            if not page['has_more']:
+                break
+            self.assertLess(pages, 10)
+
+        self.assertGreaterEqual(pages, 3)
+        self.assertEqual(collected, {
+            fp_zero: '零时间戳总结',
+            fp_tie1: '同秒总结一',
+            fp_tie2: '同秒总结二',
+            fp_dup: '新版重复总结',
+        })
+        self.assertNotIn(fp_pending, collected)
+
+        tail = summary.list_completed_summaries(self.store, after=cursor, limit=10)
+        self.assertEqual(tail['items'], [])
+        self.assertFalse(tail['has_more'])
+        self.assertEqual(tail['cursor'], cursor)
+
+        for bad_cursor in ("not-a-cursor", "nan:1", "inf:1", "-inf:0", "1.0:-1", "1.0:abc"):
+            with self.assertRaises(ValueError):
+                summary.list_completed_summaries(self.store, after=bad_cursor, limit=10)
+
+    def test_explain_query_plan_uses_state_finished_index_for_completed_feed_and_watermark(self):
+        for sql, params in (
+            (
+                """EXPLAIN QUERY PLAN
+                   SELECT rowid, id, fingerprint, result, finished
+                   FROM recording_summaries
+                   WHERE state='done' AND finished IS NOT NULL
+                     AND (finished, rowid) > (?, ?)
+                     AND result IS NOT NULL AND result != ''
+                   ORDER BY finished ASC, rowid ASC LIMIT ?""",
+                (1_795_000_000.0, 5, 100),
+            ),
+            (
+                """EXPLAIN QUERY PLAN
+                   SELECT COUNT(*), COALESCE(MAX(finished), 0.0)
+                   FROM recording_summaries WHERE state='done'""",
+                (),
+            ),
+        ):
+            plan_rows = self.store.db.execute(sql, params).fetchall()
+            plan_text = ' | '.join(str(r[3]) for r in plan_rows)
+            self.assertIn('recording_summaries_state_finished', plan_text, f'Expected index scan, got: {plan_text}')
+            self.assertNotIn('TEMP B-TREE', plan_text, f'Unexpected sort temp B-tree: {plan_text}')
+
+    def test_http_completed_summaries_endpoint_and_status_watermark(self):
+        data_dir = self.directory / 'http-svc'
+        data_dir.mkdir()
+        (data_dir / 'api-key').write_text('test-pairing-key')
+        service = ContextService(
+            data_dir,
+            dict(
+                data_url='http://127.0.0.1:0',
+                base_url='http://127.0.0.1:1',
+                workspace_id=str(uuid.uuid4()),
+                assistant_id=str(uuid.uuid4()),
+            ),
+        )
+        thread = threading.Thread(target=service.server.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        port = service.server.server_address[1]
+
+        def get_json(path):
+            req = urllib.request.Request(
+                f'http://127.0.0.1:{port}{path}',
+                headers={'Authorization': 'Bearer test-pairing-key'},
+            )
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode('utf-8'))
+
+        try:
+            status_code, status_before = get_json('/v1/status')
+            self.assertEqual(status_code, 200)
+            self.assertEqual(status_before.get('summaries_watermark'), '0:0.0')
+
+            svc_store = ContextStore(data_dir / 'context')
+            try:
+                receipt = summary.enqueue(svc_store, self.body)
+                summary.advance(svc_store, summary.next_job(svc_store), self.native)
+                self.assertEqual(summary.read(svc_store, receipt['id'])['state'], 'done')
+            finally:
+                svc_store.close()
+
+            status_code, status_after = get_json('/v1/status')
+            self.assertEqual(status_code, 200)
+            self.assertTrue(status_after.get('summaries_watermark', '').startswith('1:'))
+            self.assertNotEqual(status_after['summaries_watermark'], status_before['summaries_watermark'])
+
+            feed_code, feed = get_json('/v1/summaries/completed?limit=50')
+            self.assertEqual(feed_code, 200)
+            self.assertFalse(feed['has_more'])
+            self.assertEqual(len(feed['items']), 1)
+            self.assertEqual(feed['items'][0]['fingerprint'], summary.content_fingerprint(self.body['text']))
+            self.assertEqual(feed['items'][0]['text'], '讨论了发布计划，决定周五交付。')
+            self.assertIsNotNone(feed['cursor'])
+
+            _, empty_feed = get_json(f"/v1/summaries/completed?after={urllib.parse.quote(feed['cursor'])}&limit=50")
+            self.assertEqual(empty_feed['items'], [])
+            self.assertFalse(empty_feed['has_more'])
+        finally:
+            service.server.shutdown()
+            service.server.server_close()
+            thread.join()
+
 
 if __name__ == '__main__': unittest.main()

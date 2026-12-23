@@ -23,6 +23,10 @@ final class PhoneRemoteAgent {
         context?.recordingSummaries?.cachedSummaries(for: revisions) ?? [:]
     }
 
+    func cachedRecordingSummariesByFingerprint(_ fingerprints: [String]) -> [String: String] {
+        context?.recordingSummaries?.cachedSummaries(forFingerprints: fingerprints) ?? [:]
+    }
+
     func summarizeRecordings(_ windows: [TimelineWindow]) async throws -> [String: String] {
         guard let summaries = context?.recordingSummaries else { return [:] }
         return try await summaries.summaries(for: windows)
@@ -1020,6 +1024,7 @@ final class PhoneRemoteAgent {
             var details = connectionManager.traceIDs
             details["route"] = promoted.primaryRoute.kind.displayName
             tailnet.diagnostics.recordLink("recovery", reason, details: details)
+            context?.recordingSummaries?.resetCompletedFeedAvailability()
             onSummariesChanged?()
             return true
         } catch {
@@ -1057,6 +1062,9 @@ final class PhoneRemoteAgent {
             break
         case .summaries:
             context?.recordingSummaries?.requestRefresh()
+            Task { [weak sync = context] in
+                await sync?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 0)
+            }
             onRemoteSummariesInvalidated?()
         case .today:
             Task { [weak self] in await self?.interestReading.refresh(minimumInterval: 0) }
@@ -1125,6 +1133,10 @@ final class PhoneRemoteAgent {
             contextDelivery.request()
         }
         refreshAncillaryConnectedContent()
+        context?.recordingSummaries?.resetCompletedFeedAvailability()
+        Task { [weak sync = context] in
+            await sync?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 30)
+        }
         onRemoteSummariesInvalidated?()
         scheduleDeferredAncillarySync()
         // Pre-warm the compact voiceprint roster silently in the background so opening the
@@ -1268,6 +1280,10 @@ final class PhoneRemoteAgent {
            let health,
            health.shouldRefreshOpportunistically(minimumInterval: 15 * 60) {
             await health.refresh(skipIfUnchanged: true)
+        }
+        guard !Task.isCancelled, store?.canContactServer != false else { return }
+        if hasBackgroundBudget(minimumSeconds: 4), let summaries = context?.recordingSummaries {
+            await summaries.syncCompletedSummaries(minimumInterval: 60, quickBackground: true)
         }
         guard !Task.isCancelled, store?.canContactServer != false else { return }
         if hasBackgroundBudget(minimumSeconds: 8), let sources {

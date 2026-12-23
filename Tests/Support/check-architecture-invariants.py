@@ -3776,6 +3776,86 @@ def _find_recording_summary_identity_violations(
     return violations
 
 
+def _find_mobile_summary_cache_sync_violations(
+    recording_summary_src: str,
+    context_server_src: str,
+    access_server_src: str,
+    rtc_transport_src: str,
+    tailnet_diag_src: str,
+    summary_client_src: str,
+    phone_summaries_src: str,
+    timeline_model_src: str,
+    phone_remote_src: str,
+    android_context_store_src: str,
+    android_view_model_src: str,
+) -> list[str]:
+    """Ensure mobile recording summary caching & proactive incremental sync stay intact across
+    Mac Python, iPhone Swift, and Android Kotlin."""
+    violations: list[str] = []
+    try:
+        rs_tree = ast.parse(recording_summary_src, filename="recording_summary.py")
+    except SyntaxError as exc:
+        return [f"recording_summary.py syntax error: {exc}"]
+
+    rs_fns = {n.name: n for n in rs_tree.body if isinstance(n, ast.FunctionDef)}
+    ensure_src = ast.get_source_segment(recording_summary_src, rs_fns["ensure_schema"]) if "ensure_schema" in rs_fns else ""
+    if "recording_summaries_state_finished" not in (ensure_src or ""):
+        violations.append("recording_summary.py:ensure_schema: must create `recording_summaries_state_finished` index")
+
+    feed_node = rs_fns.get("list_completed_summaries")
+    feed_src = ast.get_source_segment(recording_summary_src, feed_node) if feed_node is not None else ""
+    if feed_node is None or "(finished, rowid) > (?, ?)" not in (feed_src or "") or "math.isfinite(cursor_ts)" not in (feed_src or ""):
+        violations.append("recording_summary.py:list_completed_summaries: must paginate by `(finished, rowid) > (?, ?)` and validate `math.isfinite(cursor_ts)`")
+
+    if "completed_summaries_watermark" not in rs_fns:
+        violations.append("recording_summary.py: must define `completed_summaries_watermark`")
+
+    if '"/v1/summaries/completed"' not in context_server_src or '"summaries_watermark"' not in context_server_src:
+        violations.append("context_server.py: must serve `/v1/summaries/completed` and expose `summaries_watermark` in `/v1/status`")
+
+    if access_server_src.count("'/context/v1/summaries/completed'") < 2:
+        violations.append("access_server.py: must allowlist `'/context/v1/summaries/completed'` in both gzip and phone-link.log routes")
+
+    if "'/v1/summaries/completed'" not in rtc_transport_src:
+        violations.append("rtc_transport.py: must allowlist `'/v1/summaries/completed'` for WebRTC transport")
+
+    if '"/context/v1/summaries/completed"' not in tailnet_diag_src:
+        violations.append("TailnetDiagnostics.swift: must allowlist `/context/v1/summaries/completed` route observability")
+
+    if "completedRecordingSummariesFeed(" not in summary_client_src or '"X-MoMo-Prefetch"' not in summary_client_src:
+        violations.append("RecordingSummaryClient.swift: must implement `completedRecordingSummariesFeed` with `X-MoMo-Prefetch` lane header")
+
+    if (
+        "byFingerprint" not in phone_summaries_src
+        or "completedCursor" not in phone_summaries_src
+        or "func cachedSummaries(forFingerprints" not in phone_summaries_src
+        or "func syncCompletedSummaries(" not in phone_summaries_src
+        or "completedSyncTask" not in phone_summaries_src
+    ):
+        violations.append("PhoneRecordingSummaries.swift: must maintain fingerprint-indexed disk cache and single-flight `syncCompletedSummaries`")
+
+    if (
+        "cachedSummariesByFingerprint" not in timeline_model_src
+        or "let summaries: [String: String]?" not in timeline_model_src
+        or "prefetchSummaries(" not in timeline_model_src
+    ):
+        violations.append("TimelineModel.swift: must support fingerprint lookup, persist summaries in `timeline-cache-v1.json`, and prefetch adjacent days")
+
+    if phone_remote_src.count("syncCompletedSummaries(") < 3:
+        violations.append("PhoneRemoteAgent.swift: must proactively trigger `syncCompletedSummaries` across connect, SSE `.summaries`, and background delivery")
+
+    if (
+        '"sources-cache-v1.json"' not in android_context_store_src
+        or "decoded.workspaceID != connection.workspaceID" not in android_context_store_src
+    ):
+        violations.append("Android ContextStore.kt: must persist workspace-scoped `sources-cache-v1.json` for offline transcripts & summaries")
+
+    if '"summaries"' not in android_view_model_src:
+        violations.append("Android AppViewModel.kt: must refresh sources on `summaries` SSE invalidation")
+
+    return violations
+
+
 _MESSAGES_PAYLOAD_UPDATE_RE = re.compile(
     r"\bUPDATE\s+messages\s+SET\b[^;]*\b(attachments_json|content|confirmation_json)\b",
     re.IGNORECASE | re.DOTALL,
@@ -6403,6 +6483,26 @@ def main() -> int:
         agent_attachment_swift, attachment_presentation_swift
     ):
         FAILURES.append(f"Attachment preview hygiene: {violation}")
+
+    # 63. Mobile recording summary offline disk caching & proactive incremental sync across Mac/iPhone/Android
+    summary_client_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RecordingSummaryClient.swift")
+    timeline_model_swift = read("Apps/iPhoneApp/Features/Library/TimelineModel.swift")
+    android_ctx_store_kt = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ContextStore.kt")
+    android_vm_kt = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/AppViewModel.kt")
+    for violation in _find_mobile_summary_cache_sync_violations(
+        rec_summary_py,
+        ctx,
+        access,
+        rtc_transport_py,
+        diag,
+        summary_client_swift,
+        rec_summaries,
+        timeline_model_swift,
+        phone_remote,
+        android_ctx_store_kt,
+        android_vm_kt,
+    ):
+        FAILURES.append(f"Mobile recording summary cache & sync: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

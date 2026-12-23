@@ -24,6 +24,10 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private var hydrationError: Error?
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var inFlight: Task<Void, Never>?
+    @ObservationIgnored private var completedSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var completedSyncFollowUp: (quickBackground: Bool, remoteWatermark: String?)?
+    @ObservationIgnored private var lastCompletedSyncAt: Date?
+    @ObservationIgnored private var completedFeedUnsupported = false
     @ObservationIgnored private var active = false
     @ObservationIgnored private var lastValidatedToken: ArchiveStore.TimelineRevisionToken?
     @ObservationIgnored private var lastValidatedRevisions: Set<String> = []
@@ -31,6 +35,13 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private var pollAfter: [String: Date] = [:]
     @ObservationIgnored private var lastHoldRead: [String: Date] = [:]
     nonisolated private static let terminalStates: Set<String> = ["done", "needs_review", "superseded"]
+
+    var lastSyncedWatermark: String? { saved.completedWatermark }
+    var hasCompletedCursor: Bool { saved.completedCursor != nil }
+
+    func resetCompletedFeedAvailability() {
+        completedFeedUnsupported = false
+    }
 
     nonisolated private static func isTerminal(_ state: String?) -> Bool {
         guard let state else { return false }
@@ -77,10 +88,44 @@ final class PhoneRecordingSummaries {
             self.strippedLegacyWindow = terminal && decodedWindow != nil
         }
     }
+    private struct CachedFingerprintSummary: Codable, Sendable, Equatable {
+        let id: String
+        let text: String
+        let finished: TimeInterval?
+
+        init(id: String, text: String, finished: TimeInterval? = nil) {
+            self.id = id
+            self.text = text
+            self.finished = finished
+        }
+    }
+
     private struct State: Codable, Sendable {
         let libraryID: UUID
         let connection: AgentConnection
         var items: [String: Item] = [:]
+        var byFingerprint: [String: CachedFingerprintSummary] = [:]
+        var completedCursor: String? = nil
+        var completedWatermark: String? = nil
+
+        init(libraryID: UUID, connection: AgentConnection) {
+            self.libraryID = libraryID
+            self.connection = connection
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case libraryID, connection, items, byFingerprint, completedCursor, completedWatermark
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            libraryID = try container.decode(UUID.self, forKey: .libraryID)
+            connection = try container.decode(AgentConnection.self, forKey: .connection)
+            items = try container.decodeIfPresent([String: Item].self, forKey: .items) ?? [:]
+            byFingerprint = try container.decodeIfPresent([String: CachedFingerprintSummary].self, forKey: .byFingerprint) ?? [:]
+            completedCursor = try container.decodeIfPresent(String.self, forKey: .completedCursor)
+            completedWatermark = try container.decodeIfPresent(String.self, forKey: .completedWatermark)
+        }
     }
     private actor SummaryDiskWriter {
         func write(_ state: State, to url: URL) throws {
@@ -145,6 +190,15 @@ final class PhoneRecordingSummaries {
                 for (revision, item) in self.saved.items {
                     merged.items[revision] = item
                 }
+                for (fingerprint, entry) in self.saved.byFingerprint {
+                    merged.byFingerprint[fingerprint] = entry
+                }
+                if let cursor = self.saved.completedCursor {
+                    merged.completedCursor = cursor
+                }
+                if let watermark = self.saved.completedWatermark {
+                    merged.completedWatermark = watermark
+                }
                 self.saved = merged
                 self.hydrated = true
                 self.hydrationError = nil
@@ -207,23 +261,57 @@ final class PhoneRecordingSummaries {
         return result
     }
 
-    func loadCompletedSummaries(for windows: [TimelineWindow]) async throws {
+    func cachedSummaries(forFingerprints fingerprints: [String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for fingerprint in fingerprints where !fingerprint.isEmpty {
+            if let entry = saved.byFingerprint[fingerprint], !entry.text.isEmpty {
+                result[fingerprint] = entry.text
+            }
+        }
+        return result
+    }
+
+    func loadCompletedSummaries(for windows: [TimelineWindow], prefetch: Bool = false) async throws {
         try await ensureHydrated()
-        let completed = Set(saved.items.compactMap { $0.value.receipt?.state == "done" ? $0.key : nil })
-        let missing = await Task.detached(priority: .utility) {
+        let completedRevisions = Set(saved.items.compactMap {
+            $0.value.receipt?.state == "done" && ($0.value.receipt?.text?.isEmpty == false) ? $0.key : nil
+        })
+        let candidates = await Task.detached(priority: .utility) {
             windows.compactMap { window -> (TimelineWindow, String, String)? in
                 guard window.canSummarize else { return nil }
                 let revision = window.summaryRevision
-                guard !completed.contains(revision) else { return nil }
+                guard !completedRevisions.contains(revision) else { return nil }
                 return (window, revision, TranscriptText.canonicalContentFingerprint(for: window.text))
             }
         }.value
+        guard !candidates.isEmpty else { return }
+
+        var missing: [(TimelineWindow, String, String)] = []
+        var promotedAny = false
+        var promotedState = saved
+        for (window, revision, fingerprint) in candidates {
+            if let cached = promotedState.byFingerprint[fingerprint], !cached.text.isEmpty {
+                let receipt = RemoteSummaryReceipt(id: cached.id, revision: revision, text: cached.text)
+                promotedState.items[revision] = Item(window: window, receipt: receipt)
+                promotedAny = true
+            } else {
+                missing.append((window, revision, fingerprint))
+            }
+        }
+        if promotedAny {
+            try await commitAsync(promotedState)
+            onChanged?()
+        }
         guard !missing.isEmpty else { return }
         for start in stride(from: 0, to: missing.count, by: 256) {
             try Task.checkCancellation()
             let batch = missing[start..<min(start + 256, missing.count)]
             let revisions = Dictionary(batch.map { ($0.1, $0.2) }, uniquingKeysWith: { first, _ in first })
-            let results = try await client.completedRecordingSummaries(libraryID: saved.libraryID, revisions: revisions)
+            let results = try await client.completedRecordingSummaries(
+                libraryID: saved.libraryID,
+                revisions: revisions,
+                prefetch: prefetch
+            )
             try Task.checkCancellation()
             guard !results.isEmpty else { continue }
             var updated = saved
@@ -232,10 +320,176 @@ final class PhoneRecordingSummaries {
                 guard let match = results[fingerprint], !match.text.isEmpty else { continue }
                 let receipt = RemoteSummaryReceipt(id: match.id, revision: revision, text: match.text)
                 updated.items[revision] = Item(window: window, receipt: receipt)
+                updated.byFingerprint[fingerprint] = CachedFingerprintSummary(id: match.id, text: match.text)
                 matchedAny = true
             }
             guard matchedAny else { continue }
             try await commitAsync(updated)
+            onChanged?()
+        }
+    }
+
+    /// Incrementally pulls completed summaries from Mac (`GET /v1/summaries/completed`) into local
+    /// fingerprint-indexed storage so historical days, adjacent swipes, and offline reading render immediately.
+    func syncCompletedSummaries(
+        minimumInterval: TimeInterval = 30,
+        quickBackground: Bool = false,
+        remoteWatermark: String? = nil
+    ) async {
+        guard !completedFeedUnsupported else { return }
+        if let existing = completedSyncTask {
+            if minimumInterval == 0 || remoteWatermark != nil {
+                completedSyncFollowUp = (quickBackground: quickBackground, remoteWatermark: remoteWatermark)
+            }
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.completedSyncTask = nil }
+            var currentMinInterval = minimumInterval
+            var currentQuick = quickBackground
+            var currentWatermark = remoteWatermark
+            while !Task.isCancelled {
+                await self.performCompletedSummariesSync(
+                    minimumInterval: currentMinInterval,
+                    quickBackground: currentQuick,
+                    remoteWatermark: currentWatermark
+                )
+                guard let next = self.completedSyncFollowUp, !Task.isCancelled, !self.completedFeedUnsupported else {
+                    break
+                }
+                self.completedSyncFollowUp = nil
+                currentMinInterval = 0
+                currentQuick = next.quickBackground
+                currentWatermark = next.remoteWatermark
+            }
+        }
+        completedSyncTask = task
+        await task.value
+    }
+
+    private func performCompletedSummariesSync(
+        minimumInterval: TimeInterval,
+        quickBackground: Bool,
+        remoteWatermark: String?
+    ) async {
+        guard !completedFeedUnsupported else { return }
+        do {
+            try await ensureHydrated()
+        } catch {
+            return
+        }
+        if let wm = remoteWatermark, !wm.isEmpty,
+           saved.completedWatermark == wm,
+           saved.completedCursor != nil {
+            return
+        }
+        if minimumInterval > 0, remoteWatermark == nil,
+           let last = lastCompletedSyncAt,
+           Date().timeIntervalSince(last) < minimumInterval {
+            return
+        }
+
+        let pageLimit = client.supportsLargePayloads ? 120 : 60
+        let maxPages = quickBackground ? 2 : 16
+        let timeout: TimeInterval = quickBackground ? 8 : 15
+        var cursor = saved.completedCursor
+        var fetchedItems: [CompletedRecordingSummaryFeedItem] = []
+        var sawMore = false
+        var fetchedAnyPage = false
+
+        do {
+            for _ in 0..<maxPages {
+                try Task.checkCancellation()
+                let page = try await client.completedRecordingSummariesFeed(
+                    after: cursor,
+                    limit: pageLimit,
+                    prefetch: true,
+                    timeout: timeout
+                )
+                try Task.checkCancellation()
+                fetchedAnyPage = true
+                if !page.items.isEmpty {
+                    fetchedItems.append(contentsOf: page.items)
+                }
+                let nextCursor = page.cursor
+                let cursorAdvanced = nextCursor != nil && nextCursor != cursor
+                if let nextCursor {
+                    cursor = nextCursor
+                }
+                sawMore = page.hasMore
+                if !page.hasMore || !cursorAdvanced {
+                    break
+                }
+            }
+        } catch {
+            if Task.isCancelled && AgentTransportFailure.isCancelled(error) { return }
+            if case AgentClientError.http(401, _, _, _) = error {
+                background()
+                onAuthenticationRequired?(error)
+            } else if case AgentClientError.http(404, _, _, _) = error {
+                completedFeedUnsupported = true
+            } else {
+                onLinkFailure?(error)
+            }
+            return
+        }
+
+        guard fetchedAnyPage else { return }
+        var updated = saved
+        var dirty = false
+        var changedSummaryContent = false
+        var newlyCompletedFingerprints: [String: CachedFingerprintSummary] = [:]
+
+        for item in fetchedItems where !item.fingerprint.isEmpty && !item.text.isEmpty {
+            let entry = CachedFingerprintSummary(id: item.id, text: item.text, finished: item.finished)
+            if updated.byFingerprint[item.fingerprint] != entry {
+                if updated.byFingerprint[item.fingerprint]?.text != entry.text {
+                    changedSummaryContent = true
+                }
+                updated.byFingerprint[item.fingerprint] = entry
+                newlyCompletedFingerprints[item.fingerprint] = entry
+                dirty = true
+            }
+        }
+
+        if !newlyCompletedFingerprints.isEmpty {
+            let pendingEntries: [(revision: String, text: String)] = updated.items.compactMap { revision, item in
+                guard !Self.isTerminal(item.receipt?.state), let window = item.window else { return nil }
+                return (revision, window.text)
+            }
+            if !pendingEntries.isEmpty {
+                let pendingFingerprints = await Task.detached(priority: .utility) {
+                    pendingEntries.map { ($0.revision, TranscriptText.canonicalContentFingerprint(for: $0.text)) }
+                }.value
+                for (revision, fp) in pendingFingerprints {
+                    guard let entry = newlyCompletedFingerprints[fp], var item = updated.items[revision] else { continue }
+                    item.receipt = RemoteSummaryReceipt(id: entry.id, revision: revision, text: entry.text)
+                    item.window = nil
+                    updated.items[revision] = item
+                    dirty = true
+                    changedSummaryContent = true
+                }
+            }
+        }
+
+        if updated.completedCursor != cursor {
+            updated.completedCursor = cursor
+            dirty = true
+        }
+        if !sawMore, let wm = remoteWatermark, !wm.isEmpty, updated.completedWatermark != wm {
+            updated.completedWatermark = wm
+            dirty = true
+        }
+
+        if !sawMore {
+            lastCompletedSyncAt = Date()
+        }
+        if dirty {
+            try? await commitAsync(updated)
+        }
+        if changedSummaryContent {
             onChanged?()
         }
     }
@@ -245,15 +499,25 @@ final class PhoneRecordingSummaries {
         let eligible = windows.filter(\.canSummarize)
         guard !eligible.isEmpty else { return [:] }
         let valid = try await archive.validTimelineSummaryRevisions(eligible)
-        let revisionsByWindow: [(window: TimelineWindow, revision: String)] = await Task.detached(priority: .utility) {
-            eligible.map { ($0, $0.summaryRevision) }
+        let revisionsByWindow: [(window: TimelineWindow, revision: String, fingerprint: String)] = await Task.detached(priority: .utility) {
+            eligible.map { ($0, $0.summaryRevision, TranscriptText.canonicalContentFingerprint(for: $0.text)) }
         }.value
         var updated = saved
         var changed = false
-        for (window, revision) in revisionsByWindow where valid.contains(revision) {
-            if updated.items[revision] == nil {
-                // Coalesce superseded windows before admission; already accepted jobs stay on Mac.
-                updated.items = updated.items.filter { $0.value.windowID != window.id }
+        var promotedFromFingerprintCache = false
+        for (window, revision, fingerprint) in revisionsByWindow where valid.contains(revision) {
+            if updated.items[revision]?.receipt?.state == "done",
+               updated.items[revision]?.receipt?.text?.isEmpty == false {
+                continue
+            }
+            if let cached = updated.byFingerprint[fingerprint], !cached.text.isEmpty {
+                let receipt = RemoteSummaryReceipt(id: cached.id, revision: revision, text: cached.text)
+                updated.items[revision] = Item(window: window, receipt: receipt)
+                changed = true
+                promotedFromFingerprintCache = true
+            } else if updated.items[revision] == nil {
+                // Coalesce only non-terminal superseded windows before admission; keep finished receipts intact.
+                updated.items = updated.items.filter { $0.value.windowID != window.id || Self.isTerminal($0.value.receipt?.state) }
                 updated.items[revision] = Item(window: window)
                 changed = true
             } else if updated.items[revision]?.userRequested == false, updated.items[revision]?.receipt?.state != "done" {
@@ -266,12 +530,22 @@ final class PhoneRecordingSummaries {
             idlePollStreak = 0
             lastValidatedToken = nil
             try await commitAsync(updated)
+            if promotedFromFingerprintCache {
+                onChanged?()
+            }
         }
-        if active { refresh() }
-        return saved.items.reduce(into: [:]) { result, entry in
-            if valid.contains(entry.key), let receipt = entry.value.receipt,
-               receipt.state == "done", let text = receipt.text, !text.isEmpty { result[entry.key] = text }
+        if active, hasActiveItems { refresh() }
+        var resolved: [String: String] = [:]
+        for (_, revision, fingerprint) in revisionsByWindow where valid.contains(revision) {
+            if let receipt = saved.items[revision]?.receipt,
+               receipt.state == "done",
+               let text = receipt.text, !text.isEmpty {
+                resolved[revision] = text
+            } else if let cached = saved.byFingerprint[fingerprint], !cached.text.isEmpty {
+                resolved[revision] = cached.text
+            }
         }
+        return resolved
     }
 
     func foreground() {
@@ -292,9 +566,16 @@ final class PhoneRecordingSummaries {
             }
         }
     }
+    func cancelCompletedSync() {
+        completedSyncFollowUp = nil
+        completedSyncTask?.cancel()
+        completedSyncTask = nil
+    }
+
     func background() {
         active = false; polling?.cancel(); polling = nil
         inFlight?.cancel() // Detaches only. Never cancels a Mac run.
+        cancelCompletedSync()
         idlePollStreak = 0
     }
     func requestRefresh() {
@@ -401,6 +682,16 @@ final class PhoneRecordingSummaries {
                     guard saved.items[revision] != nil else { continue }
                 }
                 if saved.items[revision]?.receipt != receipt {
+                    if receipt.state == "done", let text = receipt.text, !text.isEmpty {
+                        let fp = await Task.detached(priority: .utility) {
+                            TranscriptText.canonicalContentFingerprint(for: window.text)
+                        }.value
+                        saved.byFingerprint[fp] = CachedFingerprintSummary(
+                            id: receipt.id,
+                            text: text,
+                            finished: Date().timeIntervalSince1970
+                        )
+                    }
                     saved.items[revision]?.receipt = receipt
                     if Self.isTerminal(receipt.state) {
                         saved.items[revision]?.window = nil

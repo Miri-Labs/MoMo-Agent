@@ -23,6 +23,31 @@ public struct CompletedRecordingSummary: Decodable, Sendable {
     public let text: String
 }
 
+public struct CompletedRecordingSummaryFeedItem: Codable, Sendable, Equatable {
+    public let id: String
+    public let fingerprint: String
+    public let text: String
+    public let finished: TimeInterval?
+
+    public init(id: String, fingerprint: String, text: String, finished: TimeInterval? = nil) {
+        self.id = id
+        self.fingerprint = fingerprint
+        self.text = text
+        self.finished = finished
+    }
+}
+
+public struct CompletedRecordingSummariesPage: Decodable, Sendable, Equatable {
+    public let items: [CompletedRecordingSummaryFeedItem]
+    public let cursor: String?
+    public let hasMore: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case items, cursor
+        case hasMore = "has_more"
+    }
+}
+
 extension AgentClient {
     /// Queue on the paired Mac. A repeated source revision returns the same durable job.
     public func summarizeRecording(libraryID: UUID, windowID: String, revision: String, text: String, userRequested: Bool = true) async throws -> RemoteSummaryReceipt {
@@ -31,11 +56,44 @@ extension AgentClient {
         return try JSONDecoder().decode(RemoteSummaryReceipt.self, from: await request(path: ["v1", "summaries"], method: "POST", body: body))
     }
 
-    public func completedRecordingSummaries(libraryID: UUID, revisions: [String: String]) async throws -> [String: CompletedRecordingSummary] {
+    public func completedRecordingSummaries(
+        libraryID: UUID,
+        revisions: [String: String],
+        prefetch: Bool = false
+    ) async throws -> [String: CompletedRecordingSummary] {
         struct Input: Encodable { let library_id: String; let revisions: [String: String] }
         let body = try JSONEncoder().encode(Input(library_id: libraryID.uuidString.lowercased(), revisions: revisions))
-        let data = try await request(path: ["v1", "summaries", "lookup"], method: "POST", body: body, operationID: UUID(), timeout: 15)
+        let extraHeaders = prefetch ? ["X-MoMo-Prefetch": "1"] : [:]
+        let data = try await request(
+            path: ["v1", "summaries", "lookup"],
+            method: "POST",
+            body: body,
+            operationID: UUID(),
+            timeout: 15,
+            extraHeaders: extraHeaders
+        )
         return try JSONDecoder().decode([String: CompletedRecordingSummary].self, from: data)
+    }
+
+    /// Incremental cursor-paginated feed of completed recording summaries indexed by canonical fingerprint.
+    public func completedRecordingSummariesFeed(
+        after cursor: String? = nil,
+        limit: Int = 100,
+        prefetch: Bool = true,
+        timeout: TimeInterval = 15
+    ) async throws -> CompletedRecordingSummariesPage {
+        var query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 200)))]
+        if let cursor, !cursor.isEmpty {
+            query.append(URLQueryItem(name: "after", value: cursor))
+        }
+        let extraHeaders = prefetch ? ["X-MoMo-Prefetch": "1"] : [:]
+        let data = try await request(
+            path: ["v1", "summaries", "completed"],
+            query: query,
+            timeout: timeout,
+            extraHeaders: extraHeaders
+        )
+        return try JSONDecoder().decode(CompletedRecordingSummariesPage.self, from: data)
     }
 
     public func recordingSummary(id: String) async throws -> RemoteSummaryReceipt {

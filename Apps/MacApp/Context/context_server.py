@@ -586,6 +586,9 @@ class ContextService:
                         result = item
                     elif url.path == "/v1/summaries":
                         result = recording_summary.read(store, query['id'][0], hold=service.background_provider_hold())
+                    elif url.path == "/v1/summaries/completed":
+                        raw_limit = int(query.get("limit", ["100"])[0])
+                        result = recording_summary.list_completed_summaries(store, after=after, limit=raw_limit)
                     elif url.path == "/v1/device-telemetry":
                         result = read_device_telemetry(store, after, limit=min(limit, 50))
                     elif url.path == "/v1/situation":
@@ -654,6 +657,7 @@ class ContextService:
                                   "memories_watermark": service.memory.stat_watermark(),
                                   "memory_graph_watermark": peek_memory_graph_watermark(service.data),
                                   "sources_watermark": store.sources_watermark(),
+                                  "summaries_watermark": recording_summary.completed_summaries_watermark(store),
                                   "memory_writer": "SuperAgent",
                                   "memory_pending": store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='running' OR (state='pending' AND ?)", (not blocked,)).fetchone()[0],
                                   "memory_needs_review": store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='needs_review'").fetchone()[0]}

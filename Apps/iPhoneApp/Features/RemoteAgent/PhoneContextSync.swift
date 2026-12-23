@@ -531,6 +531,7 @@ final class PhoneContextSync {
     }
     func cancelSynchronization() {
         sourceGeneration = UUID(); inFlight?.cancel(); inFlight = nil; isUploadingSources = false
+        recordingSummaries?.cancelCompletedSync()
     }
 
     private func cancelMemoryRefresh() {
@@ -670,6 +671,18 @@ final class PhoneContextSync {
                     guard self.reviewGeneration == owner, !self.authenticationRequired else { return }
                     if self.memoryGraph?.watermark != remoteWM || (self.memoryGraph?.version ?? 0) < 2 {
                         await self.refreshMemoryGraph(force: false)
+                    }
+                }
+            }
+            if let remoteSummaryWM = status.summariesWatermark?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !remoteSummaryWM.isEmpty,
+               let summaries = recordingSummaries {
+                Task { @MainActor [weak self, weak summaries] in
+                    guard let self, let summaries, self.reviewGeneration == owner, !self.authenticationRequired else { return }
+                    try? await summaries.ensureHydrated()
+                    guard self.reviewGeneration == owner, !self.authenticationRequired else { return }
+                    if summaries.lastSyncedWatermark != remoteSummaryWM || !summaries.hasCompletedCursor {
+                        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: remoteSummaryWM)
                     }
                 }
             }
