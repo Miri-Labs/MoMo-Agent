@@ -634,28 +634,33 @@ final class NativeBubbleCell: UICollectionViewCell {
         func w(_ a: NSAttributedString) -> CGFloat { min(220, max(56, ceil(a.boundingRect(with: CGSize(width: 220, height: CGFloat.greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).width) + 4)) }
         for (c, h) in headers.enumerated() where c < cols { widths[c] = max(widths[c], w(h)) }
         for r in rows { for (c, cell) in r.enumerated() where c < cols { widths[c] = max(widths[c], w(cell)) } }
-        func addRow(_ cells: [NSAttributedString], div: UIColor?, h: CGFloat) {
-            let row = UIView()
-            let rs = UIStackView(arrangedSubviews: (0..<cols).map { c in
-                let l = UILabel(); l.numberOfLines = 0; l.attributedText = c < cells.count ? cells[c] : NSAttributedString()
-                l.widthAnchor.constraint(equalToConstant: widths[c]).isActive = true; return l
-            })
-            rs.axis = .horizontal; rs.spacing = 12; rs.alignment = .top
-            row.addPinned(rs, insets: UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0))
-            if let div {
-                let d = UIView(); d.backgroundColor = div; d.translatesAutoresizingMaskIntoConstraints = false; row.addSubview(d)
-                NSLayoutConstraint.activate([d.leadingAnchor.constraint(equalTo: row.leadingAnchor), d.trailingAnchor.constraint(equalTo: row.trailingAnchor), d.bottomAnchor.constraint(equalTo: row.bottomAnchor), d.heightAnchor.constraint(equalToConstant: h)])
-            }
-            grid.addArrangedSubview(row)
-        }
-        if !headers.isEmpty { addRow(headers, div: NativeChatColors.lineStrong, h: 1) }
-        for (i, r) in rows.enumerated() { addRow(r, div: i == rows.count - 1 ? nil : NativeChatColors.line, h: 0.5) }
+        if !headers.isEmpty { grid.addArrangedSubview(makeTableRow(headers, widths: widths, divider: NativeChatColors.lineStrong, dividerHeight: 1)) }
+        for (i, r) in rows.enumerated() { grid.addArrangedSubview(makeTableRow(r, widths: widths, divider: i == rows.count - 1 ? nil : NativeChatColors.line, dividerHeight: 0.5)) }
         NSLayoutConstraint.activate([
             sc.heightAnchor.constraint(equalTo: grid.heightAnchor),
             grid.topAnchor.constraint(equalTo: sc.contentLayoutGuide.topAnchor), grid.bottomAnchor.constraint(equalTo: sc.contentLayoutGuide.bottomAnchor),
             grid.leadingAnchor.constraint(equalTo: sc.contentLayoutGuide.leadingAnchor), grid.trailingAnchor.constraint(equalTo: sc.contentLayoutGuide.trailingAnchor)
         ])
         return sc
+    }
+
+    private func makeTableRow(_ cells: [NSAttributedString], widths: [CGFloat], divider: UIColor?, dividerHeight: CGFloat) -> UIView {
+        let row = UIView()
+        var labels: [UIView] = []
+        labels.reserveCapacity(widths.count)
+        for (c, width) in widths.enumerated() {
+            let l = UILabel(); l.numberOfLines = 0; l.attributedText = c < cells.count ? cells[c] : NSAttributedString()
+            l.widthAnchor.constraint(equalToConstant: width).isActive = true
+            labels.append(l)
+        }
+        let rs = UIStackView(arrangedSubviews: labels)
+        rs.axis = .horizontal; rs.spacing = 12; rs.alignment = .top
+        row.addPinned(rs, insets: UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0))
+        if let divider {
+            let d = UIView(); d.backgroundColor = divider; d.translatesAutoresizingMaskIntoConstraints = false; row.addSubview(d)
+            NSLayoutConstraint.activate([d.leadingAnchor.constraint(equalTo: row.leadingAnchor), d.trailingAnchor.constraint(equalTo: row.trailingAnchor), d.bottomAnchor.constraint(equalTo: row.bottomAnchor), d.heightAnchor.constraint(equalToConstant: dividerHeight)])
+        }
+        return row
     }
 
     private func makeMathScroll(_ text: String, scale: CGFloat) -> UIView {
