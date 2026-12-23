@@ -59,18 +59,19 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     public let preview: Data?
     public let recording: RecordingReference?
     public let assetSHA256: String?
+    public let presentation: String?
 
     public init(id: UUID = UUID(), name: String, kind: Kind, mediaType: String, byteCount: Int,
                 data: Data? = nil, text: String? = nil, preview: Data? = nil, recording: RecordingReference? = nil,
-                assetSHA256: String? = nil) {
+                assetSHA256: String? = nil, presentation: String? = nil) {
         self.id = id; self.name = name; self.kind = kind; self.mediaType = mediaType
         self.byteCount = byteCount; self.data = data; self.text = text; self.preview = preview
-        self.recording = recording; self.assetSHA256 = assetSHA256
+        self.recording = recording; self.assetSHA256 = assetSHA256; self.presentation = presentation
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, mediaType, media_type, byteCount, byte_count, data, text, preview, recording
-        case assetSHA256, asset_sha256
+        case assetSHA256, asset_sha256, presentation
     }
 
     public init(from decoder: Decoder) throws {
@@ -97,6 +98,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         } else {
             assetSHA256 = try container.decodeIfPresent(String.self, forKey: .asset_sha256)
         }
+        presentation = try container.decodeIfPresent(String.self, forKey: .presentation)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -111,6 +113,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(preview, forKey: .preview)
         try container.encodeIfPresent(recording, forKey: .recording)
         try container.encodeIfPresent(assetSHA256, forKey: .assetSHA256)
+        try container.encodeIfPresent(presentation, forKey: .presentation)
     }
 
     public static func validate(_ attachments: [Self]) throws {
@@ -168,7 +171,8 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
 
     public func withUploadedAsset(sha256: String) -> Self {
         Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
-             data: nil, text: text, preview: preview, recording: recording, assetSHA256: sha256)
+             data: nil, text: text, preview: preview, recording: recording, assetSHA256: sha256,
+             presentation: presentation)
     }
 
     public var needsRemotePayload: Bool {
@@ -185,10 +189,12 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     public func withResolvedPayload(_ rawData: Data) -> Self {
         if isTextDocumentMediaType, let decoded = String(data: rawData, encoding: .utf8) {
             return Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
-                        data: nil, text: decoded, preview: preview, recording: recording, assetSHA256: assetSHA256)
+                        data: nil, text: decoded, preview: preview, recording: recording, assetSHA256: assetSHA256,
+                        presentation: presentation)
         }
         return Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
-                    data: rawData, text: text, preview: preview, recording: recording, assetSHA256: assetSHA256)
+                    data: rawData, text: text, preview: preview, recording: recording, assetSHA256: assetSHA256,
+                    presentation: presentation)
     }
 
     public var isHTMLDocument: Bool {
@@ -200,7 +206,11 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     }
 
     public var isImmersiveStory: Bool {
-        guard isHTMLDocument, let text else { return false }
+        guard isHTMLDocument else { return false }
+        if presentation?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "story" {
+            return true
+        }
+        guard let text else { return false }
         let headerPrefix = String(text.prefix(4_096)).lowercased()
         guard headerPrefix.contains("momo-presentation") else { return false }
         return headerPrefix.range(
@@ -220,7 +230,8 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
     func strippingRawPayload() -> Self {
         guard data != nil else { return self }
         return Self(id: id, name: name, kind: kind, mediaType: mediaType, byteCount: byteCount,
-                    data: nil, text: text, preview: preview, recording: recording, assetSHA256: assetSHA256)
+                    data: nil, text: text, preview: preview, recording: recording, assetSHA256: assetSHA256,
+                    presentation: presentation)
     }
 }
 

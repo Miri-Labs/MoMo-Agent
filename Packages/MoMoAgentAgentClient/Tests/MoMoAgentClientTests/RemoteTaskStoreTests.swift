@@ -326,10 +326,21 @@ final class RemoteTaskStoreTests: XCTestCase {
             kind: .document,
             mediaType: "text/markdown",
             byteCount: 120,
-            text: "<meta name=\"momo-presentation\" content=\"story\">"
+            text: "<meta name=\"momo-presentation\" content=\"story\">",
+            presentation: "story"
+        )
+        let offloadedStory = AgentAttachment(
+            name: "MoMo-周记-2026-12-14_2026-12-20.html",
+            kind: .document,
+            mediaType: "text/html",
+            byteCount: 98_000,
+            assetSHA256: String(repeating: "b", count: 64),
+            presentation: "story"
         )
         XCTAssertTrue(storyDoc.isImmersiveStory)
         XCTAssertTrue(storyDocReversed.isImmersiveStory)
+        XCTAssertTrue(offloadedStory.needsRemotePayload)
+        XCTAssertTrue(offloadedStory.isImmersiveStory)
         XCTAssertFalse(mdWithStoryMeta.isImmersiveStory)
 
         let oversized = AgentAttachment(

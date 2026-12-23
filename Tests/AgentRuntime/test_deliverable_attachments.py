@@ -272,14 +272,14 @@ class DeliverableAttachmentTests(unittest.TestCase):
         self.assertNotIn('data', pair[1])
         self.assertEqual((assets / pair[1]['asset_sha256']).read_bytes(), part_b)
 
-    def test_large_non_story_html_offloads_to_asset_while_story_stays_inline(self):
+    def test_all_text_and_story_deliverables_offload_to_asset_when_store_available(self):
         assets = self.root / 'assets'
         normal_html = ('<!doctype html><html><body>' + ('<div>bubble</div>' * 3000) + '</body></html>').encode('utf-8')
         story_html = (
             '<!doctype html><html><head><meta name="momo-presentation" content="story"></head>'
             '<body>' + ('<section>slide</section>' * 2500) + '</body></html>'
         ).encode('utf-8')
-        small_md = b'# Short note\nStill inline.\n'
+        small_md = b'# Short note\nOffloaded too.\n'
         self.assertGreater(len(normal_html), 32 * 1024)
         self.assertGreater(len(story_html), 32 * 1024)
         self.file('preview.html', normal_html)
@@ -293,11 +293,85 @@ class DeliverableAttachmentTests(unittest.TestCase):
         )
         self.assertEqual(errors, [])
         by_name = {item['name']: item for item in items}
-        self.assertNotIn('text', by_name['preview.html'])
-        self.assertEqual((assets / by_name['preview.html']['asset_sha256']).read_bytes(), normal_html)
-        self.assertIn('text', by_name['story.html'])
-        self.assertEqual(by_name['story.html']['text'].encode('utf-8'), story_html)
-        self.assertEqual(by_name['note.md']['text'].encode('utf-8'), small_md)
+        for name, expected in (('preview.html', normal_html), ('story.html', story_html), ('note.md', small_md)):
+            item = by_name[name]
+            self.assertNotIn('text', item)
+            self.assertEqual(item['byte_count'], len(expected))
+            self.assertEqual((assets / item['asset_sha256']).read_bytes(), expected)
+        self.assertNotIn('presentation', by_name['preview.html'])
+        self.assertEqual(by_name['story.html'].get('presentation'), 'story')
+        self.assertNotIn('presentation', by_name['note.md'])
+
+    def test_product_store_externalizes_existing_and_new_text_attachments(self):
+        db = self.root / 'conversation.sqlite'
+        assets = self.root / 'assets'
+        legacy_store = ProductStore(db, {'assistant_id': 'migration-test'})
+        try:
+            html_body = '<!doctype html><html><body>hello</body></html>'
+            story_body = '<!doctype html><html><head><meta name="momo-presentation" content="story" /></head><body>周记</body></html>'
+            md_body = '# 纪要\n短文本\n'
+            pdf_extracted = 'Extracted PDF text must stay inline.'
+            legacy_store.append_assistant(
+                'legacy-html', '旧 HTML', 1,
+                attachments=[
+                    {'id': '11111111-1111-1111-1111-111111111111', 'name': 'preview.html', 'kind': 'document',
+                     'media_type': 'text/html', 'byte_count': len(html_body.encode()), 'text': html_body},
+                    {'id': '22222222-2222-2222-2222-222222222222', 'name': 'MoMo-周记-2026-12-14.html', 'kind': 'document',
+                     'media_type': 'text/html', 'byte_count': len(story_body.encode()), 'text': story_body},
+                    {'id': '33333333-3333-3333-3333-333333333333', 'name': 'note.md', 'kind': 'document',
+                     'media_type': 'text/markdown', 'byte_count': len(md_body.encode()), 'text': md_body},
+                ],
+            )
+            legacy_store.accept(
+                '44444444-4444-4444-4444-444444444444', '看看 PDF', 'scope',
+                attachments=[
+                    {'id': '55555555-5555-5555-5555-555555555555', 'name': 'contract.pdf', 'kind': 'document',
+                     'media_type': 'application/pdf', 'byte_count': len(pdf_extracted.encode()), 'text': pdf_extracted},
+                ],
+            )
+        finally:
+            legacy_store.db.close()
+
+        store = ProductStore(db, {'assistant_id': 'migration-test'}, asset_directory=assets)
+        self.addCleanup(store.db.close)
+        migrated = store.externalize_inline_text_attachments()
+        self.assertEqual(migrated, 1)
+        self.assertEqual(store.externalize_inline_text_attachments(), 0)
+
+        # New writes with asset_directory also externalize messages while keeping user inputs intact.
+        new_md = '# New user markdown\n'
+        store.accept(
+            '66666666-6666-6666-6666-666666666666', '新 MD', 'scope',
+            attachments=[
+                {'id': '77777777-7777-7777-7777-777777777777', 'name': 'user.md', 'kind': 'document',
+                 'media_type': 'text/markdown', 'byte_count': len(new_md.encode()), 'text': new_md},
+            ],
+        )
+        input_row = store.db.execute(
+            "SELECT attachments_json FROM inputs WHERE operation_id=?",
+            ('66666666-6666-6666-6666-666666666666',),
+        ).fetchone()
+        self.assertEqual(json.loads(input_row['attachments_json'])[0]['text'], new_md)
+
+        page = store.page(after=0, limit=10)
+        by_content = {m['content']: m['attachments'] for m in page['data']}
+        legacy_atts = {a['name']: a for a in by_content['旧 HTML']}
+        for name, raw in (
+            ('preview.html', html_body.encode('utf-8')),
+            ('MoMo-周记-2026-12-14.html', story_body.encode('utf-8')),
+            ('note.md', md_body.encode('utf-8')),
+        ):
+            self.assertNotIn('text', legacy_atts[name])
+            self.assertEqual((assets / legacy_atts[name]['asset_sha256']).read_bytes(), raw)
+        self.assertEqual(legacy_atts['MoMo-周记-2026-12-14.html'].get('presentation'), 'story')
+        self.assertNotIn('presentation', legacy_atts['preview.html'])
+        # Extracted PDF text keeps inline payload because client decodes application/pdf as binary.
+        self.assertEqual(by_content['看看 PDF'][0]['text'], pdf_extracted)
+        self.assertNotIn('asset_sha256', by_content['看看 PDF'][0])
+        # New user markdown message is offloaded in messages table.
+        user_md_att = by_content['新 MD'][0]
+        self.assertNotIn('text', user_md_att)
+        self.assertEqual((assets / user_md_att['asset_sha256']).read_bytes(), new_md.encode('utf-8'))
 
     def test_history_pages_respect_wire_budget_in_both_directions(self):
         payload = b'a' * (4 * 1024 * 1024)

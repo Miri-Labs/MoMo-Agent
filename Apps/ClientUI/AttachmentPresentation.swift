@@ -374,27 +374,35 @@ struct ClientAttachmentPreview: View {
     }
 
     var body: some View {
-        if activeAttachment.isImmersiveStory, let html = activeAttachment.text {
-            immersiveStoryBody(html)
-        } else {
-            standardPreviewBody
+        Group {
+            if activeAttachment.isImmersiveStory {
+                immersiveStoryContainer(html: activeAttachment.text)
+            } else {
+                standardPreviewBody
+            }
         }
+        .task(id: loadTaskID) { await loadAndPrepareAttachment() }
+        .onDisappear { cleanupExportFile() }
     }
 
     @ViewBuilder
-    private func immersiveStoryBody(_ html: String) -> some View {
+    private func immersiveStoryContainer(html: String?) -> some View {
         let charcoal = Color(red: 17 / 255.0, green: 17 / 255.0, blue: 16 / 255.0)
         #if os(macOS)
         ZStack(alignment: .topTrailing) {
             charcoal
-            SandboxedDocumentWebView(
-                mode: .html(SandboxedDocumentWebView.normalizedHTML(html)),
-                dark: true,
-                isStory: true,
-                openExternalURL: handleStoryURL,
-                onStoryShareImage: presentStoryShareImage
-            )
-            .accessibilityIdentifier("attachmentPreview.storyWebView")
+            if let html {
+                SandboxedDocumentWebView(
+                    mode: .html(SandboxedDocumentWebView.normalizedHTML(html)),
+                    dark: true,
+                    isStory: true,
+                    openExternalURL: handleStoryURL,
+                    onStoryShareImage: presentStoryShareImage
+                )
+                .accessibilityIdentifier("attachmentPreview.storyWebView")
+            } else {
+                immersiveStoryLoadingContent
+            }
 
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
@@ -417,15 +425,19 @@ struct ClientAttachmentPreview: View {
         #else
         ZStack(alignment: .topTrailing) {
             charcoal.ignoresSafeArea()
-            SandboxedDocumentWebView(
-                mode: .html(SandboxedDocumentWebView.normalizedHTML(html)),
-                dark: true,
-                isStory: true,
-                openExternalURL: handleStoryURL,
-                onStoryShareImage: presentStoryShareImage
-            )
-            .ignoresSafeArea()
-            .accessibilityIdentifier("attachmentPreview.storyWebView")
+            if let html {
+                SandboxedDocumentWebView(
+                    mode: .html(SandboxedDocumentWebView.normalizedHTML(html)),
+                    dark: true,
+                    isStory: true,
+                    openExternalURL: handleStoryURL,
+                    onStoryShareImage: presentStoryShareImage
+                )
+                .ignoresSafeArea()
+                .accessibilityIdentifier("attachmentPreview.storyWebView")
+            } else {
+                immersiveStoryLoadingContent
+            }
 
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
@@ -449,6 +461,32 @@ struct ClientAttachmentPreview: View {
                 .ignoresSafeArea()
         }
         #endif
+    }
+
+    @ViewBuilder
+    private var immersiveStoryLoadingContent: some View {
+        VStack(spacing: 12) {
+            if remoteLoadFailed {
+                Text(activeAttachment.name)
+                    .phoneText(.heading)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .multilineTextAlignment(.center)
+                Text("附件暂时无法加载，请检查连接后重试")
+                    .phoneText(.metadata)
+                    .foregroundStyle(.white.opacity(0.64))
+                Button("重试") { loadNonce &+= 1 }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+            } else {
+                ProgressView()
+                    .tint(.white.opacity(0.84))
+                Text("正在加载附件…")
+                    .phoneText(.metadata)
+                    .foregroundStyle(.white.opacity(0.64))
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func handleStoryURL(_ url: URL) {
@@ -518,8 +556,6 @@ struct ClientAttachmentPreview: View {
                 )
         }
         .background(MoMoPalette.canvas)
-        .task(id: loadTaskID) { await loadAndPrepareAttachment() }
-        .onDisappear { cleanupExportFile() }
         #else
         NavigationStack {
             VStack(spacing: 0) {
@@ -560,8 +596,6 @@ struct ClientAttachmentPreview: View {
                 }
             }
         }
-        .task(id: loadTaskID) { await loadAndPrepareAttachment() }
-        .onDisappear { cleanupExportFile() }
         #endif
     }
 
@@ -600,7 +634,9 @@ struct ClientAttachmentPreview: View {
                 return
             }
         }
-        await prepareExportFile(for: item)
+        if !item.isImmersiveStory {
+            await prepareExportFile(for: item)
+        }
     }
 
     private func prepareExportFile(for item: AgentAttachment) async {
