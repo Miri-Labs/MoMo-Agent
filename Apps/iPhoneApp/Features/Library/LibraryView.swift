@@ -881,7 +881,7 @@ private struct TimelineDayPage: View {
         let spineEntries = TimelinePresentation.spineEntries(
             windows: visible,
             dayContext: dayContext,
-            foldHistoricalBackfill: !reading.backfillExpanded,
+            historicalBackfillDisplay: reading.backfillExpanded ? .expanded : .collapsed,
             now: Date()
         )
         let hasEarlyRow = !early.isEmpty

@@ -146,6 +146,12 @@ enum TimelineDate {
     }
 }
 
+enum HistoricalBackfillDisplay: Equatable {
+    case flat
+    case collapsed
+    case expanded
+}
+
 enum TimelineSpineEntry: Identifiable {
     case window(TimelineWindow)
     case backfillGroup(id: String, timeLabel: String, count: Int, totalDuration: TimeInterval, timestamp: Date)
@@ -232,7 +238,7 @@ enum TimelinePresentation {
     static func spineEntries(
         windows: [TimelineWindow],
         dayContext: TimelineDayContext?,
-        foldHistoricalBackfill: Bool = false,
+        historicalBackfillDisplay: HistoricalBackfillDisplay = .flat,
         now: Date = Date(),
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
@@ -242,16 +248,16 @@ enum TimelinePresentation {
         let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
         let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
 
-        let latestTranscribedStart: Date? = foldHistoricalBackfill
+        let latestTranscribedStart: Date? = historicalBackfillDisplay != .flat
             ? windows.filter { $0.paragraphs.contains(where: \.hasReadableText) }.map(\.id.start).max()
             : nil
         var primaryWindows: [TimelineWindow] = []
-        var foldedBackfill: [TimelineWindow] = []
-        if foldHistoricalBackfill, latestTranscribedStart != nil {
+        var historicalBackfill: [TimelineWindow] = []
+        if historicalBackfillDisplay != .flat, latestTranscribedStart != nil {
             primaryWindows.reserveCapacity(windows.count)
             for window in windows {
                 if isHistoricalPendingBackfill(window, latestTranscribedStart: latestTranscribedStart) {
-                    foldedBackfill.append(window)
+                    historicalBackfill.append(window)
                 } else {
                     primaryWindows.append(window)
                 }
@@ -259,9 +265,15 @@ enum TimelinePresentation {
         } else {
             primaryWindows = windows
         }
+        let showExpandedBackfill = historicalBackfillDisplay == .expanded
 
         var timed: [(timestamp: TimeInterval, priority: Int, order: Int, entry: TimelineSpineEntry)] = []
-        timed.reserveCapacity(primaryWindows.count + workouts.count + (showSunset ? 1 : 0) + (foldedBackfill.isEmpty ? 0 : 1))
+        timed.reserveCapacity(
+            primaryWindows.count
+                + workouts.count
+                + (showSunset ? 1 : 0)
+                + (historicalBackfill.isEmpty ? 0 : 1 + (showExpandedBackfill ? historicalBackfill.count : 0))
+        )
 
         if showSunset, let sunset = sunsetDate {
             let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
@@ -304,21 +316,31 @@ enum TimelinePresentation {
             ))
         }
 
-        if let earliestBackfill = foldedBackfill.min(by: { $0.id.start < $1.id.start }) {
-            let totalDuration = foldedBackfill.reduce(0.0) { $0 + max(0, $1.end.timeIntervalSince($1.id.start)) }
+        if let earliestBackfill = historicalBackfill.min(by: { $0.id.start < $1.id.start }) {
+            let totalDuration = historicalBackfill.reduce(0.0) { $0 + max(0, $1.end.timeIntervalSince($1.id.start)) }
             let timeLabel = TimelineDate.time(earliestBackfill.id.start, offset: earliestBackfill.id.timezoneOffset)
             timed.append((
                 timestamp: earliestBackfill.id.start.timeIntervalSince1970,
                 priority: 2,
-                order: primaryWindows.count,
+                order: -1,
                 entry: .backfillGroup(
-                    id: "backfill:\(earliestBackfill.id.key):\(foldedBackfill.count)",
+                    id: "backfill:\(earliestBackfill.id.key):\(historicalBackfill.count)",
                     timeLabel: timeLabel,
-                    count: foldedBackfill.count,
+                    count: historicalBackfill.count,
                     totalDuration: totalDuration,
                     timestamp: earliestBackfill.id.start
                 )
             ))
+            if showExpandedBackfill {
+                for (idx, window) in historicalBackfill.enumerated() {
+                    timed.append((
+                        timestamp: window.id.start.timeIntervalSince1970,
+                        priority: 2,
+                        order: primaryWindows.count + idx,
+                        entry: .window(window)
+                    ))
+                }
+            }
         }
 
         timed.sort { lhs, rhs in

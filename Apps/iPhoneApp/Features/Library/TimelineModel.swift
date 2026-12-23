@@ -18,7 +18,7 @@ final class TimelineModel {
     private(set) var loading: Set<TimelineDay> = []
     private(set) var failures: [TimelineDay: String] = [:]
     private(set) var summaries: [TimelineWindowID: Summary] = [:]
-    private(set) var staleSummaries: [TimelineWindowID: String] = [:]
+    private var staleSummaries: [TimelineWindowID: StaleSummary] = [:]
     @ObservationIgnored let archive: ArchiveStore
     @ObservationIgnored let configurationFingerprint: String?
     @ObservationIgnored private let cachedSummaries: (@MainActor ([String]) -> [String: String])?
@@ -128,7 +128,29 @@ final class TimelineModel {
         archive.rootURL.appendingPathComponent("Library/Caches/MoMoAgent/timeline-cache-v1.json")
     }
 
-    struct Summary { let revision: String; let text: String }
+    struct Summary {
+        let revision: String
+        let text: String
+        let end: Date
+        let paragraphIDs: Set<UUID>
+    }
+
+    private struct StaleSummary {
+        let text: String
+        let end: Date
+        let paragraphIDs: Set<UUID>
+    }
+
+    private func readableParagraphIDs(for window: TimelineWindow) -> Set<UUID> {
+        Set(window.paragraphs.filter(\.hasReadableText).map(\.id))
+    }
+
+    private func isValidStaleSummary(_ stale: StaleSummary, for window: TimelineWindow) -> Bool {
+        // Stale-while-revalidate is strictly for monotonically growing windows;
+        // if a Layer 2 split shrank the window or dropped paragraphs, evict immediately.
+        guard window.end >= stale.end.addingTimeInterval(-1) else { return false }
+        return stale.paragraphIDs.isSubset(of: readableParagraphIDs(for: window))
+    }
 
     private struct LoadedDay: Sendable {
         let snapshot: TimelineDaySnapshot
@@ -384,8 +406,9 @@ final class TimelineModel {
                 for window in windows where window.canSummarize {
                     let rev = summaryRevision(for: window)
                     if let text = cachedDaySummaries[rev], !text.isEmpty {
-                        summaries[window.id] = Summary(revision: rev, text: text)
-                        staleSummaries[window.id] = text
+                        let pids = readableParagraphIDs(for: window)
+                        summaries[window.id] = Summary(revision: rev, text: text, end: window.end, paragraphIDs: pids)
+                        staleSummaries[window.id] = StaleSummary(text: text, end: window.end, paragraphIDs: pids)
                     }
                 }
             }
@@ -529,10 +552,12 @@ final class TimelineModel {
 
     /// Stale-while-revalidate summary for display: prefers an exact-revision summary, falling back
     /// to the last completed summary for this growing live window until the new revision finishes.
+    /// Never leaks a pre-split summary onto a shrunk post-split window sharing the same `window.id`.
     func displaySummary(for window: TimelineWindow) -> String? {
         if let exact = summary(for: window) { return exact }
-        guard window.canSummarize else { return nil }
-        return staleSummaries[window.id]
+        guard window.canSummarize, let stale = staleSummaries[window.id],
+              isValidStaleSummary(stale, for: window) else { return nil }
+        return stale.text
     }
 
     @discardableResult
@@ -548,18 +573,26 @@ final class TimelineModel {
                 staleSummaries.removeValue(forKey: existingID)
             }
         }
+        var windowsByID: [TimelineWindowID: TimelineWindow] = Dictionary(minimumCapacity: windows.count)
         var missing: [(id: TimelineWindowID, revision: String, fingerprint: String)] = []
         for window in windows {
+            windowsByID[window.id] = window
             guard window.canSummarize else {
                 if summaries.removeValue(forKey: window.id) != nil { changed = true }
                 staleSummaries.removeValue(forKey: window.id)
                 continue
             }
+            if let existingStale = staleSummaries[window.id], !isValidStaleSummary(existingStale, for: window) {
+                staleSummaries.removeValue(forKey: window.id)
+            }
             let identity = summaryIdentity(for: window)
             if summaries[window.id]?.revision != identity.summary {
                 if let previous = summaries.removeValue(forKey: window.id) {
-                    if !previous.text.isEmpty {
-                        staleSummaries[window.id] = previous.text
+                    let candidate = StaleSummary(text: previous.text, end: previous.end, paragraphIDs: previous.paragraphIDs)
+                    if !previous.text.isEmpty && isValidStaleSummary(candidate, for: window) {
+                        staleSummaries[window.id] = candidate
+                    } else {
+                        staleSummaries.removeValue(forKey: window.id)
                     }
                     changed = true
                 }
@@ -571,9 +604,10 @@ final class TimelineModel {
         if let cachedSummaries {
             let resolved = cachedSummaries(missing.map(\.revision))
             for item in missing {
-                if let text = resolved[item.revision], !text.isEmpty {
-                    summaries[item.id] = Summary(revision: item.revision, text: text)
-                    staleSummaries[item.id] = text
+                if let text = resolved[item.revision], !text.isEmpty, let win = windowsByID[item.id] {
+                    let pids = readableParagraphIDs(for: win)
+                    summaries[item.id] = Summary(revision: item.revision, text: text, end: win.end, paragraphIDs: pids)
+                    staleSummaries[item.id] = StaleSummary(text: text, end: win.end, paragraphIDs: pids)
                     changed = true
                 } else {
                     unresolved.append(item)
@@ -585,9 +619,10 @@ final class TimelineModel {
         if !unresolved.isEmpty, let cachedSummariesByFingerprint {
             let resolved = cachedSummariesByFingerprint(unresolved.map(\.fingerprint))
             for item in unresolved {
-                if let text = resolved[item.fingerprint], !text.isEmpty {
-                    summaries[item.id] = Summary(revision: item.revision, text: text)
-                    staleSummaries[item.id] = text
+                if let text = resolved[item.fingerprint], !text.isEmpty, let win = windowsByID[item.id] {
+                    let pids = readableParagraphIDs(for: win)
+                    summaries[item.id] = Summary(revision: item.revision, text: text, end: win.end, paragraphIDs: pids)
+                    staleSummaries[item.id] = StaleSummary(text: text, end: win.end, paragraphIDs: pids)
                     changed = true
                 }
             }
@@ -776,8 +811,9 @@ final class TimelineModel {
                         guard let current, current.canSummarize, summaryRevision(for: current) == revision else { continue }
                         // A cache miss is not a content revision; keep the already admitted summary.
                         if let text = texts[revision] {
-                            summaries[window.id] = Summary(revision: revision, text: text)
-                            staleSummaries[window.id] = text
+                            let pids = readableParagraphIDs(for: current)
+                            summaries[window.id] = Summary(revision: revision, text: text, end: current.end, paragraphIDs: pids)
+                            staleSummaries[window.id] = StaleSummary(text: text, end: current.end, paragraphIDs: pids)
                             updatedAnySummary = true
                         }
                     }

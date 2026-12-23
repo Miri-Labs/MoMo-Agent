@@ -24,6 +24,8 @@ MAX_JOB_CALLS = 96
 MAX_JOB_INPUT_CHARS = 3_000_000
 _ORPHAN_PRUNE_LOCK = threading.Lock()
 _ORPHAN_PRUNE_CACHE: dict[tuple, tuple] = {}
+_WINDOW_FALLBACK_LOCK = threading.Lock()
+_WINDOW_FALLBACK_CACHE: dict[tuple, tuple[tuple[int, float], dict[tuple[str, str], tuple[str, float | None]]]] = {}
 _CANONICAL_FP_MARKER = "summary_canonical_fp_v1"
 POLICY = '''你正在为 MoMo Agent 的录音详情生成总结。只输出简洁的中文 Markdown 总结，直接写内容，不寒暄、不说明正在总结。
 严格按以下固定结构输出（总长尽量在 250–550 字以内）：
@@ -146,17 +148,30 @@ def load_summary_index(store, *, cache=None, cache_lock=None):
 
 
 def load_window_fallback_summaries(store):
-    """Return latest completed summary per `(library_id, window_id)` for stale-while-revalidate UI.
+    """Return cached latest `(result, window_end_at)` per `(library_id, window_id)` for SWR UI.
 
-    Allows a growing live event window whose newest fingerprint has not finished re-summarizing
-    to keep showing its last completed summary instead of flashing back to raw transcript text.
+    Cache invalidates automatically on `(done_count, max_finished)` via covering index
+    `recording_summaries_state_finished`, avoiding per-request full scans and temp B-trees.
     """
+    done_count, done_latest = store.db.execute(
+        "SELECT COUNT(*), COALESCE(MAX(finished), 0.0) FROM recording_summaries WHERE state='done'"
+    ).fetchone()
+    stamp = (int(done_count or 0), float(done_latest or 0.0))
+    if stamp[0] == 0:
+        return {}
+    db_id = getattr(store, "_db_id", None)
+    if db_id is not None:
+        with _WINDOW_FALLBACK_LOCK:
+            cached = _WINDOW_FALLBACK_CACHE.get(db_id)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+
     rows = store.db.execute(
-        """SELECT rowid, input, result, finished FROM recording_summaries
+        """SELECT rowid, input, result, window_end_at FROM recording_summaries
            WHERE state='done' AND result IS NOT NULL AND result != ''
-           ORDER BY COALESCE(finished, 0) ASC, rowid ASC"""
+           ORDER BY finished ASC, rowid ASC"""
     ).fetchall()
-    by_window: dict[tuple[str, str], str] = {}
+    by_window: dict[tuple[str, str], tuple[str, float | None]] = {}
     for row in rows:
         res = row["result"]
         if not res:
@@ -170,7 +185,14 @@ def load_window_fallback_summaries(store):
         except Exception:
             continue
         if win:
-            by_window[(lib, win)] = res
+            raw_end = row["window_end_at"]
+            end_val = float(raw_end) if isinstance(raw_end, (int, float)) and math.isfinite(raw_end) else None
+            by_window[(lib, win)] = (res, end_val)
+    if db_id is not None:
+        with _WINDOW_FALLBACK_LOCK:
+            if len(_WINDOW_FALLBACK_CACHE) >= 64:
+                _WINDOW_FALLBACK_CACHE.clear()
+            _WINDOW_FALLBACK_CACHE[db_id] = (stamp, by_window)
     return by_window
 
 
@@ -552,11 +574,19 @@ def prune_orphaned_auto_jobs(store):
     if not pending_rows:
         return 0
 
+    import timeline_events
     early_hour = read_early_transcript_hour(store.directory)
     excluded_ids = frozenset(r[0] for r in store.db.execute("SELECT source_id FROM memory_exclusions").fetchall())
+    ref_wm = timeline_events.refinement_watermark(store.db)
+    try:
+        ac_count = store.db.execute(
+            "SELECT COUNT(*) FROM audio_chunks WHERE acoustic_tags IS NOT NULL"
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        ac_count = 0
     pending_sig = (len(pending_rows), max(r['rowid'] for r in pending_rows))
     db_id = getattr(store, '_db_id', None)
-    sig = (store.revision, excluded_ids, early_hour, pending_sig)
+    sig = (store.revision, excluded_ids, early_hour, ref_wm, ac_count, pending_sig)
     if db_id is not None:
         with _ORPHAN_PRUNE_LOCK:
             if _ORPHAN_PRUNE_CACHE.get(db_id) == sig:
@@ -649,7 +679,7 @@ def prune_orphaned_auto_jobs(store):
         with _ORPHAN_PRUNE_LOCK:
             if len(_ORPHAN_PRUNE_CACHE) >= 128:
                 _ORPHAN_PRUNE_CACHE.clear()
-            _ORPHAN_PRUNE_CACHE[db_id] = (store.revision, excluded_ids, early_hour, post_sig)
+            _ORPHAN_PRUNE_CACHE[db_id] = (store.revision, excluded_ids, early_hour, ref_wm, ac_count, post_sig)
     return pruned
 
 

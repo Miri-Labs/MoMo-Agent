@@ -1840,6 +1840,7 @@ final class AudioUploadCoordinator {
                 var latestEventsHash: String? = nil
                 var latestEarlyHour: Int? = nil
                 var textOffset = 0
+                var resumedFromSavedPages = false
                 if !restoreIfMissing {
                     let saved = try await archive.macTranscriptDownloadPages(sourceID: currentSource.id, revision: currentSource.revision)
                     if !saved.isEmpty {
@@ -1860,6 +1861,7 @@ final class AudioUploadCoordinator {
                         allRawSpans = restored.0
                         seenSpanIDs = restored.1
                         textOffset = restored.2
+                        resumedFromSavedPages = textOffset > 0
                     }
                 }
                 var pageGuard = 0
@@ -1927,6 +1929,15 @@ final class AudioUploadCoordinator {
                 guard !allRawSpans.isEmpty else {
                     knownSourceRevisions[currentSource.id] = currentSource.revision
                     try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
+                    if let evWindows = latestEventWindows {
+                        _ = await persistMacEventWindows(
+                            sourceID: currentSource.id,
+                            sessionUUID: sessionUUID,
+                            windows: evWindows,
+                            earlyHour: latestEarlyHour ?? TranscriptReadingBoundary.resolvedHour(),
+                            eventsHash: latestEventsHash ?? currentSource.eventsHash
+                        )
+                    }
                     return true
                 }
 
@@ -1976,12 +1987,19 @@ final class AudioUploadCoordinator {
                     knownSourceRevisions[currentSource.id] = currentSource.revision
                     try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
                     if let evWindows = latestEventWindows {
-                        await persistMacEventWindows(
+                        _ = await persistMacEventWindows(
                             sourceID: currentSource.id,
                             sessionUUID: sessionUUID,
                             windows: evWindows,
                             earlyHour: latestEarlyHour ?? TranscriptReadingBoundary.resolvedHour(),
                             eventsHash: latestEventsHash ?? currentSource.eventsHash
+                        )
+                    } else if resumedFromSavedPages {
+                        _ = await refreshMacEventWindowsOnly(
+                            currentSource,
+                            sessionUUID: sessionUUID,
+                            client: client,
+                            timeout: timeout
                         )
                     }
                     if notifyImmediately {
@@ -2054,6 +2072,9 @@ final class AudioUploadCoordinator {
             var seenCursors = Set<String>()
             var fetchedPages = 0
             var syncedUpdatedSessions = 0
+            var syncedEventsOnlyCount = 0
+            let maxEventsOnlyPerSync = quickBackground ? 2 : 8
+            let passiveEventBackfillCutoff = Date().timeIntervalSince1970 - 7 * 86_400
             var restoredSessionsCount = 0
             var foundTargetSource = false
             repeat {
@@ -2074,8 +2095,6 @@ final class AudioUploadCoordinator {
                     try? await archive.clearMacSyncedSourceRevisions()
                 }
                 var sawNewOrChangedInPage = false
-                var syncedEventsOnlyCount = 0
-                let maxEventsOnlyPerSync = quickBackground ? 4 : 32
                 for src in page.items {
                     if Task.isCancelled { break }
                     let sourceParts = src.id.split(separator: "/", maxSplits: 1)
@@ -2099,15 +2118,21 @@ final class AudioUploadCoordinator {
                            syncedEventsOnlyCount < maxEventsOnlyPerSync,
                            localVersions[sessionUUID] != nil,
                            (isLocalLibrarySource || remoteSourceIDsBySession[sessionUUID]?.lowercased() == src.id.lowercased()) {
-                            if await refreshMacEventWindowsOnly(
-                                src,
-                                sessionUUID: sessionUUID,
-                                client: client,
-                                timeout: sourceTextTimeout
-                            ) {
-                                syncedEventsOnlyCount += 1
-                                sawNewOrChangedInPage = true
-                                pendingUIRefresh = true
+                            let isPassiveUpgradeBackfill = knownEventHashes[src.id] == nil
+                            let isRecentForBackfill = (src.recordedAt ?? passiveEventBackfillCutoff) >= passiveEventBackfillCutoff
+                            if !isPassiveUpgradeBackfill || isRecentForBackfill {
+                                if await refreshMacEventWindowsOnly(
+                                    src,
+                                    sessionUUID: sessionUUID,
+                                    client: client,
+                                    timeout: sourceTextTimeout
+                                ) {
+                                    syncedEventsOnlyCount += 1
+                                    pendingUIRefresh = true
+                                    if !isPassiveUpgradeBackfill {
+                                        sawNewOrChangedInPage = true
+                                    }
+                                }
                             }
                         }
                         continue
@@ -2379,13 +2404,14 @@ final class AudioUploadCoordinator {
         }
     }
 
+    @discardableResult
     private func persistMacEventWindows(
         sourceID: String,
         sessionUUID: UUID,
         windows: [ContextEventWindow],
         earlyHour: Int,
         eventsHash: String?
-    ) async {
+    ) async -> Bool {
         let mapped: [MacEventWindowInput] = windows.compactMap { win in
             guard let firstID = UUID(uuidString: win.firstSpanId),
                   let lastID = UUID(uuidString: win.lastSpanId) else { return nil }
@@ -2402,10 +2428,21 @@ final class AudioUploadCoordinator {
                 chapters: chapters
             )
         }
-        try? await archive.replaceMacEventWindows(sessionID: sessionUUID, earlyHour: earlyHour, windows: mapped)
-        if let eventsHash, !eventsHash.isEmpty {
-            knownEventHashes[sourceID] = eventsHash
-            try? await archive.setMacSyncedEventHash(sourceID: sourceID, eventsHash: eventsHash)
+        do {
+            let persisted = try await archive.replaceMacEventWindows(
+                sessionID: sessionUUID,
+                earlyHour: earlyHour,
+                windows: mapped,
+                eventsHashSourceID: sourceID,
+                eventsHash: eventsHash
+            )
+            if persisted, let eventsHash, !eventsHash.isEmpty {
+                knownEventHashes[sourceID] = eventsHash
+            }
+            return persisted
+        } catch {
+            logger.debug("Failed persisting Mac event windows for \(sourceID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 
@@ -2425,14 +2462,13 @@ final class AudioUploadCoordinator {
                 timeout: timeout
             )
             guard let evWindows = page.eventWindows else { return false }
-            await persistMacEventWindows(
+            return await persistMacEventWindows(
                 sourceID: source.id,
                 sessionUUID: sessionUUID,
                 windows: evWindows,
                 earlyHour: page.earlyHour ?? TranscriptReadingBoundary.resolvedHour(),
                 eventsHash: page.eventsHash ?? source.eventsHash
             )
-            return true
         } catch {
             logger.debug("Skipped events-only refresh for \(source.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return false

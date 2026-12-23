@@ -483,6 +483,9 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
     )
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
     db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_acoustic ON audio_chunks(source_id) WHERE acoustic_tags IS NOT NULL"
+    )
+    db.execute(
         """
         CREATE TABLE IF NOT EXISTS transcription_windows (
             window_id TEXT PRIMARY KEY,

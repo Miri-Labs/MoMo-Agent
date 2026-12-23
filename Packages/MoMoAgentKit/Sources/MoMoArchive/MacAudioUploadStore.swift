@@ -152,6 +152,11 @@ public struct MacEventWindowInput: Sendable, Equatable {
     }
 }
 
+private struct StoredMacEventChapter: Codable {
+    let at: Double
+    let title: String
+}
+
 extension ArchiveStore {
     /// Returns locally stored audio chunks that need to be uploaded to Mac:
     /// - All chunks that have not yet been transcribed (`j.state IS NULL OR j.state != 'complete'`)
@@ -413,22 +418,33 @@ extension ArchiveStore {
             """, [.text(sourceID), .text(eventsHash), .double(Date().timeIntervalSince1970)])
     }
 
-    public func replaceMacEventWindows(sessionID: UUID, earlyHour: Int, windows: [MacEventWindowInput]) throws {
+    /// Persists one canonical event-window list per session (ignoring `earlyHour` skew between Mac and iPhone,
+    /// because iPhone applies its own local `earlyHour` reading-boundary fold independently in `Timeline.swift`).
+    /// When `eventsHashSourceID` and `eventsHash` are provided, records `mac_synced_event_hashes` atomically in
+    /// the same SQLite transaction. Returns `true` if the session existed and was updated.
+    @discardableResult
+    public func replaceMacEventWindows(
+        sessionID: UUID,
+        earlyHour: Int = 0,
+        windows: [MacEventWindowInput],
+        eventsHashSourceID: String? = nil,
+        eventsHash: String? = nil
+    ) throws -> Bool {
         let now = Date().timeIntervalSince1970
         let sidText = sessionID.uuidString
         let encoder = JSONEncoder()
-        struct StoredChapter: Codable { let at: Double; let title: String }
+        var persisted = false
         try database.transaction {
             let exists = try database.rows("SELECT 1 FROM sessions WHERE id = ? AND deleted = 0", [.text(sidText)]).first != nil
             guard exists else { return }
             try database.execute(
-                "DELETE FROM mac_event_windows WHERE session_id = ? AND early_hour = ?",
-                [.text(sidText), .integer(Int64(earlyHour))]
+                "DELETE FROM mac_event_windows WHERE session_id = ?",
+                [.text(sidText)]
             )
             for win in windows {
                 let chaptersJSON: SQLValue
                 if !win.chapters.isEmpty,
-                   let data = try? encoder.encode(win.chapters.map { StoredChapter(at: $0.at.timeIntervalSince1970, title: $0.title) }),
+                   let data = try? encoder.encode(win.chapters.map { StoredMacEventChapter(at: $0.at.timeIntervalSince1970, title: $0.title) }),
                    let text = String(data: data, encoding: .utf8) {
                     chaptersJSON = .text(text)
                 } else {
@@ -438,10 +454,9 @@ extension ArchiveStore {
                     INSERT OR REPLACE INTO mac_event_windows(
                         session_id, early_hour, start_at, end_at, first_span_id, last_span_id,
                         timezone_offset, scene, chapters_json, updated_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES(?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, [
                     .text(sidText),
-                    .integer(Int64(earlyHour)),
                     .double(win.startAt.timeIntervalSince1970),
                     .double(win.endAt.timeIntervalSince1970),
                     .text(win.firstSpanID.uuidString),
@@ -452,17 +467,26 @@ extension ArchiveStore {
                     .double(now)
                 ])
             }
+            if let sourceID = eventsHashSourceID, let hash = eventsHash, !hash.isEmpty {
+                try database.execute("""
+                    INSERT INTO mac_synced_event_hashes(source_id, events_hash, updated_at)
+                    VALUES(?, ?, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET events_hash=excluded.events_hash, updated_at=excluded.updated_at
+                    """, [.text(sourceID), .text(hash), .double(now)])
+            }
+            persisted = true
         }
+        return persisted
     }
 
-    public func macEventWindows(sessionID: UUID, earlyHour: Int) throws -> [MacEventWindowInput] {
-        struct StoredChapter: Codable { let at: Double; let title: String }
+    public func macEventWindows(sessionID: UUID, earlyHour: Int = 0) throws -> [MacEventWindowInput] {
+        _ = earlyHour
         let rows = try database.rows("""
             SELECT start_at, end_at, first_span_id, last_span_id, timezone_offset, scene, chapters_json
             FROM mac_event_windows
-            WHERE session_id = ? AND early_hour = ?
+            WHERE session_id = ?
             ORDER BY start_at ASC
-            """, [.text(sessionID.uuidString), .integer(Int64(earlyHour))])
+            """, [.text(sessionID.uuidString)])
         guard !rows.isEmpty else { return [] }
         let decoder = JSONDecoder()
         var out: [MacEventWindowInput] = []
@@ -475,7 +499,7 @@ extension ArchiveStore {
                   let tzOffset = row.integer(4) else { continue }
             var chapters: [TimelineChapter] = []
             if let rawJSON = row.string(6), let data = rawJSON.data(using: .utf8),
-               let decoded = try? decoder.decode([StoredChapter].self, from: data) {
+               let decoded = try? decoder.decode([StoredMacEventChapter].self, from: data) {
                 chapters = decoded.map { TimelineChapter(at: Date(timeIntervalSince1970: $0.at), title: $0.title) }
             }
             out.append(MacEventWindowInput(

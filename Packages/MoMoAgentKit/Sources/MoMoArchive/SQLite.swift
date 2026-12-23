@@ -211,6 +211,7 @@ final class ArchiveDatabase: @unchecked Sendable {
                     PRIMARY KEY(session_id, early_hour, first_span_id))
                 """)
             try execute("CREATE INDEX IF NOT EXISTS mac_event_windows_lookup ON mac_event_windows(session_id, early_hour, start_at)")
+            try execute("CREATE INDEX IF NOT EXISTS mac_event_windows_session_start ON mac_event_windows(session_id, start_at)")
             try execute("CREATE TABLE IF NOT EXISTS mac_synced_event_hashes(source_id TEXT PRIMARY KEY,events_hash TEXT NOT NULL,updated_at REAL NOT NULL)")
             // Overlap joining reads one durable neighbor, not every completed window in a long recording.
             try execute("CREATE INDEX IF NOT EXISTS analysis_windows_core_ends ON analysis_windows(configuration_hash,epoch_id,json_extract(CAST(descriptor AS TEXT),'$.coreFrames.start')+json_extract(CAST(descriptor AS TEXT),'$.coreFrames.count')) WHERE state='complete'")

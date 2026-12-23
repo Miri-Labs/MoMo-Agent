@@ -78,7 +78,8 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
 
         for source in sources {
             sourceByIDRevision["\(source.id)|\(source.revision)"] = source
-            if let windows = source.windows, !windows.isEmpty {
+            if let windows = source.windows {
+                // Distinguish explicit empty `windows: []` (all-hallucination source) from legacy `nil`.
                 for w in windows {
                     rawItems.append((source, w))
                 }
@@ -1906,6 +1907,7 @@ struct DesktopSourceReader: View {
     var window: ContextSourceWindow? = nil
     var initialSpanID: String? = nil
     @State private var pendingScrollSpanID: String?
+    @State private var pendingChapterAt: Double?
     @State private var readRequest: UUID?
     var close: (() -> Void)?
     var onDiscuss: (() -> Void)? = nil
@@ -2000,9 +2002,18 @@ struct DesktopSourceReader: View {
     }
 
     private func jumpToChapter(_ chapter: ContextEventChapter) {
-        let target = spans.first(where: { ($0.recordedAt ?? 0) >= chapter.at - 1.0 }) ?? spans.last
-        if let target {
+        let readable = spans.filter { !($0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+        if let target = readable.first(where: { ($0.recordedAt ?? 0) >= chapter.at - 1.0 }) {
+            pendingChapterAt = nil
             pendingScrollSpanID = target.id
+        } else if hasMore {
+            pendingChapterAt = chapter.at
+            if !loading {
+                Task { await more() }
+            }
+        } else if let fallback = readable.last {
+            pendingChapterAt = nil
+            pendingScrollSpanID = fallback.id
         }
     }
 
@@ -2098,7 +2109,7 @@ struct DesktopSourceReader: View {
             if let chapters = window?.chapters, !chapters.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
-                        ForEach(chapters, id: \.at) { chapter in
+                        ForEach(Array(chapters.enumerated()), id: \.offset) { _, chapter in
                             Button {
                                 jumpToChapter(chapter)
                             } label: {
@@ -2326,6 +2337,16 @@ struct DesktopSourceReader: View {
                     spans = nextSpans
                     page = nextPage
                     error = nil
+                    if let targetAt = pendingChapterAt {
+                        let readable = nextSpans.filter { !($0.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+                        if let target = readable.first(where: { ($0.recordedAt ?? 0) >= targetAt - 1.0 }) {
+                            pendingChapterAt = nil
+                            pendingScrollSpanID = target.id
+                        } else if isLastPage, let fallback = readable.last {
+                            pendingChapterAt = nil
+                            pendingScrollSpanID = fallback.id
+                        }
+                    }
                 }
             }
         } catch is CancellationError {} catch {

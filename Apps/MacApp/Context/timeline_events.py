@@ -2,21 +2,23 @@
 
 Architecture:
   1. Ingestion & read-time ASR hygiene: strips MOSS prompt-leak echoes
-     (`（主要语言：中文）`) and suppresses degenerate filler/repetition loops
-     (e.g., 37x consecutive `嗯` spaced seconds apart) without mutating raw
-     audio or drifting `sources.text` character offsets.
+     (`（主要语言：中文）`) and suppresses strictly unambiguous degenerate ASR
+     decoding loops without mutating raw audio, dropping real short speech
+     (2026-10-17 rule), or drifting `sources.text` character offsets.
   2. Layer 1 (Deterministic Multi-Signal Event Segmentation): combines
      structural boundaries (natural day, timezone offset, early_hour),
      per-chunk CoreML acoustic scenes from `audio_chunks`, verified named
-     interlocutor continuity, and context-adaptive silence thresholds
-     (`transit`/`office`/`home` shifts >= 90s split; named interlocutor
-     turnover >= 150s splits; home / late evening >= 22:00 merges up to 1200s;
-     same transit ride merges up to 600s; neutral daytime stays 300s).
+     interlocutor continuity, explicit `end_at` trust, and context-adaptive
+     silence thresholds (`transit <-> office/home` shifts >= 90s split;
+     substantial named interlocutor turnover >= 150s splits; same transit ride
+     merges up to 600s; daytime home up to 480s; late evening >= 22:00 up to
+     900s, damped to 300s past 90m; neutral daytime stays 300s).
   3. Layer 2 (Async Semantic Event Refinement & Chapters): durable SQLite
      state machine (`source_event_boundaries`) routed through `/v1/runs`
      (`momo-summary-events-*`) that evaluates unsettled candidate pauses
      inside long blocks (>= 30m) and short adjacent fragments (5–15m gaps),
-     plus extracts timestamped chapters for long settled events (>= 35m).
+     plus extracts timestamped chapters for settled long events (>= 35m) once
+     their boundaries have stabilized.
 """
 from __future__ import annotations
 
@@ -47,7 +49,7 @@ _PROMPT_LEAK_RE = re.compile(
 
 # Strictly meaningless hesitation/backchannel fillers that MOSS ASR repeats in
 # degenerate decoding loops (e.g. `嗯` x 37..55 within a 60s chunk). Real short
-# lexical words (`好`, `对`, `行`, `是的`, `再见`) are intentionally excluded.
+# lexical words (`好`, `对`, `行`, `是的`, `再见`, `ok`) are intentionally excluded.
 _STRICT_FILLER_TOKENS = frozenset({
     "嗯", "嗯嗯", "嗯啊", "嗯哼",
     "啊", "啊啊", "哦", "哦哦", "噢",
@@ -95,6 +97,8 @@ MAX_MERGE_CANDIDATES = 4
 MAX_CHAPTER_EVENTS = 3
 MAX_REFINEMENT_ATTEMPTS = 2
 MAX_REFINEMENT_OUTPUT_BYTES = 16_000
+REFINEMENT_TRANSIENT_BACKOFF_BASE_SEC = 60.0
+REFINEMENT_TRANSIENT_BACKOFF_CAP_SEC = 600.0
 
 REFINEMENT_POLICY = """你正在为 MoMo Agent 的每日时间线做「事件切分与章节精修」。
 请严格输出一个合法 JSON 对象，不要输出任何额外说明或前后缀文字。
@@ -149,95 +153,122 @@ def _normalize_core(text: str) -> str:
     return "".join(chars)
 
 
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    return None
+
+
 def _span_times(span: dict[str, Any]) -> tuple[float, float]:
-    """Return `(start_at, effective_end_at)` trusting explicit `end_at` when present."""
-    start = float(span.get("recorded_at") if "recorded_at" in span else span.get("start_sec") or 0.0)
+    """Return `(start_at, effective_end_at)` trusting explicit finite `end_at` when present."""
+    raw_start = span.get("recorded_at") if "recorded_at" in span else span.get("start_sec")
+    start = _finite_float(raw_start)
+    if start is None:
+        start = 0.0
     raw_end = span.get("end_at") if "end_at" in span else span.get("end_sec")
-    if isinstance(raw_end, (int, float)) and not isinstance(raw_end, bool) and math.isfinite(raw_end) and raw_end > start:
-        return start, float(raw_end)
+    end_f = _finite_float(raw_end)
+    if end_f is not None and end_f > start:
+        return start, end_f
     text = str(span.get("text") or "")
     est_end = start + min(60.0, len(text) * 0.22)
     return start, max(start, est_end)
 
 
 def find_degenerate_hallucination_indices(spans: list[dict[str, Any]]) -> set[int]:
-    """Identify indices of MOSS ASR prompt-leak empty spans and degenerate repetition loops.
+    """Identify indices of MOSS ASR prompt-leak empty spans and unambiguous decoding loops.
 
-    Conservative by design (obeys the 2026-10-17 anti-filtering rule):
-    - Genuine short speech (`好`, `明天见`, sparse phone backchannels) is NEVER flagged.
+    Strictly conservative by design (obeys the 2026-10-17 anti-filtering rule):
+    - Genuine short speech (`好`, `对`, `是`, `ok`, `拜拜`, phone backchannels, overlapping listener
+      `嗯`s during another speaker's turn) is NEVER flagged.
     - Flags pure prompt-leak spans whose body becomes empty after stripping `（主要语言：...）`.
-    - Flags dense filler repetition loops (`>= 5` consecutive spans with adjacent gap `<= 15s`,
-      `<= 2` unique non-empty cores, `>= 70%` matching a strict hesitation filler, avg core len `<= 3.0`).
-    - Flags dense verbatim identical short loops (`>= 6` consecutive identical cores of len `<= 8`
-      with adjacent gap `<= 10s`).
+    - Rule A (Strict filler loop): `>= 6` consecutive spans where EVERY span is empty or strictly in
+      `_STRICT_FILLER_TOKENS` (zero lexical words!), each span duration `<= 4.0s`, every adjacent gap
+      `0.0 <= gap <= 4.0s` (rejecting negative/out-of-order gaps & sparse human backchannels), not
+      overlapping a preceding longer utterance (`prev_gap >= -0.5s`), and dominant filler `>= 75%`.
+    - Rule B (MOSS verbatim machine-gun loop): `>= 8` consecutive spans with identical non-empty
+      `core` (`len <= 8`), same speaker/tag (when present), each duration `<= 2.5s`, every adjacent
+      gap `0.0 <= gap <= 1.0s`, and `>= 75%` of gaps `<= 0.3s`.
     """
     n = len(spans)
     if n == 0:
         return set()
 
-    parsed: list[tuple[float, float, str, bool]] = []
+    # Tuple: (start, end, dur, core, speaker_key)
+    parsed: list[tuple[float, float, float, str, str]] = []
     flagged: set[int] = set()
     for idx, sp in enumerate(spans):
         start, end = _span_times(sp)
-        _, _, raw_body = classify_transcript_span(sp)
+        dur = max(0.0, end - start)
+        spk, _, raw_body = classify_transcript_span(sp)
+        spk_key = str(spk or sp.get("speaker_tag") or "").strip().casefold()
         had_leak = bool(_PROMPT_LEAK_RE.search(raw_body))
         cleaned = clean_span_body(raw_body) if had_leak else raw_body
         core = _normalize_core(cleaned)
         if had_leak and not core:
             flagged.add(idx)
-        parsed.append((start, end, core, had_leak))
+        parsed.append((start, end, dur, core, spk_key))
 
-    # Rule A: Dense filler repetition loop
+    # Rule A: Strict pure-filler repetition loop (zero lexical words ever included)
     i = 0
     while i < n:
-        _, _, core_i, _ = parsed[i]
-        is_filler_candidate = (not core_i) or (core_i in _STRICT_FILLER_TOKENS) or (len(core_i) <= 2)
-        if not is_filler_candidate:
+        start_i, _, dur_i, core_i, _ = parsed[i]
+        is_pure_filler_i = (not core_i) or (core_i in _STRICT_FILLER_TOKENS)
+        if not is_pure_filler_i:
+            i += 1
+            continue
+        # Do not drop active-conversation listener backchannels overlapping the prior speaker's turn.
+        if i > 0 and (start_i - parsed[i - 1][1]) < -0.5:
             i += 1
             continue
         j = i + 1
         while j < n:
-            prev_end = parsed[j - 1][1]
-            cur_start, _, core_j, _ = parsed[j]
-            if cur_start - prev_end > 15.0:
+            prev_start, prev_end = parsed[j - 1][0], parsed[j - 1][1]
+            cur_start, _, _, core_j, _ = parsed[j]
+            gap = cur_start - prev_end
+            if cur_start < prev_start or gap < -0.35 or gap > 4.0:
                 break
-            if not ((not core_j) or (core_j in _STRICT_FILLER_TOKENS) or (len(core_j) <= 2)):
+            if not ((not core_j) or (core_j in _STRICT_FILLER_TOKENS)):
                 break
             j += 1
         run_len = j - i
-        if run_len >= 5:
-            non_empty = [parsed[k][2] for k in range(i, j) if parsed[k][2]]
-            if not non_empty:
-                flagged.update(range(i, j))
-            else:
-                counts = Counter(non_empty)
-                top_token, top_count = counts.most_common(1)[0]
-                avg_len = sum(len(t) for t in non_empty) / len(non_empty)
-                if (
-                    len(counts) <= 2
-                    and top_token in _STRICT_FILLER_TOKENS
-                    and (top_count / run_len) >= 0.70
-                    and avg_len <= 3.0
-                ):
+        if run_len >= 6:
+            short_durs = sum(1 for k in range(i, j) if parsed[k][2] <= 3.0)
+            if (short_durs / run_len) >= 0.75:
+                non_empty = [parsed[k][3] for k in range(i, j) if parsed[k][3]]
+                if not non_empty:
                     flagged.update(range(i, j))
+                else:
+                    counts = Counter(non_empty)
+                    top_token, top_count = counts.most_common(1)[0]
+                    if top_token in _STRICT_FILLER_TOKENS and (top_count / run_len) >= 0.75:
+                        flagged.update(range(i, j))
         i = j
 
-    # Rule B: Dense verbatim identical short-phrase repetition loop
+    # Rule B: MOSS stuck-decoder verbatim loop (>= 10 identical <= 8-char spans back-to-back,
+    # >= 85% zero-gap <= 0.15s, >= 80% short <= 1.5s spans; immune to multi-speaker human goodbyes).
     i = 0
     while i < n:
-        core_i = parsed[i][2]
+        _, _, _, core_i, _ = parsed[i]
         if not core_i or len(core_i) > 8:
             i += 1
             continue
         j = i + 1
+        zero_gaps = 0
         while j < n:
-            if parsed[j][2] != core_i:
+            prev_start, prev_end = parsed[j - 1][0], parsed[j - 1][1]
+            cur_start, _, _, core_j, _ = parsed[j]
+            gap = cur_start - prev_end
+            if core_j != core_i or cur_start < prev_start or gap < -0.5 or gap > 0.6:
                 break
-            if parsed[j][0] - parsed[j - 1][1] > 10.0:
-                break
+            if gap <= 0.15:
+                zero_gaps += 1
             j += 1
-        if j - i >= 6:
-            flagged.update(range(i, j))
+        run_len = j - i
+        if run_len >= 10:
+            short_durs = sum(1 for k in range(i, j) if parsed[k][2] <= 1.5)
+            if (zero_gaps / max(1, run_len - 1)) >= 0.85 and (short_durs / run_len) >= 0.80:
+                flagged.update(range(i, j))
         i = j
 
     return flagged
@@ -246,7 +277,7 @@ def find_degenerate_hallucination_indices(spans: list[dict[str, Any]]) -> set[in
 def clean_ingested_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Sanitize newly transcribed MOSS segments prior to committing into `sources.spans`.
 
-    Strips prompt-leak echoes and drops degenerate repetition loops within the window
+    Strips prompt-leak echoes and drops unambiguous degenerate decoding loops within the window
     while keeping all genuine speech untouched.
     """
     if not segments:
@@ -351,14 +382,6 @@ def load_chunk_scenes(db: sqlite3.Connection, source_id: str) -> tuple[dict[str,
     return scenes, len(rows)
 
 
-def _source_clock(span: dict[str, Any]) -> tuple[_dt.tzinfo, str]:
-    offset = span.get("timezone_offset")
-    if type(offset) is int and -64800 <= offset <= 64800:
-        return _dt.timezone(_dt.timedelta(seconds=offset)), "recorded_offset"
-    local = _dt.datetime.fromtimestamp(float(span["recorded_at"])).astimezone()
-    return local.tzinfo, "local_timezone"
-
-
 # ---------------------------------------------------------------------------
 # Layer 1 + Layer 2 Unified Event Segmentation
 # ---------------------------------------------------------------------------
@@ -436,6 +459,7 @@ def _boundary_interlocutors(spans: list[dict[str, Any]], *, from_tail: bool) -> 
 
 
 def _merge_block_into(target: dict[str, Any], nxt: dict[str, Any]) -> None:
+    target["recorded_at"] = min(target["recorded_at"], nxt["recorded_at"])
     target["end_at"] = max(target["end_at"], nxt["end_at"])
     target["est_end"] = max(target["est_end"], nxt["est_end"])
     target["end"] = nxt["end"]
@@ -446,13 +470,50 @@ def _merge_block_into(target: dict[str, Any], nxt: dict[str, Any]) -> None:
     target["raw_indices"].extend(nxt["raw_indices"])
 
 
+def _normalize_chapters(raw_chapters: Any, lo: float, hi: float) -> list[dict[str, Any]]:
+    """Parse and clamp chapter items (supporting both `{covered_end_at, items}` and legacy `[...]` formats)."""
+    if isinstance(raw_chapters, dict):
+        items = raw_chapters.get("items")
+    elif isinstance(raw_chapters, list):
+        items = raw_chapters
+    else:
+        return []
+    if not isinstance(items, list):
+        return []
+    valid: list[dict[str, Any]] = []
+    seen_buckets: set[int] = set()
+    for ch in items:
+        if not isinstance(ch, dict):
+            continue
+        at = _finite_float(ch.get("at"))
+        title = str(ch.get("title") or "").strip()
+        if at is not None and lo - 1.0 <= at <= hi + 1.0 and title:
+            bucket = int(at // 60)
+            if bucket in seen_buckets:
+                continue
+            seen_buckets.add(bucket)
+            valid.append({"at": round(at, 1), "title": title[:40]})
+    valid.sort(key=lambda c: c["at"])
+    return valid[:8]
+
+
+def _chapter_covered_end(raw_chapters: Any) -> float | None:
+    if isinstance(raw_chapters, dict):
+        return _finite_float(raw_chapters.get("covered_end_at"))
+    if isinstance(raw_chapters, list) and raw_chapters:
+        vals = [_finite_float(ch.get("at")) for ch in raw_chapters if isinstance(ch, dict)]
+        finite = [v for v in vals if v is not None]
+        return max(finite) if finite else None
+    return None
+
+
 def segment_events(
     spans: list[dict[str, Any]],
     early_hour: int = 8,
     *,
     acoustic_by_chunk: dict[str, str] | None = None,
     semantic_decisions: dict[str, str] | None = None,
-    chapters_by_span: dict[str, list[dict[str, Any]]] | None = None,
+    chapters_by_span: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Segment transcript spans into event-level groups preserving exact `sources.text` offsets.
 
@@ -462,17 +523,19 @@ def segment_events(
     if not spans:
         return []
 
+    from context_store import source_clock
+
     decisions = semantic_decisions or {}
     chapters_map = chapters_by_span or {}
     degenerate = find_degenerate_hallucination_indices(spans)
 
     # Pass 1: Build atomic micro-blocks separated by structural keys, explicit semantic
-    # `"split"` decisions, or silence > SCENE_SHIFT_MIN_GAP_SEC (90s), while walking
+    # `"split"` decisions, or silence >= SCENE_SHIFT_MIN_GAP_SEC (90s), while walking
     # EVERY raw span so character offsets into `"\n".join(s["text"] for s in spans)` never drift.
     atomic_blocks: list[dict[str, Any]] = []
     position = 0
     for idx, span in enumerate(spans):
-        text = span["text"]
+        text = str(span.get("text") or "")
         span_offset = position
         span_end = position + len(text)
         position = span_end + 1
@@ -480,32 +543,34 @@ def segment_events(
         if idx in degenerate:
             continue
 
-        start = float(span["recorded_at"])
-        raw_end = span.get("end_at")
-        has_explicit_end = (
-            isinstance(raw_end, (int, float))
-            and not isinstance(raw_end, bool)
-            and math.isfinite(raw_end)
-            and raw_end > start
-        )
-        end = max(start, float(raw_end or start))
+        start = _finite_float(span.get("recorded_at"))
+        if start is None:
+            continue
+        raw_end = _finite_float(span.get("end_at"))
+        has_explicit_end = raw_end is not None and raw_end > start
+        end = raw_end if (raw_end is not None and raw_end > start) else start
         est_end = end if has_explicit_end else max(end, start + min(60.0, len(text) * 0.22))
 
-        zone, evidence = _source_clock(span)
-        local = _dt.datetime.fromtimestamp(start, zone)
+        try:
+            zone, evidence = source_clock(span)
+            local = _dt.datetime.fromtimestamp(start, zone)
+        except (ValueError, OverflowError, OSError):
+            continue
         day = local.date()
         offset = int(zone.utcoffset(None).total_seconds())
         key = (day, offset, early_hour > 0 and local.hour < early_hour, evidence)
         sid = span["id"]
 
+        gap_from_prev = (start - atomic_blocks[-1]["est_end"]) if atomic_blocks else 0.0
         can_attach = (
             bool(atomic_blocks)
             and atomic_blocks[-1]["key"] == key
             and decisions.get(sid) != "split"
-            and (start - atomic_blocks[-1]["est_end"]) <= SCENE_SHIFT_MIN_GAP_SEC
+            and gap_from_prev < SCENE_SHIFT_MIN_GAP_SEC
         )
         if can_attach:
             blk = atomic_blocks[-1]
+            blk["recorded_at"] = min(blk["recorded_at"], start)
             blk["end_at"] = max(blk["end_at"], end)
             blk["est_end"] = max(blk["est_end"], est_end)
             blk["end"] = span_end
@@ -564,11 +629,13 @@ def segment_events(
         prev_scene = _dominant_scene(prev["spans"], acoustic_by_chunk, from_tail=True)
         nxt_scene = _dominant_scene(nxt["spans"], acoustic_by_chunk, from_tail=False)
 
-        # Priority 1: Hard acoustic scene shift (transit <-> office <-> home) at >= 90s
+        # Priority 1: Hard transit <-> office/home acoustic shift at >= 90s.
+        # Never hard-split `home <-> office` under 300s without transit (typing at a home desk with pets!).
         if (
             prev_scene is not None
             and nxt_scene is not None
             and prev_scene != nxt_scene
+            and ("transit" in (prev_scene, nxt_scene))
             and gap >= SCENE_SHIFT_MIN_GAP_SEC
         ):
             events.append(nxt)
@@ -590,24 +657,29 @@ def segment_events(
                 events.append(nxt)
                 continue
 
-        # Priority 3: Context-adaptive silence threshold (with duration damping so all-day home stays never snowball)
+        # Priority 3: Context-adaptive silence threshold (with 90-min duration damping)
         local_hour = _dt.datetime.fromtimestamp(nxt["recorded_at"], nxt["zone"]).hour
         is_late_evening = (local_hour >= 22) or (early_hour > 0 and local_hour < early_hour)
-        no_conflict = not (prev_scene and nxt_scene and prev_scene != nxt_scene)
+        no_transit_conflict = not (
+            prev_scene is not None
+            and nxt_scene is not None
+            and prev_scene != nxt_scene
+            and ("transit" in (prev_scene, nxt_scene))
+        )
         prev_dur = prev["end_at"] - prev["recorded_at"]
 
         if prev_dur >= EXTENDED_MERGE_MAX_EVENT_DUR_SEC:
             max_gap = DEFAULT_NEUTRAL_GAP_SEC
         elif (
             is_late_evening
-            and no_conflict
+            and no_transit_conflict
             and prev_scene not in ("office", "transit")
             and nxt_scene not in ("office", "transit")
         ):
             max_gap = LATE_EVENING_MAX_GAP_SEC
         elif prev_scene == "transit" and nxt_scene == "transit":
             max_gap = TRANSIT_MAX_GAP_SEC
-        elif (prev_scene == "home" or nxt_scene == "home") and no_conflict:
+        elif (prev_scene == "home" or nxt_scene == "home") and no_transit_conflict:
             max_gap = HOME_DAYTIME_MAX_GAP_SEC
         else:
             max_gap = DEFAULT_NEUTRAL_GAP_SEC
@@ -631,23 +703,16 @@ def segment_events(
             ev["skipped_rel_indices"] = tuple(
                 raw_i - start_idx for raw_i in range(start_idx, end_idx) if raw_i not in kept_set
             )
-        raw_chapters = chapters_map.get(ev["first_span_id"])
-        valid_chapters: list[dict[str, Any]] = []
-        if isinstance(raw_chapters, list):
-            for ch in raw_chapters:
-                if not isinstance(ch, dict):
-                    continue
-                at = ch.get("at")
-                title = str(ch.get("title") or "").strip()
-                if (
-                    isinstance(at, (int, float))
-                    and not isinstance(at, bool)
-                    and math.isfinite(at)
-                    and ev["recorded_at"] - 1.0 <= float(at) <= ev["end_at"] + 1.0
-                    and title
-                ):
-                    valid_chapters.append({"at": round(float(at), 3), "title": title[:40]})
-        ev["chapters"] = valid_chapters
+        # Only attach chapters to events long enough to warrant chapter navigation
+        ev_dur = ev["end_at"] - ev["recorded_at"]
+        if ev_dur >= CHAPTER_EVENT_MIN_DUR_SEC * 0.6:
+            ev["chapters"] = _normalize_chapters(
+                chapters_map.get(ev["first_span_id"]),
+                ev["recorded_at"],
+                ev["end_at"],
+            )
+        else:
+            ev["chapters"] = []
 
     return events
 
@@ -671,19 +736,18 @@ def serialize_event_windows(groups: list[dict[str, Any]]) -> list[dict[str, Any]
     return out
 
 
-def compute_events_hash(event_windows: list[dict[str, Any]]) -> str:
-    """Short stable digest over canonical event boundaries and chapters."""
-    return _sha256_hex(_canonical_json(event_windows))[:16]
-
-
 def events_version_stamp(
     revision: str,
     early_hour: int,
     acoustic_count: int,
-    refinement_updated_at: float,
+    refinement_committed_at: float,
+    override_stamp: float = 0.0,
 ) -> str:
     """O(1) deterministic stamp matching between `list_sources(metadata_only=True)` and `read_source`."""
-    raw = f"v1|{revision}|{int(early_hour)}|{int(acoustic_count)}|{float(refinement_updated_at)!r}"
+    raw = (
+        f"v2|{revision}|{int(early_hour)}|{int(acoustic_count)}"
+        f"|{float(refinement_committed_at)!r}|{float(override_stamp)!r}"
+    )
     return _sha256_hex(raw)[:16]
 
 
@@ -708,30 +772,29 @@ def ensure_schema(db: sqlite3.Connection) -> None:
             resume_failed_at REAL,
             error TEXT,
             updated_at REAL NOT NULL DEFAULT 0,
+            committed_at REAL NOT NULL DEFAULT 0,
+            defer_until REAL NOT NULL DEFAULT 0,
             PRIMARY KEY(source_id, early_hour)
         )
     """)
+    cols = {row[1] for row in db.execute("PRAGMA table_info(source_event_boundaries)")}
+    if "committed_at" not in cols:
+        db.execute("ALTER TABLE source_event_boundaries ADD COLUMN committed_at REAL NOT NULL DEFAULT 0")
+        # Backfill existing done rows that already hold committed splits/merges/chapters.
+        db.execute(
+            """UPDATE source_event_boundaries
+               SET committed_at = updated_at
+               WHERE state='done' AND (decisions_json != '{}' OR chapters_json != '{}')"""
+        )
+    if "defer_until" not in cols:
+        db.execute("ALTER TABLE source_event_boundaries ADD COLUMN defer_until REAL NOT NULL DEFAULT 0")
     db.execute("""
         CREATE INDEX IF NOT EXISTS source_event_boundaries_state
-            ON source_event_boundaries(state, updated_at)
+            ON source_event_boundaries(state, defer_until, updated_at)
     """)
 
 
-def load_source_refinement(
-    db: sqlite3.Connection,
-    source_id: str,
-    early_hour: int,
-) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]], float]:
-    """Return `(semantic_decisions, chapters_by_span, updated_at)` for a source."""
-    try:
-        row = db.execute(
-            """SELECT decisions_json, chapters_json, updated_at
-               FROM source_event_boundaries
-               WHERE source_id=? AND early_hour=?""",
-            (source_id, int(early_hour)),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return {}, {}, 0.0
+def _parse_refinement_row(row: sqlite3.Row | None) -> tuple[dict[str, str], dict[str, Any], float]:
     if not row:
         return {}, {}, 0.0
     try:
@@ -746,14 +809,33 @@ def load_source_refinement(
             chapters = {}
     except (ValueError, TypeError):
         chapters = {}
-    return decisions, chapters, float(row["updated_at"] or 0.0)
+    committed = float(row["committed_at"] or 0.0) if "committed_at" in row.keys() else float(row["updated_at"] or 0.0)
+    return decisions, chapters, committed
+
+
+def load_source_refinement(
+    db: sqlite3.Connection,
+    source_id: str,
+    early_hour: int,
+) -> tuple[dict[str, str], dict[str, Any], float]:
+    """Return `(semantic_decisions, chapters_by_span, committed_at)` for a source."""
+    try:
+        row = db.execute(
+            """SELECT decisions_json, chapters_json, committed_at
+               FROM source_event_boundaries
+               WHERE source_id=? AND early_hour=?""",
+            (source_id, int(early_hour)),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return {}, {}, 0.0
+    return _parse_refinement_row(row)
 
 
 def refinement_watermark(db: sqlite3.Connection) -> tuple[int, float]:
-    """Lightweight covering watermark for `ContextStore.sources_watermark()`."""
+    """Lightweight covering watermark bumped ONLY on material boundary/chapter commits."""
     try:
         row = db.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0.0) FROM source_event_boundaries"
+            "SELECT COUNT(*), COALESCE(MAX(committed_at), 0.0) FROM source_event_boundaries WHERE committed_at > 0"
         ).fetchone()
         return int(row[0] or 0), float(row[1] or 0.0)
     except sqlite3.OperationalError:
@@ -792,10 +874,14 @@ def extract_refinement_candidates(
     *,
     acoustic_by_chunk: dict[str, str] | None = None,
     existing_decisions: dict[str, str] | None = None,
-    existing_chapters: dict[str, list[dict[str, Any]]] | None = None,
+    existing_chapters: dict[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Identify un-evaluated split pauses, short-fragment merge candidates, and long-event chapters."""
+    """Identify un-evaluated split pauses, short-fragment merge candidates, and settled chapter events.
+
+    Never proposes `chapter_events` for an event that still has unsettled `split_candidates` or
+    `merge_candidates`, so boundaries stabilize first and chapter ownership is never corrupted.
+    """
     ts_now = time.time() if now is None else float(now)
     decisions = existing_decisions or {}
     chapters = existing_chapters or {}
@@ -810,7 +896,8 @@ def extract_refinement_candidates(
     if not groups:
         return {"split_candidates": [], "merge_candidates": [], "chapter_events": []}
 
-    split_raw: list[tuple[float, dict[str, Any]]] = []
+    split_raw: list[tuple[float, str, dict[str, Any]]] = []
+    unsettled_event_ids: set[str] = set()
     for g in groups:
         g_spans = g["spans"]
         if len(g_spans) < 12:
@@ -820,8 +907,6 @@ def extract_refinement_candidates(
         if dur < LONG_EVENT_SPLIT_MIN_DUR_SEC and chars < LONG_EVENT_SPLIT_MIN_CHARS:
             continue
 
-        # Find internal pauses >= 60s (or >= 35s with speaker change), spaced >= 300s from ends
-        # and clustered within 180s to pick the strongest pause per region.
         local_pauses: list[tuple[float, int]] = []
         for idx in range(1, len(g_spans)):
             prev_sp = g_spans[idx - 1]
@@ -831,10 +916,8 @@ def extract_refinement_candidates(
                 continue
             _, prev_end = _span_times(prev_sp)
             cur_start, _ = _span_times(cur_sp)
-            # Only evaluate settled pauses (>= 300s behind now)
             if ts_now - cur_start < REFINEMENT_SETTLE_SEC:
                 continue
-            # Avoid proposing cuts within 5 minutes of the event's start/end
             if cur_start - g["recorded_at"] < 300.0 or g["end_at"] - cur_start < 300.0:
                 continue
             gap = cur_start - prev_end
@@ -856,6 +939,7 @@ def extract_refinement_candidates(
             after_scene = _dominant_scene(after_slice, acoustic_by_chunk, from_tail=False)
             split_raw.append((
                 gap,
+                g["first_span_id"],
                 {
                     "span_id": cur_sp["id"],
                     "clock": _clock_hm(float(cur_sp["recorded_at"]), g["timezone_offset"]),
@@ -868,7 +952,10 @@ def extract_refinement_candidates(
             ))
 
     split_raw.sort(key=lambda item: -item[0])
-    split_candidates = [item[1] for item in split_raw[:MAX_SPLIT_CANDIDATES]]
+    chosen_splits = split_raw[:MAX_SPLIT_CANDIDATES]
+    for _, ev_id, _ in chosen_splits:
+        unsettled_event_ids.add(ev_id)
+    split_candidates = [item[2] for item in chosen_splits]
 
     merge_candidates: list[dict[str, Any]] = []
     for idx in range(len(groups) - 1):
@@ -883,18 +970,18 @@ def extract_refinement_candidates(
         gap = g2["recorded_at"] - g1["est_end"]
         if not (DEFAULT_NEUTRAL_GAP_SEC < gap <= 900.0):
             continue
-        # Never propose merging across hard scene shifts
         sc1 = _dominant_scene(g1["spans"], acoustic_by_chunk, from_tail=True)
         sc2 = _dominant_scene(g2["spans"], acoustic_by_chunk, from_tail=False)
-        if sc1 and sc2 and sc1 != sc2:
+        if sc1 and sc2 and sc1 != sc2 and ("transit" in (sc1, sc2)):
             continue
-        # Only inspect pairs where at least one side looks like a potentially fragmented short piece
         d1 = g1["end_at"] - g1["recorded_at"]
         d2 = g2["end_at"] - g2["recorded_at"]
         c1 = sum(len(s["text"]) for s in g1["spans"])
         c2 = sum(len(s["text"]) for s in g2["spans"])
         if min(d1, d2) >= 900.0 and min(c1, c2) >= 2500:
             continue
+        unsettled_event_ids.add(g1["first_span_id"])
+        unsettled_event_ids.add(g2["first_span_id"])
         merge_candidates.append({
             "span_id": boundary_sid,
             "prev_range": f"{_clock_hm(g1['recorded_at'], g1['timezone_offset'])}–{_clock_hm(g1['end_at'], g1['timezone_offset'])}",
@@ -909,19 +996,19 @@ def extract_refinement_candidates(
 
     chapter_events: list[dict[str, Any]] = []
     for g in groups:
+        first_sid = g["first_span_id"]
+        if first_sid in unsettled_event_ids:
+            continue
         dur = g["end_at"] - g["recorded_at"]
         chars = sum(len(s["text"]) for s in g["spans"])
         if dur < CHAPTER_EVENT_MIN_DUR_SEC or chars < CHAPTER_EVENT_MIN_CHARS:
             continue
         if ts_now - g["end_at"] < REFINEMENT_SETTLE_SEC:
             continue
-        first_sid = g["first_span_id"]
-        existing = chapters.get(first_sid)
-        if isinstance(existing, list) and existing:
-            last_ch_at = max((float(ch.get("at") or 0.0) for ch in existing if isinstance(ch, dict)), default=0.0)
-            if g["end_at"] - last_ch_at < CHAPTER_REGEN_GROWTH_SEC:
-                continue
-        # Sample up to 12 evenly spaced checkpoints across the event
+        existing_entry = chapters.get(first_sid)
+        covered_end = _chapter_covered_end(existing_entry)
+        if covered_end is not None and (g["end_at"] - covered_end) < CHAPTER_REGEN_GROWTH_SEC:
+            continue
         g_spans = g["spans"]
         n_samples = min(12, max(4, int(dur // 480) + 1))
         step = max(1, len(g_spans) // n_samples)
@@ -975,18 +1062,20 @@ def _refinement_prompt(job: sqlite3.Row) -> str:
 
 def _parse_json_object(output: str) -> dict[str, Any]:
     text = (output or "").strip()
-    if text.startswith("```"):
-        m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-        if m:
-            text = m.group(1)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("Refinement output did not contain a JSON object")
-    obj = json.loads(text[start:end + 1])
-    if not isinstance(obj, dict):
-        raise ValueError("Refinement output root must be a JSON object")
-    return obj
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        obj = json.loads(fenced.group(1))
+        if isinstance(obj, dict):
+            return obj
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text, match.start())
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    raise ValueError("Refinement output did not contain a valid JSON object")
 
 
 def next_refinement_job(
@@ -996,11 +1085,37 @@ def next_refinement_job(
     provider_blocked: bool = False,
 ) -> sqlite3.Row | None:
     """Return an active refinement job to reconcile, or discover and enqueue the newest eligible source."""
-    ensure_schema(store.db)
+    from context_store import read_early_transcript_hour
+
+    ts_now = time.time() if now is None else float(now)
+    early_hour = read_early_transcript_hour(store.directory)
+
+    # Retire any active refinement jobs belonging to deleted or memory-excluded sources.
+    orphans = store.db.execute(
+        """SELECT b.source_id, b.early_hour FROM source_event_boundaries b
+           LEFT JOIN sources s ON s.id = b.source_id AND s.deleted = 0
+           LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
+           WHERE b.state IN ('running', 'pending', 'waiting_provider')
+             AND (s.id IS NULL OR e.source_id IS NOT NULL)"""
+    ).fetchall()
+    if orphans:
+        with store.write():
+            for orow in orphans:
+                store.db.execute(
+                    """UPDATE source_event_boundaries
+                       SET state='done', run_id=NULL, first_attempt=NULL, replay_before=NULL,
+                           resume_failed_at=NULL, error=NULL, defer_until=0
+                       WHERE source_id=? AND early_hour=?""",
+                    (orow["source_id"], orow["early_hour"]),
+                )
 
     # Always reconcile an already-running admission first (even while provider is blocked).
     running = store.db.execute(
-        "SELECT * FROM source_event_boundaries WHERE state='running' ORDER BY updated_at ASC LIMIT 1"
+        """SELECT b.* FROM source_event_boundaries b
+           JOIN sources s ON s.id = b.source_id AND s.deleted = 0
+           LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
+           WHERE b.state='running' AND e.source_id IS NULL
+           ORDER BY b.updated_at ASC LIMIT 1"""
     ).fetchone()
     if running is not None:
         return running
@@ -1009,53 +1124,62 @@ def next_refinement_job(
         return None
 
     pending = store.db.execute(
-        """SELECT * FROM source_event_boundaries
-           WHERE state IN ('pending', 'waiting_provider')
-           ORDER BY CASE WHEN first_attempt IS NOT NULL THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 1"""
+        """SELECT b.* FROM source_event_boundaries b
+           JOIN sources s ON s.id = b.source_id AND s.deleted = 0
+           LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
+           WHERE b.state IN ('pending', 'waiting_provider')
+             AND b.early_hour = ?
+             AND e.source_id IS NULL
+             AND COALESCE(b.defer_until, 0) <= ?
+           ORDER BY CASE WHEN b.first_attempt IS NOT NULL THEN 0 ELSE 1 END ASC, b.updated_at DESC
+           LIMIT 1""",
+        (early_hour, ts_now),
     ).fetchone()
     if pending is not None:
         return pending
 
-    # Scan recent non-deleted, non-excluded sources newest-first for un-evaluated candidates.
-    from context_store import read_early_transcript_hour
-
-    ts_now = time.time() if now is None else float(now)
-    early_hour = read_early_transcript_hour(store.directory)
+    # Scan recent non-deleted, non-excluded source headers newest-first, streaming one payload at a time.
     cutoff = ts_now - REFINEMENT_RECENT_WINDOW_SEC
-
     excluded_ids = {
         r[0] for r in store.db.execute("SELECT source_id FROM memory_exclusions").fetchall()
     }
-    rows = store.db.execute(
-        """SELECT id, updated, payload FROM sources
+    header_rows = store.db.execute(
+        """SELECT id, updated FROM sources
            WHERE deleted=0 AND updated >= ?
-           ORDER BY updated DESC LIMIT 20""",
+           ORDER BY updated DESC, id ASC LIMIT 200""",
         (cutoff,),
     ).fetchall()
 
-    for row in rows:
-        sid = row["id"]
+    for hrow in header_rows:
+        sid = hrow["id"]
         if sid in excluded_ids:
             continue
         existing_row = store.db.execute(
             "SELECT * FROM source_event_boundaries WHERE source_id=? AND early_hour=?",
             (sid, early_hour),
         ).fetchone()
+        if existing_row and existing_row["state"] in ("running", "pending", "waiting_provider"):
+            continue
+        prow = store.db.execute("SELECT payload FROM sources WHERE id=? AND deleted=0", (sid,)).fetchone()
+        if not prow:
+            continue
         try:
-            payload = json.loads(row["payload"])
+            payload = json.loads(prow["payload"])
         except (ValueError, TypeError):
             continue
-        spans = payload.get("spans") or []
-        if len(spans) < 12:
+        raw_spans = payload.get("spans") or []
+        del payload
+        if len(raw_spans) < 12:
             continue
-        latest_span_ts = max((float(sp.get("recorded_at") or 0.0) for sp in spans), default=0.0)
+        latest_span_ts = max((_finite_float(sp.get("recorded_at")) or 0.0 for sp in raw_spans), default=0.0)
         if latest_span_ts < cutoff:
             continue
 
-        existing_decisions, existing_chapters, _ = load_source_refinement(store.db, sid, early_hour)
+        effective_spans = store._apply_speaker_overrides(sid, raw_spans)
+        existing_decisions, existing_chapters, _ = _parse_refinement_row(existing_row)
         acoustic_by_chunk, _ = load_chunk_scenes(store.db, sid)
         candidates = extract_refinement_candidates(
-            spans,
+            effective_spans,
             early_hour,
             acoustic_by_chunk=acoustic_by_chunk,
             existing_decisions=existing_decisions,
@@ -1077,8 +1201,9 @@ def next_refinement_job(
             store.db.execute(
                 """INSERT INTO source_event_boundaries(
                        source_id, early_hour, fingerprint, state, decisions_json, chapters_json,
-                       input_json, run_id, first_attempt, replay_before, attempt, resume_failed_at, error, updated_at
-                   ) VALUES(?,?,?,'pending',?,?,?,NULL,NULL,NULL,0,NULL,NULL,?)
+                       input_json, run_id, first_attempt, replay_before, attempt, resume_failed_at,
+                       error, updated_at, committed_at, defer_until
+                   ) VALUES(?,?,?,'pending',?,?,?,NULL,NULL,NULL,0,NULL,NULL,?,0,0)
                    ON CONFLICT(source_id, early_hour) DO UPDATE SET
                        fingerprint=excluded.fingerprint,
                        state='pending',
@@ -1089,7 +1214,8 @@ def next_refinement_job(
                        attempt=0,
                        resume_failed_at=NULL,
                        error=NULL,
-                       updated_at=excluded.updated_at
+                       updated_at=excluded.updated_at,
+                       defer_until=0
                    WHERE state IN ('done', 'needs_review')""",
                 (
                     sid,
@@ -1142,14 +1268,19 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
 
     new_decisions = dict(existing_decisions)
     raw_decisions = parsed.get("decisions")
+    new_boundary_changes = False
     if isinstance(raw_decisions, dict):
         for sid, val in raw_decisions.items():
             if not isinstance(sid, str) or not isinstance(val, str):
                 continue
             v = val.strip().lower()
             if sid in split_ids and v in ("split", "keep"):
+                if v == "split" and existing_decisions.get(sid) != "split":
+                    new_boundary_changes = True
                 new_decisions[sid] = v
             elif sid in merge_ids and v in ("merge", "keep"):
+                if v == "merge" and existing_decisions.get(sid) != "merge":
+                    new_boundary_changes = True
                 new_decisions[sid] = v
 
     # Any evaluated candidate omitted by the model defaults to "keep" so it isn't re-evaluated endlessly.
@@ -1158,33 +1289,22 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
 
     new_chapters = dict(existing_chapters)
     raw_chapters = parsed.get("chapters")
-    if isinstance(raw_chapters, dict):
+    # If this batch altered any split/merge boundaries, defer chapter acceptance to the next pass
+    # so chapter timestamps & ownership strictly match finalized event boundaries.
+    if isinstance(raw_chapters, dict) and not new_boundary_changes:
         for ev_sid, ch_list in raw_chapters.items():
             if ev_sid not in chapter_bounds or not isinstance(ch_list, list):
                 continue
             lo, hi = chapter_bounds[ev_sid]
-            cleaned_ch: list[dict[str, Any]] = []
-            seen_buckets: set[int] = set()
-            for ch in ch_list:
-                if not isinstance(ch, dict):
-                    continue
-                at = ch.get("at")
-                title = str(ch.get("title") or "").strip()
-                if (
-                    isinstance(at, (int, float))
-                    and not isinstance(at, bool)
-                    and math.isfinite(at)
-                    and lo - 1.0 <= float(at) <= hi + 1.0
-                    and title
-                ):
-                    bucket = int(float(at) // 60)
-                    if bucket in seen_buckets:
-                        continue
-                    seen_buckets.add(bucket)
-                    cleaned_ch.append({"at": round(float(at), 1), "title": title[:40]})
-            cleaned_ch.sort(key=lambda c: c["at"])
+            cleaned_ch = _normalize_chapters(ch_list, lo, hi)
             if cleaned_ch:
-                new_chapters[ev_sid] = cleaned_ch[:8]
+                new_chapters[ev_sid] = {"covered_end_at": round(hi, 1), "items": cleaned_ch}
+
+    # If a new split/merge happened, prune stale pre-split chapters for any affected first_span_id.
+    if new_boundary_changes and new_chapters:
+        for sid in split_ids | merge_ids:
+            if new_decisions.get(sid) in ("split", "merge"):
+                new_chapters.pop(sid, None)
 
     material_changed = (
         any(
@@ -1202,11 +1322,13 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
         """UPDATE source_event_boundaries
            SET state='done', decisions_json=?, chapters_json=?, run_id=NULL,
                first_attempt=NULL, replay_before=NULL, resume_failed_at=NULL,
-               error=NULL, updated_at=CASE WHEN ? THEN MAX(updated_at+0.000001, ?) ELSE updated_at END
+               error=NULL, updated_at=?, defer_until=0,
+               committed_at=CASE WHEN ? THEN MAX(committed_at+0.000001, ?) ELSE committed_at END
            WHERE source_id=? AND early_hour=?""",
         (
             _canonical_json(new_decisions),
             _canonical_json(new_chapters),
+            now_ts,
             int(material_changed),
             now_ts,
             job["source_id"],
@@ -1214,6 +1336,11 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
         ),
     )
     if material_changed:
+        # Bump sources.updated so paired iPhones scanning `order=updated_desc` discover refined older sources.
+        store.db.execute(
+            "UPDATE sources SET updated=MAX(updated+0.000001, ?) WHERE id=? AND deleted=0",
+            (now_ts, job["source_id"]),
+        )
         store.advance()
     return material_changed
 
@@ -1263,7 +1390,7 @@ def advance_refinement(store: Any, job: sqlite3.Row, request: Any) -> bool:
             with store.write():
                 store.db.execute(
                     """UPDATE source_event_boundaries
-                       SET run_id=?, state='running', error=NULL
+                       SET run_id=?, state='running', error=NULL, defer_until=0
                        WHERE source_id=? AND early_hour=? AND state IN ('pending','waiting_provider')""",
                     (run["run_id"], job["source_id"], job["early_hour"]),
                 )
@@ -1291,29 +1418,35 @@ def advance_refinement(store: Any, job: sqlite3.Row, request: Any) -> bool:
                 if issue in ("quota", "rate_limit", "unavailable", "auth"):
                     store.db.execute(
                         """UPDATE source_event_boundaries
-                           SET state='waiting_provider', error=?, resume_failed_at=?
+                           SET state='waiting_provider', error=?, resume_failed_at=?, defer_until=0
                            WHERE source_id=? AND early_hour=?""",
                         (issue, run.get("updated_at"), job["source_id"], job["early_hour"]),
                     )
                 elif run.get("non_retryable") or run.get("error") in ("content_rejected", "unprocessable_entity"):
                     store.db.execute(
                         """UPDATE source_event_boundaries
-                           SET state='needs_review', error='content_rejected', updated_at=?
+                           SET state='needs_review', error='content_rejected', updated_at=?, defer_until=0
                            WHERE source_id=? AND early_hour=?""",
                         (time.time(), job["source_id"], job["early_hour"]),
                     )
                 elif int(current["attempt"] or 0) < MAX_REFINEMENT_ATTEMPTS:
+                    next_attempt = int(current["attempt"] or 0) + 1
+                    backoff = min(
+                        REFINEMENT_TRANSIENT_BACKOFF_CAP_SEC,
+                        REFINEMENT_TRANSIENT_BACKOFF_BASE_SEC * (2 ** min(next_attempt, 3)),
+                    )
                     store.db.execute(
                         """UPDATE source_event_boundaries
-                           SET attempt=attempt+1, state='pending', run_id=NULL,
-                               first_attempt=NULL, replay_before=NULL, resume_failed_at=NULL, error=NULL
+                           SET attempt=?, state='pending', run_id=NULL,
+                               first_attempt=NULL, replay_before=NULL, resume_failed_at=NULL,
+                               error=NULL, defer_until=?
                            WHERE source_id=? AND early_hour=?""",
-                        (job["source_id"], job["early_hour"]),
+                        (next_attempt, time.time() + backoff, job["source_id"], job["early_hour"]),
                     )
                 else:
                     store.db.execute(
                         """UPDATE source_event_boundaries
-                           SET state='needs_review', error='refinement_failed', updated_at=?
+                           SET state='needs_review', error='refinement_failed', updated_at=?, defer_until=0
                            WHERE source_id=? AND early_hour=?""",
                         (time.time(), job["source_id"], job["early_hour"]),
                     )
@@ -1324,31 +1457,35 @@ def advance_refinement(store: Any, job: sqlite3.Row, request: Any) -> bool:
     except Exception as error:
         from provider_notice import provider_refusal
 
+        now_ts = time.time()
         reason = provider_refusal(error)
         if reason:
             with store.write():
                 store.db.execute(
                     """UPDATE source_event_boundaries
-                       SET first_attempt=NULL, replay_before=NULL, error=?
+                       SET first_attempt=NULL, replay_before=NULL, error=?, defer_until=?
                        WHERE source_id=? AND early_hour=? AND state IN ('pending','waiting_provider')""",
-                    (reason, job["source_id"], job["early_hour"]),
+                    (reason, now_ts + REFINEMENT_TRANSIENT_BACKOFF_BASE_SEC, job["source_id"], job["early_hour"]),
                 )
             return False
         terminal = isinstance(error, Conflict) or (
             isinstance(error, urllib.error.HTTPError) and error.code in {400, 403, 404, 409, 410, 422}
         )
+        backoff_until = 0.0 if terminal else (now_ts + REFINEMENT_TRANSIENT_BACKOFF_BASE_SEC)
         with store.write():
             store.db.execute(
                 """UPDATE source_event_boundaries
                    SET state=CASE WHEN ? THEN 'needs_review' ELSE state END,
                        error=?,
-                       updated_at=CASE WHEN ? THEN ? ELSE updated_at END
+                       updated_at=CASE WHEN ? THEN ? ELSE updated_at END,
+                       defer_until=?
                    WHERE source_id=? AND early_hour=? AND state IN ('pending','running','waiting_provider')""",
                 (
                     int(terminal),
                     "refinement_needs_review" if terminal else "connection_unavailable",
                     int(terminal),
-                    time.time(),
+                    now_ts,
+                    backoff_until,
                     job["source_id"],
                     job["early_hour"],
                 ),

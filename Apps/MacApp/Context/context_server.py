@@ -946,6 +946,8 @@ class ContextService:
                 pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     stats = pipeline.process_pending_acoustic_batch(self.speech_bridge, limit=4)
+                    if stats.get("tagged", 0) > 0:
+                        self.notify_domain_changed("transcripts")
                     if stats["processed"] == 0 or stats["failed"] > 0:
                         break
             except Exception as error:
@@ -1123,10 +1125,19 @@ class ContextService:
                 else:
                     # When summary queue is idle, advance Layer 2 semantic event boundaries & chapters.
                     now_mono = time.monotonic()
-                    has_active_ev = store.db.execute(
-                        "SELECT 1 FROM source_event_boundaries WHERE state IN ('running','pending','waiting_provider') LIMIT 1"
-                    ).fetchone()
-                    if has_active_ev or now_mono - last_event_scan >= 30.0:
+                    if blocked:
+                        has_active_ev = store.db.execute(
+                            "SELECT 1 FROM source_event_boundaries WHERE state='running' LIMIT 1"
+                        ).fetchone()
+                    else:
+                        has_active_ev = store.db.execute(
+                            """SELECT 1 FROM source_event_boundaries
+                               WHERE state='running'
+                                  OR (state IN ('pending','waiting_provider') AND COALESCE(defer_until, 0) <= ?)
+                               LIMIT 1""",
+                            (now_ts,),
+                        ).fetchone()
+                    if has_active_ev or (not blocked and now_mono - last_event_scan >= 30.0):
                         last_event_scan = now_mono
                         ev_job = timeline_events.next_refinement_job(store, now=now_ts, provider_blocked=blocked)
                         if ev_job is not None:

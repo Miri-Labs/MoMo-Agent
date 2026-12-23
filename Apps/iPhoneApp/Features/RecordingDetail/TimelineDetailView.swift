@@ -287,7 +287,14 @@ struct TimelineDetailView: View {
         let readable = window.paragraphs.filter(\.hasReadableText)
         let target = readable.first(where: { $0.recordedAt >= chapter.at.addingTimeInterval(-1) }) ?? readable.last
         guard let target else { return }
-        readingPosition.scrollTo(id: TimelineDetailEntry.ID.paragraph(target.id), anchor: .top)
+        let turnID = readingTurnID(for: target.id) ?? target.id
+        pendingReadingRestore = nil
+        issuedReadingRestore = nil
+        readyReadingRestore = nil
+        readingPosition.scrollTo(
+            id: TimelineDetailEntry.ID.paragraph(turnID),
+            anchor: viewport.restorationAnchor ?? .top
+        )
     }
 
     private func pendingWindowPlaceholder(_ issue: TimelineIssuePresentation) -> some View {
