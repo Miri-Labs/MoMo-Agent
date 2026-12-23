@@ -263,7 +263,15 @@
     const result = [];
     for (const message of messages) {
       let turn = result.at(-1);
-      if (message.role !== 'assistant' || !turn || turn.role !== 'assistant' || turn.turnID !== message.turnID) {
+      // Do not fold a subsequent segmented bubble into a turn that already owns attachments;
+      // otherwise the earlier bubble's attachment card gets hoisted below later bubbles / choice cards.
+      if (
+        message.role !== 'assistant'
+        || !turn
+        || turn.role !== 'assistant'
+        || turn.turnID !== message.turnID
+        || turn.attachments.length > 0
+      ) {
         // A task may speak again after other tasks. Its run ID is not a unique UI row.
         turn = { id: message.role !== 'assistant' ? message.id : `${message.id}:reply`,
           turnID: message.turnID, role: message.role, state: message.state, sentAtMs: null,

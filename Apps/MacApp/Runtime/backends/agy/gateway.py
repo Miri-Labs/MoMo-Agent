@@ -2753,17 +2753,20 @@ class AgyGateway(SuperAgentGateway):
                         self._finish_run_stream(run_id, "completed")
                         self.publish_live_state()
 
-                    has_unsent_remainder = dropped > 0 or (seg_chunker is not None and seg_chunker.has_buffered_text)
+                    has_buffered = bool(seg_chunker is not None and seg_chunker.has_buffered_text)
+                    has_unsent_remainder = dropped > 0 or has_buffered
                     if aborted_by_barge_in and has_unsent_remainder:
                         if delivered == 0:
+                            count_phrase = f"至少 {dropped} 条" if (dropped > 0 and has_buffered) else f"{max(1, dropped)} 条"
                             self._pending_barge_in_notice = (
-                                f"[系统提示：上一轮你的分段回复尚未向主人发出（共 {max(1, dropped)} 条已因主人插话取消），"
+                                f"[系统提示：上一轮你的分段回复尚未向主人发出（共 {count_phrase}已因主人插话取消），"
                                 "主人并未看到。请直接回应主人本轮新消息。]"
                             )
                         elif dropped > 0:
+                            count_phrase = f"其余至少 {dropped} 条" if has_buffered else f"其余 {dropped} 条"
                             self._pending_barge_in_notice = (
                                 f"[系统提示：上一轮你的分段回复只向主人发出了前 {delivered} 条气泡，"
-                                f"其余 {dropped} 条已因主人插话取消，主人并未看到未发出的段落。请直接衔接并回应主人本轮新消息。]"
+                                f"{count_phrase}已因主人插话取消，主人并未看到未发出的段落。请直接衔接并回应主人本轮新消息。]"
                             )
                         else:
                             self._pending_barge_in_notice = (

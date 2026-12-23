@@ -957,4 +957,31 @@ test('Muse file transfer card classification, extension stripping, HTML sandbox 
     assert.ok(js.includes("card.classList.contains('assistant-card')"), `${baseDir}/chat.js: syncBubbleSpineGroups must include assistant-card`);
   }
 });
+
+test('segmented bubbles sharing turnID keep earlier attachments in chronological order before trailing bubbles', () => {
+  const messages = [
+    { id: 'u1', turnID: 'run1', role: 'user', state: 'complete', blocks: [{ id: 'u1:t', type: 'text', text: '做个页面' }] },
+    { id: 'a0', turnID: 'run1', role: 'assistant', state: 'complete', blocks: [{ id: 'a0:t', type: 'text', text: '好嘞，马上做～' }] },
+    {
+      id: 'a1', turnID: 'run1', role: 'assistant', state: 'complete',
+      blocks: [
+        { id: 'a1:t', type: 'text', text: '页面做好啦。' },
+        { id: 'a1:att', type: 'attachment', attachmentID: 'sha-html', name: 'weekend_coffee.html', cardKind: 'html' }
+      ]
+    },
+    {
+      id: 'a2', turnID: 'run1', role: 'assistant', state: 'complete',
+      blocks: [{ id: 'a2:t', type: 'text', text: '要顺手加地图跳转吗？\n\n```momo-choices\n{"kind":"decision","title":"加地图？","reply":"加地图"}\n```' }]
+    }
+  ];
+  const turns = core.turns(messages);
+  // a0 + a1 (with attachment) form turn[1]; a2 starts turn[2] so a1's HTML card renders right after a1, NOT below a2's choice card.
+  assert.equal(turns.length, 3);
+  assert.equal(turns[1].parts.length, 2);
+  assert.equal(turns[1].attachments.length, 1);
+  assert.equal(turns[1].attachments[0].name, 'weekend_coffee.html');
+  assert.equal(turns[2].parts.length, 1);
+  assert.equal(turns[2].attachments.length, 0);
+  assert.ok(turns[2].parts[0].text.includes('momo-choices'));
+});
 console.log(`${passed} renderer core tests passed`);

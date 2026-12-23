@@ -357,6 +357,7 @@ enum NativeChatModel {
                 procID = nil; procMids = []; procBlocks = []
             }
 
+            var seenAttachmentIDs: Set<String> = []
             for m in turnSlice {
                 var textParts: [(id: String, text: String, streaming: Bool)] = []
                 for (bi, blk) in m.blocks.enumerated() {
@@ -379,13 +380,17 @@ enum NativeChatModel {
                     flushProcess()
                     flushTextParts(textParts, message: m, snapshot: snapshot, into: &items)
                 }
+                // Emit attachments right after their owning segmented bubble so earlier file/HTML cards
+                // never get hoisted below later bubbles or trailing momo-choices cards.
+                let msgAttachments = extractAttachments(from: [m])
+                if !msgAttachments.isEmpty {
+                    flushProcess()
+                    for att in msgAttachments where seenAttachmentIDs.insert(att.id).inserted {
+                        items.append(.assistantAttachment(.init(id: "att:\(msg.turnID):\(att.id)", messageIDs: [m.id], item: att)))
+                    }
+                }
             }
             flushProcess()
-
-            let mids = turnSlice.map(\.id)
-            for att in extractAttachments(from: Array(turnSlice)) {
-                items.append(.assistantAttachment(.init(id: "att:\(msg.turnID):\(att.id)", messageIDs: mids, item: att)))
-            }
             idx = turnEnd
         }
 

@@ -178,6 +178,41 @@ final class ChatRendererTests: XCTestCase {
         let attRows = items.compactMap { if case .assistantAttachment(let r) = $0 { return r }; return nil }
         XCTAssertEqual(attRows.map(\.item.cardKind), ["html", "image", "video", "markdown"])
         XCTAssertEqual(attRows[0].item.title, "你好，我是 MoMo")
+
+        // Same-turnID segmented bubbles: earlier bubble's attachment must stay right after its bubble,
+        // never hoisted below a later segmented bubble / trailing momo-choices card.
+        let segAck = AgentChatMessage(
+            id: "seg-ack", turnID: "same-run", role: "assistant",
+            blocks: [.init(id: "seg-ack:t", content: .text("好嘞，这就给你做～"))],
+            state: .complete
+        )
+        let segHtml = AgentChatMessage(
+            id: "seg-0", turnID: "same-run", role: "assistant",
+            blocks: [
+                .init(id: "seg-0:t", content: .text("页面做好啦。")),
+                .init(id: "seg-0:att", content: .attachment(htmlDoc))
+            ],
+            state: .complete
+        )
+        let segChoices = AgentChatMessage(
+            id: "seg-1", turnID: "same-run", role: "assistant",
+            blocks: [.init(id: "seg-1:t", content: .text("要顺手加地图跳转吗？\n\n```momo-choices\n{\"kind\":\"decision\",\"title\":\"加地图？\",\"reply\":\"加地图\"}\n```"))],
+            state: .complete
+        )
+        let segItems = NativeChatModel.buildItems(from: ChatRenderSnapshot(
+            sessionID: UUID(),
+            messages: [segAck, segHtml, segChoices],
+            busy: false, stopped: false, readingPosition: nil, contextState: .idle, canRegenerate: false
+        ))
+        let segKinds: [String] = segItems.map {
+            switch $0 {
+            case .assistantBubble: return "bubble"
+            case .assistantAttachment: return "attachment"
+            case .choiceCard: return "choice"
+            default: return "other"
+            }
+        }
+        XCTAssertEqual(segKinds, ["bubble", "bubble", "attachment", "bubble", "choice"])
         XCTAssertEqual(attRows[0].item.htmlPreview?.heading, "嗨，我是 MoMo")
         XCTAssertEqual(attRows[0].item.htmlPreview?.actions, ["换一种语言", "放个小烟花"])
         XCTAssertEqual(attRows[1].item.aspectRatio ?? 0, 0.8, accuracy: 0.02)
