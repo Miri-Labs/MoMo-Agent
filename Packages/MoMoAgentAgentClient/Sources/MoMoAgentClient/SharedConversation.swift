@@ -843,6 +843,7 @@ extension AgentClient {
                     dict["data"] = data.base64EncodedString()
                 }
                 if let text = item.text { dict["text"] = text }
+                if let presentation = item.presentation { dict["presentation"] = presentation }
                 if let preview = item.preview { dict["preview"] = preview.base64EncodedString() }
                 if let recording = item.recording {
                     dict["recording"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(recording))
