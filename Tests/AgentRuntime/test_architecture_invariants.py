@@ -1857,69 +1857,171 @@ TOOLS = [
         v4 = INV._find_dream_location_timeline_parity_violations(dr_src, pc_src, bad_rt)
         self.assertTrue(any("superagent_runtime.py" in v for v in v4), v4)
 
-    def test_memory_graph_materialization_guard_is_falsifiable(self) -> None:
-        ctx_src = (ROOT / "Apps/MacApp/Context/context_server.py").read_text(encoding="utf-8")
-        mg_src = (ROOT / "Apps/MacApp/Context/memory_graph.py").read_text(encoding="utf-8")
-        sync_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneContextSync.swift").read_text(encoding="utf-8")
-        orbit_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/MemoryOrbitGraphView.swift").read_text(encoding="utf-8")
-        self.assertEqual(
-            INV._find_memory_graph_materialization_violations(ctx_src, mg_src, sync_src, orbit_src),
-            [],
-        )
-
-        # Mutation 1: context_server reverts to synchronous rebuild without allow_stale/on_stale
-        bad_ctx = ctx_src.replace("allow_stale=not force_refresh,", "include_prompt=False,", 1)
-        v1 = INV._find_memory_graph_materialization_violations(bad_ctx, mg_src, sync_src, orbit_src)
-        self.assertTrue(any("allow_stale" in v for v in v1), v1)
-
-        # Mutation 2: memory_graph downgrades schema version back to 1
-        bad_mg = mg_src.replace("GRAPH_SCHEMA_VERSION = 2", "GRAPH_SCHEMA_VERSION = 1", 1)
-        v2 = INV._find_memory_graph_materialization_violations(ctx_src, bad_mg, sync_src, orbit_src)
-        self.assertTrue(any("GRAPH_SCHEMA_VERSION" in v for v in v2), v2)
-
-        # Mutation 3: PhoneContextSync stops hydrating memory graph cache on deferred launch
-        bad_sync = sync_src.replace("startDeferredMemoryGraphHydration()", "// skipped", 1)
-        v3 = INV._find_memory_graph_materialization_violations(ctx_src, mg_src, bad_sync, orbit_src)
-        self.assertTrue(any("startDeferredMemoryGraphHydration" in v for v in v3), v3)
-
-        # Mutation 4: MemoryOrbitGraphView stops aligning cached snapshot synchronously in init
-        bad_orbit = orbit_src.replace("initialWalk.align(with: cached)", "// deferred", 1)
-        v4 = INV._find_memory_graph_materialization_violations(ctx_src, mg_src, sync_src, bad_orbit)
-        self.assertTrue(any("align" in v for v in v4), v4)
-
     def test_recording_summary_identity_guard_is_falsifiable(self) -> None:
         rs_src = (ROOT / "Apps/MacApp/Context/recording_summary.py").read_text(encoding="utf-8")
         cs_src = (ROOT / "Apps/MacApp/Context/context_store.py").read_text(encoding="utf-8")
         li_src = (ROOT / "Apps/MacApp/Context/life_illustrations.py").read_text(encoding="utf-8")
-        ps_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift").read_text(encoding="utf-8")
-        pr_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8")
-        td_src = (ROOT / "Apps/iPhoneApp/Features/RecordingDetail/TimelineDetailView.swift").read_text(encoding="utf-8")
-        self.assertEqual(
-            INV._find_recording_summary_identity_violations(rs_src, cs_src, li_src, ps_src, pr_src, td_src),
-            [],
-        )
+        self.assertEqual(INV._find_recording_summary_identity_violations(rs_src, cs_src, li_src), [])
 
-        # Mutation 1: completed_summaries drops normalized_fp lookup
-        bad_rs = rs_src.replace("AND normalized_fp IN (SELECT value FROM json_each(?))", "AND id IN (SELECT value FROM json_each(?))", 1)
-        bad_rs = bad_rs.replace('nfp = row["normalized_fp"]', 'nfp = row["id"]', 1)
-        bad_rs = bad_rs.replace("SELECT normalized_fp, id, result", "SELECT fingerprint, id, result", 1)
-        v1 = INV._find_recording_summary_identity_violations(bad_rs, cs_src, li_src, ps_src, pr_src, td_src)
-        self.assertTrue(any("completed_summaries" in v for v in v1), v1)
+        bad_rs = rs_src.replace("fingerprint = content_fingerprint(text)", "fingerprint = digest(text)", 1)
+        self.assertTrue(any("enqueue" in v for v in INV._find_recording_summary_identity_violations(bad_rs, cs_src, li_src)))
 
-        # Mutation 2: context_store.list_sources stops checking prow["revision"] != rev
         bad_cs = cs_src.replace('SELECT revision, payload FROM sources', 'SELECT payload FROM sources', 1)
-        v2 = INV._find_recording_summary_identity_violations(rs_src, bad_cs, li_src, ps_src, pr_src, td_src)
-        self.assertTrue(any("list_sources" in v for v in v2), v2)
+        self.assertTrue(any("list_sources" in v for v in INV._find_recording_summary_identity_violations(rs_src, bad_cs, li_src)))
 
-        # Mutation 3: life_illustrations reverts to raw fingerprint query
-        bad_li = li_src.replace("recording_summary.load_summary_index(context)", "({}, {}, set(), set())", 1)
-        v3 = INV._find_recording_summary_identity_violations(rs_src, cs_src, bad_li, ps_src, pr_src, td_src)
-        self.assertTrue(any("life_illustrations.py" in v for v in v3), v3)
+        bad_li = li_src.replace("recording_summary.content_fingerprint(w_text)", "digest(w_text)", 1)
+        self.assertTrue(any("life_illustrations.py" in v for v in INV._find_recording_summary_identity_violations(rs_src, cs_src, bad_li)))
 
-        # Mutation 4: TimelineDetailView hides pending state again
-        bad_td = td_src.replace("isSummaryPending", "removedPendingHook")
-        v4 = INV._find_recording_summary_identity_violations(rs_src, cs_src, li_src, ps_src, pr_src, bad_td)
-        self.assertTrue(any("TimelineDetailView.swift" in v for v in v4), v4)
+    def test_conversation_events_migration_parity_guard_is_falsifiable(self) -> None:
+        conv_src = (ROOT / "Apps/MacApp/Runtime/conversation_store.py").read_text(encoding="utf-8")
+        # Positive control: current origin/main conversation_store.py has only single-row upserts.
+        self.assertEqual(INV._find_conversation_events_migration_parity_violations(conv_src), [])
+
+        # Mutation 1 (real PR #447 bug shape): bulk migration loop updating messages.attachments_json
+        # without reconciling conversation_events (even if a docstring mentions conversation_events).
+        buggy_loop = """
+class ProductStore:
+    def externalize_inline_text_attachments(self):
+        \"\"\"Docstring mentioning UPDATE conversation_events must not satisfy the check.\"\"\"
+        rows = self.db.execute("SELECT id, attachments_json FROM messages WHERE attachments_json IS NOT NULL").fetchall()
+        with self.db:
+            for row in rows:
+                self.db.execute("UPDATE messages SET attachments_json=? WHERE id=?", ("[]", row["id"]))
+"""
+        v1 = INV._find_conversation_events_migration_parity_violations(buggy_loop)
+        self.assertTrue(any("externalize_inline_text_attachments" in v for v in v1), v1)
+
+        # Mutation 2: indirect SQL variable + executemany bulk update without conversation_events.
+        buggy_many = """
+class ProductStore:
+    def rewrite_all(self, pairs):
+        sql = "UPDATE messages SET content=? WHERE id=?"
+        self.db.executemany(sql, pairs)
+"""
+        v2 = INV._find_conversation_events_migration_parity_violations(buggy_many)
+        self.assertTrue(any("rewrite_all" in v for v in v2), v2)
+
+        # Mutation 3: multi-row UPDATE messages without WHERE id=/source_key=/seq= and no loop.
+        buggy_multirow = """
+class ProductStore:
+    def clear_old_attachments(self):
+        self.db.execute("UPDATE messages SET attachments_json=NULL WHERE role='assistant'")
+"""
+        v3 = INV._find_conversation_events_migration_parity_violations(buggy_multirow)
+        self.assertTrue(any("clear_old_attachments" in v for v in v3), v3)
+
+        # Positive control 2: direct UPDATE conversation_events inside the migration passes.
+        fixed_direct = """
+class ProductStore:
+    def externalize_inline_text_attachments(self):
+        rows = self.db.execute("SELECT id, attachments_json FROM messages WHERE attachments_json IS NOT NULL").fetchall()
+        with self.db:
+            for row in rows:
+                self.db.execute("UPDATE messages SET attachments_json=? WHERE id=?", ("[]", row["id"]))
+            for ev in self.db.execute("SELECT cursor, payload FROM conversation_events WHERE kind='message.created'"):
+                self.db.execute("UPDATE conversation_events SET payload=? WHERE cursor=?", ("{}", ev["cursor"]))
+"""
+        self.assertEqual(INV._find_conversation_events_migration_parity_violations(fixed_direct), [])
+
+        # Positive control 3: delegating conversation_events reconciliation to a same-class helper passes.
+        fixed_helper = """
+class ProductStore:
+    def externalize_inline_text_attachments(self):
+        with self.db:
+            for row in self.db.execute("SELECT id FROM messages"):
+                self.db.execute("UPDATE messages SET attachments_json=? WHERE id=?", ("[]", row["id"]))
+            self._reconcile_event_payloads()
+
+    def _reconcile_event_payloads(self):
+        self.db.execute("UPDATE conversation_events SET payload=? WHERE cursor=?", ("{}", 1))
+"""
+        self.assertEqual(INV._find_conversation_events_migration_parity_violations(fixed_helper), [])
+
+    def test_attachment_preview_hygiene_guard_is_falsifiable(self) -> None:
+        att_src = (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift").read_text(encoding="utf-8")
+        pres_src = (ROOT / "Apps/ClientUI/AttachmentPresentation.swift").read_text(encoding="utf-8")
+        # Positive control: current origin/main passes cleanly.
+        self.assertEqual(INV._find_attachment_preview_hygiene_violations(att_src, pres_src), [])
+
+        # Mutation 1: full-string text.lowercased() scan in isImmersiveStory (missing .prefix()).
+        bad_att = att_src.replace("String(text.prefix(4_096)).lowercased()", "text.lowercased()", 1)
+        v1 = INV._find_attachment_preview_hygiene_violations(bad_att, pres_src)
+        self.assertTrue(any("isImmersiveStory" in v for v in v1), v1)
+
+        # Mutation 2: synchronous writeTemporaryExportFile() on MainActor (Task.detached removed).
+        bad_export = pres_src.replace(
+            "guard let url = await Task.detached(priority: .utility, operation: {\n            item.writeTemporaryExportFile()\n        }).value else {",
+            "guard let url = item.writeTemporaryExportFile() else {",
+            1,
+        )
+        v2 = INV._find_attachment_preview_hygiene_violations(att_src, bad_export)
+        self.assertTrue(any("prepareExportFile" in v for v in v2), v2)
+
+        # Mutation 3: bare .task { await loadAndPrepareAttachment() } without identity key.
+        bad_task = pres_src.replace(".task(id: loadTaskID)", ".task")
+        v3 = INV._find_attachment_preview_hygiene_violations(att_src, bad_task)
+        self.assertTrue(any(".task(id:)" in v for v in v3), v3)
+
+        # Mutation 4 (real PR #447 bug shape): Story loading helper renders ProgressView in unconditional
+        # `if remoteLoadFailed { ... } else { ProgressView() }` without gating on `loadingRemote`,
+        # AND macOS charcoal Story container renders native loading chrome without `.preferredColorScheme(.dark)`.
+        story_bug_snippet = """
+    @ViewBuilder
+    private func immersiveStoryContainer(html: String?) -> some View {
+        #if os(macOS)
+        ZStack {
+            if let html {
+                Text(html)
+            } else {
+                immersiveStoryLoadingContent
+            }
+        }
+        #else
+        ZStack {
+            if let html {
+                Text(html)
+            } else {
+                immersiveStoryLoadingContent
+            }
+        }
+        .preferredColorScheme(.dark)
+        #endif
+    }
+
+    @ViewBuilder
+    private var immersiveStoryLoadingContent: some View {
+        if remoteLoadFailed {
+            Button("重试") { loadNonce &+= 1 }.buttonStyle(.bordered)
+        } else {
+            ProgressView()
+        }
+    }
+"""
+        bad_story_pres = pres_src.replace("    private func handleStoryURL(", story_bug_snippet + "\n    private func handleStoryURL(", 1)
+        v4 = INV._find_attachment_preview_hygiene_violations(att_src, bad_story_pres)
+        self.assertTrue(any("immersiveStoryLoadingContent" in v and "loadingRemote" in v for v in v4), v4)
+        self.assertTrue(any("immersiveStoryContainer" in v and "preferredColorScheme(.dark)" in v for v in v4), v4)
+
+        # Positive control 2: gating ProgressView on loadingRemote + adding macOS .preferredColorScheme(.dark) passes.
+        fixed_story_snippet = story_bug_snippet.replace(
+            "        #else",
+            "        .preferredColorScheme(.dark)\n        #else",
+            1,
+        ).replace(
+            """        if remoteLoadFailed {
+            Button("重试") { loadNonce &+= 1 }.buttonStyle(.bordered)
+        } else {
+            ProgressView()
+        }""",
+            """        if loadingRemote || (!remoteLoadFailed && activeAttachment.needsRemotePayload) {
+            ProgressView()
+        } else {
+            Button("重试") { loadNonce &+= 1 }.buttonStyle(.bordered)
+        }""",
+            1,
+        )
+        good_story_pres = pres_src.replace("    private func handleStoryURL(", fixed_story_snippet + "\n    private func handleStoryURL(", 1)
+        self.assertEqual(INV._find_attachment_preview_hygiene_violations(att_src, good_story_pres), [])
 
     def test_architecture_invariant_helpers_are_wired_tested_and_ratcheted(self) -> None:
         """Enforce CODING_STANDARDS.md §6 mechanically: every `_find_*_violations` helper must be

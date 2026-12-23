@@ -877,4 +877,22 @@ test('chat.css defines Muse spine corners and refined centered three-dot wave ac
     assert.ok(css.includes('transform: translateY(0) scale(.96)'), `${cssPath}: typing-wave resting baseline must center on y=0`);
   }
 });
+
+test('mobile chat locks pinch-to-zoom on native iOS and Android/Web while preserving horizontal scrollers', () => {
+  for (const htmlPath of [
+    path.join(web, 'index.html'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/index.html')
+  ]) {
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    assert.match(html, /maximum-scale=1(?:\.0)?\b/, `${htmlPath}: must lock maximum-scale=1`);
+    assert.ok(html.includes('user-scalable=no'), `${htmlPath}: must set user-scalable=no`);
+  }
+  const css = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+  assert.ok(css.includes('touch-action: pan-y;'), 'chat.css: must lock coarse-pointer touch-action to pan-y');
+  assert.ok(css.includes('.table-scroll') && css.includes('.katex-display'), 'chat.css: must keep horizontal scrollers');
+  const nativeSurface = fs.readFileSync(path.join(__dirname, '../../Apps/ClientUI/NativeChatSurface.swift'), 'utf8');
+  assert.ok(!nativeSurface.includes('WKWebView'), 'NativeChatSurface.swift: iOS chat must not use WKWebView');
+  assert.ok(nativeSurface.includes('bouncesZoom = false'), 'NativeChatSurface.swift: must disable bouncesZoom');
+  assert.ok(nativeSurface.includes('pinchGestureRecognizer?.isEnabled = false'), 'NativeChatSurface.swift: must disable pinchGestureRecognizer');
+});
 console.log(`${passed} renderer core tests passed`);

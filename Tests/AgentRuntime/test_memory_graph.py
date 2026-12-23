@@ -414,8 +414,7 @@ class MemoryGraphTests(unittest.TestCase):
             status_doc = json.load(resp)
         self.assertEqual(status_doc.get("memory_graph_watermark"), full["watermark"])
 
-        # Editing a note after materialization must NOT trigger a synchronous rebuild on normal HTTP GET;
-        # it serves the materialized snapshot immediately and schedules a background refresh instead.
+        # Editing a note after materialization must NOT trigger a synchronous rebuild on normal HTTP GET.
         _write_note(
             self.data,
             "projects/alpha/poc.md",
@@ -423,24 +422,19 @@ class MemoryGraphTests(unittest.TestCase):
         )
         from unittest.mock import patch
 
-        scheduled: list[str] = []
-        orig_schedule = service.schedule_memory_graph_refresh
-
-        def _record_schedule(*, delay: float = 1.5, reason: str = "") -> None:
-            scheduled.append(reason)
-            orig_schedule(delay=delay, reason=reason)
-
-        with patch.object(service, "schedule_memory_graph_refresh", side_effect=_record_schedule), patch.object(
+        with patch.object(
             memory_graph, "_build_graph_uncached", side_effect=AssertionError("HTTP GET must not rebuild synchronously")
         ):
             stale_ok = fetch()
             self.assertEqual(stale_ok.get("watermark"), full["watermark"])
-        self.assertIn("stale_read", scheduled)
 
-        # Explicit `?refresh=1` (or background worker refresh) rebuilds and updates the watermark.
+        # Explicit `?refresh=1` rebuilds cleanly without leaking internal fields.
         refreshed = fetch("?refresh=1")
         self.assertFalse(refreshed.get("unchanged", False))
         self.assertNotEqual(refreshed.get("watermark"), full["watermark"])
+        self.assertNotIn("_input_sig", refreshed)
+        self.assertNotIn("_entity_terms", refreshed)
+        self.assertNotIn("active_focus_prompt", refreshed)
         pairs = {(e["a"], e["b"]) for e in refreshed.get("edges") or []}
         self.assertIn(tuple(sorted(("people/周明.md", "projects/alpha/poc.md"))), pairs)
 

@@ -51,6 +51,7 @@ data class AgentAttachment(
     val preview: String? = null,
     val recording: RecordingReference? = null,
     @SerialName("asset_sha256") val assetSha256: String? = null,
+    val presentation: String? = null,
 ) {
     companion object {
         const val MAX_ATTACHMENT_COUNT: Int = 9

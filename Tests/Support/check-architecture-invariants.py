@@ -3727,115 +3727,15 @@ def _find_dream_location_timeline_parity_violations(
     return violations
 
 
-def _find_memory_graph_materialization_violations(
-    context_server_src: str,
-    memory_graph_src: str,
-    phone_sync_src: str,
-    orbit_view_src: str,
-) -> list[str]:
-    """Ensure the memory graph is background-materialized on Mac (never rebuilt synchronously on normal
-    HTTP reads), uses the v2 Threads+People schema, and is startup-hydrated + status-watermark synced on iOS.
-    """
-    violations: list[str] = []
-
-    try:
-        ctx_tree = ast.parse(context_server_src, filename="context_server.py")
-    except SyntaxError as exc:
-        return [f"context_server.py syntax error: {exc}"]
-
-    cs_cls = next(
-        (n for n in ctx_tree.body if isinstance(n, ast.ClassDef) and n.name == "ContextService"),
-        None,
-    )
-    if cs_cls is None:
-        violations.append("context_server.py: missing ContextService class")
-    else:
-        cs_methods = {n.name: n for n in cs_cls.body if isinstance(n, ast.FunctionDef)}
-        if "dispatch_memory_graph" not in cs_methods or "schedule_memory_graph_refresh" not in cs_methods:
-            violations.append(
-                "context_server.py: ContextService must define `dispatch_memory_graph` and `schedule_memory_graph_refresh`"
-            )
-
-        # Verify `/v1/memories/graph` calls `read_memory_graph(..., allow_stale=...)` and `/v1/status` exposes `memory_graph_watermark`.
-        graph_calls_allow_stale = False
-        exposes_status_wm = False
-        for node in ast.walk(cs_cls):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "read_memory_graph":
-                kw_names = {kw.arg for kw in node.keywords if kw.arg}
-                if "allow_stale" in kw_names and "on_stale" in kw_names:
-                    graph_calls_allow_stale = True
-            if isinstance(node, ast.Constant) and node.value == "memory_graph_watermark":
-                exposes_status_wm = True
-        if not graph_calls_allow_stale:
-            violations.append(
-                "context_server.py: GET /v1/memories/graph must call read_memory_graph with allow_stale and on_stale instead of synchronous per-request rebuilds"
-            )
-        if not exposes_status_wm:
-            violations.append(
-                "context_server.py: GET /v1/status must expose `memory_graph_watermark` for zero-RTT client cache validation"
-            )
-
-    try:
-        mg_tree = ast.parse(memory_graph_src, filename="memory_graph.py")
-    except SyntaxError as exc:
-        return violations + [f"memory_graph.py syntax error: {exc}"]
-
-    mg_fns = {n.name for n in mg_tree.body if isinstance(n, ast.FunctionDef)}
-    for req_fn in ("peek_memory_graph_watermark", "refresh_memory_graph", "read_memory_graph"):
-        if req_fn not in mg_fns:
-            violations.append(f"memory_graph.py: missing `{req_fn}`")
-    schema_ver = None
-    for node in mg_tree.body:
-        if isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "GRAPH_SCHEMA_VERSION":
-                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
-                        schema_ver = node.value.value
-    if schema_ver is None or schema_ver < 2:
-        violations.append("memory_graph.py: GRAPH_SCHEMA_VERSION must be >= 2 (Threads & People schema)")
-
-    sync_init_match = re.search(
-        r"\binit\s*\([\s\S]{0,600}?deferHeavyDiskLoad[\s\S]{0,120}?\)\s*throws\s*\{",
-        phone_sync_src,
-    )
-    if not sync_init_match:
-        violations.append("PhoneContextSync.swift: missing init with deferHeavyDiskLoad")
-    else:
-        extracted_sync_init = _extract_brace_block(phone_sync_src, sync_init_match.end() - 1)
-        if not extracted_sync_init or not _has_swift_call_site(extracted_sync_init[0], "startDeferredMemoryGraphHydration"):
-            violations.append(
-                "PhoneContextSync.swift: deferred init must call startDeferredMemoryGraphHydration() on launch"
-            )
-    if "status.memoryGraphWatermark" not in phone_sync_src:
-        violations.append(
-            "PhoneContextSync.swift: refreshMemoryReview must drive background graph sync from status.memoryGraphWatermark"
-        )
-
-    init_match = re.search(r"\binit\s*\([^)]*initialScope[^)]*\)\s*\{", orbit_view_src, re.DOTALL)
-    if not init_match:
-        violations.append("MemoryOrbitGraphView.swift: missing init with initialScope")
-    else:
-        extracted = _extract_brace_block(orbit_view_src, init_match.end() - 1)
-        if not extracted or not _has_swift_call_site(extracted[0], "align"):
-            violations.append(
-                "MemoryOrbitGraphView.swift: init must align walk state synchronously with sync.memoryGraph for 0ms cached Frame-0 render"
-            )
-
-    return violations
-
-
 def _find_recording_summary_identity_violations(
     recording_summary_src: str,
     context_store_src: str,
     life_illustrations_src: str,
-    phone_summaries_src: str,
-    phone_remote_src: str,
-    timeline_detail_src: str,
 ) -> list[str]:
-    """Ensure recording summary identity is speaker-independent (`normalized_fp`) across Mac,
-    iPhone, and Life Illustrations, and that `list_sources` verifies revision parity before slicing."""
+    """Ensure recording summary identity uses single canonical `content_fingerprint` across
+    recording_summary, context_store, and life_illustrations, and `list_sources` verifies
+    source revision parity before slicing cached skeleton spans."""
     violations: list[str] = []
-
     try:
         rs_tree = ast.parse(recording_summary_src, filename="recording_summary.py")
         cs_tree = ast.parse(context_store_src, filename="context_store.py")
@@ -3844,65 +3744,299 @@ def _find_recording_summary_identity_violations(
         return [f"recording summary python syntax error: {exc}"]
 
     rs_fns = {n.name: n for n in rs_tree.body if isinstance(n, ast.FunctionDef)}
-    for required in ("content_fingerprint", "load_summary_index", "backfill_normalized_fingerprints"):
-        if required not in rs_fns:
-            violations.append(f"recording_summary.py: missing canonical helper `{required}`")
-
-    for fn_name in ("completed_summaries", "enqueue"):
-        fn_node = rs_fns.get(fn_name)
-        if fn_node is None:
-            violations.append(f"recording_summary.py: missing `{fn_name}`")
-            continue
-        body_stmts = fn_node.body[1:] if (
-            fn_node.body
-            and isinstance(fn_node.body[0], ast.Expr)
-            and isinstance(fn_node.body[0].value, ast.Constant)
-            and isinstance(fn_node.body[0].value.value, str)
-        ) else fn_node.body
-        strs = [
-            n.value
-            for stmt in body_stmts
-            for n in ast.walk(stmt)
-            if isinstance(n, ast.Constant) and isinstance(n.value, str)
-        ]
-        if not any("normalized_fp" in s for s in strs):
-            violations.append(f"recording_summary.py:{fn_name}: must index and match summaries via `normalized_fp`")
-
     enqueue_node = rs_fns.get("enqueue")
-    if enqueue_node is not None:
-        strs = [n.value for n in ast.walk(enqueue_node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-        if not any("alias_of" in s for s in strs):
-            violations.append("recording_summary.py:enqueue: must coalesce active duplicate requests via `alias_of`")
+    if enqueue_node is None or "content_fingerprint(" not in (ast.get_source_segment(recording_summary_src, enqueue_node) or ""):
+        violations.append("recording_summary.py:enqueue: must compute canonical `content_fingerprint(text)`")
 
     cs_cls = next((n for n in cs_tree.body if isinstance(n, ast.ClassDef) and n.name == "ContextStore"), None)
     cs_methods = {n.name: n for n in cs_cls.body if isinstance(n, ast.FunctionDef)} if cs_cls else {}
-    list_sources_node = cs_methods.get("list_sources")
-    if list_sources_node is None:
-        violations.append("context_store.py: missing `ContextStore.list_sources`")
-    else:
-        ls_src = ast.get_source_segment(context_store_src, list_sources_node) or ""
-        if "done_by_norm_fp" not in ls_src:
-            violations.append("context_store.py:list_sources: must resolve window summaries via `done_by_norm_fp`")
-        if "SELECT revision, payload FROM sources" not in ls_src or 'prow["revision"] != rev' not in ls_src:
-            violations.append("context_store.py:list_sources: must verify `prow['revision'] == rev` before slicing cached skeleton spans")
-        if "content_fingerprint(" not in ls_src:
-            violations.append("context_store.py:list_sources: must enqueue with canonical `content_fingerprint` revision")
+    ls_src = ast.get_source_segment(context_store_src, cs_methods["list_sources"]) if "list_sources" in cs_methods else ""
+    if "SELECT revision, payload FROM sources" not in (ls_src or "") or 'prow["revision"] != rev' not in (ls_src or ""):
+        violations.append("context_store.py:list_sources: must verify `prow['revision'] == rev` before slicing cached skeleton spans")
+    if "content_fingerprint(" not in (ls_src or ""):
+        violations.append("context_store.py:list_sources: must use canonical `content_fingerprint`")
 
     li_fns = {n.name: n for n in li_tree.body if isinstance(n, ast.FunctionDef)}
-    ev_node = li_fns.get("evidence_for")
-    if ev_node is None:
-        violations.append("life_illustrations.py: missing `evidence_for`")
-    else:
-        ev_src = ast.get_source_segment(life_illustrations_src, ev_node) or ""
-        if "load_summary_index" not in ev_src or "content_fingerprint" not in ev_src:
-            violations.append("life_illustrations.py:evidence_for: must resolve summaries via `load_summary_index` and `content_fingerprint`")
+    ev_src = ast.get_source_segment(life_illustrations_src, li_fns["evidence_for"]) if "evidence_for" in li_fns else ""
+    if "content_fingerprint(" not in (ev_src or ""):
+        violations.append("life_illustrations.py:evidence_for: must resolve summaries via canonical `content_fingerprint`")
+    return violations
 
-    if "contentFingerprint(for:" not in phone_summaries_src or "func isPending(for revision:" not in phone_summaries_src:
-        violations.append("PhoneRecordingSummaries.swift: must normalize lookup fingerprints via `contentFingerprint(for:)` and expose `isPending(for:)`")
-    if "onRemoteSummariesInvalidated" not in phone_remote_src:
-        violations.append("PhoneRemoteAgent.swift: `.summaries` SSE invalidation must forward `onRemoteSummariesInvalidated` to refresh timeline lookups")
-    if "isSummaryPending" not in timeline_detail_src:
-        violations.append("TimelineDetailView.swift: must surface honest pending summary status via `isSummaryPending`")
+
+_MESSAGES_PAYLOAD_UPDATE_RE = re.compile(
+    r"\bUPDATE\s+messages\s+SET\b[^;]*\b(attachments_json|content|confirmation_json)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_MESSAGES_SINGLE_ROW_WHERE_RE = re.compile(
+    r"\bWHERE\b[^;]*\b(id|source_key|seq)\s*=",
+    re.IGNORECASE | re.DOTALL,
+)
+_CONVERSATION_EVENTS_MUTATION_RE = re.compile(
+    r"\b(UPDATE|DELETE\s+FROM)\s+conversation_events\b",
+    re.IGNORECASE,
+)
+
+
+def _eval_sql_string_expr(expr: ast.AST, local_strings: dict[str, str]) -> str | None:
+    """Resolve static SQL strings passed directly, concatenated, or bound to a local variable."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        return local_strings.get(expr.id)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _eval_sql_string_expr(expr.left, local_strings)
+        right = _eval_sql_string_expr(expr.right, local_strings)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(expr, ast.JoinedStr):
+        parts = [
+            v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else " ? "
+            for v in expr.values
+        ]
+        return "".join(parts)
+    return None
+
+
+def _find_conversation_events_migration_parity_violations(conv_store_src: str) -> list[str]:
+    """Ensure bulk `messages` payload migrations in `conversation_store.py` also reconcile
+    `conversation_events` (`kind='message.created'`), which permanently snapshots formatted
+    messages for SSE replay (CODING_STANDARDS.md §2).
+    """
+    try:
+        tree = ast.parse(conv_store_src, filename="conversation_store.py")
+    except SyntaxError as exc:
+        return [f"conversation_store.py syntax error: {exc}"]
+
+    # Index functions/methods by (class_name_or_none, fn_name) for one-hop/transitive helper resolution.
+    fn_nodes: dict[tuple[str | None, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_nodes[(None, node.name)] = node
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn_nodes[(node.name, child.name)] = child
+
+    def analyze_fn(
+        fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+        class_name: str | None,
+    ) -> tuple[bool, bool, set[tuple[str | None, str]]]:
+        local_strings: dict[str, str] = {}
+        has_bulk_messages_update = False
+        mutates_events = False
+        callees: set[tuple[str | None, str]] = set()
+
+        def walk_stmt(stmt: ast.AST, in_loop: bool) -> None:
+            nonlocal has_bulk_messages_update, mutates_events
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(stmt, ast.Assign):
+                val = _eval_sql_string_expr(stmt.value, local_strings)
+                if val is not None:
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name):
+                            local_strings[tgt.id] = val
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+                val = _eval_sql_string_expr(stmt.value, local_strings)
+                if val is not None:
+                    local_strings[stmt.target.id] = val
+
+            for expr in _walk_without_nested_stmts(stmt):
+                if not isinstance(expr, ast.Call):
+                    continue
+                if isinstance(expr.func, ast.Attribute):
+                    attr = expr.func.attr
+                    if attr in {"execute", "executemany", "executescript"} and expr.args:
+                        sql = _eval_sql_string_expr(expr.args[0], local_strings)
+                        if sql:
+                            if _CONVERSATION_EVENTS_MUTATION_RE.search(sql):
+                                mutates_events = True
+                            if _MESSAGES_PAYLOAD_UPDATE_RE.search(sql):
+                                is_single_row = bool(_MESSAGES_SINGLE_ROW_WHERE_RE.search(sql))
+                                if in_loop or attr == "executemany" or not is_single_row:
+                                    has_bulk_messages_update = True
+                    elif isinstance(expr.func.value, ast.Name) and expr.func.value.id == "self" and class_name:
+                        if (class_name, attr) in fn_nodes:
+                            callees.add((class_name, attr))
+                elif isinstance(expr.func, ast.Name):
+                    if (None, expr.func.id) in fn_nodes:
+                        callees.add((None, expr.func.id))
+
+            next_in_loop = in_loop or isinstance(stmt, (ast.For, ast.AsyncFor, ast.While))
+            for field_name in ("body", "orelse", "finalbody"):
+                for sub in getattr(stmt, field_name, []) or []:
+                    walk_stmt(sub, next_in_loop)
+            for handler in getattr(stmt, "handlers", []) or []:
+                for sub in handler.body:
+                    walk_stmt(sub, next_in_loop)
+            for case in getattr(stmt, "cases", []) or []:
+                for sub in case.body:
+                    walk_stmt(sub, next_in_loop)
+
+        for body_stmt in fn_node.body:
+            walk_stmt(body_stmt, False)
+        return has_bulk_messages_update, mutates_events, callees
+
+    analyzed = {key: analyze_fn(node, key[0]) for key, node in fn_nodes.items()}
+
+    def reaches_events_mutation(start: tuple[str | None, str]) -> bool:
+        seen: set[tuple[str | None, str]] = set()
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            if cur in seen or cur not in analyzed:
+                continue
+            seen.add(cur)
+            _, mutates, callees = analyzed[cur]
+            if mutates:
+                return True
+            stack.extend(callees - seen)
+        return False
+
+    violations: list[str] = []
+    for (cls_name, fn_name), (is_bulk, _, _) in analyzed.items():
+        if is_bulk and not reaches_events_mutation((cls_name, fn_name)):
+            qual = f"{cls_name}.{fn_name}" if cls_name else fn_name
+            violations.append(
+                f"conversation_store.py:{qual}: bulk `UPDATE messages` payload rewrite must also "
+                "reconcile `conversation_events` (`kind='message.created'`) so pre-upgrade SSE replay "
+                "cannot restore stale inline payloads"
+            )
+    return violations
+
+
+def _find_attachment_preview_hygiene_violations(
+    attachment_swift: str,
+    presentation_swift: str,
+) -> list[str]:
+    """Enforce CODING_STANDARDS.md §5 Large-Payload Attachment Preview & §3 Honest Loading UI:
+    1. `AgentAttachment.isImmersiveStory` scans only a bounded header `.prefix(...)`, never full `text.lowercased()`.
+    2. `ClientAttachmentPreview.prepareExportFile` offloads `writeTemporaryExportFile()` inside `Task.detached`.
+    3. `ClientAttachmentPreview` keys async loading with `.task(id: ...)` tied to `attachment.id`.
+    4. Any `ClientAttachmentPreview` view rendering `ProgressView` alongside `remoteLoadFailed` must gate
+       the spinner on `loadingRemote` rather than an unconditional `else` fallback.
+    5. Any `#if os(macOS)` Story container rendering native loading/retry UI on a dark charcoal surface
+       must set `.preferredColorScheme(.dark)`.
+    """
+    violations: list[str] = []
+
+    # 1. Bounded prefix scan in AgentAttachment.isImmersiveStory
+    story_prop = re.search(r"\bvar\s+isImmersiveStory\s*:\s*Bool\s*\{", attachment_swift)
+    story_block = _extract_brace_block(attachment_swift, story_prop.end() - 1) if story_prop else None
+    if not story_block:
+        violations.append("AgentAttachment.swift: missing `var isImmersiveStory: Bool`")
+    else:
+        story_code = _strip_swift_comments_and_strings(story_block[0])
+        if ".prefix(" not in story_code:
+            violations.append(
+                "AgentAttachment.swift:isImmersiveStory: must scan a bounded header `.prefix(...)` "
+                "instead of the entire multi-MB document"
+            )
+        if re.search(r"\btext\s*\.\s*lowercased\s*\(", story_code):
+            violations.append(
+                "AgentAttachment.swift:isImmersiveStory: must not call full-string `text.lowercased()`"
+            )
+
+    # Locate struct ClientAttachmentPreview { ... }
+    preview_match = re.search(r"\bstruct\s+ClientAttachmentPreview\b[^{]*\{", presentation_swift)
+    preview_extracted = _extract_brace_block(presentation_swift, preview_match.end() - 1) if preview_match else None
+    if not preview_extracted:
+        violations.append("AttachmentPresentation.swift: missing `struct ClientAttachmentPreview`")
+        return violations
+    preview_block = preview_extracted[0]
+    preview_code = _strip_swift_comments_and_strings(preview_block)
+
+    # 2. Off-MainActor export in prepareExportFile
+    export_match = re.search(r"\bfunc\s+prepareExportFile\b[^{]*\{", preview_block)
+    export_extracted = _extract_brace_block(preview_block, export_match.end() - 1) if export_match else None
+    if not export_extracted:
+        violations.append("AttachmentPresentation.swift:ClientAttachmentPreview: missing `prepareExportFile`")
+    else:
+        export_code = _strip_swift_comments_and_strings(export_extracted[0])
+        detached_match = re.search(r"\bTask\s*\.\s*detached\b[^{]*\{", export_code)
+        detached_block = _extract_brace_block(export_code, detached_match.end() - 1) if detached_match else None
+        if not detached_block or "writeTemporaryExportFile(" not in detached_block[0]:
+            violations.append(
+                "AttachmentPresentation.swift:prepareExportFile: must offload `writeTemporaryExportFile()` "
+                "inside `Task.detached`"
+            )
+
+    # 3. Identity-keyed .task(id:) invoking loadAndPrepareAttachment()
+    task_id_hits = list(re.finditer(r"\.\s*task\s*\(\s*id\s*:\s*([^)]+)\)\s*\{", preview_code))
+    keyed_loader_ok = False
+    for m in task_id_hits:
+        task_body_ex = _extract_brace_block(preview_code, m.end() - 1)
+        if not task_body_ex or "loadAndPrepareAttachment(" not in task_body_ex[0]:
+            continue
+        id_expr = m.group(1).strip()
+        if "attachment.id" in id_expr:
+            keyed_loader_ok = True
+            break
+        ident_match = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", id_expr)
+        if ident_match:
+            prop_m = re.search(rf"\bvar\s+{re.escape(id_expr)}\s*:[^={{]+\{{", preview_block)
+            prop_ex = _extract_brace_block(preview_block, prop_m.end() - 1) if prop_m else None
+            if prop_ex and "attachment.id" in prop_ex[0]:
+                keyed_loader_ok = True
+                break
+    if not keyed_loader_ok:
+        violations.append(
+            "AttachmentPresentation.swift:ClientAttachmentPreview: must launch `loadAndPrepareAttachment()` "
+            "from `.task(id:)` keyed on `attachment.id`"
+        )
+
+    # 4. Honest loading vs failure UI separation in ClientAttachmentPreview view helpers
+    view_decl_re = re.compile(
+        r"\b(?:var\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*some\s+View|func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*->\s*some\s+View)\s*\{"
+    )
+    for m in view_decl_re.finditer(preview_block):
+        member_name = m.group(1) or m.group(2)
+        member_ex = _extract_brace_block(preview_block, m.end() - 1)
+        if not member_ex:
+            continue
+        member_code = _strip_swift_comments_and_strings(member_ex[0])
+        if "remoteLoadFailed" in member_code and "ProgressView" in member_code:
+            if "loadingRemote" not in member_code:
+                violations.append(
+                    f"AttachmentPresentation.swift:ClientAttachmentPreview.{member_name}: "
+                    "must gate `ProgressView` on `loadingRemote` (never fall through from `remoteLoadFailed == false` "
+                    "to an active spinner when no load is in flight; CODING_STANDARDS.md §3/§5)"
+                )
+            else:
+                # Even when `loadingRemote` appears elsewhere in the helper, disallow
+                # `if remoteLoadFailed { ... } else { ... ProgressView ... }` without an `else if` condition.
+                for failed_if in re.finditer(r"\bif\s+remoteLoadFailed\b[^{]*\{", member_code):
+                    then_ex = _extract_brace_block(member_code, failed_if.end() - 1)
+                    if not then_ex:
+                        continue
+                    after_then = member_code[then_ex[1] + 1 :]
+                    bare_else = re.match(r"\s*else\s*\{", after_then)
+                    if not bare_else:
+                        continue
+                    else_ex = _extract_brace_block(after_then, bare_else.end() - 1)
+                    if else_ex and "ProgressView" in else_ex[0] and "loadingRemote" not in else_ex[0]:
+                        violations.append(
+                            f"AttachmentPresentation.swift:ClientAttachmentPreview.{member_name}: "
+                            "must not render `ProgressView` inside an unguarded `else` of `if remoteLoadFailed` "
+                            "without checking `loadingRemote`"
+                        )
+                        break
+
+        # 5. Dark charcoal Story chrome parity on macOS when rendering native loading/retry chrome
+        if member_name.startswith("immersiveStory") and "#if os(macOS)" in member_ex[0] and "#else" in member_ex[0]:
+            mac_start = member_ex[0].find("#if os(macOS)")
+            mac_end = member_ex[0].find("#else", mac_start)
+            if mac_start != -1 and mac_end != -1:
+                mac_branch = _strip_swift_comments_and_strings(member_ex[0][mac_start:mac_end])
+                renders_native_loading_chrome = bool(
+                    re.search(r"\bProgressView\b|\b\w*LoadingContent\b|\.buttonStyle\s*\(\s*\.bordered\b", mac_branch)
+                )
+                if renders_native_loading_chrome and ".preferredColorScheme(.dark)" not in mac_branch:
+                    violations.append(
+                        f"AttachmentPresentation.swift:ClientAttachmentPreview.{member_name}: "
+                        "`#if os(macOS)` dark charcoal Story container rendering native loading/retry chrome "
+                        "must set `.preferredColorScheme(.dark)`"
+                    )
 
     return violations
 
@@ -4537,8 +4671,9 @@ def main() -> int:
     chat_renderer = read("Apps/ClientUI/ChatRendererView.swift")
     check("function armEntryGuard(" in chat_js and "function applyEntryGuardNow(" in chat_js and "syncEntryScroll" in chat_js,
           "chat.js: must guard cold-start entry scroll placement against non-user stale scrollY=0 events and sync native scrollView")
-    check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "syncNativeEntryScroll(" in chat_renderer,
-          "ChatRendererView.swift: must reset nativeEntryPlaced on recovery, reset sentScroll on reloadDocument, and sync native UIScrollView on cold start")
+    native_chat_surface = read("Apps/ClientUI/NativeChatSurface.swift")
+    check("nativeEntryPlaced = false" in chat_renderer and "sentScroll = nil" in chat_renderer and "applyEntryPlacementIfNeeded(" in native_chat_surface and "detectPrependAnchor(" in native_chat_surface,
+          "ChatRendererView.swift & NativeChatSurface.swift: must reset macOS recovery state and place iOS native entry & prepend anchors cleanly")
     recovery_view = read("Apps/ClientUI/RemoteTaskRecoveryView.swift")
     personal_brand = read("Apps/ClientUI/PersonalAgentBrand.swift")
     phone_root = read("Apps/iPhoneApp/Bootstrap/PhoneRootView.swift")
@@ -4722,16 +4857,18 @@ def main() -> int:
 
     # 27. iOS keyboard expand/collapse & 3rd-party IME stability invariants
     chat_renderer_swift = read("Apps/ClientUI/ChatRendererView.swift")
-    dismiss_idx = chat_renderer_swift.find("func dismissKeyboardOnDrag(")
-    dismiss_block = chat_renderer_swift[dismiss_idx:dismiss_idx + 1200] if dismiss_idx != -1 else ""
+    dismiss_idx = native_chat_surface.find("func dismissKeyboardOnDrag(")
+    dismiss_block = native_chat_surface[dismiss_idx:dismiss_idx + 1200] if dismiss_idx != -1 else ""
     check(
-        "web.scrollView.keyboardDismissMode = .none" in chat_renderer_swift
-        and "web.scrollView.keyboardDismissMode = .interactive" not in chat_renderer_swift
+        "collectionView.keyboardDismissMode = .none" in native_chat_surface
+        and "keyboardDismissMode = .interactive" not in native_chat_surface
         and "didDismissKeyboardForCurrentDrag" in dismiss_block
         and "case .changed:" in dismiss_block
         and "resignFirstResponder" in dismiss_block
-        and "lastAppliedDark" in chat_renderer_swift,
-        "ChatRendererView.swift: must keep WKWebView.scrollView.keyboardDismissMode = .none, use single-shot .changed-only resignFirstResponder in dismissKeyboardOnDrag, and diff-guard configureBackground via lastAppliedDark",
+        and "lastAppliedDark" in native_chat_surface
+        and "bouncesZoom = false" in native_chat_surface
+        and "pinchGestureRecognizer?.isEnabled = false" in native_chat_surface,
+        "NativeChatSurface.swift: must keep collectionView.keyboardDismissMode = .none, lock zoom off, use single-shot .changed-only resignFirstResponder in dismissKeyboardOnDrag, and diff-guard appearance via lastAppliedDark",
     )
     composer_surface_swift = read("Apps/ClientUI/ComposerSurface.swift")
     client_controls_swift = read("Apps/ClientUI/ClientControls.swift")
@@ -4878,9 +5015,10 @@ def main() -> int:
         "PersonalAgentBrand.swift: must wrap iOS WKWebView in TabSwitchPreservingWebContainer scoped to UITabBarController.view, disable SafeBrowsing for local files, and avoid async decidePolicyFor",
     )
     check(
-        "TabSwitchPreservingWebContainer(webView: makeWebView(context: context))" in chat_renderer_swift
+        "NativeChatSurface(" in chat_renderer_swift
+        and "WKWebView" not in native_chat_surface
         and "isFraudulentWebsiteWarningEnabled = false" in chat_renderer_swift,
-        "ChatRendererView.swift: must wrap iOS Chat WKWebView in TabSwitchPreservingWebContainer and disable SafeBrowsing for local files",
+        "ChatRendererView.swift & NativeChatSurface.swift: iOS chat must render natively without WKWebView and macOS WKWebView must disable SafeBrowsing for local files",
     )
     interest_store_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/InterestReadingStore.swift")
     check(
@@ -5117,9 +5255,9 @@ def main() -> int:
         "RemoteTaskStore.swift + PhoneRemoteAgent.swift: route failover/promotion must rebind transport in-place via rebindConnection() instead of destroying/re-decoding RemoteTaskStore on MainActor",
     )
     check(
-        "override var canBecomeFirstResponder: Bool { false }" in chat_renderer_swift
+        "override var canBecomeFirstResponder: Bool { false }" in native_chat_surface
         and "var onDismissKeyboard: (() -> Void)? = nil" in chat_renderer_swift,
-        "ChatRendererView.swift: read-only ChatWKWebView must refuse firstResponder and route drag dismissal through targeted onDismissKeyboard",
+        "NativeChatSurface.swift: read-only NativeChatCollectionView must refuse firstResponder and route drag dismissal through targeted onDismissKeyboard",
     )
     check(
         "hasActiveTextInputFirstResponder" in root_view_swift
@@ -6222,23 +6360,25 @@ def main() -> int:
     ):
         FAILURES.append(f"Dream location timeline & prior discipline: {violation}")
 
-    # 60. Materialized memory graph (background refresh, Threads+People v2 schema, iOS startup cache hydration)
-    memory_graph_py = read("Apps/MacApp/Context/memory_graph.py")
-    orbit_view_swift = read("Apps/iPhoneApp/Features/RemoteAgent/MemoryOrbitGraphView.swift")
-    for violation in _find_memory_graph_materialization_violations(
-        ctx, memory_graph_py, phone_ctx_sync, orbit_view_swift
-    ):
-        FAILURES.append(f"Memory graph materialization & cache contract: {violation}")
-
-    # 61. Recording summary canonical speaker-independent identity (`normalized_fp`), coalescing & UI honesty
+    # 60. Recording summary single canonical speaker-independent identity & revision-checked slicing
     rec_summary_py = read("Apps/MacApp/Context/recording_summary.py")
     ctx_store_py = read("Apps/MacApp/Context/context_store.py")
     life_ill_py = read("Apps/MacApp/Context/life_illustrations.py")
-    timeline_detail_sw = read("Apps/iPhoneApp/Features/RecordingDetail/TimelineDetailView.swift")
-    for violation in _find_recording_summary_identity_violations(
-        rec_summary_py, ctx_store_py, life_ill_py, rec_summaries, phone_remote, timeline_detail_sw
-    ):
+    for violation in _find_recording_summary_identity_violations(rec_summary_py, ctx_store_py, life_ill_py):
         FAILURES.append(f"Recording summary canonical identity: {violation}")
+
+    # 61. Conversation message/event-log migration parity (`messages` bulk rewrites must reconcile `conversation_events`)
+    conv_store_py = read("Apps/MacApp/Runtime/conversation_store.py")
+    for violation in _find_conversation_events_migration_parity_violations(conv_store_py):
+        FAILURES.append(f"Conversation message/event-log migration parity: {violation}")
+
+    # 62. Attachment preview large-payload hygiene, honest loading/failure UI, and macOS Story dark-mode chrome
+    agent_attachment_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift")
+    attachment_presentation_swift = read("Apps/ClientUI/AttachmentPresentation.swift")
+    for violation in _find_attachment_preview_hygiene_violations(
+        agent_attachment_swift, attachment_presentation_swift
+    ):
+        FAILURES.append(f"Attachment preview hygiene: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

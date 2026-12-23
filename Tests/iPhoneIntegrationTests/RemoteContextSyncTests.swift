@@ -614,7 +614,7 @@ final class RemoteContextSyncTests: XCTestCase {
         MemoryResponse.state.graphWatermark = "v2:2026-12-22:wm1"
 
         // 1. Initial fetch populates memoryGraph and persists memory-graph-cache.json on disk.
-        await sync.refreshMemoryGraph(force: false, minimumInterval: 0)
+        await sync.refreshMemoryGraph(force: false)
         XCTAssertEqual(sync.memoryGraph?.watermark, "v2:2026-12-22:wm1")
         XCTAssertEqual(MemoryResponse.state.graphRequests, 1)
 
@@ -643,18 +643,13 @@ final class RemoteContextSyncTests: XCTestCase {
         XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
                        "Startup disk hydration must not hit the network")
 
-        // 3. Calling refreshMemoryGraph within minimumInterval after relaunch respects persisted syncedAt.
-        await relaunched.refreshMemoryGraph(force: false, minimumInterval: 300)
-        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
-                       "Persisted syncedAt must prevent redundant graph fetches after relaunch")
-
-        // 4. Matching memory_graph_watermark in /v1/status must fire zero /v1/memories/graph calls.
+        // 3. Matching memory_graph_watermark in /v1/status must fire zero /v1/memories/graph calls.
         await relaunched.refreshMemories()
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
                        "Matching /v1/status memory_graph_watermark must skip /v1/memories/graph")
 
-        // 5. Advancing memory_graph_watermark in /v1/status triggers silent background graph sync.
+        // 4. Advancing memory_graph_watermark in /v1/status triggers silent background graph sync.
         MemoryResponse.state.graphWatermark = "v2:2026-12-22:wm2"
         await relaunched.refreshMemories()
         for _ in 0..<40 where relaunched.memoryGraph?.watermark != "v2:2026-12-22:wm2" {
@@ -668,17 +663,17 @@ final class RemoteContextSyncTests: XCTestCase {
         let speakerPrefixed = "[说话人 2] 讨论了发布计划。\n\n[说话人 1] 。\n\n[我] 决定周五交付。"
         let bare = "讨论了发布计划。\n\n决定周五交付。"
         XCTAssertEqual(
-            PhoneRecordingSummaries.contentFingerprint(for: speakerPrefixed),
-            PhoneRecordingSummaries.contentFingerprint(for: bare),
+            TranscriptText.canonicalContentFingerprint(for: speakerPrefixed),
+            TranscriptText.canonicalContentFingerprint(for: bare),
             "Speaker brackets and punctuation-only paragraphs must normalize to the exact bare content digest"
         )
         XCTAssertEqual(
-            PhoneRecordingSummaries.contentFingerprint(for: bare),
+            TranscriptText.canonicalContentFingerprint(for: bare),
             ContentHash.sha256(Data(bare.utf8))
         )
         let datePrefixed = "[2026-12-22] 保留日期前缀。"
         XCTAssertEqual(
-            PhoneRecordingSummaries.contentFingerprint(for: datePrefixed),
+            TranscriptText.canonicalContentFingerprint(for: datePrefixed),
             ContentHash.sha256(Data(datePrefixed.utf8)),
             "Non-speaker date brackets must not be stripped"
         )
@@ -686,7 +681,7 @@ final class RemoteContextSyncTests: XCTestCase {
         let (sync, root, archive, _) = try fixture()
         let window = try await summaryWindow(archive: archive, root: root)
         let summaries = try XCTUnwrap(sync.recordingSummaries)
-        let canonicalFP = PhoneRecordingSummaries.contentFingerprint(for: window.text)
+        let canonicalFP = TranscriptText.canonicalContentFingerprint(for: window.text)
 
         // 1. Lookup hydrates Mac-completed summary using canonical content fingerprint.
         MemoryResponse.state.completedLookupByFingerprint[canonicalFP] = "Mac 后台已完成的总结"

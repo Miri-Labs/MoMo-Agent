@@ -659,7 +659,17 @@ class SuperAgentGateway:
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self._conversation_db_path = self.data / "runtime/conversation.sqlite"
         self.attachment_assets = self.data / "runtime/conversation-assets"
-        self.store = ProductStore(self._conversation_db_path, connection)
+        self.store = ProductStore(
+            self._conversation_db_path,
+            connection,
+            asset_directory=self.attachment_assets,
+        )
+        try:
+            migrated = self.store.externalize_inline_text_attachments()
+            if migrated:
+                log.info("Externalized inline text attachments in %d historical messages", migrated)
+        except OSError as exc:
+            log.warning("Failed to externalize historical inline text attachments: %s", exc)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
         default_push_url = None
         if self.manage_dsh:
@@ -3278,6 +3288,7 @@ class SuperAgentGateway:
                 facts["window"],
                 final_html,
                 source_key=source_key,
+                asset_directory=self.attachment_assets,
             )
             message_id = self.store.append_assistant(
                 source_key,
@@ -6250,6 +6261,11 @@ class SuperAgentGateway:
                 "media_type": media_type,
                 "byte_count": byte_count,
             }
+            presentation = item.get("presentation")
+            if presentation is not None:
+                if not isinstance(presentation, str) or presentation.strip().lower() != "story":
+                    raise ValueError("Invalid attachment presentation")
+                normalized["presentation"] = "story"
             preview = item.get("preview")
             if preview is not None:
                 if not isinstance(preview, str) or len(base64.b64decode(preview, validate=True)) > 64_000:

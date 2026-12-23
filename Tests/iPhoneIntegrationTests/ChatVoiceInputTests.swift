@@ -1240,7 +1240,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(400))
 
             if !msgs.isEmpty {
-                XCTAssertNotNil(findSubview(ofType: WKWebView.self, in: host.view), "\(label): expected ChatRendererView WKWebView")
+                XCTAssertNotNil(findSubview(ofType: NativeChatCollectionView.self, in: host.view), "\(label): expected NativeChatCollectionView")
             }
 
             let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view), "\(label): missing ComposerUITextView")
@@ -1735,15 +1735,16 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
 
         let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
-        let chatWeb = try XCTUnwrap(
-            collectSubviews(ofType: WKWebView.self, in: host.view).first(where: \.isUserInteractionEnabled),
-            "Expected interactive ChatWKWebView"
+        let chatList = try XCTUnwrap(
+            collectSubviews(ofType: NativeChatCollectionView.self, in: host.view).first(where: \.isUserInteractionEnabled),
+            "Expected interactive NativeChatCollectionView"
         )
-        // 1. WKWebView.scrollView must not use .interactive dismiss alongside custom downward pan dismissal.
-        XCTAssertEqual(chatWeb.scrollView.keyboardDismissMode, .none)
+        // 1. NativeChatCollectionView must not use .interactive dismiss alongside custom downward pan dismissal.
+        XCTAssertEqual(chatList.keyboardDismissMode, .none)
 
-        let pan = try XCTUnwrap(chatWeb.gestureRecognizers?.compactMap { $0 as? UIPanGestureRecognizer }.first)
-        let coordinator = try XCTUnwrap(pan.delegate as? ChatWebCoordinator)
+        let coordinator = try XCTUnwrap(
+            chatList.gestureRecognizers?.compactMap { ($0 as? UIPanGestureRecognizer)?.delegate as? NativeChatCoordinator }.first
+        )
 
         // 2. Single-shot downward drag dismissal: ignores small jitter, fires once on .changed, never fires on .ended.
         let syntheticPan = SyntheticPanGestureRecognizer()
