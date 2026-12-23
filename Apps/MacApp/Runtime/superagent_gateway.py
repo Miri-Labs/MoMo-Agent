@@ -6255,6 +6255,17 @@ class SuperAgentGateway:
                 if not isinstance(preview, str) or len(base64.b64decode(preview, validate=True)) > 64_000:
                     raise ValueError("Invalid attachment preview")
                 normalized["preview"] = preview
+            duration_seconds = item.get("duration_seconds") if "duration_seconds" in item else item.get("durationSeconds")
+            if duration_seconds is not None:
+                if (
+                    isinstance(duration_seconds, bool)
+                    or not isinstance(duration_seconds, (int, float))
+                    or not math.isfinite(float(duration_seconds))
+                    or float(duration_seconds) <= 0
+                    or float(duration_seconds) > 86_400
+                ):
+                    raise ValueError("Invalid attachment duration")
+                normalized["duration_seconds"] = round(float(duration_seconds), 2)
             if "recording" in item:
                 if kind != "document" or any(
                     item.get(key) is not None for key in ("text", "data", "preview", "asset_sha256", "assetSHA256")

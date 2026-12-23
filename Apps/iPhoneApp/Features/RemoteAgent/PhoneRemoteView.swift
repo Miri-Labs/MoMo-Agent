@@ -218,6 +218,7 @@ private struct RemoteConversationView: View {
     @State private var sendFailure: String?
     @State private var viewportState = ConversationViewportState()
     @State private var previewAttachment: AgentAttachment?
+    @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
 
@@ -255,7 +256,10 @@ private struct RemoteConversationView: View {
             composerScroll.requestLatest()
             agent.connectionManager.wakeIfBackedOff()
         }
-        composerBridge.onPreviewAttachment = { previewAttachment = $0 }
+        composerBridge.onPreviewAttachment = {
+            previewAttachmentAction = .preview
+            previewAttachment = $0
+        }
         composerBridge.onError = { sendFailure = $0 }
     }
 
@@ -293,7 +297,10 @@ private struct RemoteConversationView: View {
                             headerInset: inset,
                             bottomInset: bottomInset,
                             openLibrary: openLibrary,
-                            onPreviewAttachment: { previewAttachment = $0 },
+                            onPreviewAttachment: { item, action in
+                                previewAttachmentAction = action
+                                previewAttachment = item
+                            },
                             onDismissKeyboard: { composerController.dismissFromTranscriptDrag() },
                             onJumpStateChange: { composerBridge.updateJumpState($0) },
                             onSentQuickReply: {
@@ -364,7 +371,11 @@ private struct RemoteConversationView: View {
             }
         }
         .onChange(of: previewAttachment != nil) { _, presenting in
-            if presenting { composerController.blur(reason: "previewAttachment") }
+            if presenting {
+                composerController.blur(reason: "previewAttachment")
+            } else {
+                previewAttachmentAction = .preview
+            }
         }
         .onChange(of: previewingMemoryNote != nil) { _, presenting in
             if presenting { composerController.blur(reason: "previewMemory") }
@@ -381,7 +392,7 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .clientAttachmentPreviewPresenter($previewAttachment) { item in
+        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction) { item in
             try await store.resolveAttachment(item)
         }
         .sheet(item: $previewingMemoryNote) { note in
@@ -512,7 +523,7 @@ private struct PhoneTranscriptHost: View {
     let headerInset: CGFloat
     let bottomInset: CGFloat
     let openLibrary: () -> Void
-    let onPreviewAttachment: (AgentAttachment?) -> Void
+    let onPreviewAttachment: (AgentAttachment?, ChatAttachmentAction) -> Void
     let onDismissKeyboard: () -> Void
     let onJumpStateChange: (ChatJumpButtonState) -> Void
     let onSentQuickReply: () -> Void
@@ -534,7 +545,8 @@ private struct PhoneTranscriptHost: View {
             useNativeJumpButton: true,
             onJumpStateChange: onJumpStateChange,
             onReadingPosition: agent.rememberReadingPosition,
-            onAttachment: { id in onPreviewAttachment(store.attachment(id: id)) },
+            onAttachment: { id in onPreviewAttachment(store.attachment(id: id), .preview) },
+            onAttachmentAction: { id, action in onPreviewAttachment(store.attachment(id: id), action) },
             onRetryMessage: { id in
                 do {
                     if try store.reselectRecording(id: id) {

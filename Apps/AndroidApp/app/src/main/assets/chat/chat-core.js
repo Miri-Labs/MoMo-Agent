@@ -556,6 +556,63 @@
     return results;
   }
 
+  function stripFileExtension(name) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return '';
+    const dot = trimmed.lastIndexOf('.');
+    if (dot <= 0 || dot === trimmed.length - 1) return trimmed;
+    const ext = trimmed.slice(dot + 1).toLowerCase();
+    const known = new Set([
+      'html', 'htm', 'md', 'markdown', 'pdf', 'txt', 'csv', 'tsv', 'json',
+      'docx', 'xlsx', 'pptx', 'zip', 'mp4', 'mov', 'm4v', 'webm', 'mp3', 'm4a', 'wav',
+      'png', 'jpg', 'jpeg', 'webp', 'heic', 'heif', 'gif'
+    ]);
+    if (!known.has(ext)) return trimmed;
+    const stem = trimmed.slice(0, dot).trim();
+    return stem || trimmed;
+  }
+
+  function classifyAttachmentCard(item) {
+    if (!item || typeof item !== 'object') return 'document';
+    if (item.isGenerating) return 'generating';
+    const explicit = String(item.cardKind || '').toLowerCase();
+    if (['image', 'video', 'html', 'story', 'markdown', 'document', 'recording'].includes(explicit)) {
+      return explicit;
+    }
+    const kind = String(item.kind || '').toLowerCase();
+    const mime = String(item.mediaType || '').toLowerCase();
+    const fmt = String(item.format || '').toLowerCase();
+    const name = String(item.name || '').toLowerCase();
+    if (kind === 'image' || mime.startsWith('image/')) return 'image';
+    if (mime.startsWith('video/') || ['mp4', 'mov', 'm4v', 'webm'].includes(fmt) || /\.(mp4|mov|m4v|webm)$/.test(name)) {
+      return 'video';
+    }
+    if (mime.includes('html') || fmt === 'html' || fmt === 'htm' || fmt === 'story' || /\.(html|htm)$/.test(name)) {
+      return item.htmlPreview?.isStory ? 'story' : 'html';
+    }
+    if (mime.includes('markdown') || fmt === 'md' || fmt === 'markdown' || /\.(md|markdown)$/.test(name)) {
+      return 'markdown';
+    }
+    return 'document';
+  }
+
+  function sanitizeHtmlPreviewSrcdoc(rawHtml) {
+    if (typeof rawHtml !== 'string' || !rawHtml.trim() || rawHtml.length > 40000) return '';
+    // Strip scripts, meta refreshes, and external resource URLs for an inert zero-network thumbnail.
+    let cleaned = rawHtml
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
+      .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '');
+    const csp = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;"><style>html,body{overflow:hidden !important;pointer-events:none !important;user-select:none !important;}</style>`;
+    if (/<head\b[^>]*>/i.test(cleaned)) {
+      return cleaned.replace(/<head\b[^>]*>/i, match => `${match}${csp}`);
+    }
+    if (/<html\b[^>]*>/i.test(cleaned)) {
+      return cleaned.replace(/<html\b[^>]*>/i, match => `${match}<head>${csp}</head>`);
+    }
+    return `<!doctype html><html><head>${csp}</head><body>${cleaned}</body></html>`;
+  }
+
   function setLocale(locale) {
     globalThis.MoMoChatLocalization?.setLocale(locale);
     const language = String(locale || 'en').toLowerCase().split(/[-_]/)[0];
@@ -563,5 +620,5 @@
       (language === 'zh' ? 'zh-Hans' : ['en', 'ja', 'ko'].includes(language) ? language : 'en');
     segmenter = new Intl.Segmenter(locale || 'en', {granularity:'grapheme'});
   }
-  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, computeBubblePositions, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks, isMemoryNotePath, parseChoiceSpec, resolveChoiceCardKey, choiceStateKey, formatChoiceReply, buildChoiceDecisionPayload, choiceCardId };
+  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, computeBubblePositions, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks, isMemoryNotePath, parseChoiceSpec, resolveChoiceCardKey, choiceStateKey, formatChoiceReply, buildChoiceDecisionPayload, choiceCardId, stripFileExtension, classifyAttachmentCard, sanitizeHtmlPreviewSrcdoc };
 })();

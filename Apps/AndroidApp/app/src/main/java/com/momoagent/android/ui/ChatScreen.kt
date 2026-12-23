@@ -10,6 +10,8 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.provider.Settings as AndroidSettings
 import android.util.Base64
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -57,6 +59,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -86,6 +89,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -104,6 +108,7 @@ import com.momoagent.android.remote.ConversationStore
 import com.momoagent.android.remote.MemoryLinkResult
 import com.momoagent.android.remote.RecordingLinkResult
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.text.DateFormat
 import java.util.Date
@@ -149,6 +154,7 @@ fun ChatScreen(
     var showingVoice by rememberSaveable { mutableStateOf(false) }
     var attachmentFailure by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<AgentAttachment?>(null) }
+    var previewAction by remember { mutableStateOf("preview") }
     var linkRecording by remember { mutableStateOf<RecordingLinkResult.Found?>(null) }
     var linkMemory by remember { mutableStateOf<ContextMemory?>(null) }
     var linkFailure by remember { mutableStateOf<LinkFailure?>(null) }
@@ -367,7 +373,11 @@ fun ChatScreen(
                 }
                 "attachment" -> {
                     val id = value.optString("attachmentID")
-                    findAttachment(state, id)?.let { preview = it }
+                    val action = value.optString("action").ifBlank { "preview" }
+                    findAttachment(state, id)?.let {
+                        previewAction = action
+                        preview = it
+                    }
                 }
             }
         }
@@ -569,8 +579,12 @@ fun ChatScreen(
     preview?.let { item ->
         AttachmentPreviewDialog(
             item = item,
+            action = previewAction,
             loadRemoteBytes = { store.resolveAttachmentBytes(it) },
-            onClose = { preview = null },
+            onClose = {
+                preview = null
+                previewAction = "preview"
+            },
         )
     }
 
@@ -1055,43 +1069,106 @@ private fun Banner(
 @Composable
 private fun AttachmentPreviewDialog(
     item: AgentAttachment,
+    action: String = "preview",
     loadRemoteBytes: suspend (AgentAttachment) -> ByteArray?,
     onClose: () -> Unit,
 ) {
     val palette = LocalMoMoPalette.current
+    val context = LocalContext.current
+    val mimeLower = item.mediaType.lowercase()
+    val extLower = item.name.substringAfterLast('.', "").lowercase()
+    val isVideo = mimeLower.startsWith("video/") || extLower in setOf("mp4", "mov", "m4v", "webm")
+    val isTextDoc = mimeLower.startsWith("text/") || mimeLower.contains("html") || mimeLower.contains("markdown") ||
+        extLower in setOf("html", "htm", "md", "markdown", "txt", "json", "csv")
+
     var image by remember(item.id, item.assetSha256, item.data, item.preview) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(item.id, item.assetSha256, item.data, item.preview) {
-        if (item.kind != "image") {
-            image = null
+    var videoFile by remember(item.id, item.assetSha256, item.data) { mutableStateOf<File?>(null) }
+    var docText by remember(item.id, item.assetSha256, item.text) { mutableStateOf(item.text) }
+    var loading by remember(item.id) { mutableStateOf(false) }
+
+    DisposableEffect(videoFile) {
+        val current = videoFile
+        onDispose { current?.delete() }
+    }
+
+    LaunchedEffect(item.id, item.assetSha256, item.data, item.preview, item.text) {
+        if (item.kind == "image") {
+            val inlineSource = item.data ?: item.preview
+            if (inlineSource != null) {
+                image = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val bytes = Base64.decode(inlineSource, Base64.NO_WRAP)
+                        decodeBoundedBitmap(bytes, maxSide = 2048)
+                    }.getOrNull()
+                }
+            }
+            if (item.data == null && item.assetSha256 != null) {
+                val remoteBytes = loadRemoteBytes(item)
+                if (remoteBytes != null) {
+                    val decoded = withContext(Dispatchers.Default) {
+                        runCatching { decodeBoundedBitmap(remoteBytes, maxSide = 2048) }.getOrNull()
+                    }
+                    if (decoded != null) image = decoded
+                }
+            }
             return@LaunchedEffect
         }
-        val inlineSource = item.data ?: item.preview
-        if (inlineSource != null) {
-            image = withContext(Dispatchers.Default) {
-                runCatching {
-                    val bytes = Base64.decode(inlineSource, Base64.NO_WRAP)
-                    decodeBoundedBitmap(bytes, maxSide = 2048)
-                }.getOrNull()
+        if (isVideo) {
+            loading = true
+            val rawBytes: ByteArray? = withContext(Dispatchers.IO) {
+                item.data?.let { runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull() }
+                    ?: if (item.assetSha256 != null) loadRemoteBytes(item) else null
             }
+            if (rawBytes != null && rawBytes.isNotEmpty()) {
+                val ext = extLower.ifEmpty { "mp4" }
+                val temp = withContext(Dispatchers.IO) {
+                    runCatching {
+                        File.createTempFile("momo-video-", ".$ext", context.cacheDir).apply {
+                            writeBytes(rawBytes)
+                        }
+                    }.getOrNull()
+                }
+                videoFile = temp
+            }
+            loading = false
+            return@LaunchedEffect
         }
-        if (item.data == null && item.assetSha256 != null) {
+        if (isTextDoc && docText == null && item.assetSha256 != null) {
+            loading = true
             val remoteBytes = loadRemoteBytes(item)
             if (remoteBytes != null) {
-                val decoded = withContext(Dispatchers.Default) {
-                    runCatching { decodeBoundedBitmap(remoteBytes, maxSide = 2048) }.getOrNull()
-                }
-                if (decoded != null) {
-                    image = decoded
-                }
+                docText = runCatching { remoteBytes.toString(Charsets.UTF_8) }.getOrNull()
             }
+            loading = false
         }
     }
     GlassDialog(
         onDismiss = onClose,
-        title = stringResource(R.string.attachment_preview),
+        title = item.name.ifBlank { stringResource(R.string.attachment_preview) },
     ) {
         val previewImage = image
-        if (previewImage != null) {
+        val playableVideo = videoFile
+        val resolvedText = docText
+        if (isVideo && playableVideo != null) {
+            AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        val controller = MediaController(ctx)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        setVideoURI(Uri.fromFile(playableVideo))
+                        setOnPreparedListener { mp ->
+                            mp.isLooping = false
+                            start()
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp)
+                    .clip(RoundedCornerShape(16.dp)),
+            )
+        } else if (previewImage != null) {
             Image(
                 bitmap = previewImage.asImageBitmap(),
                 contentDescription = item.name,
@@ -1101,8 +1178,30 @@ private fun AttachmentPreviewDialog(
                     .height(280.dp)
                     .clip(RoundedCornerShape(16.dp)),
             )
+        } else if (loading) {
+            Box(
+                modifier = Modifier.fillMaxWidth().height(120.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(strokeWidth = 2.dp)
+            }
+        } else if (resolvedText != null) {
+            val scrollState = rememberScrollState()
+            SelectionContainer {
+                Text(
+                    text = resolvedText,
+                    color = palette.ink,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(scrollState),
+                )
+            }
         } else {
-            Text(item.name, color = palette.muted)
+            Text(
+                text = if (action == "export") item.name else item.name,
+                color = palette.muted,
+            )
         }
     }
 }

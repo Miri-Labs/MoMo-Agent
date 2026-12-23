@@ -17,7 +17,7 @@ enum NativeChatItem: Equatable, Sendable {
     case userTurn(UserTurnRow)
     case assistantProcess(ProcessPartRow)
     case assistantBubble(AssistantBubbleRow)
-    case assistantAttachments(AssistantAttachmentsRow)
+    case assistantAttachment(AssistantAttachmentRow)
     case typing(TypingRow)
 
     var id: String {
@@ -28,7 +28,7 @@ enum NativeChatItem: Equatable, Sendable {
         case .userTurn(let r): r.id
         case .assistantProcess(let r): r.id
         case .assistantBubble(let r): r.id
-        case .assistantAttachments(let r): r.id
+        case .assistantAttachment(let r): r.id
         case .typing: "__typing__"
         }
     }
@@ -47,7 +47,7 @@ enum NativeChatItem: Equatable, Sendable {
         case .userTurn(let r): [r.messageID]
         case .assistantBubble(let r): [r.messageID]
         case .assistantProcess(let r): r.messageIDs
-        case .assistantAttachments(let r): r.messageIDs
+        case .assistantAttachment(let r): r.messageIDs
         case .systemNotice(let r): [r.messageID]
         default: []
         }
@@ -71,13 +71,28 @@ enum NativeChatItem: Equatable, Sendable {
     }
 
     struct AttachmentItem: Equatable, Sendable {
+        struct HTMLPreview: Equatable, Sendable {
+            let badge: String?
+            let heading: String?
+            let summary: String?
+            let actions: [String]
+            let isStory: Bool
+        }
         let id: String
         let attachmentID: UUID?
         let name: String
+        let title: String
         let previewDataURL: String?
         let kind: String
+        let mediaType: String
+        let cardKind: String
         let format: String
         let size: String
+        let excerpt: String?
+        let duration: String?
+        let aspectRatio: Double?
+        let htmlPreview: HTMLPreview?
+        let isGenerating: Bool
     }
 
     struct UserTurnRow: Equatable, Sendable {
@@ -146,11 +161,13 @@ enum NativeChatItem: Equatable, Sendable {
         var continuesToNext: Bool
     }
 
-    struct AssistantAttachmentsRow: Equatable, Sendable {
+    struct AssistantAttachmentRow: Equatable, Sendable {
         let id: String
         let turnID: String
         let messageIDs: [String]
-        let items: [AttachmentItem]
+        let item: AttachmentItem
+        var spinePosition: NativeBubblePosition
+        var continuesToNext: Bool
     }
 
     struct TypingRow: Equatable, Sendable {
@@ -438,14 +455,33 @@ enum NativeChatModel {
                     let attUUID = block.attachmentID.flatMap(UUID.init(uuidString:))
                     let already = attUUID != nil && turns[turnIndex].attachments.contains(where: { $0.attachmentID == attUUID })
                     if !already {
+                        let rawName = block.name ?? ""
+                        let resolvedCardKind = Self.resolveCardKind(block: block)
+                        let htmlPreview: NativeChatItem.AttachmentItem.HTMLPreview? = block.htmlPreview.map {
+                            .init(
+                                badge: $0.badge,
+                                heading: $0.heading,
+                                summary: $0.summary,
+                                actions: $0.actions ?? [],
+                                isStory: $0.isStory == true
+                            )
+                        }
                         turns[turnIndex].attachments.append(.init(
                             id: block.id,
                             attachmentID: attUUID,
-                            name: block.name ?? "",
+                            name: rawName,
+                            title: (block.title?.isEmpty == false ? block.title! : rawName),
                             previewDataURL: block.preview,
                             kind: block.kind ?? "file",
+                            mediaType: block.mediaType ?? "",
+                            cardKind: resolvedCardKind,
                             format: block.format ?? "",
-                            size: block.size ?? ""
+                            size: block.size ?? "",
+                            excerpt: block.excerpt,
+                            duration: block.duration,
+                            aspectRatio: block.aspectRatio,
+                            htmlPreview: htmlPreview,
+                            isGenerating: block.isGenerating == true
                         ))
                     }
                 } else {
@@ -537,12 +573,14 @@ enum NativeChatModel {
                 }
             }
 
-            if !turn.attachments.isEmpty {
-                items.append(.assistantAttachments(.init(
-                    id: "att:\(turn.turnID)",
+            for att in turn.attachments {
+                items.append(.assistantAttachment(.init(
+                    id: "att:\(turn.turnID):\(att.id)",
                     turnID: turn.turnID,
                     messageIDs: turn.messageIDs,
-                    items: turn.attachments
+                    item: att,
+                    spinePosition: .single,
+                    continuesToNext: false
                 )))
             }
         }
@@ -588,6 +626,10 @@ enum NativeChatModel {
                     row.spinePosition = pos
                     row.continuesToNext = hasNext
                     items[idx] = .assistantBubble(row)
+                case .assistantAttachment(var row):
+                    row.spinePosition = pos
+                    row.continuesToNext = hasNext
+                    items[idx] = .assistantAttachment(row)
                 default: break
                 }
             }
@@ -607,7 +649,7 @@ enum NativeChatModel {
                 if row.delivery == "failed" || row.showReceipt {
                     flush(idx + 1)
                 }
-            case .assistantBubble:
+            case .assistantBubble, .assistantAttachment:
                 if runRole != .assistant {
                     flush(idx)
                     runStart = idx
@@ -618,6 +660,29 @@ enum NativeChatModel {
             }
         }
         flush(items.count)
+    }
+
+    private static func resolveCardKind(block: ChatRenderSnapshot.Message.Block) -> String {
+        if block.isGenerating == true { return "generating" }
+        if let explicit = block.cardKind?.lowercased(),
+           ["image", "video", "html", "story", "markdown", "document", "recording"].contains(explicit) {
+            return explicit
+        }
+        let kind = (block.kind ?? "").lowercased()
+        let mime = (block.mediaType ?? "").lowercased()
+        let fmt = (block.format ?? "").lowercased()
+        let ext = ((block.name ?? "") as NSString).pathExtension.lowercased()
+        if kind == "image" || mime.hasPrefix("image/") { return "image" }
+        if mime.hasPrefix("video/") || ["mp4", "mov", "m4v", "webm"].contains(fmt) || ["mp4", "mov", "m4v", "webm"].contains(ext) {
+            return "video"
+        }
+        if mime.contains("html") || fmt == "html" || fmt == "htm" || fmt == "story" || ext == "html" || ext == "htm" {
+            return block.htmlPreview?.isStory == true ? "story" : "html"
+        }
+        if mime.contains("markdown") || fmt == "md" || fmt == "markdown" || ext == "md" || ext == "markdown" {
+            return "markdown"
+        }
+        return "document"
     }
 
     private static func contextOrActivityLabel(snapshot: ChatRenderSnapshot, waiting: Bool) -> String? {
@@ -869,6 +934,9 @@ enum NativeChatPalette {
     }
     static func elevated(dark: Bool) -> UIColor {
         dark ? UIColor(white: 31 / 255.0, alpha: 1) : .white
+    }
+    static func stageFrame(dark: Bool) -> UIColor {
+        dark ? UIColor(red: 23 / 255, green: 23 / 255, blue: 26 / 255, alpha: 1) : UIColor(red: 247 / 255, green: 247 / 255, blue: 245 / 255, alpha: 1)
     }
     static func userBubbleBg(dark: Bool) -> UIColor {
         dark ? UIColor(red: 46 / 255, green: 46 / 255, blue: 51 / 255, alpha: 1) : UIColor(white: 28 / 255.0, alpha: 1)

@@ -50,6 +50,16 @@ data class RenderMessage(
 )
 
 @Serializable
+data class RenderHtmlPreview(
+    val badge: String? = null,
+    val heading: String? = null,
+    val summary: String? = null,
+    val actions: List<String>? = null,
+    val isStory: Boolean? = null,
+    val inlineHTML: String? = null,
+)
+
+@Serializable
 data class RenderBlock(
     val id: String,
     val type: String,
@@ -62,6 +72,14 @@ data class RenderBlock(
     val format: String? = null,
     val size: String? = null,
     @SerialName("attachmentID") val attachmentID: String? = null,
+    val mediaType: String? = null,
+    val cardKind: String? = null,
+    val title: String? = null,
+    val excerpt: String? = null,
+    val duration: String? = null,
+    val aspectRatio: Double? = null,
+    val htmlPreview: RenderHtmlPreview? = null,
+    val isGenerating: Boolean? = null,
 )
 
 @Serializable
