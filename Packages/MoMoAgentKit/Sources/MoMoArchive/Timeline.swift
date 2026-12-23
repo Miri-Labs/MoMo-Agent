@@ -129,6 +129,7 @@ extension ArchiveStore {
         var slices: [TimelineBuilder] = []
         var sessionMetas: [UUID: TimelineSessionMeta] = [:]
         var sessionMarksCache: [UUID: [CaptureMark]] = [:]
+        var sessionMacEventsCache: [UUID: [MacEventWindowInput]] = [:]
         var documents: [UUID: TranscriptDocument] = [:]
         var loadedDocuments: Set<UUID> = []
         var localAudioDirectories: [String: Set<String>?] = [:]
@@ -271,9 +272,40 @@ extension ArchiveStore {
                     }
                 }
             }
-            let documentSpans = candidateSpans
+            let rawDocumentSpans = candidateSpans
                 .filter { chunkAudioByID[$0.chunkID] != nil }
                 .sorted { $0.frames.start < $1.frames.start }
+            let documentSpans: [TranscriptSpan]
+            if configurationFingerprint == nil && !rawDocumentSpans.isEmpty {
+                let degenerateIndices = Self.degenerateHallucinationSpanIndices(rawDocumentSpans, base: base, rate: rate)
+                if degenerateIndices.isEmpty {
+                    documentSpans = rawDocumentSpans
+                } else {
+                    documentSpans = rawDocumentSpans.enumerated().compactMap { degenerateIndices.contains($0.offset) ? nil : $0.element }
+                }
+            } else {
+                documentSpans = rawDocumentSpans
+            }
+
+            let sessionMacEvents: [MacEventWindowInput]
+            if configurationFingerprint == nil {
+                if let cachedEvents = sessionMacEventsCache[sessionID] {
+                    sessionMacEvents = cachedEvents
+                } else {
+                    let loaded = try macEventWindows(sessionID: sessionID, earlyHour: earlyHour)
+                    sessionMacEventsCache[sessionID] = loaded
+                    sessionMacEvents = loaded
+                }
+            } else {
+                sessionMacEvents = []
+            }
+            let spanMacEventByID = Self.mapSpansToMacEvents(
+                spans: documentSpans,
+                macEvents: sessionMacEvents,
+                sessionID: sessionID,
+                base: base,
+                rate: rate
+            )
 
             let speechWindows: [FrameRange]
             if let configurationFingerprint {
@@ -376,15 +408,6 @@ extension ArchiveStore {
             epochIssues.sort { $0.source.frames.start < $1.source.frames.start }
 
             let speech = try CoverageRanges.union(speechWindows + documentSpans.map(\.frames))
-            var activity = try CoverageRanges.subtract([dayFrames], epoch.noSpeech)
-            if configurationFingerprint == nil {
-                let unfinished = chunks.indices.filter { chunkRows[$0].string(5) != "complete" || chunkRows[$0].string(3) == "missing_unexpected" }
-                    .map { chunks[$0].frames }
-                let discarded = chunks.indices.filter { chunkRows[$0].string(6) == "discarded_punctuation" }.map { chunks[$0].frames }
-                activity = speech + unfinished + discarded + epoch.notReceived
-            }
-            if documents[sessionID] == nil && sessionMeta.transcriptVersion > 0 { activity = [dayFrames] }
-            activity += missingUnexpected
             let dayMarks = epoch.marks.filter { value in
                 let frame = value.mark.sourceFrame
                 return dayFrames.start <= frame && (frame < dayFrames.end
@@ -394,30 +417,92 @@ extension ArchiveStore {
                 let first = max(0, value.mark.sourceFrame - Int64(rate))
                 return try FrameRange(start: first, count: max(1, min(epoch.observedThroughFrame, value.mark.sourceFrame + Int64(rate)) - first))
             }
-            activity = try CoverageRanges.intersection(activity + speech + marked, [dayFrames])
-            // Keep short natural pauses in the audio, then group longer pauses only in the reading UI.
-            var connected: [FrameRange] = []
-            connected.reserveCapacity(activity.count)
-            for range in activity {
-                if let last = connected.last, Double(range.start - last.end) / rate <= 10 {
-                    connected[connected.count - 1] = try FrameRange(start: last.start, count: range.end - last.start)
-                } else { connected.append(range) }
-            }
 
-            // Split the read projection, never the audio file or stored transcript.
             let foldFrame = Int64(((localStart + Double(earlyHour) * 3_600 - offset - base) * rate).rounded(.up))
             var readingCuts: [Int64] = []
-            if earlyHour > 0 {
-                connected = try connected.flatMap { range -> [FrameRange] in
-                    guard range.start < foldFrame, foldFrame < range.end else { return [range] }
-                    let nextParagraph = documentSpans.first { $0.frames.start >= foldFrame && $0.frames.start < range.end }
-                    let hasText = documentSpans.contains { $0.frames.end > range.start && $0.frames.start < range.end }
-                    // A sentence crossing 08:00 remains whole; do not invent an empty daytime row.
-                    guard let cut = nextParagraph?.frames.start ?? (hasText ? nil : foldFrame) else { return [range] }
-                    readingCuts.append(cut)
-                    return [try FrameRange(start: range.start, count: cut - range.start),
-                            try FrameRange(start: cut, count: range.end - cut)]
+
+            func coalesceAndSplitRanges(_ rawRanges: [FrameRange], applyMacEventCuts: Bool) throws -> [FrameRange] {
+                let bounded = try CoverageRanges.intersection(rawRanges, [dayFrames])
+                var connected: [FrameRange] = []
+                connected.reserveCapacity(bounded.count)
+                for range in bounded {
+                    if let last = connected.last, Double(range.start - last.end) / rate <= 10 {
+                        connected[connected.count - 1] = try FrameRange(start: last.start, count: range.end - last.start)
+                    } else { connected.append(range) }
                 }
+                if earlyHour > 0 {
+                    connected = try connected.flatMap { range -> [FrameRange] in
+                        guard range.start < foldFrame, foldFrame < range.end else { return [range] }
+                        let nextParagraph = documentSpans.first { $0.frames.start >= foldFrame && $0.frames.start < range.end }
+                        let hasText = documentSpans.contains { $0.frames.end > range.start && $0.frames.start < range.end }
+                        // A sentence crossing 08:00 remains whole; do not invent an empty daytime row.
+                        guard let cut = nextParagraph?.frames.start ?? (hasText ? nil : foldFrame) else { return [range] }
+                        readingCuts.append(cut)
+                        return [try FrameRange(start: range.start, count: cut - range.start),
+                                try FrameRange(start: cut, count: range.end - cut)]
+                    }
+                }
+                if applyMacEventCuts && !spanMacEventByID.isEmpty {
+                    // Respect Mac canonical event splits even when spans are separated by <= 10s.
+                    var macCutFrames: [Int64] = []
+                    var previousKey: MacEventKey?
+                    for span in documentSpans {
+                        guard let mapped = spanMacEventByID[span.id] else { continue }
+                        if let prev = previousKey, prev != mapped.key {
+                            macCutFrames.append(span.frames.start)
+                        }
+                        previousKey = mapped.key
+                    }
+                    if !macCutFrames.isEmpty {
+                        macCutFrames.sort()
+                        connected = try connected.flatMap { range -> [FrameRange] in
+                            let cutsInside = macCutFrames.filter { $0 > range.start && $0 < range.end }
+                            guard !cutsInside.isEmpty else { return [range] }
+                            var pieces: [FrameRange] = []
+                            var cursorFrame = range.start
+                            for cut in cutsInside where cut > cursorFrame {
+                                readingCuts.append(cut)
+                                pieces.append(try FrameRange(start: cursorFrame, count: cut - cursorFrame))
+                                cursorFrame = cut
+                            }
+                            if range.end > cursorFrame {
+                                pieces.append(try FrameRange(start: cursorFrame, count: range.end - cursorFrame))
+                            }
+                            return pieces
+                        }
+                    }
+                }
+                return connected
+            }
+
+            var connectedTagged: [(frames: FrameRange, isPendingOnly: Bool)] = []
+            if configurationFingerprint == nil {
+                // Separate content activity from unreceived/unfinished backfill ranges so historical
+                // upload holes can never bridge two distinct conversations into one stuck window.
+                let unfinished = chunks.indices.filter { chunkRows[$0].string(5) != "complete" || chunkRows[$0].string(3) == "missing_unexpected" }
+                    .map { chunks[$0].frames }
+                let discarded = chunks.indices.filter { chunkRows[$0].string(6) == "discarded_punctuation" }.map { chunks[$0].frames }
+                var contentBase = speech + discarded + marked + missingUnexpected
+                if documents[sessionID] == nil && sessionMeta.transcriptVersion > 0 { contentBase.append(dayFrames) }
+                let contentBounded = try CoverageRanges.intersection(contentBase, [dayFrames])
+                let pendingBounded = try CoverageRanges.subtract(
+                    CoverageRanges.intersection(unfinished + epoch.notReceived, [dayFrames]),
+                    contentBounded
+                )
+                let contentConnected = try coalesceAndSplitRanges(contentBounded, applyMacEventCuts: true)
+                let pendingConnected = try coalesceAndSplitRanges(pendingBounded, applyMacEventCuts: false)
+                readingCuts.sort()
+                connectedTagged.reserveCapacity(contentConnected.count + pendingConnected.count)
+                for r in contentConnected { connectedTagged.append((r, false)) }
+                for r in pendingConnected { connectedTagged.append((r, true)) }
+                connectedTagged.sort { $0.frames.start < $1.frames.start }
+            } else {
+                var activity = try CoverageRanges.subtract([dayFrames], epoch.noSpeech)
+                if documents[sessionID] == nil && sessionMeta.transcriptVersion > 0 { activity = [dayFrames] }
+                activity += missingUnexpected + speech + marked
+                let connected = try coalesceAndSplitRanges(activity, applyMacEventCuts: false)
+                readingCuts.sort()
+                connectedTagged = connected.map { ($0, false) }
             }
 
             func overlapsSortedDisjoint(_ ranges: [FrameRange], cursor: inout Int, target: FrameRange) -> Bool {
@@ -444,15 +529,17 @@ extension ArchiveStore {
             var spanCursor = 0
             let document = documents[sessionID]
 
-            for frames in connected {
+            for tagged in connectedTagged {
                 try Task.checkCancellation()
+                let frames = tagged.frames
                 let start = base + Double(frames.start) / rate
                 let end = base + Double(frames.end) / rate
                 let audioStart = max(dayFrames.start, frames.start - Int64(rate), readingCuts.last(where: { $0 <= frames.start }) ?? dayFrames.start)
                 let audioEnd = min(dayFrames.end, frames.end + Int64(rate), readingCuts.first(where: { $0 >= frames.end }) ?? dayFrames.end)
                 let audioFrames = try FrameRange(start: audioStart, count: audioEnd - audioStart)
                 var builder = TimelineBuilder(start: Date(timeIntervalSince1970: start), end: Date(timeIntervalSince1970: end),
-                    offset: anchor.timezoneOffset, configurationFingerprint: configurationFingerprint)
+                    offset: anchor.timezoneOffset, configurationFingerprint: configurationFingerprint,
+                    isPendingOnly: tagged.isPendingOnly)
                 builder.sources.append(TimelineAudioSource(sessionID: sessionID, generation: sessionMeta.generation,
                     epochID: anchor.epochID, frames: audioFrames, timebaseHz: rate, wallClockAnchor: anchor.wallClockAnchor))
 
@@ -555,6 +642,11 @@ extension ArchiveStore {
                         if paragraphIDs.insert(paragraph.id).inserted {
                             builder.paragraphs.append(paragraph)
                             builder.paragraphLocations[paragraph.id] = location
+                            if builder.macEventKey == nil, let mapped = spanMacEventByID[paragraph.id] {
+                                builder.macEventKey = mapped.key
+                                builder.scene = mapped.scene
+                                builder.chapters = mapped.chapters
+                            }
                         }
                         spIdx += 1
                     }
@@ -563,12 +655,105 @@ extension ArchiveStore {
             }
         }
         var groups: [TimelineBuilder] = []
-        for slice in slices.sorted(by: { $0.start == $1.start ? $0.offset < $1.offset : $0.start < $1.start }) {
-            if let index = groups.lastIndex(where: { $0.offset == slice.offset && slice.start.timeIntervalSince($0.end) <= TimelineWindow.inactivityGap
-                && TranscriptReadingBoundary.isEarly($0.start, offset: $0.offset, hour: earlyHour)
-                    == TranscriptReadingBoundary.isEarly(slice.start, offset: slice.offset, hour: earlyHour) }) {
-                groups[index].merge(slice)
-            } else { groups.append(slice) }
+        if configurationFingerprint != nil {
+            for slice in slices.sorted(by: { $0.start == $1.start ? $0.offset < $1.offset : $0.start < $1.start }) {
+                if let index = groups.lastIndex(where: { $0.offset == slice.offset && slice.start.timeIntervalSince($0.end) <= TimelineWindow.inactivityGap
+                    && TranscriptReadingBoundary.isEarly($0.start, offset: $0.offset, hour: earlyHour)
+                        == TranscriptReadingBoundary.isEarly(slice.start, offset: slice.offset, hour: earlyHour) }) {
+                    groups[index].merge(slice)
+                } else { groups.append(slice) }
+            }
+        } else {
+            // Pass 1: Group content slices independently of pending/unreceived holes.
+            let sortedContent = slices.filter { !$0.isPendingOnly }.sorted {
+                $0.start == $1.start ? $0.offset < $1.offset : $0.start < $1.start
+            }
+            var contentGroups: [TimelineBuilder] = []
+            for slice in sortedContent {
+                if let index = contentGroups.lastIndex(where: { prev in
+                    guard prev.offset == slice.offset,
+                          TranscriptReadingBoundary.isEarly(prev.start, offset: prev.offset, hour: earlyHour)
+                              == TranscriptReadingBoundary.isEarly(slice.start, offset: slice.offset, hour: earlyHour) else {
+                        return false
+                    }
+                    if let prevKey = prev.macEventKey, let sliceKey = slice.macEventKey,
+                       prevKey.sessionID == sliceKey.sessionID {
+                        return prevKey == sliceKey
+                    }
+                    return slice.start.timeIntervalSince(prev.end) <= TimelineWindow.inactivityGap
+                }) {
+                    contentGroups[index].merge(slice)
+                } else {
+                    contentGroups.append(slice)
+                }
+            }
+
+            // Pass 2: Coalesce pending-only slices (without leaping over content groups) and
+            // attach ONLY short trailing pending slices (<= inactivityGap) without bridging two content groups.
+            let sortedPending = slices.filter { $0.isPendingOnly }.sorted {
+                $0.start == $1.start ? $0.offset < $1.offset : $0.start < $1.start
+            }
+            var pendingGroups: [TimelineBuilder] = []
+            for slice in sortedPending {
+                if let index = pendingGroups.lastIndex(where: { prev in
+                    guard prev.offset == slice.offset,
+                          slice.start.timeIntervalSince(prev.end) <= TimelineWindow.inactivityGap,
+                          TranscriptReadingBoundary.isEarly(prev.start, offset: prev.offset, hour: earlyHour)
+                              == TranscriptReadingBoundary.isEarly(slice.start, offset: slice.offset, hour: earlyHour) else {
+                        return false
+                    }
+                    let blockedByContent = contentGroups.contains { cg in
+                        cg.offset == prev.offset && cg.start >= prev.end && cg.end <= slice.start
+                    }
+                    return !blockedByContent
+                }) {
+                    pendingGroups[index].merge(slice)
+                } else {
+                    pendingGroups.append(slice)
+                }
+            }
+
+            var standalonePending: [TimelineBuilder] = []
+            for pGroup in pendingGroups {
+                let pDuration = pGroup.end.timeIntervalSince(pGroup.start)
+                guard pDuration <= TimelineWindow.inactivityGap else {
+                    standalonePending.append(pGroup)
+                    continue
+                }
+                let pEarly = TranscriptReadingBoundary.isEarly(pGroup.start, offset: pGroup.offset, hour: earlyHour)
+                let prevContentIdx = contentGroups.lastIndex { cg in
+                    cg.offset == pGroup.offset
+                        && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
+                        && cg.end <= pGroup.start.addingTimeInterval(1)
+                        && pGroup.start.timeIntervalSince(cg.end) <= TimelineWindow.inactivityGap
+                }
+                let nextContentIdx = contentGroups.firstIndex { cg in
+                    cg.offset == pGroup.offset
+                        && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
+                        && cg.start >= pGroup.end.addingTimeInterval(-1)
+                        && cg.start.timeIntervalSince(pGroup.end) <= TimelineWindow.inactivityGap
+                }
+                if let prevIdx = prevContentIdx {
+                    if let nextIdx = nextContentIdx, nextIdx != prevIdx {
+                        // Never bridge two distinct content groups across a pending hole.
+                        let interContentGap = contentGroups[nextIdx].start.timeIntervalSince(contentGroups[prevIdx].end)
+                        let sameMacEvent = contentGroups[prevIdx].macEventKey != nil
+                            && contentGroups[prevIdx].macEventKey == contentGroups[nextIdx].macEventKey
+                        if sameMacEvent || interContentGap <= TimelineWindow.inactivityGap {
+                            contentGroups[prevIdx].merge(pGroup)
+                        } else {
+                            standalonePending.append(pGroup)
+                        }
+                    } else {
+                        contentGroups[prevIdx].merge(pGroup)
+                    }
+                } else {
+                    // Never prepend leading pending backfill chunks onto a later already-transcribed window
+                    // (which would shift its window_id start backward and corrupt summary alignment).
+                    standalonePending.append(pGroup)
+                }
+            }
+            groups = contentGroups + standalonePending
         }
         var windows: [TimelineWindow] = try groups.map { try $0.build() }
         windows.sort {
@@ -722,6 +907,154 @@ extension ArchiveStore {
             return computed
         }
     }
+    private static let strictHallucinationFillers: Set<String> = [
+        "嗯", "嗯嗯", "嗯啊", "嗯哼", "啊", "啊啊", "哦", "哦哦", "噢",
+        "呃", "呃呃", "额", "唔", "哼", "唉", "哎", "诶", "哈", "哈哈",
+        "uh", "um", "mm", "mmm", "hmm", "mhm", "ah", "oh", "eh"
+    ]
+
+    private static func normalizedHallucinationCore(_ raw: String) -> String {
+        let stripped = raw.replacingOccurrences(
+            of: #"[（(]\s*(?:主要语言|语言提示|主语言|Main\s+language|Language\s+hint)\s*[:：]\s*[^）)]{1,32}[）)]"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        var scalars: [UnicodeScalar] = []
+        for scalar in stripped.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || CharacterSet.punctuationCharacters.contains(scalar)
+                || CharacterSet.symbols.contains(scalar)
+                || CharacterSet.controlCharacters.contains(scalar) {
+                continue
+            }
+            scalars.append(scalar)
+        }
+        return String(String.UnicodeScalarView(scalars)).lowercased()
+    }
+
+    /// Mirrors Mac `timeline_events.find_degenerate_hallucination_indices` conservatively so historical
+    /// MOSS ASR repetition loops (e.g., 37x `嗯` spaced seconds apart) never clutter iPhone's timeline,
+    /// while keeping all genuine short utterances (`嗯`, `提醒`, `好`) intact.
+    private static func degenerateHallucinationSpanIndices(_ spans: [TranscriptSpan], base: Double, rate: Double) -> Set<Int> {
+        let n = spans.count
+        guard n > 0 else { return [] }
+        var parsed: [(start: Double, end: Double, core: String)] = []
+        parsed.reserveCapacity(n)
+        var flagged = Set<Int>()
+        for (idx, sp) in spans.enumerated() {
+            let start = base + Double(sp.frames.start) / rate
+            let end = max(start, base + Double(sp.frames.end) / rate)
+            let hadLeak = sp.text.range(
+                of: #"[（(]\s*(?:主要语言|语言提示|主语言|Main\s+language|Language\s+hint)\s*[:：]\s*[^）)]{1,32}[）)]"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil
+            let core = normalizedHallucinationCore(sp.text)
+            if hadLeak && core.isEmpty {
+                flagged.insert(idx)
+            }
+            parsed.append((start, end, core))
+        }
+
+        // Rule A: Dense filler repetition loop (>= 5 consecutive fillers spaced <= 15s apart)
+        var i = 0
+        while i < n {
+            let coreI = parsed[i].core
+            let isCandI = coreI.isEmpty || strictHallucinationFillers.contains(coreI) || coreI.count <= 2
+            guard isCandI else { i += 1; continue }
+            var j = i + 1
+            while j < n {
+                if parsed[j].start - parsed[j - 1].end > 15.0 { break }
+                let coreJ = parsed[j].core
+                guard coreJ.isEmpty || strictHallucinationFillers.contains(coreJ) || coreJ.count <= 2 else { break }
+                j += 1
+            }
+            let runLen = j - i
+            if runLen >= 5 {
+                var counts: [String: Int] = [:]
+                var nonEmptyCount = 0
+                var totalChars = 0
+                for k in i..<j where !parsed[k].core.isEmpty {
+                    let c = parsed[k].core
+                    counts[c, default: 0] += 1
+                    nonEmptyCount += 1
+                    totalChars += c.count
+                }
+                if nonEmptyCount == 0 {
+                    for k in i..<j { flagged.insert(k) }
+                } else if counts.count <= 2, let top = counts.max(by: { $0.value < $1.value }) {
+                    let avgLen = Double(totalChars) / Double(nonEmptyCount)
+                    if strictHallucinationFillers.contains(top.key)
+                        && Double(top.value) / Double(runLen) >= 0.70
+                        && avgLen <= 3.0 {
+                        for k in i..<j { flagged.insert(k) }
+                    }
+                }
+            }
+            i = j
+        }
+
+        // Rule B: Dense verbatim identical short loop (>= 6 identical <= 8-char spans spaced <= 10s)
+        i = 0
+        while i < n {
+            let coreI = parsed[i].core
+            guard !coreI.isEmpty, coreI.count <= 8 else { i += 1; continue }
+            var j = i + 1
+            while j < n {
+                if parsed[j].core != coreI || parsed[j].start - parsed[j - 1].end > 10.0 { break }
+                j += 1
+            }
+            if j - i >= 6 {
+                for k in i..<j { flagged.insert(k) }
+            }
+            i = j
+        }
+        return flagged
+    }
+
+    private struct MappedMacEvent {
+        let key: MacEventKey
+        let scene: String?
+        let chapters: [TimelineChapter]
+    }
+
+    private static func mapSpansToMacEvents(
+        spans: [TranscriptSpan],
+        macEvents: [MacEventWindowInput],
+        sessionID: UUID,
+        base: Double,
+        rate: Double
+    ) -> [UUID: MappedMacEvent] {
+        guard !spans.isEmpty, !macEvents.isEmpty else { return [:] }
+        var spanIndexByID: [UUID: Int] = Dictionary(minimumCapacity: spans.count)
+        for (idx, sp) in spans.enumerated() {
+            spanIndexByID[sp.id] = idx
+        }
+        var result: [UUID: MappedMacEvent] = Dictionary(minimumCapacity: spans.count)
+        for win in macEvents {
+            let key = MacEventKey(sessionID: sessionID, firstSpanID: win.firstSpanID)
+            let mapped = MappedMacEvent(key: key, scene: win.scene, chapters: win.chapters)
+            if let lo = spanIndexByID[win.firstSpanID], let hi = spanIndexByID[win.lastSpanID], lo <= hi {
+                for idx in lo...hi {
+                    result[spans[idx].id] = mapped
+                }
+                continue
+            }
+            let winStart = win.startAt.timeIntervalSince1970 - 0.15
+            let winEnd = win.endAt.timeIntervalSince1970 + 0.15
+            for sp in spans where result[sp.id] == nil {
+                let at = base + Double(sp.frames.start) / rate
+                if at >= winStart && at <= winEnd {
+                    result[sp.id] = mapped
+                }
+            }
+        }
+        return result
+    }
+}
+
+private struct MacEventKey: Hashable {
+    let sessionID: UUID
+    let firstSpanID: UUID
 }
 
 private struct TimelineBuilder {
@@ -730,6 +1063,10 @@ private struct TimelineBuilder {
     let offset: Int
     var id: TimelineWindowID { TimelineWindowID(start: start, timezoneOffset: offset) }
     let configurationFingerprint: String?
+    var isPendingOnly = false
+    var macEventKey: MacEventKey? = nil
+    var scene: String? = nil
+    var chapters: [TimelineChapter] = []
     var speechIntervals: [DateInterval] = []
     var sources: [TimelineAudioSource] = []
     var paragraphs: [TimelineParagraph] = []
@@ -746,6 +1083,10 @@ private struct TimelineBuilder {
 
     mutating func merge(_ other: Self) {
         end = max(end, other.end)
+        isPendingOnly = isPendingOnly && other.isPendingOnly
+        if macEventKey == nil { macEventKey = other.macEventKey }
+        if scene == nil { scene = other.scene }
+        if chapters.isEmpty && !other.chapters.isEmpty { chapters = other.chapters }
         sources += other.sources; paragraphs += other.paragraphs; speechIntervals += other.speechIntervals
         issues += other.issues; unknownTail = unknownTail || other.unknownTail
         isFinal = isFinal && other.isFinal
@@ -789,6 +1130,10 @@ private struct TimelineBuilder {
         let marked = !sortedMarks.isEmpty
         let sortedIssues = issues.sorted { $0.start == $1.start ? $0.id < $1.id : $0.start < $1.start }
         let state: TimelineProcessingState = failed ? .failed : waitingForSync ? .waitingForSync : pending ? .waitingForTranscription : .complete
+        let boundedChapters = chapters.filter { ch in
+            ch.at >= start.addingTimeInterval(-1) && ch.at <= end.addingTimeInterval(1)
+        }.sorted { $0.at < $1.at }
+        let optionalChapters: [TimelineChapter]? = boundedChapters.isEmpty ? nil : boundedChapters
         // Appending text elsewhere in the same session must not regenerate an unchanged summary.
         let stableParagraphs = sortedText.map { paragraph in
             TimelineParagraph(source: SourceReference(sessionID: paragraph.source.sessionID, spanID: paragraph.source.spanID,
@@ -798,11 +1143,13 @@ private struct TimelineBuilder {
         }
         let stable = TimelineWindow(id: id, end: end, sources: sortedSources, paragraphs: stableParagraphs, state: state,
             isFinal: isFinal, isMarked: marked, unavailableAudio: unavailable, revision: "", configurationFingerprint: configurationFingerprint, speechIntervals: intervals,
-            discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks)
+            discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks,
+            scene: scene, chapters: optionalChapters)
         return TimelineWindow(id: id, end: end, sources: sortedSources, paragraphs: sortedText, state: state,
             isFinal: isFinal, isMarked: marked, unavailableAudio: unavailable,
             revision: ContentHash.sha256(try WireJSON.encode(stable)), configurationFingerprint: configurationFingerprint, speechIntervals: intervals,
-            discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks)
+            discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks,
+            scene: scene, chapters: optionalChapters)
     }
 }
 

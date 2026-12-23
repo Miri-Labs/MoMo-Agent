@@ -93,6 +93,7 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var retryScheduled = false
     @ObservationIgnored private var knownSourceRevisions: [String: String] = [:]
+    @ObservationIgnored private var knownEventHashes: [String: String] = [:]
     @ObservationIgnored private var hydratedSourceRevisions = false
     @ObservationIgnored private var batchEndpointSupported: Bool?
     @ObservationIgnored private var consecutiveTransportOutages = 0
@@ -1835,6 +1836,9 @@ final class AudioUploadCoordinator {
                 let (macGen, macVer) = Self.parseRevision(currentSource.revision)
                 var allRawSpans: [SourceTextSpan] = []
                 var seenSpanIDs = Set<String>()
+                var latestEventWindows: [ContextEventWindow]? = nil
+                var latestEventsHash: String? = nil
+                var latestEarlyHour: Int? = nil
                 var textOffset = 0
                 if !restoreIfMissing {
                     let saved = try await archive.macTranscriptDownloadPages(sourceID: currentSource.id, revision: currentSource.revision)
@@ -1893,6 +1897,11 @@ final class AudioUploadCoordinator {
                         for sp in batchSpans where seenSpanIDs.insert(sp.id).inserted {
                             allRawSpans.append(sp)
                         }
+                    }
+                    if textOffset == 0, let evWindows = textPage.eventWindows {
+                        latestEventWindows = evWindows
+                        latestEventsHash = textPage.eventsHash ?? currentSource.eventsHash
+                        latestEarlyHour = textPage.earlyHour
                     }
                     if let next = textPage.nextOffset, next > textOffset {
                         if !restoreIfMissing {
@@ -1966,6 +1975,15 @@ final class AudioUploadCoordinator {
                     }
                     knownSourceRevisions[currentSource.id] = currentSource.revision
                     try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
+                    if let evWindows = latestEventWindows {
+                        await persistMacEventWindows(
+                            sourceID: currentSource.id,
+                            sessionUUID: sessionUUID,
+                            windows: evWindows,
+                            earlyHour: latestEarlyHour ?? TranscriptReadingBoundary.resolvedHour(),
+                            eventsHash: latestEventsHash ?? currentSource.eventsHash
+                        )
+                    }
                     if notifyImmediately {
                         await onTranscriptsUpdated()
                     }
@@ -2008,6 +2026,9 @@ final class AudioUploadCoordinator {
             if let persisted = try? await archive.macSyncedSourceRevisions() {
                 knownSourceRevisions = persisted
             }
+            if let persistedHashes = try? await archive.macSyncedEventHashes() {
+                knownEventHashes = persistedHashes
+            }
             hydratedSourceRevisions = true
         }
         var pendingUIRefresh = false
@@ -2049,9 +2070,12 @@ final class AudioUploadCoordinator {
                 if force && targetSourceID == nil && !clearedRevisionsForForce {
                     clearedRevisionsForForce = true
                     knownSourceRevisions.removeAll()
+                    knownEventHashes.removeAll()
                     try? await archive.clearMacSyncedSourceRevisions()
                 }
                 var sawNewOrChangedInPage = false
+                var syncedEventsOnlyCount = 0
+                let maxEventsOnlyPerSync = quickBackground ? 4 : 32
                 for src in page.items {
                     if Task.isCancelled { break }
                     let sourceParts = src.id.split(separator: "/", maxSplits: 1)
@@ -2069,10 +2093,39 @@ final class AudioUploadCoordinator {
                     }
                     if !force && targetSourceID == nil && knownSourceRevisions[src.id] == src.revision {
                         syncedOrCurrentSessions.insert(sessionUUID)
+                        if let remoteEventsHash = src.eventsHash,
+                           !remoteEventsHash.isEmpty,
+                           knownEventHashes[src.id] != remoteEventsHash,
+                           syncedEventsOnlyCount < maxEventsOnlyPerSync,
+                           localVersions[sessionUUID] != nil,
+                           (isLocalLibrarySource || remoteSourceIDsBySession[sessionUUID]?.lowercased() == src.id.lowercased()) {
+                            if await refreshMacEventWindowsOnly(
+                                src,
+                                sessionUUID: sessionUUID,
+                                client: client,
+                                timeout: sourceTextTimeout
+                            ) {
+                                syncedEventsOnlyCount += 1
+                                sawNewOrChangedInPage = true
+                                pendingUIRefresh = true
+                            }
+                        }
                         continue
                     }
                     if let targetSourceID, src.id.lowercased() == targetSourceID, knownSourceRevisions[src.id] == src.revision {
                         syncedOrCurrentSessions.insert(sessionUUID)
+                        if let remoteEventsHash = src.eventsHash,
+                           !remoteEventsHash.isEmpty,
+                           knownEventHashes[src.id] != remoteEventsHash {
+                            if await refreshMacEventWindowsOnly(
+                                src,
+                                sessionUUID: sessionUUID,
+                                client: client,
+                                timeout: sourceTextTimeout
+                            ) {
+                                pendingUIRefresh = true
+                            }
+                        }
                         break
                     }
 
@@ -2323,6 +2376,66 @@ final class AudioUploadCoordinator {
                 return []
             }
             throw error
+        }
+    }
+
+    private func persistMacEventWindows(
+        sourceID: String,
+        sessionUUID: UUID,
+        windows: [ContextEventWindow],
+        earlyHour: Int,
+        eventsHash: String?
+    ) async {
+        let mapped: [MacEventWindowInput] = windows.compactMap { win in
+            guard let firstID = UUID(uuidString: win.firstSpanId),
+                  let lastID = UUID(uuidString: win.lastSpanId) else { return nil }
+            let chapters = (win.chapters ?? []).map {
+                TimelineChapter(at: Date(timeIntervalSince1970: $0.at), title: $0.title)
+            }
+            return MacEventWindowInput(
+                startAt: Date(timeIntervalSince1970: win.startAt),
+                endAt: Date(timeIntervalSince1970: win.endAt),
+                firstSpanID: firstID,
+                lastSpanID: lastID,
+                timezoneOffset: win.timezoneOffset,
+                scene: win.scene,
+                chapters: chapters
+            )
+        }
+        try? await archive.replaceMacEventWindows(sessionID: sessionUUID, earlyHour: earlyHour, windows: mapped)
+        if let eventsHash, !eventsHash.isEmpty {
+            knownEventHashes[sourceID] = eventsHash
+            try? await archive.setMacSyncedEventHash(sourceID: sourceID, eventsHash: eventsHash)
+        }
+    }
+
+    private func refreshMacEventWindowsOnly(
+        _ source: ContextSource,
+        sessionUUID: UUID,
+        client: AgentClient,
+        timeout: TimeInterval
+    ) async -> Bool {
+        do {
+            let page = try await client.sourceText(
+                source,
+                offset: 0,
+                limit: 1,
+                compact: true,
+                eventsOnly: true,
+                timeout: timeout
+            )
+            guard let evWindows = page.eventWindows else { return false }
+            await persistMacEventWindows(
+                sourceID: source.id,
+                sessionUUID: sessionUUID,
+                windows: evWindows,
+                earlyHour: page.earlyHour ?? TranscriptReadingBoundary.resolvedHour(),
+                eventsHash: page.eventsHash ?? source.eventsHash
+            )
+            return true
+        } catch {
+            logger.debug("Skipped events-only refresh for \(source.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 

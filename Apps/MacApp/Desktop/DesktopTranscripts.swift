@@ -1993,6 +1993,19 @@ struct DesktopSourceReader: View {
         return startLabel == endLabel ? startLabel : "\(startLabel)–\(endLabel)"
     }
 
+    private func chapterClockLabel(_ timestamp: Double) -> String {
+        var clock = Self.clockFormat
+        clock.timeZone = sourceTimeZone
+        return Date(timeIntervalSince1970: timestamp).formatted(clock)
+    }
+
+    private func jumpToChapter(_ chapter: ContextEventChapter) {
+        let target = spans.first(where: { ($0.recordedAt ?? 0) >= chapter.at - 1.0 }) ?? spans.last
+        if let target {
+            pendingScrollSpanID = target.id
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack {
@@ -2076,6 +2089,38 @@ struct DesktopSourceReader: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
+                .background(MoMoPalette.pane)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)
+                }
+            }
+
+            if let chapters = window?.chapters, !chapters.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(chapters, id: \.at) { chapter in
+                            Button {
+                                jumpToChapter(chapter)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(chapterClockLabel(chapter.at))
+                                        .monospacedDigit()
+                                        .foregroundStyle(MoMoPalette.muted)
+                                    Text(chapter.title)
+                                        .foregroundStyle(MoMoPalette.ink)
+                                        .lineLimit(1)
+                                }
+                                .font(.system(size: 11.5, weight: .medium))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                                .momoElevatedCard(cornerRadius: 999, shadowStrength: 0.3)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 7)
+                }
                 .background(MoMoPalette.pane)
                 .overlay(alignment: .bottom) {
                     Rectangle().fill(MoMoPalette.borderSubtle).frame(height: 0.5)

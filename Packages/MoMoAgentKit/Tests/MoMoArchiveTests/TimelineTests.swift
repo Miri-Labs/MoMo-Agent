@@ -274,6 +274,203 @@ struct TimelineTests {
         try await store.validateTimelineWindow(original)
     }
 
+    private func makeWAV(frames: Int64) -> Data {
+        var audio = Data(Fixture.audioData().prefix(44))
+        var riffBytes = UInt32(frames * 2 + 36).littleEndian
+        var pcmBytes = UInt32(frames * 2).littleEndian
+        withUnsafeBytes(of: &riffBytes) { audio.replaceSubrange(4..<8, with: $0) }
+        withUnsafeBytes(of: &pcmBytes) { audio.replaceSubrange(40..<44, with: $0) }
+        audio.append(Data(repeating: 0, count: Int(frames * 2)))
+        return audio
+    }
+
+    @Test func unreceivedAndUnfinishedBackfillNeverBridgesDistinctTranscribedConversations() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let sessionID = UUID()
+        let epochID = UUID()
+        let rate: Double = 16_000
+        let minuteFrames: Int64 = 60 * 16_000
+        let chunkAudio = makeWAV(frames: minuteFrames)
+        let chunkSHA = ContentHash.sha256(chunkAudio)
+
+        // Reproduces the exact Dec 23 symptom in one continuous Watch epoch:
+        // - 0..60s (12:10): transcribed speech (morning/noon conversation)
+        // - 60..2400s (12:11..12:50): mix of unreceived watch chunks & unfinished local chunks (backfill hole > 5m)
+        // - 2460..2520s (12:51): newly transcribed live speech (afternoon meeting)
+        let earlyChunk = try ChunkManifest(
+            sessionID: sessionID, epochID: epochID, sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: minuteFrames),
+            timebaseHz: rate, wallClockAnchor: anchor, timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: minuteFrames,
+            byteCount: Int64(chunkAudio.count), audioSHA256: chunkSHA, sourceKind: .fixture
+        )
+        let pendingBackfillChunk = try ChunkManifest(
+            sessionID: sessionID, epochID: epochID, sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 1, frames: FrameRange(start: minuteFrames, count: minuteFrames),
+            timebaseHz: rate, wallClockAnchor: anchor, timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: minuteFrames,
+            byteCount: Int64(chunkAudio.count), audioSHA256: chunkSHA, sourceKind: .fixture
+        )
+        // Sequence 2..40 are not yet received from Watch (`epoch.notReceived` gap of 39 minutes!).
+        let liveChunk = try ChunkManifest(
+            sessionID: sessionID, epochID: epochID, sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 41, frames: FrameRange(start: 41 * minuteFrames, count: minuteFrames),
+            timebaseHz: rate, wallClockAnchor: anchor, timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: minuteFrames,
+            byteCount: Int64(chunkAudio.count), audioSHA256: chunkSHA, sourceKind: .fixture
+        )
+        for manifest in [earlyChunk, pendingBackfillChunk, liveChunk] {
+            _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: manifest), to: store, audio: chunkAudio))
+        }
+        _ = try await store.markMacAudioChunksStatus([earlyChunk.chunkID: "done", liveChunk.chunkID: "done"])
+        try await store.cacheMacRemoteTranscript(
+            sessionID: sessionID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: UUID(), text: "十二点十分的午间简短沟通内容。", recordedAt: anchor.addingTimeInterval(5), endAt: anchor.addingTimeInterval(15), timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: UUID(), text: "下午最新一场核心会议的实时转录内容。", recordedAt: anchor.addingTimeInterval(41 * 60 + 5), endAt: anchor.addingTimeInterval(41 * 60 + 20), timezoneOffset: 28_800),
+            ],
+            macGeneration: 1,
+            macVersion: 1
+        )
+
+        let day = TimelineDay(anchor.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
+        let windows = try await store.timelineDay(day)
+        // Must NOT glue 12:10 and 12:51 into a single window starting at 12:10!
+        let transcribed = windows.filter { !$0.paragraphs.isEmpty }
+        #expect(transcribed.count == 2)
+        #expect(transcribed[0].id.start >= anchor.addingTimeInterval(41 * 60))
+        #expect(transcribed[0].text.contains("下午最新一场核心会议"))
+        #expect(transcribed[1].id.start < anchor.addingTimeInterval(60))
+        #expect(transcribed[1].text.contains("十二点十分"))
+        // The 40-minute unreceived/unfinished backfill hole remains tracked separately.
+        let pendingOnly = windows.filter { $0.paragraphs.isEmpty }
+        #expect(!pendingOnly.isEmpty)
+        #expect(pendingOnly.allSatisfy { $0.state == .waitingForSync || $0.state == .waitingForTranscription })
+    }
+
+    @Test func macCanonicalEventWindowsOverrideBoundariesWithChaptersAndPreserveAudio() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let sessionID = UUID()
+        let epochID = UUID()
+        let rate: Double = 16_000
+        let totalFrames: Int64 = 1200 * 16_000
+        let audio = makeWAV(frames: totalFrames)
+        let manifest = try ChunkManifest(
+            sessionID: sessionID, epochID: epochID, sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: totalFrames),
+            timebaseHz: rate, wallClockAnchor: anchor, timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: totalFrames,
+            byteCount: Int64(audio.count), audioSHA256: ContentHash.sha256(audio), sourceKind: .fixture
+        )
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: manifest), to: store, audio: audio))
+        _ = try await store.markMacAudioChunksStatus([manifest.chunkID: "done"])
+
+        let s1 = UUID(), s2 = UUID(), s3 = UUID()
+        // s1 (0s) and s2 (450s) are 7.5m apart -> Mac merges them (same transit ride).
+        // s2 (450s) and s3 (546s) are only 96s apart -> Mac splits them (transit -> office shift).
+        try await store.cacheMacRemoteTranscript(
+            sessionID: sessionID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: s1, text: "上车去公司路上前半段聊天。", recordedAt: anchor.addingTimeInterval(10), endAt: anchor.addingTimeInterval(20), timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s2, text: "快到公司楼下了准备下车。", recordedAt: anchor.addingTimeInterval(450), endAt: anchor.addingTimeInterval(460), timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s3, text: "进入办公室开始正式需求评审会议。", recordedAt: anchor.addingTimeInterval(546), endAt: anchor.addingTimeInterval(560), timezoneOffset: 28_800),
+            ],
+            macGeneration: 1,
+            macVersion: 1
+        )
+
+        let revBefore = try await store.timelineReadRevision()
+        let chapter = TimelineChapter(at: anchor.addingTimeInterval(546), title: "需求评审开场")
+        try await store.replaceMacEventWindows(
+            sessionID: sessionID,
+            earlyHour: 8,
+            windows: [
+                MacEventWindowInput(
+                    startAt: anchor.addingTimeInterval(10),
+                    endAt: anchor.addingTimeInterval(460),
+                    firstSpanID: s1,
+                    lastSpanID: s2,
+                    timezoneOffset: 28_800,
+                    scene: "transit"
+                ),
+                MacEventWindowInput(
+                    startAt: anchor.addingTimeInterval(546),
+                    endAt: anchor.addingTimeInterval(560),
+                    firstSpanID: s3,
+                    lastSpanID: s3,
+                    timezoneOffset: 28_800,
+                    scene: "office",
+                    chapters: [chapter]
+                ),
+            ]
+        )
+        let revAfter = try await store.timelineReadRevision()
+        #expect(revAfter != revBefore, "Updating mac_event_windows must advance timelineReadRevision")
+
+        let day = TimelineDay(anchor.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
+        let windows = try await store.timelineDay(day, earlyHour: 8)
+        #expect(windows.count == 2)
+        // Sorted newest-first
+        let officeWin = windows[0]
+        let transitWin = windows[1]
+        #expect(officeWin.scene == "office")
+        #expect(officeWin.resolvedChapters == [chapter])
+        #expect(officeWin.paragraphs.map(\.id) == [s3])
+        #expect(transitWin.scene == "transit")
+        #expect(transitWin.paragraphs.map(\.id) == [s1, s2])
+        // Playback & source citations stay 100% valid
+        try await store.validateSources(officeWin.references + transitWin.references)
+        let playback = try await store.playbackTimelines(sources: officeWin.sources + transitWin.sources)
+        #expect(!playback.isEmpty)
+        #expect(playback.allSatisfy { $0.parts.allSatisfy(\.audioAvailable) })
+    }
+
+    @Test func degenerateFillerLoopIsSuppressedOnMacModeWhileKeepingRealShortSpeech() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let sessionID = UUID()
+        let epochID = UUID()
+        let rate: Double = 16_000
+        let totalFrames: Int64 = 600 * 16_000
+        let audio = makeWAV(frames: totalFrames)
+        let manifest = try ChunkManifest(
+            sessionID: sessionID, epochID: epochID, sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: totalFrames),
+            timebaseHz: rate, wallClockAnchor: anchor, timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: totalFrames,
+            byteCount: Int64(audio.count), audioSHA256: ContentHash.sha256(audio), sourceKind: .fixture
+        )
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: manifest), to: store, audio: audio))
+        _ = try await store.markMacAudioChunksStatus([manifest.chunkID: "done"])
+
+        var spans: [MacRemoteTranscriptSpanInput] = (0..<10).map { i in
+            MacRemoteTranscriptSpanInput(
+                id: UUID(),
+                text: "嗯",
+                recordedAt: anchor.addingTimeInterval(Double(i * 2)),
+                endAt: anchor.addingTimeInterval(Double(i * 2 + 1)),
+                timezoneOffset: 28_800
+            )
+        }
+        let realID = UUID()
+        spans.append(MacRemoteTranscriptSpanInput(
+            id: realID,
+            text: "好",
+            recordedAt: anchor.addingTimeInterval(400),
+            endAt: anchor.addingTimeInterval(401),
+            timezoneOffset: 28_800
+        ))
+        try await store.cacheMacRemoteTranscript(sessionID: sessionID, spans: spans, macGeneration: 1, macVersion: 1)
+
+        let day = TimelineDay(anchor.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
+        let windows = try await store.timelineDay(day)
+        #expect(windows.count == 1)
+        #expect(windows[0].paragraphs.map(\.id) == [realID])
+        #expect(windows[0].text == "好")
+    }
+
     @discardableResult
     private func add(_ fixture: Fixture, store: ArchiveStore, at date: Date, text: String, finish: Bool = true) async throws -> ChunkManifest {
         let manifest = try ChunkManifest(sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,

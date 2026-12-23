@@ -383,6 +383,66 @@ struct TimelineEarlySpineRow: View {
     }
 }
 
+/// Collapsible status row folding historical pure-backfill pending windows so live events stay clear.
+struct TimelineBackfillSpineRow: View {
+    let timeLabel: String
+    let count: Int
+    let durationLabel: String
+    let isExpanded: Bool
+    let connected: Bool
+    let continuesFromPrevious: Bool
+    var canvasColor: Color = MoMoPalette.canvas
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
+                TimelineSpineRail(
+                    timeLabel: timeLabel,
+                    continuesFromPrevious: continuesFromPrevious,
+                    connected: connected,
+                    canvasColor: canvasColor
+                )
+
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(TimelineAccentColors.orange.opacity(0.85))
+                        .frame(width: 20, height: 20)
+                        .accessibilityHidden(true)
+
+                    Text(count == 1
+                         ? String(localized: "较早录音同步/转录中")
+                         : String(localized: "较早录音同步/转录中 · \(count) 段"))
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(MoMoPalette.muted)
+
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+
+                    Spacer(minLength: 8)
+
+                    if !durationLabel.isEmpty {
+                        Text(durationLabel)
+                            .font(.system(size: 12.5, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+                    }
+                }
+                .padding(.top, 3)
+                .padding(.bottom, 18)
+            }
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("timeline.backfill.toggle")
+        .accessibilityValue(isExpanded ? String(localized: "已展开") : String(localized: "已折叠"))
+    }
+}
+
 private struct OptionalAccessibilityIdentifier: ViewModifier {
     let id: String?
 

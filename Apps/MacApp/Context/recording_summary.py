@@ -145,6 +145,35 @@ def load_summary_index(store, *, cache=None, cache_lock=None):
     return {fp: res for _, _, fp, res in ordered}, active_fps
 
 
+def load_window_fallback_summaries(store):
+    """Return latest completed summary per `(library_id, window_id)` for stale-while-revalidate UI.
+
+    Allows a growing live event window whose newest fingerprint has not finished re-summarizing
+    to keep showing its last completed summary instead of flashing back to raw transcript text.
+    """
+    rows = store.db.execute(
+        """SELECT rowid, input, result, finished FROM recording_summaries
+           WHERE state='done' AND result IS NOT NULL AND result != ''
+           ORDER BY COALESCE(finished, 0) ASC, rowid ASC"""
+    ).fetchall()
+    by_window: dict[tuple[str, str], str] = {}
+    for row in rows:
+        res = row["result"]
+        if not res:
+            continue
+        try:
+            inp = json.loads(row["input"])
+            if not isinstance(inp, dict):
+                continue
+            lib = str(uuid.UUID(inp["library_id"]))
+            win = str(inp["window_id"])
+        except Exception:
+            continue
+        if win:
+            by_window[(lib, win)] = res
+    return by_window
+
+
 def backfill_canonical_fingerprints(store):
     """One-time migration normalizing legacy speaker-prefixed `fingerprint` values in place
     and removing unadmitted `superseded` auto rows corrupted by stale-skeleton slicing."""
@@ -183,12 +212,13 @@ def backfill_canonical_fingerprints(store):
     if stage_gt0:
         raw_to_canonical: dict[str, str] = {}
         early_hour = read_early_transcript_hour(store.directory)
-        for srow in store.db.execute("SELECT payload FROM sources WHERE deleted=0"):
+        for srow in store.db.execute("SELECT id, payload FROM sources WHERE deleted=0"):
             try:
                 spans = json.loads(srow["payload"]).get("spans") or []
             except Exception:
                 continue
-            for group in natural_groups(spans, early_hour):
+            groups, _, _ = store.segment_source_spans(srow["id"], spans, early_hour)
+            for group in groups:
                 w_text = "\n\n".join(s["text"] for s in group["spans"])
                 raw_to_canonical[digest(w_text)] = content_fingerprint(w_text)
         for row in stage_gt0:
@@ -584,7 +614,8 @@ def prune_orphaned_auto_jobs(store):
         if sid in excluded_ids:
             continue
         fps = live_fps_by_lib.setdefault(lib, set())
-        for group in natural_groups(spans, early_hour):
+        groups, _, _ = store.segment_source_spans(sid, spans, early_hour)
+        for group in groups:
             fps.add(content_fingerprint('\n\n'.join(s['text'] for s in group['spans'])))
 
     stale_ids = []

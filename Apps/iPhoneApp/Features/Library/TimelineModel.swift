@@ -18,6 +18,7 @@ final class TimelineModel {
     private(set) var loading: Set<TimelineDay> = []
     private(set) var failures: [TimelineDay: String] = [:]
     private(set) var summaries: [TimelineWindowID: Summary] = [:]
+    private(set) var staleSummaries: [TimelineWindowID: String] = [:]
     @ObservationIgnored let archive: ArchiveStore
     @ObservationIgnored let configurationFingerprint: String?
     @ObservationIgnored private let cachedSummaries: (@MainActor ([String]) -> [String: String])?
@@ -384,6 +385,7 @@ final class TimelineModel {
                     let rev = summaryRevision(for: window)
                     if let text = cachedDaySummaries[rev], !text.isEmpty {
                         summaries[window.id] = Summary(revision: rev, text: text)
+                        staleSummaries[window.id] = text
                     }
                 }
             }
@@ -525,6 +527,14 @@ final class TimelineModel {
         return nil
     }
 
+    /// Stale-while-revalidate summary for display: prefers an exact-revision summary, falling back
+    /// to the last completed summary for this growing live window until the new revision finishes.
+    func displaySummary(for window: TimelineWindow) -> String? {
+        if let exact = summary(for: window) { return exact }
+        guard window.canSummarize else { return nil }
+        return staleSummaries[window.id]
+    }
+
     @discardableResult
     private func hydrateCachedSummaries(for windows: [TimelineWindow], pruneDay: TimelineDay? = nil) -> Bool {
         var changed = false
@@ -534,16 +544,25 @@ final class TimelineModel {
                 summaries.removeValue(forKey: existingID)
                 changed = true
             }
+            for existingID in staleSummaries.keys where existingID.day == pruneDay && !validIDs.contains(existingID) {
+                staleSummaries.removeValue(forKey: existingID)
+            }
         }
         var missing: [(id: TimelineWindowID, revision: String, fingerprint: String)] = []
         for window in windows {
             guard window.canSummarize else {
                 if summaries.removeValue(forKey: window.id) != nil { changed = true }
+                staleSummaries.removeValue(forKey: window.id)
                 continue
             }
             let identity = summaryIdentity(for: window)
             if summaries[window.id]?.revision != identity.summary {
-                if summaries.removeValue(forKey: window.id) != nil { changed = true }
+                if let previous = summaries.removeValue(forKey: window.id) {
+                    if !previous.text.isEmpty {
+                        staleSummaries[window.id] = previous.text
+                    }
+                    changed = true
+                }
                 missing.append((window.id, identity.summary, identity.contentFingerprint))
             }
         }
@@ -554,6 +573,7 @@ final class TimelineModel {
             for item in missing {
                 if let text = resolved[item.revision], !text.isEmpty {
                     summaries[item.id] = Summary(revision: item.revision, text: text)
+                    staleSummaries[item.id] = text
                     changed = true
                 } else {
                     unresolved.append(item)
@@ -567,6 +587,7 @@ final class TimelineModel {
             for item in unresolved {
                 if let text = resolved[item.fingerprint], !text.isEmpty {
                     summaries[item.id] = Summary(revision: item.revision, text: text)
+                    staleSummaries[item.id] = text
                     changed = true
                 }
             }
@@ -662,6 +683,9 @@ final class TimelineModel {
                         for staleID in summaries.keys where staleID.day == oldest {
                             summaries.removeValue(forKey: staleID)
                         }
+                        for staleID in staleSummaries.keys where staleID.day == oldest {
+                            staleSummaries.removeValue(forKey: staleID)
+                        }
                     }
                 }
                 if day == selectedDay { requestSummaries(day) }
@@ -711,6 +735,7 @@ final class TimelineModel {
             let invalid = snapshots[day, default: []].filter { $0.sources.contains { $0.sessionID == sessionID } }
             for window in invalid {
                 summaries.removeValue(forKey: window.id)
+                staleSummaries.removeValue(forKey: window.id)
                 summaryFingerprints.removeValue(forKey: window.id)
             }
             snapshots[day]?.removeAll { $0.sources.contains { $0.sessionID == sessionID } }
@@ -752,6 +777,7 @@ final class TimelineModel {
                         // A cache miss is not a content revision; keep the already admitted summary.
                         if let text = texts[revision] {
                             summaries[window.id] = Summary(revision: revision, text: text)
+                            staleSummaries[window.id] = text
                             updatedAnySummary = true
                         }
                     }
