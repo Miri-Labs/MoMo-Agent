@@ -224,6 +224,71 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         unclosed = [w for w in caught if 'unclosed database' in str(w.message)]
         self.assertEqual([], unclosed, f"Expected PushOutbox.paired() to close sqlite connections, got: {unclosed}")
 
+    async def test_badge_count_negotiation_and_per_device_unread_accuracy(self):
+        # Historical messages before device posts its first /read must not inflate badge.
+        for i in range(5):
+            self.store.append_assistant(f'hist-{i}', f'old reply {i}', time.time(), 'run-old')
+        device = self.device()
+
+        # Legacy gateway without supports_badge omits badge field completely.
+        self.provider.supports_badge = False
+        first = self.event('m-1')
+        await self.out.tick()
+        self.assertEqual(1, self.provider.send.await_count)
+        self.assertNotIn('badge', self.provider.send.call_args.args[0])
+
+        # Badge-capable gateway receives active push count before first /read (2, not 7!).
+        self.provider.supports_badge = True
+        second = self.event('m-2')
+        await self.out.tick()
+        self.assertEqual(2, self.provider.send.await_count)
+        self.assertEqual(2, self.provider.send.call_args.args[0].get('badge'))
+
+        # After device marks messages read through `second`, a single new reply reports badge=1.
+        self.out.read(device, second['seq'])
+        third = self.event('m-3')
+        await self.out.tick()
+        self.assertEqual(3, self.provider.send.await_count)
+        self.assertEqual(1, self.provider.send.call_args.args[0].get('badge'))
+
+        # Two unread assistant replies plus an unseen needs_input control report badge=3.
+        self.event('m-4')
+        self.out.emit('control:run-2:1:confirm', 'needs_input', run_id='run-2', control_id='confirm', generation=1)
+        await self.out.tick()
+        self.assertEqual(5, self.provider.send.await_count)
+        self.assertEqual(3, self.provider.send.call_args_list[-2].args[0].get('badge'))
+        self.assertEqual(3, self.provider.send.call_args_list[-1].args[0].get('badge'))
+
+        # Verify GatewayProvider.check() detects badge capability from /v1/status.
+        instance_id = self.connection['instance_id']
+        cred = f"m1_{instance_id.replace('-', '')}_{'y' * 43}"
+        badge_flag = {'enabled': False}
+
+        async def handle_status(request):
+            resp = dict(configured=True, instance_id=instance_id, topic=PUBLIC_TOPIC, environment='production')
+            if badge_flag['enabled']:
+                resp['badge'] = True
+            return web.json_response(resp)
+
+        app = web.Application()
+        app.router.add_get('/v1/status', handle_status)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            url = str(server.make_url('')).rstrip('/')
+            cfg_path = self.root / 'badge-status-gateway.json'
+            cfg_path.write_text(json.dumps({'url': url, 'credential': cred, 'environment': 'production', 'topic': PUBLIC_TOPIC}))
+            cfg_path.chmod(0o600)
+            from push_notifications import GatewayProvider
+            gp = GatewayProvider(json.loads(cfg_path.read_text()), instance_id, config_path=cfg_path)
+            self.assertTrue(await gp.check())
+            self.assertFalse(gp.supports_badge)
+            badge_flag['enabled'] = True
+            self.assertTrue(await gp.check())
+            self.assertTrue(gp.supports_badge)
+        finally:
+            await server.close()
+
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.provider=Provider(); self.g=gateway.Gateway(Path(self.temp.name)/'gateway.db',self.provider)
@@ -287,6 +352,28 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(400, (await self.client.post('/v1/notifications',headers=self.headers,json=value)).status)
         self.provider.send.assert_not_awaited()
 
+    async def test_gateway_badge_validation_status_and_retry_with_updated_badge(self):
+        await self.register()
+        status = await (await self.client.get('/v1/status', headers=self.headers)).json()
+        self.assertTrue(status.get('badge'))
+
+        # Invalid badge values rejected with 400.
+        for bad in (-1, 1000, True, "2", 1.5):
+            v = self.payload(); v['badge'] = bad
+            self.assertEqual(400, (await self.client.post('/v1/notifications', headers=self.headers, json=v)).status)
+
+        # Retry with fresher badge succeeds without 409 Conflict.
+        value = self.payload(); value['badge'] = 1
+        self.provider.send.return_value = {'state': 'retry', 'retry_after': 60}
+        r1 = await self.client.post('/v1/notifications', headers=self.headers, json=value)
+        self.assertEqual('retry', (await r1.json())['state'])
+        value['badge'] = 3
+        self.provider.send.return_value = {'state': 'accepted'}
+        r2 = await self.client.post('/v1/notifications', headers=self.headers, json=value)
+        self.assertEqual(200, r2.status)
+        self.assertEqual('accepted', (await r2.json())['state'])
+        self.assertEqual(3, self.provider.send.call_args.kwargs.get('badge'))
+
 
 class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
     def provider(self, responses):
@@ -303,7 +390,7 @@ class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
             'json': lambda _: {'reason':reason} if reason else {}})()
 
     async def test_visible_alert_is_private_and_acceptance_is_not_delivery(self):
-        provider = self.provider([self.response(200), self.response(200)])
+        provider = self.provider([self.response(200), self.response(200), self.response(200)])
         payload = dict(v=1,kind='final',conversation_id='conversation-fixture',delivery_id=str(uuid.uuid4()),message_id='persisted-message')
         self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload))
         call = provider.client.post.call_args
@@ -311,11 +398,16 @@ class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('10', call.kwargs['headers']['apns-priority'])
         self.assertEqual({'title':'MoMo','body':'MoMo 有新回复'}, call.kwargs['json']['aps']['alert'])
         self.assertEqual(1, call.kwargs['json']['aps']['content-available'])
+        self.assertNotIn('badge', call.kwargs['json']['aps'])
         self.assertEqual(payload, call.kwargs['json']['momo'])
         self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload, preview='明天 9 点开会别忘了'))
         call2 = provider.client.post.call_args
         self.assertEqual({'title':'MoMo','body':'明天 9 点开会别忘了'}, call2.kwargs['json']['aps']['alert'])
         self.assertEqual(payload, call2.kwargs['json']['momo'])
+        self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload, preview='新消息', badge=4))
+        call3 = provider.client.post.call_args
+        self.assertEqual(4, call3.kwargs['json']['aps']['badge'])
+        self.assertNotIn('badge', call3.kwargs['json']['momo'])
 
     async def test_formal_apns_uses_the_formal_signed_topic(self):
         provider = self.provider([self.response(200)]); provider.topic = 'com.momoagent.ios'

@@ -433,7 +433,40 @@ import XCTest
         let restored = try RemoteTaskStore(file: folder.appendingPathComponent("journal.json"), connection: connection, client: client)
         XCTAssertEqual(restored.lastSeenMessageSequence, 7)
         XCTAssertEqual(restored.firstUnreadMessageID, store.messages.first { $0.role == "assistant" && $0.sourceSession == nil && $0.seq > 7 }?.id)
+        let expectedUnread = store.messages.filter { $0.role == "assistant" && $0.sourceSession == nil && $0.seq > 7 }.count
+        XCTAssertGreaterThan(expectedUnread, 0)
+        XCTAssertEqual(restored.unreadMessageCount, expectedUnread)
         XCTAssertEqual(store.messageCursor, 205)
+    }
+
+    func testUnreadMessageCountTracksNewAssistantRepliesAndClearsOnVisibleRead() async throws {
+        let (_, connection, client, folder) = try fixture()
+        let store = try RemoteTaskStore(file: folder.appendingPathComponent("unread.json"), connection: connection, client: client)
+        var observedCounts: [Int] = []
+        var initialSyncCallbacks = 0
+        store.onUnreadMessageCountChanged = { observedCounts.append($0) }
+        store.onInitialMessagesSynced = { initialSyncCallbacks += 1 }
+        XCTAssertEqual(store.unreadMessageCount, 0)
+
+        await store.refresh()
+        XCTAssertEqual(initialSyncCallbacks, 1)
+        let allAssistantCount = store.messages.filter { $0.role == "assistant" && $0.sourceSession == nil }.count
+        XCTAssertEqual(store.unreadMessageCount, allAssistantCount)
+        XCTAssertEqual(observedCounts.last, allAssistantCount)
+
+        // Marking through seq 7 reduces unread count to only assistant messages after seq 7.
+        let markedPartial = await store.markVisibleMessagesRead(through: 7)
+        XCTAssertTrue(markedPartial)
+        let remainingAfter7 = store.messages.filter { $0.role == "assistant" && $0.sourceSession == nil && $0.seq > 7 }.count
+        XCTAssertEqual(store.unreadMessageCount, remainingAfter7)
+        XCTAssertEqual(observedCounts.last, remainingAfter7)
+
+        // Marking through the latest shared seq clears unread count to 0.
+        let latestSeq = try XCTUnwrap(store.messages.filter { $0.sourceSession == nil }.map(\.seq).max())
+        let markedAll = await store.markVisibleMessagesRead(through: latestSeq)
+        XCTAssertTrue(markedAll)
+        XCTAssertEqual(store.unreadMessageCount, 0)
+        XCTAssertEqual(observedCounts.last, 0)
     }
 
     func testLateLegacyBackfillStaysBeforeSharedChatWithoutRewindingCursor() async throws {

@@ -1757,6 +1757,14 @@ final class PhoneRemoteAgent {
                         ChatHaptics.messageReceived()
                     }
                 }
+                opened.onUnreadMessageCountChanged = { [weak self, weak opened] count in
+                    guard let self, let opened, self.store === opened else { return }
+                    self.notifications.syncAppBadge(force: count == 0)
+                }
+                opened.onInitialMessagesSynced = { [weak self, weak opened] in
+                    guard let self, let opened, self.store === opened else { return }
+                    self.notifications.syncAppBadge(force: true)
+                }
                 opened.onConnectionDiagnostic = { [weak self, weak opened] operation, state, error, retryAt in
                     guard let self, let opened, self.store === opened else { return }
                     self.tailnet.diagnostics.recordChat(operation, state: state, error: error, retryAt: retryAt)
@@ -1773,7 +1781,7 @@ final class PhoneRemoteAgent {
                     self.connectionManager.reset(authenticationRequired: true)
                     self.ancillaryStarted = false
                     self.deferredAncillaryForegroundStarted = false
-                    self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background()
+                    self.context?.background(); self.deviceTelemetry?.background(); self.health?.background(); self.sources?.background(); self.network?.suspend(); self.notifications.background(); self.notifications.clearAppBadge()
                     self.lifeIllustrations.stopPolling()
                     self.lifeIllustrations.invalidateSupport()
                     self.interestReading.invalidate()

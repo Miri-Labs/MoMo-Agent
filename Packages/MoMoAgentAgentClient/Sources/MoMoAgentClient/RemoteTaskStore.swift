@@ -94,6 +94,8 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var onUserMessageSent: (() -> Void)?
     @ObservationIgnored public var onAssistantReplyStart: (() -> Void)?
     @ObservationIgnored public var onAssistantMessage: (() -> Void)?
+    @ObservationIgnored public var onUnreadMessageCountChanged: ((Int) -> Void)?
+    @ObservationIgnored public var onInitialMessagesSynced: (() -> Void)?
     @ObservationIgnored public var onConnectionRestored: (() -> Void)?
     @ObservationIgnored public var onConnectionDiagnostic: ((StaticString, ConnectionState, Error?, Date?) -> Void)?
     @ObservationIgnored private var connectionFailures = 0
@@ -103,8 +105,15 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var serverRetryNotBefore: Date?
     private var serverIsThrottling: Bool { serverRetryNotBefore.map { now() < $0 } ?? false }
     @ObservationIgnored private var lifetime = UUID()
-    public private(set) var lastSeenMessageSequence: Int?
-    public private(set) var initialMessagesSynced = false
+    public private(set) var lastSeenMessageSequence: Int? { didSet { syncUnreadMessageCount() } }
+    public private(set) var unreadMessageCount: Int = 0
+    public private(set) var initialMessagesSynced = false {
+        didSet {
+            if initialMessagesSynced && !oldValue {
+                onInitialMessagesSynced?()
+            }
+        }
+    }
     @ObservationIgnored private var replayHead: Int?
     @ObservationIgnored private var visibleReadSeq = 0
     public var acknowledgedReadSequence: Int { visibleReadSeq }
@@ -122,7 +131,7 @@ public final class RemoteTaskStore {
 
     public private(set) var isRefreshing = false
     public private(set) var conversation: SharedConversation?
-    public private(set) var messages: [ConversationMessage] = [] { didSet { displayMessagesRevision &+= 1; syncIsEmpty() } }
+    public private(set) var messages: [ConversationMessage] = [] { didSet { displayMessagesRevision &+= 1; syncIsEmpty(); syncUnreadMessageCount() } }
     public private(set) var sharedRuns: [AgentRun] = [] { didSet { displayMessagesRevision &+= 1 } }
     @ObservationIgnored public private(set) var displayMessagesRevision: UInt64 = 0
     @ObservationIgnored private var tasksRevision: UInt64 = 0
@@ -1043,11 +1052,29 @@ public final class RemoteTaskStore {
         }
         syncHasDraftContent()
         syncIsEmpty()
+        syncUnreadMessageCount()
     }
 
     private func syncIsEmpty() {
         let next = tasks.isEmpty && messages.isEmpty
         if isEmpty != next { isEmpty = next }
+    }
+
+    private func syncUnreadMessageCount() {
+        let next: Int
+        if let lastSeenMessageSequence {
+            next = messages.reduce(into: 0) { count, message in
+                if message.seq > lastSeenMessageSequence && message.sourceSession == nil && message.role == "assistant" {
+                    count += 1
+                }
+            }
+        } else {
+            next = 0
+        }
+        if unreadMessageCount != next {
+            unreadMessageCount = next
+            onUnreadMessageCountChanged?(next)
+        }
     }
 
     private func syncHasDraftContent() {
