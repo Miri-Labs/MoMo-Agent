@@ -708,4 +708,106 @@ struct MacAudioUploadStoreTests {
         #expect(drained.newestPendingAgeSec == nil)
         #expect(drained.unsettledCount == 3)
     }
+
+    @Test func applyMacRemoteTranscriptDeltaIncrementalSearchCursorAndOldestFirstQueue() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let base = Date(timeIntervalSince1970: 1_790_000_000)
+
+        // Stage 3 chunks at distinct sealedAt timestamps so oldestFirst vs newestFirst ordering is unambiguous.
+        let c0 = UUID(), c1 = UUID(), c2 = UUID()
+        let e0 = try fixture.envelope(chunkID: c0, startFrame: 0, frameCount: 32_000, sequence: 0, sealedAt: base.addingTimeInterval(2))
+        let e1 = try fixture.envelope(chunkID: c1, startFrame: 32_000, frameCount: 32_000, sequence: 1, sealedAt: base.addingTimeInterval(4))
+        let e2 = try fixture.envelope(chunkID: c2, startFrame: 64_000, frameCount: 32_000, sequence: 2, sealedAt: base.addingTimeInterval(6))
+        let anchor = e0.manifest.wallClockAnchor
+        for env in [e0, e1, e2] {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        }
+
+        // Verify newest-first (default) vs oldest-first queue selection.
+        let newestOrder = try await store.pendingMacAudioUploads(limit: 3, oldestFirst: false).map(\.chunkID)
+        let oldestOrder = try await store.pendingMacAudioUploads(limit: 3, oldestFirst: true).map(\.chunkID)
+        #expect(newestOrder == [c2, c1, c0])
+        #expect(oldestOrder == [c0, c1, c2])
+
+        let sourceID = "\(store.libraryInstanceID.uuidString.lowercased())/\(fixture.sessionID.uuidString.lowercased())"
+        try await store.markMacAudioChunkUploaded(chunkID: c0, remoteSHA256: e0.manifest.audioSHA256, remoteSourceID: sourceID)
+        try await store.markMacAudioChunkUploaded(chunkID: c1, remoteSHA256: e1.manifest.audioSHA256, remoteSourceID: sourceID)
+
+        // 1. Page 1 of version 2 (multi-page catch-up): applies span1, saves in-progress cursor (completedRevision: nil).
+        let sp1 = UUID(), sp2 = UUID(), sp3 = UUID(), sp0 = UUID()
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp1, text: "增量第一句苹果", recordedAt: anchor.addingTimeInterval(0.5), endAt: anchor.addingTimeInterval(1.2), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 2
+        )
+        try await store.setMacSyncedSourceCursor(sourceID: sourceID, generation: 0, syncSeq: 1, completedRevision: nil)
+        let cursor1 = try await store.macSyncedSourceCursor(sourceID: sourceID)
+        #expect(cursor1?.generation == 0)
+        #expect(cursor1?.syncSeq == 1)
+        #expect(try await store.macSyncedSourceRevisions()[sourceID] == nil, "In-progress delta must not mark source revision complete")
+
+        // 2. Page 2 of same version 2: appends span2 without inflating version past 2.
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp2, text: "增量第二句香蕉", recordedAt: anchor.addingTimeInterval(2.5), endAt: anchor.addingTimeInterval(3.2), speaker: "张三", isOwner: false, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            retainOnlySpanIDs: [sp1, sp2],
+            macGeneration: 0,
+            macVersion: 2
+        )
+        try await store.setMacSyncedSourceCursor(sourceID: sourceID, generation: 0, syncSeq: 2, completedRevision: "0:2:h2:0")
+        #expect(try await store.macSyncedSourceRevisions()[sourceID] == "0:2:h2:0")
+        let snapAfterPage2 = try await store.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(snapAfterPage2.document.version == 2)
+        #expect(snapAfterPage2.document.spans.map(\.id) == [sp1, sp2])
+        #expect(try await store.searchTranscripts(query: "香蕉").map(\.source.spanID) == [sp2])
+
+        // 3. Incremental delta v3: out-of-order backfill sp0 + speaker/text update on sp2 + delete sp1.
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp0, text: "更早补传樱桃", recordedAt: anchor.addingTimeInterval(0.1), endAt: anchor.addingTimeInterval(0.4), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: sp2, text: "增量第二句橘子", recordedAt: anchor.addingTimeInterval(2.5), endAt: anchor.addingTimeInterval(3.2), speaker: "李四", isOwner: false, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [sp1],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 3
+        )
+        let snapV3 = try await store.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(snapV3.document.version == 3)
+        #expect(snapV3.document.spans.map(\.id) == [sp0, sp2])
+        #expect(snapV3.document.spans.last?.speaker == "李四")
+        #expect(try await store.searchTranscripts(query: "苹果").isEmpty, "Deleted span must be removed from transcript_search")
+        #expect(try await store.searchTranscripts(query: "香蕉").isEmpty, "Updated span text must replace old transcript_search text")
+        #expect(try await store.searchTranscripts(query: "橘子").map(\.source.spanID) == [sp2])
+        #expect(try await store.searchTranscripts(query: "樱桃").map(\.source.spanID) == [sp0])
+
+        // 4. Generation reset replaces all prior spans atomically.
+        try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: sp3, text: "新世代西瓜", recordedAt: anchor.addingTimeInterval(1.0), endAt: anchor.addingTimeInterval(1.5), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: true,
+            macGeneration: 2,
+            macVersion: 1
+        )
+        let snapGen2 = try await store.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(snapGen2.document.generation == 2)
+        #expect(snapGen2.document.spans.map(\.id) == [sp3])
+        #expect(try await store.searchTranscripts(query: "西瓜").map(\.source.spanID) == [sp3])
+        #expect(try await store.searchTranscripts(query: "橘子").isEmpty)
+    }
 }

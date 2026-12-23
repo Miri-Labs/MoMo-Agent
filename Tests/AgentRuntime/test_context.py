@@ -520,4 +520,138 @@ class ContextTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.store.read_source(sid, r4['source_revision'], offset=0, limit=16_000, compact=True)
 
+    def test_source_delta_incremental_relabel_delete_generation_and_index_plan(self):
+        s1 = dict(id=str(uuid.uuid4()), recorded_at=1796001000, end_at=1796001004, text='第一句', timezone_offset=28800)
+        s2 = dict(id=str(uuid.uuid4()), recorded_at=1796001010, end_at=1796001014, text='第二句', timezone_offset=28800)
+        p1 = copy.deepcopy(self.payload)
+        p1.update(version=2, transcribed_on_mac=True, spans=[s1, s2], text_sha256=digest('\n'.join(s['text'] for s in (s1, s2))))
+        r1 = self.store.sync_source(p1)
+        sid = r1['source_id']
+
+        # 1. Bootstrap from after_seq=0 returns all live spans.
+        d1 = self.store.read_source_delta(sid, after_seq=0, expected_generation=None, limit=200)
+        self.assertEqual([sp['id'] for sp in d1['spans']], [s1['id'], s2['id']])
+        self.assertEqual(d1['deleted_span_ids'], [])
+        self.assertFalse(d1['has_more'])
+        self.assertFalse(d1['reset_required'])
+        self.assertEqual(d1['generation'], 0)
+        self.assertEqual(d1['version'], 2)
+        seq = d1['next_seq']
+        # setUp created v1 with 1 span (seq 1); p1 replaced it with s1 (2), s2 (3) and deleted v1 span (4).
+        self.assertEqual(seq, 4)
+
+        # 2. Append 2 spans -> delta returns ONLY the 2 newly appended spans.
+        s3 = dict(id=str(uuid.uuid4()), recorded_at=1796001020, end_at=1796001024, text='第三句', timezone_offset=28800)
+        s4 = dict(id=str(uuid.uuid4()), recorded_at=1796001030, end_at=1796001034, text='第四句', timezone_offset=28800)
+        p2 = copy.deepcopy(p1)
+        p2.update(version=3, spans=[s1, s2, s3, s4], text_sha256=digest('\n'.join(s['text'] for s in (s1, s2, s3, s4))))
+        self.store.sync_source(p2)
+        d2 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d2['spans']], [s3['id'], s4['id']])
+        self.assertEqual(d2['deleted_span_ids'], [])
+        self.assertFalse(d2['has_more'])
+        self.assertFalse(d2['reset_required'])
+        seq = d2['next_seq']
+
+        # 3. Out-of-order earlier backfill span -> returns ONLY that 1 span.
+        s0 = dict(id=str(uuid.uuid4()), recorded_at=1796000990, end_at=1796000994, text='补传的更早一句', timezone_offset=28800)
+        p3 = copy.deepcopy(p2)
+        p3.update(version=4, spans=[s0, s1, s2, s3, s4], text_sha256=digest('\n'.join(s['text'] for s in (s0, s1, s2, s3, s4))))
+        self.store.sync_source(p3)
+        d3 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d3['spans']], [s0['id']])
+        seq = d3['next_seq']
+
+        # 4. Speaker relabel on s2 + deletion of s1 + replacement s1b -> ONLY changed/deleted spans returned.
+        s2_labeled = dict(s2, speaker='张三', text='[张三] 第二句')
+        s1b = dict(id=str(uuid.uuid4()), recorded_at=1796001001, end_at=1796001005, text='重转的第一句', timezone_offset=28800)
+        p4 = copy.deepcopy(p3)
+        p4.update(version=5, spans=[s0, s1b, s2_labeled, s3, s4],
+                  text_sha256=digest('\n'.join(s['text'] for s in (s0, s1b, s2_labeled, s3, s4))))
+        self.store.sync_source(p4)
+        d4 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual({sp['id'] for sp in d4['spans']}, {s1b['id'], s2['id']})
+        self.assertEqual(d4['deleted_span_ids'], [s1['id']])
+        seq = d4['next_seq']
+
+        # 5. exclude_speaker triggers override_sig re-sync lazily AND refresh_mac_source_speakers stays in sync.
+        self.store.exclude_speaker('张三', source_id=sid, span_ids=[s2['id']])
+        d5 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d5['spans']], [s2['id']])
+        self.assertNotIn('speaker', d5['spans'][0])
+        seq = d5['next_seq']
+        self.store.refresh_mac_source_speakers([sid])
+        d5_after = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual(d5_after['spans'], [])
+        self.assertEqual(d5_after['deleted_span_ids'], [])
+
+        # 6. Paginated catch-up with concurrent append mid-pagination (zero 409, zero skips/duplicates)
+        #    and after_seq=0 skips historical tombstones while advancing next_seq >= max_seq.
+        pg1 = self.store.read_source_delta(sid, after_seq=0, expected_generation=0, limit=2)
+        self.assertTrue(pg1['has_more'])
+        self.assertEqual(pg1['deleted_span_ids'], [])
+        s5 = dict(id=str(uuid.uuid4()), recorded_at=1796001040, end_at=1796001044, text='分页中途追加', timezone_offset=28800)
+        p5 = copy.deepcopy(p4)
+        p5['spans'] = list(p4['spans']) + [s5]
+        p5['version'] = 7
+        p5['text_sha256'] = digest('\n'.join(s['text'] for s in p5['spans']))
+        self.store.sync_source(p5)
+        collected = {sp['id']: sp for sp in pg1['spans']}
+        cur = pg1['next_seq']
+        while True:
+            pg = self.store.read_source_delta(sid, after_seq=cur, expected_generation=0, limit=2)
+            for sp in pg['spans']:
+                collected[sp['id']] = sp
+            for rem in pg['deleted_span_ids']:
+                collected.pop(rem, None)
+            cur = pg['next_seq']
+            if not pg['has_more']:
+                break
+        self.assertEqual(set(collected.keys()), {s0['id'], s1b['id'], s2['id'], s3['id'], s4['id'], s5['id']})
+        # Fresh bootstrap after trailing tombstone still advances next_seq >= max_seq.
+        p6 = copy.deepcopy(p5)
+        p6['version'] = 8
+        p6['spans'] = [sp for sp in p5['spans'] if sp['id'] != s5['id']]
+        p6['text_sha256'] = digest('\n'.join(s['text'] for s in p6['spans']))
+        self.store.sync_source(p6)
+        fresh = self.store.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+        self.assertEqual(fresh['deleted_span_ids'], [])
+        self.assertNotIn(s5['id'], {sp['id'] for sp in fresh['spans']})
+        followup = self.store.read_source_delta(sid, after_seq=fresh['next_seq'], expected_generation=0, limit=200)
+        self.assertEqual(followup['spans'], [])
+        self.assertEqual(followup['deleted_span_ids'], [])
+
+        # 7. Generation bump & after_seq > max_seq both force reset_required=True.
+        over = self.store.read_source_delta(sid, after_seq=fresh['next_seq'] + 99, expected_generation=0, limit=200)
+        self.assertTrue(over['reset_required'])
+        self.assertEqual(over['after_seq'], 0)
+        s_new = dict(id=str(uuid.uuid4()), recorded_at=1796002000, end_at=1796002004, text='新世代', timezone_offset=28800)
+        p_gen = copy.deepcopy(p6)
+        p_gen.update(generation=2, version=1, spans=[s_new], text_sha256=digest(s_new['text']))
+        self.store.sync_source(p_gen)
+        d_gen = self.store.read_source_delta(sid, after_seq=fresh['next_seq'], expected_generation=0, limit=200)
+        self.assertTrue(d_gen['reset_required'])
+        self.assertEqual(d_gen['generation'], 2)
+        self.assertEqual([sp['id'] for sp in d_gen['spans']], [s_new['id']])
+
+        # 8. EXPLAIN QUERY PLAN verifies source_spans_delta index is used with no TEMP B-TREE / full scan.
+        plan = '\n'.join(
+            str(r[3]) for r in self.store.db.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT span_id, sync_seq, deleted, payload
+                   FROM source_spans
+                   WHERE source_id=? AND generation=? AND sync_seq>?
+                   ORDER BY sync_seq ASC LIMIT ?""",
+                (sid, 2, 0, 201),
+            ).fetchall()
+        )
+        self.assertIn('USING INDEX source_spans_delta', plan)
+        self.assertNotIn('TEMP B-TREE', plan)
+        self.assertNotIn('SCAN source_spans', plan)
+
+        # 9. Access/RTC route allowlist permits /context/v1/source/delta.
+        sys.path.insert(0, str(ROOT / 'Apps/MacApp/Access'))
+        import rtc_transport
+        self.assertIsNotNone(rtc_transport.permitted_route('GET', f'/context/v1/source/delta?source_id={sid}&after_seq=0&limit=200'))
+
 if __name__=='__main__': unittest.main()

@@ -649,6 +649,14 @@ class ContextService:
                             location_offset=int(query.get("location_offset", ["0"])[0]),
                             compact=compact,
                         )
+                    elif url.path == "/v1/source/delta":
+                        gen_param = query.get("generation", [None])[0]
+                        result = store.read_source_delta(
+                            query["source_id"][0],
+                            after_seq=int(query.get("after_seq", ["0"])[0]),
+                            expected_generation=int(gen_param) if gen_param not in (None, "") else None,
+                            limit=min(max(1, int(query.get("limit", ["200"])[0])), 500),
+                        )
                     elif url.path == "/v1/status":
                         blocked = service.background_provider_paused(time.time())
                         result = {"application": "MoMoAgent", "workspace_id": connection["workspace_id"],

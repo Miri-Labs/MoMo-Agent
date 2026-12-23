@@ -196,6 +196,13 @@ final class ArchiveDatabase: @unchecked Sendable {
                     spans BLOB NOT NULL, PRIMARY KEY(source_id, offset))
                 """)
             try execute("CREATE TABLE IF NOT EXISTS mac_synced_source_revisions(source_id TEXT PRIMARY KEY,revision TEXT NOT NULL,updated_at REAL NOT NULL)")
+            let syncedRevColumns = Set(try rows("PRAGMA table_info(mac_synced_source_revisions)").compactMap { $0.string(1) })
+            if !syncedRevColumns.contains("generation") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN generation INTEGER")
+            }
+            if !syncedRevColumns.contains("sync_seq") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN sync_seq INTEGER")
+            }
             // Overlap joining reads one durable neighbor, not every completed window in a long recording.
             try execute("CREATE INDEX IF NOT EXISTS analysis_windows_core_ends ON analysis_windows(configuration_hash,epoch_id,json_extract(CAST(descriptor AS TEXT),'$.coreFrames.start')+json_extract(CAST(descriptor AS TEXT),'$.coreFrames.count')) WHERE state='complete'")
             try ensurePerformanceSchema()
