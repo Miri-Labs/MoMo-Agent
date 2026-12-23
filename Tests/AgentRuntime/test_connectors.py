@@ -1072,7 +1072,7 @@ class ConnectorsTests(unittest.TestCase):
                     "refresh_token": "ref_live",
                     "expires_at": now + 3600,
                     "open_id": "ou_owner",
-                    "user_name": "税昀昊",
+                    "user_name": "主人",
                     "enabled": True,
                     "connected": True,
                     "ignore_bots": True,
@@ -1086,10 +1086,10 @@ class ConnectorsTests(unittest.TestCase):
                     "code": 0,
                     "data": {
                         "items": [
-                            {"member_id": "ou_owner", "name": "税昀昊"},
-                            {"member_id": "ou_dai", "name": "戴佳辰"},
-                            {"member_id": "ou_zheng", "name": "郑皓予"},
-                            {"member_id": "ou_qa", "name": "田祥牛"},
+                            {"member_id": "ou_owner", "name": "主人"},
+                            {"member_id": "ou_zhao", "name": "赵敏"},
+                            {"member_id": "ou_zhou", "name": "周宁"},
+                            {"member_id": "ou_qa", "name": "陈涛"},
                         ]
                     },
                 }
@@ -1103,9 +1103,38 @@ class ConnectorsTests(unittest.TestCase):
                     "data": {
                         "items": [
                             {
+                                "message_id": "om_ci_alert",
+                                "msg_type": "interactive",
+                                "create_time": str(int((now - 5) * 1000)),
+                                "sender": {"id": "cli_ci_bot", "sender_type": "app"},
+                                "body": {"content": json.dumps({"title": "CI Deploy Passed"})},
+                            },
+                            {
+                                "message_id": "om_qa_reply",
+                                "msg_type": "text",
+                                "create_time": str(int((now - 90) * 1000)),
+                                "sender": {"id": "ou_qa", "sender_type": "user"},
+                                "body": {"content": json.dumps({"text": "收到，我马上测"})},
+                            },
+                            {
+                                "message_id": "om_post_at_qa",
+                                "msg_type": "post",
+                                "create_time": str(int((now - 120) * 1000)),
+                                "sender": {"id": "ou_zhou", "sender_type": "user"},
+                                "body": {
+                                    "content": json.dumps({
+                                        "title": "QA 提测",
+                                        "content": [[
+                                            {"tag": "at", "user_id": "ou_qa", "user_name": "陈涛"},
+                                            {"tag": "text", "text": " 麻烦安排黑盒验收"},
+                                        ]],
+                                    })
+                                },
+                            },
+                            {
                                 "message_id": "om_bot_done",
                                 "msg_type": "post",
-                                "create_time": str(int((now - 10) * 1000)),
+                                "create_time": str(int((now - 15) * 1000)),
                                 "sender": {"id": "cli_bot_1", "sender_type": "app"},
                                 "body": {"content": json.dumps({"content": [[{"tag": "text", "text": "✅ 已完成提权"}]]})},
                             },
@@ -1113,32 +1142,48 @@ class ConnectorsTests(unittest.TestCase):
                                 "message_id": "om_at_bot",
                                 "msg_type": "text",
                                 "create_time": str(int((now - 25) * 1000)),
-                                "sender": {"id": "ou_dai", "sender_type": "user"},
-                                "mentions": [{"key": "@_user_1", "id": "ou_bot_helper", "name": "西兰花的小号"}],
-                                "body": {"content": json.dumps({"text": "@_user_1 cxfu@mizzen.ai 拉到 M-GY59T9S 设置admin"})},
+                                "sender": {"id": "ou_zhao", "sender_type": "user"},
+                                "mentions": [{"key": "@_user_1", "id": "ou_bot_helper", "name": "运维助手"}],
+                                "body": {"content": json.dumps({"text": "@_user_1 alice@example.com 拉到 W-DEMO01 设置admin"})},
                             },
                             {
-                                "message_id": "om_post_at_qa",
+                                "message_id": "om_at_owner_post_key",
                                 "msg_type": "post",
-                                "create_time": str(int((now - 120) * 1000)),
-                                "sender": {"id": "ou_zheng", "sender_type": "user"},
+                                "create_time": str(int((now - 200) * 1000)),
+                                "sender": {"id": "ou_zhao", "sender_type": "user"},
+                                "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_owner"}, "name": "主人"}],
                                 "body": {
                                     "content": json.dumps({
-                                        "title": "QA 提测",
-                                        "content": [[
-                                            {"tag": "at", "user_id": "ou_qa", "user_name": "田祥牛"},
-                                            {"tag": "text", "text": " 麻烦安排黑盒验收"},
-                                        ]],
+                                        "zh_cn": {
+                                            "content": [[
+                                                {"tag": "at", "user_id": "@_user_1", "user_name": "主人"},
+                                                {"tag": "text", "text": " 请确认今晚发版时间"},
+                                            ]]
+                                        }
                                     })
                                 },
                             },
                             {
-                                "message_id": "om_at_owner",
+                                "message_id": "om_inline_all",
                                 "msg_type": "text",
-                                "create_time": str(int((now - 200) * 1000)),
-                                "sender": {"id": "ou_dai", "sender_type": "user"},
-                                "mentions": [{"key": "@_user_1", "id": "ou_owner", "name": "税昀昊"}],
-                                "body": {"content": json.dumps({"text": "@_user_1 请确认今晚发版时间"})},
+                                "create_time": str(int((now - 250) * 1000)),
+                                "sender": {"id": "ou_zhao", "sender_type": "user"},
+                                "mentions": [{"key": "@_user_1", "id": "ou_qa", "name": "陈涛"}],
+                                "body": {"content": json.dumps({"text": "@_all @_user_1 明天例会改到十点"})},
+                            },
+                            {
+                                "message_id": "om_post_at_all",
+                                "msg_type": "post",
+                                "create_time": str(int((now - 260) * 1000)),
+                                "sender": {"id": "ou_zhao", "sender_type": "user"},
+                                "body": {
+                                    "content": json.dumps({
+                                        "content": [[
+                                            {"tag": "at", "user_id": "@_all"},
+                                            {"tag": "text", "text": " 放假通知"},
+                                        ]]
+                                    })
+                                },
                             },
                         ]
                     },
@@ -1149,57 +1194,145 @@ class ConnectorsTests(unittest.TestCase):
 
         connectors.sync_feishu_connector(self.data, self.store, http_fn=fake_http)
 
-        # Bot reply itself must stay filtered out, while the human @bot request records bot_replied_after=True.
+        # Bot messages stay filtered out of connector_items.
         self.assertIsNone(connectors.read_connector_item(self.store, "feishu:msg:om_bot_done"))
+        self.assertIsNone(connectors.read_connector_item(self.store, "feishu:msg:om_ci_alert"))
 
+        # @bot message followed immediately by conversational bot reply -> bot_replied_after=True.
         at_bot = connectors.read_connector_item(self.store, "feishu:msg:om_at_bot")
         self.assertIsNotNone(at_bot)
         self.assertNotIn("@_user_1", at_bot["content"])
-        self.assertIn("@西兰花的小号", at_bot["content"])
+        self.assertIn("@运维助手", at_bot["content"])
         self.assertFalse(at_bot["metadata"]["mentions_self"])
         self.assertTrue(at_bot["metadata"]["mentions_others_only"])
-        self.assertEqual(at_bot["metadata"]["mentioned_names"], ["西兰花的小号"])
+        self.assertEqual(at_bot["metadata"]["mentioned_names"], ["运维助手"])
         self.assertTrue(at_bot["metadata"]["bot_replied_after"])
 
+        # Post @colleague followed by colleague reply -> mentioned_replied_after=True, NOT bot_replied_after!
         post_qa = connectors.read_connector_item(self.store, "feishu:msg:om_post_at_qa")
         self.assertIsNotNone(post_qa)
-        self.assertIn("@田祥牛", post_qa["content"])
+        self.assertIn("@陈涛", post_qa["content"])
         self.assertFalse(post_qa["metadata"]["mentions_self"])
         self.assertTrue(post_qa["metadata"]["mentions_others_only"])
-        self.assertEqual(post_qa["metadata"]["mentioned_names"], ["田祥牛"])
+        self.assertEqual(post_qa["metadata"]["mentioned_names"], ["陈涛"])
+        self.assertNotIn("bot_replied_after", post_qa["metadata"])
+        self.assertTrue(post_qa["metadata"]["mentioned_replied_after"])
 
-        at_owner = connectors.read_connector_item(self.store, "feishu:msg:om_at_owner")
+        # Post <at user_id="@_user_1"> mapped via top-level mentions dict id -> resolves to @我（主人）, not "other".
+        at_owner = connectors.read_connector_item(self.store, "feishu:msg:om_at_owner_post_key")
         self.assertIsNotNone(at_owner)
-        self.assertIn("@我（税昀昊）", at_owner["content"])
+        self.assertIn("@我（主人）", at_owner["content"])
         self.assertTrue(at_owner["metadata"]["mentions_self"])
         self.assertFalse(at_owner["metadata"]["mentions_others_only"])
+        self.assertNotIn("bot_replied_after", at_owner["metadata"])
 
-    def test_recent_connector_digest_action_purpose_and_email_cc_provenance(self):
+        # Inline @_all (without mentions entry) and post <at user_id="@_all"> set mentions_all=True & mentions_others_only=False.
+        inline_all = connectors.read_connector_item(self.store, "feishu:msg:om_inline_all")
+        self.assertIn("@所有人 @陈涛", inline_all["content"])
+        self.assertTrue(inline_all["metadata"]["mentions_all"])
+        self.assertFalse(inline_all["metadata"]["mentions_others_only"])
+
+        post_all = connectors.read_connector_item(self.store, "feishu:msg:om_post_at_all")
+        self.assertIn("@所有人 放假通知", post_all["content"])
+        self.assertNotIn("@@_all", post_all["content"])
+        self.assertTrue(post_all["metadata"]["mentions_all"])
+        self.assertFalse(post_all["metadata"]["mentions_others_only"])
+
+        # Single-pass mention substitution must never cascade when a display name contains another key.
+        casc_text, _ = connectors._extract_feishu_text_and_mentions(
+            "text",
+            json.dumps({"text": "@_user_10 和 @_user_1"}),
+            mentions=[
+                {"key": "@_user_10", "id": "ou_10", "name": "Bot_@_user_1"},
+                {"key": "@_user_1", "id": "ou_1", "name": "林雪"},
+            ],
+            owner_open_id="ou_owner",
+            self_label="我（主人）",
+        )
+        self.assertEqual(casc_text, "@Bot_@_user_1 和 @林雪")
+
+        # Live thread reader also resolves @_user_1 into real @name.
+        live = connectors.read_feishu_thread_live(self.data, "oc_ops", http_fn=fake_http)
+        live_texts = [m["text"] for m in live["messages"]]
+        self.assertTrue(any("@运维助手" in t for t in live_texts))
+        self.assertFalse(any("@_user_1" in t for t in live_texts))
+
+    def test_recent_connector_digest_action_purpose_mixed_threads_and_email_cc_provenance(self):
         now = time.time()
-        # 1. Newer noisy spectator group where someone @'d a bot and bot replied.
+        # 1. Newer noisy spectator group where ALL trailing messages @'d a bot and bot replied.
         connectors._upsert_connector_item(
             self.store,
             item_id="feishu:msg:om_noisy_bot",
             connector="feishu",
             item_type="feishu_message",
             thread_id="oc_noisy_38",
-            title="飞书群聊 (38人) · @小号 查询M码",
-            sender="万晨悦",
+            title="飞书群聊 (38人) · @运维助手 查询工单",
+            sender="林雪",
             channel="飞书群聊 (38人)",
-            content="[飞书群聊 (38人)] [万晨悦] @小号 查询M码",
+            content="[飞书群聊 (38人)] [林雪] @运维助手 查询工单",
             occurred_at=now - 60,
             metadata={
                 "chat_id": "oc_noisy_38",
                 "chat_mode": "group",
-                "sender_id": "ou_wan",
-                "sender_name": "万晨悦",
+                "sender_id": "ou_lin",
+                "sender_name": "林雪",
                 "sender_type": "user",
                 "msg_type": "text",
                 "is_self": False,
                 "mentions_self": False,
                 "mentions_all": False,
                 "mentions_others_only": True,
-                "mentioned_names": ["小号"],
+                "mentioned_names": ["运维助手"],
+                "bot_replied_after": True,
+                "policy_action": "allow",
+            },
+        )
+        # 1b. Mixed group thread: one unmentioned message + one @bot resolved message MUST NOT be masked!
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_mix_normal",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_mixed",
+            title="飞书群聊 (项目群) · 预算审批今天需要拍板",
+            sender="周宁",
+            channel="飞书群聊 (项目群)",
+            content="[飞书群聊 (项目群)] [周宁] 预算审批今天需要拍板",
+            occurred_at=now - 200,
+            metadata={
+                "chat_id": "oc_mixed",
+                "chat_mode": "group",
+                "sender_id": "ou_zhou",
+                "sender_name": "周宁",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": False,
+                "policy_action": "allow",
+            },
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_mix_bot",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_mixed",
+            title="飞书群聊 (项目群) · @运维助手 查工单",
+            sender="林雪",
+            channel="飞书群聊 (项目群)",
+            content="[飞书群聊 (项目群)] [林雪] @运维助手 查工单",
+            occurred_at=now - 90,
+            metadata={
+                "chat_id": "oc_mixed",
+                "chat_mode": "group",
+                "sender_id": "ou_lin",
+                "sender_name": "林雪",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": False,
+                "mentions_self": False,
+                "mentions_all": False,
+                "mentions_others_only": True,
+                "mentioned_names": ["运维助手"],
                 "bot_replied_after": True,
                 "policy_action": "allow",
             },
@@ -1212,9 +1345,9 @@ class ConnectorsTests(unittest.TestCase):
             item_type="feishu_message",
             thread_id="oc_active_3",
             title="飞书群聊 (3人) · 有消息第一时间通知您",
-            sender="我（税昀昊）",
+            sender="我（主人）",
             channel="飞书群聊 (3人)",
-            content="[飞书群聊 (3人)] [我（税昀昊）] 有消息第一时间通知您",
+            content="[飞书群聊 (3人)] [我（主人）] 有消息第一时间通知您",
             occurred_at=now - 1800,
             metadata={
                 "chat_id": "oc_active_3",
@@ -1233,15 +1366,15 @@ class ConnectorsTests(unittest.TestCase):
             item_type="feishu_message",
             thread_id="oc_active_3",
             title="飞书群聊 (3人) · 谢谢，麻烦看下恢复耗时",
-            sender="张梦倩",
+            sender="客户甲",
             channel="飞书群聊 (3人)",
-            content="[飞书群聊 (3人)] [张梦倩] 谢谢，麻烦看下恢复耗时",
+            content="[飞书群聊 (3人)] [客户甲] 谢谢，麻烦看下恢复耗时",
             occurred_at=now - 1200,
             metadata={
                 "chat_id": "oc_active_3",
                 "chat_mode": "group",
-                "sender_id": "ou_zhang",
-                "sender_name": "张梦倩",
+                "sender_id": "ou_cust",
+                "sender_name": "客户甲",
                 "sender_type": "user",
                 "msg_type": "text",
                 "is_self": False,
@@ -1255,16 +1388,16 @@ class ConnectorsTests(unittest.TestCase):
             connector="feishu",
             item_type="feishu_message",
             thread_id="oc_at_me",
-            title="飞书群聊 (核心群) · @我（税昀昊） 请评审架构图",
-            sender="覃鹏坤",
+            title="飞书群聊 (核心群) · @我（主人） 请评审架构图",
+            sender="陈涛",
             channel="飞书群聊 (核心群)",
-            content="[飞书群聊 (核心群)] [覃鹏坤] @我（税昀昊） 请评审架构图",
+            content="[飞书群聊 (核心群)] [陈涛] @我（主人） 请评审架构图",
             occurred_at=now - 2400,
             metadata={
                 "chat_id": "oc_at_me",
                 "chat_mode": "group",
-                "sender_id": "ou_qin",
-                "sender_name": "覃鹏坤",
+                "sender_id": "ou_chen",
+                "sender_name": "陈涛",
                 "sender_type": "user",
                 "msg_type": "text",
                 "is_self": False,
@@ -1281,10 +1414,10 @@ class ConnectorsTests(unittest.TestCase):
             connector="feishu",
             item_type="feishu_message",
             thread_id="oc_dm_okok",
-            title="飞书私聊 (戴佳辰) · 明天聊吧",
-            sender="我（税昀昊）",
-            channel="飞书私聊 (戴佳辰)",
-            content="[飞书私聊 (戴佳辰)] [我（税昀昊）] 明天聊吧",
+            title="飞书私聊 (赵敏) · 明天聊吧",
+            sender="我（主人）",
+            channel="飞书私聊 (赵敏)",
+            content="[飞书私聊 (赵敏)] [我（主人）] 明天聊吧",
             occurred_at=now - 3600,
             metadata={"chat_id": "oc_dm_okok", "chat_mode": "p2p", "sender_id": "ou_owner", "sender_type": "user", "msg_type": "text", "is_self": True, "policy_action": "allow"},
         )
@@ -1294,26 +1427,39 @@ class ConnectorsTests(unittest.TestCase):
             connector="feishu",
             item_type="feishu_message",
             thread_id="oc_dm_okok",
-            title="飞书私聊 (戴佳辰) · okok",
-            sender="戴佳辰",
-            channel="飞书私聊 (戴佳辰)",
-            content="[飞书私聊 (戴佳辰)] [戴佳辰] okok",
+            title="飞书私聊 (赵敏) · okok",
+            sender="赵敏",
+            channel="飞书私聊 (赵敏)",
+            content="[飞书私聊 (赵敏)] [赵敏] okok",
             occurred_at=now - 3500,
-            metadata={"chat_id": "oc_dm_okok", "chat_mode": "p2p", "sender_id": "ou_dai", "sender_name": "戴佳辰", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+            metadata={"chat_id": "oc_dm_okok", "chat_mode": "p2p", "sender_id": "ou_zhao", "sender_name": "赵敏", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
         )
-        # 5. CC-only email vs direct-to-self email.
+        # 5. Legacy Gmail row missing addressed_to_self key (inferred from `to` + `account`) vs direct email.
         connectors._upsert_connector_item(
             self.store,
-            item_id="email:cc_only",
+            item_id="email:cc_legacy",
             connector="email",
             item_type="email",
             thread_id="mail_cc",
             title="FYI team update",
-            sender="boss@company.com",
-            channel="me@company.com/INBOX",
+            sender="boss@example.com",
+            channel="me@example.com/INBOX",
             content="Please review with finance team",
             occurred_at=now - 300,
-            metadata={"is_self": False, "addressed_to_self": False, "policy_action": "allow"},
+            metadata={"is_self": False, "to": "finance@example.com", "account": "me@example.com", "policy_action": "allow"},
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="email:bcc_undisclosed",
+            connector="email",
+            item_type="email",
+            thread_id="mail_bcc",
+            title="All-hands newsletter",
+            sender="comms@example.com",
+            channel="me@example.com/INBOX",
+            content="Quarterly announcement",
+            occurred_at=now - 350,
+            metadata={"is_self": False, "to": "undisclosed-recipients:;", "account": "me@example.com", "policy_action": "allow"},
         )
         connectors._upsert_connector_item(
             self.store,
@@ -1322,14 +1468,14 @@ class ConnectorsTests(unittest.TestCase):
             item_type="email",
             thread_id="mail_direct",
             title="Need your sign-off",
-            sender="partner@client.com",
-            channel="me@company.com/INBOX",
+            sender="partner@example.com",
+            channel="me@example.com/INBOX",
             content="Could you confirm the launch date?",
             occurred_at=now - 900,
             metadata={"is_self": False, "addressed_to_self": True, "policy_action": "allow"},
         )
 
-        digest = connectors.recent_connector_digest(self.store, hours=24.0, limit=10, now=now, purpose="action")
+        digest = connectors.recent_connector_digest(self.store, hours=24.0, limit=12, now=now, purpose="action")
         by_tid = {e["thread_id"]: e for e in digest}
         order = [e["thread_id"] for e in digest]
 
@@ -1337,7 +1483,13 @@ class ConnectorsTests(unittest.TestCase):
         self.assertTrue(by_tid["mail_direct"]["addressed_to_self"])
         self.assertFalse(by_tid["mail_cc"]["awaiting_reply"])
         self.assertFalse(by_tid["mail_cc"]["addressed_to_self"])
+        self.assertFalse(by_tid["mail_bcc"]["awaiting_reply"])
+        self.assertFalse(by_tid["mail_bcc"]["addressed_to_self"])
         self.assertFalse(by_tid["oc_dm_okok"]["awaiting_reply"])
+
+        # Mixed group thread MUST NOT be falsely marked mentions_others_only or bot_replied_after!
+        self.assertFalse(by_tid["oc_mixed"]["mentions_others_only"])
+        self.assertFalse(bool(by_tid["oc_mixed"].get("bot_replied_after")))
 
         self.assertTrue(by_tid["oc_at_me"]["mentions_self"])
         self.assertTrue(by_tid["oc_active_3"]["owner_participated"])
@@ -1345,10 +1497,20 @@ class ConnectorsTests(unittest.TestCase):
         self.assertTrue(by_tid["oc_noisy_38"]["mentions_others_only"])
         self.assertTrue(by_tid["oc_noisy_38"]["bot_replied_after"])
 
-        # Action ranking puts direct awaiting email, @owner group, and owner-participated group ahead of noisy @bot group.
+        # Action ranking puts direct awaiting email, @owner group, owner-participated group, and mixed group ahead of noisy @bot group.
         self.assertLess(order.index("mail_direct"), order.index("oc_noisy_38"))
         self.assertLess(order.index("oc_at_me"), order.index("oc_noisy_38"))
         self.assertLess(order.index("oc_active_3"), order.index("oc_noisy_38"))
+        self.assertLess(order.index("oc_mixed"), order.index("oc_noisy_38"))
+
+        # Sibling sweep: list_connector_activity_in_window also surfaces factual provenance keys.
+        win = connectors.list_connector_activity_in_window(self.store, since=now - 7200, until=now + 60, now=now)
+        win_by_tid = {t["thread_id"]: t for t in win["threads"]}
+        self.assertTrue(win_by_tid["oc_noisy_38"]["mentions_others_only"])
+        self.assertTrue(win_by_tid["oc_noisy_38"]["bot_replied_after"])
+        self.assertFalse(win_by_tid["oc_mixed"]["mentions_others_only"])
+        self.assertTrue(win_by_tid["oc_active_3"]["owner_participated"])
+        self.assertFalse(win_by_tid["mail_cc"]["addressed_to_self"])
 
 
 if __name__ == "__main__":

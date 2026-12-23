@@ -81,6 +81,7 @@ from chat_feedback_sources import (
     _signal_evidence_id,
     _table_exists,
     _time_decay,
+    is_structured_todo_decline_bucket,
 )
 from chat_feedback_store import (
     ARCHIVE_BLOCK_END,
@@ -218,6 +219,16 @@ def build_dream_feedback_digest(
     return report.to_digest(revoked_rules=revoked_rows, active_rules=active_rows)
 
 
+def _normalize_source_tag(raw: Any, *, default: str = "来自近期反馈") -> str:
+    """Keep managed-rule source tags strip-safe for `_SOURCE_TAG_SUFFIX_RE` (prevents false `user_edited=1`)."""
+    clean = re.sub(r"[（）()]", "", str(raw or "")).strip()[:46]
+    if not clean:
+        return default
+    if clean == "已编辑" or clean.startswith("来自"):
+        return clean[:48]
+    return f"来自{clean}"[:48]
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     """Strictly parse a standalone top-level JSON object (or single fenced JSON block); reject prose embeds."""
     text = str(raw_text or "").strip()
@@ -351,15 +362,12 @@ class FeedbackConsolidator:
             if effective_undistilled >= 1 and (ts - last_at) >= IDLE_CONSOLIDATE_MAX_AGE_SECONDS:
                 return True
 
-        # Also wake when cross-day repeated todo dismissals accumulate new undistilled evidence.
+        # Also wake when cross-day repeated structured todo dismissals accumulate new undistilled evidence.
         todo_signals = ReadingTodoFeedbackSource().collect(base, since_ts=since_ts, now_ts=ts)
         if todo_signals:
             todo_report = FeedbackAggregator().aggregate(todo_signals, now_ts=ts, since_ts=since_ts)
             if any(
-                b.source == "reading_todo"
-                and b.direction == "negative"
-                and b.promotion_eligible
-                and b.undistilled_hits >= 1
+                is_structured_todo_decline_bucket(b) and b.undistilled_hits >= 1
                 for b in todo_report.auxiliary_signals
             ):
                 return True
@@ -529,7 +537,9 @@ class FeedbackConsolidator:
                             break
                     same_batch_fails = prior_same + 1
 
-            if same_batch_fails >= CONSOLIDATE_POISON_THRESHOLD and max_undistilled_seq > 0:
+            if same_batch_fails >= CONSOLIDATE_POISON_THRESHOLD and (
+                max_undistilled_seq > 0 or report.undistilled_effective_count > 0
+            ):
                 mark_feedback_distilled(
                     base,
                     through_seq=max_undistilled_seq,
@@ -541,6 +551,7 @@ class FeedbackConsolidator:
                         "llm_invoked": True,
                     },
                     now_ts=ts,
+                    allow_zero_seq=report.undistilled_effective_count > 0,
                 )
                 return {
                     "status": "poisoned",
@@ -593,12 +604,15 @@ class FeedbackConsolidator:
         )
         through_seq = max(max_undistilled_seq, report.through_seq)
         summary = {**applied, "archived": archived_count, "llm_invoked": True}
+        has_applied = bool(applied["proposals_added"] or applied["rules_updated"] or applied["observing_added"])
+        if applied.get("persistence_failed", 0) > 0 and not has_applied:
+            return {"status": "persistence_failed", **summary}
         if through_seq > 0 or report.undistilled_effective_count > 0:
             mark_feedback_distilled(
                 base,
                 through_seq=through_seq,
                 run_id=f"idle-{uuid.uuid4().hex[:10]}",
-                status="done" if (applied["proposals_added"] or applied["rules_updated"] or applied["observing_added"]) else "no_change",
+                status="done" if has_applied else "no_change",
                 summary=summary,
                 now_ts=ts,
                 allow_zero_seq=report.undistilled_effective_count > 0,
@@ -637,6 +651,7 @@ class FeedbackConsolidator:
             "observing_added": 0,
             "rules_updated": 0,
             "skipped_guardrail": 0,
+            "persistence_failed": 0,
         }
         conn = _open_conversation_db(data_dir, readonly=False)
         assert conn is not None
@@ -653,6 +668,10 @@ class FeedbackConsolidator:
                         now_ts=now_ts,
                         stats=stats,
                     )
+                except PreferencePersistenceError as exc:
+                    log.warning("FeedbackConsolidator persistence failure: %s", type(exc).__name__)
+                    stats["skipped_guardrail"] += 1
+                    stats["persistence_failed"] += 1
                 except Exception as exc:
                     log.warning("FeedbackConsolidator skipped malformed op: %s", type(exc).__name__)
                     stats["skipped_guardrail"] += 1
@@ -724,7 +743,7 @@ class FeedbackConsolidator:
         category = str(item.get("category") or "").strip().lower()
         if not category:
             category = "decision" if bucket.category == "decision" else "thumb"
-        source_tag = str(item.get("source_tag") or "来自近期反馈").strip()[:48]
+        source_tag = _normalize_source_tag(item.get("source_tag"), default="来自近期反馈")
         evidence_quote = _redact_grant_tokens(str(item.get("evidence_quote") or "").strip())[:300]
         if not rule_text or target_file not in ALLOWED_TARGET_FILES or category not in ("decision", "thumb"):
             stats["skipped_guardrail"] += 1
@@ -770,9 +789,7 @@ class FeedbackConsolidator:
             and bucket.has_explicit_reason
         )
         is_todo_pattern_direct = (
-            bucket.source == "reading_todo"
-            and bucket.direction == "negative"
-            and bucket.promotion_eligible
+            is_structured_todo_decline_bucket(bucket)
             and target_file == "PROACTIVE_PREFERENCES.md"
         )
         if is_explicit_direct or is_todo_pattern_direct:
@@ -792,6 +809,7 @@ class FeedbackConsolidator:
                 revoked_sigs=revoked_sigs,
                 revoked_fps=revoked_fps,
                 now_ts=now_ts,
+                raise_on_persistence_error=True,
             )
             if rule_id:
                 stats["rules_updated"] += 1
@@ -917,7 +935,7 @@ class FeedbackConsolidator:
             new_tag = (
                 row["source_tag"]
                 if int(row["user_edited"]) == 1
-                else str(item.get("source_tag") or row["source_tag"]).strip()[:48]
+                else _normalize_source_tag(item.get("source_tag") or row["source_tag"])
             )
             new_evidenced_at = max(float(row["last_evidenced_at"] or 0.0), bucket.latest_ts)
             expected_status = str(row["status"])
@@ -1108,7 +1126,7 @@ class FeedbackConsolidator:
                 existing_days=_safe_int(old_row["distinct_days"], 1, min_val=1),
             )
             new_prio = max(existing_prio, op_priority)
-            new_tag = str(item.get("source_tag") or old_row["source_tag"]).strip()[:48]
+            new_tag = _normalize_source_tag(item.get("source_tag") or old_row["source_tag"])
             new_quote = _redact_grant_tokens(str(item.get("evidence_quote") or old_row["evidence_quote"]).strip())[:300]
             expected_status = str(old_row["status"])
             demoted_ids: list[str] = []
@@ -1189,6 +1207,7 @@ class FeedbackConsolidator:
         revoked_sigs: set[str] | None = None,
         revoked_fps: set[str] | None = None,
         now_ts: float,
+        raise_on_persistence_error: bool = False,
     ) -> str:
         fresh_sigs, fresh_fps = FeedbackConsolidator._fresh_revoked_tombstones(conn, revoked_sigs, revoked_fps)
         if _matches_revoked_rule(target_file, rule_text, fresh_sigs, fresh_fps):
@@ -1248,6 +1267,7 @@ class FeedbackConsolidator:
         revoked_sigs: set[str] | None = None,
         revoked_fps: set[str] | None = None,
         now_ts: float,
+        raise_on_persistence_error: bool = False,
     ) -> str:
         with _immediate_tx(conn) as commit:
             outcome = cls._insert_pending_proposal_in_tx(
@@ -1325,6 +1345,7 @@ class FeedbackConsolidator:
         revoked_sigs: set[str] | None = None,
         revoked_fps: set[str] | None = None,
         now_ts: float,
+        raise_on_persistence_error: bool = False,
     ) -> str:
         incoming_map = dict(evidence_map or {})
         with _immediate_tx(conn) as commit:
@@ -1423,6 +1444,7 @@ class FeedbackConsolidator:
         revoked_sigs: set[str] | None = None,
         revoked_fps: set[str] | None = None,
         now_ts: float,
+        raise_on_persistence_error: bool = False,
     ) -> str:
         incoming_map = dict(evidence_map or {})
 
@@ -1446,7 +1468,7 @@ class FeedbackConsolidator:
                 ):
                     return ""
                 # Verified non-revoked inside `BEGIN IMMEDIATE`; write Markdown BEFORE committing SQLite.
-                ok, demoted_ids, _md_err = _upsert_rule_in_markdown_detailed(
+                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
                     data_dir,
                     target_file=target_file,
                     rule_id=rid,
@@ -1454,6 +1476,8 @@ class FeedbackConsolidator:
                     source_tag=source_tag,
                 )
                 if not ok:
+                    if raise_on_persistence_error:
+                        raise PreferencePersistenceError(md_err or "markdown write failed")
                     return ""
                 existing_map = _parse_evidence_map(existing["evidence_seqs_json"])
                 merged_map, new_hits, new_days, _ = _merge_evidence(
@@ -1497,7 +1521,7 @@ class FeedbackConsolidator:
                 return rid
 
             rid = f"rule_{uuid.uuid4().hex[:12]}"
-            ok, demoted_ids, _md_err = _upsert_rule_in_markdown_detailed(
+            ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
                 data_dir,
                 target_file=target_file,
                 rule_id=rid,
@@ -1505,6 +1529,8 @@ class FeedbackConsolidator:
                 source_tag=source_tag,
             )
             if not ok:
+                if raise_on_persistence_error:
+                    raise PreferencePersistenceError(md_err or "markdown write failed")
                 return ""
             init_hits = max(1, len(incoming_map))
             init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1

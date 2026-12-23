@@ -1226,46 +1226,15 @@ class InterestReadingStore:
         )
 
     def build_todo_feedback_prompt_block(self, days: int = TODO_FEEDBACK_DAYS, *, now: float | None = None) -> str:
-        from todo_learning import format_todo_feedback_prompt_block
+        from todo_learning import format_todo_feedback_prompt_block, query_effective_todo_feedback
 
         ts = time.time() if now is None else float(now)
         cutoff = ts - days * 86400
         with closing(self._connect()) as conn:
-            all_rows = conn.execute(
-                """WITH effective AS (
-                       SELECT f.id, f.day, f.item_id, f.category, f.title,
-                              COALESCE(NULLIF(f.detail, ''), t.detail, '') AS detail,
-                              f.source,
-                              CASE
-                                  WHEN f.source_meta IS NOT NULL AND f.source_meta NOT IN ('', '{}')
-                                      THEN f.source_meta
-                                  ELSE COALESCE(t.source_meta, '{}')
-                              END AS source_meta,
-                              f.action, f.created_at,
-                              ROW_NUMBER() OVER (
-                                  PARTITION BY f.item_id ORDER BY f.created_at DESC, f.id DESC
-                              ) AS item_rank
-                       FROM todo_feedback f JOIN today_todos t ON t.id = f.item_id
-                       WHERE f.created_at >= ?
-                         AND ((t.completed=1 AND t.dismissed=0 AND f.action='completed')
-                           OR (t.dismissed=1 AND t.completed=0 AND f.action='dismissed')
-                           OR (t.completed=0 AND t.dismissed=0
-                               AND f.action IN ('confirmed','delegated','manual_added','renewed')))
-                   )
-                   SELECT day, category, title, detail, source, source_meta, action,
-                          ROW_NUMBER() OVER (
-                              PARTITION BY action, category ORDER BY created_at DESC, id DESC
-                          ) AS cat_rank,
-                          created_at, id
-                   FROM effective WHERE item_rank=1
-                   ORDER BY cat_rank ASC, created_at DESC, id DESC""",
-                (cutoff,),
-            ).fetchall()
-        if not all_rows:
+            all_dicts = query_effective_todo_feedback(conn, since_ts=cutoff, balanced_order=True)
+        if not all_dicts:
             return ""
-        all_dicts = [dict(r) for r in all_rows]
-        sampled_dicts = all_dicts[:36]
-        return format_todo_feedback_prompt_block(all_dicts, sampled_dicts, days=days)
+        return format_todo_feedback_prompt_block(all_dicts, all_dicts[:36], days=days)
 
     def save_auto_todos(
         self,
@@ -1315,6 +1284,8 @@ class InterestReadingStore:
                 (clean_day, clean_day),
             )
 
+            from todo_learning import serialize_source_meta
+
             seen_new: set[str] = set()
             for idx, raw in enumerate(items):
                 if not isinstance(raw, dict):
@@ -1329,8 +1300,6 @@ class InterestReadingStore:
                 if not key or key in preserved_keys or key in seen_new:
                     continue
                 seen_new.add(key)
-                from todo_learning import serialize_source_meta
-
                 detail = _clean_single_line(str(raw.get("detail") or ""))[:180]
                 due = _clean_single_line(str(raw.get("due") or ""))[:40]
                 source = _clean_single_line(str(raw.get("source") or ""))[:32]
@@ -1687,6 +1656,7 @@ class InterestReadingStore:
         due: str = "",
         source: str = "MoMo",
         status: str = "confirmed",
+        source_meta: Any = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Create a Today todo on behalf of MoMo with normalized-title dedup against open items."""
@@ -1733,6 +1703,10 @@ class InterestReadingStore:
                 "SELECT COALESCE(MAX(sort_order), -1) FROM today_todos WHERE day=? AND category=?",
                 (target_day, cat),
             ).fetchone()[0]
+            from todo_learning import serialize_source_meta
+
+            default_meta = {"source_kind": "chat", "owner_participated": True} if clean_source == "MoMo" else {}
+            meta_json = serialize_source_meta(source_meta if source_meta is not None else default_meta)
             tid = "tda_" + hashlib.sha256(
                 f"{target_day}|{cat}|{clean_title}|{ts}|{secrets.token_hex(4)}".encode("utf-8")
             ).hexdigest()[:16]
@@ -1740,9 +1714,9 @@ class InterestReadingStore:
                 """INSERT INTO today_todos
                    (id, day, category, title, detail, due, source, status, completed, completed_at,
                     dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint,
-                    sort_order, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, '', '', '', ?, ?)""",
-                (tid, target_day, cat, clean_title, clean_detail, clean_due, clean_source, clean_status, origin, target_day, int(max_order) + 1, ts),
+                    source_meta, sort_order, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, '', '', '', ?, ?, ?)""",
+                (tid, target_day, cat, clean_title, clean_detail, clean_due, clean_source, clean_status, origin, target_day, meta_json, int(max_order) + 1, ts),
             )
             created_row = conn.execute(
                 """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
@@ -3055,13 +3029,7 @@ def build_interest_context_pack(
 
     try:
         if db is not None:
-            try:
-                bundle = morning_briefing.build_holistic_briefing_pack(
-                    base, db, now=now_ts, connector_purpose="action"
-                )
-            except TypeError:
-                # Support tests/callers mocking build_holistic_briefing_pack with legacy signature.
-                bundle = morning_briefing.build_holistic_briefing_pack(base, db, now=now_ts)
+            bundle = morning_briefing.build_holistic_briefing_pack(base, db, now=now_ts)
             pack = bundle.get("pack") or {}
         else:
             pack = {}
@@ -3642,6 +3610,7 @@ def build_today_todos_prompt(
     active_carried_todos: list[dict[str, Any]] | None = None,
     prior_auto_candidates: list[dict[str, Any]] | None = None,
     feedback_block: str = "",
+    annotated_pack: dict[str, Any] | None = None,
 ) -> str:
     """Build an ownership-first, preference-aware Today Todos prompt (delegated to `todo_learning.py`)."""
     from todo_learning import build_today_todos_prompt as _build_prompt
@@ -3653,6 +3622,7 @@ def build_today_todos_prompt(
         active_carried_todos=active_carried_todos,
         prior_auto_candidates=prior_auto_candidates,
         feedback_block=feedback_block,
+        annotated_pack=annotated_pack,
         serialize_pack_fn=_serialize_budgeted_context_pack,
     )
 
@@ -3774,13 +3744,20 @@ def generate_today_todos(
 
     try:
         if db is not None:
-            try:
-                bundle = morning_briefing.build_holistic_briefing_pack(
-                    base, db, now=now_ts, connector_purpose="action"
-                )
-            except TypeError:
-                # Support tests/callers mocking build_holistic_briefing_pack with legacy signature.
-                bundle = morning_briefing.build_holistic_briefing_pack(base, db, now=now_ts)
+            import inspect
+
+            pack_fn = morning_briefing.build_holistic_briefing_pack
+            sig = None
+            with contextlib.suppress(TypeError, ValueError):
+                sig = inspect.signature(pack_fn)
+            supports_purpose = sig is None or (
+                "connector_purpose" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+            if supports_purpose:
+                bundle = pack_fn(base, db, now=now_ts, connector_purpose="action")
+            else:
+                bundle = pack_fn(base, db, now=now_ts)
             pack = bundle.get("pack") or {}
         else:
             pack = {}
@@ -3829,7 +3806,7 @@ def generate_today_todos(
         return store.load_todos(target_day)
     from todo_learning import annotate_pack_with_refs, resolve_todo_source_meta
 
-    _, ref_map = annotate_pack_with_refs(pack)
+    annotated_pack, ref_map = annotate_pack_with_refs(pack)
     prompt = build_today_todos_prompt(
         target_day,
         pack,
@@ -3837,6 +3814,7 @@ def generate_today_todos(
         active_carried_todos=active_carried,
         prior_auto_candidates=prior_auto_candidates,
         feedback_block=feedback_block,
+        annotated_pack=annotated_pack,
     )
     raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt)
     parsed = _parse_json_object(raw)
@@ -3941,6 +3919,10 @@ def latest_context_activity_ts(
                         continue
                     with contextlib.suppress(OSError):
                         latest = max(latest, float(md_path.stat().st_mtime))
+        prefs_md = vault / "PROACTIVE_PREFERENCES.md"
+        if prefs_md.is_file() and not prefs_md.is_symlink():
+            with contextlib.suppress(OSError):
+                latest = max(latest, float(prefs_md.stat().st_mtime))
         break
 
     # 3. Substantive user chat messages

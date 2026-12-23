@@ -4134,6 +4134,74 @@ def _find_attachment_preview_hygiene_violations(
     return violations
 
 
+def _find_todo_learning_provenance_violations(
+    todo_learning_py: str,
+    chat_feedback_py: str,
+    connectors_py: str,
+) -> list[str]:
+    """Verify Today Todo provenance, PROACTIVE_PREFERENCES.md full-budget wiring, and scoped direct-rule guardrails."""
+    violations: list[str] = []
+    try:
+        tl_tree = ast.parse(todo_learning_py, filename="todo_learning.py")
+    except SyntaxError as exc:
+        return [f"todo_learning.py syntax error: {exc}"]
+    if not any(
+        isinstance(n, ast.ImportFrom)
+        and n.module == "chat_feedback_sources"
+        and any(a.name == "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" for a in n.names)
+        for n in ast.walk(tl_tree)
+    ):
+        violations.append("todo_learning.py must import PROACTIVE_PREFERENCES_HOT_MAX_CHARS from chat_feedback_sources")
+    prompt_fn = _find_func_ast(tl_tree, "build_today_todos_prompt")
+    if prompt_fn is None:
+        violations.append("todo_learning.py: missing build_today_todos_prompt")
+    else:
+        prompt_src = ast.get_source_segment(todo_learning_py, prompt_fn) or ""
+        has_prefs_tuple = any(
+            isinstance(n, ast.Tuple)
+            and len(n.elts) >= 4
+            and isinstance(n.elts[0], ast.Constant)
+            and n.elts[0].value == "proactive_preferences"
+            for n in ast.walk(prompt_fn)
+        )
+        if not has_prefs_tuple:
+            violations.append("todo_learning.py: build_today_todos_prompt must wire proactive_preferences into the context pack")
+        if "PROACTIVE_PREFERENCES_HOT_MAX_CHARS" not in prompt_src:
+            violations.append("todo_learning.py: build_today_todos_prompt must size proactive_preferences with PROACTIVE_PREFERENCES_HOT_MAX_CHARS")
+
+    try:
+        cf_tree = ast.parse(chat_feedback_py, filename="chat_feedback.py")
+    except SyntaxError as exc:
+        return [*violations, f"chat_feedback.py syntax error: {exc}"]
+    prop_fn = next(
+        (
+            n for n in ast.walk(cf_tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "_apply_add_proposal"
+        ),
+        None,
+    )
+    if prop_fn is None:
+        violations.append("chat_feedback.py: missing _apply_add_proposal")
+    else:
+        prop_src = ast.get_source_segment(chat_feedback_py, prop_fn) or ""
+        if "is_structured_todo_decline_bucket" not in prop_src:
+            violations.append("chat_feedback.py: _apply_add_proposal must scope direct todo landing via is_structured_todo_decline_bucket")
+
+    try:
+        conn_tree = ast.parse(connectors_py, filename="connectors.py")
+    except SyntaxError as exc:
+        return [*violations, f"connectors.py syntax error: {exc}"]
+    digest_fn = _find_func_ast(conn_tree, "recent_connector_digest")
+    if digest_fn is None:
+        violations.append("connectors.py: missing recent_connector_digest")
+    else:
+        digest_src = ast.get_source_segment(connectors_py, digest_fn) or ""
+        for required_key in ('"owner_participated"', '"mentions_self"', '"mentions_others_only"'):
+            if required_key not in digest_src:
+                violations.append(f"connectors.py: recent_connector_digest must expose {required_key}")
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -6503,6 +6571,14 @@ def main() -> int:
         android_vm_kt,
     ):
         FAILURES.append(f"Mobile recording summary cache & sync: {violation}")
+
+    # 64. Today Todo provenance, PROACTIVE_PREFERENCES.md full-budget parity, and scoped direct-rule guardrails
+    todo_learning_py = read("Apps/MacApp/Context/todo_learning.py")
+    connectors_py = read("Apps/MacApp/Context/connectors.py")
+    for violation in _find_todo_learning_provenance_violations(
+        todo_learning_py, chat_feedback_py, connectors_py
+    ):
+        FAILURES.append(f"Today Todo provenance & learning loop: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

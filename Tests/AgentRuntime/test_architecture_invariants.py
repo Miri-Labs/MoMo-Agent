@@ -2127,5 +2127,37 @@ class ProductStore:
         )
 
 
+    def test_todo_learning_provenance_guard_is_falsifiable(self) -> None:
+        tl_src = (ROOT / "Apps/MacApp/Context/todo_learning.py").read_text(encoding="utf-8")
+        cf_src = (ROOT / "Apps/MacApp/Context/chat_feedback.py").read_text(encoding="utf-8")
+        conn_src = (ROOT / "Apps/MacApp/Context/connectors.py").read_text(encoding="utf-8")
+
+        self.assertEqual(INV._find_todo_learning_provenance_violations(tl_src, cf_src, conn_src), [])
+
+        # Mutation 1: dropping proactive_preferences from build_today_todos_prompt fails.
+        m1 = tl_src.replace('"proactive_preferences"', '"dropped_prefs"', 1)
+        self.assertTrue(
+            any("proactive_preferences" in v for v in INV._find_todo_learning_provenance_violations(m1, cf_src, conn_src))
+        )
+
+        # Mutation 2: replacing PROACTIVE_PREFERENCES_HOT_MAX_CHARS with hardcoded int fails.
+        m2 = tl_src.replace("prefs_budget = PROACTIVE_PREFERENCES_HOT_MAX_CHARS", "prefs_budget = 1500", 1)
+        self.assertTrue(
+            any("PROACTIVE_PREFERENCES_HOT_MAX_CHARS" in v for v in INV._find_todo_learning_provenance_violations(m2, cf_src, conn_src))
+        )
+
+        # Mutation 3: removing is_structured_todo_decline_bucket scoping in _apply_add_proposal fails.
+        m3 = cf_src.replace("is_structured_todo_decline_bucket(bucket)", 'bucket.source == "reading_todo"', 1)
+        self.assertTrue(
+            any("is_structured_todo_decline_bucket" in v for v in INV._find_todo_learning_provenance_violations(tl_src, m3, conn_src))
+        )
+
+        # Mutation 4: dropping owner_participated from recent_connector_digest fails.
+        m4 = conn_src.replace('"owner_participated"', '"_dropped_part"')
+        self.assertTrue(
+            any("owner_participated" in v for v in INV._find_todo_learning_provenance_violations(tl_src, cf_src, m4))
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

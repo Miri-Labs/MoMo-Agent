@@ -1399,14 +1399,25 @@ def format_pulse_brief(
                 is_awaiting = bool(ci.get("awaiting_reply"))
                 prev_cap = 380 if is_awaiting else 160
                 ci_prev = " ".join(str(ci.get("preview") or "").split())[:prev_cap]
-                pending_tag = ""
+                tags: list[str] = []
                 if is_awaiting:
                     hrs = ci.get("pending_hours")
-                    pending_tag = (
-                        f" [待回复 · 已等待{hrs}h]"
+                    tags.append(
+                        f"待回复 · 已等待{hrs}h"
                         if isinstance(hrs, (int, float)) and hrs >= 0.5
-                        else " [待回复]"
+                        else "待回复"
                     )
+                if ci.get("mentions_self"):
+                    tags.append("群内@本人")
+                elif ci.get("mentions_others_only"):
+                    tags.append("群内仅@他人")
+                if ci.get("bot_replied_after"):
+                    tags.append("机器人已回复")
+                elif ci.get("mentioned_replied_after"):
+                    tags.append("被@对象已回复")
+                if ci.get("addressed_to_self") is False:
+                    tags.append("仅抄送")
+                pending_tag = f" [{' · '.join(tags)}]" if tags else ""
                 lines.append(
                     f"- [{ci.get('connector')}/{ci_ch}]{pending_tag} {ci_title} | id=`{ci.get('id')}` | {ci_prev}"
                 )
@@ -1460,7 +1471,9 @@ def maybe_emit_pulse(
     situation = read_situational_context(store, data_dir=data_dir, now=now_ts)
     try:
         from connectors import recent_connector_digest
-        situation["recent_connectors"] = recent_connector_digest(store, hours=24.0, limit=10, now=now_ts)
+        situation["recent_connectors"] = recent_connector_digest(
+            store, hours=24.0, limit=10, now=now_ts, purpose="action"
+        )
     except Exception:
         situation["recent_connectors"] = []
     cfg = read_pulse_config(data_dir)
