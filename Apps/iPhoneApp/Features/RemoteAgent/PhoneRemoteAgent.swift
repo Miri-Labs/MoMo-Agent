@@ -38,6 +38,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var routeCatalog: ConnectionRouteCatalog?
     @ObservationIgnored private var pendingBetterRoute: ConnectionRoute?
     @ObservationIgnored private var latestWatchStatus: WatchStatusObservation?
+    @ObservationIgnored private var watchPeerStateLabel: String?
 
     func updateWatchStatus(_ observation: WatchStatusObservation?) {
         latestWatchStatus = observation
@@ -45,21 +46,28 @@ final class PhoneRemoteAgent {
         sources?.ingestWatchLocationAnchor(from: observation, expectedLibraryID: archive.libraryInstanceID)
     }
 
+    func updateWatchPeerStateLabel(_ label: String) {
+        watchPeerStateLabel = label
+    }
+
     /// Privacy-safe Watch sync/capture status summary for diagnostics uploads (no coordinates, no absolute timestamps).
     func watchStatusDiagnosticsSummary(now: Date = Date()) -> [String: String] {
+        var summary: [String: String] = [:]
+        if let watchPeerStateLabel {
+            summary["watch_peer_state"] = watchPeerStateLabel
+        }
         guard let observation = latestWatchStatus,
               case .watch(let watch) = observation.snapshot.payload else {
-            return ["watch_status_present": "false"]
+            summary["watch_status_present"] = "false"
+            return summary
         }
-        var summary: [String: String] = [
-            "watch_status_present": "true",
-            "watch_status_restored": observation.restored ? "true" : "false",
-            "watch_capture_activity": watch.activity.rawValue,
-            "watch_pending_chunks": String(watch.pendingChunkCount),
-            "watch_pending_bytes": String(watch.pendingBytes),
-            "watch_captured_duration_s": String(Int(watch.capturedDuration.rounded())),
-            "watch_sealed_duration_s": String(Int(watch.sealedDuration.rounded())),
-        ]
+        summary["watch_status_present"] = "true"
+        summary["watch_status_restored"] = observation.restored ? "true" : "false"
+        summary["watch_capture_activity"] = watch.activity.rawValue
+        summary["watch_pending_chunks"] = String(watch.pendingChunkCount)
+        summary["watch_pending_bytes"] = String(watch.pendingBytes)
+        summary["watch_captured_duration_s"] = String(Int(watch.capturedDuration.rounded()))
+        summary["watch_sealed_duration_s"] = String(Int(watch.sealedDuration.rounded()))
         let referenceTime = observation.observedAt ?? observation.snapshot.sampledAt
         summary["watch_status_age_s"] = String(max(0, Int(now.timeIntervalSince(referenceTime).rounded())))
         if let battery = watch.batteryLevel {
@@ -94,8 +102,9 @@ final class PhoneRemoteAgent {
         }
     }
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
-    @ObservationIgnored var onAudioRelayCycle: (@MainActor () async throws -> Void)?
+    @ObservationIgnored var onAudioRelayCycle: (@MainActor (ContinuousClock.Instant?) async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
+    @ObservationIgnored private var activeContextDeliveryBreakDERP = false
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteTranscriptsInvalidated: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteSummariesInvalidated: (@MainActor () -> Void)?
@@ -185,11 +194,12 @@ final class PhoneRemoteAgent {
                 if self.connection?.network == "tailscale" {
                     let armedFreshBreakDERP = await self.tailnet.ensureForegroundReady(
                         peer: self.connection?.baseURL.host,
-                        breakDERP: isColdBackgroundWake
+                        breakDERP: isColdBackgroundWake && self.activeContextDeliveryBreakDERP
                     )
-                    if isColdBackgroundWake && armedFreshBreakDERP {
+                    if isColdBackgroundWake && self.activeContextDeliveryBreakDERP && armedFreshBreakDERP {
                         self.store?.noteTransportRecovery()
                     }
+                    self.activeContextDeliveryBreakDERP = false
                 } else if self.connection?.network == "relay" {
                     if isColdBackgroundWake && self.needsRelayForegroundReset {
                         self.needsRelayForegroundReset = false
@@ -204,7 +214,7 @@ final class PhoneRemoteAgent {
                 }
                 guard let context = self.context else { return }
                 do {
-                    try await self.onAudioRelayCycle?()
+                    try await self.onAudioRelayCycle?(self.contextDelivery.currentPassDeadline)
                 } catch {
                     if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
                     throw error
@@ -231,9 +241,22 @@ final class PhoneRemoteAgent {
             }, prepare: { [weak self] in
                 guard let self else { return }
                 if self.connection?.network == "tailscale" {
-                    self.tailnet.prepareForForeground(peer: self.connection?.baseURL.host)
-                } else { self.network?.resume() }
-            }, suspend: { [weak self] in self?.suspendTransportIfIdle() },
+                    let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive
+                    let shouldBreakDERP = isColdBackgroundWake && self.tailnet.shouldBreakDERPForBackgroundWake()
+                    self.activeContextDeliveryBreakDERP = shouldBreakDERP
+                    if shouldBreakDERP {
+                        self.tailnet.prepareForLongForegroundWake(peer: self.connection?.baseURL.host)
+                    } else {
+                        self.tailnet.prepareForForeground(peer: self.connection?.baseURL.host)
+                    }
+                } else {
+                    self.activeContextDeliveryBreakDERP = false
+                    self.network?.resume()
+                }
+            }, suspend: { [weak self] in
+                self?.activeContextDeliveryBreakDERP = false
+                self?.suspendTransportIfIdle()
+            },
             cancel: { [weak self] in
                 guard let self else { return }
                 self.onAudioRelayCancel?()

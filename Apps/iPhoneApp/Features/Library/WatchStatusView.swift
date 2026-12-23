@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import MoMoArchive
 import MoMoContracts
+import MoMoLink
 
 struct WatchStatusPresentation {
     enum Indicator: String {
@@ -29,8 +30,17 @@ struct WatchStatusPresentation {
         }
     }
 
-    init(observation: WatchStatusObservation?, now: Date) {
+    init(observation: WatchStatusObservation?, now: Date, peerState: LinkPeerState = .available) {
         guard let observation, case .watch(let status) = observation.snapshot.payload else {
+            if peerState == .companionNotInstalled {
+                title = String(localized: "手表端更新待完成")
+                compactTitle = String(localized: "兼容模式同步中")
+                subtitle = String(localized: "手表与手机版本暂不一致，录音正通过兼容通道继续同步；在 Watch App 完成更新后将恢复高速直传")
+                isRecording = false
+                needsAttention = true
+                indicator = .yellow
+                return
+            }
             title = String(localized: "等待手表状态")
             compactTitle = title
             subtitle = String(localized: "在 Apple Watch 上打开 MoMo Agent")
@@ -85,13 +95,14 @@ struct WatchStatusPresentation {
 
 struct WatchStatusPopover: View {
     let observation: WatchStatusObservation?
+    var peerState: LinkPeerState = .available
     var accessibilityPrefix = "assistant"
     var requestWatchStatus: ((Bool) -> Void)? = nil
     var openLibrary: (() -> Void)? = nil
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 5)) { clock in
-            let status = WatchStatusPresentation(observation: observation, now: clock.date)
+            let status = WatchStatusPresentation(observation: observation, now: clock.date, peerState: peerState)
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: "applewatch").font(.system(size: 20))

@@ -1377,7 +1377,21 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.configureState("Running", peers: [], health: [])
         await directNet.refreshStatus()
 
-        print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, and NoState stall self-healing verified")
+        // 5. Background wake DERP break guard: short back-to-back suspensions (<60s) must keep warm DERP
+        //    instead of tearing down the socket every 25s, while genuine long suspensions (>=60s) break DERP.
+        directNet.suspendSessions()
+        let suspendedAt = ContinuousClock.now
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(1))),
+                     "1s after suspendSessions must NOT breakDERP on consecutive background wakes")
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(30))),
+                     "30s after suspendSessions must NOT breakDERP")
+        precondition(directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(61))),
+                     "61s after suspendSessions MUST breakDERP to replace half-open DERP sockets")
+        await directNet.close()
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(),
+                     "Closed node (node == nil) must return false since start() creates a fresh node")
+
+        print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, NoState stall self-healing, and background DERP wake guard verified")
     }
 
     @MainActor private static func verifyLargeChatAttachmentLaneIsolation() {

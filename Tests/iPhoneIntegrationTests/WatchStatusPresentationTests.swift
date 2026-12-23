@@ -3,6 +3,7 @@ import XCTest
 import MoMoAgentClient
 import MoMoArchive
 import MoMoContracts
+import MoMoLink
 @testable import MoMoAgent
 
 @MainActor
@@ -77,6 +78,12 @@ final class WatchStatusPresentationTests: XCTestCase {
         XCTAssertEqual(WatchStatusPresentation(observation: nil, now: now).title, "等待手表状态")
         XCTAssertEqual(WatchStatusPresentation(observation: nil, now: now).compactTitle, "等待手表状态")
         XCTAssertEqual(WatchStatusPresentation(observation: nil, now: now).indicator, .yellow)
+
+        let stagedUpdate = WatchStatusPresentation(observation: nil, now: now, peerState: .companionNotInstalled)
+        XCTAssertEqual(stagedUpdate.title, "手表端更新待完成")
+        XCTAssertEqual(stagedUpdate.compactTitle, "兼容模式同步中")
+        XCTAssertTrue(stagedUpdate.needsAttention)
+        XCTAssertEqual(stagedUpdate.indicator, .yellow)
     }
 
     func testWatchLocationAnchorOnlyIngestedWhenVisitsEnabledAndLibraryMatches() async throws {

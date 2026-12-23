@@ -433,11 +433,38 @@ final class WatchCaptureReliabilityTests: XCTestCase {
             interactive: false, pendingChunkCount: 1, phonePendingReceiptCount: 40, hasLocalPendingReceipts: false
         ))
 
-        // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn).
+        // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn),
+        // unless iPhone reports pending receipts waiting to drain (e.g. staged companion update blocking transferUserInfo).
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false), .init(roundInterval: 300, graceInterval: 300))
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: true), .init(roundInterval: 90, graceInterval: 90))
+        XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false, phonePendingReceiptCount: 12), .init(roundInterval: 60, graceInterval: 30))
         XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false))
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: true))
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 12, isReachable: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 12, isReachable: false))
+
+        // Backlog with stale/missing phone status refreshes status passively to discover fresh LocalSync URLs & receipt counts.
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: false
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 5, phoneStatusAge: 600, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 60, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 120, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 150, hasLocalSync: true, isReachable: true
+        ))
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 180, hasLocalSync: true, isReachable: true
+        ))
 
         // Matured receipt batches confirm interactively when reachable (outside connectivity grants) so delivered=1 closes ledger pruning.
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: false, connectivityGrant: false, isReachable: true))

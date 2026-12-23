@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import MoMoArchive
+import MoMoLink
 
 struct PendingSpeakerOverride: Equatable {
     let editID: UUID
@@ -17,6 +18,7 @@ struct PendingSpeakerOverride: Equatable {
 @MainActor @Observable
 final class LibraryModel {
     private(set) var watchStatus: WatchStatusObservation?
+    private(set) var watchPeerState: LinkPeerState = .notPaired
     private(set) var recordings: [RecordingSummary] = []
     private(set) var speakerProfiles: [SpeakerProfile] = []
     private(set) var pendingSpeakerOverrides: [PendingSpeakerOverride] = []
@@ -260,6 +262,10 @@ final class LibraryModel {
 
     func updateCurrentWatchStatus(_ observation: WatchStatusObservation?) {
         watchStatus = observation
+    }
+
+    func updateWatchPeerState(_ state: LinkPeerState) {
+        watchPeerState = state
     }
 
     func dismissSpeakerFeedbackFailure() {

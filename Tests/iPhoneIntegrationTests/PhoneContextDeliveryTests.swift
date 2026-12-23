@@ -143,7 +143,40 @@ import MoMoArchive
         XCTAssertTrue(cancelled)
         XCTAssertTrue(pending)
         XCTAssertFalse(delivery.isActive)
+        XCTAssertNil(delivery.currentPassDeadline)
         gate.continuation.finish()
+    }
+
+    func testCurrentPassDeadlineIsExposedDuringActivePassAndClearedOnFinish() async {
+        let entered = expectation(description: "Pass entered")
+        let finished = expectation(description: "Pass finished")
+        let gate = AsyncStream<Void>.makeStream()
+        var dirty = true
+        var observedDeadline: ContinuousClock.Instant?
+        var deliveryRef: PhoneContextDelivery?
+        let delivery = PhoneContextDelivery(needsDelivery: { dirty }, deliver: {
+            observedDeadline = deliveryRef?.currentPassDeadline
+            entered.fulfill()
+            for await _ in gate.stream { break }
+            dirty = false
+        }, prepare: {}, suspend: { finished.fulfill() }, cancel: {}, schedule: { _ in },
+        begin: { _ in UIBackgroundTaskIdentifier(rawValue: 1) }, end: { _ in },
+        budget: .seconds(25))
+        deliveryRef = delivery
+        XCTAssertNil(delivery.currentPassDeadline)
+        let before = ContinuousClock.now
+        delivery.request()
+        await fulfillment(of: [entered], timeout: 5)
+        let deadline = try? XCTUnwrap(observedDeadline)
+        XCTAssertNotNil(deadline)
+        if let deadline {
+            let delta = before.duration(to: deadline)
+            XCTAssertGreaterThanOrEqual(delta, .seconds(24))
+            XCTAssertLessThanOrEqual(delta, .seconds(27))
+        }
+        gate.continuation.yield(()); gate.continuation.finish()
+        await fulfillment(of: [finished], timeout: 5)
+        XCTAssertNil(delivery.currentPassDeadline)
     }
 }
 

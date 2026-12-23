@@ -133,8 +133,8 @@ final class PhoneRuntime {
         remoteAgent.hasPendingAudioUpload = { [weak uploader] in
             uploader?.hasPendingWork == true
         }
-        remoteAgent.onAudioRelayCycle = { [weak uploader] in
-            try await uploader?.deliverInBackgroundPass()
+        remoteAgent.onAudioRelayCycle = { [weak uploader] deadline in
+            try await uploader?.deliverInBackgroundPass(deadline: deadline)
         }
         remoteAgent.onAudioRelayCancel = { [weak uploader] in
             uploader?.cancelActiveNetworkWork()
@@ -218,6 +218,18 @@ final class PhoneRuntime {
                 self.transport?.requestPeerStatus(viewing: true)
             }
         }
+        let applyPeerState: @MainActor (LinkPeerState) -> Void = { [weak self] state in
+            guard let self else { return }
+            self.library.updateWatchPeerState(state)
+            let label: String = switch state {
+            case .available: "available"
+            case .notPaired: "not_paired"
+            case .companionNotInstalled: "companion_not_installed"
+            }
+            self.remoteAgent.updateWatchPeerStateLabel(label)
+        }
+        applyPeerState(receiver.peerState)
+        receiver.onPeerStateChanged = applyPeerState
         library.timeline.preparePlayback = { [weak self] windows in
             guard let self else { return }
             let targets = windows.filter { !$0.sources.isEmpty }.map { AudioPlaybackTarget.window($0.id, $0.sources) }

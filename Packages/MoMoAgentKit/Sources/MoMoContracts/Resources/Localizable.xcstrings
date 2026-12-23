@@ -76988,6 +76988,96 @@
           }
         }
       }
+    },
+    "手表端更新待完成": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch update pending"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch アプリの更新待ち"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch 앱 업데이트 대기 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表端更新待完成"
+          }
+        }
+      }
+    },
+    "兼容模式同步中": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing in compatibility mode"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "互換モードで同期中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "호환 모드로 동기화 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "兼容模式同步中"
+          }
+        }
+      }
+    },
+    "手表与手机版本暂不一致，录音正通过兼容通道继续同步；在 Watch App 完成更新后将恢复高速直传": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch and iPhone versions differ temporarily. Recordings continue syncing over the compatibility channel; finish updating in the Watch app to restore fast direct transfer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch と iPhone のバージョンが一時的に異なっています。録音は互換チャネルで同期を継続中ですが、Watch App で更新を完了すると高速ダイレクト転送が復旧します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch와 iPhone 버전이 일시적으로 다릅니다. 녹음은 호환 채널로 계속 동기화되며, Watch 앱에서 업데이트를 완료하면 고속 직접 전송이 복구됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手表与手机版本暂不一致，录音正通过兼容通道继续同步；在 Watch App 完成更新后将恢复高速直传"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
