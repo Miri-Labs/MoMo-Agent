@@ -189,6 +189,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun clearLocal() {
         conversationStore?.stop()
+        contextStore?.stop()
         conversationStore = null
         contextStore = null
         storedPairing = null
@@ -240,6 +241,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun createStores(saved: StoredPairing) {
         conversationStore?.stop()
+        contextStore?.stop()
         val createdContext = ContextStore(
             api = api,
             scope = viewModelScope,

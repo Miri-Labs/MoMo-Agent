@@ -717,6 +717,17 @@ final class RemoteContextSyncTests: XCTestCase {
         let summaries = try XCTUnwrap(sync.recordingSummaries)
         let canonicalFP = TranscriptText.canonicalContentFingerprint(for: window.text)
 
+        // 0. Empty store watermark ("0:0.0", cursor == nil) must still short-circuit subsequent polls.
+        MemoryResponse.state.completedFeedItems = []
+        MemoryResponse.state.summariesWatermark = "0:0.0"
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "0:0.0")
+        XCTAssertEqual(summaries.lastSyncedWatermark, "0:0.0")
+        XCTAssertFalse(summaries.hasCompletedCursor)
+        let requestsAfterEmptySync = MemoryResponse.state.requests
+        XCTAssertEqual(requestsAfterEmptySync, 1)
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "0:0.0")
+        XCTAssertEqual(MemoryResponse.state.requests, requestsAfterEmptySync, "Unchanged empty watermark must not re-poll")
+
         MemoryResponse.state.completedFeedItems = [
             (id: "feed-sum-1", fingerprint: canonicalFP, text: "## 周五发布计划\n\n团队决定下周五交付第一版。", finished: 1_795_000_000.5)
         ]
@@ -731,7 +742,7 @@ final class RemoteContextSyncTests: XCTestCase {
         XCTAssertEqual(summaries.lastSyncedWatermark, "1:1795000000.5")
         XCTAssertTrue(summaries.hasCompletedCursor)
         let requestsAfterSync = MemoryResponse.state.requests
-        XCTAssertEqual(requestsAfterSync, 1)
+        XCTAssertEqual(requestsAfterSync, requestsAfterEmptySync + 1)
 
         // 2. Unchanged watermark short-circuits with zero network calls.
         await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1:1795000000.5")

@@ -681,7 +681,7 @@ final class PhoneContextSync {
                     guard let self, let summaries, self.reviewGeneration == owner, !self.authenticationRequired else { return }
                     try? await summaries.ensureHydrated()
                     guard self.reviewGeneration == owner, !self.authenticationRequired else { return }
-                    if summaries.lastSyncedWatermark != remoteSummaryWM || !summaries.hasCompletedCursor {
+                    if summaries.lastSyncedWatermark != remoteSummaryWM {
                         await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: remoteSummaryWM)
                     }
                 }

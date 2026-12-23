@@ -19,6 +19,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -109,8 +110,8 @@ class ContextStore(
     private val _state = MutableStateFlow(ContextState())
     val state: StateFlow<ContextState> = _state
     private val cacheJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val diskWriteLock = Any()
     @Volatile private var hasLiveSources = false
+    private var hydrateJob: Job? = null
     private var memoriesJob: Job? = null
     private var learnedPreferencesJob: Job? = null
     private var sourcesJob: Job? = null
@@ -124,11 +125,20 @@ class ContextStore(
         hydrateSourcesDiskCache()
     }
 
+    fun stop() {
+        hydrateJob?.cancel()
+        memoriesJob?.cancel()
+        learnedPreferencesJob?.cancel()
+        sourcesJob?.cancel()
+        detailJob?.cancel()
+        searchJob?.cancel()
+    }
+
     private fun sourcesCacheFile(): File? = cacheDir?.let { File(it, "sources-cache-v1.json") }
 
     private fun hydrateSourcesDiskCache() {
         val file = sourcesCacheFile() ?: return
-        scope.launch {
+        hydrateJob = scope.launch {
             val cached = withContext(Dispatchers.IO) {
                 runCatching {
                     if (!file.isFile || file.length() > MAX_SOURCES_CACHE_BYTES) return@runCatching null
@@ -155,7 +165,7 @@ class ContextStore(
 
     private suspend fun persistSourcesDiskCache(items: List<ContextSource>) {
         val file = sourcesCacheFile() ?: return
-        withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO + NonCancellable) {
             runCatching {
                 val payload = cacheJson.encodeToString(
                     SourcesDiskCache(
@@ -182,6 +192,7 @@ class ContextStore(
 
     companion object {
         private const val MAX_SOURCES_CACHE_BYTES = 16 * 1024 * 1024
+        private val diskWriteLock = Any()
     }
 
     fun loadAll() {
