@@ -72,6 +72,8 @@ struct ChatRendererView: View {
     var onQuickReply: (String) -> Void = { _ in }
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
+    var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
+    var onRequestComposerFocus: (() -> Void)? = nil
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -109,6 +111,8 @@ struct ChatRendererView: View {
             quickReply: onQuickReply,
             messageFeedback: onMessageFeedback,
             choiceDecision: onChoiceDecision,
+            onReplyToMessage: onReplyToMessage,
+            onRequestComposerFocus: onRequestComposerFocus,
             loadOlder: onLoadOlder,
             dismissKeyboard: onDismissKeyboard,
             onJumpStateChange: onJumpStateChange
@@ -144,7 +148,9 @@ struct ChatRendererView: View {
                         readingPosition: onReadingPosition, systemAction: onSystemAction,
                         attachment: onAttachment, attachmentAction: onAttachmentAction, retryMessage: onRetryMessage,
                         quickReply: onQuickReply, messageFeedback: onMessageFeedback,
-                        choiceDecision: onChoiceDecision, loadOlder: onLoadOlder
+                        choiceDecision: onChoiceDecision,
+                        onReplyToMessage: onReplyToMessage,
+                        loadOlder: onLoadOlder
                     )
                     .opacity(rendererReady ? 1 : 0)
                     .accessibilityHidden(!rendererReady)
@@ -210,12 +216,39 @@ struct ChatRendererView: View {
                                     if message.role == "user" {
                                         HStack {
                                             Spacer(minLength: 0)
-                                            Text(text)
-                                                .font(.system(size: bubbleFontSize * typeScale))
-                                                .foregroundStyle(MoMoPalette.canvas)
-                                                .padding(.horizontal, 16).padding(.vertical, 10)
-                                                .background(MoMoPalette.ink, in: .rect(cornerRadius: 21))
-                                                .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .trailing)
+                                            VStack(alignment: .trailing, spacing: 4) {
+                                                if let reply = message.replyTo, reply.isValid {
+                                                    HStack(spacing: 6) {
+                                                        Capsule()
+                                                            .fill(MoMoPalette.muted.opacity(0.45))
+                                                            .frame(width: 2.5)
+                                                        VStack(alignment: .leading, spacing: 2) {
+                                                            HStack(spacing: 4) {
+                                                                Image(systemName: "arrowshape.turn.up.left.fill")
+                                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                                    .foregroundStyle(MoMoPalette.muted)
+                                                                Text(reply.senderDisplayName)
+                                                                    .font(.system(size: 11.5 * typeScale, weight: .semibold))
+                                                                    .foregroundStyle(MoMoPalette.muted)
+                                                            }
+                                                            Text(reply.excerpt)
+                                                                .font(.system(size: 13 * typeScale))
+                                                                .foregroundStyle(MoMoPalette.ink.opacity(0.76))
+                                                                .lineLimit(2)
+                                                                .truncationMode(.tail)
+                                                        }
+                                                    }
+                                                    .padding(.horizontal, 10).padding(.vertical, 7)
+                                                    .background(MoMoPalette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                    .frame(maxWidth: max(0, geometry.size.width - 40) * 0.78, alignment: .trailing)
+                                                }
+                                                Text(text)
+                                                    .font(.system(size: bubbleFontSize * typeScale))
+                                                    .foregroundStyle(MoMoPalette.canvas)
+                                                    .padding(.horizontal, 16).padding(.vertical, 10)
+                                                    .background(MoMoPalette.ink, in: .rect(cornerRadius: 21))
+                                                    .frame(maxWidth: max(0, geometry.size.width - 40) * 0.85, alignment: .trailing)
+                                            }
                                         }
                                     } else if message.role == "system" {
                                         Text(text).font(.footnote).foregroundStyle(.secondary)
@@ -320,6 +353,7 @@ struct ChatBubbleRegion: Sendable {
     }
     let id: String
     let messageID: String
+    let canonicalMessageID: String
     let isUser: Bool
     var spinePos: String = "single"
     let docRect: CGRect
@@ -332,6 +366,7 @@ fileprivate struct PressedBubbleState: Sendable {
     let hit: Bool
     let id: String
     let messageID: String
+    let canonicalMessageID: String
     let isUser: Bool
     let copyText: String
     let codeText: String
@@ -365,6 +400,7 @@ private struct ChatWebSurface: NSViewRepresentable {
     let quickReply: (String) -> Void
     let messageFeedback: (String, String?) -> Void
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
+    let onReplyToMessage: ((ChatReplyReference, Bool) -> Void)?
     let loadOlder: (() -> Void)?
 
     private func syncCallbacks(_ coordinator: ChatWebCoordinator) {
@@ -381,6 +417,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         coordinator.quickReply = quickReply
         coordinator.onMessageFeedback = messageFeedback
         coordinator.onChoiceDecision = choiceDecision
+        coordinator.onReplyToMessage = onReplyToMessage
         coordinator.onLoadOlder = loadOlder
         coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
@@ -498,6 +535,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var quickReply: (String) -> Void = { _ in }
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
+    var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
     var onLoadOlder: (() -> Void)? = nil
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
@@ -506,6 +544,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     fileprivate var pendingMacCopyText: String?
     fileprivate var pendingMacCodeText: String?
     fileprivate var pendingMacFeedbackMessageID: String?
+    fileprivate var pendingMacReplyTarget: ChatReplyReference?
     fileprivate var lastAppliedDark: Bool?
     private var active = true
     private var needsReload = false
@@ -824,6 +863,24 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                     onMessageFeedback(messageID, nil)
                 }
             }
+        case "replyToMessage":
+            if let value = body["value"] as? [String: Any],
+               let sessionID = value["sessionID"] as? String,
+               let rawMessageID = value["messageID"] as? String,
+               let rawText = value["text"] as? String,
+               let snapshot = pending?.snapshot ?? sent?.snapshot,
+               sessionID == snapshot.sessionID,
+               let targetMsg = snapshot.messages.first(where: {
+                   ChatReplyReference.matchesMessageID($0.resolvedCanonicalMessageID, target: rawMessageID)
+                       || ChatReplyReference.matchesMessageID($0.id, target: rawMessageID)
+               }),
+               targetMsg.canReply {
+                let role = ChatReplyReference.Role(rawRole: targetMsg.role)
+                let ref = ChatReplyReference(messageID: targetMsg.resolvedCanonicalMessageID, role: role, excerpt: rawText)
+                if ref.isValid {
+                    onReplyToMessage?(ref, true)
+                }
+            }
         case "choiceDecision":
             if let value = body["value"] as? [String: Any],
                let sessionID = value["sessionID"] as? String,
@@ -965,17 +1022,22 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                       let cVp = rect(cb, xKey: "vpX", yKey: "vpY") else { return nil }
                 return .init(docRect: cDoc, viewportRect: cVp, text: text)
             }
-            return ChatBubbleRegion(id: id, messageID: (item["messageID"] as? String) ?? "",
+            let msgID = (item["messageID"] as? String) ?? ""
+            let canonicalID = (item["canonicalMessageID"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ChatReplyReference.canonicalMessageID(msgID)
+            return ChatBubbleRegion(id: id, messageID: msgID, canonicalMessageID: canonicalID,
                                     isUser: (item["isUser"] as? Bool) ?? false, spinePos: (item["pos"] as? String) ?? "single",
                                     docRect: docRect, viewportRect: vpRect, copyText: copyText, codeBlocks: codeBlocks)
         }
     }
 
     private func receivePressedBubble(_ dict: [String: Any]) {
+        let msgID = (dict["messageID"] as? String) ?? ""
+        let canonicalID = (dict["canonicalMessageID"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ChatReplyReference.canonicalMessageID(msgID)
         pressedBubble = PressedBubbleState(
             hit: (dict["hit"] as? Bool) ?? false,
             id: (dict["id"] as? String) ?? "",
-            messageID: (dict["messageID"] as? String) ?? "",
+            messageID: msgID,
+            canonicalMessageID: canonicalID,
             isUser: (dict["isUser"] as? Bool) ?? false,
             copyText: (dict["copyText"] as? String) ?? "",
             codeText: (dict["codeText"] as? String) ?? "",
@@ -995,22 +1057,47 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         var copyText: String? = nil
         var codeText: String? = nil
         var hitMessageID = ""
+        var hitCanonicalID = ""
         var hitIsUser = true
         if let pressed = pressedBubble, pressed.timestamp.duration(to: .now) < .milliseconds(700), pressed.hit, !pressed.copyText.isEmpty {
             copyText = pressed.copyText
             codeText = pressed.codeText.isEmpty ? nil : pressed.codeText
             hitMessageID = pressed.messageID
+            hitCanonicalID = pressed.canonicalMessageID
             hitIsUser = pressed.isUser
         } else if let region = bubbleRegions.first(where: { $0.viewportRect.insetBy(dx: -4, dy: -4).contains(vpPoint) }) {
             copyText = region.copyText
             codeText = region.codeBlocks.first(where: { $0.viewportRect.contains(vpPoint) })?.text
             hitMessageID = region.messageID
+            hitCanonicalID = region.canonicalMessageID
             hitIsUser = region.isUser
         }
 
         pendingMacFeedbackMessageID = nil
+        pendingMacReplyTarget = nil
         let activeSnapshot = pending?.snapshot ?? sent?.snapshot
         let canFeedback = Self.canFeedback(messageID: hitMessageID, isUser: hitIsUser, in: activeSnapshot)
+        let canReply: Bool = {
+            guard onReplyToMessage != nil, let text = copyText, !text.isEmpty, !hitCanonicalID.isEmpty,
+                  let snap = activeSnapshot,
+                  let msg = snap.messages.first(where: {
+                      ChatReplyReference.matchesMessageID($0.resolvedCanonicalMessageID, target: hitCanonicalID)
+                          || ChatReplyReference.matchesMessageID($0.id, target: hitMessageID)
+                  }),
+                  msg.canReply else { return false }
+            let ref = ChatReplyReference(messageID: msg.resolvedCanonicalMessageID, role: ChatReplyReference.Role(rawRole: msg.role), excerpt: text)
+            guard ref.isValid else { return false }
+            pendingMacReplyTarget = ref
+            return true
+        }()
+        let makeReplyMenuItem: () -> NSMenuItem? = { [weak self] in
+            guard let self, canReply, self.pendingMacReplyTarget != nil else { return nil }
+            let item = NSMenuItem(title: String(localized: "回复", bundle: AppLanguage.resourceBundle),
+                                  action: #selector(replyToMacMessage(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: "arrowshape.turn.up.left", accessibilityDescription: nil)
+            return item
+        }
         let makeFeedbackMenuItem: () -> NSMenuItem? = { [weak self] in
             guard let self, canFeedback else { return nil }
             let currentReaction = ChatMessageReaction.normalize(activeSnapshot?.messageFeedback[hitMessageID])
@@ -1035,6 +1122,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             if let copyText {
                 pendingMacCopyText = copyText
                 menu.addItem(.separator())
+                if let replyItem = makeReplyMenuItem() { menu.addItem(replyItem) }
                 if let feedbackItem = makeFeedbackMenuItem() { menu.addItem(feedbackItem) }
                 let fullItem = NSMenuItem(title: String(localized: "拷贝整条消息", bundle: AppLanguage.resourceBundle),
                                           action: #selector(copyMacFullMessage(_:)), keyEquivalent: "")
@@ -1051,6 +1139,9 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             menu.addItem(feedbackItem)
             menu.addItem(.separator())
         }
+        if let replyItem = makeReplyMenuItem() {
+            menu.addItem(replyItem)
+        }
         pendingMacCopyText = copyText
         let copyItem = NSMenuItem(title: String(localized: "拷贝", bundle: AppLanguage.resourceBundle),
                                   action: #selector(copyMacFullMessage(_:)), keyEquivalent: "")
@@ -1065,6 +1156,12 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             codeItem.target = self
             codeItem.image = NSImage(systemSymbolName: "chevron.left.forwardslash.chevron.right", accessibilityDescription: nil)
             menu.addItem(codeItem)
+        }
+    }
+
+    @objc private func replyToMacMessage(_ sender: Any?) {
+        if let ref = pendingMacReplyTarget {
+            onReplyToMessage?(ref, true)
         }
     }
 

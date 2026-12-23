@@ -86,8 +86,8 @@ enum NativeChatItem: Equatable, Sendable {
 
     var sourceMessageIDs: [String] {
         switch self {
-        case .userTurn(let r): [r.messageID]
-        case .assistantBubble(let r): [r.messageID]
+        case .userTurn(let r): r.canonicalMessageID == r.messageID ? [r.messageID] : [r.messageID, r.canonicalMessageID]
+        case .assistantBubble(let r): r.canonicalMessageID == r.messageID ? [r.messageID] : [r.messageID, r.canonicalMessageID]
         case .assistantAttachment(let r): r.messageIDs
         case .choiceCard(let r): [r.messageID]
         case .assistantProcess(let r): r.messageIDs
@@ -117,11 +117,13 @@ enum NativeChatItem: Equatable, Sendable {
     }
 
     struct UserTurnRow: Equatable, Sendable {
-        let id, messageID, turnID, text: String
+        let id, messageID, canonicalMessageID, turnID, text: String
         let attachments: [AttachmentItem]
+        let replyTo: ChatReplyReference?
         let delivery: String?
         let showReceipt: Bool
         let deliveryError, deliveryAction: String?
+        let canReply: Bool
         var spinePosition: NativeBubblePosition = .single
         var continuesToNext = false
     }
@@ -149,10 +151,10 @@ enum NativeChatItem: Equatable, Sendable {
     }
 
     struct AssistantBubbleRow: Equatable, Sendable {
-        let id, messageID, markdown: String
+        let id, messageID, canonicalMessageID, markdown: String
         let streaming: Bool
         let reaction: String?
-        let canFeedback, canRegenerate: Bool
+        let canFeedback, canRegenerate, canReply: Bool
         var spinePosition: NativeBubblePosition = .single
         var continuesToNext = false
     }
@@ -325,10 +327,12 @@ enum NativeChatModel {
                 let text = msg.blocks.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n\n")
                 let atts = extractAttachments(from: [msg])
                 if !text.isEmpty || !atts.isEmpty {
+                    let canonical = msg.resolvedCanonicalMessageID
                     items.append(.userTurn(.init(
-                        id: "user:\(msg.id)", messageID: msg.id, turnID: msg.turnID,
-                        text: text, attachments: atts, delivery: msg.delivery,
-                        showReceipt: receiptID == msg.id, deliveryError: msg.deliveryError, deliveryAction: msg.deliveryAction
+                        id: "user:\(msg.id)", messageID: msg.id, canonicalMessageID: canonical, turnID: msg.turnID,
+                        text: text, attachments: atts, replyTo: msg.replyTo, delivery: msg.delivery,
+                        showReceipt: receiptID == msg.id, deliveryError: msg.deliveryError, deliveryAction: msg.deliveryAction,
+                        canReply: msg.canReply
                     )))
                 }
                 idx += 1
@@ -410,15 +414,17 @@ enum NativeChatModel {
             && !m.id.hasPrefix("outgoing-") && !m.id.hasPrefix("local-") && !m.id.hasSuffix(":streaming")
         let canRegen = snapshot.canRegenerate && !snapshot.busy && m.state != "streaming" && !m.id.isEmpty
         let reaction = ChatMessageReaction.normalize(snapshot.messageFeedback[m.id] ?? m.reaction)
+        let canonical = m.resolvedCanonicalMessageID
 
         for part in parts {
             guard !part.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             if !part.streaming, part.text.contains("momo-choices") {
                 let (stripped, choices) = NativeChatMarkdown.extractChoiceCards(from: part.text)
                 if !stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let allowReply = m.canReply && ChatReplyReference.hasReplyableExcerpt(stripped)
                     items.append(.assistantBubble(.init(
-                        id: "asst:\(part.id)", messageID: m.id, markdown: stripped, streaming: false,
-                        reaction: reaction, canFeedback: canFeedback, canRegenerate: canRegen
+                        id: "asst:\(part.id)", messageID: m.id, canonicalMessageID: canonical, markdown: stripped, streaming: false,
+                        reaction: reaction, canFeedback: canFeedback, canRegenerate: canRegen, canReply: allowReply
                     )))
                 }
                 for (ci, spec) in choices.enumerated() {
@@ -430,9 +436,10 @@ enum NativeChatModel {
                     )))
                 }
             } else {
+                let allowReply = m.canReply && !part.streaming && ChatReplyReference.hasReplyableExcerpt(part.text)
                 items.append(.assistantBubble(.init(
-                    id: "asst:\(part.id)", messageID: m.id, markdown: part.text, streaming: part.streaming,
-                    reaction: reaction, canFeedback: canFeedback, canRegenerate: canRegen
+                    id: "asst:\(part.id)", messageID: m.id, canonicalMessageID: canonical, markdown: part.text, streaming: part.streaming,
+                    reaction: reaction, canFeedback: canFeedback, canRegenerate: canRegen, canReply: allowReply
                 )))
             }
         }
@@ -486,7 +493,7 @@ enum NativeChatModel {
         for i in items.indices {
             switch items[i] {
             case .userTurn(let r):
-                if !r.attachments.isEmpty || runIsUser != true { flush(i); runStart = i; runIsUser = true }
+                if !r.attachments.isEmpty || r.replyTo != nil || runIsUser != true { flush(i); runStart = i; runIsUser = true }
                 if r.delivery == "failed" || r.showReceipt { flush(i + 1) }
             case .assistantBubble, .assistantAttachment:
                 if runIsUser != false { flush(i); runStart = i; runIsUser = false }

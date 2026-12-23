@@ -47,6 +47,8 @@ struct NativeChatSurface: UIViewRepresentable {
     let quickReply: (String) -> Void
     let messageFeedback: (String, String?) -> Void
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
+    var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
+    var onRequestComposerFocus: (() -> Void)? = nil
     let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
     let onJumpStateChange: ((ChatJumpButtonState) -> Void)?
@@ -115,6 +117,10 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     private var headerInset: CGFloat = 0, baseBottomInset: CGFloat = 0, keyboardBottomInset: CGFloat = 0
     private var loadOlderInFlight = false, didDismissKeyboardForCurrentDrag = false
     private var loadOlderDebounceTask: Task<Void, Never>?, loadOlderGuardTask: Task<Void, Never>?, readingPositionTask: Task<Void, Never>?
+    private var pendingHighlightItemID: String?
+    private var highlightFallbackTask: Task<Void, Never>?
+    private var pendingQuoteJumpID: String?
+    private var pendingQuoteJumpRemainingPages = 0
     private weak var activeSelectionTextView: SelectableChatTextView?
 
     func attach(to cv: NativeChatCollectionView) {
@@ -162,7 +168,8 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     }
 
     func detach() {
-        loadOlderDebounceTask?.cancel(); loadOlderGuardTask?.cancel(); readingPositionTask?.cancel()
+        loadOlderDebounceTask?.cancel(); loadOlderGuardTask?.cancel(); readingPositionTask?.cancel(); highlightFallbackTask?.cancel()
+        pendingHighlightItemID = nil; pendingQuoteJumpID = nil; pendingQuoteJumpRemainingPages = 0
         activeSelectionTextView?.deactivateInPlaceSelection(); activeSelectionTextView = nil
         surface?.onJumpStateChange?(.hidden)
         collectionView?.onLayoutChange = nil; collectionView?.delegate = nil; collectionView = nil
@@ -192,6 +199,8 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
         if sessionChanged {
             activeSelectionTextView?.deactivateInPlaceSelection(); activeSelectionTextView = nil
             entryPlaced = false; pinned = true; hasNewMessageBelow = false; lastFocusRequestID = nil; loadOlderInFlight = false
+            pendingHighlightItemID = nil; highlightFallbackTask?.cancel(); highlightFallbackTask = nil
+            pendingQuoteJumpID = nil; pendingQuoteJumpRemainingPages = 0
             uiState.reset()
         }
         if !surface.snapshot.loadingOlderMessages { loadOlderInFlight = false; loadOlderGuardTask?.cancel(); loadOlderGuardTask = nil }
@@ -217,6 +226,25 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
         } else if prepend == nil {
             if pinned && !isUserInteracting { scrollToBottom(animated: false) }
             else if appendedNewAssistant && !pinned { hasNewMessageBelow = true }
+        }
+        if let jumpID = pendingQuoteJumpID {
+            if findQuotedItemIndex(for: jumpID) != nil {
+                pendingQuoteJumpID = nil
+                pendingQuoteJumpRemainingPages = 0
+                scrollToQuotedMessage(id: jumpID, autoLoadOlder: false)
+            } else if prepend != nil,
+                      pendingQuoteJumpRemainingPages > 1,
+                      surface.snapshot.hasOlderMessages,
+                      !surface.snapshot.loadingOlderMessages,
+                      surface.snapshot.olderMessagesError == nil {
+                pendingQuoteJumpRemainingPages -= 1
+                loadOlder()
+            } else if !surface.snapshot.hasOlderMessages
+                        || surface.snapshot.olderMessagesError != nil
+                        || (prepend != nil && pendingQuoteJumpRemainingPages <= 1) {
+                pendingQuoteJumpID = nil
+                pendingQuoteJumpRemainingPages = 0
+            }
         }
         updateJumpButtonState()
         if appearance.active && entryPlaced && (snapshotChanged || requestChanged || becameActive) {
@@ -366,7 +394,11 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         entryPlaced = true
-        pendingJumpToBottom = false; activeSelectionTextView?.deactivateInPlaceSelection(); activeSelectionTextView = nil
+        pendingJumpToBottom = false
+        pendingHighlightItemID = nil
+        highlightFallbackTask?.cancel(); highlightFallbackTask = nil
+        pendingQuoteJumpID = nil; pendingQuoteJumpRemainingPages = 0
+        activeSelectionTextView?.deactivateInPlaceSelection(); activeSelectionTextView = nil
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -383,6 +415,9 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
         if pendingJumpToBottom { pendingJumpToBottom = false; scrollToBottom(animated: false); pinned = true; hasNewMessageBelow = false }
         else if (maxY(scrollView) - scrollView.contentOffset.y) <= 12 { pinned = true; hasNewMessageBelow = false }
+        if let targetID = pendingHighlightItemID {
+            flashHighlightIfVisible(itemID: targetID)
+        }
         updateJumpButtonState(); reportReadingPositionNow()
     }
 
@@ -485,6 +520,90 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     }
     func openSystemAction(id: UUID) { surface?.systemAction(id) }
     func setFeedback(messageID: String, reaction: String?) { surface?.messageFeedback(messageID, reaction) }
+    func stageReply(_ reference: ChatReplyReference, focusComposer: Bool = false) {
+        guard reference.isValid else { return }
+        surface?.onReplyToMessage?(reference, focusComposer)
+    }
+    func requestComposerFocus() {
+        surface?.onRequestComposerFocus?()
+    }
+    private func findQuotedItemIndex(for id: String) -> Int? {
+        let matchingBubbleIndex = orderedItems.firstIndex { item in
+            switch item {
+            case .assistantBubble(let r):
+                return ChatReplyReference.matchesMessageID(r.canonicalMessageID, target: id)
+                    || ChatReplyReference.matchesMessageID(r.messageID, target: id)
+            case .userTurn(let r):
+                return ChatReplyReference.matchesMessageID(r.canonicalMessageID, target: id)
+                    || ChatReplyReference.matchesMessageID(r.messageID, target: id)
+            default:
+                return false
+            }
+        }
+        return matchingBubbleIndex ?? orderedItems.firstIndex { item in
+            item.sourceMessageIDs.contains { ChatReplyReference.matchesMessageID($0, target: id) }
+        }
+    }
+
+    func scrollToQuotedMessage(id: String, autoLoadOlder: Bool = true) {
+        guard let cv = collectionView, cv.bounds.height > 0, !id.isEmpty else { return }
+        guard let targetIdx = findQuotedItemIndex(for: id) else {
+            if autoLoadOlder, let snap = lastSnapshot, snap.hasOlderMessages, snap.olderMessagesError == nil {
+                pendingQuoteJumpID = id
+                pendingQuoteJumpRemainingPages = 3
+                if !snap.loadingOlderMessages && !loadOlderInFlight {
+                    loadOlder()
+                }
+            }
+            return
+        }
+        pendingQuoteJumpID = nil
+        pendingQuoteJumpRemainingPages = 0
+        let targetItemID = orderedItems[targetIdx].id
+        let ip = IndexPath(item: targetIdx, section: 0)
+        let reduceMotion = lastAppearance?.reduceMotion ?? false
+        highlightFallbackTask?.cancel()
+        highlightFallbackTask = nil
+        cv.layoutIfNeeded()
+        if let cell = cv.cellForItem(at: ip) as? NativeBubbleCell,
+           let attrs = cv.layoutAttributesForItem(at: ip) {
+            let visibleTop = cv.contentOffset.y + cv.adjustedContentInset.top
+            let visibleBottom = cv.contentOffset.y + cv.bounds.height - cv.adjustedContentInset.bottom
+            if attrs.frame.minY >= visibleTop + 8 && attrs.frame.maxY <= visibleBottom - 8 {
+                pendingHighlightItemID = nil
+                cell.flashQuoteHighlight(reduceMotion: reduceMotion)
+                return
+            }
+        }
+        pinned = false
+        pendingJumpToBottom = false
+        pendingHighlightItemID = targetItemID
+        cv.scrollToItem(at: ip, at: .centeredVertically, animated: !reduceMotion)
+        updateJumpButtonState()
+        if reduceMotion {
+            cv.layoutIfNeeded()
+            flashHighlightIfVisible(itemID: targetItemID)
+        } else {
+            highlightFallbackTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(380)) } catch { return }
+                guard let self, self.pendingHighlightItemID == targetItemID else { return }
+                self.flashHighlightIfVisible(itemID: targetItemID)
+            }
+        }
+    }
+    private func flashHighlightIfVisible(itemID: String) {
+        guard let cv = collectionView,
+              let idx = orderedItems.firstIndex(where: { $0.id == itemID }) else {
+            pendingHighlightItemID = nil
+            return
+        }
+        pendingHighlightItemID = nil
+        highlightFallbackTask?.cancel()
+        highlightFallbackTask = nil
+        if let cell = cv.cellForItem(at: IndexPath(item: idx, section: 0)) as? NativeBubbleCell {
+            cell.flashQuoteHighlight(reduceMotion: lastAppearance?.reduceMotion ?? false)
+        }
+    }
     func submitChoiceDecision(_ req: ChatChoiceDecisionRequest) { surface?.choiceDecision(req) }
     func sendQuickReply(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)

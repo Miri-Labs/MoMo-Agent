@@ -107,13 +107,16 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
         (.thumbsDown, "不太对", "hand.thumbsdown"), (.spark, "有启发", "sparkles"), (.smile, "开心", "face.smiling")
     ]
     private let bgLayer = CAShapeLayer(), borderLayer = CAShapeLayer()
+    private let highlightOverlayLayer = CAShapeLayer()
     var isUser = false { didSet { applyColors() } }
     var spinePosition: NativeBubblePosition = .single { didSet { if oldValue != spinePosition { setNeedsLayout() } } }
-    var messageID = "", copyText = "", canFeedback = false, canRegenerate = false
+    var messageID = "", canonicalMessageID = "", copyText = "", canFeedback = false, canRegenerate = false, canReply = false
     var currentReaction: String?
     var codeTextAtPoint: ((CGPoint) -> String?)?
     var primaryTextView: (() -> SelectableChatTextView?)?
     weak var coordinator: NativeChatCoordinator?
+    private var pendingReplyFocus = false
+    private var highlightGeneration: UInt64 = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -121,6 +124,11 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
         layer.insertSublayer(bgLayer, at: 0)
         borderLayer.fillColor = UIColor.clear.cgColor; borderLayer.lineWidth = 0.5
         layer.addSublayer(borderLayer)
+        highlightOverlayLayer.fillColor = UIColor.systemBlue.withAlphaComponent(0.18).cgColor
+        highlightOverlayLayer.strokeColor = UIColor.systemBlue.withAlphaComponent(0.55).cgColor
+        highlightOverlayLayer.lineWidth = 1.5
+        highlightOverlayLayer.opacity = 0
+        layer.addSublayer(highlightOverlayLayer)
         addInteraction(UIContextMenuInteraction(delegate: self))
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in self.applyColors() }
     }
@@ -135,8 +143,62 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         applyColors()
-        bgLayer.frame = bounds; bgLayer.path = Self.musePath(in: bounds, isUser: isUser, position: spinePosition).cgPath
+        let path = Self.musePath(in: bounds, isUser: isUser, position: spinePosition).cgPath
+        bgLayer.frame = bounds; bgLayer.path = path
         borderLayer.frame = bounds; borderLayer.path = Self.musePath(in: bounds.insetBy(dx: 0.25, dy: 0.25), isUser: isUser, position: spinePosition).cgPath
+        highlightOverlayLayer.frame = bounds; highlightOverlayLayer.path = path
+    }
+
+    func resetHighlightState() {
+        highlightGeneration &+= 1
+        highlightOverlayLayer.removeAnimation(forKey: "quoteHighlight")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        highlightOverlayLayer.opacity = 0
+        CATransaction.commit()
+        layer.removeAllAnimations()
+        transform = .identity
+        pendingReplyFocus = false
+    }
+
+    func flashQuoteHighlight(reduceMotion: Bool) {
+        highlightGeneration &+= 1
+        let generation = highlightGeneration
+        highlightOverlayLayer.removeAllAnimations()
+        layer.removeAllAnimations()
+        transform = .identity
+        let tint = UIColor.systemBlue.resolvedColor(with: traitCollection)
+        highlightOverlayLayer.fillColor = tint.withAlphaComponent(isUser ? 0.26 : 0.16).cgColor
+        highlightOverlayLayer.strokeColor = tint.withAlphaComponent(0.6).cgColor
+        if reduceMotion {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            highlightOverlayLayer.opacity = 1
+            CATransaction.commit()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                guard let self, self.highlightGeneration == generation else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.highlightOverlayLayer.opacity = 0
+                CATransaction.commit()
+            }
+            return
+        }
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [0.0, 1.0, 1.0, 0.0]
+        fade.keyTimes = [0.0, 0.14, 0.55, 1.0]
+        fade.duration = 0.9
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        highlightOverlayLayer.opacity = 0
+        highlightOverlayLayer.add(fade, forKey: "quoteHighlight")
+        UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+            self.transform = CGAffineTransform(scaleX: 1.018, y: 1.018)
+        } completion: { [weak self] _ in
+            guard let self, self.highlightGeneration == generation else { return }
+            UIView.animate(withDuration: 0.24, delay: 0.06, usingSpringWithDamping: 0.72, initialSpringVelocity: 0.2, options: [.beginFromCurrentState]) {
+                self.transform = .identity
+            }
+        }
     }
 
     static func musePath(in rect: CGRect, isUser: Bool, position: NativeBubblePosition) -> UIBezierPath {
@@ -166,35 +228,54 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
         }
     }
 
+    func buildContextMenu(at loc: CGPoint) -> UIMenu? {
+        guard !copyText.isEmpty else { return nil }
+        let (text, code, mid, canonID, fb, cur, regen, allowReply, role) = (
+            copyText, codeTextAtPoint?(loc), messageID, canonicalMessageID,
+            canFeedback, currentReaction, canRegenerate, canReply,
+            isUser ? ChatReplyReference.Role.user : ChatReplyReference.Role.assistant
+        )
+        var items: [UIMenuElement] = []
+        if fb {
+            let acts = Self.reactions.map { r, title, sym in
+                let on = cur == r.rawValue
+                return UIAction(title: VL(title), image: UIImage(systemName: sym), state: on ? .on : .off) { [weak self] _ in
+                    self?.coordinator?.setFeedback(messageID: mid, reaction: on ? nil : r.rawValue)
+                }
+            }
+            items.append(UIMenu(title: "", options: [.displayInline, .displayAsPalette], children: acts))
+        }
+        if allowReply, !canonID.isEmpty {
+            items.append(UIAction(title: VL("回复"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [weak self] _ in
+                guard let self else { return }
+                let ref = ChatReplyReference(messageID: canonID, role: role, excerpt: text)
+                guard ref.isValid else { return }
+                self.pendingReplyFocus = true
+                self.coordinator?.stageReply(ref, focusComposer: false)
+            })
+        }
+        items.append(UIAction(title: VL("拷贝"), image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.string = text })
+        if let code, !code.isEmpty {
+            items.append(UIAction(title: VL("拷贝代码"), image: UIImage(systemName: "chevron.left.forwardslash.chevron.right")) { _ in UIPasteboard.general.string = code })
+        }
+        items.append(UIAction(title: VL("选择文本"), image: UIImage(systemName: "selection.pin.in.out")) { [weak self] _ in
+            guard let self, let tv = self.primaryTextView?() else { return }
+            tv.activateInPlaceSelection(around: self.convert(loc, to: tv))
+            self.coordinator?.didBeginTextSelection(in: tv)
+        })
+        if regen {
+            items.append(UIAction(title: VL("重新生成回复"), image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
+                self?.coordinator?.regenerate(messageID: mid)
+            })
+        }
+        return UIMenu(title: "", children: items)
+    }
+
     func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configurationForMenuAtLocation loc: CGPoint) -> UIContextMenuConfiguration? {
         guard !copyText.isEmpty else { return nil }
-        let (text, code, mid, fb, cur, regen) = (copyText, codeTextAtPoint?(loc), messageID, canFeedback, currentReaction, canRegenerate)
+        pendingReplyFocus = false
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            var items: [UIMenuElement] = []
-            if fb {
-                let acts = Self.reactions.map { r, title, sym in
-                    let on = cur == r.rawValue
-                    return UIAction(title: VL(title), image: UIImage(systemName: sym), state: on ? .on : .off) { [weak self] _ in
-                        self?.coordinator?.setFeedback(messageID: mid, reaction: on ? nil : r.rawValue)
-                    }
-                }
-                items.append(UIMenu(title: "", options: [.displayInline, .displayAsPalette], children: acts))
-            }
-            items.append(UIAction(title: VL("拷贝"), image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.string = text })
-            if let code, !code.isEmpty {
-                items.append(UIAction(title: VL("拷贝代码"), image: UIImage(systemName: "chevron.left.forwardslash.chevron.right")) { _ in UIPasteboard.general.string = code })
-            }
-            items.append(UIAction(title: VL("选择文本"), image: UIImage(systemName: "selection.pin.in.out")) { [weak self] _ in
-                guard let self, let tv = self.primaryTextView?() else { return }
-                tv.activateInPlaceSelection(around: self.convert(loc, to: tv))
-                self.coordinator?.didBeginTextSelection(in: tv)
-            })
-            if regen {
-                items.append(UIAction(title: VL("重新生成回复"), image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
-                    self?.coordinator?.regenerate(messageID: mid)
-                })
-            }
-            return UIMenu(title: "", children: items)
+            self?.buildContextMenu(at: loc)
         }
     }
 
@@ -204,6 +285,125 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
         params.visiblePath = path; params.shadowPath = path
         return UITargetedPreview(view: self, parameters: params)
     }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        willEndFor configuration: UIContextMenuConfiguration,
+        animator: (any UIContextMenuInteractionAnimating)?
+    ) {
+        guard pendingReplyFocus else { return }
+        pendingReplyFocus = false
+        if let animator {
+            animator.addCompletion { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.coordinator?.requestComposerFocus()
+                }
+            }
+        } else {
+            coordinator?.requestComposerFocus()
+        }
+    }
+}
+
+// MARK: - iMessage-style Tucked Reply Quote Pill
+
+@MainActor
+private final class ReplyQuoteBubbleButton: UIControl {
+    private let accentBar = UIView()
+    private let iconView = UIImageView()
+    private let senderLabel = UILabel()
+    private let excerptLabel = UILabel()
+    var onTap: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        layer.cornerRadius = 15
+        layer.cornerCurve = .continuous
+        layer.borderWidth = 0.5
+        clipsToBounds = true
+        isAccessibilityElement = true
+        accessibilityIdentifier = "assistant.replyQuote"
+        accessibilityTraits = .button
+        accessibilityHint = VL("点按跳转到原消息")
+        addTarget(self, action: #selector(handleTap), for: .touchUpInside)
+
+        accentBar.translatesAutoresizingMaskIntoConstraints = false
+        accentBar.layer.cornerRadius = 1.25
+        accentBar.isUserInteractionEnabled = false
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = UIImage(
+            systemName: "arrowshape.turn.up.left.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+        )
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        iconView.isUserInteractionEnabled = false
+
+        senderLabel.numberOfLines = 1
+        senderLabel.isUserInteractionEnabled = false
+
+        excerptLabel.numberOfLines = 2
+        excerptLabel.lineBreakMode = .byTruncatingTail
+        excerptLabel.isUserInteractionEnabled = false
+
+        let headerRow = UIStackView(arrangedSubviews: [iconView, senderLabel])
+        headerRow.axis = .horizontal
+        headerRow.alignment = .center
+        headerRow.spacing = 4
+        headerRow.isUserInteractionEnabled = false
+
+        let textStack = UIStackView(arrangedSubviews: [headerRow, excerptLabel])
+        textStack.axis = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.isUserInteractionEnabled = false
+
+        addSubview(accentBar)
+        addSubview(textStack)
+        NSLayoutConstraint.activate([
+            accentBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            accentBar.topAnchor.constraint(equalTo: topAnchor, constant: 9),
+            accentBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
+            accentBar.widthAnchor.constraint(equalToConstant: 2.5),
+
+            textStack.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 8),
+            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            textStack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            textStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+        ])
+
+        applyColors()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in self.applyColors() }
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override var isHighlighted: Bool {
+        didSet { alpha = isHighlighted ? 0.72 : 1.0 }
+    }
+
+    func applyColors() {
+        backgroundColor = NativeChatColors.assistantBubbleBg
+        layer.borderColor = NativeChatColors.assistantBubbleRing.resolvedColor(with: traitCollection).cgColor
+        accentBar.backgroundColor = NativeChatColors.muted.withAlphaComponent(0.45)
+        iconView.tintColor = NativeChatColors.muted
+        senderLabel.textColor = NativeChatColors.muted
+        excerptLabel.textColor = NativeChatColors.ink.withAlphaComponent(0.76)
+    }
+
+    func configure(_ reply: ChatReplyReference, scale: CGFloat) {
+        let sender = reply.senderDisplayName
+        senderLabel.font = .systemFont(ofSize: 11.5 * scale, weight: .semibold)
+        senderLabel.text = sender
+        excerptLabel.font = .systemFont(ofSize: 13 * scale, weight: .regular)
+        excerptLabel.text = reply.excerpt
+        accessibilityLabel = "\(VL("回复")) \(sender)：\(reply.excerpt)"
+        applyColors()
+    }
+
+    @objc private func handleTap() { onTap?() }
 }
 
 // MARK: - Unified Hot-Path Bubble Cell (User + Assistant, pure UIKit)
@@ -211,16 +411,21 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
 @MainActor
 final class NativeBubbleCell: UICollectionViewCell {
     static let reuseID = "NativeBubbleCell"
-    private let outer = UIStackView(), attachmentsRow = UIStackView(), bubble = MuseBubbleView(), contentStack = UIStackView()
+    private let outer = UIStackView(), replyQuoteButton = ReplyQuoteBubbleButton(), attachmentsRow = UIStackView(), bubble = MuseBubbleView(), contentStack = UIStackView()
     private let metaRow = UIStackView(), metaLabel = UILabel(), retryBtn = UIButton(type: .system), tapbackBtn = UIButton(type: .system)
     private var leadingC: NSLayoutConstraint!, trailingC: NSLayoutConstraint!, bottomC: NSLayoutConstraint!
     private var primaryText: SelectableChatTextView?, codeBlocks: [(view: UIView, code: String)] = []
-    private var retryUUID: UUID?, reactionMessageID: String?, lastReaction: String?
+    private var retryUUID: UUID?, reactionMessageID: String?, lastReaction: String?, replyTargetMessageID: String?
     private weak var coordinator: NativeChatCoordinator?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         outer.axis = .vertical; outer.spacing = 6; outer.translatesAutoresizingMaskIntoConstraints = false
+        replyQuoteButton.isHidden = true
+        replyQuoteButton.onTap = { [weak self] in
+            guard let self, let targetID = self.replyTargetMessageID else { return }
+            self.coordinator?.scrollToQuotedMessage(id: targetID)
+        }
         attachmentsRow.axis = .horizontal; attachmentsRow.spacing = 8; attachmentsRow.alignment = .center
         contentStack.axis = .vertical; contentStack.spacing = 8
         bubble.addPinned(contentStack, insets: UIEdgeInsets(top: 10.5, left: 16, bottom: 10.5, right: 16))
@@ -231,7 +436,8 @@ final class NativeBubbleCell: UICollectionViewCell {
         retryBtn.addTarget(self, action: #selector(didTapRetry), for: .touchUpInside)
         metaRow.axis = .horizontal; metaRow.spacing = 8; metaRow.alignment = .center
         [metaLabel, retryBtn].forEach(metaRow.addArrangedSubview)
-        [attachmentsRow, bubble, metaRow].forEach(outer.addArrangedSubview)
+        [replyQuoteButton, attachmentsRow, bubble, metaRow].forEach(outer.addArrangedSubview)
+        outer.setCustomSpacing(4, after: replyQuoteButton)
 
         tapbackBtn.layer.cornerRadius = 13; tapbackBtn.layer.borderWidth = 0.5; tapbackBtn.isHidden = true
         tapbackBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -243,6 +449,8 @@ final class NativeBubbleCell: UICollectionViewCell {
         bottomC = outer.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -16)
         NSLayoutConstraint.activate([
             outer.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2), bottomC,
+            replyQuoteButton.widthAnchor.constraint(lessThanOrEqualTo: contentView.widthAnchor, multiplier: 0.78),
+            replyQuoteButton.widthAnchor.constraint(lessThanOrEqualToConstant: 500),
             bubble.widthAnchor.constraint(lessThanOrEqualTo: contentView.widthAnchor, multiplier: 0.86),
             bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 620),
             tapbackBtn.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: 6),
@@ -253,7 +461,18 @@ final class NativeBubbleCell: UICollectionViewCell {
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
-    override func prepareForReuse() { super.prepareForReuse(); primaryText?.deactivateInPlaceSelection() }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        primaryText?.deactivateInPlaceSelection()
+        replyTargetMessageID = nil
+        bubble.canReply = false
+        bubble.canonicalMessageID = ""
+        bubble.resetHighlightState()
+    }
+
+    func flashQuoteHighlight(reduceMotion: Bool) {
+        bubble.flashQuoteHighlight(reduceMotion: reduceMotion)
+    }
 
     private func refreshDynamicBorders() {
         tapbackBtn.layer.borderColor = NativeChatColors.lineStrong.resolvedColor(with: traitCollection).cgColor
@@ -279,14 +498,24 @@ final class NativeBubbleCell: UICollectionViewCell {
         retryUUID = UUID(uuidString: row.turnID); reactionMessageID = nil; lastReaction = nil; tapbackBtn.isHidden = true
         bottomC.constant = row.continuesToNext ? -4 : -16
 
+        if let reply = row.replyTo, reply.isValid {
+            replyTargetMessageID = reply.messageID
+            replyQuoteButton.configure(reply, scale: scale)
+            replyQuoteButton.isHidden = false
+        } else {
+            replyTargetMessageID = nil
+            replyQuoteButton.isHidden = true
+        }
+
         attachmentsRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
         attachmentsRow.isHidden = row.attachments.isEmpty
         for item in row.attachments { attachmentsRow.addArrangedSubview(makeUserTile(item)) }
 
         bubble.isHidden = row.text.isEmpty
         if !row.text.isEmpty {
-            bubble.spinePosition = row.spinePosition; bubble.messageID = row.messageID; bubble.copyText = row.text
-            bubble.canFeedback = false; bubble.canRegenerate = false; bubble.currentReaction = nil; bubble.coordinator = coordinator
+            bubble.spinePosition = row.spinePosition; bubble.messageID = row.messageID; bubble.canonicalMessageID = row.canonicalMessageID; bubble.copyText = row.text
+            bubble.canFeedback = false; bubble.canRegenerate = false; bubble.canReply = row.canReply
+            bubble.currentReaction = nil; bubble.coordinator = coordinator
             setSingleRichText(NativeChatMarkdown.userAttributedText(row.text, scale: scale), coordinator: coordinator)
         }
         let failed = row.delivery == "failed"
@@ -302,12 +531,14 @@ final class NativeBubbleCell: UICollectionViewCell {
     func configureAssistant(_ row: NativeChatItem.AssistantBubbleRow, scale: CGFloat, coordinator: NativeChatCoordinator) {
         let prevReaction = reactionMessageID == row.messageID ? lastReaction : nil
         self.coordinator = coordinator; setAlignment(user: false)
-        retryUUID = nil
+        retryUUID = nil; replyTargetMessageID = nil; replyQuoteButton.isHidden = true
         if !attachmentsRow.arrangedSubviews.isEmpty { attachmentsRow.arrangedSubviews.forEach { $0.removeFromSuperview() } }
         attachmentsRow.isHidden = true; metaRow.isHidden = true; bubble.isHidden = false
         reactionMessageID = row.canFeedback ? row.messageID : nil; lastReaction = row.reaction
-        bubble.spinePosition = row.spinePosition; bubble.messageID = row.messageID; bubble.copyText = row.markdown
-        bubble.canFeedback = row.canFeedback; bubble.canRegenerate = row.canRegenerate; bubble.currentReaction = row.reaction; bubble.coordinator = coordinator
+        bubble.spinePosition = row.spinePosition; bubble.messageID = row.messageID; bubble.canonicalMessageID = row.canonicalMessageID; bubble.copyText = row.markdown
+        bubble.canFeedback = row.canFeedback; bubble.canRegenerate = row.canRegenerate
+        bubble.canReply = row.canReply
+        bubble.currentReaction = row.reaction; bubble.coordinator = coordinator
         bottomC.constant = row.reaction != nil ? -20 : (row.continuesToNext ? -4 : -16)
 
         let blocks = NativeChatMarkdown.blocks(for: row.markdown, streaming: row.streaming, scale: scale)

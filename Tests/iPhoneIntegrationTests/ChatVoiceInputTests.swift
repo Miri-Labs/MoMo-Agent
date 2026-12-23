@@ -2997,6 +2997,73 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertTrue(jumpButton.isHidden)
     }
 
+    func testLiquidGlassComposerMatchesFloatingTabBarWidth() async throws {
+        guard #available(iOS 26.0, *) else { return }
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        let tabVC = UITabBarController()
+        let dockVC = ChatKeyboardDockedViewController(
+            store: nil,
+            composerController: controller,
+            bridge: bridge,
+            content: Color(uiColor: .systemBackground).frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        dockVC.tabBarItem = UITabBarItem(title: "聊天", image: UIImage(systemName: "bubble.left.and.bubble.right"), tag: 0)
+        let vc2 = UIViewController()
+        vc2.tabBarItem = UITabBarItem(title: "今日", image: UIImage(systemName: "sun.horizon"), tag: 1)
+        let vc3 = UIViewController()
+        vc3.tabBarItem = UITabBarItem(title: "转录", image: UIImage(systemName: "doc.text"), tag: 2)
+        let vc4 = UIViewController()
+        vc4.tabBarItem = UITabBarItem(title: "记忆", image: UIImage(systemName: "book.closed"), tag: 3)
+        tabVC.viewControllers = [dockVC, vc2, vc3, vc4]
+
+        window.rootViewController = tabVC
+        window.makeKeyAndVisible()
+        tabVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        tabVC.view.layoutIfNeeded()
+
+        let barFrame = dockVC.composerBar.convert(dockVC.composerBar.bounds, to: window)
+        let tabBar = tabVC.tabBar
+        var matchedPlatter: CGRect?
+        let windowWidth = window.bounds.width
+        for subview in tabBar.subviews where !subview.isHidden && subview.alpha > 0.01 {
+            let rect = subview.convert(subview.bounds, to: window)
+            if rect.width >= windowWidth * 0.55 && rect.width < windowWidth - 2 && rect.height >= 40 {
+                matchedPlatter = rect
+                break
+            }
+        }
+        let platterFrame = try XCTUnwrap(matchedPlatter, "Expected floating Liquid Glass UITabBar platter subview")
+
+        XCTAssertEqual(barFrame.minX, platterFrame.minX, accuracy: 0.5, "Composer leading edge must align with floating UITabBar capsule")
+        XCTAssertEqual(barFrame.maxX, platterFrame.maxX, accuracy: 0.5, "Composer trailing edge must align with floating UITabBar capsule")
+        XCTAssertEqual(barFrame.width, platterFrame.width, accuracy: 0.5, "Composer width must match floating UITabBar capsule width")
+
+        // Also verify dynamic tracking when the floating platter uses a different inset (e.g. wider Pro Max / Air geometry).
+        let customInset: CGFloat = 26
+        for subview in tabBar.subviews where !subview.isHidden && subview.alpha > 0.01 {
+            let rect = subview.convert(subview.bounds, to: window)
+            if rect.width >= windowWidth * 0.55 && rect.width < windowWidth - 2 && rect.height >= 40 {
+                subview.frame = CGRect(
+                    x: customInset,
+                    y: subview.frame.minY,
+                    width: tabBar.bounds.width - customInset * 2,
+                    height: subview.frame.height
+                )
+                break
+            }
+        }
+        dockVC.view.setNeedsLayout()
+        dockVC.view.layoutIfNeeded()
+        let updatedBarFrame = dockVC.composerBar.convert(dockVC.composerBar.bounds, to: window)
+        XCTAssertEqual(updatedBarFrame.minX, customInset, accuracy: 0.5, "Composer leading edge must dynamically track live floating UITabBar platter inset")
+        XCTAssertEqual(updatedBarFrame.maxX, windowWidth - customInset, accuracy: 0.5, "Composer trailing edge must dynamically track live floating UITabBar platter inset")
+    }
+
     func testLiquidGlassFullChatScrollThroughAndJumpButtonGeometry() async throws {
         var sampleMessages: [[String: Any]] = []
         let now = Date().timeIntervalSince1970

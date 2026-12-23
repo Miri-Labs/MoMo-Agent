@@ -85,11 +85,28 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
         let role: String
         let state: String
         let blocks: [Block]
+        var canonicalMessageID: String? = nil
+        var replyTo: ChatReplyReference? = nil
         var sentAtMs: Double? = nil
         var delivery: String? = nil
         var deliveryError: String? = nil
         var deliveryAction: String? = nil
         var reaction: String? = nil
+
+        var resolvedCanonicalMessageID: String {
+            ChatReplyReference.canonicalMessageID(canonicalMessageID ?? id)
+        }
+
+        /// Single source of truth across iOS UIKit and macOS WebKit for whether a message
+        /// can be quote-replied (settled user/assistant message with non-empty visible excerpt).
+        var canReply: Bool {
+            guard role == "assistant" || role == "user" else { return false }
+            guard state != "streaming", delivery != "failed" else { return false }
+            let cid = resolvedCanonicalMessageID
+            guard !cid.isEmpty, !cid.hasSuffix(":streaming") else { return false }
+            let prose = blocks.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")
+            return ChatReplyReference.hasReplyableExcerpt(prose)
+        }
     }
     let sessionID: String
     let locale: String
@@ -286,7 +303,10 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                     blocks.append(.init(id: turn + ":input", type: "text", text: task.input))
                 }
                 rows.append((task.createdAt, Message(id: turn + ":user", turnID: turn, role: "user", state: "complete",
-                blocks: blocks, sentAtMs: taskCreatedAtMs,
+                blocks: blocks,
+                canonicalMessageID: "user-" + task.id.uuidString.lowercased(),
+                replyTo: task.replyTo,
+                sentAtMs: taskCreatedAtMs,
                 delivery: task.deliveryFailed ? "failed" : receipt(runID: task.run?.runID, operationID: task.id), deliveryError: task.lastError, deliveryAction: deliveryAction)))
             }
             for (index, text) in (task.reply?.messages ?? []).enumerated() {
@@ -338,6 +358,8 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             if let opID = row.operationID, let localTask = tasksByID[opID] {
                 receiptHasher.combine(localTask.createdAt)
                 receiptHasher.combine(localTask.attachments?.count ?? 0)
+                receiptHasher.combine(localTask.replyTo?.messageID)
+                receiptHasher.combine(localTask.replyTo?.excerpt)
             }
         }
         let cacheKey = CommittedHistoryCache.Key(
@@ -381,8 +403,17 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 }
                 let effectiveSentAtMs = rowSentAtMs ?? Self.epochMilliseconds(seconds: row.createdAt) ?? lastEffectiveSentAtMs
                 if let effectiveSentAtMs { lastEffectiveSentAtMs = effectiveSentAtMs }
+                let resolvedReplyTo: ChatReplyReference? = row.role == "user"
+                    ? (row.replyTo ?? row.operationID.flatMap { opID in
+                        guard let task = tasksByID[opID], row.content == task.input else { return nil }
+                        return task.replyTo
+                    })
+                    : nil
                 committed.append(Message(id: outgoing.map { $0 + ":user" } ?? row.id, turnID: outgoing ?? (row.role == "system" ? row.id : row.runID ?? row.id),
-                    role: row.role, state: "complete", blocks: blocks, sentAtMs: rowSentAtMs,
+                    role: row.role, state: "complete", blocks: blocks,
+                    canonicalMessageID: row.id,
+                    replyTo: resolvedReplyTo,
+                    sentAtMs: rowSentAtMs,
                     delivery: row.role == "user" ? receipt(runID: row.runID, operationID: row.operationID,
                         messageState: row.deliveryState, serverConfirmed: true) : nil))
                 rowAnchors.append(.init(
@@ -529,6 +560,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                             input: tool.input, output: tool.output, state: tool.state.rawValue))
                     }
                 },
+                canonicalMessageID: message.id,
                 sentAtMs: Self.epochMilliseconds(message.sentAt))
         }
     }
@@ -639,5 +671,19 @@ private enum AttachmentPreviewDataURLCache {
         let swapped = (5...8).contains(orientation)
         let ratio = swapped ? (h / w) : (w / h)
         return ratio.isFinite && ratio > 0 ? (ratio * 1000).rounded() / 1000 : nil
+    }
+}
+
+extension ChatReplyReference {
+    var senderDisplayName: String {
+        role == .user
+            ? String(localized: "你", bundle: AppLanguage.resourceBundle)
+            : "MoMo"
+    }
+
+    var composerBannerTitle: String {
+        role == .user
+            ? String(localized: "回复自己", bundle: AppLanguage.resourceBundle)
+            : String(localized: "回复 MoMo", bundle: AppLanguage.resourceBundle)
     }
 }

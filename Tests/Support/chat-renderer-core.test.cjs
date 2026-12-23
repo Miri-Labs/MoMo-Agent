@@ -414,9 +414,18 @@ test('dual-form momo-choices supports binary decision cards, stable cardKey, and
   assert.ok(chatJS.includes("scrollIntoView({ block: 'center', behavior })"), 'focusing decline input must smoothly scroll into center view');
   assert.ok(chatJS.includes('blurDeclineReasonInput('), 'outside tap/click must blur focused decline reason input');
 
-  // v9 MoMo Pebble Paper & Ink iMessage Tapback Redesign + Mac Bug #1/#3 contracts:
+  // v9 MoMo Pebble Paper & Ink iMessage Tapback Redesign + real iMessage Quote-Reply contracts:
   assert.ok(!chatJS.includes('feedbackThumbUp'), 'v9: legacy bottom AI-toolbar thumbs-up button must be removed');
-  assert.ok(!chatJS.includes('data-reply') && !chatJS.includes("t('回复')"), 'v9: floating action card must not render a fake reply button');
+  assert.ok(chatJS.includes("action.dataset.action === 'popoverReply'") && chatJS.includes("post('replyToMessage'"), 'quote-reply: popoverReply must wire to real replyToMessage bridge');
+  assert.ok(chatJS.includes("action.dataset.action === 'jumpToReply'") && chatJS.includes('jumpToQuotedMessage('), 'quote-reply: clicking quoted chip must jump & highlight target message');
+  assert.ok(chatCSS.includes('.reply-quote') && chatCSS.includes('.quote-highlight'), 'quote-reply: chat.css must style quoted chips and jump highlight pulse');
+  const quotedTurns = core.turns([
+    { id: 'assistant-orig', canonicalMessageID: 'assistant-orig', turnID: 'r1', role: 'assistant', state: 'complete', blocks: [{ id: 'b1', type: 'text', text: '周三下午三点见' }] },
+    { id: 'OP-1:user', canonicalMessageID: 'user-op-1', turnID: 'OP-1', role: 'user', state: 'complete', replyTo: { message_id: 'assistant-orig', role: 'assistant', excerpt: '周三下午三点见' }, blocks: [{ id: 'b2', type: 'text', text: '改成周四吧' }] }
+  ]);
+  assert.equal(quotedTurns[1].canonicalMessageID, 'user-op-1');
+  assert.deepEqual(quotedTurns[1].replyTo, { message_id: 'assistant-orig', role: 'assistant', excerpt: '周三下午三点见' });
+  assert.ok(quotedTurns[1].messageIDs.includes('user-op-1'), 'quote-reply: canonicalMessageID must be indexed in sourceIds for jump targeting');
   for (const rid of ['thumbs_up', 'heart', 'thumbs_down', 'spark', 'smile']) {
     assert.ok(chatJS.includes(`'${rid}'`) || chatJS.includes(`${rid}:`), `v9: reaction ${rid} must be registered in chat.js`);
     assert.ok(chatCSS.includes(`[data-rid="${rid}"]`), `v9: reaction ${rid} duotone tint must be styled in chat.css`);
