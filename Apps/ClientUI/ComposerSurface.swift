@@ -672,13 +672,19 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     let composerBar: NativeChatComposerBarView
     private var contentBottomConstraint: NSLayoutConstraint?
     private var composerBottomConstraint: NSLayoutConstraint?
+    private var composerLeadingConstraint: NSLayoutConstraint?
+    private var composerTrailingConstraint: NSLayoutConstraint?
+    private weak var cachedTabBar: UITabBar?
     private var restingComposerHeight: CGFloat = 52
     private var keyboardOverlapFromBottom: CGFloat = 0
     private var lastReportedBottomInset: CGFloat = 0
     private var bottomInsetTask: Task<Void, Never>?
     private var isViewVisible = false
     private let composerVerticalMargin: CGFloat = 8
-    private let composerHorizontalMargin: CGFloat = 16
+    private static var defaultComposerHorizontalMargin: CGFloat {
+        if #available(iOS 26.0, *) { return 21 }
+        return 16
+    }
     nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
 
     init(
@@ -766,6 +772,18 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         )
         composerBottomConstraint = bottomConstraint
 
+        let initialHorizontalMargin = Self.defaultComposerHorizontalMargin
+        let leadingConstraint = composerBar.leadingAnchor.constraint(
+            equalTo: glassChromeContainer.contentView.leadingAnchor,
+            constant: initialHorizontalMargin
+        )
+        let trailingConstraint = composerBar.trailingAnchor.constraint(
+            equalTo: glassChromeContainer.contentView.trailingAnchor,
+            constant: -initialHorizontalMargin
+        )
+        composerLeadingConstraint = leadingConstraint
+        composerTrailingConstraint = trailingConstraint
+
         // Keep `contentHost.view` full-bleed and decoupled from `composerBar.topAnchor` so:
         // 1) Scrolling chat messages refract naturally beneath the floating iOS 26 Liquid Glass
         //    composer pill and jump-to-bottom button;
@@ -782,8 +800,8 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
             glassChromeContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             glassChromeContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            composerBar.leadingAnchor.constraint(equalTo: glassChromeContainer.contentView.leadingAnchor, constant: composerHorizontalMargin),
-            composerBar.trailingAnchor.constraint(equalTo: glassChromeContainer.contentView.trailingAnchor, constant: -composerHorizontalMargin),
+            leadingConstraint,
+            trailingConstraint,
             bottomConstraint,
 
             jumpToBottomButton.centerXAnchor.constraint(equalTo: glassChromeContainer.contentView.centerXAnchor),
@@ -816,6 +834,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        syncComposerHorizontalAlignmentToTabBar()
         let composerHeight = composerBar.bounds.height
         guard composerHeight > 1 else { return }
         if !isComposerOwningKeyboard() && keyboardOverlapFromBottom <= 0.5 {
@@ -823,6 +842,104 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
         } else if keyboardOverlapFromBottom >= 120 {
             scheduleBottomInsetSync(immediateHide: false)
         }
+    }
+
+    /// Aligns the floating Liquid Glass composer capsule horizontally with the iOS 26+ floating
+    /// `UITabBar` capsule directly underneath it across all iPhone screen widths. Never mutates
+    /// horizontal constraints while the keyboard or composer focus is active to avoid IME reflow.
+    private func syncComposerHorizontalAlignmentToTabBar() {
+        guard #available(iOS 26.0, *),
+              !isComposerOwningKeyboard(),
+              keyboardOverlapFromBottom <= 0.5,
+              let composerLeadingConstraint,
+              let composerTrailingConstraint else {
+            return
+        }
+        let container = glassChromeContainer.contentView
+        guard container.bounds.width > 100,
+              let targetInsets = resolvedFloatingTabBarHorizontalInsets(in: container) else {
+            return
+        }
+        let leadingDelta = abs(composerLeadingConstraint.constant - targetInsets.leading)
+        let trailingDelta = abs(composerTrailingConstraint.constant - (-targetInsets.trailing))
+        if leadingDelta > 0.5 || trailingDelta > 0.5 {
+            composerLeadingConstraint.constant = targetInsets.leading
+            composerTrailingConstraint.constant = -targetInsets.trailing
+        }
+    }
+
+    private func resolvedFloatingTabBarHorizontalInsets(in container: UIView) -> (leading: CGFloat, trailing: CGFloat)? {
+        guard let tabBar = resolveVisibleTabBar() else { return nil }
+        let containerWidth = container.bounds.width
+        let containerHeight = container.bounds.height
+        let tabBarFrame = tabBar.convert(tabBar.bounds, to: container)
+        guard tabBarFrame.width > 100,
+              tabBarFrame.height > 20,
+              tabBarFrame.minY >= containerHeight - 160,
+              tabBarFrame.maxY <= containerHeight + 8 else {
+            return nil
+        }
+
+        // On iOS 26+, `UITabBar` spans full width while its floating glass platter subview is
+        // symmetrically inset. Measure that subview geometrically without private class names.
+        var platterFrame: CGRect?
+        for subview in tabBar.subviews {
+            guard !subview.isHidden, subview.alpha > 0.01 else { continue }
+            let frame = subview.convert(subview.bounds, to: container)
+            guard frame.width >= containerWidth * 0.55,
+                  frame.width < containerWidth - 2,
+                  frame.height >= 40,
+                  frame.minX >= 1,
+                  frame.maxX <= containerWidth - 1,
+                  abs(frame.midX - containerWidth * 0.5) <= 4 else {
+                continue
+            }
+            if platterFrame == nil || frame.width > platterFrame!.width {
+                platterFrame = frame
+            }
+        }
+
+        if platterFrame == nil,
+           tabBarFrame.width >= containerWidth * 0.55,
+           tabBarFrame.width < containerWidth - 2,
+           tabBarFrame.minX >= 1,
+           tabBarFrame.maxX <= containerWidth - 1,
+           abs(tabBarFrame.midX - containerWidth * 0.5) <= 4 {
+            platterFrame = tabBarFrame
+        }
+
+        guard let platter = platterFrame else { return nil }
+        let maxReasonableInset = max(48, containerWidth * 0.25)
+        let leading = min(maxReasonableInset, max(12, platter.minX))
+        let trailing = min(maxReasonableInset, max(12, containerWidth - platter.maxX))
+        return (leading, trailing)
+    }
+
+    private func resolveVisibleTabBar() -> UITabBar? {
+        if let direct = tabBarController?.tabBar, direct.window != nil, !direct.isHidden, direct.alpha > 0.01 {
+            cachedTabBar = direct
+            return direct
+        }
+        guard let window = view.window else { return nil }
+        if let cached = cachedTabBar, cached.window === window, !cached.isHidden, cached.alpha > 0.01 {
+            return cached
+        }
+        let rootView = window.rootViewController?.view ?? window
+        let found = Self.findVisibleTabBar(in: rootView)
+        cachedTabBar = found
+        return found
+    }
+
+    private static func findVisibleTabBar(in root: UIView) -> UITabBar? {
+        if let tabBar = root as? UITabBar, !tabBar.isHidden, tabBar.alpha > 0.01 {
+            return tabBar
+        }
+        for subview in root.subviews {
+            if let found = findVisibleTabBar(in: subview) {
+                return found
+            }
+        }
+        return nil
     }
 
     private func syncRestingContentBottomClearance(composerHeight: CGFloat) {
@@ -846,6 +963,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isViewVisible = true
+        syncComposerHorizontalAlignmentToTabBar()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -862,6 +980,7 @@ final class ChatKeyboardDockedViewController<Content: View>: UIViewController {
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
+        syncComposerHorizontalAlignmentToTabBar()
         applyKeyboardBottomOffset(animated: false)
     }
 
