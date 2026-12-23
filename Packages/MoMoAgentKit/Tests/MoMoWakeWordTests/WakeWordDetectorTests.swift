@@ -57,6 +57,15 @@ struct WakeWordDetectorTests {
         #expect(throws: WakeWordError.unsupportedPackage("audio format")) { try makeSpec(hop: 640) }
     }
 
+    @Test func onlyTheAndRuleIsAcceptedAndAMissingRuleMeansAnd() throws {
+        let and = try makeSpec(thresholds: #"{"rule": "and", "stage1": 0.5, "stage2": 0.5, "refractory_s": 2}"#)
+        #expect(try and == makeSpec())
+        // The fused rule has no stage1 or stage2 threshold; the log must still name the rule.
+        #expect(throws: WakeWordError.unsupportedPackage("rule sum")) {
+            try makeSpec(thresholds: #"{"rule": "sum", "stage1_floor": 0.05, "threshold": 0.9, "refractory_s": 2}"#)
+        }
+    }
+
     /// Runs a real model package against its reference scores. Models are never in the repository:
     /// `MOMO_WAKEWORD_PACKAGE=/path/to/package swift test --filter matchesReferenceVectors`
     @Test(.enabled(if: ReferencePackage.isAvailable))
@@ -68,6 +77,12 @@ struct WakeWordDetectorTests {
         for clip in package.clips {
             let audio = try package.audio(clip)
             var detector = try WakeWordDetector(directory: package.url)
+            var silence = 0.0
+            if let steps = clip.prefillSteps {
+                #expect(steps == 26, "\(clip.file)")
+                detector.restartFromSilence()
+                silence = 2.08
+            }
             var got: [WakeWordScore] = []
             busy += try ContinuousClock().measure {
                 for start in stride(from: 0, to: audio.count - 319, by: 320) {
@@ -75,7 +90,7 @@ struct WakeWordDetectorTests {
                 }
             }
             seconds += Double(audio.count) / 16_000
-            #expect(got.count == clip.steps.count && zip(got, clip.steps).allSatisfy { abs($0.time - $1.t) < 0.001 }, "\(clip.file)")
+            #expect(got.count == clip.steps.count && zip(got, clip.steps).allSatisfy { abs($0.time - silence - $1.t) < 0.001 }, "\(clip.file)")
             #expect(got.map(\.wake) == clip.steps.map(\.wake), "\(clip.file)")
             // The reference gives stage 2 on every step; the detector only runs it above the first threshold.
             #expect(got.map { $0.stage2 != nil } == clip.steps.map { $0.s1 >= threshold }, "\(clip.file)")
@@ -183,7 +198,13 @@ struct WakeWordDetectorTests {
 
 /// A model package with the training side's `vectors/vectors.json` and its 16-bit WAV files.
 private struct ReferencePackage {
-    struct Clip: Decodable { let file: String; let steps: [Step] }
+    struct Clip: Decodable {
+        let file: String
+        let steps: [Step]
+        /// Steps of zeros the reference was fed before the audio; its times do not count them.
+        let prefillSteps: Int?
+        enum CodingKeys: String, CodingKey { case file, steps, prefillSteps = "prefill_steps" }
+    }
     struct Step: Decodable { let t: Double; let s1: Float; let s2: Float; let wake: Bool }
     private struct Vectors: Decodable { let vectors: [Clip] }
 

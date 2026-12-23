@@ -11,7 +11,17 @@ public struct WakeWordSpec: Decodable, Sendable, Equatable {
         public let stage1: Float
         public let stage2: Float
         public let refractorySeconds: Double
-        enum CodingKeys: String, CodingKey { case stage1, stage2, refractorySeconds = "refractory_s" }
+        enum CodingKeys: String, CodingKey { case rule, stage1, stage2, refractorySeconds = "refractory_s" }
+
+        /// Only the "and" rule is implemented; another rule has other thresholds, so it is checked first.
+        public init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            let rule = try values.decodeIfPresent(String.self, forKey: .rule) ?? "and"
+            guard rule == "and" else { throw WakeWordError.unsupportedPackage("rule \(rule)") }
+            stage1 = try values.decode(Float.self, forKey: .stage1)
+            stage2 = try values.decode(Float.self, forKey: .stage2)
+            refractorySeconds = try values.decode(Double.self, forKey: .refractorySeconds)
+        }
     }
     struct Stage1: Decodable, Sendable, Equatable {
         let frameSamples: Int
