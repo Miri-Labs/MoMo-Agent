@@ -483,6 +483,9 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
     )
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
     db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_acoustic ON audio_chunks(source_id) WHERE acoustic_tags IS NOT NULL"
+    )
+    db.execute(
         """
         CREATE TABLE IF NOT EXISTS transcription_windows (
             window_id TEXT PRIMARY KEY,
@@ -2194,7 +2197,8 @@ class AudioPipeline:
             return _mark_window_failure(str(exc), retryable=False)
 
         elapsed = time.perf_counter() - t0
-        segments = resp.get("segments") or []
+        from timeline_events import clean_ingested_segments
+        segments = clean_ingested_segments(resp.get("segments") or [])
         speaker_embeddings = resp.get("speaker_embeddings") or []
 
         # Map each concatenated window offset back to exact wall-clock timestamps & owning chunk_id

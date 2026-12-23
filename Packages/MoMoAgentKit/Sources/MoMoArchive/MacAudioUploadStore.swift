@@ -124,6 +124,39 @@ public struct MacRestoredPlaceholderSession: Sendable, Equatable {
     }
 }
 
+public struct MacEventWindowInput: Sendable, Equatable {
+    public let startAt: Date
+    public let endAt: Date
+    public let firstSpanID: UUID
+    public let lastSpanID: UUID
+    public let timezoneOffset: Int
+    public let scene: String?
+    public let chapters: [TimelineChapter]
+
+    public init(
+        startAt: Date,
+        endAt: Date,
+        firstSpanID: UUID,
+        lastSpanID: UUID,
+        timezoneOffset: Int,
+        scene: String? = nil,
+        chapters: [TimelineChapter] = []
+    ) {
+        self.startAt = startAt
+        self.endAt = endAt
+        self.firstSpanID = firstSpanID
+        self.lastSpanID = lastSpanID
+        self.timezoneOffset = timezoneOffset
+        self.scene = scene
+        self.chapters = chapters
+    }
+}
+
+private struct StoredMacEventChapter: Codable {
+    let at: Double
+    let title: String
+}
+
 extension ArchiveStore {
     /// Returns locally stored audio chunks that need to be uploaded to Mac:
     /// - All chunks that have not yet been transcribed (`j.state IS NULL OR j.state != 'complete'`)
@@ -361,7 +394,125 @@ extension ArchiveStore {
         try database.transaction {
             try database.execute("DELETE FROM mac_synced_source_revisions")
             try database.execute("DELETE FROM mac_transcript_download_pages")
+            try database.execute("DELETE FROM mac_synced_event_hashes")
         }
+    }
+
+    public func macSyncedEventHashes() throws -> [String: String] {
+        let rows = try database.rows("SELECT source_id, events_hash FROM mac_synced_event_hashes")
+        var result: [String: String] = [:]
+        result.reserveCapacity(rows.count)
+        for row in rows {
+            if let sid = row.string(0), let hash = row.string(1) {
+                result[sid] = hash
+            }
+        }
+        return result
+    }
+
+    public func setMacSyncedEventHash(sourceID: String, eventsHash: String) throws {
+        try database.execute("""
+            INSERT INTO mac_synced_event_hashes(source_id, events_hash, updated_at)
+            VALUES(?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET events_hash=excluded.events_hash, updated_at=excluded.updated_at
+            """, [.text(sourceID), .text(eventsHash), .double(Date().timeIntervalSince1970)])
+    }
+
+    /// Persists one canonical event-window list per session (ignoring `earlyHour` skew between Mac and iPhone,
+    /// because iPhone applies its own local `earlyHour` reading-boundary fold independently in `Timeline.swift`).
+    /// When `eventsHashSourceID` and `eventsHash` are provided, records `mac_synced_event_hashes` atomically in
+    /// the same SQLite transaction. Returns `true` if the session existed and was updated.
+    @discardableResult
+    public func replaceMacEventWindows(
+        sessionID: UUID,
+        earlyHour: Int = 0,
+        windows: [MacEventWindowInput],
+        eventsHashSourceID: String? = nil,
+        eventsHash: String? = nil
+    ) throws -> Bool {
+        let now = Date().timeIntervalSince1970
+        let sidText = sessionID.uuidString
+        let encoder = JSONEncoder()
+        var persisted = false
+        try database.transaction {
+            let exists = try database.rows("SELECT 1 FROM sessions WHERE id = ? AND deleted = 0", [.text(sidText)]).first != nil
+            guard exists else { return }
+            try database.execute(
+                "DELETE FROM mac_event_windows WHERE session_id = ?",
+                [.text(sidText)]
+            )
+            for win in windows {
+                let chaptersJSON: SQLValue
+                if !win.chapters.isEmpty,
+                   let data = try? encoder.encode(win.chapters.map { StoredMacEventChapter(at: $0.at.timeIntervalSince1970, title: $0.title) }),
+                   let text = String(data: data, encoding: .utf8) {
+                    chaptersJSON = .text(text)
+                } else {
+                    chaptersJSON = .null
+                }
+                try database.execute("""
+                    INSERT OR REPLACE INTO mac_event_windows(
+                        session_id, early_hour, start_at, end_at, first_span_id, last_span_id,
+                        timezone_offset, scene, chapters_json, updated_at
+                    ) VALUES(?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, [
+                    .text(sidText),
+                    .double(win.startAt.timeIntervalSince1970),
+                    .double(win.endAt.timeIntervalSince1970),
+                    .text(win.firstSpanID.uuidString),
+                    .text(win.lastSpanID.uuidString),
+                    .integer(Int64(win.timezoneOffset)),
+                    win.scene.map(SQLValue.text) ?? .null,
+                    chaptersJSON,
+                    .double(now)
+                ])
+            }
+            if let sourceID = eventsHashSourceID, let hash = eventsHash, !hash.isEmpty {
+                try database.execute("""
+                    INSERT INTO mac_synced_event_hashes(source_id, events_hash, updated_at)
+                    VALUES(?, ?, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET events_hash=excluded.events_hash, updated_at=excluded.updated_at
+                    """, [.text(sourceID), .text(hash), .double(now)])
+            }
+            persisted = true
+        }
+        return persisted
+    }
+
+    public func macEventWindows(sessionID: UUID, earlyHour: Int = 0) throws -> [MacEventWindowInput] {
+        _ = earlyHour
+        let rows = try database.rows("""
+            SELECT start_at, end_at, first_span_id, last_span_id, timezone_offset, scene, chapters_json
+            FROM mac_event_windows
+            WHERE session_id = ?
+            ORDER BY start_at ASC
+            """, [.text(sessionID.uuidString)])
+        guard !rows.isEmpty else { return [] }
+        let decoder = JSONDecoder()
+        var out: [MacEventWindowInput] = []
+        out.reserveCapacity(rows.count)
+        for row in rows {
+            guard let startAt = row.double(0),
+                  let endAt = row.double(1),
+                  let firstSpanID = try? row.requireUUID(2),
+                  let lastSpanID = try? row.requireUUID(3),
+                  let tzOffset = row.integer(4) else { continue }
+            var chapters: [TimelineChapter] = []
+            if let rawJSON = row.string(6), let data = rawJSON.data(using: .utf8),
+               let decoded = try? decoder.decode([StoredMacEventChapter].self, from: data) {
+                chapters = decoded.map { TimelineChapter(at: Date(timeIntervalSince1970: $0.at), title: $0.title) }
+            }
+            out.append(MacEventWindowInput(
+                startAt: Date(timeIntervalSince1970: startAt),
+                endAt: Date(timeIntervalSince1970: endAt),
+                firstSpanID: firstSpanID,
+                lastSpanID: lastSpanID,
+                timezoneOffset: Int(tzOffset),
+                scene: row.string(5),
+                chapters: chapters
+            ))
+        }
+        return out
     }
 
     /// Returns uploaded chunk IDs whose local `transcription_jobs` row is still pending so iPhone

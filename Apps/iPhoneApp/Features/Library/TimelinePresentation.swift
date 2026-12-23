@@ -146,8 +146,15 @@ enum TimelineDate {
     }
 }
 
+enum HistoricalBackfillDisplay: Equatable {
+    case flat
+    case collapsed
+    case expanded
+}
+
 enum TimelineSpineEntry: Identifiable {
     case window(TimelineWindow)
+    case backfillGroup(id: String, timeLabel: String, count: Int, totalDuration: TimeInterval, timestamp: Date)
     case sunset(timeLabel: String, timestamp: Date)
     case workout(id: String, timeLabel: String, timestamp: Date, symbolName: String, title: String, durationMinutes: Int)
     case exercise(minutes: Int, workoutCount: Int)
@@ -155,6 +162,7 @@ enum TimelineSpineEntry: Identifiable {
     var id: String {
         switch self {
         case .window(let w): return "window:\(w.id.key)"
+        case .backfillGroup(let id, _, _, _, _): return id
         case .sunset(_, let date): return "sunset:\(Int(date.timeIntervalSince1970))"
         case .workout(let id, _, _, _, _, _): return id
         case .exercise(let minutes, _): return "exercise:\(minutes)"
@@ -220,9 +228,17 @@ enum TimelinePresentation {
     /// (positioned at their real wall-clock timestamps; sunset is only shown once `sunset <= now`).
     /// Falls back to an all-day exercise row at the bottom only when the day has Exercise ring
     /// minutes without explicit HKWorkout entries.
+    static func isHistoricalPendingBackfill(_ window: TimelineWindow, latestTranscribedStart: Date?) -> Bool {
+        guard let latestTranscribedStart else { return false }
+        guard window.state == .waitingForSync || window.state == .waitingForTranscription else { return false }
+        guard window.marks.isEmpty, !window.paragraphs.contains(where: \.hasReadableText) else { return false }
+        return window.end <= latestTranscribedStart
+    }
+
     static func spineEntries(
         windows: [TimelineWindow],
         dayContext: TimelineDayContext?,
+        historicalBackfillDisplay: HistoricalBackfillDisplay = .flat,
         now: Date = Date(),
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
@@ -232,8 +248,32 @@ enum TimelinePresentation {
         let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
         let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
 
+        let latestTranscribedStart: Date? = historicalBackfillDisplay != .flat
+            ? windows.filter { $0.paragraphs.contains(where: \.hasReadableText) }.map(\.id.start).max()
+            : nil
+        var primaryWindows: [TimelineWindow] = []
+        var historicalBackfill: [TimelineWindow] = []
+        if historicalBackfillDisplay != .flat, latestTranscribedStart != nil {
+            primaryWindows.reserveCapacity(windows.count)
+            for window in windows {
+                if isHistoricalPendingBackfill(window, latestTranscribedStart: latestTranscribedStart) {
+                    historicalBackfill.append(window)
+                } else {
+                    primaryWindows.append(window)
+                }
+            }
+        } else {
+            primaryWindows = windows
+        }
+        let showExpandedBackfill = historicalBackfillDisplay == .expanded
+
         var timed: [(timestamp: TimeInterval, priority: Int, order: Int, entry: TimelineSpineEntry)] = []
-        timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))
+        timed.reserveCapacity(
+            primaryWindows.count
+                + workouts.count
+                + (showSunset ? 1 : 0)
+                + (historicalBackfill.isEmpty ? 0 : 1 + (showExpandedBackfill ? historicalBackfill.count : 0))
+        )
 
         if showSunset, let sunset = sunsetDate {
             let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
@@ -267,13 +307,40 @@ enum TimelinePresentation {
             ))
         }
 
-        for (idx, window) in windows.enumerated() {
+        for (idx, window) in primaryWindows.enumerated() {
             timed.append((
                 timestamp: window.id.start.timeIntervalSince1970,
                 priority: 2,
                 order: idx,
                 entry: .window(window)
             ))
+        }
+
+        if let earliestBackfill = historicalBackfill.min(by: { $0.id.start < $1.id.start }) {
+            let totalDuration = historicalBackfill.reduce(0.0) { $0 + max(0, $1.end.timeIntervalSince($1.id.start)) }
+            let timeLabel = TimelineDate.time(earliestBackfill.id.start, offset: earliestBackfill.id.timezoneOffset)
+            timed.append((
+                timestamp: earliestBackfill.id.start.timeIntervalSince1970,
+                priority: 2,
+                order: -1,
+                entry: .backfillGroup(
+                    id: "backfill:\(earliestBackfill.id.key):\(historicalBackfill.count)",
+                    timeLabel: timeLabel,
+                    count: historicalBackfill.count,
+                    totalDuration: totalDuration,
+                    timestamp: earliestBackfill.id.start
+                )
+            ))
+            if showExpandedBackfill {
+                for (idx, window) in historicalBackfill.enumerated() {
+                    timed.append((
+                        timestamp: window.id.start.timeIntervalSince1970,
+                        priority: 2,
+                        order: primaryWindows.count + idx,
+                        entry: .window(window)
+                    ))
+                }
+            }
         }
 
         timed.sort { lhs, rhs in
@@ -295,13 +362,24 @@ enum TimelinePresentation {
             let preview = MarkdownDocument.plainTextPreview(summary)
             if !preview.isEmpty { return preview }
         }
-        var text = ""
-        for paragraph in window.paragraphs where paragraph.hasReadableText {
-            if !text.isEmpty { text += "  " }
-            text += paragraph.text.prefix(max(0, 256 - text.count))
-            if text.count >= 256 { break }
+        let readable = window.paragraphs.filter(\.hasReadableText)
+        if !readable.isEmpty {
+            // For long still-active unsummarized events, show recent tail speech instead of 2-hour-old opening lines.
+            let useTail = !window.isFinal
+                && window.end.timeIntervalSince(window.id.start) >= 15 * 60
+                && readable.count >= 6
+            let sourceParagraphs: [TimelineParagraph] = useTail ? Array(readable.suffix(4)) : readable
+            var text = ""
+            for paragraph in sourceParagraphs {
+                if !text.isEmpty { text += "  " }
+                text += paragraph.text.prefix(max(0, 256 - text.count))
+                if text.count >= 256 { break }
+            }
+            if !text.isEmpty {
+                let normalized = String(text.prefix(256)).replacingOccurrences(of: "\n", with: " ")
+                return useTail ? String(localized: "最新 · \(normalized)") : normalized
+            }
         }
-        if !text.isEmpty { return String(text.prefix(256)).replacingOccurrences(of: "\n", with: " ") }
         switch window.state {
         case .waitingForTranscription: return ""
         case .waitingForSync: return String(localized: "原音同步后会自动转录。")
@@ -357,13 +435,25 @@ struct TimelineRow: View {
     var body: some View {
         let digest = TimelinePresentation.digest(window, summary: summary)
         let startClock = TimelineDate.time(window.id.start, offset: window.id.timezoneOffset)
-        let trailing: String? = if let status {
-            status
-        } else if window.speechDuration > 0, window.state == .complete {
-            TimelineDate.compactDuration(window.speechDuration)
-        } else {
-            nil
-        }
+        let endClock = TimelineDate.time(window.end, offset: window.id.timezoneOffset)
+        let spanSeconds = window.end.timeIntervalSince(window.id.start)
+        let showEndSpan = spanSeconds >= 15 * 60 && endClock != startClock
+        let trailing: String? = {
+            if let status {
+                return showEndSpan ? String(localized: "\(status) · 至 \(endClock)") : status
+            }
+            guard window.state == .complete else { return nil }
+            if showEndSpan {
+                let dur = window.speechDuration > 0
+                    ? TimelineDate.compactDuration(window.speechDuration)
+                    : TimelineDate.compactDuration(spanSeconds)
+                return dur.isEmpty ? String(localized: "至 \(endClock)") : String(localized: "至 \(endClock) · \(dur)")
+            }
+            if window.speechDuration > 0 {
+                return TimelineDate.compactDuration(window.speechDuration)
+            }
+            return nil
+        }()
         let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
             title
         } else if includeUTCOffset {

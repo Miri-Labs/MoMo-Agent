@@ -66,8 +66,17 @@ struct TimelineDetailView: View {
                     TranscriptDetailDateHeader(date: TimelineDate.day(id.day),
                         time: window.map { TimelineDate.range($0.id, end: $0.end) },
                         duration: window.flatMap { $0.speechDuration > 0 ? String(localized: "说话约 \(TimelineDate.duration($0.speechDuration))") : nil })
-                    if let window, let summary = library.timeline.summary(for: window) {
+                    if let window, let summary = library.timeline.displaySummary(for: window) {
                         TimelineSummaryView(text: summary).padding(.top, 10)
+                        if library.timeline.summary(for: window) == nil,
+                           library.timeline.isSummaryPending?(window.summaryRevision) == true {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("内容更新中，总结将自动刷新…")
+                                    .phoneText(.caption)
+                                    .foregroundStyle(MoMoPalette.muted)
+                            }
+                        }
                     } else if let window, let waiting = library.timeline.summaryWaitingMessage?(window.summaryRevision) {
                         Text(waiting).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                     } else if let window, window.canSummarize, library.timeline.isSummaryPending?(window.summaryRevision) == true {
@@ -78,6 +87,9 @@ struct TimelineDetailView: View {
                                 .foregroundStyle(MoMoPalette.muted)
                         }
                         .accessibilityIdentifier("timeline.detail.summaryPending")
+                    }
+                    if let window, !window.resolvedChapters.isEmpty {
+                        chapterStrip(window)
                     }
                     if let window, !window.marks.isEmpty {
                         markPicker(window)
@@ -241,6 +253,48 @@ struct TimelineDetailView: View {
                 traceReading("disappear", spanID: paragraph.id)
             }
             #endif
+    }
+
+    private func chapterStrip(_ window: TimelineWindow) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(window.resolvedChapters) { chapter in
+                    Button {
+                        jumpToChapter(chapter, in: window)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(TimelineDate.time(chapter.at, offset: window.id.timezoneOffset))
+                                .monospacedDigit()
+                                .foregroundStyle(MoMoPalette.muted)
+                            Text(chapter.title)
+                                .foregroundStyle(MoMoPalette.ink)
+                                .lineLimit(1)
+                        }
+                        .font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(MoMoPalette.surface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("timeline.chapter.\(Int64(chapter.at.timeIntervalSince1970))")
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func jumpToChapter(_ chapter: TimelineChapter, in window: TimelineWindow) {
+        let readable = window.paragraphs.filter(\.hasReadableText)
+        let target = readable.first(where: { $0.recordedAt >= chapter.at.addingTimeInterval(-1) }) ?? readable.last
+        guard let target else { return }
+        let turnID = readingTurnID(for: target.id) ?? target.id
+        pendingReadingRestore = nil
+        issuedReadingRestore = nil
+        readyReadingRestore = nil
+        readingPosition.scrollTo(
+            id: TimelineDetailEntry.ID.paragraph(turnID),
+            anchor: viewport.restorationAnchor ?? .top
+        )
     }
 
     private func pendingWindowPlaceholder(_ issue: TimelineIssuePresentation) -> some View {

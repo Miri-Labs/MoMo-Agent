@@ -811,6 +811,7 @@ private enum TimelineScrollItemID: Hashable {
     var positioned = false
     var userScrolled = false
     var earlyExpanded: Bool?
+    var backfillExpanded = false
 }
 
 private struct TimelineDayPage: View {
@@ -856,7 +857,7 @@ private struct TimelineDayPage: View {
         Button { open(TimelineDestination(windowID: window.id)) } label: {
             TimelineRow(
                 window: window,
-                summary: timeline.summary(for: window),
+                summary: timeline.displaySummary(for: window),
                 status: TimelinePresentation.status(window),
                 connected: connected,
                 continuesFromPrevious: continuesFromPrevious,
@@ -877,7 +878,12 @@ private struct TimelineDayPage: View {
             hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
         let visible = expanded ? windows : daytime
         let _ = sunsetClockTick
-        let spineEntries = TimelinePresentation.spineEntries(windows: visible, dayContext: dayContext, now: Date())
+        let spineEntries = TimelinePresentation.spineEntries(
+            windows: visible,
+            dayContext: dayContext,
+            historicalBackfillDisplay: reading.backfillExpanded ? .expanded : .collapsed,
+            now: Date()
+        )
         let hasEarlyRow = !early.isEmpty
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -942,6 +948,18 @@ private struct TimelineDayPage: View {
                                 continuesFromPrevious: continues,
                                 repeatedClockRanges: repeatedClockRanges
                             )
+                        case .backfillGroup(_, let timeLabel, let count, let totalDuration, _):
+                            TimelineBackfillSpineRow(
+                                timeLabel: timeLabel,
+                                count: count,
+                                durationLabel: TimelineDate.compactDuration(totalDuration),
+                                isExpanded: reading.backfillExpanded,
+                                connected: connected,
+                                continuesFromPrevious: continues,
+                                canvasColor: MoMoPalette.canvas
+                            ) {
+                                reading.backfillExpanded.toggle()
+                            }
                         case .sunset(let timeLabel, _):
                             TimelineAmbientSpineRow(
                                 timeLabel: timeLabel,
