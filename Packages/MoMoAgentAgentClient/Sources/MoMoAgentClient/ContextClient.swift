@@ -82,6 +82,7 @@ public struct ContextStatus: Codable, Sendable {
     public let memoriesWatermark: String?
     public var memoryGraphWatermark: String? = nil
     public let sourcesWatermark: String?
+    public var summariesWatermark: String? = nil
     public let sourceSync: Bool
     public let memoryWriter: String
     public let memoryPending: Int?

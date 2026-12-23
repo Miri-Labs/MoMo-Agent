@@ -1,6 +1,7 @@
 """Derived recording summaries. Durable queue; inference stays in the agent runtime."""
 from contextlib import closing
 import json
+import math
 import sqlite3
 import re
 import time
@@ -63,7 +64,9 @@ def ensure_schema(db):
         db.execute('ALTER TABLE recording_summaries ADD COLUMN defer_until REAL DEFAULT 0')
     if 'resume_failed_at' not in summary_cols:
         db.execute('ALTER TABLE recording_summaries ADD COLUMN resume_failed_at REAL')
+    db.execute("UPDATE recording_summaries SET finished = 0.0 WHERE state='done' AND finished IS NULL")
     db.execute('CREATE INDEX IF NOT EXISTS recording_summaries_state_fp ON recording_summaries(state, fingerprint)')
+    db.execute('CREATE INDEX IF NOT EXISTS recording_summaries_state_finished ON recording_summaries(state, finished)')
 
 
 def chunks(text, budget=PART_BYTES):
@@ -262,6 +265,98 @@ def completed_summaries(store, library, revisions):
             if req_fp:
                 matches.setdefault(req_fp, {"id": row["id"], "text": row["result"]})
     return matches
+
+
+def completed_summaries_watermark(store) -> str:
+    """Lightweight covering-index watermark for completed summaries."""
+    done_count, done_latest = store.db.execute(
+        "SELECT COUNT(*), COALESCE(MAX(finished), 0.0) FROM recording_summaries WHERE state='done'"
+    ).fetchone()
+    latest = float(done_latest or 0.0)
+    if not math.isfinite(latest):
+        latest = 0.0
+    return f"{int(done_count)}:{repr(latest)}"
+
+
+def list_completed_summaries(store, after="", limit=100):
+    """Cursor-paginated incremental feed of completed summaries ordered by `(finished, rowid) ASC`."""
+    try:
+        bounded_limit = min(max(int(limit), 1), 200)
+    except (TypeError, ValueError):
+        raise ValueError("Invalid summary limit")
+
+    cursor_str = (after or "").strip() if isinstance(after, str) else ""
+    if cursor_str:
+        parts = cursor_str.split(":", 1)
+        if len(parts) != 2:
+            raise ValueError("Invalid summary cursor")
+        try:
+            cursor_ts = float(parts[0])
+            cursor_rowid = int(parts[1])
+        except ValueError:
+            raise ValueError("Invalid summary cursor")
+        if not math.isfinite(cursor_ts) or cursor_rowid < 0:
+            raise ValueError("Invalid summary cursor")
+        rows = store.db.execute(
+            """SELECT rowid, id, fingerprint, result, finished
+               FROM recording_summaries
+               WHERE state='done'
+                 AND finished IS NOT NULL
+                 AND (finished, rowid) > (?, ?)
+                 AND result IS NOT NULL AND result != ''
+               ORDER BY finished ASC, rowid ASC
+               LIMIT ?""",
+            (cursor_ts, cursor_rowid, bounded_limit + 1),
+        ).fetchall()
+    else:
+        rows = store.db.execute(
+            """SELECT rowid, id, fingerprint, result, finished
+               FROM recording_summaries
+               WHERE state='done'
+                 AND finished IS NOT NULL
+                 AND result IS NOT NULL AND result != ''
+               ORDER BY finished ASC, rowid ASC
+               LIMIT ?""",
+            (bounded_limit + 1,),
+        ).fetchall()
+
+    has_more = len(rows) > bounded_limit
+    page_rows = rows[:bounded_limit]
+    if not page_rows:
+        return {
+            "items": [],
+            "cursor": cursor_str or None,
+            "has_more": False,
+        }
+
+    # Preserve chronological latest-wins ordering while collapsing duplicate fingerprints within one page.
+    deduped = {}
+    for row in page_rows:
+        fp = row["fingerprint"]
+        text = row["result"]
+        if not fp or not text:
+            continue
+        finished_val = float(row["finished"] or 0.0)
+        if not math.isfinite(finished_val):
+            finished_val = 0.0
+        deduped.pop(fp, None)
+        deduped[fp] = {
+            "id": row["id"],
+            "fingerprint": fp,
+            "text": text,
+            "finished": finished_val,
+        }
+
+    last = page_rows[-1]
+    last_finished = float(last["finished"] or 0.0)
+    if not math.isfinite(last_finished):
+        last_finished = 0.0
+    next_cursor = f"{repr(last_finished)}:{int(last['rowid'])}"
+    return {
+        "items": list(deduped.values()),
+        "cursor": next_cursor,
+        "has_more": has_more,
+    }
 
 
 def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None, source_id=None):

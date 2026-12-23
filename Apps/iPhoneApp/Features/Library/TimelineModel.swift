@@ -21,6 +21,7 @@ final class TimelineModel {
     @ObservationIgnored let archive: ArchiveStore
     @ObservationIgnored let configurationFingerprint: String?
     @ObservationIgnored private let cachedSummaries: (@MainActor ([String]) -> [String: String])?
+    @ObservationIgnored private let cachedSummariesByFingerprint: (@MainActor ([String]) -> [String: String])?
     @ObservationIgnored private let summarize: (@Sendable ([TimelineWindow]) async throws -> [String: String])?
     @ObservationIgnored private var loadCounts: [TimelineDay: Int] = [:]
     @ObservationIgnored private var readRevision: UInt64 = 0
@@ -29,12 +30,23 @@ final class TimelineModel {
     @ObservationIgnored private var summaryTask: Task<Void, Never>?
     @ObservationIgnored private var lookupTask: Task<Void, Never>?
     @ObservationIgnored private var lastLookup: (day: TimelineDay, time: Date)?
+    @ObservationIgnored private var prefetchLookupTasks: [TimelineDay: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastPrefetchLookup: [TimelineDay: Date] = [:]
     @ObservationIgnored var summaryWaitingMessage: (@MainActor (String) -> String?)?
     @ObservationIgnored var isSummaryPending: (@MainActor (String) -> Bool)?
     @ObservationIgnored var loadCompletedSummaries: (@MainActor ([TimelineWindow]) async throws -> Void)?
+    @ObservationIgnored var prefetchCompletedSummaries: (@MainActor ([TimelineWindow]) async throws -> Void)?
+
+    private func hasMissingSummaries(in windows: [TimelineWindow]) -> Bool {
+        windows.contains { window in
+            guard window.canSummarize else { return false }
+            return summary(for: window) == nil
+        }
+    }
 
     private func requestSummaries(_ day: TimelineDay, force: Bool = false) {
         guard let loadCompletedSummaries, let windows = snapshots[day], !windows.isEmpty else { return }
+        guard hasMissingSummaries(in: windows) else { return }
         if !force, let lastLookup, day == lastLookup.day, Date().timeIntervalSince(lastLookup.time) < 45 { return }
         lookupTask?.cancel()
         lookupTask = Task { [weak self] in
@@ -48,8 +60,26 @@ final class TimelineModel {
         }
     }
 
+    private func prefetchSummaries(_ day: TimelineDay) {
+        guard let prefetchCompletedSummaries, let windows = snapshots[day], !windows.isEmpty else { return }
+        guard hasMissingSummaries(in: windows) else { return }
+        if let last = lastPrefetchLookup[day], Date().timeIntervalSince(last) < 60 { return }
+        guard prefetchLookupTasks[day] == nil else { return }
+        prefetchLookupTasks[day] = Task(priority: .utility) { [weak self] in
+            defer { self?.prefetchLookupTasks.removeValue(forKey: day) }
+            do {
+                try await prefetchCompletedSummaries(windows)
+                guard !Task.isCancelled else { return }
+                self?.lastPrefetchLookup[day] = Date()
+            } catch {
+                // Best-effort neighbor prefetch; leave cooldown unset so foreground visit retries immediately.
+            }
+        }
+    }
+
     func refreshSummariesFromRemote() {
         lastLookup = nil
+        lastPrefetchLookup.removeAll()
         requestSummaries(selectedDay, force: true)
     }
 
@@ -62,7 +92,7 @@ final class TimelineModel {
     @ObservationIgnored private var nextDetailRequest: UInt64 = 0
     private(set) var processingProgress: [TimelineDay: TimelineDayProgress] = [:]
     @ObservationIgnored private var dayLoads: [TimelineDay: DayRead] = [:]
-    @ObservationIgnored private var summaryFingerprints: [TimelineWindowID: (revision: String, summary: String)] = [:]
+    @ObservationIgnored private var summaryFingerprints: [TimelineWindowID: (revision: String, summary: String, contentFingerprint: String)] = [:]
     @ObservationIgnored private var adjacentPreloadTask: Task<Void, Never>?
     @ObservationIgnored private var diskSaveTask: Task<Void, Never>?
     private var replacements: [TimelineWindowID: TimelineWindowID] = [:]
@@ -70,6 +100,13 @@ final class TimelineModel {
     private nonisolated struct DiskCacheDay: Codable, Sendable {
         let day: TimelineDay
         let snapshot: TimelineDaySnapshot
+        let summaries: [String: String]?
+
+        init(day: TimelineDay, snapshot: TimelineDaySnapshot, summaries: [String: String]? = nil) {
+            self.day = day
+            self.snapshot = snapshot
+            self.summaries = summaries
+        }
     }
 
     private nonisolated struct DiskCachePayload: Codable, Sendable {
@@ -94,7 +131,7 @@ final class TimelineModel {
 
     private struct LoadedDay: Sendable {
         let snapshot: TimelineDaySnapshot
-        let summaries: [TimelineWindowID: String]
+        let summaries: [TimelineWindowID: (revision: String, contentFingerprint: String)]
         let first: TimelineDay?
         let last: TimelineDay?
         let listWindows: [TimelineWindow]
@@ -108,11 +145,18 @@ final class TimelineModel {
         var consumers: Set<UUID>
     }
 
-    private func summaryRevision(for window: TimelineWindow) -> String {
-        if let cached = summaryFingerprints[window.id], cached.revision == window.revision { return cached.summary }
+    private func summaryIdentity(for window: TimelineWindow) -> (summary: String, contentFingerprint: String) {
+        if let cached = summaryFingerprints[window.id], cached.revision == window.revision {
+            return (cached.summary, cached.contentFingerprint)
+        }
         let computed = window.summaryRevision
-        summaryFingerprints[window.id] = (window.revision, computed)
-        return computed
+        let contentFP = TranscriptText.canonicalContentFingerprint(for: window.text)
+        summaryFingerprints[window.id] = (window.revision, computed, contentFP)
+        return (computed, contentFP)
+    }
+
+    private func summaryRevision(for window: TimelineWindow) -> String {
+        summaryIdentity(for: window).summary
     }
 
     private struct ReadingLayout {
@@ -227,10 +271,13 @@ final class TimelineModel {
                 try Task.checkCancellation()
                 let first = try await archive.earliestTimelineDay()
                 let last = try await archive.latestTimelineDay()
-                var summaries: [TimelineWindowID: String] = [:]
+                var summaries: [TimelineWindowID: (revision: String, contentFingerprint: String)] = [:]
                 for window in snapshot.windows where window.canSummarize {
                     try Task.checkCancellation()
-                    summaries[window.id] = window.summaryRevision
+                    summaries[window.id] = (
+                        window.summaryRevision,
+                        TranscriptText.canonicalContentFingerprint(for: window.text)
+                    )
                 }
                 let windows = snapshot.windows.reversed().filter { !$0.omitsPunctuationOnlyResult }
                 return LoadedDay(snapshot: snapshot, summaries: summaries, first: first, last: last,
@@ -252,7 +299,9 @@ final class TimelineModel {
         guard expectedRevision == readRevision else { throw CancellationError() }
         summaryFingerprints = summaryFingerprints.filter { $0.key.day != day }
         for window in loaded.snapshot.windows {
-            if let summary = loaded.summaries[window.id] { summaryFingerprints[window.id] = (window.revision, summary) }
+            if let summary = loaded.summaries[window.id] {
+                summaryFingerprints[window.id] = (window.revision, summary.revision, summary.contentFingerprint)
+            }
         }
         if processingProgress[day] != loaded.snapshot.progress { processingProgress[day] = loaded.snapshot.progress }
         return loaded
@@ -291,9 +340,11 @@ final class TimelineModel {
 
     init(archive: ArchiveStore, configurationFingerprint: String?,
          cachedSummaries: (@MainActor ([String]) -> [String: String])? = nil,
+         cachedSummariesByFingerprint: (@MainActor ([String]) -> [String: String])? = nil,
          summarize: (@Sendable ([TimelineWindow]) async throws -> [String: String])? = nil) {
         self.archive = archive; self.configurationFingerprint = configurationFingerprint
         self.cachedSummaries = cachedSummaries
+        self.cachedSummariesByFingerprint = cachedSummariesByFingerprint
         self.summarize = summarize
         hydrateDiskCache()
     }
@@ -328,6 +379,14 @@ final class TimelineModel {
             snapshots[entry.day] = windows
             processingProgress[entry.day] = entry.snapshot.progress
             updateListPresentation(entry.day)
+            if let cachedDaySummaries = entry.summaries, !cachedDaySummaries.isEmpty {
+                for window in windows where window.canSummarize {
+                    let rev = summaryRevision(for: window)
+                    if let text = cachedDaySummaries[rev], !text.isEmpty {
+                        summaries[window.id] = Summary(revision: rev, text: text)
+                    }
+                }
+            }
             hydrateCachedSummaries(for: windows, pruneDay: entry.day)
         }
     }
@@ -345,7 +404,18 @@ final class TimelineModel {
         let cachedDays: [DiskCacheDay] = orderedDays.prefix(Self.diskCacheMaxDays).compactMap { day in
             guard let windows = snapshots[day] else { return nil }
             let progress = processingProgress[day] ?? TimelineDayProgress(received: 0, processed: nil, unavailable: 0, awaitingSync: 0)
-            return DiskCacheDay(day: day, snapshot: TimelineDaySnapshot(windows: windows, progress: progress))
+            var daySummaries: [String: String] = [:]
+            for window in windows where window.canSummarize {
+                let rev = summaryRevision(for: window)
+                if let entry = summaries[window.id], entry.revision == rev, !entry.text.isEmpty {
+                    daySummaries[rev] = entry.text
+                }
+            }
+            return DiskCacheDay(
+                day: day,
+                snapshot: TimelineDaySnapshot(windows: windows, progress: progress),
+                summaries: daySummaries.isEmpty ? nil : daySummaries
+            )
         }
         let rootPath = archive.rootURL.path
         let cacheURL = diskCacheURL
@@ -448,38 +518,60 @@ final class TimelineModel {
 
     func summary(for window: TimelineWindow) -> String? {
         guard window.canSummarize else { return nil }
-        let revision = summaryRevision(for: window)
-        if let value = summaries[window.id], value.revision == revision { return value.text }
-        if let text = cachedSummaries?([revision])[revision], !text.isEmpty { return text }
+        let identity = summaryIdentity(for: window)
+        if let value = summaries[window.id], value.revision == identity.summary { return value.text }
+        if let text = cachedSummaries?([identity.summary])[identity.summary], !text.isEmpty { return text }
+        if let text = cachedSummariesByFingerprint?([identity.contentFingerprint])[identity.contentFingerprint], !text.isEmpty { return text }
         return nil
     }
 
-    private func hydrateCachedSummaries(for windows: [TimelineWindow], pruneDay: TimelineDay? = nil) {
+    @discardableResult
+    private func hydrateCachedSummaries(for windows: [TimelineWindow], pruneDay: TimelineDay? = nil) -> Bool {
+        var changed = false
         if let pruneDay {
             let validIDs = Set(windows.map(\.id))
             for existingID in summaries.keys where existingID.day == pruneDay && !validIDs.contains(existingID) {
                 summaries.removeValue(forKey: existingID)
+                changed = true
             }
         }
-        var missingRevisions: [(id: TimelineWindowID, revision: String)] = []
+        var missing: [(id: TimelineWindowID, revision: String, fingerprint: String)] = []
         for window in windows {
             guard window.canSummarize else {
-                summaries.removeValue(forKey: window.id)
+                if summaries.removeValue(forKey: window.id) != nil { changed = true }
                 continue
             }
-            let revision = summaryRevision(for: window)
-            if summaries[window.id]?.revision != revision {
-                summaries.removeValue(forKey: window.id)
-                missingRevisions.append((window.id, revision))
+            let identity = summaryIdentity(for: window)
+            if summaries[window.id]?.revision != identity.summary {
+                if summaries.removeValue(forKey: window.id) != nil { changed = true }
+                missing.append((window.id, identity.summary, identity.contentFingerprint))
             }
         }
-        guard let cachedSummaries, !missingRevisions.isEmpty else { return }
-        let resolved = cachedSummaries(missingRevisions.map(\.revision))
-        for item in missingRevisions {
-            if let text = resolved[item.revision], !text.isEmpty {
-                summaries[item.id] = Summary(revision: item.revision, text: text)
+        guard !missing.isEmpty else { return changed }
+        var unresolved: [(id: TimelineWindowID, revision: String, fingerprint: String)] = []
+        if let cachedSummaries {
+            let resolved = cachedSummaries(missing.map(\.revision))
+            for item in missing {
+                if let text = resolved[item.revision], !text.isEmpty {
+                    summaries[item.id] = Summary(revision: item.revision, text: text)
+                    changed = true
+                } else {
+                    unresolved.append(item)
+                }
+            }
+        } else {
+            unresolved = missing
+        }
+        if !unresolved.isEmpty, let cachedSummariesByFingerprint {
+            let resolved = cachedSummariesByFingerprint(unresolved.map(\.fingerprint))
+            for item in unresolved {
+                if let text = resolved[item.fingerprint], !text.isEmpty {
+                    summaries[item.id] = Summary(revision: item.revision, text: text)
+                    changed = true
+                }
             }
         }
+        return changed
     }
 
     func refresh() async {
@@ -573,6 +665,7 @@ final class TimelineModel {
                     }
                 }
                 if day == selectedDay { requestSummaries(day) }
+                else { prefetchSummaries(day) }
                 scheduleDiskCacheSave()
                 return
             } catch is CancellationError {
@@ -630,7 +723,9 @@ final class TimelineModel {
     func refreshCachedSummaries(day: TimelineDay? = nil) {
         let windows = snapshots.values.flatMap { $0 } + readingLayouts.values.map(\.window)
         let filtered = windows.filter { day == nil || $0.id.day == day }
-        hydrateCachedSummaries(for: filtered)
+        if hydrateCachedSummaries(for: filtered) {
+            scheduleDiskCacheSave()
+        }
     }
 
     private func queueSummaries(_ windows: [TimelineWindow]) {
@@ -649,13 +744,18 @@ final class TimelineModel {
                 summaryQueue.removeAll()
                 do {
                     let texts = try await summarize(windows)
+                    var updatedAnySummary = false
                     for window in windows {
                         let current = snapshots[window.id.day]?.first { $0.id == window.id } ?? readingLayouts[window.id]?.window
                         let revision = summaryRevision(for: window)
                         guard let current, current.canSummarize, summaryRevision(for: current) == revision else { continue }
                         // A cache miss is not a content revision; keep the already admitted summary.
-                        if let text = texts[revision] { summaries[window.id] = Summary(revision: revision, text: text) }
+                        if let text = texts[revision] {
+                            summaries[window.id] = Summary(revision: revision, text: text)
+                            updatedAnySummary = true
+                        }
                     }
+                    if updatedAnySummary { scheduleDiskCacheSave() }
                 } catch is CancellationError { return }
                 catch { Logger(subsystem: "com.momoagent.ios", category: "timeline").notice("Optional timeline summary unavailable") }
             }

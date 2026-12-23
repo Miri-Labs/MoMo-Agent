@@ -242,4 +242,33 @@ class ContextStoreTest {
         store.clearLearnedPreferenceError()
         assertEquals(null, store.state.value.learnedPreferencesActionError)
     }
+
+    @Test
+    fun sourcesCacheHydratesOfflineOnRestartAndRejectsForeignWorkspace() = runBlocking {
+        val cacheDir = kotlin.io.path.createTempDirectory("momo-context-cache-test").toFile()
+        try {
+            server.enqueue(MockResponse().setBody("""{"revision":1,"items":[${source("s1")}],"next_cursor":null}"""))
+            val warm = ContextStore(api, this, connection(), "token", cacheDir = cacheDir)
+            warm.loadSources()
+            val loaded = withTimeout(5_000) { warm.state.first { !it.sourcesLoading && it.sources.isNotEmpty() } }
+            assertEquals("summary s1", loaded.sources.single().windows.single().summary)
+            assertTrue(java.io.File(cacheDir, "sources-cache-v1.json").isFile)
+
+            // Restart against an offline/failing server: cached transcripts & summaries hydrate from disk immediately.
+            val cold = ContextStore(api, this, connection(), "token", cacheDir = cacheDir)
+            val hydrated = withTimeout(5_000) { cold.state.first { !it.sourcesLoading } }
+            assertEquals(listOf("s1"), hydrated.sources.map { it.id })
+            assertEquals("summary s1", hydrated.sources.single().windows.single().summary)
+
+            // A connection for a different workspace must ignore the previous workspace's disk cache.
+            val foreignConn = connection().copy(workspaceID = "other-workspace")
+            val foreign = ContextStore(api, this, foreignConn, "token", cacheDir = cacheDir)
+            server.enqueue(MockResponse().setResponseCode(503).setBody("offline"))
+            foreign.loadSources()
+            val foreignState = withTimeout(5_000) { foreign.state.first { !it.sourcesLoading } }
+            assertTrue(foreignState.sources.isEmpty())
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
 }

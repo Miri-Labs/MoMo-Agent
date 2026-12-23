@@ -260,6 +260,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/voiceprints/guests/dismiss": return "voiceprint-guest-dismiss"
         case "/context/v1/summaries": return "recording-summaries"
         case "/context/v1/summaries/lookup": return "recording-summaries"
+        case "/context/v1/summaries/completed": return "recording-summaries"
         case "/context/v1/sources": return "sources"
         case "/context/v1/source": return "source-text"
         case "/context/v1/memories": return "memories"

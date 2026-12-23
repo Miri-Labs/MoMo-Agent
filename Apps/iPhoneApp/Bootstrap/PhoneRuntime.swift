@@ -88,6 +88,9 @@ final class PhoneRuntime {
             cachedSummaries: { [weak remoteAgent] revisions in
                 remoteAgent?.cachedRecordingSummaries(revisions) ?? [:]
             },
+            cachedSummariesByFingerprint: { [weak remoteAgent] fingerprints in
+                remoteAgent?.cachedRecordingSummariesByFingerprint(fingerprints) ?? [:]
+            },
             summarize: { [weak remoteAgent] windows in
                 try await remoteAgent?.summarizeRecordings(windows) ?? [:]
             }
@@ -126,6 +129,9 @@ final class PhoneRuntime {
         )
         refreshCallback = { [weak self] in
             guard let self else { return }
+            Task { [weak remoteAgent = self.remoteAgent] in
+                await remoteAgent?.context?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 15)
+            }
             if !self.libraryPresentationDeferred {
                 await self.refresh(reconcileFiles: false)
             }
@@ -170,6 +176,9 @@ final class PhoneRuntime {
         }
         library.timeline.loadCompletedSummaries = { [weak remoteAgent] windows in
             try await remoteAgent?.context?.recordingSummaries?.loadCompletedSummaries(for: windows)
+        }
+        library.timeline.prefetchCompletedSummaries = { [weak remoteAgent] windows in
+            try await remoteAgent?.context?.recordingSummaries?.loadCompletedSummaries(for: windows, prefetch: true)
         }
         remoteAgent.onSummariesChanged = { [weak self] in
             guard let self else { return }
@@ -617,7 +626,9 @@ final class PhoneRuntime {
             remoteAgent.sourcesChanged()
             if awaitRemoteSync {
                 lifeIllustrations.requestRefresh()
+                async let summarySync: Void = remoteAgent.context?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 0) ?? ()
                 await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
+                await summarySync
                 uploader.requestUpload()
             } else {
                 if remoteAgent.connectionManager.permitsForegroundTransfers {
@@ -625,6 +636,7 @@ final class PhoneRuntime {
                     Task { @MainActor [weak self] in
                         guard let self, self.remoteAgent.connectionManager.permitsForegroundTransfers else { return }
                         await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
+                        await self.remoteAgent.context?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 15)
                         self.uploader.requestUpload()
                     }
                 }
