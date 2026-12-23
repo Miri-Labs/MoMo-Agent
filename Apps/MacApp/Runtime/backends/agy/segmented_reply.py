@@ -4,21 +4,26 @@ Implements:
 1. Bounded, opt-in configuration (`SegmentedReplyConfig`, `load_segmented_reply_config`)
    resolvable from `profile/config.yaml` (`chat.segmented_reply`) and `MOMO_AGY_SEGMENTED_*`
    environment overrides.
-2. Soft prompt protocol (`SEGMENTED_REPLY_PROMPT_HINT`) guiding `agy` to separate natural
-   conversational beats with blank lines while keeping short replies single-bubble and
-   heavy/structured content intact.
-3. Streaming state-machine chunker (`StreamingBubbleChunker`) with lookahead that emits
-   Bubble 1 as soon as the next paragraph is confirmed to be conversational prose, while
-   strictly protecting fenced code blocks, Markdown lists/tables/headings/blockquotes/math,
-   `momo-choices` cards, links/URLs, attachment references, lead-in colons, and short
-   greetings from accidental splitting.
-4. Human-like bounded log-curve + jitter typing delay (`compute_bubble_delay`) and
-   interruptible barge-in sleep (`interruptible_sleep`).
+2. Explicit `<message_break/>` + anti-AI-voice prompt contract (`SEGMENTED_REPLY_PROMPT_HINT`)
+   shared across foreground Chat Router and background Workers.
+3. Dual-track code-aware chunking (`split_into_bubbles`, `StreamingBubbleChunker`,
+   `sanitize_message_breaks`):
+   - **Explicit mode** (when `<message_break/>` / legacy `<|bubble|>` / `</?bubble>` appears
+     outside fenced code blocks and inline code spans): splits strictly on explicit tags while
+     preserving intra-bubble newlines, unlocking mixed prose → attachment / HTML live window /
+     `momo-choices` card delivery, and still enforcing per-bubble guards (code fences, inline
+     code, lead-in colons, bubble cap, zero tag leakage).
+   - **Fallback mode** (no explicit tag): retains safe blank-line lookahead splitting while
+     globally protecting structured Markdown/code/tables/lists/links/attachments/`momo-choices`
+     and short greetings from accidental splitting.
+4. Human-like bounded log-curve + jitter typing delay (`compute_bubble_delay`) with
+   elapsed-time deduction and wakeable interruptible sleep (`interruptible_sleep`).
 5. LLM context history stitching (`stitch_assistant_turns`) so consecutive assistant
    bubbles sharing a `run_id` replay cleanly as a single coherent turn.
 """
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import math
@@ -26,24 +31,39 @@ import os
 from pathlib import Path
 import random
 import re
+import time
 from typing import Any
 
 SEGMENTED_REPLY_ENV = "MOMO_AGY_SEGMENTED_REPLY"
 SEGMENTED_REPLY_WAIT_REASON = "segmented_reply"
 
 SEGMENTED_REPLY_PROMPT_HINT = (
-    "## 自然分段多气泡回复风格（Muse 节奏）\n"
-    "- 像真人在聊天窗口里发消息一样：如果是简短回应（寒暄、一句确认、单个短句），直接发 **1 条气泡**，不要强行拆句。\n"
-    "- 如果你的回答天然包含 **2–3 个小意群**（例如「先接话/回应情绪 → 给出核心结论或建议 → 轻巧补一句追问或提醒」），"
-    "用**一个空行**把每个意群隔开，系统会自动按真人节奏逐条发出独立气泡（控制在 2–4 条以内，每条精炼顺口）。\n"
-    "- 遇到**代码块、Markdown 列表/表格/多级标题、链接或原音引用、附件交付、长篇技术拆解或 `momo-choices` 选择卡片**时，"
-    "保持整段结构完整，不要把列表、代码、链接或卡片拆散成碎气泡。"
+    "## 微信活人感与分段节奏\n"
+    "- **显式换气 `<message_break/>`**：普通换行只管单个气泡内的段落间距；当你像真人一样想分 2–3 条气泡说"
+    "（例如「先接情绪/一句结论 → 展开补充或附件/HTML 活窗 → 轻巧补一句追问或 `momo-choices` 选择卡」），"
+    "在换泡处放 `<message_break/>`。单句寒暄或极短答复保持 1 条气泡，不要硬拆。\n"
+    "- **结构保护**：禁止把引子句与紧随其后的 Markdown 列表拆开；附件、图片、链接或 `momo-choices` 前的句子"
+    "必须以句号完整收尾，严禁留悬空冒号（如“如下：”）。\n"
+    "- **精炼只管文字，不压查证**：该深挖的查实做透，发给主人的日常聊天力求一屏看完；避免电报体碎片"
+    "（不要“大概率行；看情况，先核对”，要说“大概率没问题，不过动手前我建议先核对一件事”）。\n"
+    "- **去 AI 排版 3 禁**：日常聊天正文禁用 `#` 标题、少用长破折号、默认不加粗（提到人名、日期或价格本身"
+    "不需要加粗，仅在信息密集回复中对少数扫读锚点短词加粗）；长方案、正式报告或代码说明仍保持工整清晰。"
 )
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
 
-_EXPLICIT_SPLIT_RE = re.compile(r"\s*(?:<\|bubble\|>|</?bubble>)\s*", re.IGNORECASE)
+_EXPLICIT_SPLIT_RE = re.compile(r"<message_break\s*/?>|<\|bubble\|>|</?bubble>", re.IGNORECASE)
+_EXPLICIT_TAG_CANONICAL_PREFIXES = (
+    "<message_break/>",
+    "<message_break />",
+    "<message_break>",
+    "<|bubble|>",
+    "<bubble>",
+    "</bubble>",
+)
+_PARTIAL_MESSAGE_BREAK_RE = re.compile(r"^<message_break\s*/?$", re.IGNORECASE)
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _FENCE_RE = re.compile(r"(?m)^\s*(?:`{3,}|~{3,})")
 _CHOICE_CARD_RE = re.compile(r"```[ \t]*momo-choices\b", re.IGNORECASE)
 _HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+\S")
@@ -54,7 +74,7 @@ _TABLE_RE = re.compile(r"(?m)^\s*\|.+\|")
 _BLOCKQUOTE_RE = re.compile(r"(?m)^\s*>\s+\S")
 _DISPLAY_MATH_RE = re.compile(r"(?m)^\s*\$\$")
 _ATTACHMENT_RE = re.compile(
-    r"(?m)^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:附件\s*[：:]|\[附件|Attachment\s*:)",
+    r"(?m)^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:附件\s*[：:]|\[附件|Attachment\s*:|!\[[^\[\]\r\n]*\]\([^()\r\n]+\))",
     re.IGNORECASE,
 )
 _LINK_RE = re.compile(
@@ -65,7 +85,7 @@ _LINK_RE = re.compile(
 _LEAD_IN_COLON_RE = re.compile(r"[：:]\s*[\*`_\"'”’）)\]]*$")
 _STRUCTURED_TAIL_PREFIX_RE = re.compile(
     r"^(?:`{1,3}|~{1,3}|#{1,6}(?:\s|$)|[-*+](?:\s|$)|\d+[.)、]|[（(]\d+[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|"
-    r"\||>(?:\s|$)|\${1,2}|附件|附$|\[|https?://|momoagent://|file://|Attachment\s*:)",
+    r"\||>(?:\s|$)|\${1,2}|附件|附$|\[|!\[|https?://|momoagent://|file://|Attachment\s*:)",
     re.IGNORECASE,
 )
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
@@ -264,10 +284,152 @@ def load_segmented_reply_config(
     return cfg
 
 
+def _normalize_newlines(text: str) -> str:
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _find_matching_inline_code_end(text: str, start_after_ticks: int, tick_len: int, limit: int) -> int:
+    """Return index immediately after matching closing backtick run of length `tick_len`, or -1."""
+    i = start_after_ticks
+    while i < limit:
+        if text[i] == "`":
+            j = i
+            while j < limit and text[j] == "`":
+                j += 1
+            if (j - i) == tick_len:
+                return j
+            i = j
+            continue
+        # Do not cross blank lines (CommonMark paragraph break).
+        if text[i] == "\n" and i + 1 < limit and text[i + 1] == "\n":
+            return -1
+        i += 1
+    return -1
+
+
+def find_explicit_break_spans(text: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans of explicit break tags outside fenced code blocks and inline code."""
+    normalized = _normalize_newlines(text)
+    if "<" not in normalized:
+        return []
+    spans: list[tuple[int, int]] = []
+    n = len(normalized)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    pos = 0
+
+    while pos < n:
+        nl = normalized.find("\n", pos)
+        line_end = n if nl == -1 else nl
+        line = normalized[pos:line_end]
+        scan_start = pos
+        fence_match = _FENCE_LINE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                pos = line_end + 1
+                continue
+            rest = line[fence_match.end() :].strip()
+            if marker[0] == fence_char and len(marker) >= fence_len:
+                if rest == "":
+                    in_fence = False
+                    pos = line_end + 1
+                    continue
+                if _EXPLICIT_SPLIT_RE.match(rest):
+                    # Closing fence immediately followed on the same line by `<message_break/>`:
+                    # close the fence and scan the remainder of the line for explicit breaks.
+                    in_fence = False
+                    scan_start = pos + fence_match.end()
+        if in_fence:
+            pos = line_end + 1
+            continue
+
+        i = scan_start
+        while i < line_end:
+            ch = normalized[i]
+            if ch == "`":
+                j = i
+                while j < line_end and normalized[j] == "`":
+                    j += 1
+                tick_len = j - i
+                # Inline code spans may wrap across single newlines within the same paragraph.
+                close_end = _find_matching_inline_code_end(normalized, j, tick_len, n)
+                if close_end != -1:
+                    if close_end > line_end:
+                        # Advance outer loop past the line containing the closing ticks.
+                        next_nl = normalized.find("\n", close_end)
+                        line_end = n if next_nl == -1 else next_nl
+                    i = close_end
+                    continue
+                i = j
+                continue
+            if ch == "<":
+                m = _EXPLICIT_SPLIT_RE.match(normalized, i)
+                if m is not None:
+                    spans.append((m.start(), m.end()))
+                    i = m.end()
+                    continue
+            i += 1
+        pos = line_end + 1
+
+    return spans
+
+
+def has_explicit_break(text: str) -> bool:
+    return bool(find_explicit_break_spans(text))
+
+
+def _is_partial_break_tag(fragment: str) -> bool:
+    if not fragment or not fragment.startswith("<") or ">" in fragment:
+        return False
+    lower = fragment.lower()
+    if any(prefix.startswith(lower) for prefix in _EXPLICIT_TAG_CANONICAL_PREFIXES):
+        return True
+    return bool(_PARTIAL_MESSAGE_BREAK_RE.match(lower))
+
+
+def _has_trailing_partial_break_tag(text: str) -> bool:
+    if not text:
+        return False
+    last_lt = text.rfind("<")
+    if last_lt < 0 or (len(text) - last_lt) > 24:
+        return False
+    tail = text[last_lt:]
+    if ">" in tail:
+        return False
+    return _is_partial_break_tag(tail)
+
+
+def sanitize_message_breaks(text: str, *, replacement: str = "\n\n") -> str:
+    """Safely remove any explicit `<message_break/>` tags outside code blocks/inline code.
+
+    Preserves tags mentioned inside fenced code blocks or inline code spans, and collapses
+    redundant/leading/trailing breaks cleanly so raw protocol tags never leak to UI or storage.
+    """
+    normalized = _normalize_newlines(text)
+    spans = find_explicit_break_spans(normalized)
+    if not spans:
+        return normalized
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        chunk = normalized[cursor:start].strip()
+        if chunk:
+            parts.append(chunk)
+        cursor = end
+    tail = normalized[cursor:].strip()
+    if tail:
+        parts.append(tail)
+    return replacement.join(parts)
+
+
 def normalize_segment_text(text: str) -> str:
-    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    normalized = _EXPLICIT_SPLIT_RE.sub("\n\n", normalized)
-    return normalized
+    """Normalize line endings and safely strip explicit break tags into blank lines."""
+    return sanitize_message_breaks(text, replacement="\n\n")
 
 
 def has_unclosed_fence(text: str) -> bool:
@@ -288,6 +450,13 @@ def is_lead_in_paragraph(text: str) -> bool:
     if not stripped:
         return False
     return bool(_LEAD_IN_COLON_RE.search(stripped))
+
+
+def _is_standalone_card_or_attachment(text: str) -> bool:
+    stripped = str(text or "").strip()
+    if not stripped:
+        return False
+    return bool(_CHOICE_CARD_RE.search(stripped) or _ATTACHMENT_RE.search(stripped))
 
 
 def is_structured_block(text: str) -> bool:
@@ -311,6 +480,8 @@ def _looks_like_structured_start(tail: str) -> bool:
     stripped = tail.lstrip()
     if not stripped:
         return False
+    if _is_partial_break_tag(stripped.split(None, 1)[0]):
+        return True
     return bool(_STRUCTURED_TAIL_PREFIX_RE.match(stripped))
 
 
@@ -318,16 +489,33 @@ def should_bypass_segmentation(text: str, config: SegmentedReplyConfig | None = 
     cfg = config or SegmentedReplyConfig()
     if not cfg.enabled or cfg.max_bubbles <= 1:
         return True
-    cleaned = normalize_segment_text(text).strip()
-    if not cleaned:
+    normalized = _normalize_newlines(text).strip()
+    if not normalized:
         return True
-    if len(cleaned) < cfg.min_total_chars_for_split:
+    # Explicit `<message_break/>` protocol unlocks mixed prose + attachment/card bubbles!
+    if has_explicit_break(normalized):
+        return False
+    if len(normalized) < cfg.min_total_chars_for_split:
         return True
-    if len(cleaned) > cfg.max_total_chars:
+    if len(normalized) > cfg.max_total_chars:
         return True
-    if is_structured_block(cleaned):
+    if is_structured_block(normalized):
         return True
     return False
+
+
+def _split_explicit_parts(normalized: str, spans: list[tuple[int, int]]) -> list[str]:
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        chunk = normalized[cursor:start].strip()
+        if chunk:
+            parts.append(chunk)
+        cursor = end
+    tail = normalized[cursor:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def split_into_bubbles(
@@ -337,36 +525,91 @@ def split_into_bubbles(
     max_bubbles_override: int | None = None,
     allow_leading_bypass: bool = True,
 ) -> list[str]:
-    """Split a completed reply into 1..max_bubbles natural conversational bubbles."""
+    """Split a completed reply into 1..max_bubbles natural conversational bubbles.
+
+    Dual-track protocol:
+    - **Explicit mode** (contains `<message_break/>` / `<|bubble|>` / `</?bubble>` outside code):
+      splits strictly on explicit delimiters, preserving intra-bubble newlines and permitting
+      mixed prose + attachment / HTML live window / `momo-choices` bubbles, while still enforcing
+      lead-in colon merging, code-block safety, and `max_bubbles` bounds.
+    - **Fallback mode** (no explicit delimiter): applies safe blank-line heuristic splitting with
+      global structured-content protection and short-reply anti-over-splitting.
+    """
     cfg = config or SegmentedReplyConfig()
-    cleaned = normalize_segment_text(text).strip()
-    if not cleaned:
+    normalized = _normalize_newlines(text).strip()
+    if not normalized:
         return []
     limit = max(1, int(max_bubbles_override if max_bubbles_override is not None else cfg.max_bubbles))
+    explicit_spans = find_explicit_break_spans(normalized)
+
     if not cfg.enabled or limit == 1:
-        return [cleaned]
-    # Structured content (code, lists, tables, links, attachments, momo-choices) is ALWAYS protected,
-    # even when flushing a streaming remainder after Bubble 1 was already emitted.
-    if is_structured_block(cleaned):
-        return [cleaned]
-    if allow_leading_bypass and should_bypass_segmentation(cleaned, cfg):
-        return [cleaned]
-    if not allow_leading_bypass and len(cleaned) > cfg.max_total_chars:
-        return [cleaned]
+        sanitized = sanitize_message_breaks(normalized).strip()
+        return [sanitized] if sanitized else []
 
-    # Split safely outside fenced code blocks.
-    raw_parts = _split_outside_fences(cleaned)
+    if explicit_spans:
+        raw_parts = _split_explicit_parts(normalized, explicit_spans)
+        if not raw_parts:
+            return []
+        if len(raw_parts) == 1:
+            return raw_parts
+
+        merged: list[str] = []
+        idx = 0
+        while idx < len(raw_parts):
+            piece = raw_parts[idx].strip()
+            idx += 1
+            if not piece:
+                continue
+            # Never leave a lead-in colon paragraph ("如下：" / "原因如下：") dangling as its own bubble.
+            while is_lead_in_paragraph(piece) and idx < len(raw_parts):
+                nxt = raw_parts[idx].strip()
+                idx += 1
+                if nxt:
+                    piece = f"{piece}\n\n{nxt}"
+            # Avoid emitting a 1-2 char stray plain-text fragment as an orphan bubble.
+            if not merged:
+                while (
+                    len(piece) < cfg.min_first_chars
+                    and not _is_standalone_card_or_attachment(piece)
+                    and idx < len(raw_parts)
+                ):
+                    nxt = raw_parts[idx].strip()
+                    idx += 1
+                    if nxt:
+                        piece = f"{piece}\n\n{nxt}"
+                merged.append(piece)
+                continue
+            if len(piece) < cfg.min_first_chars and not _is_standalone_card_or_attachment(piece):
+                merged[-1] = f"{merged[-1]}\n\n{piece}"
+            else:
+                merged.append(piece)
+
+        if len(merged) > limit:
+            head = merged[: limit - 1]
+            tail = "\n\n".join(merged[limit - 1 :])
+            merged = [*head, tail]
+
+        return [item.strip() for item in merged if item.strip()]
+
+    # Fallback mode (no explicit break tags): protect structured content & short replies globally.
+    if is_structured_block(normalized):
+        return [normalized]
+    if allow_leading_bypass and should_bypass_segmentation(normalized, cfg):
+        return [normalized]
+    if not allow_leading_bypass and len(normalized) > cfg.max_total_chars:
+        return [normalized]
+
+    raw_parts = _split_outside_fences(normalized)
     if len(raw_parts) <= 1:
-        return [cleaned]
+        return [normalized]
 
-    merged: list[str] = []
+    merged = []
     idx = 0
     while idx < len(raw_parts):
         piece = raw_parts[idx].strip()
         idx += 1
         if not piece:
             continue
-        # Never leave a lead-in colon paragraph ("如下：" / "原因如下：") dangling as its own bubble.
         while is_lead_in_paragraph(piece) and idx < len(raw_parts):
             nxt = raw_parts[idx].strip()
             idx += 1
@@ -435,11 +678,13 @@ def compute_bubble_delay(
     config: SegmentedReplyConfig | None = None,
     *,
     rng: random.Random | None = None,
+    elapsed_s: float = 0.0,
 ) -> float:
     """Compute human-like typing pause before emitting `bubble_index` (0-indexed).
 
     Bubble 0 always has 0.0s added delay to keep first-bubble latency minimal.
-    Subsequent bubbles use a bounded logarithmic curve over character count plus jitter.
+    Subsequent bubbles use a bounded logarithmic curve over character count plus jitter,
+    minus any already-elapsed wall-clock generation time (`elapsed_s`) since the prior bubble.
     """
     cfg = config or SegmentedReplyConfig()
     if bubble_index <= 0 or cfg.delay_scale <= 0.0:
@@ -450,19 +695,24 @@ def compute_bubble_delay(
     jitter_gen = rng if rng is not None else random
     half_jitter = max(0.0, cfg.jitter_s) / 2.0
     jitter = jitter_gen.uniform(-half_jitter, half_jitter) if half_jitter > 0 else 0.0
-    return max(0.0, (clamped + jitter) * cfg.delay_scale)
+    target = max(0.0, (clamped + jitter) * cfg.delay_scale)
+    deducted = max(0.0, float(elapsed_s)) if math.isfinite(float(elapsed_s)) else 0.0
+    return max(0.0, target - deducted)
 
 
 class StreamingBubbleChunker:
-    """Incrementally extracts safe conversational bubbles from streaming ACP text chunks."""
+    """Dual-track incremental chunker extracting safe bubbles from streaming ACP text chunks."""
 
     def __init__(self, config: SegmentedReplyConfig | None = None) -> None:
         self.config = config or SegmentedReplyConfig()
         self._buffer: str = ""
         self._total_seen_chars: int = 0
         self._emitted_count: int = 0
-        self._bypass: bool = (not self.config.enabled) or (self.config.max_bubbles <= 1)
+        self._hard_disabled: bool = (not self.config.enabled) or (self.config.max_bubbles <= 1)
+        self._fallback_bypass: bool = self._hard_disabled
+        self._explicit_mode: bool = False
         self._suppressed: bool = False
+        self._tool_paused: bool = False
         self._finished: bool = False
 
     @property
@@ -471,36 +721,111 @@ class StreamingBubbleChunker:
 
     @property
     def bypassed(self) -> bool:
-        return self._bypass
+        return self._hard_disabled or (self._fallback_bypass and not self._explicit_mode)
+
+    @property
+    def explicit_mode(self) -> bool:
+        return self._explicit_mode
+
+    @property
+    def has_buffered_text(self) -> bool:
+        return bool(sanitize_message_breaks(self._buffer).strip())
 
     def suppress(self) -> None:
-        """Stop streaming emission (e.g. when router invokes a worker dispatch tool)."""
+        """Permanently stop streaming emission (e.g. worker dispatched or policy denied)."""
         self._suppressed = True
+
+    def begin_tool_call(self) -> None:
+        """Pause streaming while a non-dispatch tool call runs, clearing unemitted pre-tool scratch."""
+        if self._suppressed or self._finished:
+            return
+        self._tool_paused = True
+        self._buffer = ""
+        if self._emitted_count == 0:
+            self._total_seen_chars = 0
+            self._fallback_bypass = self._hard_disabled
+            self._explicit_mode = False
+
+    def end_tool_call(self) -> None:
+        """Resume streaming segmentation once non-dispatch tool call(s) finish."""
+        if not self._suppressed:
+            self._tool_paused = False
 
     def feed(self, chunk: str) -> list[str]:
         """Consume one streaming text piece and return any newly completed safe bubbles."""
-        if self._finished or not chunk:
+        if self._finished or not chunk or self._suppressed:
             return []
-        self._buffer += chunk
-        self._total_seen_chars += len(chunk)
+        if self._tool_paused:
+            self._tool_paused = False
 
-        if self._suppressed or self._bypass:
-            return []
+        normalized_chunk = _normalize_newlines(chunk)
+        self._buffer += normalized_chunk
+        self._total_seen_chars += len(normalized_chunk)
 
-        normalized = normalize_segment_text(self._buffer)
-        # If heavy/structured content or max length triggers at ANY point (before or after Bubble 1),
-        # stop further incremental splitting so the remaining content stays intact as one bubble.
-        if self._total_seen_chars > self.config.max_total_chars or is_structured_block(normalized):
-            self._bypass = True
+        if self._hard_disabled:
             return []
 
-        # Never split if we already hit max_bubbles - 1 (last slot accumulates remainder cleanly).
         if self._emitted_count >= max(1, self.config.max_bubbles) - 1:
+            if not self._explicit_mode and has_explicit_break(self._buffer):
+                self._explicit_mode = True
             return []
 
+        if not self._explicit_mode and has_explicit_break(self._buffer):
+            self._explicit_mode = True
+
+        if self._explicit_mode:
+            return self._drain_explicit_ready()
+
+        if self._fallback_bypass:
+            return []
+
+        if self._total_seen_chars > self.config.max_total_chars or is_structured_block(self._buffer):
+            self._fallback_bypass = True
+            return []
+
+        return self._drain_fallback_ready()
+
+    def _drain_explicit_ready(self) -> list[str]:
         ready: list[str] = []
-        working = normalized
-        while self._emitted_count < max(1, self.config.max_bubbles) - 1:
+        max_early = max(1, self.config.max_bubbles) - 1
+        while self._emitted_count < max_early:
+            spans = find_explicit_break_spans(self._buffer)
+            if not spans:
+                break
+            start, end = spans[0]
+            head = self._buffer[:start].strip()
+            tail = self._buffer[end:]
+            if not head:
+                self._buffer = tail
+                continue
+            if is_lead_in_paragraph(head):
+                # Keep lead-in colon sentence glued to whatever follows the break tag.
+                self._buffer = f"{head}\n\n{tail.lstrip()}"
+                continue
+            if len(head) < self.config.min_first_chars and not _is_standalone_card_or_attachment(head):
+                self._buffer = f"{head}\n\n{tail.lstrip()}"
+                continue
+            # Wait for at least 1 real non-tag character after the break so trailing `<message_break/>`
+            # at EOF never triggers an empty tail, and partial consecutive tags never split prematurely.
+            tail_stripped = tail.lstrip()
+            if not tail_stripped or _is_partial_break_tag(tail_stripped):
+                break
+            if _EXPLICIT_SPLIT_RE.match(tail_stripped):
+                # Collapse consecutive tags cleanly and check what follows.
+                next_m = _EXPLICIT_SPLIT_RE.match(tail_stripped)
+                assert next_m is not None
+                self._buffer = f"{head}<message_break/>{tail_stripped[next_m.end():]}"
+                continue
+            ready.append(head)
+            self._emitted_count += 1
+            self._buffer = tail
+        return ready
+
+    def _drain_fallback_ready(self) -> list[str]:
+        ready: list[str] = []
+        working = self._buffer
+        max_early = max(1, self.config.max_bubbles) - 1
+        while self._emitted_count < max_early:
             match = _PARAGRAPH_SPLIT_RE.search(working)
             if match is None:
                 break
@@ -509,33 +834,28 @@ class StreamingBubbleChunker:
             if not head:
                 working = tail
                 continue
-            # Protect fences, structured blocks, unbalanced inline code, and introductory colons.
+            if _has_trailing_partial_break_tag(head):
+                break
             if (
                 has_unclosed_fence(head)
                 or has_unclosed_inline_code(head)
                 or is_structured_block(head)
             ):
-                self._bypass = True
+                self._fallback_bypass = True
                 break
             if is_lead_in_paragraph(head):
-                # Keep lead-in sentence attached to whatever follows.
                 break
             tail_stripped = tail.strip()
             if _looks_like_structured_start(tail_stripped):
-                # Next paragraph looks like code/list/table/card/link/attachment — hold & wait!
                 if is_structured_block(tail_stripped):
-                    self._bypass = True
+                    self._fallback_bypass = True
                 break
-            # Require a short lookahead into the next paragraph so we never prematurely emit
-            # an intro sentence right before ```code / ```momo-choices / lists / links arrive.
             if len(tail_stripped) < self.config.lookahead_chars:
                 break
             min_len = self.config.min_first_chars if self._emitted_count == 0 else self.config.min_bubble_chars
             if len(head) < min_len:
-                # Hold tiny fragment so it merges with the next paragraph rather than emitting an orphan.
                 break
             if self._emitted_count == 0 and (len(head) + len(tail_stripped)) < self.config.min_total_chars_for_split:
-                # Avoid splitting brief two-line greetings before we know the reply is genuinely multi-beat.
                 break
             ready.append(head)
             self._emitted_count += 1
@@ -553,18 +873,40 @@ class StreamingBubbleChunker:
             self._buffer = ""
             return []
 
-        remainder = normalize_segment_text(self._buffer).strip()
+        raw = _normalize_newlines(self._buffer).strip()
         self._buffer = ""
-        if not remainder:
+        if not raw:
             return []
 
-        if self._bypass:
+        if self._hard_disabled:
+            cleaned = sanitize_message_breaks(raw).strip()
+            if not cleaned:
+                return []
             self._emitted_count += 1
-            return [remainder]
+            return [cleaned]
+
+        if self._explicit_mode or has_explicit_break(raw):
+            self._explicit_mode = True
+            remaining_slots = max(1, self.config.max_bubbles - self._emitted_count)
+            bubbles = split_into_bubbles(
+                raw,
+                self.config,
+                max_bubbles_override=remaining_slots,
+                allow_leading_bypass=False,
+            )
+            self._emitted_count += len(bubbles)
+            return bubbles
+
+        if self._fallback_bypass:
+            cleaned = sanitize_message_breaks(raw).strip()
+            if not cleaned:
+                return []
+            self._emitted_count += 1
+            return [cleaned]
 
         remaining_slots = max(1, self.config.max_bubbles - self._emitted_count)
         bubbles = split_into_bubbles(
-            remainder,
+            raw,
             self.config,
             max_bubbles_override=remaining_slots,
             allow_leading_bypass=(self._emitted_count == 0),
@@ -612,11 +954,11 @@ async def interruptible_sleep(
     *,
     should_abort: Callable[[], bool],
     poll_interval_s: float = 0.04,
+    wake_event: asyncio.Event | None = None,
 ) -> bool:
-    """Sleep up to `seconds`, returning `True` immediately if `should_abort()` becomes True."""
-    import asyncio
-    import time
-
+    """Sleep up to `seconds`, returning `True` immediately if `should_abort()` becomes True
+    or `wake_event` is set while aborting.
+    """
     if seconds <= 0.0:
         return should_abort()
     deadline = time.monotonic() + seconds
@@ -624,7 +966,16 @@ async def interruptible_sleep(
     while True:
         if should_abort():
             return True
+        if wake_event is not None and wake_event.is_set():
+            return should_abort()
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
             return should_abort()
-        await asyncio.sleep(min(step, remaining))
+        wait_for = min(step, remaining)
+        if wake_event is not None:
+            try:
+                await asyncio.wait_for(wake_event.wait(), timeout=wait_for)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(wait_for)

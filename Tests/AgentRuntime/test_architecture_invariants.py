@@ -967,10 +967,11 @@ jobs:
 
         # Mutation 5: passing delivery_cwd inside _run_chat_worker breaks worktree scoping and fails.
         m5 = gw_src.replace(
-            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        direct_run_id=target_run_id,',
-            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
+            'result_outcome="completed",\n                        channel={\n                            "id": str(target["thread_id"]),\n                            "address": {"messageId": str(target["message_id"])},\n                        },\n                        direct_run_id=target_run_id,',
+            'result_outcome="completed",\n                        channel={\n                            "id": str(target["thread_id"]),\n                            "address": {"messageId": str(target["message_id"])},\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
             1,
         )
+        self.assertNotEqual(m5, gw_src, "Mutation 5 target must match _run_chat_worker")
         v5 = INV._find_agy_chat_router_isolation_violations(m5, pol_src, mcp_src)
         self.assertTrue(any("delivery_cwd" in v for v in v5), v5)
 

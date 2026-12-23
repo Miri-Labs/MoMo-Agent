@@ -25,14 +25,19 @@ from backends.agy import (
     SEGMENTED_REPLY_WAIT_REASON,
     AgyAcpClient,
     AgyGateway,
+    AgyWorkerRunner,
     SegmentedReplyConfig,
     StreamingBubbleChunker,
+    build_proactive_orchestrator_system_prompt,
     compute_bubble_delay,
+    has_explicit_break,
     load_segmented_reply_config,
+    sanitize_message_breaks,
     should_bypass_segmentation,
     split_into_bubbles,
     stitch_assistant_turns,
 )
+from superagent_runtime import MOMO_PROMPT_CONFIG
 import momo_agent
 
 SEGMENTED_FAKE_ACP_SERVER = r'''
@@ -110,6 +115,51 @@ def handle_prompt(rid, params):
         saw_notice = "其余 2 条已因主人插话取消" in raw_text or "已因主人插话取消" in raw_text
         tag = "NOTICE_OK" if saw_notice else "NOTICE_MISSING"
         emit_chunk(sid, f"收到你的插话啦！旧队列已丢弃（{tag}），直接按新问题回你。")
+    elif "EXPLICIT_MIXED_DELIVERABLE" in text:
+        emit_chunk(sid, "刚把 6 个 GitHub 仓库翻了个底朝天，最硬核的是二进制逆向出来的那批隐藏规则。<message_")
+        time.sleep(0.03)
+        emit_chunk(sid, "break/>附件：[拆解报告](<demo_report.md>)<message_break/>")
+        time.sleep(0.03)
+        emit_chunk(sid, '```momo-choices\n{"kind":"decision","title":"要继续推进 M1 吗？","reply":"推进 M1"}\n```')
+    elif "TOOL_RECOVER_TEST" in text:
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-inspect-1",
+                    "name": "momo_manage_worker",
+                    "status": "in_progress",
+                },
+            },
+        })
+        time.sleep(0.02)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-inspect-1",
+                    "name": "momo_manage_worker",
+                    "status": "completed",
+                },
+            },
+        })
+        emit_chunk(sid, "刚帮你查完进度啦，后台那单正在跑第 3 步。<message_break/>")
+        emit_chunk(sid, "要不要我继续帮你盯着，跑完立刻告诉你？")
+    elif "DISABLED_TAG_LEAK_CHECK" in text:
+        emit_chunk(sid, "先说结论。<message_break/>再补一句细节，顺便提下代码里的 `<message_break/>` 标签。")
+    elif "WORKER_SEGMENTED_TASK" in raw_text:
+        emit_chunk(
+            sid,
+            "刚帮你把后台核查跑完啦，全部指标都对上了。<message_break/>"
+            "附件：[核查报告](<worker_report.md>)<message_break/>"
+            '```momo-choices\n{"kind":"decision","title":"要合进 main 吗？","reply":"合进 main"}\n```',
+        )
     else:
         emit_chunk(sid, "收到啦。")
 
@@ -217,6 +267,101 @@ class TestSegmentedReplyUnit(unittest.TestCase):
         bubbles = split_into_bubbles(text)
         self.assertEqual(len(bubbles), 3)
         self.assertEqual(bubbles[0], "好嘞！")
+
+    def test_explicit_message_break_unlocks_mixed_prose_attachment_and_choices_cards(self) -> None:
+        text = (
+            "刚把 6 个 GitHub 仓库翻了个底朝天，最硬核的是二进制逆向出来的那批隐藏规则。"
+            "<message_break/>"
+            "附件：[拆解报告](<report.md>)"
+            "<message_break/>"
+            '```momo-choices\n{"kind":"decision","title":"推进 M1？","reply":"推进 M1"}\n```'
+        )
+        self.assertTrue(has_explicit_break(text))
+        self.assertFalse(should_bypass_segmentation(text))
+        bubbles = split_into_bubbles(text)
+        self.assertEqual(len(bubbles), 3)
+        self.assertTrue(bubbles[0].startswith("刚把 6 个"))
+        self.assertEqual(bubbles[1], "附件：[拆解报告](<report.md>)")
+        self.assertTrue(bubbles[2].startswith("```momo-choices"))
+        for b in bubbles:
+            self.assertNotIn("<message_break", b)
+
+    def test_explicit_message_break_preserves_intra_bubble_newlines_and_code_blocks(self) -> None:
+        text = (
+            "第一泡第一段。\n\n第一泡第二段，代码里写 `<message_break/>` 不会被误切。"
+            "<message_break />"
+            "```html\n<message_break/>\n```\n\n这段代码块里的标签也必须原样保留。"
+        )
+        bubbles = split_into_bubbles(text)
+        self.assertEqual(len(bubbles), 2)
+        self.assertIn("\n\n第一泡第二段", bubbles[0])
+        self.assertIn("`<message_break/>`", bubbles[0])
+        self.assertIn("```html\n<message_break/>\n```", bubbles[1])
+
+    def test_disabled_or_capped_segmentation_strips_outside_tags_without_leaking(self) -> None:
+        raw = "<message_break/>第一句。<message_break/><message_break/>第二句，但 `<message_break/>` 保留。<message_break/>"
+        disabled = SegmentedReplyConfig(enabled=False)
+        out_disabled = split_into_bubbles(raw, disabled)
+        self.assertEqual(out_disabled, ["第一句。\n\n第二句，但 `<message_break/>` 保留。"])
+
+        capped = SegmentedReplyConfig(enabled=True, max_bubbles=1)
+        out_capped = split_into_bubbles(raw, capped)
+        self.assertEqual(out_capped, ["第一句。\n\n第二句，但 `<message_break/>` 保留。"])
+
+        self.assertEqual(
+            sanitize_message_breaks("```xml\n<message_break/>\n```<message_break/>正文"),
+            "```xml\n<message_break/>\n```\n\n正文",
+        )
+
+    def test_explicit_lead_in_colon_merges_forward_into_list_or_attachment(self) -> None:
+        list_case = "主要有两个结论：<message_break/>- 第一条结论\n- 第二条结论"
+        self.assertEqual(split_into_bubbles(list_case), ["主要有两个结论：\n\n- 第一条结论\n- 第二条结论"])
+
+        att_case = "报告如下：<message_break/>附件：[下载 PDF](<report.pdf>)"
+        self.assertEqual(split_into_bubbles(att_case), ["报告如下：\n\n附件：[下载 PDF](<report.pdf>)"])
+
+    def test_streaming_chunker_explicit_partial_tag_and_upgrade_from_fallback_bypass(self) -> None:
+        # Chunk 1 contains a URL (triggers fallback bypass), then `<message_break/>` arrives split across chunks.
+        chunker = StreamingBubbleChunker(SegmentedReplyConfig(max_bubbles=4))
+        self.assertEqual(chunker.feed("PR 已经更新在 https://github.com/Miri-Labs/MoMo-Agent/pull/453 。"), [])
+        self.assertTrue(chunker.bypassed)
+        self.assertEqual(chunker.feed("<message_"), [])
+        self.assertEqual(chunker.feed("break/>"), [])
+        emitted = chunker.feed("附件：[预览](<card.html>)")
+        self.assertTrue(chunker.explicit_mode)
+        self.assertFalse(chunker.bypassed)
+        self.assertEqual(emitted, ["PR 已经更新在 https://github.com/Miri-Labs/MoMo-Agent/pull/453 。"])
+        tail = chunker.finish()
+        self.assertEqual(tail, ["附件：[预览](<card.html>)"])
+
+    def test_streaming_chunker_tool_call_pause_and_post_tool_recovery(self) -> None:
+        chunker = StreamingBubbleChunker(SegmentedReplyConfig(max_bubbles=4))
+        self.assertEqual(chunker.feed("我先查一下"), [])
+        chunker.begin_tool_call()
+        chunker.end_tool_call()
+        emitted = chunker.feed("查完啦，后台任务一切正常。<message_break/>要继续盯着吗？")
+        self.assertEqual(emitted, ["查完啦，后台任务一切正常。"])
+        self.assertEqual(chunker.finish(), ["要继续盯着吗？"])
+
+    def test_delay_curve_deducts_elapsed_generation_time(self) -> None:
+        cfg = SegmentedReplyConfig(min_delay_s=0.70, max_delay_s=1.55, jitter_s=0.0)
+        base = compute_bubble_delay("这是一段用于测试耗时扣除的中等长度气泡文本。", 1, cfg)
+        deducted = compute_bubble_delay("这是一段用于测试耗时扣除的中等长度气泡文本。", 1, cfg, elapsed_s=0.4)
+        self.assertAlmostEqual(deducted, max(0.0, base - 0.4), places=5)
+        self.assertEqual(compute_bubble_delay("任意气泡", 1, cfg, elapsed_s=5.0), 0.0)
+        self.assertEqual(compute_bubble_delay("首泡永远零假延", 0, cfg, elapsed_s=0.0), 0.0)
+
+    def test_anti_ai_prompt_rules_in_communication_and_segmented_hint(self) -> None:
+        comm = MOMO_PROMPT_CONFIG["communication"]
+        self.assertIn("日常闲聊默认不加粗", comm)
+        self.assertIn("禁用 `#` 多级标题", comm)
+        self.assertIn("严禁留悬空冒号", comm)
+        self.assertIn("避免电报体碎片", comm)
+        self.assertIn("我已经处理完啦", comm)
+        self.assertIn("绝不在 `options` 数组里额外塞冗余的“不用了/取消”", comm)
+        self.assertIn("<message_break/>", SEGMENTED_REPLY_PROMPT_HINT)
+        self.assertIn("禁止把引子句与紧随其后的 Markdown 列表拆开", SEGMENTED_REPLY_PROMPT_HINT)
+        self.assertIn("默认不加粗", SEGMENTED_REPLY_PROMPT_HINT)
 
     def test_structured_markdown_links_attachments_and_cards_bypass_segmentation(self) -> None:
         samples = [
@@ -611,6 +756,322 @@ class TestAgyGatewaySegmentedIntegration(unittest.IsolatedAsyncioTestCase):
         ).fetchone()
         self.assertIsNone(run_row["wait_reason"])
         self.assertEqual(push_calls, [], f"Cancelled turn must not emit a completion push: {push_calls}")
+
+    async def test_explicit_message_break_mixed_prose_attachment_and_choices_streaming_e2e(self) -> None:
+        workspace = self.data_dir / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        (workspace / "demo_report.md").write_text("# 拆解报告\n\n核验内容完整。", encoding="utf-8")
+
+        push_calls: list[str] = []
+        orig_emit = self.gateway.push.emit
+
+        def _spy_emit(key, kind, **kwargs):
+            push_calls.append(str(key))
+            return orig_emit(key, kind, **kwargs)
+
+        self.gateway.push.emit = _spy_emit
+
+        run_id = await self._send_chat("EXPLICIT_MIXED_DELIVERABLE")
+        self.assertEqual(await self._wait_run_settled(run_id), "completed")
+
+        rows = self.gateway.store.db.execute(
+            "SELECT content, attachments_json FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(rows), 3, f"Expected 3 explicit bubbles, got {[r['content'] for r in rows]}")
+        self.assertIn("二进制逆向", rows[0]["content"])
+        self.assertNotIn("<message_break", rows[0]["content"])
+        att_list = json.loads(rows[1]["attachments_json"] or "[]")
+        self.assertEqual(len(att_list), 1)
+        self.assertEqual(att_list[0]["name"], "demo_report.md")
+        self.assertIn("```momo-choices", rows[2]["content"])
+        for row in rows:
+            self.assertNotIn("<message_break", row["content"])
+        self.assertEqual(len(push_calls), 1, f"Expected 1 push across 3 explicit bubbles, got {push_calls}")
+
+    async def test_tool_call_recovery_resumes_segmented_reply_after_non_dispatch_tool(self) -> None:
+        push_calls: list[str] = []
+        orig_emit = self.gateway.push.emit
+
+        def _spy_emit(key, kind, **kwargs):
+            push_calls.append(str(key))
+            return orig_emit(key, kind, **kwargs)
+
+        self.gateway.push.emit = _spy_emit
+
+        run_id = await self._send_chat("TOOL_RECOVER_TEST")
+        self.assertEqual(await self._wait_run_settled(run_id), "completed")
+
+        rows = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(rows), 2, f"Expected 2 bubbles after tool recovery, got {[r['content'] for r in rows]}")
+        self.assertIn("正在跑第 3 步", rows[0]["content"])
+        self.assertIn("继续帮你盯着", rows[1]["content"])
+        self.assertEqual(len(push_calls), 1)
+
+    async def test_main_session_lock_released_during_pacing_for_fast_barge_in(self) -> None:
+        self.gateway._segmented_reply_config = SegmentedReplyConfig(
+            enabled=True,
+            min_delay_s=1.8,
+            max_delay_s=2.0,
+            jitter_s=0.0,
+            delay_scale=1.0,
+            poll_interval_s=0.04,
+        )
+        run1 = await self._send_chat("BARGE_IN_TEST")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            rows = self.gateway.store.db.execute(
+                "SELECT content FROM messages WHERE run_id=? AND role='assistant'",
+                (run1,),
+            ).fetchall()
+            if len(rows) >= 1 and not self.gateway._main_session_lock.locked():
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertFalse(
+            self.gateway._main_session_lock.locked(),
+            "Main session lock must be released during outbound bubble pacing so barge-in runs immediately",
+        )
+        t0 = time.monotonic()
+        run2 = await self._send_chat("BARGE_IN_FOLLOWUP")
+        self.assertEqual(await self._wait_run_settled(run2), "completed")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"Barge-in follow-up took too long ({elapsed:.2f}s); lock or sleep blocked")
+        self.assertEqual(await self._wait_run_settled(run1), "completed")
+
+        run2_rows = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            (run2,),
+        ).fetchall()
+        self.assertEqual(len(run2_rows), 1)
+        self.assertIn("NOTICE_OK", run2_rows[0]["content"])
+
+    async def test_disabled_gateway_strips_raw_message_break_tags(self) -> None:
+        self.gateway._segmented_reply_enabled = False
+        self.gateway._segmented_reply_config = SegmentedReplyConfig(enabled=False)
+        run_id = await self._send_chat("DISABLED_TAG_LEAK_CHECK")
+        self.assertEqual(await self._wait_run_settled(run_id), "completed")
+
+        rows = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("先说结论。", rows[0]["content"])
+        self.assertIn("`<message_break/>`", rows[0]["content"])
+        # Ensure outside-code tag was stripped cleanly.
+        self.assertNotIn("先说结论。<message_break/>", rows[0]["content"])
+
+    async def test_background_worker_and_proactive_segmented_delivery_single_push_and_unseen_stitch(self) -> None:
+        push_calls: list[tuple[str, str]] = []
+        orig_emit = self.gateway.push.emit
+
+        def _spy_emit(key, kind, **kwargs):
+            push_calls.append((str(key), str(kwargs.get("run_id") or "")))
+            return orig_emit(key, kind, **kwargs)
+
+        self.gateway.push.emit = _spy_emit
+
+        # 1. Explicit background Chat Worker segmented delivery (prose + worktree attachment + momo-choices).
+        ticket_id = f"agy-chat-{uuid.uuid4().hex[:8]}"
+        worktree_dir = self.gateway.dsh_work_dir / ticket_id
+        worktree_dir.mkdir(parents=True, exist_ok=True)
+        (worktree_dir / "worker_report.md").write_text("# Worker Report\n\nAll green.", encoding="utf-8")
+
+        run_id = f"run_worker_{uuid.uuid4().hex[:8]}"
+        msg_id = f"msg-{uuid.uuid4().hex[:8]}"
+        thread_id = f"chat:work:{run_id}"
+        now = time.time()
+        with self.gateway.bridge.db:
+            self.gateway.bridge.db.execute(
+                """INSERT INTO triggers(
+                       id, kind, thread_id, message_id, actor_id, actor_name,
+                       addressed, human, observed, text, at_iso, run_id, polled_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    f"momo:{msg_id}",
+                    "chat",
+                    thread_id,
+                    msg_id,
+                    "user",
+                    "主人",
+                    1,
+                    1,
+                    0,
+                    "跑后台核查",
+                    "2026-12-23T11:00:00+08:00",
+                    run_id,
+                    now,
+                ),
+            )
+            self.gateway.bridge.db.execute(
+                """INSERT INTO chat_runs(
+                       run_id, operation_id, session_id, work_id, title, status,
+                       ticket_id, intent, cancellable, trigger_id, created_at, updated_at
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    run_id,
+                    None,
+                    self.gateway.store.identity["root"],
+                    f"work:{run_id}",
+                    "后台核查",
+                    "started",
+                    ticket_id,
+                    "new",
+                    1,
+                    f"momo:{msg_id}",
+                    now,
+                    now,
+                ),
+            )
+        self.gateway._upsert_ticket(
+            {
+                "id": ticket_id,
+                "title": "后台核查",
+                "state": "ended",
+                "strength": "explicit",
+                "directory": str(worktree_dir),
+                "ended": {"outcome": "completed"},
+            }
+        )
+
+        delivered = await self.gateway._deliver_segmented_reply(
+            out_id_prefix=f"agy-out-{run_id}",
+            text=(
+                "刚帮你把后台核查跑完啦，全部指标都对上了。<message_break/>"
+                "附件：[核查报告](<worker_report.md>)<message_break/>"
+                '```momo-choices\n{"kind":"decision","title":"要合进 main 吗？","reply":"合进 main"}\n```'
+            ),
+            ticket_id=ticket_id,
+            result_outcome="completed",
+            channel={"id": thread_id, "address": {"messageId": msg_id}},
+            direct_run_id=run_id,
+        )
+        self.assertEqual(delivered, 3)
+
+        worker_rows = self.gateway.store.db.execute(
+            "SELECT content, attachments_json FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            (run_id,),
+        ).fetchall()
+        self.assertEqual(len(worker_rows), 3)
+        self.assertIn("全部指标都对上了", worker_rows[0]["content"])
+        worker_atts = json.loads(worker_rows[1]["attachments_json"] or "[]")
+        self.assertEqual(len(worker_atts), 1)
+        self.assertEqual(worker_atts[0]["name"], "worker_report.md")
+        self.assertIn("```momo-choices", worker_rows[2]["content"])
+        worker_run = self.gateway.bridge.db.execute(
+            "SELECT status, wait_reason FROM chat_runs WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        self.assertEqual(worker_run["status"], "completed")
+        self.assertIsNone(worker_run["wait_reason"])
+        self.assertEqual(len(push_calls), 1, f"Background worker segmented reply must emit 1 push, got {push_calls}")
+
+        # 2. Proactive segmented reply (prose + choices) creates 1 run_id, 1 push, and stitches cleanly in unseen tail.
+        proactive_tid = f"agy-work-{uuid.uuid4().hex[:8]}"
+        self.gateway._upsert_ticket(
+            {
+                "id": proactive_tid,
+                "title": "会议改期提醒",
+                "state": "ended",
+                "strength": "inferred",
+                "ended": {"outcome": "completed"},
+            }
+        )
+        proactive_delivered = await self.gateway._deliver_segmented_reply(
+            out_id_prefix=f"agy-proactive-{proactive_tid}",
+            text=(
+                "刚看到飞书群把明天 17:00 的评审改到了 18:00，核对了一下你 18:00 是空着的。<message_break/>"
+                '```momo-choices\n{"kind":"decision","title":"要顺手改到 18:00 吗？","reply":"改到 18:00"}\n```'
+            ),
+            ticket_id=proactive_tid,
+            channel={"id": f"proactive:{proactive_tid}"},
+        )
+        self.assertEqual(proactive_delivered, 2)
+        proactive_run_id = f"run_proactive_{proactive_tid}"
+        proactive_rows = self.gateway.store.db.execute(
+            "SELECT content FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            (proactive_run_id,),
+        ).fetchall()
+        self.assertEqual(len(proactive_rows), 2)
+        proactive_run = self.gateway.bridge.db.execute(
+            "SELECT status, wait_reason FROM chat_runs WHERE run_id=?",
+            (proactive_run_id,),
+        ).fetchone()
+        self.assertEqual(proactive_run["status"], "completed")
+        self.assertIsNone(proactive_run["wait_reason"])
+        # Total pushes across worker (3 bubbles) + proactive (2 bubbles) = exactly 2 pushes (1 each)!
+        self.assertEqual(len(push_calls), 2, f"Expected 1 push per segmented turn, got {push_calls}")
+
+        # `_unseen_assistant_messages_since` stitches each multi-bubble run into ONE `[Momo 后台/主动回复]` entry.
+        unseen_text, _ = self.gateway._unseen_assistant_messages_since(0)
+        self.assertEqual(unseen_text.count("[Momo 后台/主动回复]"), 2)
+        self.assertIn("全部指标都对上了", unseen_text)
+        self.assertIn("改到了 18:00", unseen_text)
+
+    async def test_worker_and_proactive_prompts_include_segmented_hint_only_when_enabled(self) -> None:
+        pro_off = build_proactive_orchestrator_system_prompt(None, segmented_reply=False)
+        pro_on = build_proactive_orchestrator_system_prompt(None, segmented_reply=True)
+        self.assertNotIn("<message_break/>", pro_off)
+        self.assertIn("<message_break/>", pro_on)
+
+        # Verify AgyWorkerRunner injects SEGMENTED_REPLY_PROMPT_HINT only when segmented_reply=True
+        # and strips `<message_break/>` from WorkerResult.summary while keeping reply_text intact for pacing.
+        captured_prompts: list[str] = []
+
+        class _CapturingClient(AgyAcpClient):
+            def new_session(self, *, cwd=None, system_prompt_append="", model="", mode="", mcp_servers=(), timeout=30.0):
+                captured_prompts.append(system_prompt_append)
+                return super().new_session(
+                    cwd=cwd,
+                    system_prompt_append=system_prompt_append,
+                    model=model,
+                    mode=mode,
+                    mcp_servers=mcp_servers,
+                    timeout=timeout,
+                )
+
+        def _make_cap(cwd: Path) -> AgyAcpClient:
+            return _CapturingClient(
+                cwd=cwd,
+                cmd_override=[sys.executable, "-u", str(self.fake_script)],
+                env=dict(os.environ),
+            )
+
+        worker_off = AgyWorkerRunner(
+            self.data_dir,
+            client_factory=_make_cap,
+            worktrees_root=self.tmp_dir / "wt-off",
+            segmented_reply=False,
+        )
+        res_off = await asyncio.to_thread(
+            worker_off.run_task,
+            title="WORKER_SEGMENTED_TASK",
+            scope="WORKER_SEGMENTED_TASK",
+            is_explicit_chat=True,
+        )
+        self.assertNotIn(SEGMENTED_REPLY_PROMPT_HINT, captured_prompts[-1])
+        self.assertNotIn("<message_break/>", res_off.summary)
+        self.assertIn("<message_break/>", res_off.reply_text)
+
+        worker_on = AgyWorkerRunner(
+            self.data_dir,
+            client_factory=_make_cap,
+            worktrees_root=self.tmp_dir / "wt-on",
+            segmented_reply=True,
+        )
+        res_on = await asyncio.to_thread(
+            worker_on.run_task,
+            title="WORKER_SEGMENTED_TASK",
+            scope="WORKER_SEGMENTED_TASK",
+            is_explicit_chat=True,
+        )
+        self.assertIn(SEGMENTED_REPLY_PROMPT_HINT, captured_prompts[-1])
+        self.assertNotIn("<message_break/>", res_on.summary)
+        self.assertIn("<message_break/>", res_on.reply_text)
 
 
 if __name__ == "__main__":

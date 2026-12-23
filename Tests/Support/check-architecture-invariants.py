@@ -1944,14 +1944,27 @@ def _find_agy_chat_router_isolation_violations(
 
     # 5. gateway.py: _run_chat_worker must use dedicated _chat_worker_sem and worktree-scoped deliverable resolution.
     fn_chat_worker = _find_func_ast(gw_ast, "_run_chat_worker", class_name="AgyGateway")
+    fn_deliver_segmented = _find_func_ast(gw_ast, "_deliver_segmented_reply", class_name="AgyGateway")
+    has_chat_worker_delivery = bool(
+        fn_chat_worker is not None
+        and (
+            _ast_has_call(fn_chat_worker, "_deliver_outbound", attr_only=True)
+            or (
+                _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", attr_only=True)
+                and fn_deliver_segmented is not None
+                and _ast_has_call(fn_deliver_segmented, "_deliver_outbound", attr_only=True)
+            )
+        )
+    )
     if (
         fn_chat_worker is None
         or not _ast_references_ident(fn_chat_worker, "_chat_worker_sem")
-        or not _ast_has_call(fn_chat_worker, "_deliver_outbound", attr_only=True)
+        or not has_chat_worker_delivery
         or _ast_has_call(fn_chat_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
+        or _ast_has_call(fn_chat_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
     ):
         violations.append(
-            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound without delivery_cwd (preserving isolated worktree scoping)"
+            "backends/agy/gateway.py: _run_chat_worker must guard concurrency with _chat_worker_sem and call _deliver_outbound/_deliver_segmented_reply without delivery_cwd (preserving isolated worktree scoping)"
         )
 
     # 6. mcp_bridge.py: handle_mcp_jsonrpc must conditionally gate CHAT_ROUTER_MCP_TOOLS and router dispatch behind `if router_only:`.
@@ -5487,6 +5500,7 @@ def main() -> int:
         gw_mem_snap_parts = _find_func_ast(gw_ast, "_read_memory_snapshot_parts", class_name="AgyGateway")
         gw_proactive_ctx = _find_func_ast(gw_ast, "_build_proactive_context_pack_sync", class_name="AgyGateway")
         gw_run_worker = _find_func_ast(gw_ast, "_run_proactive_worker", class_name="AgyGateway")
+        gw_deliver_segmented = _find_func_ast(gw_ast, "_deliver_segmented_reply", class_name="AgyGateway")
         gw_get_proactive = _find_func_ast(gw_ast, "handle_get_proactive", class_name="AgyGateway")
         check(
             bool(
@@ -5515,8 +5529,18 @@ def main() -> int:
                 and _ast_has_call(gw_proactive_ctx, "compute_proactive_engagement_feedback")
                 and _ast_has_call(gw_proactive_ctx, "build_life_context_pack")
                 and gw_run_worker is not None
-                and _ast_has_call(gw_run_worker, "_deliver_outbound", attr_only=True)
-                and not _ast_has_call(gw_run_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
+                and (
+                    (
+                        _ast_has_call(gw_run_worker, "_deliver_outbound", attr_only=True)
+                        and not _ast_has_call(gw_run_worker, "_deliver_outbound", required_kw_names={"delivery_cwd"}, attr_only=True)
+                    )
+                    or (
+                        _ast_has_call(gw_run_worker, "_deliver_segmented_reply", attr_only=True)
+                        and not _ast_has_call(gw_run_worker, "_deliver_segmented_reply", required_kw_names={"delivery_cwd"}, attr_only=True)
+                        and gw_deliver_segmented is not None
+                        and _ast_has_call(gw_deliver_segmented, "_deliver_outbound", attr_only=True)
+                    )
+                )
                 and gw_get_proactive is not None
                 and _ast_references_ident(gw_get_proactive, "DEFAULT_PROACTIVE_RULES")
                 and "_proactive_session_id" in agy_gateway_src

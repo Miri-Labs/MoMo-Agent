@@ -8898,7 +8898,16 @@ class SuperAgentGateway:
 
         is_ack = kind == "acknowledgement"
         is_question = kind == "reply" and bool(body.get("attention_id"))
-        intermediate = kind == "reply" and body.get("intermediate") is True and not is_question and chat_channel
+        intermediate = (
+            kind == "reply"
+            and body.get("intermediate") is True
+            and not is_question
+            and (
+                chat_channel
+                or str(body.get("wait_reason") or "").strip() == "segmented_reply"
+                or bool(body.get("suppress_push"))
+            )
+        )
         confirmation = None
         original_id = out_id
         explanation_id = None
@@ -8963,7 +8972,7 @@ class SuperAgentGateway:
         if existing:
             # Older receipts could precede push enqueue. Repair that gap idempotently on replay.
             message = self.store.db.execute("SELECT * FROM messages WHERE id=?", (existing["message_id"],)).fetchone()
-            if message and not is_ack:
+            if message and not is_ack and not (bool(body.get("suppress_push")) and intermediate):
                 self.push.emit("terminal:" + message["source_key"], "final", run_id=message["run_id"],
                                message=self.store._format_message(message), historical=False)
             with self.bridge.db:
@@ -9026,7 +9035,7 @@ class SuperAgentGateway:
                         self.store.identity["root"],
                         work_id,
                         proactive_title,
-                        "completed",
+                        "started" if intermediate else "completed",
                         ticket_id,
                         "new",
                         0,
