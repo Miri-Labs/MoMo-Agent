@@ -2154,7 +2154,10 @@ final class AudioUploadCoordinator {
                             earlyHour: latestEarlyHour ?? TranscriptReadingBoundary.resolvedHour(),
                             eventsHash: latestEventsHash ?? currentSource.eventsHash
                         )
-                    } else if resumedFromSavedPages {
+                    } else if resumedFromSavedPages,
+                              let remoteEventsHash = currentSource.eventsHash,
+                              !remoteEventsHash.isEmpty,
+                              knownEventHashes[currentSource.id] != remoteEventsHash {
                         _ = await refreshMacEventWindowsOnly(
                             currentSource,
                             sessionUUID: sessionUUID,
