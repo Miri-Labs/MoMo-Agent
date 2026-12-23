@@ -1,34 +1,76 @@
 #if os(iOS)
-import UIKit
 import Foundation
+import SwiftUI
+import UIKit
 import MoMoAgentClient
 import MoMoContracts
 
-// MARK: - Presentation Row Models
-
-enum NativeBubblePosition: String, Equatable, Sendable {
-    case single, first, middle, last
+private func L(_ key: String.LocalizationValue) -> String {
+    String(localized: key, bundle: AppLanguage.resourceBundle)
 }
 
+// MARK: - Dynamic Theme Colors (reuses MoMoPalette + adaptive UIKit colors)
+
+enum NativeChatColors {
+    private static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
+        UIColor { $0.userInterfaceStyle == .dark ? dark : light }
+    }
+    private static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> UIColor {
+        UIColor(red: r / 255, green: g / 255, blue: b / 255, alpha: 1)
+    }
+
+    static let canvas = UIColor(MoMoPalette.canvas)
+    static let ink = UIColor(MoMoPalette.ink)
+    static let muted = UIColor(MoMoPalette.muted)
+    static let line = UIColor(MoMoPalette.line)
+    static let lineStrong = dynamic(light: UIColor(white: 28 / 255, alpha: 0.16), dark: UIColor(white: 245 / 255, alpha: 0.16))
+    static let surface = UIColor(MoMoPalette.surface)
+    static let elevated = UIColor(MoMoPalette.paper)
+    static let stageFrame = dynamic(light: rgb(247, 247, 245), dark: rgb(23, 23, 26))
+    static let failure = UIColor(MoMoPalette.failure)
+    static let userBubbleBg = dynamic(light: UIColor(white: 28 / 255, alpha: 1), dark: rgb(46, 46, 51))
+    static let userBubbleFg = dynamic(light: UIColor(white: 252 / 255, alpha: 1), dark: rgb(247, 247, 248))
+    static let userBubbleRing = dynamic(light: UIColor(white: 1, alpha: 0.08), dark: UIColor(white: 1, alpha: 0.11))
+    static let assistantBubbleBg = dynamic(light: rgb(242, 242, 240), dark: rgb(29, 29, 32))
+    static let assistantBubbleRing = dynamic(light: UIColor(white: 28 / 255, alpha: 0.065), dark: UIColor(white: 1, alpha: 0.068))
+    static let codeBg = dynamic(light: rgb(252, 252, 251), dark: UIColor(white: 19 / 255, alpha: 1))
+    static let tapbackBg = dynamic(light: .white, dark: rgb(43, 43, 48))
+
+    static func reactionTint(_ reaction: String) -> UIColor {
+        switch reaction {
+        case "heart": dynamic(light: rgb(201, 88, 88), dark: rgb(226, 120, 120))
+        case "thumbs_down": dynamic(light: rgb(107, 107, 112), dark: rgb(161, 161, 168))
+        case "spark": dynamic(light: rgb(182, 132, 54), dark: rgb(223, 176, 98))
+        case "smile": dynamic(light: rgb(74, 124, 102), dark: rgb(116, 176, 148))
+        default: ink
+        }
+    }
+}
+
+// MARK: - Flat Transcript Row Models
+
+enum NativeBubblePosition: String, Equatable, Sendable { case single, first, middle, last }
+
 enum NativeChatItem: Equatable, Sendable {
-    case historyLoader(HistoryLoaderRow)
-    case timestamp(TimestampRow)
-    case systemNotice(SystemNoticeRow)
+    case historyLoader(loading: Bool, error: String?)
+    case timestamp(id: String, text: String, isFirst: Bool)
+    case systemNotice(id: String, messageID: String, text: String)
     case userTurn(UserTurnRow)
     case assistantProcess(ProcessPartRow)
     case assistantBubble(AssistantBubbleRow)
     case assistantAttachment(AssistantAttachmentRow)
+    case choiceCard(ChoiceCardRow)
     case typing(TypingRow)
 
     var id: String {
         switch self {
         case .historyLoader: "__history_loader__"
-        case .timestamp(let r): r.id
-        case .systemNotice(let r): r.id
+        case .timestamp(let id, _, _), .systemNotice(let id, _, _): id
         case .userTurn(let r): r.id
         case .assistantProcess(let r): r.id
         case .assistantBubble(let r): r.id
         case .assistantAttachment(let r): r.id
+        case .choiceCard(let r): r.id
         case .typing: "__typing__"
         }
     }
@@ -37,7 +79,7 @@ enum NativeChatItem: Equatable, Sendable {
         switch self {
         case .userTurn(let r): r.messageID
         case .assistantBubble(let r): "\(r.messageID):reply"
-        case .systemNotice(let r): r.messageID
+        case .systemNotice(_, let mid, _): mid
         default: nil
         }
     }
@@ -46,135 +88,95 @@ enum NativeChatItem: Equatable, Sendable {
         switch self {
         case .userTurn(let r): [r.messageID]
         case .assistantBubble(let r): [r.messageID]
-        case .assistantProcess(let r): r.messageIDs
         case .assistantAttachment(let r): r.messageIDs
-        case .systemNotice(let r): [r.messageID]
+        case .choiceCard(let r): [r.messageID]
+        case .assistantProcess(let r): r.messageIDs
+        case .systemNotice(_, let mid, _): [mid]
         default: []
         }
     }
 
-    struct HistoryLoaderRow: Equatable, Sendable {
-        let loading: Bool
-        let error: String?
-    }
-
-    struct TimestampRow: Equatable, Sendable {
-        let id: String
-        let text: String
-        let isFirst: Bool
-    }
-
-    struct SystemNoticeRow: Equatable, Sendable {
-        let id: String
-        let messageID: String
-        let text: String
-    }
-
     struct AttachmentItem: Equatable, Sendable {
-        struct HTMLPreview: Equatable, Sendable {
-            let badge: String?
-            let heading: String?
-            let summary: String?
-            let actions: [String]
-            let isStory: Bool
-        }
-        let id: String
+        let block: ChatRenderSnapshot.Message.Block
         let attachmentID: UUID?
-        let name: String
-        let title: String
-        let previewDataURL: String?
-        let kind: String
-        let mediaType: String
         let cardKind: String
-        let format: String
-        let size: String
-        let excerpt: String?
-        let duration: String?
-        let aspectRatio: Double?
-        let htmlPreview: HTMLPreview?
-        let isGenerating: Bool
+
+        var id: String { block.id }
+        var name: String { block.name ?? "" }
+        var title: String { block.title?.isEmpty == false ? block.title! : name }
+        var previewDataURL: String? { block.preview }
+        var kind: String { block.kind ?? "file" }
+        var mediaType: String { block.mediaType ?? "" }
+        var format: String { block.format ?? "" }
+        var size: String { block.size ?? "" }
+        var excerpt: String? { block.excerpt }
+        var duration: String? { block.duration }
+        var aspectRatio: Double? { block.aspectRatio }
+        var htmlPreview: ChatRenderSnapshot.Message.Block.HTMLPreview? { block.htmlPreview }
+        var isGenerating: Bool { block.isGenerating == true }
     }
 
     struct UserTurnRow: Equatable, Sendable {
-        let id: String
-        let messageID: String
-        let turnID: String
-        let text: String
+        let id, messageID, turnID, text: String
         let attachments: [AttachmentItem]
         let delivery: String?
         let showReceipt: Bool
-        let deliveryError: String?
-        let deliveryAction: String?
-        var spinePosition: NativeBubblePosition
-        var continuesToNext: Bool
+        let deliveryError, deliveryAction: String?
+        var spinePosition: NativeBubblePosition = .single
+        var continuesToNext = false
     }
 
     struct ProcessStep: Equatable, Sendable {
         let id: String
         let isReasoning: Bool
-        let text: String
-        let redacted: Bool
-        let toolName: String
-        let toolLabel: String
-        let toolState: String
-        let toolPreview: String
-        let toolOutcome: String
-        let toolInputPretty: String
-        let toolOutput: String?
-        let isActive: Bool
+        let label, detail: String
+        let failed, isActive: Bool
     }
 
     struct ActionCardModel: Equatable, Sendable {
         let actionID: UUID
-        let kind: String
-        let state: String
-        let statusText: String
-        let title: String
-        let timeText: String?
-        let detailText: String?
+        let kind, state, statusText, title: String
+        let timeText, detailText: String?
     }
 
     struct ProcessPartRow: Equatable, Sendable {
         let id: String
-        let turnID: String
         let messageIDs: [String]
         let summary: String
         let completed: Bool
-        let busy: Bool
         let steps: [ProcessStep]
         let actionCards: [ActionCardModel]
     }
 
     struct AssistantBubbleRow: Equatable, Sendable {
-        let id: String
-        let messageID: String
-        let turnID: String
-        let markdown: String
+        let id, messageID, markdown: String
         let streaming: Bool
         let reaction: String?
-        let canFeedback: Bool
-        let canRegenerate: Bool
-        let chatFeedbackSupported: Bool
-        let feedbackSyncEpoch: Int
-        let choiceStates: [String: ChatChoiceState]
-        var spinePosition: NativeBubblePosition
-        var continuesToNext: Bool
+        let canFeedback, canRegenerate: Bool
+        var spinePosition: NativeBubblePosition = .single
+        var continuesToNext = false
     }
 
     struct AssistantAttachmentRow: Equatable, Sendable {
         let id: String
-        let turnID: String
         let messageIDs: [String]
         let item: AttachmentItem
-        var spinePosition: NativeBubblePosition
-        var continuesToNext: Bool
+        var spinePosition: NativeBubblePosition = .single
+        var continuesToNext = false
+    }
+
+    struct ChoiceCardRow: Equatable, Sendable {
+        let id, messageID: String
+        let cardIndex: Int
+        let spec: NativeChoiceSpec
+        let serverState: ChatChoiceState?
+        let supportsFeedback: Bool
     }
 
     struct TypingRow: Equatable, Sendable {
         let waiting: Bool
         let statusLabel: String?
         let isContextFailed: Bool
-        let reserveSlot: Bool
     }
 }
 
@@ -182,180 +184,96 @@ enum NativeChatItem: Equatable, Sendable {
 
 struct NativeChoiceSpec: Equatable, Sendable {
     enum Mode: String, Equatable, Sendable { case choice, binary }
-    struct Option: Equatable, Sendable {
-        let id: String
-        let label: String
-        let detail: String
-        let reply: String
-        let disposition: String
-    }
+    struct Option: Equatable, Sendable { let id, label, detail, reply, disposition: String }
 
-    let id: String
     let mode: Mode
-    let kind: String
-    let cardID: String
-    let topic: String
-    let title: String
-    let detail: String
+    let kind, cardID, topic, title, detail: String
     let multi: Bool
     let options: [Option]
-    let reply: String
-    let submitLabel: String
-    let dismissLabel: String
-    let doneSubmitBadge: String
-    let doneDismissBadge: String
+    let reply, submitLabel, dismissLabel, doneSubmitBadge, doneDismissBadge: String
 
-    func cardKey(index: Int) -> String {
-        cardID.isEmpty ? "card-\(max(0, index))" : cardID
-    }
+    func cardKey(index: Int) -> String { cardID.isEmpty ? "card-\(max(0, index))" : cardID }
 
     func stateKey(messageID: String, index: Int) -> String {
-        let key = cardKey(index: index)
         let msg = messageID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return msg.isEmpty ? key : "\(msg):\(key)"
+        return msg.isEmpty ? cardKey(index: index) : "\(msg):\(cardKey(index: index))"
     }
 
     func formatReply(selectedIndices: Set<Int>) -> String {
-        if mode == .binary {
-            return !reply.isEmpty ? reply : (!title.isEmpty ? title : submitLabel)
-        }
-        let picked = selectedIndices.sorted().compactMap { $0 >= 0 && $0 < options.count ? options[$0] : nil }
+        if mode == .binary { return !reply.isEmpty ? reply : (!title.isEmpty ? title : submitLabel) }
+        let picked = selectedIndices.sorted().compactMap { options.indices.contains($0) ? options[$0] : nil }
         guard !picked.isEmpty else { return "" }
         if picked.count == 1 { return picked[0].reply.isEmpty ? picked[0].label : picked[0].reply }
-        return picked.enumerated().map { "\($0.offset + 1). \($0.element.reply.isEmpty ? $0.element.label : $0.element.reply)" }.joined(separator: "\n")
+        return picked.enumerated()
+            .map { "\($0.offset + 1). \($0.element.reply.isEmpty ? $0.element.label : $0.element.reply)" }
+            .joined(separator: "\n")
     }
 
     func buildDecision(
-        messageID: String,
-        cardIndex: Int,
-        disposition: String,
-        selectedIndices: Set<Int> = [],
-        reason: String = "",
-        sendReply: Bool = true,
-        updateReason: Bool = false
+        messageID: String, cardIndex: Int, disposition: String,
+        selectedIndices: Set<Int> = [], reason: String = "", sendReply: Bool = true, updateReason: Bool = false
     ) -> ChatChoiceDecisionRequest {
-        let normDisp = disposition == "proceed" ? "proceed" : (disposition == "defer" ? "defer" : "decline")
-        let key = cardKey(index: cardIndex)
-        var selectedIDs: [String] = []
-        var selectedLabels: [String] = []
-        var unselectedLabels: [String] = []
-        var replyText = ""
-        if normDisp == "proceed" {
-            if mode == .binary {
-                selectedIDs = ["proceed"]
-                selectedLabels = [submitLabel]
-                replyText = formatReply(selectedIndices: [])
-            } else {
-                let sorted = selectedIndices.sorted().filter { $0 >= 0 && $0 < options.count }
-                let pickedSet = Set(sorted)
-                selectedIDs = sorted.map { options[$0].id }
-                selectedLabels = sorted.map { options[$0].label }
-                unselectedLabels = options.enumerated().filter { !pickedSet.contains($0.offset) }.map(\.element.label)
-                replyText = formatReply(selectedIndices: pickedSet)
-            }
-        } else {
-            selectedLabels = [dismissLabel]
-            unselectedLabels = mode == .binary ? [] : options.map(\.label)
-        }
+        let norm = disposition == "proceed" ? "proceed" : (disposition == "defer" ? "defer" : "decline")
+        let sorted = selectedIndices.sorted().filter { options.indices.contains($0) }
+        let pickedSet = Set(sorted)
+        let proceed = norm == "proceed"
         return ChatChoiceDecisionRequest(
-            messageID: messageID,
-            cardKey: key,
-            cardID: cardID,
-            cardKind: kind,
-            cardTopic: topic,
-            cardTitle: title,
-            disposition: normDisp,
-            selectedOptionIDs: selectedIDs,
-            selectedLabels: selectedLabels,
-            unselectedLabels: unselectedLabels,
-            replyText: replyText,
+            messageID: messageID, cardKey: cardKey(index: cardIndex), cardID: cardID,
+            cardKind: kind, cardTopic: topic, cardTitle: title, disposition: norm,
+            selectedOptionIDs: proceed ? (mode == .binary ? ["proceed"] : sorted.map { options[$0].id }) : [],
+            selectedLabels: proceed ? (mode == .binary ? [submitLabel] : sorted.map { options[$0].label }) : [dismissLabel],
+            unselectedLabels: mode == .binary ? [] : (proceed ? options.enumerated().filter { !pickedSet.contains($0.offset) }.map(\.element.label) : options.map(\.label)),
+            replyText: proceed ? formatReply(selectedIndices: pickedSet) : "",
             reason: reason.trimmingCharacters(in: .whitespacesAndNewlines),
-            sendReply: normDisp == "proceed" && sendReply,
-            updateReason: normDisp != "proceed" && updateReason
+            sendReply: proceed && sendReply, updateReason: !proceed && updateReason
         )
     }
 
     static func parse(_ rawText: String) -> NativeChoiceSpec? {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8),
+        guard let data = rawText.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        func str(_ keys: String...) -> String {
+        func str(_ dict: [String: Any], _ keys: String...) -> String {
             for k in keys {
-                if let v = parsed[k] as? String {
-                    let s = v.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !s.isEmpty { return s }
-                }
+                if let s = (dict[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return s }
             }
             return ""
         }
         var options: [Option] = []
-        if let rawOptions = parsed["options"] as? [Any] {
-            for entry in rawOptions {
-                if options.count >= 12 { break }
-                if let label = (entry as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-                    options.append(Option(id: "opt-\(options.count)", label: label, detail: "", reply: label, disposition: ""))
-                } else if let dict = entry as? [String: Any] {
-                    let label = ((dict["label"] ?? dict["title"] ?? dict["text"]) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !label.isEmpty else { continue }
-                    let oid = ((dict["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let detail = ((dict["detail"] ?? dict["subtitle"] ?? dict["meta"]) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let reply = ((dict["reply"] as? String) ?? label).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let disp = ((dict["disposition"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    options.append(Option(id: oid.isEmpty ? "opt-\(options.count)" : oid, label: label, detail: detail, reply: reply.isEmpty ? label : reply, disposition: disp))
-                }
+        for entry in (parsed["options"] as? [Any] ?? []) where options.count < 12 {
+            if let label = (entry as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                options.append(.init(id: "opt-\(options.count)", label: label, detail: "", reply: label, disposition: ""))
+            } else if let d = entry as? [String: Any] {
+                let label = str(d, "label", "title", "text")
+                guard !label.isEmpty else { continue }
+                let oid = str(d, "id"), reply = str(d, "reply")
+                options.append(.init(
+                    id: oid.isEmpty ? "opt-\(options.count)" : oid, label: label,
+                    detail: str(d, "detail", "subtitle", "meta"),
+                    reply: reply.isEmpty ? label : reply, disposition: str(d, "disposition").lowercased()
+                ))
             }
         }
-        let rawKind = str("kind").lowercased()
-        let title = str("title", "question")
-        let detail = str("detail", "summary")
-        let isBinary = rawKind == "decision"
+        let rawKind = str(parsed, "kind").lowercased(), isBinary = rawKind == "decision"
         if !isBinary && options.isEmpty { return nil }
-        let explicitBinaryReply: String = {
-            let direct = str("reply")
-            if !direct.isEmpty { return direct }
-            return options.first(where: { $0.disposition != "decline" })?.reply ?? ""
-        }()
-        if isBinary && explicitBinaryReply.isEmpty { return nil }
-        let kind = isBinary ? "decision" : (rawKind == "action_confirm" ? "action_confirm" : "choice")
-        let cardID = str("id", "card_id", "cardID")
-        let topic = str("topic", "card_topic")
-        let bundle = AppLanguage.resourceBundle
-        let submitLabel = {
-            let s = str("submit_label", "submitLabel")
-            return s.isEmpty ? String(localized: isBinary ? "推进" : "确认执行", bundle: bundle) : s
-        }()
-        let dismissLabel = {
-            let s = str("dismiss_label", "dismissLabel")
-            return s.isEmpty ? String(localized: isBinary ? "不推进" : "先不用", bundle: bundle) : s
-        }()
-        let multi: Bool = {
-            if isBinary { return false }
-            if (parsed["multi"] as? Bool) == false || (parsed["multi_select"] as? Bool) == false || (parsed["single"] as? Bool) == true {
-                return false
-            }
-            return true
-        }()
-        let fallbackID = "choice-\(abs((title + "|" + detail + "|" + options.map(\.label).joined(separator: ",")).hashValue))"
+        let directReply = str(parsed, "reply")
+        let binReply = directReply.isEmpty ? (options.first(where: { $0.disposition != "decline" })?.reply ?? "") : directReply
+        if isBinary && binReply.isEmpty { return nil }
+        let submit = str(parsed, "submit_label", "submitLabel"), dismiss = str(parsed, "dismiss_label", "dismissLabel")
+        let resolvedDismiss = dismiss.isEmpty ? L(isBinary ? "不推进" : "先不用") : dismiss
         return NativeChoiceSpec(
-            id: cardID.isEmpty ? fallbackID : cardID,
             mode: isBinary ? .binary : .choice,
-            kind: kind,
-            cardID: cardID,
-            topic: topic,
-            title: title,
-            detail: detail,
-            multi: multi,
-            options: isBinary ? [] : options,
-            reply: isBinary ? explicitBinaryReply : "",
-            submitLabel: submitLabel,
-            dismissLabel: dismissLabel,
-            doneSubmitBadge: String(localized: isBinary ? "已推进" : "已确认", bundle: bundle),
-            doneDismissBadge: dismissLabel
+            kind: isBinary ? "decision" : (rawKind == "action_confirm" ? "action_confirm" : "choice"),
+            cardID: str(parsed, "id", "card_id", "cardID"), topic: str(parsed, "topic", "card_topic"),
+            title: str(parsed, "title", "question"), detail: str(parsed, "detail", "summary"),
+            multi: !isBinary && (parsed["multi"] as? Bool) != false && (parsed["multi_select"] as? Bool) != false && (parsed["single"] as? Bool) != true,
+            options: isBinary ? [] : options, reply: isBinary ? binReply : "",
+            submitLabel: submit.isEmpty ? L(isBinary ? "推进" : "确认执行") : submit,
+            dismissLabel: resolvedDismiss, doneSubmitBadge: L(isBinary ? "已推进" : "已确认"), doneDismissBadge: resolvedDismiss
         )
     }
 }
 
-// MARK: - Snapshot → Flat Native Items Builder
+// MARK: - Single-Pass Snapshot → Flat Items Builder
 
 enum NativeChatModel {
     private static let systemWriteTools: Set<String> = [
@@ -368,542 +286,349 @@ enum NativeChatModel {
         "executing", "succeeded", "failed", "needs_clarification",
         "needs_permission", "conflict", "outcome_unknown", "cancelled"
     ]
+    private static let toolPrefixes = ["mcp_momo_pim_", "mcp_momo_context_", "mcp_momo_recordings_", "mcp_momo_computer_"]
+    private static let isoFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoPlain = Date.ISO8601FormatStyle()
 
     static func baseToolName(_ name: String) -> String {
-        for prefix in ["mcp_momo_pim_", "mcp_momo_context_", "mcp_momo_recordings_", "mcp_momo_computer_"] {
-            if name.hasPrefix(prefix) { return String(name.dropFirst(prefix.count)) }
-        }
+        for p in toolPrefixes where name.hasPrefix(p) { return String(name.dropFirst(p.count)) }
         return name
     }
 
     static func buildItems(from snapshot: ChatRenderSnapshot) -> [NativeChatItem] {
         var items: [NativeChatItem] = []
         if snapshot.hasOlderMessages || snapshot.loadingOlderMessages || snapshot.olderMessagesError != nil {
-            items.append(.historyLoader(.init(loading: snapshot.loadingOlderMessages, error: snapshot.olderMessagesError)))
+            items.append(.historyLoader(loading: snapshot.loadingOlderMessages, error: snapshot.olderMessagesError))
         }
+        let markers = snapshot.nativeTimestampMarkers(), receiptID = snapshot.deliveryReceiptMessageID
+        let lastAssistantTurnID = snapshot.messages.last(where: { $0.role == "assistant" })?.turnID
 
-        let markers = snapshot.nativeTimestampMarkers()
-        let receiptID = snapshot.deliveryReceiptMessageID
-
-        // Group messages into turns (mirroring chat-core.js turns(messages))
-        struct MutableTurn {
-            let key: String
-            let id: String
-            let turnID: String
-            let role: String
-            var state: String
-            var delivery: String?
-            var deliveryError: String?
-            var deliveryAction: String?
-            var timestampMarker: String?
-            var messageIDs: [String] = []
-            var attachments: [NativeChatItem.AttachmentItem] = []
-            var parts: [TurnPart] = []
-        }
-        enum TurnPart {
-            case text(id: String, messageID: String, messageState: String, reaction: String?, text: String, streaming: Bool)
-            case process(id: String, messageIDs: [String], blocks: [ChatRenderSnapshot.Message.Block])
-        }
-
-        var turns: [MutableTurn] = []
-        for message in snapshot.messages {
-            let key = message.role == "assistant" ? "assistant:\(message.turnID)" : "\(message.role):\(message.id)"
-            let turnIndex: Int
-            if message.role == "assistant", let last = turns.indices.last, turns[last].key == key {
-                turnIndex = last
-            } else {
-                turns.append(MutableTurn(
-                    key: key,
-                    id: message.id,
-                    turnID: message.turnID,
-                    role: message.role,
-                    state: message.state,
-                    delivery: message.delivery,
-                    deliveryError: message.deliveryError,
-                    deliveryAction: message.deliveryAction,
-                    timestampMarker: markers[message.id]
-                ))
-                turnIndex = turns.count - 1
+        var firstContent = true
+        var idx = 0
+        while idx < snapshot.messages.count {
+            let msg = snapshot.messages[idx]
+            if let ts = markers[msg.id] {
+                items.append(.timestamp(id: "ts:\(msg.id)", text: ts, isFirst: firstContent))
             }
-            turns[turnIndex].state = message.state
-            turns[turnIndex].delivery = message.delivery
-            turns[turnIndex].deliveryError = message.deliveryError
-            turns[turnIndex].deliveryAction = message.deliveryAction
-            if !turns[turnIndex].messageIDs.contains(message.id) {
-                turns[turnIndex].messageIDs.append(message.id)
-            }
-            if turns[turnIndex].timestampMarker == nil, let m = markers[message.id] {
-                turns[turnIndex].timestampMarker = m
-            }
+            firstContent = false
 
-            for (idx, block) in message.blocks.enumerated() {
-                if block.type == "text" {
-                    guard let text = block.text, !text.isEmpty else { continue }
-                    let streaming = message.state == "streaming" && idx == message.blocks.count - 1
-                    if case .text(let pid, let mid, _, _, let prevText, _) = turns[turnIndex].parts.last, mid == message.id {
-                        turns[turnIndex].parts[turns[turnIndex].parts.count - 1] = .text(
-                            id: pid, messageID: mid, messageState: message.state,
-                            reaction: message.reaction, text: prevText + text, streaming: streaming
-                        )
-                    } else {
-                        turns[turnIndex].parts.append(.text(
-                            id: block.id, messageID: message.id, messageState: message.state,
-                            reaction: message.reaction, text: text, streaming: streaming
-                        ))
-                    }
-                } else if block.type == "attachment", (message.role == "user" || message.role == "assistant") {
-                    let attUUID = block.attachmentID.flatMap(UUID.init(uuidString:))
-                    let already = attUUID != nil && turns[turnIndex].attachments.contains(where: { $0.attachmentID == attUUID })
-                    if !already {
-                        let rawName = block.name ?? ""
-                        let resolvedCardKind = Self.resolveCardKind(block: block)
-                        let htmlPreview: NativeChatItem.AttachmentItem.HTMLPreview? = block.htmlPreview.map {
-                            .init(
-                                badge: $0.badge,
-                                heading: $0.heading,
-                                summary: $0.summary,
-                                actions: $0.actions ?? [],
-                                isStory: $0.isStory == true
-                            )
-                        }
-                        turns[turnIndex].attachments.append(.init(
-                            id: block.id,
-                            attachmentID: attUUID,
-                            name: rawName,
-                            title: (block.title?.isEmpty == false ? block.title! : rawName),
-                            previewDataURL: block.preview,
-                            kind: block.kind ?? "file",
-                            mediaType: block.mediaType ?? "",
-                            cardKind: resolvedCardKind,
-                            format: block.format ?? "",
-                            size: block.size ?? "",
-                            excerpt: block.excerpt,
-                            duration: block.duration,
-                            aspectRatio: block.aspectRatio,
-                            htmlPreview: htmlPreview,
-                            isGenerating: block.isGenerating == true
-                        ))
-                    }
-                } else {
-                    if case .process(let pid, var mids, var blocks) = turns[turnIndex].parts.last {
-                        if !mids.contains(message.id) { mids.append(message.id) }
-                        blocks.append(block)
-                        turns[turnIndex].parts[turns[turnIndex].parts.count - 1] = .process(id: pid, messageIDs: mids, blocks: blocks)
-                    } else {
-                        turns[turnIndex].parts.append(.process(id: "\(block.id):process", messageIDs: [message.id], blocks: [block]))
-                    }
-                }
-            }
-        }
-
-        let lastAssistantTurnKey = turns.last(where: { $0.role == "assistant" })?.key
-        var firstContentRow = true
-
-        for turn in turns {
-            if let ts = turn.timestampMarker {
-                items.append(.timestamp(.init(id: "ts:\(turn.id)", text: ts, isFirst: firstContentRow)))
-            }
-            firstContentRow = false
-
-            if turn.role == "system" {
-                let text = turn.parts.compactMap { if case .text(_, _, _, _, let t, _) = $0 { return t }; return nil }.joined(separator: "\n")
+            if msg.role == "system" {
+                let text = msg.blocks.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    items.append(.systemNotice(.init(id: "sys:\(turn.id)", messageID: turn.id, text: text)))
+                    items.append(.systemNotice(id: "sys:\(msg.id)", messageID: msg.id, text: text))
                 }
+                idx += 1
                 continue
             }
 
-            if turn.role == "user" {
-                let text = turn.parts.compactMap { if case .text(_, _, _, _, let t, _) = $0 { return t }; return nil }.joined(separator: "\n\n")
-                guard !text.isEmpty || !turn.attachments.isEmpty else { continue }
-                items.append(.userTurn(.init(
-                    id: "user:\(turn.id)",
-                    messageID: turn.id,
-                    turnID: turn.turnID,
-                    text: text,
-                    attachments: turn.attachments,
-                    delivery: turn.delivery,
-                    showReceipt: receiptID == turn.id,
-                    deliveryError: turn.deliveryError,
-                    deliveryAction: turn.deliveryAction,
-                    spinePosition: .single,
-                    continuesToNext: false
-                )))
-                continue
-            }
-
-            // Assistant turn
-            let isLatestAssistant = turn.key == lastAssistantTurnKey
-            let turnBusy = snapshot.busy && isLatestAssistant && turn.state == "streaming"
-            let turnCompleted = !turnBusy && turn.state != "streaming"
-
-            for part in turn.parts {
-                switch part {
-                case .process(let pid, let mids, let blocks):
-                    let built = buildProcessRow(id: "proc:\(pid)", turnID: turn.turnID, messageIDs: mids, blocks: blocks, busy: turnBusy, completed: turnCompleted)
-                    if !built.steps.isEmpty || !built.actionCards.isEmpty {
-                        items.append(.assistantProcess(built))
-                    }
-                case .text(let pid, let mid, let mState, let fallbackReaction, let text, let streaming):
-                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                    let reaction = ChatMessageReaction.normalize(snapshot.messageFeedback[mid] ?? fallbackReaction)
-                    let eligibleFeedback = snapshot.chatFeedbackSupported
-                        && !mid.isEmpty
-                        && mState == "complete"
-                        && !mid.hasPrefix("outgoing-")
-                        && !mid.hasPrefix("local-")
-                        && !mid.hasSuffix(":streaming")
-                    let canRegen = snapshot.canRegenerate && !snapshot.busy && mState != "streaming" && !mid.isEmpty
-                    let msgChoiceStates = snapshot.choiceStates.filter { $0.key.hasPrefix("\(mid):") || $0.value.messageID == mid }
-                    items.append(.assistantBubble(.init(
-                        id: "asst:\(pid)",
-                        messageID: mid,
-                        turnID: turn.turnID,
-                        markdown: text,
-                        streaming: streaming,
-                        reaction: reaction,
-                        canFeedback: eligibleFeedback,
-                        canRegenerate: canRegen,
-                        chatFeedbackSupported: snapshot.chatFeedbackSupported,
-                        feedbackSyncEpoch: snapshot.feedbackSyncEpoch,
-                        choiceStates: msgChoiceStates,
-                        spinePosition: .single,
-                        continuesToNext: false
+            if msg.role == "user" {
+                let text = msg.blocks.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n\n")
+                let atts = extractAttachments(from: [msg])
+                if !text.isEmpty || !atts.isEmpty {
+                    items.append(.userTurn(.init(
+                        id: "user:\(msg.id)", messageID: msg.id, turnID: msg.turnID,
+                        text: text, attachments: atts, delivery: msg.delivery,
+                        showReceipt: receiptID == msg.id, deliveryError: msg.deliveryError, deliveryAction: msg.deliveryAction
                     )))
                 }
+                idx += 1
+                continue
             }
 
-            for att in turn.attachments {
-                items.append(.assistantAttachment(.init(
-                    id: "att:\(turn.turnID):\(att.id)",
-                    turnID: turn.turnID,
-                    messageIDs: turn.messageIDs,
-                    item: att,
-                    spinePosition: .single,
-                    continuesToNext: false
-                )))
+            // Collect contiguous assistant messages sharing the same turnID
+            var turnEnd = idx + 1
+            while turnEnd < snapshot.messages.count,
+                  snapshot.messages[turnEnd].role == "assistant",
+                  snapshot.messages[turnEnd].turnID == msg.turnID {
+                turnEnd += 1
             }
+            let turnSlice = snapshot.messages[idx..<turnEnd]
+            let lastState = turnSlice.last?.state ?? msg.state
+            let turnBusy = snapshot.busy && msg.turnID == lastAssistantTurnID && lastState == "streaming"
+            let turnCompleted = !turnBusy && lastState != "streaming"
+
+            var procID: String?
+            var procMids: [String] = []
+            var procBlocks: [ChatRenderSnapshot.Message.Block] = []
+            func flushProcess() {
+                guard let pid = procID, !procBlocks.isEmpty else { return }
+                let row = buildProcessRow(id: "proc:\(pid)", messageIDs: procMids, blocks: procBlocks, busy: turnBusy, completed: turnCompleted)
+                if !row.steps.isEmpty || !row.actionCards.isEmpty { items.append(.assistantProcess(row)) }
+                procID = nil; procMids = []; procBlocks = []
+            }
+
+            for m in turnSlice {
+                var textParts: [(id: String, text: String, streaming: Bool)] = []
+                for (bi, blk) in m.blocks.enumerated() {
+                    if blk.type == "text", let t = blk.text, !t.isEmpty {
+                        let streaming = m.state == "streaming" && bi == m.blocks.count - 1
+                        if let last = textParts.indices.last {
+                            textParts[last].text += t; textParts[last].streaming = streaming
+                        } else {
+                            textParts.append((blk.id, t, streaming))
+                        }
+                    } else if blk.type != "attachment" {
+                        flushTextParts(textParts, message: m, snapshot: snapshot, into: &items)
+                        textParts = []
+                        if procID == nil { procID = "\(blk.id):process" }
+                        if !procMids.contains(m.id) { procMids.append(m.id) }
+                        procBlocks.append(blk)
+                    }
+                }
+                if !textParts.isEmpty {
+                    flushProcess()
+                    flushTextParts(textParts, message: m, snapshot: snapshot, into: &items)
+                }
+            }
+            flushProcess()
+
+            let mids = turnSlice.map(\.id)
+            for att in extractAttachments(from: Array(turnSlice)) {
+                items.append(.assistantAttachment(.init(id: "att:\(msg.turnID):\(att.id)", messageIDs: mids, item: att)))
+            }
+            idx = turnEnd
         }
 
-        // Compute Muse spine grouping across adjacent bubble rows (1:1 parity with chat-core.js computeBubblePositions)
         applyMuseSpineGrouping(&items)
 
-        // Waiting wave / active status footer
         let waiting = snapshot.waitingForReply ?? (snapshot.busy && snapshot.messages.last?.role == "user")
-        let reserveReply = !snapshot.stopped && snapshot.messages.last?.role == "user" && snapshot.messages.last?.delivery != "failed"
-        let statusLabel = contextOrActivityLabel(snapshot: snapshot, waiting: waiting)
-        let isContextFailed = snapshot.contextState == "failed"
-        if waiting || reserveReply || statusLabel != nil {
-            items.append(.typing(.init(
-                waiting: waiting,
-                statusLabel: waiting ? nil : statusLabel,
-                isContextFailed: isContextFailed,
-                reserveSlot: reserveReply
-            )))
+        let reserve = !snapshot.stopped && snapshot.messages.last?.role == "user" && snapshot.messages.last?.delivery != "failed"
+        let status = activityLabel(snapshot: snapshot, waiting: waiting)
+        if waiting || reserve || status != nil {
+            items.append(.typing(.init(waiting: waiting, statusLabel: waiting ? nil : status, isContextFailed: snapshot.contextState == "failed")))
         }
-
         return items
     }
 
-    private static func applyMuseSpineGrouping(_ items: inout [NativeChatItem]) {
-        enum Role { case user, assistant }
-        var runStart: Int?
-        var runRole: Role?
+    private static func flushTextParts(
+        _ parts: [(id: String, text: String, streaming: Bool)],
+        message m: ChatRenderSnapshot.Message,
+        snapshot: ChatRenderSnapshot,
+        into items: inout [NativeChatItem]
+    ) {
+        let canFeedback = snapshot.chatFeedbackSupported && !m.id.isEmpty && m.state == "complete"
+            && !m.id.hasPrefix("outgoing-") && !m.id.hasPrefix("local-") && !m.id.hasSuffix(":streaming")
+        let canRegen = snapshot.canRegenerate && !snapshot.busy && m.state != "streaming" && !m.id.isEmpty
+        let reaction = ChatMessageReaction.normalize(snapshot.messageFeedback[m.id] ?? m.reaction)
 
-        func flush(_ endExclusive: Int) {
+        for part in parts {
+            guard !part.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            if !part.streaming, part.text.contains("momo-choices") {
+                let (stripped, choices) = NativeChatMarkdown.extractChoiceCards(from: part.text)
+                if !stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    items.append(.assistantBubble(.init(
+                        id: "asst:\(part.id)", messageID: m.id, markdown: stripped, streaming: false,
+                        reaction: reaction, canFeedback: canFeedback, canRegenerate: canRegen
+                    )))
+                }
+                for (ci, spec) in choices.enumerated() {
+                    let key = spec.stateKey(messageID: m.id, index: ci)
+                    let server = snapshot.choiceStates[key] ?? snapshot.choiceStates.values.first(where: { $0.messageID == m.id && $0.cardKey == spec.cardKey(index: ci) })
+                    items.append(.choiceCard(.init(
+                        id: "choice:\(m.id):\(spec.cardKey(index: ci)):\(ci)",
+                        messageID: m.id, cardIndex: ci, spec: spec, serverState: server, supportsFeedback: snapshot.chatFeedbackSupported
+                    )))
+                }
+            } else {
+                items.append(.assistantBubble(.init(
+                    id: "asst:\(part.id)", messageID: m.id, markdown: part.text, streaming: part.streaming,
+                    reaction: reaction, canFeedback: canFeedback, canRegenerate: canRegen
+                )))
+            }
+        }
+    }
+
+    private static func extractAttachments(from messages: [ChatRenderSnapshot.Message]) -> [NativeChatItem.AttachmentItem] {
+        var result: [NativeChatItem.AttachmentItem] = []
+        var seen: Set<UUID> = []
+        for m in messages {
+            for blk in m.blocks where blk.type == "attachment" {
+                let uid = blk.attachmentID.flatMap(UUID.init(uuidString:))
+                if let uid, !seen.insert(uid).inserted { continue }
+                result.append(.init(block: blk, attachmentID: uid, cardKind: resolveCardKind(blk)))
+            }
+        }
+        return result
+    }
+
+    private static func resolveCardKind(_ block: ChatRenderSnapshot.Message.Block) -> String {
+        if block.isGenerating == true { return "generating" }
+        if let explicit = block.cardKind?.lowercased(),
+           ["image", "video", "html", "story", "markdown", "document", "recording"].contains(explicit) { return explicit }
+        let kind = (block.kind ?? "").lowercased(), mime = (block.mediaType ?? "").lowercased()
+        let fmt = (block.format ?? "").lowercased(), ext = ((block.name ?? "") as NSString).pathExtension.lowercased()
+        if kind == "image" || mime.hasPrefix("image/") { return "image" }
+        if mime.hasPrefix("video/") || ["mp4", "mov", "m4v", "webm"].contains(fmt) || ["mp4", "mov", "m4v", "webm"].contains(ext) { return "video" }
+        if mime.contains("html") || ["html", "htm", "story"].contains(fmt) || ["html", "htm"].contains(ext) {
+            return block.htmlPreview?.isStory == true ? "story" : "html"
+        }
+        if mime.contains("markdown") || ["md", "markdown"].contains(fmt) || ["md", "markdown"].contains(ext) { return "markdown" }
+        return "document"
+    }
+
+    private static func applyMuseSpineGrouping(_ items: inout [NativeChatItem]) {
+        var runStart: Int?
+        var runIsUser: Bool?
+        func flush(_ end: Int) {
             guard let start = runStart else { return }
-            let count = endExclusive - start
-            for idx in start..<endExclusive {
-                let offset = idx - start
-                let pos: NativeBubblePosition = count == 1 ? .single : (offset == 0 ? .first : (offset == count - 1 ? .last : .middle))
-                let hasNext = idx + 1 < endExclusive
-                switch items[idx] {
-                case .userTurn(var row):
-                    row.spinePosition = pos
-                    row.continuesToNext = hasNext
-                    items[idx] = .userTurn(row)
-                case .assistantBubble(var row):
-                    row.spinePosition = pos
-                    row.continuesToNext = hasNext
-                    items[idx] = .assistantBubble(row)
-                case .assistantAttachment(var row):
-                    row.spinePosition = pos
-                    row.continuesToNext = hasNext
-                    items[idx] = .assistantAttachment(row)
+            let count = end - start
+            for i in start..<end {
+                let pos: NativeBubblePosition = count == 1 ? .single : (i == start ? .first : (i == end - 1 ? .last : .middle))
+                switch items[i] {
+                case .userTurn(var r): r.spinePosition = pos; r.continuesToNext = i + 1 < end; items[i] = .userTurn(r)
+                case .assistantBubble(var r): r.spinePosition = pos; r.continuesToNext = i + 1 < end; items[i] = .assistantBubble(r)
+                case .assistantAttachment(var r): r.spinePosition = pos; r.continuesToNext = i + 1 < end; items[i] = .assistantAttachment(r)
                 default: break
                 }
             }
-            runStart = nil
-            runRole = nil
+            runStart = nil; runIsUser = nil
         }
-
-        for idx in items.indices {
-            switch items[idx] {
-            case .userTurn(let row):
-                if !row.attachments.isEmpty { flush(idx) }
-                if runRole != .user {
-                    flush(idx)
-                    runStart = idx
-                    runRole = .user
-                }
-                if row.delivery == "failed" || row.showReceipt {
-                    flush(idx + 1)
-                }
+        for i in items.indices {
+            switch items[i] {
+            case .userTurn(let r):
+                if !r.attachments.isEmpty || runIsUser != true { flush(i); runStart = i; runIsUser = true }
+                if r.delivery == "failed" || r.showReceipt { flush(i + 1) }
             case .assistantBubble, .assistantAttachment:
-                if runRole != .assistant {
-                    flush(idx)
-                    runStart = idx
-                    runRole = .assistant
-                }
+                if runIsUser != false { flush(i); runStart = i; runIsUser = false }
             default:
-                flush(idx)
+                flush(i)
             }
         }
         flush(items.count)
     }
 
-    private static func resolveCardKind(block: ChatRenderSnapshot.Message.Block) -> String {
-        if block.isGenerating == true { return "generating" }
-        if let explicit = block.cardKind?.lowercased(),
-           ["image", "video", "html", "story", "markdown", "document", "recording"].contains(explicit) {
-            return explicit
-        }
-        let kind = (block.kind ?? "").lowercased()
-        let mime = (block.mediaType ?? "").lowercased()
-        let fmt = (block.format ?? "").lowercased()
-        let ext = ((block.name ?? "") as NSString).pathExtension.lowercased()
-        if kind == "image" || mime.hasPrefix("image/") { return "image" }
-        if mime.hasPrefix("video/") || ["mp4", "mov", "m4v", "webm"].contains(fmt) || ["mp4", "mov", "m4v", "webm"].contains(ext) {
-            return "video"
-        }
-        if mime.contains("html") || fmt == "html" || fmt == "htm" || fmt == "story" || ext == "html" || ext == "htm" {
-            return block.htmlPreview?.isStory == true ? "story" : "html"
-        }
-        if mime.contains("markdown") || fmt == "md" || fmt == "markdown" || ext == "md" || ext == "markdown" {
-            return "markdown"
-        }
-        return "document"
-    }
-
-    private static func contextOrActivityLabel(snapshot: ChatRenderSnapshot, waiting: Bool) -> String? {
-        let bundle = AppLanguage.resourceBundle
-        if snapshot.contextState == "compacting" {
-            return String(localized: "正在整理上下文", bundle: bundle)
-        }
-        if snapshot.contextState == "failed" {
-            return String(localized: "上下文整理失败", bundle: bundle)
-        }
-        if !waiting, snapshot.busy, let last = snapshot.messages.last, last.role == "assistant", last.state == "streaming" {
-            if let lastBlock = last.blocks.last {
-                if lastBlock.type == "reasoning" { return String(localized: "正在思考", bundle: bundle) }
-                if lastBlock.type == "tool", let t = lastBlock.tool, t.state == "running" {
-                    return toolLabel(name: t.name, running: true)
-                }
-            }
-        }
+    private static func activityLabel(snapshot: ChatRenderSnapshot, waiting: Bool) -> String? {
+        if snapshot.contextState == "compacting" { return L("正在整理上下文") }
+        if snapshot.contextState == "failed" { return L("上下文整理失败") }
+        guard !waiting, snapshot.busy, let last = snapshot.messages.last,
+              last.role == "assistant", last.state == "streaming", let blk = last.blocks.last else { return nil }
+        if blk.type == "reasoning" { return L("正在思考") }
+        if blk.type == "tool", let t = blk.tool, t.state == "running" { return toolLabel(t.name, running: true) }
         return nil
     }
 
-    private static func toolLabel(name: String, running: Bool) -> String {
+    private static func toolLabel(_ name: String, running: Bool) -> String {
         let base = baseToolName(name)
-        let bundle = AppLanguage.resourceBundle
-        switch base {
-        case "get_context_status": return String(localized: running ? "核对资料范围" : "已核对资料范围", bundle: bundle)
-        case "list_recordings": return String(localized: running ? "查找录音" : "已查找录音", bundle: bundle)
-        case "search_transcripts": return String(localized: running ? "搜索录音内容" : "已搜索录音内容", bundle: bundle)
-        case "read_transcript": return String(localized: running ? "读取录音原文" : "已读取录音原文", bundle: bundle)
-        case "memory": return String(localized: running ? "更新记忆" : "已更新记忆", bundle: bundle)
-        default:
-            let readable = base.replacingOccurrences(of: "_", with: " ")
-            return running ? "\(String(localized: "正在调用", bundle: bundle)) \(readable)" : readable
-        }
+        let known: [String: (String.LocalizationValue, String.LocalizationValue)] = [
+            "get_context_status": ("核对资料范围", "已核对资料范围"),
+            "list_recordings": ("查找录音", "已查找录音"),
+            "search_transcripts": ("搜索录音内容", "已搜索录音内容"),
+            "read_transcript": ("读取录音原文", "已读取录音原文"),
+            "memory": ("更新记忆", "已更新记忆")
+        ]
+        if let pair = known[base] { return L(running ? pair.0 : pair.1) }
+        let readable = base.replacingOccurrences(of: "_", with: " ")
+        return running ? "\(L("正在调用")) \(readable)" : readable
     }
 
     private static func buildProcessRow(
-        id: String,
-        turnID: String,
-        messageIDs: [String],
-        blocks: [ChatRenderSnapshot.Message.Block],
-        busy: Bool,
-        completed: Bool
+        id: String, messageIDs: [String], blocks: [ChatRenderSnapshot.Message.Block], busy: Bool, completed: Bool
     ) -> NativeChatItem.ProcessPartRow {
-        let bundle = AppLanguage.resourceBundle
-        var steps: [NativeChatItem.ProcessStep] = []
-        var actionCards: [NativeChatItem.ActionCardModel] = []
-        var toolCount = 0
-        var hasReasoning = false
-
-        for (idx, block) in blocks.enumerated() {
-            let isTailActive = busy && idx == blocks.count - 1
-            if block.type == "reasoning" {
+        var steps: [NativeChatItem.ProcessStep] = [], cards: [NativeChatItem.ActionCardModel] = []
+        var toolCount = 0, hasReasoning = false
+        for (i, blk) in blocks.enumerated() {
+            let tailActive = busy && i == blocks.count - 1
+            if blk.type == "reasoning" {
                 hasReasoning = true
-                let text = block.redacted == true ? String(localized: "推理过程已省略", bundle: bundle) : (block.text ?? "")
                 steps.append(.init(
-                    id: block.id, isReasoning: true, text: text, redacted: block.redacted == true,
-                    toolName: "", toolLabel: String(localized: "思考过程", bundle: bundle),
-                    toolState: isTailActive ? "running" : "complete",
-                    toolPreview: "", toolOutcome: "", toolInputPretty: "", toolOutput: nil, isActive: isTailActive
+                    id: blk.id, isReasoning: true, label: L("思考过程"),
+                    detail: blk.redacted == true ? L("推理过程已省略") : (blk.text ?? ""),
+                    failed: false, isActive: tailActive
                 ))
-            } else if block.type == "tool", let tool = block.tool {
+            } else if blk.type == "tool", let t = blk.tool {
                 toolCount += 1
-                let running = tool.state == "running" && busy
-                let label = toolLabel(name: tool.name, running: running)
-                let preview = extractToolPreview(input: tool.input)
-                let outcome = extractToolOutcome(output: tool.output, state: tool.state)
+                let running = t.state == "running" && busy
+                let baseLabel = toolLabel(t.name, running: running), preview = jsonPreview(t.input)
                 steps.append(.init(
-                    id: block.id, isReasoning: false, text: "", redacted: false,
-                    toolName: tool.name, toolLabel: label,
-                    toolState: running ? "running" : tool.state,
-                    toolPreview: preview, toolOutcome: outcome,
-                    toolInputPretty: prettyJSON(tool.input), toolOutput: tool.output, isActive: running
+                    id: blk.id, isReasoning: false,
+                    label: preview.isEmpty ? baseLabel : "\(baseLabel) · \(preview)",
+                    detail: [toolOutcome(t.output, state: t.state), prettyJSON(t.input)].filter { !$0.isEmpty }.joined(separator: "\n"),
+                    failed: t.state == "failed", isActive: running
                 ))
-                if let card = parseActionCard(tool: tool) {
-                    actionCards.append(card)
-                }
+                if let card = parseActionCard(t) { cards.append(card) }
             }
         }
-
-        let summary: String
-        if busy {
-            summary = steps.last?.isReasoning == true
-                ? String(localized: "正在思考", bundle: bundle)
-                : (steps.last?.toolLabel ?? String(localized: "处理中", bundle: bundle))
-        } else if toolCount > 0 && hasReasoning {
-            summary = String(localized: "思考并调用了 \(toolCount) 个工具", bundle: bundle)
-        } else if toolCount > 0 {
-            summary = String(localized: "已调用 \(toolCount) 个工具", bundle: bundle)
-        } else {
-            summary = String(localized: "已思考", bundle: bundle)
-        }
-
-        return .init(id: id, turnID: turnID, messageIDs: messageIDs, summary: summary, completed: completed, busy: busy, steps: steps, actionCards: actionCards)
+        let summary: String = if busy {
+            steps.last?.isReasoning == true ? L("正在思考") : (steps.last?.label ?? L("处理中"))
+        } else if toolCount > 0 && hasReasoning { L("思考并调用了 \(toolCount) 个工具") }
+        else if toolCount > 0 { L("已调用 \(toolCount) 个工具") }
+        else { L("已思考") }
+        return .init(id: id, messageIDs: messageIDs, summary: summary, completed: completed, steps: steps, actionCards: cards)
     }
 
-    private static func extractToolPreview(input: String) -> String {
-        guard let data = input.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "" }
-        for key in ["query", "title", "path", "text", "date", "action"] {
-            if let s = dict[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return String(s.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-            }
+    private static func jsonPreview(_ input: String) -> String {
+        guard let d = input.data(using: .utf8), let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return "" }
+        for k in ["query", "title", "path", "text", "date", "action"] {
+            if let s = (dict[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty { return String(s.prefix(80)) }
         }
         return ""
     }
 
-    private static func extractToolOutcome(output: String?, state: String) -> String {
-        let bundle = AppLanguage.resourceBundle
-        if state == "failed" { return String(localized: "失败", bundle: bundle) }
-        if state == "interrupted" { return String(localized: "已中断", bundle: bundle) }
+    private static func toolOutcome(_ output: String?, state: String) -> String {
+        if state == "failed" { return L("失败") }
+        if state == "interrupted" { return L("已中断") }
         guard let output, !output.isEmpty else { return "" }
-        if let data = output.data(using: .utf8), let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let msg = dict["summary"] as? String ?? dict["message"] as? String ?? dict["error"] as? String {
-                return String(msg.prefix(120))
-            }
-        }
+        if let d = output.data(using: .utf8), let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let msg = dict["summary"] as? String ?? dict["message"] as? String ?? dict["error"] as? String { return String(msg.prefix(120)) }
         return String(output.prefix(120))
     }
 
     private static func prettyJSON(_ raw: String) -> String {
-        guard let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data),
+        guard let d = raw.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d),
               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
               let str = String(data: pretty, encoding: .utf8) else { return raw }
         return str
     }
 
-    private static func parseActionCard(tool: ChatRenderSnapshot.Message.Block.Tool) -> NativeChatItem.ActionCardModel? {
+    private static func parseActionCard(_ tool: ChatRenderSnapshot.Message.Block.Tool) -> NativeChatItem.ActionCardModel? {
         let base = baseToolName(tool.name)
-        guard systemWriteTools.contains(base),
-              let output = tool.output,
-              let data = output.data(using: .utf8),
+        guard systemWriteTools.contains(base), let data = tool.output?.data(using: .utf8),
               let receipt = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawID = receipt["actionID"] as? String,
-              let actionID = UUID(uuidString: rawID),
-              let state = receipt["state"] as? String,
-              validActionStates.contains(state) else { return nil }
+              let actionID = (receipt["actionID"] as? String).flatMap(UUID.init(uuidString:)),
+              let state = receipt["state"] as? String, validActionStates.contains(state) else { return nil }
 
-        let bundle = AppLanguage.resourceBundle
-        let resource = receipt["resource"] as? [String: Any] ?? [:]
-        let fields = resource["fields"] as? [String: Any] ?? [:]
-        let inferredKind: String = base.contains("alarm") ? "alarm" : (base.contains("reminder") ? "reminder" : (base.contains("note") ? "note" : "event"))
-        let kind = (resource["kind"] as? String) ?? inferredKind
+        let resource = receipt["resource"] as? [String: Any] ?? [:], fields = resource["fields"] as? [String: Any] ?? [:]
+        let kind = (resource["kind"] as? String) ?? (base.contains("alarm") ? "alarm" : (base.contains("reminder") ? "reminder" : (base.contains("note") ? "note" : "event")))
         let title = (fields["title"] as? String ?? resource["title"] as? String ?? receipt["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let okLabels: [String: String.LocalizationValue] = [
+            "schedule_alarm": "已设定", "cancel_alarm": "已取消", "complete_reminder": "已完成",
+            "reschedule_alarm": "已更新", "update_reminder": "已更新", "update_calendar_event": "已更新", "update_note": "已更新",
+            "delete_reminder": "已删除", "delete_calendar_event": "已删除", "delete_note": "已删除"
+        ]
+        let errLabels: [String: String.LocalizationValue] = [
+            "executing": "正在处理", "failed": "未完成", "needs_clarification": "需要补充信息",
+            "needs_permission": "需要连接权限", "conflict": "系统内容已变化", "outcome_unknown": "结果待核对", "cancelled": "已取消"
+        ]
+        let statusText = state == "succeeded" ? L(okLabels[base] ?? "已添加") : L(errLabels[state] ?? "操作已确认")
 
-        let statusText: String = {
-            if state == "succeeded" {
-                switch base {
-                case "schedule_alarm": return String(localized: "已设定", bundle: bundle)
-                case "reschedule_alarm", "update_reminder", "update_calendar_event", "update_note": return String(localized: "已更新", bundle: bundle)
-                case "cancel_alarm": return String(localized: "已取消", bundle: bundle)
-                case "complete_reminder": return String(localized: "已完成", bundle: bundle)
-                case "delete_reminder", "delete_calendar_event", "delete_note": return String(localized: "已删除", bundle: bundle)
-                default: return String(localized: "已添加", bundle: bundle)
-                }
-            }
-            switch state {
-            case "executing": return String(localized: "正在处理", bundle: bundle)
-            case "failed": return String(localized: "未完成", bundle: bundle)
-            case "needs_clarification": return String(localized: "需要补充信息", bundle: bundle)
-            case "needs_permission": return String(localized: "需要连接权限", bundle: bundle)
-            case "conflict": return String(localized: "系统内容已变化", bundle: bundle)
-            case "outcome_unknown": return String(localized: "结果待核对", bundle: bundle)
-            case "cancelled": return String(localized: "已取消", bundle: bundle)
-            default: return String(localized: "操作已确认", bundle: bundle)
-            }
-        }()
-
-        var timeText: String?
-        var detailText: String?
+        var timeText: String?, detailText: String?
         if kind == "note" {
-            detailText = (fields["folder"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "备忘录", bundle: bundle)
+            detailText = (fields["folder"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? L("备忘录")
         } else if kind == "alarm", let weekly = fields["weeklySchedule"] as? [String: Any] {
-            if let h = weekly["hour"] as? Int, let m = weekly["minute"] as? Int {
-                timeText = String(format: "%02d:%02d", h, m)
-            }
-            let names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"].map { String(localized: String.LocalizationValue($0), bundle: bundle) }
-            let days = ((weekly["weekdays"] as? [Int]) ?? []).sorted().compactMap { ($0 >= 1 && $0 <= 7) ? names[$0 - 1] : nil }
+            if let h = weekly["hour"] as? Int, let m = weekly["minute"] as? Int { timeText = String(format: "%02d:%02d", h, m) }
+            let names: [String.LocalizationValue] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+            let days = ((weekly["weekdays"] as? [Int]) ?? []).sorted().compactMap { (1...7).contains($0) ? L(names[$0 - 1]) : nil }
             if !days.isEmpty { detailText = days.joined(separator: "、") }
-        } else {
-            let rawDate = (kind == "alarm" ? fields["fireAt"] : (kind == "reminder" ? (fields["dueAt"] ?? fields["dueDate"]) : fields["start"])) as? String
-            if let rawDate {
-                let dateOnly = rawDate.count == 10 && rawDate.contains("-")
-                let iso = ISO8601DateFormatter()
-                iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                let parsed = iso.date(from: dateOnly ? "\(rawDate)T12:00:00Z" : rawDate)
-                    ?? ISO8601DateFormatter().date(from: dateOnly ? "\(rawDate)T12:00:00Z" : rawDate)
-                if let parsed {
-                    let df = DateFormatter()
-                    df.locale = Locale(identifier: AppLanguage.current.rawValue == "zh-Hans" ? "zh-CN" : AppLanguage.current.rawValue)
-                    df.dateFormat = "M月d日 EEE"
-                    detailText = df.string(from: parsed)
-                    if !dateOnly {
-                        let tf = DateFormatter()
-                        tf.dateFormat = "HH:mm"
-                        timeText = tf.string(from: parsed)
-                    }
-                }
+        } else if let rawDate = (kind == "alarm" ? fields["fireAt"] : (kind == "reminder" ? (fields["dueAt"] ?? fields["dueDate"]) : fields["start"])) as? String {
+            let dateOnly = rawDate.count == 10 && rawDate.contains("-")
+            let isoStr = dateOnly ? "\(rawDate)T12:00:00Z" : rawDate
+            if let parsed = (try? isoFractional.parse(isoStr)) ?? (try? isoPlain.parse(isoStr)) {
+                let df = DateFormatter()
+                df.locale = Locale(identifier: AppLanguage.current.rawValue == "zh-Hans" ? "zh-CN" : AppLanguage.current.rawValue)
+                df.dateFormat = "M月d日 EEE"; detailText = df.string(from: parsed)
+                if !dateOnly { df.dateFormat = "HH:mm"; timeText = df.string(from: parsed) }
             }
         }
         if let extra = receipt["message"] as? String, !extra.isEmpty, state != "succeeded" {
             detailText = detailText.map { "\($0) · \(extra)" } ?? extra
         }
-
-        let fallbackTitle = kind == "alarm" ? String(localized: "闹钟", bundle: bundle)
-            : (kind == "reminder" ? String(localized: "待办", bundle: bundle)
-            : (kind == "note" ? String(localized: "备忘录", bundle: bundle) : String(localized: "日程", bundle: bundle)))
-        return .init(
-            actionID: actionID,
-            kind: kind,
-            state: state,
-            statusText: statusText,
-            title: title.isEmpty ? fallbackTitle : title,
-            timeText: timeText,
-            detailText: detailText
-        )
+        let fallbacks: [String: String.LocalizationValue] = ["alarm": "闹钟", "reminder": "待办", "note": "备忘录"]
+        return .init(actionID: actionID, kind: kind, state: state, statusText: statusText,
+                     title: title.isEmpty ? L(fallbacks[kind] ?? "日程") : title, timeText: timeText, detailText: detailText)
     }
 }
 
-// MARK: - Native Chat Markdown & Math Renderer
+// MARK: - Foundation-Powered Markdown, Math & Table Renderer
 
 enum NativeChatBlock: Equatable {
     case richText(NSAttributedString)
@@ -913,703 +638,305 @@ enum NativeChatBlock: Equatable {
     case choiceCard(spec: NativeChoiceSpec, cardIndex: Int)
 }
 
-enum NativeChatPalette {
-    static func canvas(dark: Bool) -> UIColor {
-        UIColor(white: dark ? 22 / 255.0 : 250 / 255.0, alpha: 1)
-    }
-    static func ink(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 245 / 255.0, alpha: 1) : UIColor(white: 28 / 255.0, alpha: 1)
-    }
-    static func muted(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 245 / 255.0, alpha: 0.56) : UIColor(white: 28 / 255.0, alpha: 0.58)
-    }
-    static func line(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 245 / 255.0, alpha: 0.08) : UIColor(white: 28 / 255.0, alpha: 0.09)
-    }
-    static func lineStrong(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 245 / 255.0, alpha: 0.16) : UIColor(white: 28 / 255.0, alpha: 0.16)
-    }
-    static func surface(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 245 / 255.0, alpha: 0.055) : UIColor(white: 28 / 255.0, alpha: 0.052)
-    }
-    static func elevated(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 31 / 255.0, alpha: 1) : .white
-    }
-    static func stageFrame(dark: Bool) -> UIColor {
-        dark ? UIColor(red: 23 / 255, green: 23 / 255, blue: 26 / 255, alpha: 1) : UIColor(red: 247 / 255, green: 247 / 255, blue: 245 / 255, alpha: 1)
-    }
-    static func userBubbleBg(dark: Bool) -> UIColor {
-        dark ? UIColor(red: 46 / 255, green: 46 / 255, blue: 51 / 255, alpha: 1) : UIColor(white: 28 / 255.0, alpha: 1)
-    }
-    static func userBubbleFg(dark: Bool) -> UIColor {
-        dark ? UIColor(red: 247 / 255, green: 247 / 255, blue: 248 / 255, alpha: 1) : UIColor(white: 252 / 255.0, alpha: 1)
-    }
-    static func assistantBubbleBg(dark: Bool) -> UIColor {
-        dark ? UIColor(red: 29 / 255, green: 29 / 255, blue: 32 / 255, alpha: 1) : UIColor(red: 242 / 255, green: 242 / 255, blue: 240 / 255, alpha: 1)
-    }
-    static func assistantBubbleRing(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 1, alpha: 0.068) : UIColor(white: 28 / 255.0, alpha: 0.065)
-    }
-    static func assistantCodeBg(dark: Bool) -> UIColor {
-        dark ? UIColor(white: 19 / 255.0, alpha: 1) : UIColor(red: 252 / 255, green: 252 / 255, blue: 251 / 255, alpha: 1)
-    }
-    static func failure(dark: Bool) -> UIColor {
-        dark ? UIColor(red: 1, green: 100 / 255, blue: 99 / 255, alpha: 1) : UIColor(red: 205 / 255, green: 40 / 255, blue: 52 / 255, alpha: 1)
-    }
-    static func reactionTint(_ reaction: String, dark: Bool) -> UIColor {
-        switch reaction {
-        case "heart": return dark ? UIColor(red: 226 / 255, green: 120 / 255, blue: 120 / 255, alpha: 1) : UIColor(red: 201 / 255, green: 88 / 255, blue: 88 / 255, alpha: 1)
-        case "thumbs_down": return dark ? UIColor(red: 161 / 255, green: 161 / 255, blue: 168 / 255, alpha: 1) : UIColor(red: 107 / 255, green: 107 / 255, blue: 112 / 255, alpha: 1)
-        case "spark": return dark ? UIColor(red: 223 / 255, green: 176 / 255, blue: 98 / 255, alpha: 1) : UIColor(red: 182 / 255, green: 132 / 255, blue: 54 / 255, alpha: 1)
-        case "smile": return dark ? UIColor(red: 116 / 255, green: 176 / 255, blue: 148 / 255, alpha: 1) : UIColor(red: 74 / 255, green: 124 / 255, blue: 102 / 255, alpha: 1)
-        default: return ink(dark: dark)
-        }
-    }
-}
-
 enum NativeChatMarkdown {
-    private final class CacheBox: NSObject {
-        let blocks: [NativeChatBlock]
-        init(_ blocks: [NativeChatBlock]) { self.blocks = blocks }
-    }
-    private nonisolated(unsafe) static let cache: NSCache<NSString, CacheBox> = {
-        let c = NSCache<NSString, CacheBox>()
-        c.countLimit = 512
-        return c
-    }()
-
-    private static let memoryRootNotes: Set<String> = [
-        "BRIEFING.MD", "MEMORY.MD", "USER.MD", "MIND.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"
-    ]
-    private static let sourceURLRegex = try! NSRegularExpression(
-        pattern: #"^momoagent://source/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\?(?:version=[1-9][0-9]*&generation=(?:0|[1-9][0-9]*)|generation=(?:0|[1-9][0-9]*)&version=[1-9][0-9]*)$"#,
-        options: [.caseInsensitive]
-    )
-    private static let bareSourceRegex = try! NSRegularExpression(
-        pattern: #"momoagent://source/[^\s<>"'`，。；！？、（）【】\[\]()]+"#,
-        options: [.caseInsensitive]
-    )
-    private static let tableSeparatorRegex = try! NSRegularExpression(
-        pattern: #"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$"#
-    )
+    private final class CacheBox: NSObject { let blocks: [NativeChatBlock]; init(_ b: [NativeChatBlock]) { blocks = b } }
+    private nonisolated(unsafe) static let cache: NSCache<NSString, CacheBox> = { let c = NSCache<NSString, CacheBox>(); c.countLimit = 512; return c }()
+    private static let memoryRootNotes: Set<String> = ["BRIEFING.MD", "MEMORY.MD", "USER.MD", "MIND.MD", "PROACTIVE_PREFERENCES.MD", "LEARNINGS.MD"]
+    private static let sourceURLRe = try! NSRegularExpression(pattern: #"^momoagent://source/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\?(?:version=[1-9][0-9]*&generation=(?:0|[1-9][0-9]*)|generation=(?:0|[1-9][0-9]*)&version=[1-9][0-9]*)$"#, options: .caseInsensitive)
+    private static let bareSourceRe = try! NSRegularExpression(pattern: #"momoagent://source/[^\s<>"'`，。；！？、（）【】\[\]()]+"#, options: .caseInsensitive)
+    private static let tableSepRe = try! NSRegularExpression(pattern: #"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$"#)
     private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-    private static let fracRegex = try! NSRegularExpression(pattern: #"\\frac\{([^{}]+)\}\{([^{}]+)\}"#)
-    private static let sqrtRegex = try! NSRegularExpression(pattern: #"\\sqrt\{([^{}]+)\}"#)
-    private static let mathTextRegex = try! NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf|mathit|operatorname)\{([^{}]+)\}"#)
-    private static let codeKeywordRegex = try! NSRegularExpression(
-        pattern: #"\b(?:func|let|var|if|else|guard|return|struct|class|enum|protocol|import|async|await|try|catch|throw|for|while|switch|case|def|from|as|with|yield|const|function|export|default|true|false|nil|null|None|True|False|self|Self|private|public|static|final)\b"#
-    )
-    private static let codeNumberRegex = try! NSRegularExpression(pattern: #"\b\d+(?:\.\d+)?\b"#)
-    private static let codeStringRegex = try! NSRegularExpression(pattern: #"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"#)
-    private static let codeCommentRegex = try! NSRegularExpression(pattern: #"//[^\n]*|#[^\n]*"#)
+    private static let fracRe = try! NSRegularExpression(pattern: #"\\frac\{([^{}]+)\}\{([^{}]+)\}"#)
+    private static let sqrtRe = try! NSRegularExpression(pattern: #"\\sqrt\{([^{}]+)\}"#)
+    private static let mathTextRe = try! NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf|mathit|operatorname)\{([^{}]+)\}"#)
 
-    static func isRecordingSourceURL(_ value: String) -> Bool {
-        let range = NSRange(value.startIndex..., in: value)
-        return sourceURLRegex.firstMatch(in: value, range: range) != nil
-    }
-
+    static func isRecordingSourceURL(_ v: String) -> Bool { sourceURLRe.firstMatch(in: v, range: NSRange(v.startIndex..., in: v)) != nil }
     static func isMemoryNotePath(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !trimmed.contains("\\"), !trimmed.contains("..") else { return false }
-        if memoryRootNotes.contains(trimmed.uppercased()) { return true }
-        guard trimmed.lowercased().hasSuffix(".md") else { return false }
-        let segs = trimmed.split(separator: "/")
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !t.hasPrefix("/"), !t.contains("\\"), !t.contains("..") else { return false }
+        if memoryRootNotes.contains(t.uppercased()) { return true }
+        guard t.lowercased().hasSuffix(".md") else { return false }
+        let segs = t.split(separator: "/")
         return segs.count >= 2 && segs.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
-    static func blocks(for markdown: String, streaming: Bool, dark: Bool, scale: CGFloat) -> [NativeChatBlock] {
-        let bucketScale = Int((scale * 100).rounded())
-        var hasher = Hasher()
-        hasher.combine(markdown)
-        hasher.combine(streaming)
-        hasher.combine(dark)
-        hasher.combine(bucketScale)
-        let key = "\(markdown.utf8.count):\(hasher.finalize())" as NSString
+    static func extractChoiceCards(from markdown: String) -> (stripped: String, choices: [NativeChoiceSpec]) {
+        let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var kept: [String] = [], choices: [NativeChoiceSpec] = [], i = 0
+        while i < lines.count {
+            let t = lines[i].trimmingCharacters(in: .whitespaces)
+            if let fence = leadingFence(t), t.dropFirst(fence.count).trimmingCharacters(in: .whitespaces).lowercased() == "momo-choices" {
+                var j = i + 1, body: [String] = [], closed = false
+                while j < lines.count {
+                    let c = lines[j].trimmingCharacters(in: .whitespaces)
+                    if c.hasPrefix(fence), c.allSatisfy({ $0 == fence.first }) { closed = true; j += 1; break }
+                    body.append(lines[j]); j += 1
+                }
+                if closed, let spec = NativeChoiceSpec.parse(body.joined(separator: "\n")) { choices.append(spec); i = j; continue }
+            }
+            kept.append(lines[i]); i += 1
+        }
+        return (kept.joined(separator: "\n"), choices)
+    }
+
+    static func blocks(for markdown: String, streaming: Bool, dark: Bool = false, scale: CGFloat) -> [NativeChatBlock] {
+        var h = Hasher(); h.combine(markdown); h.combine(streaming); h.combine(Int((scale * 100).rounded()))
+        let key = "\(markdown.utf8.count):\(h.finalize())" as NSString
         if !streaming, let hit = cache.object(forKey: key) { return hit.blocks }
-        let parsed = parse(markdown: markdown, streaming: streaming, dark: dark, scale: scale)
+        let parsed = parse(markdown: markdown, streaming: streaming, scale: scale)
         if !streaming { cache.setObject(CacheBox(parsed), forKey: key) }
         return parsed
     }
 
-    static func userAttributedText(_ text: String, dark: Bool, scale: CGFloat) -> NSAttributedString {
-        let fontSize = 16 * scale
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = max(2, fontSize * 0.28)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: fontSize, weight: .regular),
-            .foregroundColor: NativeChatPalette.userBubbleFg(dark: dark),
-            .paragraphStyle: style
-        ]
-        return linkifyBareURLs(in: NSMutableAttributedString(string: text, attributes: attrs), linkColor: NativeChatPalette.userBubbleFg(dark: dark))
+    static func userAttributedText(_ text: String, scale: CGFloat) -> NSAttributedString {
+        let size = 16 * scale
+        let attr = NSMutableAttributedString(string: text, attributes: [
+            .font: UIFont.systemFont(ofSize: size), .foregroundColor: NativeChatColors.userBubbleFg,
+            .paragraphStyle: pStyle(line: max(2, size * 0.28))
+        ])
+        return linkifyBareURLs(in: attr, linkColor: NativeChatColors.userBubbleFg)
     }
 
-    private static func parse(markdown: String, streaming: Bool, dark: Bool, scale: CGFloat) -> [NativeChatBlock] {
+    private static func parse(markdown: String, streaming: Bool, scale: CGFloat) -> [NativeChatBlock] {
         let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var result: [NativeChatBlock] = []
-        var pendingText = NSMutableAttributedString()
-        var choiceIndex = 0
-        var i = 0
-
-        func flushText() {
-            if pendingText.length > 0 {
-                // Trim trailing newline
-                while pendingText.string.hasSuffix("\n") {
-                    pendingText.deleteCharacters(in: NSRange(location: pendingText.length - 1, length: 1))
-                }
-                if pendingText.length > 0 {
-                    result.append(.richText(pendingText))
-                }
-                pendingText = NSMutableAttributedString()
-            }
+        var out: [NativeChatBlock] = [], prose: [String] = [], choiceIdx = 0, i = 0
+        let base = 16 * scale
+        func flushProse() {
+            let chunk = prose.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            prose.removeAll()
+            if !chunk.isEmpty { out.append(.richText(renderMarkdownChunk(chunk, baseSize: base))) }
         }
-
-        func appendParagraph(_ attr: NSAttributedString) {
-            if pendingText.length > 0 { pendingText.append(NSAttributedString(string: "\n")) }
-            pendingText.append(attr)
-        }
-
-        let baseSize = 16 * scale
-        let ink = NativeChatPalette.ink(dark: dark)
-        let muted = NativeChatPalette.muted(dark: dark)
-
         while i < lines.count {
-            let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            // 1. Fenced code block / momo-choices
-            if let fence = leadingFence(trimmed) {
-                let lang = trimmed.dropFirst(fence.count).trimmingCharacters(in: .whitespaces)
-                var bodyLines: [String] = []
-                var j = i + 1
-                var closed = false
+            let line = lines[i], t = line.trimmingCharacters(in: .whitespaces)
+            if let fence = leadingFence(t) {
+                let lang = t.dropFirst(fence.count).trimmingCharacters(in: .whitespaces)
+                var body: [String] = [], j = i + 1, closed = false
                 while j < lines.count {
-                    let cand = lines[j].trimmingCharacters(in: .whitespaces)
-                    if cand.hasPrefix(fence), cand.allSatisfy({ $0 == fence.first }) {
-                        closed = true
-                        j += 1
-                        break
-                    }
-                    bodyLines.append(lines[j])
-                    j += 1
+                    let c = lines[j].trimmingCharacters(in: .whitespaces)
+                    if c.hasPrefix(fence), c.allSatisfy({ $0 == fence.first }) { closed = true; j += 1; break }
+                    body.append(lines[j]); j += 1
                 }
                 if !closed && streaming {
-                    let raw = lines[i..<lines.count].joined(separator: "\n")
-                    appendParagraph(plainSegment(raw, fontSize: baseSize, color: ink, paragraphSpacing: 0))
+                    flushProse()
+                    out.append(.richText(NSAttributedString(string: lines[i...].joined(separator: "\n"), attributes: [
+                        .font: UIFont.systemFont(ofSize: base), .foregroundColor: NativeChatColors.ink, .paragraphStyle: pStyle(line: base * 0.28)
+                    ])))
                     break
                 }
-                flushText()
-                let code = bodyLines.joined(separator: "\n")
+                flushProse()
+                let code = body.joined(separator: "\n")
                 if lang.lowercased() == "momo-choices", let spec = NativeChoiceSpec.parse(code) {
-                    result.append(.choiceCard(spec: spec, cardIndex: choiceIndex))
-                    choiceIndex += 1
-                } else {
-                    result.append(.codeBlock(language: lang.isEmpty ? "text" : lang, code: code))
-                }
-                i = j
-                continue
+                    out.append(.choiceCard(spec: spec, cardIndex: choiceIdx)); choiceIdx += 1
+                } else { out.append(.codeBlock(language: lang.isEmpty ? "text" : lang, code: code)) }
+                i = j; continue
             }
-
-            // 2. Display math block $$...$$
-            if trimmed.hasPrefix("$$") {
-                if trimmed.count > 4, trimmed.hasSuffix("$$") {
-                    flushText()
-                    let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    result.append(.mathBlock(formatLatex(inner)))
-                    i += 1
-                    continue
-                }
-                var mathLines: [String] = []
-                let rest = String(trimmed.dropFirst(2))
-                if !rest.isEmpty { mathLines.append(rest) }
-                var j = i + 1
-                var closed = false
+            if t.hasPrefix("$$") {
+                if t.count > 4, t.hasSuffix("$$") { flushProse(); out.append(.mathBlock(formatLatex(String(t.dropFirst(2).dropLast(2))))); i += 1; continue }
+                var mLines = t.count > 2 ? [String(t.dropFirst(2))] : [], j = i + 1, closed = false
                 while j < lines.count {
                     let cur = lines[j].trimmingCharacters(in: .whitespaces)
-                    if cur.hasSuffix("$$") {
-                        let before = String(cur.dropLast(2))
-                        if !before.isEmpty { mathLines.append(before) }
-                        closed = true
-                        j += 1
-                        break
-                    }
-                    mathLines.append(lines[j])
-                    j += 1
+                    if cur.hasSuffix("$$") { let b = String(cur.dropLast(2)); if !b.isEmpty { mLines.append(b) }; closed = true; j += 1; break }
+                    mLines.append(lines[j]); j += 1
                 }
-                if closed {
-                    flushText()
-                    result.append(.mathBlock(formatLatex(mathLines.joined(separator: "\n"))))
-                    i = j
-                    continue
-                }
+                if closed { flushProse(); out.append(.mathBlock(formatLatex(mLines.joined(separator: "\n")))); i = j; continue }
             }
-
-            // 3. GFM table
-            if i + 1 < lines.count, line.contains("|"), isTableSeparator(lines[i + 1]) {
-                let headerCells = splitTableRow(line)
-                var bodyRows: [[String]] = []
-                var j = i + 2
-                while j < lines.count {
-                    let rowLine = lines[j].trimmingCharacters(in: .whitespaces)
-                    if rowLine.isEmpty || !rowLine.contains("|") { break }
-                    bodyRows.append(splitTableRow(lines[j]))
-                    j += 1
-                }
-                flushText()
-                let tableFont = 14 * scale
-                let headersAttr = headerCells.map { renderInline($0, fontSize: tableFont * 0.9, weight: .semibold, color: muted, dark: dark) }
-                let rowsAttr = bodyRows.map { row in
-                    (0..<headerCells.count).map { col in
-                        renderInline(col < row.count ? row[col] : "", fontSize: tableFont, weight: .regular, color: ink, dark: dark)
-                    }
-                }
-                result.append(.table(headers: headersAttr, rows: rowsAttr))
-                i = j
-                continue
+            if i + 1 < lines.count, line.contains("|"), tableSepRe.firstMatch(in: lines[i + 1], range: NSRange(lines[i + 1].startIndex..., in: lines[i + 1])) != nil {
+                let hdrs = splitTableRow(line); var rows: [[String]] = [], j = i + 2
+                while j < lines.count, lines[j].contains("|"), !lines[j].trimmingCharacters(in: .whitespaces).isEmpty { rows.append(splitTableRow(lines[j])); j += 1 }
+                flushProse(); let tf = 14 * scale
+                out.append(.table(
+                    headers: hdrs.map { renderInline($0, fontSize: tf * 0.9, weight: .semibold, color: NativeChatColors.muted) },
+                    rows: rows.map { r in (0..<hdrs.count).map { renderInline($0 < r.count ? r[$0] : "", fontSize: tf, weight: .regular, color: NativeChatColors.ink) } }
+                ))
+                i = j; continue
             }
-
-            // 4. Empty line
-            if trimmed.isEmpty {
-                i += 1
-                continue
-            }
-
-            // 5. Horizontal rule
-            if isHorizontalRule(trimmed) {
-                let style = NSMutableParagraphStyle()
-                style.paragraphSpacing = 8
-                style.paragraphSpacingBefore = 6
-                appendParagraph(NSAttributedString(string: "──────────", attributes: [
-                    .font: UIFont.systemFont(ofSize: baseSize * 0.75),
-                    .foregroundColor: NativeChatPalette.lineStrong(dark: dark),
-                    .paragraphStyle: style
-                ]))
-                i += 1
-                continue
-            }
-
-            // 6. Headings (# .. ######)
-            if let (level, headingText) = parseHeading(trimmed) {
-                let mult: CGFloat = switch level { case 1: 1.22; case 2: 1.11; case 3: 1.04; default: 0.98 }
-                let style = NSMutableParagraphStyle()
-                style.lineSpacing = baseSize * 0.2
-                style.paragraphSpacingBefore = pendingText.length > 0 ? 12 : 0
-                style.paragraphSpacing = 5
-                let attr = renderInline(headingText, fontSize: baseSize * mult, weight: .semibold, color: ink, dark: dark, paragraphStyle: style)
-                appendParagraph(attr)
-                i += 1
-                continue
-            }
-
-            // 7. Blockquote
-            if trimmed.hasPrefix(">") {
-                var quoteLines: [String] = []
-                var j = i
-                while j < lines.count {
-                    let t = lines[j].trimmingCharacters(in: .whitespaces)
-                    guard t.hasPrefix(">") else { break }
-                    var content = String(t.dropFirst())
-                    if content.hasPrefix(" ") { content.removeFirst() }
-                    quoteLines.append(content)
-                    j += 1
-                }
-                let style = NSMutableParagraphStyle()
-                style.lineSpacing = baseSize * 0.28
-                style.firstLineHeadIndent = 12
-                style.headIndent = 12
-                style.paragraphSpacing = 8
-                let attr = NSMutableAttributedString(string: "▎ ", attributes: [
-                    .font: UIFont.systemFont(ofSize: baseSize, weight: .semibold),
-                    .foregroundColor: NativeChatPalette.lineStrong(dark: dark),
-                    .paragraphStyle: style
-                ])
-                attr.append(renderInline(quoteLines.joined(separator: "\n"), fontSize: baseSize, weight: .regular, color: muted, dark: dark, paragraphStyle: style))
-                appendParagraph(attr)
-                i = j
-                continue
-            }
-
-            // 8. List items (unordered, ordered, task)
-            if let (marker, body, indent) = parseListItem(line) {
-                let style = NSMutableParagraphStyle()
-                style.lineSpacing = baseSize * 0.26
-                let left = CGFloat(indent) * 14 + 4
-                style.firstLineHeadIndent = left
-                style.headIndent = left + 18
-                style.paragraphSpacing = 4
-                let attr = NSMutableAttributedString(string: "\(marker) ", attributes: [
-                    .font: UIFont.systemFont(ofSize: baseSize, weight: .medium),
-                    .foregroundColor: muted,
-                    .paragraphStyle: style
-                ])
-                attr.append(renderInline(body, fontSize: baseSize, weight: .regular, color: ink, dark: dark, paragraphStyle: style))
-                appendParagraph(attr)
-                i += 1
-                continue
-            }
-
-            // 9. Regular paragraph (merge consecutive plain lines)
-            var paraLines = [line]
-            var j = i + 1
-            while j < lines.count {
-                let next = lines[j]
-                let nt = next.trimmingCharacters(in: .whitespaces)
-                if nt.isEmpty || leadingFence(nt) != nil || nt.hasPrefix("$$") || nt.hasPrefix(">")
-                    || parseHeading(nt) != nil || parseListItem(next) != nil || isHorizontalRule(nt)
-                    || (j + 1 < lines.count && next.contains("|") && isTableSeparator(lines[j + 1])) {
-                    break
-                }
-                paraLines.append(next)
-                j += 1
-            }
-            let style = NSMutableParagraphStyle()
-            style.lineSpacing = baseSize * 0.30
-            style.paragraphSpacing = 8
-            appendParagraph(renderInline(paraLines.joined(separator: "\n"), fontSize: baseSize, weight: .regular, color: ink, dark: dark, paragraphStyle: style))
-            i = j
+            prose.append(line); i += 1
         }
+        flushProse()
+        return out
+    }
 
-        flushText()
+    private static func renderMarkdownChunk(_ raw: String, baseSize: CGFloat) -> NSAttributedString {
+        let prepared = replaceInlineMath(in: replaceBareSourceURLs(in: raw, label: L("查看录音")))
+        guard let doc = try? AttributedString(markdown: prepared, options: .init(interpretedSyntax: .full)) else {
+            return renderInline(raw, fontSize: baseSize, weight: .regular, color: NativeChatColors.ink)
+        }
+        let result = NSMutableAttributedString(); var seenListItems: Set<Int> = []
+        let runs = Array(doc.runs[\.presentationIntent])
+        for (idx, (intent, range)) in runs.enumerated() {
+            var heading: Int?, listDepth = 0, ordered = false, foundList = false, quote = false, isHR = false
+            var listItem: PresentationIntent.IntentType?
+            for c in (intent?.components ?? []) {
+                switch c.kind {
+                case .header(let l): heading = l
+                case .listItem: if listItem == nil { listItem = c }
+                case .orderedList, .unorderedList: listDepth += 1; if !foundList { ordered = c.kind == .orderedList; foundList = true }
+                case .blockQuote: quote = true
+                case .thematicBreak: isHR = true
+                default: break
+                }
+            }
+            if idx > 0 { result.append(NSAttributedString(string: "\n")) }
+            let isLast = idx == runs.count - 1
+            if isHR {
+                result.append(NSAttributedString(string: "──────────", attributes: [.font: UIFont.systemFont(ofSize: baseSize * 0.75), .foregroundColor: NativeChatColors.lineStrong, .paragraphStyle: pStyle(line: 0, after: isLast ? 0 : 8, before: 6)]))
+                continue
+            }
+            let mult: CGFloat = switch heading { case 1: 1.22; case 2: 1.11; case 3: 1.04; case .some: 0.98; case nil: 1.0 }
+            let left = quote ? 12 : (listDepth > 0 ? CGFloat(min(3, listDepth - 1)) * 14 + 4 : 0)
+            let st = pStyle(line: baseSize * (heading != nil ? 0.2 : 0.28), after: isLast ? 0 : (heading != nil ? 5 : (listDepth > 0 ? 4 : 8)), before: (heading != nil && idx > 0) ? 12 : 0, indent: left, head: listDepth > 0 ? left + 18 : left)
+            if quote {
+                result.append(NSAttributedString(string: "▎ ", attributes: [.font: UIFont.systemFont(ofSize: baseSize, weight: .semibold), .foregroundColor: NativeChatColors.lineStrong, .paragraphStyle: st]))
+            } else if let item = listItem, seenListItems.insert(item.identity).inserted, case .listItem(let ord) = item.kind {
+                result.append(NSAttributedString(string: ordered ? "\(ord). " : "• ", attributes: [.font: UIFont.systemFont(ofSize: baseSize, weight: .medium), .foregroundColor: NativeChatColors.muted, .paragraphStyle: st]))
+            }
+            result.append(styleAttributed(NSMutableAttributedString(attributedString: NSAttributedString(AttributedString(doc[range]))), fontSize: baseSize * mult, weight: heading != nil ? .semibold : .regular, color: quote ? NativeChatColors.muted : NativeChatColors.ink, paragraphStyle: st))
+        }
         return result
     }
 
-    private static func leadingFence(_ trimmed: String) -> String? {
-        if trimmed.hasPrefix("```") {
-            let n = trimmed.prefix(while: { $0 == "`" }).count
-            return String(repeating: "`", count: n)
-        }
-        if trimmed.hasPrefix("~~~") {
-            let n = trimmed.prefix(while: { $0 == "~" }).count
-            return String(repeating: "~", count: n)
-        }
-        return nil
+    private static func renderInline(_ raw: String, fontSize: CGFloat, weight: UIFont.Weight, color: UIColor) -> NSAttributedString {
+        let prepared = replaceInlineMath(in: replaceBareSourceURLs(in: raw, label: L("查看录音")))
+        let parsed = (try? AttributedString(markdown: prepared, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))).map { NSMutableAttributedString(attributedString: NSAttributedString($0)) } ?? NSMutableAttributedString(string: prepared)
+        return styleAttributed(parsed, fontSize: fontSize, weight: weight, color: color, paragraphStyle: nil)
     }
 
-    private static func isTableSeparator(_ line: String) -> Bool {
-        let range = NSRange(line.startIndex..., in: line)
-        return tableSeparatorRegex.firstMatch(in: line, range: range) != nil
+    private static func styleAttributed(_ out: NSMutableAttributedString, fontSize: CGFloat, weight: UIFont.Weight, color: UIColor, paragraphStyle: NSParagraphStyle?) -> NSAttributedString {
+        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: weight), codeFont = UIFont.monospacedSystemFont(ofSize: fontSize * 0.86, weight: .regular)
+        var memNotes: [(NSRange, String)] = []
+        out.enumerateAttributes(in: NSRange(location: 0, length: out.length), options: []) { attrs, range, _ in
+            var f = baseFont, isCode = false
+            if let existing = attrs[.font] as? UIFont {
+                let traits = existing.fontDescriptor.symbolicTraits
+                if traits.contains(.traitMonoSpace) { isCode = true; f = codeFont }
+                else {
+                    var c: UIFontDescriptor.SymbolicTraits = []
+                    if traits.contains(.traitBold) || weight == .semibold || weight == .bold { c.insert(.traitBold) }
+                    if traits.contains(.traitItalic) { c.insert(.traitItalic) }
+                    if !c.isEmpty, let desc = baseFont.fontDescriptor.withSymbolicTraits(c) { f = UIFont(descriptor: desc, size: fontSize) }
+                }
+            }
+            out.addAttributes([.font: f, .foregroundColor: color], range: range)
+            if let paragraphStyle { out.addAttribute(.paragraphStyle, value: paragraphStyle, range: range) }
+            if isCode {
+                let slice = (out.string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+                if attrs[.link] == nil, isMemoryNotePath(slice) { memNotes.append((range, slice)) }
+                else { out.addAttribute(.backgroundColor, value: NativeChatColors.surface, range: range) }
+            }
+            if let linkVal = attrs[.link] {
+                let s = (linkVal as? URL)?.absoluteString ?? (linkVal as? String) ?? "", lower = s.lowercased()
+                let ok = lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("momoagent://source/") || lower.hasPrefix("momoagent://memory/")
+                if ok, let url = URL(string: s) { out.addAttributes([.link: url, .underlineStyle: NSUnderlineStyle.single.rawValue, .underlineColor: NativeChatColors.lineStrong], range: range) }
+                else { out.removeAttribute(.link, range: range) }
+            }
+        }
+        for (range, path) in memNotes.reversed() {
+            let enc = path.split(separator: "/").map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
+            if let url = URL(string: "momoagent://memory/\(enc)") {
+                var a: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: fontSize * 0.88, weight: .medium), .foregroundColor: color, .backgroundColor: NativeChatColors.surface, .link: url]
+                if let paragraphStyle { a[.paragraphStyle] = paragraphStyle }
+                out.replaceCharacters(in: range, with: NSAttributedString(string: " 📔 \(path) ", attributes: a))
+            }
+        }
+        out.enumerateAttribute(.link, in: NSRange(location: 0, length: out.length), options: .reverse) { val, range, _ in
+            guard let url = val as? URL, isRecordingSourceURL(url.absoluteString),
+                  (out.string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines) == url.absoluteString else { return }
+            out.replaceCharacters(in: range, with: NSAttributedString(string: L("查看录音"), attributes: out.attributes(at: range.location, effectiveRange: nil)))
+        }
+        return linkifyBareURLs(in: out, linkColor: color)
+    }
+
+    private static func pStyle(line: CGFloat, after: CGFloat = 0, before: CGFloat = 0, indent: CGFloat = 0, head: CGFloat = 0) -> NSMutableParagraphStyle {
+        let s = NSMutableParagraphStyle()
+        s.lineSpacing = line; s.paragraphSpacing = after; s.paragraphSpacingBefore = before
+        s.firstLineHeadIndent = indent; s.headIndent = head > 0 ? head : indent
+        return s
+    }
+
+    private static func leadingFence(_ s: String) -> String? {
+        for ch in [Character("`"), "~"] where s.hasPrefix(String(repeating: ch, count: 3)) { return String(repeating: ch, count: s.prefix(while: { $0 == ch }).count) }
+        return nil
     }
 
     private static func splitTableRow(_ line: String) -> [String] {
         var s = line.trimmingCharacters(in: .whitespaces)
-        if s.hasPrefix("|") { s.removeFirst() }
-        if s.hasSuffix("|") { s.removeLast() }
+        if s.hasPrefix("|") { s.removeFirst() }; if s.hasSuffix("|") { s.removeLast() }
         return s.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    private static func isHorizontalRule(_ trimmed: String) -> Bool {
-        guard trimmed.count >= 3 else { return false }
-        let stripped = trimmed.replacingOccurrences(of: " ", with: "")
-        return stripped.count >= 3 && (stripped.allSatisfy { $0 == "-" } || stripped.allSatisfy { $0 == "*" } || stripped.allSatisfy { $0 == "_" })
-    }
-
-    private static func parseHeading(_ trimmed: String) -> (Int, String)? {
-        let hashes = trimmed.prefix(while: { $0 == "#" }).count
-        guard (1...6).contains(hashes), trimmed.count > hashes else { return nil }
-        let after = trimmed.dropFirst(hashes)
-        guard after.first == " " else { return nil }
-        return (hashes, String(after.dropFirst()).trimmingCharacters(in: .whitespaces))
-    }
-
-    private static func parseListItem(_ line: String) -> (String, String, Int)? {
-        let spaces = line.prefix(while: { $0 == " " || $0 == "\t" }).count
-        let trimmed = String(line.dropFirst(spaces))
-        let indent = min(3, spaces / 2)
-        if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") { return ("☑", String(trimmed.dropFirst(6)), indent) }
-        if trimmed.hasPrefix("- [ ] ") { return ("☐", String(trimmed.dropFirst(6)), indent) }
-        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-            return ("•", String(trimmed.dropFirst(2)), indent)
-        }
-        var idx = trimmed.startIndex
-        while idx < trimmed.endIndex, trimmed[idx].isNumber { idx = trimmed.index(after: idx) }
-        if idx > trimmed.startIndex, idx < trimmed.endIndex, trimmed[idx] == "." {
-            let afterDot = trimmed.index(after: idx)
-            if afterDot < trimmed.endIndex, trimmed[afterDot] == " " {
-                return (String(trimmed[..<afterDot]), String(trimmed[trimmed.index(after: afterDot)...]), indent)
-            }
-        }
-        return nil
-    }
-
-    private static func plainSegment(_ text: String, fontSize: CGFloat, color: UIColor, paragraphSpacing: CGFloat) -> NSAttributedString {
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = fontSize * 0.28
-        style.paragraphSpacing = paragraphSpacing
-        return NSAttributedString(string: text, attributes: [
-            .font: UIFont.systemFont(ofSize: fontSize),
-            .foregroundColor: color,
-            .paragraphStyle: style
-        ])
-    }
-
-    static func renderInline(
-        _ raw: String,
-        fontSize: CGFloat,
-        weight: UIFont.Weight,
-        color: UIColor,
-        dark: Bool,
-        paragraphStyle: NSParagraphStyle? = nil
-    ) -> NSAttributedString {
-        // Pre-normalize bare momoagent://source/ citations and inline $math$ before Foundation inline parsing
-        let bundle = AppLanguage.resourceBundle
-        var prepared = replaceBareSourceURLs(in: raw, label: String(localized: "查看录音", bundle: bundle))
-        prepared = replaceInlineMath(in: prepared)
-
-        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: weight)
-        let out: NSMutableAttributedString
-        if let parsed = try? AttributedString(markdown: prepared, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-            out = NSMutableAttributedString(attributedString: NSAttributedString(parsed))
-        } else {
-            out = NSMutableAttributedString(string: prepared)
-        }
-
-        let fullRange = NSRange(location: 0, length: out.length)
-        let codeFont = UIFont.monospacedSystemFont(ofSize: fontSize * 0.86, weight: .regular)
-        let codeBg = NativeChatPalette.surface(dark: dark)
-
-        // Apply base styling while preserving inline bold/italic/code/strikethrough/link semantics
-        var memoryCodeReplacements: [(NSRange, String)] = []
-        out.enumerateAttributes(in: fullRange, options: []) { attrs, range, _ in
-            var nextFont = baseFont
-            var isCode = false
-            if let existingFont = attrs[.font] as? UIFont {
-                let traits = existingFont.fontDescriptor.symbolicTraits
-                if traits.contains(.traitMonoSpace) {
-                    isCode = true
-                    nextFont = codeFont
-                } else {
-                    var combined: UIFontDescriptor.SymbolicTraits = []
-                    if traits.contains(.traitBold) || weight == .semibold || weight == .bold { combined.insert(.traitBold) }
-                    if traits.contains(.traitItalic) { combined.insert(.traitItalic) }
-                    if !combined.isEmpty, let desc = baseFont.fontDescriptor.withSymbolicTraits(combined) {
-                        nextFont = UIFont(descriptor: desc, size: fontSize)
-                    }
-                }
-            }
-            out.addAttribute(.font, value: nextFont, range: range)
-            out.addAttribute(.foregroundColor, value: color, range: range)
-            if let paragraphStyle { out.addAttribute(.paragraphStyle, value: paragraphStyle, range: range) }
-            if isCode {
-                let slice = (out.string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-                if attrs[.link] == nil, isMemoryNotePath(slice) {
-                    memoryCodeReplacements.append((range, slice))
-                } else {
-                    out.addAttribute(.backgroundColor, value: codeBg, range: range)
-                }
-            }
-            if let linkVal = attrs[.link] {
-                let urlStr = (linkVal as? URL)?.absoluteString ?? (linkVal as? String) ?? ""
-                if isAllowedLink(urlStr), let url = URL(string: urlStr) {
-                    out.addAttribute(.link, value: url, range: range)
-                    out.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
-                    out.addAttribute(.underlineColor, value: NativeChatPalette.lineStrong(dark: dark), range: range)
-                } else {
-                    out.removeAttribute(.link, range: range)
-                }
-            }
-        }
-
-        // Convert inline memory note paths (`projects/foo.md`) into clickable momoagent://memory/ chips
-        for (range, notePath) in memoryCodeReplacements.reversed() {
-            let encoded = notePath.split(separator: "/").map {
-                String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
-            }.joined(separator: "/")
-            if let url = URL(string: "momoagent://memory/\(encoded)") {
-                var linkAttrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: fontSize * 0.88, weight: .medium),
-                    .foregroundColor: color,
-                    .backgroundColor: codeBg,
-                    .link: url
-                ]
-                if let paragraphStyle { linkAttrs[.paragraphStyle] = paragraphStyle }
-                out.replaceCharacters(in: range, with: NSAttributedString(string: " 📔 \(notePath) ", attributes: linkAttrs))
-            }
-        }
-
-        // Compact recording source links whose label equals raw URL
-        out.enumerateAttribute(.link, in: NSRange(location: 0, length: out.length), options: .reverse) { value, range, _ in
-            guard let url = value as? URL, isRecordingSourceURL(url.absoluteString) else { return }
-            let current = (out.string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-            if current == url.absoluteString {
-                let attrs = out.attributes(at: range.location, effectiveRange: nil)
-                out.replaceCharacters(in: range, with: NSAttributedString(string: String(localized: "查看录音", bundle: bundle), attributes: attrs))
-            }
-        }
-
-        return linkifyBareURLs(in: out, linkColor: color)
-    }
-
-    private static func isAllowedLink(_ urlStr: String) -> Bool {
-        let lower = urlStr.lowercased()
-        return lower.hasPrefix("https://") || lower.hasPrefix("http://")
-            || lower.hasPrefix("momoagent://source/") || lower.hasPrefix("momoagent://memory/")
-    }
-
     private static func replaceBareSourceURLs(in text: String, label: String) -> String {
-        let ns = text as NSString
-        let matches = bareSourceRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        let ns = text as NSString, matches = bareSourceRe.matches(in: text, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return text }
-        let mutable = NSMutableString(string: text)
-        for match in matches.reversed() {
-            // Skip if already inside Markdown link target `](...)` or inline code `` `...` ``
-            if match.range.location >= 2 {
-                let prefix = ns.substring(with: NSRange(location: match.range.location - 2, length: 2))
-                if prefix == "](" { continue }
-            }
-            if match.range.location >= 1, ns.substring(with: NSRange(location: match.range.location - 1, length: 1)) == "`" {
-                continue
-            }
-            var raw = ns.substring(with: match.range)
-            var trailing = ""
-            while let last = raw.last, ".,;:!?".contains(last) {
-                trailing.insert(last, at: trailing.startIndex)
-                raw.removeLast()
-            }
-            if isRecordingSourceURL(raw) {
-                mutable.replaceCharacters(in: match.range, with: "[\(label)](\(raw))\(trailing)")
-            }
+        let m = NSMutableString(string: text)
+        for hit in matches.reversed() {
+            if hit.range.location >= 2, ns.substring(with: NSRange(location: hit.range.location - 2, length: 2)) == "](" { continue }
+            if hit.range.location >= 1, ns.substring(with: NSRange(location: hit.range.location - 1, length: 1)) == "`" { continue }
+            var raw = ns.substring(with: hit.range), tail = ""
+            while let last = raw.last, ".,;:!?".contains(last) { tail.insert(last, at: tail.startIndex); raw.removeLast() }
+            if isRecordingSourceURL(raw) { m.replaceCharacters(in: hit.range, with: "[\(label)](\(raw))\(tail)") }
         }
-        return mutable as String
+        return m as String
     }
 
     private static func replaceInlineMath(in text: String) -> String {
         guard text.contains("$") else { return text }
-        var out = ""
-        let chars = Array(text)
-        var i = 0
-        var inCode = false
+        let chars = Array(text); var out = "", i = 0, inCode = false
         while i < chars.count {
-            if chars[i] == "`" {
-                inCode.toggle()
-                out.append(chars[i])
-                i += 1
-                continue
-            }
-            if !inCode, chars[i] == "$", (i + 1 < chars.count && chars[i + 1] != "$"), (i == 0 || chars[i - 1] != "\\") {
+            if chars[i] == "`" { inCode.toggle(); out.append("`"); i += 1; continue }
+            if !inCode, chars[i] == "$", i + 1 < chars.count, chars[i + 1] != "$", i == 0 || chars[i - 1] != "\\" {
                 var j = i + 1
-                while j < chars.count, chars[j] != "\n" {
-                    if chars[j] == "$", chars[j - 1] != "\\" { break }
-                    j += 1
-                }
+                while j < chars.count, chars[j] != "\n", !(chars[j] == "$" && chars[j - 1] != "\\") { j += 1 }
                 if j < chars.count, chars[j] == "$", j > i + 1 {
                     let inner = String(chars[(i + 1)..<j])
-                    if !inner.hasPrefix(" ") && !inner.hasSuffix(" ") {
-                        out.append(formatLatex(inner))
-                        i = j + 1
-                        continue
-                    }
+                    if !inner.hasPrefix(" ") && !inner.hasSuffix(" ") { out.append(formatLatex(inner)); i = j + 1; continue }
                 }
             }
-            out.append(chars[i])
-            i += 1
+            out.append(chars[i]); i += 1
         }
         return out
     }
 
     private static func linkifyBareURLs(in attr: NSMutableAttributedString, linkColor: UIColor) -> NSAttributedString {
         guard let detector = linkDetector else { return attr }
-        let full = NSRange(location: 0, length: attr.length)
-        for match in detector.matches(in: attr.string, range: full) {
-            guard let url = match.url, let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http") else { continue }
-            if attr.attribute(.link, at: match.range.location, effectiveRange: nil) != nil { continue }
-            attr.addAttributes([
-                .link: url,
-                .foregroundColor: linkColor,
-                .underlineStyle: NSUnderlineStyle.single.rawValue
-            ], range: match.range)
+        for m in detector.matches(in: attr.string, range: NSRange(location: 0, length: attr.length)) {
+            guard let url = m.url, let sc = url.scheme?.lowercased(), sc == "https" || sc == "http",
+                  attr.attribute(.link, at: m.range.location, effectiveRange: nil) == nil else { continue }
+            attr.addAttributes([.link: url, .foregroundColor: linkColor, .underlineStyle: NSUnderlineStyle.single.rawValue], range: m.range)
         }
         return attr
     }
 
-    // MARK: - Lightweight LaTeX → Unicode Math
-
     static func formatLatex(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let replacements: [(String, String)] = [
+        for (k, v) in [
             ("\\left", ""), ("\\right", ""), ("\\,", " "), ("\\;", " "), ("\\quad", "  "),
-            ("\\times", "×"), ("\\cdot", "·"), ("\\div", "÷"), ("\\pm", "±"), ("\\mp", "∓"),
-            ("\\leq", "≤"), ("\\le", "≤"), ("\\geq", "≥"), ("\\ge", "≥"), ("\\neq", "≠"), ("\\ne", "≠"),
-            ("\\approx", "≈"), ("\\equiv", "≡"), ("\\sim", "∼"), ("\\infty", "∞"),
-            ("\\sum", "∑"), ("\\prod", "∏"), ("\\int", "∫"), ("\\partial", "∂"), ("\\nabla", "∇"),
-            ("\\rightarrow", "→"), ("\\to", "→"), ("\\leftarrow", "←"), ("\\Rightarrow", "⇒"), ("\\Leftrightarrow", "⇔"),
-            ("\\in", "∈"), ("\\notin", "∉"), ("\\subseteq", "⊆"), ("\\subset", "⊂"), ("\\cup", "∪"), ("\\cap", "∩"),
-            ("\\forall", "∀"), ("\\exists", "∃"), ("\\emptyset", "∅"), ("\\dots", "…"), ("\\cdots", "⋯"),
-            ("\\alpha", "α"), ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"), ("\\epsilon", "ε"),
-            ("\\theta", "θ"), ("\\lambda", "λ"), ("\\mu", "μ"), ("\\pi", "π"), ("\\sigma", "σ"),
-            ("\\tau", "τ"), ("\\phi", "φ"), ("\\omega", "ω"), ("\\Delta", "Δ"), ("\\Sigma", "Σ"),
-            ("\\Omega", "Ω"), ("\\Pi", "Π"), ("\\Lambda", "Λ")
-        ]
-        for (k, v) in replacements { s = s.replacingOccurrences(of: k, with: v) }
-        // \frac{a}{b} -> (a)/(b)
-        for _ in 0..<3 {
-            let next = fracRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "($1)/($2)")
-            if next == s { break }
-            s = next
-        }
-        // \sqrt{x} -> √(x) and \text{x}/\mathrm{x}/\mathbf{x} -> x
-        s = sqrtRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "√($1)")
-        s = mathTextRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
-        // Simple superscripts ^2, ^n and subscripts _0.._9
-        let supMap: [Character: Character] = ["0":"⁰","1":"¹","2":"²","3":"³","4":"⁴","5":"⁵","6":"⁶","7":"⁷","8":"⁸","9":"⁹","+":"⁺","-":"⁻","n":"ⁿ","i":"ⁱ"]
-        let subMap: [Character: Character] = ["0":"₀","1":"₁","2":"₂","3":"₃","4":"₄","5":"₅","6":"₆","7":"₇","8":"₈","9":"₉","+":"₊","-":"₋","i":"ᵢ","j":"ⱼ","n":"ₙ"]
-        s = mapScript(s, marker: "^", table: supMap)
-        s = mapScript(s, marker: "_", table: subMap)
-        return s
-    }
-
-    private static func mapScript(_ input: String, marker: Character, table: [Character: Character]) -> String {
-        var out = ""
-        let chars = Array(input)
-        var i = 0
-        while i < chars.count {
-            if chars[i] == marker, i + 1 < chars.count {
-                if chars[i + 1] == "{", let close = chars[(i + 2)...].firstIndex(of: "}") {
-                    let inner = chars[(i + 2)..<close]
-                    if !inner.isEmpty, inner.allSatisfy({ table[$0] != nil }) {
-                        out.append(contentsOf: inner.compactMap { table[$0] })
-                        i = close + 1
-                        continue
-                    }
-                } else if let mapped = table[chars[i + 1]] {
-                    out.append(mapped)
-                    i += 2
-                    continue
+            ("\\times", "×"), ("\\cdot", "·"), ("\\div", "÷"), ("\\pm", "±"), ("\\leq", "≤"), ("\\le", "≤"),
+            ("\\geq", "≥"), ("\\ge", "≥"), ("\\neq", "≠"), ("\\ne", "≠"), ("\\approx", "≈"), ("\\infty", "∞"),
+            ("\\sum", "∑"), ("\\prod", "∏"), ("\\int", "∫"), ("\\partial", "∂"), ("\\rightarrow", "→"), ("\\to", "→"),
+            ("\\leftarrow", "←"), ("\\Rightarrow", "⇒"), ("\\Leftrightarrow", "⇔"), ("\\in", "∈"), ("\\subseteq", "⊆"),
+            ("\\subset", "⊂"), ("\\cup", "∪"), ("\\cap", "∩"), ("\\forall", "∀"), ("\\exists", "∃"), ("\\dots", "…"),
+            ("\\alpha", "α"), ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"), ("\\theta", "θ"), ("\\lambda", "λ"),
+            ("\\mu", "μ"), ("\\pi", "π"), ("\\sigma", "σ"), ("\\omega", "ω"), ("\\Delta", "Δ"), ("\\Sigma", "Σ"), ("\\Omega", "Ω")
+        ] { s = s.replacingOccurrences(of: k, with: v) }
+        s = fracRe.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "($1)/($2)")
+        s = sqrtRe.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "√($1)")
+        s = mathTextRe.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+        let sup: [Character: Character] = ["0":"⁰","1":"¹","2":"²","3":"³","4":"⁴","5":"⁵","6":"⁶","7":"⁷","8":"⁸","9":"⁹","+":"⁺","-":"⁻","n":"ⁿ","i":"ⁱ"]
+        let sub: [Character: Character] = ["0":"₀","1":"₁","2":"₂","3":"₃","4":"₄","5":"₅","6":"₆","7":"₇","8":"₈","9":"₉","+":"₊","-":"₋","i":"ᵢ","j":"ⱼ","n":"ₙ"]
+        func mapScript(_ input: String, _ marker: Character, _ t: [Character: Character]) -> String {
+            let c = Array(input); var out = "", i = 0
+            while i < c.count {
+                if c[i] == marker, i + 1 < c.count {
+                    if c[i + 1] == "{", let close = c[(i + 2)...].firstIndex(of: "}") {
+                        let inner = c[(i + 2)..<close]
+                        if !inner.isEmpty, inner.allSatisfy({ t[$0] != nil }) { out.append(contentsOf: inner.compactMap { t[$0] }); i = close + 1; continue }
+                    } else if let m = t[c[i + 1]] { out.append(m); i += 2; continue }
                 }
+                out.append(c[i]); i += 1
             }
-            out.append(chars[i])
-            i += 1
+            return out
         }
-        return out
-    }
-
-    // MARK: - Lightweight Code Syntax Highlighting
-
-    static func highlightCode(_ code: String, dark: Bool, scale: CGFloat) -> NSAttributedString {
-        let font = UIFont.monospacedSystemFont(ofSize: 13.5 * scale, weight: .regular)
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = 4 * scale
-        let out = NSMutableAttributedString(string: code, attributes: [
-            .font: font,
-            .foregroundColor: NativeChatPalette.ink(dark: dark),
-            .paragraphStyle: style
-        ])
-        let full = NSRange(location: 0, length: out.length)
-        let kwColor = dark ? UIColor(red: 165 / 255, green: 130 / 255, blue: 1, alpha: 1) : UIColor(red: 117 / 255, green: 71 / 255, blue: 208 / 255, alpha: 1)
-        let strColor = dark ? UIColor(red: 127 / 255, green: 220 / 255, blue: 161 / 255, alpha: 1) : UIColor(red: 0, green: 133 / 255, blue: 74 / 255, alpha: 1)
-        let numColor = dark ? UIColor(red: 1, green: 148 / 255, blue: 100 / 255, alpha: 1) : UIColor(red: 193 / 255, green: 76 / 255, blue: 0, alpha: 1)
-        let commentColor = NativeChatPalette.muted(dark: dark)
-
-        let rules: [(NSRegularExpression, UIColor)] = [
-            (codeKeywordRegex, kwColor),
-            (codeNumberRegex, numColor),
-            (codeStringRegex, strColor),
-            (codeCommentRegex, commentColor)
-        ]
-        for (re, color) in rules {
-            for m in re.matches(in: code, range: full) {
-                out.addAttribute(.foregroundColor, value: color, range: m.range)
-            }
-        }
-        return out
+        return mapScript(mapScript(s, "^", sup), "_", sub)
     }
 }
 #endif
