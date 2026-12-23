@@ -1757,13 +1757,9 @@ final class PhoneRemoteAgent {
                         ChatHaptics.messageReceived()
                     }
                 }
-                opened.onUnreadMessageCountChanged = { [weak self, weak opened] count in
+                opened.onUnreadStateChanged = { [weak self, weak opened] unread, initialSynced in
                     guard let self, let opened, self.store === opened else { return }
-                    self.notifications.syncAppBadge(force: count == 0)
-                }
-                opened.onInitialMessagesSynced = { [weak self, weak opened] in
-                    guard let self, let opened, self.store === opened else { return }
-                    self.notifications.syncAppBadge(force: true)
+                    self.notifications.handleUnreadStateChanged(unread: unread, initialSynced: initialSynced)
                 }
                 opened.onConnectionDiagnostic = { [weak self, weak opened] operation, state, error, retryAt in
                     guard let self, let opened, self.store === opened else { return }

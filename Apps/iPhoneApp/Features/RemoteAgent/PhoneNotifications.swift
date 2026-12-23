@@ -21,13 +21,15 @@ final class PhoneNotifications {
             if !chatVisible {
                 visibleMessageIDs = []
                 visibleFailedRuns = []
-                if oldValue {
-                    syncAppBadge(immediate: true)
-                }
+                if oldValue { flushDebouncedBadgeIfNeeded() }
             }
         }
     }
-    var desktopVisible = false
+    var desktopVisible = false {
+        didSet {
+            if desktopVisible && !oldValue { flushDebouncedBadgeIfNeeded() }
+        }
+    }
     private(set) var visibleMessageIDs: Set<String> = []
     private(set) var visibleControlKeys: Set<String> = []
     private(set) var visibleFailedRuns: Set<String> = []
@@ -43,9 +45,13 @@ final class PhoneNotifications {
     @ObservationIgnored private var failureReceiptIdentity: UUID?
     @ObservationIgnored private var reportedFailures: Set<String> = []
     @ObservationIgnored private var reportingFailures: Set<String> = []
-    @ObservationIgnored private var badgeSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var badgeAuthTask: Task<Void, Never>?
+    @ObservationIgnored private var badgeDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var badgeDrainTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingBadgeTarget: (count: Int, force: Bool)?
     @ObservationIgnored private var lastAppliedBadge: Int?
-    @ObservationIgnored private var badgeUpdateGeneration: UInt64 = 0
+    @ObservationIgnored private var lastObservedUnreadCount = 0
+    @ObservationIgnored private var reconciledBadgeInCurrentForeground = false
     @ObservationIgnored var setSystemBadgeCount: @MainActor (Int) async throws -> Void = {
         try await UNUserNotificationCenter.current().setBadgeCount($0)
     }
@@ -56,6 +62,7 @@ final class PhoneNotifications {
         UIApplication.shared.applicationState
     }
     private static let badgeOptionRequestedKey = "notifications.badgeOptionRequested.v1"
+    private static func clampedBadge(_ count: Int) -> Int { min(999, max(0, count)) }
     private var center: UNUserNotificationCenter { .current() }
     var title: String {
         if !enabled || authorization == .denied { return String(localized: "已关闭") }
@@ -75,19 +82,32 @@ final class PhoneNotifications {
         }
     }
     private func ensureBadgeAuthorizationIfNeeded() async {
-        let settings = await center.notificationSettings()
-        authorization = settings.authorizationStatus
-        guard allowed, enabled else { return }
-        if settings.badgeSetting == .enabled {
-            UserDefaults.standard.set(true, forKey: Self.badgeOptionRequestedKey)
+        if let existing = badgeAuthTask {
+            await existing.value
             return
         }
-        guard !UserDefaults.standard.bool(forKey: Self.badgeOptionRequestedKey) else { return }
-        UserDefaults.standard.set(true, forKey: Self.badgeOptionRequestedKey)
-        do {
-            _ = try await center.requestAuthorization(options: [.alert, .sound, .badge])
-            authorization = await center.notificationSettings().authorizationStatus
-        } catch { /* Notification consent does not gate pairing, chat or recordings. */ }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let settings = await self.center.notificationSettings()
+            self.authorization = settings.authorizationStatus
+            guard self.allowed, self.enabled else { return }
+            if settings.badgeSetting == .enabled {
+                UserDefaults.standard.set(true, forKey: Self.badgeOptionRequestedKey)
+                return
+            }
+            // Only perform the one-time silent badge option upgrade while foreground active,
+            // and persist the flag strictly after requestAuthorization succeeds.
+            guard self.currentApplicationState() == .active,
+                  !UserDefaults.standard.bool(forKey: Self.badgeOptionRequestedKey) else { return }
+            do {
+                _ = try await self.center.requestAuthorization(options: [.alert, .sound, .badge])
+                UserDefaults.standard.set(true, forKey: Self.badgeOptionRequestedKey)
+                self.authorization = await self.center.notificationSettings().authorizationStatus
+            } catch { /* Notification consent does not gate pairing, chat or recordings. */ }
+        }
+        badgeAuthTask = task
+        await task.value
+        if badgeAuthTask == task { badgeAuthTask = nil }
     }
     private var foregroundPollInterval: Duration {
         guard !revokePending, route.pending == nil, let status else { return .seconds(15) }
@@ -104,6 +124,7 @@ final class PhoneNotifications {
     func foreground() {
         // APNs may have updated the system icon badge while the app was suspended.
         lastAppliedBadge = nil
+        reconciledBadgeInCurrentForeground = false
         syncAppBadge()
         guard polling == nil else { return }
         polling = Task { [weak self] in
@@ -116,8 +137,9 @@ final class PhoneNotifications {
     }
     func background() {
         polling?.cancel(); polling = nil
+        let hadChat = chatVisible
         chatVisible = false
-        syncAppBadge(immediate: true)
+        if !hadChat { flushDebouncedBadgeIfNeeded() }
     }
     func registered(_ data: Data) {
         token = data.map { String(format: "%02x", $0) }.joined()
@@ -254,37 +276,56 @@ final class PhoneNotifications {
               currentApplicationState() == .active else { return false }
         return target.isVisible(messageIDs: visibleMessageIDs, controlKeys: visibleControlKeys, failedRunIDs: visibleFailedRuns)
     }
-    func syncAppBadge(force: Bool = false, immediate: Bool = false) {
-        guard let agent, agent.connection != nil, let store = agent.store, enabled else {
-            clearAppBadge()
-            return
+    func handleUnreadStateChanged(unread: Int, initialSynced: Bool) {
+        let clamped = Self.clampedBadge(unread)
+        let droppedToZero = lastObservedUnreadCount > 0 && clamped == 0
+        lastObservedUnreadCount = clamped
+        let needsInitialReconcile = initialSynced && !reconciledBadgeInCurrentForeground
+        if needsInitialReconcile {
+            reconciledBadgeInCurrentForeground = true
         }
-        let unread = min(999, max(0, store.unreadMessageCount))
+        // Force once after initial sync (reconciles any APNs badge applied while suspended),
+        // or when an offline read clears locally cached unread messages to zero.
+        syncAppBadge(force: needsInitialReconcile || (droppedToZero && !initialSynced))
+    }
+    private func resolvedBadgeTarget(force: Bool) -> (count: Int, force: Bool)? {
+        guard let agent, agent.connection != nil, let store = agent.store, enabled else {
+            return (0, force || lastAppliedBadge == nil)
+        }
+        let unread = Self.clampedBadge(store.unreadMessageCount)
         // Preserve any APNs-applied badge on cold launch / resume until the store has synced
         // fresh server state or observed a real local read transition.
         if unread == 0 && !store.initialMessagesSynced && !force {
-            return
+            return nil
         }
-        let shouldDebounce = !immediate && unread > 0 && chatVisible && !desktopVisible && currentApplicationState() == .active
-        if shouldDebounce {
-            scheduleDebouncedBadge(unread, force: force)
-        } else {
-            applyAppBadge(unread, force: force)
-        }
+        return (unread, force)
     }
-    func clearAppBadge() {
-        applyAppBadge(0, force: true)
+    func syncAppBadge(force: Bool = false, immediate: Bool = false) {
+        guard let target = resolvedBadgeTarget(force: force) else { return }
+        let shouldDebounce = !immediate && target.count > 0 && chatVisible && !desktopVisible && currentApplicationState() == .active
+        if shouldDebounce {
+            scheduleDebouncedBadge(force: target.force)
+        } else {
+            badgeDebounceTask?.cancel()
+            badgeDebounceTask = nil
+            enqueueBadge(target.count, force: target.force)
+        }
     }
     func syncAppBadgeNow(force: Bool = false) async {
-        guard let agent, agent.connection != nil, let store = agent.store, enabled else {
-            await applyAppBadgeNow(0, force: true)
-            return
-        }
-        let unread = min(999, max(0, store.unreadMessageCount))
-        if unread == 0 && !store.initialMessagesSynced && !force {
-            return
-        }
-        await applyAppBadgeNow(unread, force: force)
+        badgeDebounceTask?.cancel()
+        badgeDebounceTask = nil
+        guard let target = resolvedBadgeTarget(force: force) else { return }
+        await applyBadgeSerialized(target.count, force: target.force)
+    }
+    func clearAppBadge() {
+        badgeDebounceTask?.cancel()
+        badgeDebounceTask = nil
+        lastObservedUnreadCount = 0
+        enqueueBadge(0, force: lastAppliedBadge == nil)
+    }
+    private func flushDebouncedBadgeIfNeeded() {
+        guard badgeDebounceTask != nil else { return }
+        syncAppBadge(immediate: true)
     }
     func handleBackgroundPush(target: AgentNotificationTarget, fetchResult: UIBackgroundFetchResult, apnsBadge: Int?) async {
         guard enabled, let connection = agent?.connection, target.matches(connection) else { return }
@@ -295,65 +336,71 @@ final class PhoneNotifications {
             return
         }
         let store = agent?.store
-        let storeUnread = min(999, max(0, store?.unreadMessageCount ?? 0))
+        let storeUnread = Self.clampedBadge(store?.unreadMessageCount ?? 0)
         if fetchResult != .failed {
             if storeUnread > 0 {
-                await applyAppBadgeNow(storeUnread, force: true)
+                await applyBadgeSerialized(storeUnread, force: true)
                 return
             }
             if target.kind == "final", let id = target.messageID,
                store?.messages.contains(where: { $0.id == id }) == true {
-                await applyAppBadgeNow(0, force: true)
+                await applyBadgeSerialized(0, force: true)
                 return
             }
         }
         if let apnsBadge {
-            let normalized = min(999, max(0, apnsBadge))
+            let normalized = Self.clampedBadge(apnsBadge)
             if storeUnread > normalized {
-                await applyAppBadgeNow(storeUnread, force: true)
+                await applyBadgeSerialized(storeUnread, force: true)
             } else {
                 lastAppliedBadge = normalized
             }
         } else {
             let deliveredCount = await matchingDeliveredNotificationCount(for: connection)
-            await applyAppBadgeNow(max(storeUnread, deliveredCount, 1), force: true)
+            await applyBadgeSerialized(max(storeUnread, deliveredCount, 1), force: true)
         }
     }
-    private func scheduleDebouncedBadge(_ count: Int, force: Bool) {
-        badgeSyncTask?.cancel()
-        badgeUpdateGeneration &+= 1
-        let generation = badgeUpdateGeneration
-        badgeSyncTask = Task { @MainActor [weak self] in
+    private func scheduleDebouncedBadge(force: Bool) {
+        badgeDebounceTask?.cancel()
+        badgeDebounceTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            guard let self, !Task.isCancelled, self.badgeUpdateGeneration == generation else { return }
-            let latest = self.agent?.store?.unreadMessageCount ?? count
-            self.applyAppBadge(min(999, max(0, latest)), force: force)
+            guard let self, !Task.isCancelled else { return }
+            self.badgeDebounceTask = nil
+            self.syncAppBadge(force: force, immediate: true)
         }
     }
-    private func applyAppBadge(_ count: Int, force: Bool) {
-        badgeSyncTask?.cancel()
-        badgeSyncTask = nil
-        let clamped = min(999, max(0, count))
-        guard force || lastAppliedBadge != clamped else { return }
-        lastAppliedBadge = clamped
-        badgeUpdateGeneration &+= 1
-        let generation = badgeUpdateGeneration
-        let setter = setSystemBadgeCount
-        Task { @MainActor [weak self] in
-            guard let self, self.badgeUpdateGeneration == generation else { return }
-            try? await setter(clamped)
-        }
+    private func enqueueBadge(_ count: Int, force: Bool) {
+        mergePendingBadge(count: count, force: force)
+        startBadgeDrainIfNeeded()
     }
-    private func applyAppBadgeNow(_ count: Int, force: Bool) async {
-        badgeSyncTask?.cancel()
-        badgeSyncTask = nil
-        let clamped = min(999, max(0, count))
-        guard force || lastAppliedBadge != clamped else { return }
-        lastAppliedBadge = clamped
-        badgeUpdateGeneration &+= 1
-        let generation = badgeUpdateGeneration
-        try? await setSystemBadgeCount(clamped)
-        guard badgeUpdateGeneration == generation else { return }
+    private func applyBadgeSerialized(_ count: Int, force: Bool) async {
+        mergePendingBadge(count: count, force: force)
+        let task = startBadgeDrainIfNeeded()
+        await task.value
+    }
+    private func mergePendingBadge(count: Int, force: Bool) {
+        let clamped = Self.clampedBadge(count)
+        let mergedForce = (pendingBadgeTarget?.force ?? false) || force
+        pendingBadgeTarget = (clamped, mergedForce)
+    }
+    @discardableResult
+    private func startBadgeDrainIfNeeded() -> Task<Void, Never> {
+        if let existing = badgeDrainTask { return existing }
+        let task = Task { @MainActor [weak self] in
+            defer { self?.badgeDrainTask = nil }
+            while let self, let next = self.pendingBadgeTarget {
+                self.pendingBadgeTarget = nil
+                guard next.force || self.lastAppliedBadge != next.count else { continue }
+                do {
+                    try await self.setSystemBadgeCount(next.count)
+                    self.lastAppliedBadge = next.count
+                } catch {
+                    // Leave lastAppliedBadge unchanged so a subsequent sync retries cleanly.
+                }
+            }
+        }
+        badgeDrainTask = task
+        return task
     }
     private func matchingDeliveredNotificationCount(for connection: AgentConnection) async -> Int {
         let delivered = await fetchDeliveredNotifications()
@@ -392,13 +439,8 @@ final class PhoneNotifications {
         Task {
             let acknowledged = await store.markVisibleMessagesRead(through: seq)
             let currentLastSeen = store.lastSeenMessageSequence ?? 0
-            let advanced = currentLastSeen > previousLastSeen
-            let readThrough = max(store.acknowledgedReadSequence, currentLastSeen)
-            if acknowledged || advanced || (store.initialMessagesSynced && store.unreadMessageCount == 0) {
-                await removeReadNotifications(through: readThrough)
-            }
-            if store.unreadMessageCount == 0 && (store.initialMessagesSynced || advanced) {
-                syncAppBadge(force: true)
+            if acknowledged || currentLastSeen > previousLastSeen {
+                await removeReadNotifications(through: max(store.acknowledgedReadSequence, currentLastSeen))
             }
             await restoreTarget()
         }
@@ -437,6 +479,7 @@ final class PhoneNotifications {
                   target.isVisible(messageIDs: visibleMessageIDs, controlKeys: visibleControlKeys, failedRunIDs: visibleFailedRuns) else { return nil }
             return notification.request.identifier
         }
+        guard !ids.isEmpty else { return }
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
     private func removeReadNotifications(through sequence: Int) async {
@@ -448,6 +491,7 @@ final class PhoneNotifications {
                   let id = target.messageID, let message = store.messages.first(where: { $0.id == id }), message.seq <= sequence else { return nil }
             return notification.request.identifier
         }
+        guard !ids.isEmpty else { return }
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 }

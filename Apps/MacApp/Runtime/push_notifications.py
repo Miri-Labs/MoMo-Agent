@@ -149,7 +149,7 @@ class GatewayProvider:
                     headers={'Authorization': 'Bearer ' + self.credential}, allow_redirects=False) as response:
                 if response.status == 429 or response.status >= 500:
                     return {'state': 'retry', 'retry_after': min(3600, max(1, int(response.headers.get('Retry-After', '30'))))}
-                if response.status in (401,403): self.ready = False; return {'state':'disabled'}
+                if response.status in (401,403): self.ready = False; self.supports_badge = False; return {'state':'disabled'}
                 if response.status not in (200,201): return {'state':'disabled'}
                 return await response.json()
 
@@ -205,6 +205,7 @@ class PushOutbox:
         CREATE TABLE IF NOT EXISTS notification_deliveries(delivery_id TEXT PRIMARY KEY, event_key TEXT NOT NULL,
           device_id TEXT NOT NULL, token_revision INTEGER NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
           next_attempt REAL NOT NULL DEFAULT 0, last_reason TEXT, UNIQUE(event_key,device_id));
+        CREATE INDEX IF NOT EXISTS idx_notification_deliveries_device_state ON notification_deliveries(device_id, state);
         ''')
         cols = {row[1] for row in self.db.execute('PRAGMA table_info(push_events)').fetchall()}
         if 'preview' not in cols:
@@ -302,7 +303,6 @@ class PushOutbox:
 
     def unread_badge_count(self, device):
         seen = self.db.execute('SELECT through_seq FROM reads WHERE device=?', (device,)).fetchone()
-        now = self.now()
         if seen is not None:
             unread_messages = self.db.execute(
                 "SELECT count(*) FROM messages WHERE seq > ? AND role = 'assistant' AND source_session IS NULL",
@@ -320,29 +320,9 @@ class PushOutbox:
                      AND e.active = 1
                      AND e.expires > ?
                      AND e.message_seq IS NOT NULL""",
-                (device, now),
+                (device, self.now()),
             ).fetchone()[0]
-        alert_rows = self.db.execute(
-            """SELECT e.event_key, e.kind, e.payload
-               FROM notification_deliveries d
-               JOIN push_events e ON e.event_key = d.event_key
-               WHERE d.device_id = ?
-                 AND d.state IN ('pending', 'retry', 'accepted')
-                 AND e.active = 1
-                 AND e.expires > ?
-                 AND e.message_seq IS NULL""",
-            (device, now),
-        ).fetchall()
-        unseen_alerts = 0
-        for row in alert_rows:
-            try:
-                alert_payload = json.loads(row['payload'])
-            except (TypeError, ValueError):
-                alert_payload = {}
-            seen_key = 'failed:' + str(alert_payload.get('run_id', '')) if row['kind'] == 'failed' else row['event_key']
-            if not self.db.execute('SELECT 1 FROM push_seen WHERE device=? AND event_key=?', (device, seen_key)).fetchone():
-                unseen_alerts += 1
-        return min(999, max(1, int(unread_messages) + unseen_alerts))
+        return min(999, max(1, int(unread_messages)))
 
     def suppress(self, delivery):
         event = self.db.execute('SELECT * FROM push_events WHERE event_key=?',(delivery['event_key'],)).fetchone()
@@ -363,7 +343,10 @@ class PushOutbox:
         if self.now() >= self.next_check:
             self.next_check = self.now()+60
             try: await self.provider.check()
-            except Exception: self.provider.ready = False
+            except Exception:
+                self.provider.ready = False
+                if hasattr(self.provider, 'supports_badge'):
+                    self.provider.supports_badge = False
         if not self.provider.ready: return
         devices = self.db.execute("SELECT * FROM push_devices WHERE gateway_state IN ('pending','revoke_pending') AND next_attempt<=? LIMIT 8",(self.now(),)).fetchall()
         for saved in devices:

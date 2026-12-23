@@ -439,34 +439,50 @@ import XCTest
         XCTAssertEqual(store.messageCursor, 205)
     }
 
-    func testUnreadMessageCountTracksNewAssistantRepliesAndClearsOnVisibleRead() async throws {
-        let (_, connection, client, folder) = try fixture()
-        let store = try RemoteTaskStore(file: folder.appendingPathComponent("unread.json"), connection: connection, client: client)
-        var observedCounts: [Int] = []
-        var initialSyncCallbacks = 0
-        store.onUnreadMessageCountChanged = { observedCounts.append($0) }
-        store.onInitialMessagesSynced = { initialSyncCallbacks += 1 }
+    func testUnreadMessageCountBaselinesHistoryOnFreshJoinAndFlushesOfflineReadOnReconnect() async throws {
+        let (wire, connection, client, folder) = try fixture()
+        let file = folder.appendingPathComponent("unread.json")
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+        var states: [(count: Int, synced: Bool)] = []
+        store.onUnreadStateChanged = { states.append(($0, $1)) }
         XCTAssertEqual(store.unreadMessageCount, 0)
 
+        // Fresh device with no server read_through baselines already-existing history as 0 unread.
         await store.refresh()
-        XCTAssertEqual(initialSyncCallbacks, 1)
-        let allAssistantCount = store.messages.filter { $0.role == "assistant" && $0.sourceSession == nil }.count
-        XCTAssertEqual(store.unreadMessageCount, allAssistantCount)
-        XCTAssertEqual(observedCounts.last, allAssistantCount)
+        XCTAssertEqual(store.unreadMessageCount, 0, "Fresh pairing must not turn historical messages into unread badges")
+        XCTAssertEqual(states.last?.count, 0)
+        XCTAssertEqual(states.last?.synced, true)
 
-        // Marking through seq 7 reduces unread count to only assistant messages after seq 7.
+        // Baseline persists across app relaunch before the user ever views chat.
+        store.background()
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        XCTAssertEqual(reopened.unreadMessageCount, 0)
+
+        // Explicit visible read through seq 7 clears history baseline and tracks remaining unread replies accurately.
         let markedPartial = await store.markVisibleMessagesRead(through: 7)
         XCTAssertTrue(markedPartial)
         let remainingAfter7 = store.messages.filter { $0.role == "assistant" && $0.sourceSession == nil && $0.seq > 7 }.count
+        XCTAssertGreaterThan(remainingAfter7, 0)
         XCTAssertEqual(store.unreadMessageCount, remainingAfter7)
-        XCTAssertEqual(observedCounts.last, remainingAfter7)
+        XCTAssertEqual(states.last?.count, remainingAfter7)
 
-        // Marking through the latest shared seq clears unread count to 0.
+        // Reading the remaining messages while offline updates local unread count to 0 immediately
+        // and automatically flushes /read to the server once connectivity returns.
+        await wire.setHTTPStatus(500)
         let latestSeq = try XCTUnwrap(store.messages.filter { $0.sourceSession == nil }.map(\.seq).max())
-        let markedAll = await store.markVisibleMessagesRead(through: latestSeq)
-        XCTAssertTrue(markedAll)
+        let offlineAck = await store.markVisibleMessagesRead(through: latestSeq)
+        XCTAssertFalse(offlineAck)
         XCTAssertEqual(store.unreadMessageCount, 0)
-        XCTAssertEqual(observedCounts.last, 0)
+        XCTAssertEqual(states.last?.count, 0)
+
+        await wire.setHTTPStatus(nil)
+        await store.refresh(userInitiated: true)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await wire.readSeq.last != latestSeq, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let sentReads = await wire.readSeq
+        XCTAssertEqual(sentReads.last, latestSeq, "Offline read watermark must flush to Mac on reconnect")
     }
 
     func testLateLegacyBackfillStaysBeforeSharedChatWithoutRewindingCursor() async throws {

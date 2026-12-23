@@ -94,8 +94,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var onUserMessageSent: (() -> Void)?
     @ObservationIgnored public var onAssistantReplyStart: (() -> Void)?
     @ObservationIgnored public var onAssistantMessage: (() -> Void)?
-    @ObservationIgnored public var onUnreadMessageCountChanged: ((Int) -> Void)?
-    @ObservationIgnored public var onInitialMessagesSynced: (() -> Void)?
+    @ObservationIgnored public var onUnreadStateChanged: ((_ unreadCount: Int, _ initialSynced: Bool) -> Void)?
     @ObservationIgnored public var onConnectionRestored: (() -> Void)?
     @ObservationIgnored public var onConnectionDiagnostic: ((StaticString, ConnectionState, Error?, Date?) -> Void)?
     @ObservationIgnored private var connectionFailures = 0
@@ -107,13 +106,10 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var lifetime = UUID()
     public private(set) var lastSeenMessageSequence: Int? { didSet { syncUnreadMessageCount() } }
     public private(set) var unreadMessageCount: Int = 0
-    public private(set) var initialMessagesSynced = false {
-        didSet {
-            if initialMessagesSynced && !oldValue {
-                onInitialMessagesSynced?()
-            }
-        }
-    }
+    public private(set) var initialMessagesSynced = false
+    @ObservationIgnored private var needsHistoryBadgeBaseline = false
+    @ObservationIgnored private var historyBadgeBaselineSeq: Int?
+    @ObservationIgnored private var lastNotifiedUnreadState: (count: Int, synced: Bool)?
     @ObservationIgnored private var replayHead: Int?
     @ObservationIgnored private var visibleReadSeq = 0
     public var acknowledgedReadSequence: Int { visibleReadSeq }
@@ -246,9 +242,13 @@ public final class RemoteTaskStore {
         do { try persist(tasks: updated, draft: current.content); tasks = updated; draft = current.content; draftExternalRevision &+= 1; return true }
         catch { recoveredSupplements.remove(current.id); steeringTarget = oldTarget; return false }
     }
+    private func isUnreadAssistantMessage(_ message: ConversationMessage, after watermark: Int) -> Bool {
+        message.seq > watermark && message.sourceSession == nil && message.role == "assistant"
+    }
+
     public var firstUnreadMessageID: String? {
         guard let lastSeenMessageSequence else { return nil }
-        return messages.first { $0.seq > lastSeenMessageSequence && $0.sourceSession == nil && $0.role == "assistant" }?.id
+        return messages.first { isUnreadAssistantMessage($0, after: lastSeenMessageSequence) }?.id
     }
 
     public var chatEntryReady: Bool {
@@ -853,6 +853,7 @@ public final class RemoteTaskStore {
         var conversation: SharedConversation? = nil
         var messages: [ConversationMessage]? = nil
         var lastSeenMessageSequence: Int? = nil
+        var historyBadgeBaselineSeq: Int? = nil
         var messageCursor: Int? = nil
         var eventCursor: Int? = nil
         var olderMessagesBefore: Int? = nil
@@ -1033,6 +1034,7 @@ public final class RemoteTaskStore {
             recoveredSupplements = resolvedRecoveredSupplements
             conversation = saved.conversation; messages = resolvedMessages; messageCursor = resolvedMessageCursor
             lastSeenMessageSequence = saved.lastSeenMessageSequence
+            historyBadgeBaselineSeq = saved.historyBadgeBaselineSeq
             eventCursor = resolvedEventCursor; olderMessagesBefore = resolvedOlderBefore
             snapshotRunsBefore = saved.snapshotRunsBefore
             sharedRuns = resolvedSharedRuns; backgroundWork = resolvedBackgroundWork
@@ -1063,8 +1065,9 @@ public final class RemoteTaskStore {
     private func syncUnreadMessageCount() {
         let next: Int
         if let lastSeenMessageSequence {
+            let watermark = max(lastSeenMessageSequence, historyBadgeBaselineSeq ?? 0)
             next = messages.reduce(into: 0) { count, message in
-                if message.seq > lastSeenMessageSequence && message.sourceSession == nil && message.role == "assistant" {
+                if isUnreadAssistantMessage(message, after: watermark) {
                     count += 1
                 }
             }
@@ -1073,7 +1076,23 @@ public final class RemoteTaskStore {
         }
         if unreadMessageCount != next {
             unreadMessageCount = next
-            onUnreadMessageCountChanged?(next)
+        }
+    }
+
+    private func commitUnreadState() {
+        if needsHistoryBadgeBaseline && initialMessagesSynced {
+            needsHistoryBadgeBaseline = false
+            let maxShared = messages.filter { $0.sourceSession == nil }.map(\.seq).max() ?? 0
+            if maxShared > 0 {
+                historyBadgeBaselineSeq = maxShared
+                scheduleCheckpointSave()
+            }
+        }
+        syncUnreadMessageCount()
+        let current = (count: unreadMessageCount, synced: initialMessagesSynced)
+        if lastNotifiedUnreadState?.count != current.count || lastNotifiedUnreadState?.synced != current.synced {
+            lastNotifiedUnreadState = current
+            onUnreadStateChanged?(current.count, current.synced)
         }
     }
 
@@ -2280,12 +2299,17 @@ public final class RemoteTaskStore {
             if let confirmed = found.readThrough {
                 visibleReadSeq = max(visibleReadSeq, confirmed)
             }
+            if lastSeenMessageSequence == nil && found.readThrough == nil && messageCursor == 0 {
+                needsHistoryBadgeBaseline = true
+            }
             // Older journals without a server receipt have no reliable unread boundary.
             lastSeenMessageSequence = max(lastSeenMessageSequence ?? found.readThrough ?? messageCursor, visibleReadSeq)
             conversation = found
             chatFeedbackCapabilityProbed = true
             snapshotDeltaCapabilityProbed = true
             do { try persist(tasks: tasks, draft: draft) } catch { conversation = nil }
+            commitUnreadState()
+            flushPendingReadReceiptIfNeeded()
         } catch {
             // Legacy journals remain readable and reconcile their original run identities.
             // They never create a hidden completion turn on the client's behalf.
@@ -2324,15 +2348,26 @@ public final class RemoteTaskStore {
                 // Another read (or SSE) may have already advanced this cursor.
                 if messageCursor != after { continue }
                 try Self.validateMessagePage(page, after: after)
-                if page.data.isEmpty { initialMessagesSynced = true; break }
+                if page.data.isEmpty { initialMessagesSynced = true; commitUnreadState(); break }
                 let oldMessages = messages, oldCursor = messageCursor
+                let oldBaseline = historyBadgeBaselineSeq, oldNeedsBaseline = needsHistoryBadgeBaseline
                 let known = Set(messages.map(\.id))
                 messages += page.data.filter { !known.contains($0.id) }
                 messages.sort { $0.seq < $1.seq }; messageCursor = page.nextCursor
                 mergeEmbeddedFeedback(from: page)
+                if !page.hasMore && needsHistoryBadgeBaseline {
+                    needsHistoryBadgeBaseline = false
+                    let maxShared = messages.filter { $0.sourceSession == nil }.map(\.seq).max() ?? 0
+                    historyBadgeBaselineSeq = maxShared > 0 ? maxShared : nil
+                }
                 do { try persist(tasks: tasks, draft: draft) }
-                catch { messages = oldMessages; messageCursor = oldCursor; return }
-                if !page.hasMore { initialMessagesSynced = true; break }
+                catch {
+                    messages = oldMessages; messageCursor = oldCursor
+                    historyBadgeBaselineSeq = oldBaseline; needsHistoryBadgeBaseline = oldNeedsBaseline
+                    return
+                }
+                if !page.hasMore { initialMessagesSynced = true; commitUnreadState(); break }
+                commitUnreadState()
             }
             var runs: [AgentRun] = []; var cursor = 0; var states: [String: String] = [:]
             var latestWork: [ConversationWork] = []
@@ -2971,11 +3006,19 @@ public final class RemoteTaskStore {
 
     public func markVisibleMessagesRead(through sequence: Int) async -> Bool {
         guard conversation != nil, messages.contains(where: { $0.seq == sequence && $0.sourceSession == nil }) else { return false }
+        needsHistoryBadgeBaseline = false
+        historyBadgeBaselineSeq = nil
         if let lastSeenMessageSequence, sequence > lastSeenMessageSequence {
             self.lastSeenMessageSequence = sequence
             scheduleCheckpointSave()
         }
-        guard canContactServer, lastSeenMessageSequence != nil, sequence > visibleReadSeq else { return false }
+        commitUnreadState()
+        guard lastSeenMessageSequence != nil else { return false }
+        return await sendReadReceipt(through: sequence)
+    }
+
+    private func sendReadReceipt(through sequence: Int) async -> Bool {
+        guard canContactServer, sequence > visibleReadSeq else { return false }
         pendingReadSeq = max(pendingReadSeq, sequence)
         guard !sendingReadReceipt else { return false }
         sendingReadReceipt = true
@@ -2988,6 +3031,14 @@ public final class RemoteTaskStore {
             }
             return true
         } catch { return false }
+    }
+
+    private func flushPendingReadReceiptIfNeeded() {
+        guard conversation != nil, canContactServer, !sendingReadReceipt,
+              let target = lastSeenMessageSequence, target > visibleReadSeq else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.sendReadReceipt(through: target)
+        }
     }
 
     private func reconcile(_ id: UUID) async {
@@ -3536,6 +3587,7 @@ public final class RemoteTaskStore {
             connectionReadyRevision &+= 1
             onConnectionRestored?()
         }
+        flushPendingReadReceiptIfNeeded()
     }
 
     private func liveConnectionConfirmed() {
@@ -3556,6 +3608,7 @@ public final class RemoteTaskStore {
         let oldCursor = eventCursor, oldMessageCursor = messageCursor, oldBefore = olderMessagesBefore
         let oldRunsBefore = snapshotRunsBefore
         let oldMessageFeedback = messageFeedback, oldChoiceStates = choiceStates, oldFeedbackServerTs = feedbackServerTs
+        let oldBaseline = historyBadgeBaselineSeq, oldNeedsBaseline = needsHistoryBadgeBaseline
         var needsRetainedFeedbackDelta = false
         do {
             let isContiguousDelta = value.messagesAfterSeq != nil && !value.messages.hasMore
@@ -3669,7 +3722,14 @@ public final class RemoteTaskStore {
                     feedbackServerTs = max(feedbackServerTs ?? 0, ts)
                 }
             }
-            if !preservingReplay { eventCursor = value.cursor }
+            if !preservingReplay {
+                eventCursor = value.cursor
+                if needsHistoryBadgeBaseline {
+                    needsHistoryBadgeBaseline = false
+                    let maxShared = messages.filter { $0.sourceSession == nil }.map(\.seq).max() ?? 0
+                    historyBadgeBaselineSeq = maxShared > 0 ? maxShared : nil
+                }
+            }
             snapshotRunsBefore = value.runsBefore
             if persistImmediately {
                 try persist(tasks: tasks, draft: draft)
@@ -3685,10 +3745,12 @@ public final class RemoteTaskStore {
             eventCursor = oldCursor; messageCursor = oldMessageCursor; olderMessagesBefore = oldBefore
             snapshotRunsBefore = oldRunsBefore
             messageFeedback = oldMessageFeedback; choiceStates = oldChoiceStates; feedbackServerTs = oldFeedbackServerTs
+            historyBadgeBaselineSeq = oldBaseline; needsHistoryBadgeBaseline = oldNeedsBaseline
             throw error
         }
         finishConfirmedPost()
         if !preservingReplay { initialMessagesSynced = true }
+        commitUnreadState()
         clearPendingNotificationIfSatisfied()
         liveConnectionConfirmed()
         if needsRetainedFeedbackDelta {
@@ -3748,6 +3810,7 @@ public final class RemoteTaskStore {
             }
             replayHead = value.headCursor
             initialMessagesSynced = (eventCursor ?? 0) >= (value.headCursor ?? 0)
+            commitUnreadState()
             liveConnectionConfirmed()
             loadSnapshotRunHistory()
             return
@@ -3873,6 +3936,7 @@ public final class RemoteTaskStore {
             throw error
         }
         if let replayHead, cursor >= replayHead { initialMessagesSynced = true }
+        commitUnreadState()
         clearPendingNotificationIfSatisfied()
         liveConnectionConfirmed()
     }
@@ -4118,6 +4182,7 @@ public final class RemoteTaskStore {
             conversation: conversation,
             messages: persistedMessages,
             lastSeenMessageSequence: lastSeenMessageSequence,
+            historyBadgeBaselineSeq: historyBadgeBaselineSeq,
             messageCursor: messageCursor,
             eventCursor: eventCursor,
             olderMessagesBefore: persistedOlderBefore,

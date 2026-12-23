@@ -189,7 +189,7 @@ final class PhoneNotificationBadgeTests: XCTestCase {
                     break
                 }
             }
-            let box = UncheckedSendableBox<StubHTTPServer>()
+            let box = WeakServerBox()
             listener.newConnectionHandler = { conn in
                 box.value?.handle(conn)
             }
@@ -316,8 +316,8 @@ final class PhoneNotificationBadgeTests: XCTestCase {
         }
     }
 
-    private final class UncheckedSendableBox<T>: @unchecked Sendable {
-        var value: T?
+    private final class WeakServerBox: @unchecked Sendable {
+        weak var value: StubHTTPServer?
     }
 
     private func makeFixture() async throws -> (URL, PhoneRemoteAgent, StubHTTPServer) {
@@ -405,6 +405,70 @@ final class PhoneNotificationBadgeTests: XCTestCase {
         XCTAssertEqual(store.unreadMessageCount, 0)
         XCTAssertEqual(appliedBadges.last, 0)
         XCTAssertEqual(server.readSeqs.last, 3)
+
+        // Steady-state scroll / layout renders at 0 unread must NOT spam badge or delivered-notification XPCs.
+        var deliveredFetches = 0
+        agent.notifications.fetchDeliveredNotifications = {
+            deliveredFetches += 1
+            return []
+        }
+        let badgeCallsAtZero = appliedBadges.count
+        for _ in 0..<5 {
+            agent.notifications.rendered(messageIDs: ["msg-3"], failedRunIDs: [])
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(appliedBadges.count, badgeCallsAtZero)
+        XCTAssertEqual(deliveredFetches, 0)
+    }
+
+    func testBadgeDrainSerializesConcurrentUpdatesAndRetriesAfterFailure() async throws {
+        let previousEnabled = UserDefaults.standard.object(forKey: "notifications.enabled")
+        UserDefaults.standard.set(true, forKey: "notifications.enabled")
+        defer {
+            if let previousEnabled { UserDefaults.standard.set(previousEnabled, forKey: "notifications.enabled") }
+            else { UserDefaults.standard.removeObject(forKey: "notifications.enabled") }
+        }
+
+        let (root, agent, server) = try await makeFixture()
+        defer { cleanup(root: root, server: server) }
+
+        var attempts: [Int] = []
+        var failFirst = true
+        let firstAttemptGate = AsyncStream<Void>.makeStream()
+        var inFlight = 0
+        var maxConcurrent = 0
+        agent.notifications.currentApplicationState = { .active }
+        agent.notifications.fetchDeliveredNotifications = { [] }
+        agent.notifications.setSystemBadgeCount = { count in
+            inFlight += 1
+            maxConcurrent = max(maxConcurrent, inFlight)
+            defer { inFlight -= 1 }
+            attempts.append(count)
+            if attempts.count == 1 {
+                for await _ in firstAttemptGate.stream { break }
+                if failFirst {
+                    failFirst = false
+                    throw URLError(.cannotConnectToHost)
+                }
+            }
+        }
+
+        let store = try XCTUnwrap(agent.store)
+        agent.notifications.chatVisible = false
+        await store.refresh()
+        await eventually { attempts.count == 1 }
+        // While first XPC(2) is still blocked, clearAppBadge() queues 0 behind it without overlapping.
+        agent.notifications.clearAppBadge()
+        firstAttemptGate.continuation.yield(())
+        firstAttemptGate.continuation.finish()
+        await eventually { attempts == [2, 0] }
+        XCTAssertEqual(maxConcurrent, 1, "Badge XPC updates must execute strictly single-flight")
+        XCTAssertEqual(attempts, [2, 0])
+
+        // Re-syncing after the initial failure of `2` must retry `2` (error did not poison cache).
+        agent.notifications.syncAppBadge()
+        await eventually { attempts == [2, 0, 2] }
+        XCTAssertEqual(attempts, [2, 0, 2])
     }
 
     func testBackgroundPushUpdatesBadgeAndPreservesAuthoritativeApnsBadgeOnFetchFailure() async throws {

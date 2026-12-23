@@ -74,9 +74,11 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
                 finish([])
                 return
             }
+            // Foreground badge is owned authoritatively by PhoneNotifications + RemoteTaskStore;
+            // never let an in-flight APNs alert mutate the OS badge behind local read state.
             let options: UNNotificationPresentationOptions =
                 bootstrap.runtime?.remoteAgent.notifications.shouldSuppress(target) == true
-                ? [] : [.banner, .sound, .list, .badge]
+                ? [] : [.banner, .sound, .list]
             finish(options)
         }
     }

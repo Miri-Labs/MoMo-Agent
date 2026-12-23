@@ -246,27 +246,44 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
 
         # After device marks messages read through `second`, a single new reply reports badge=1.
         self.out.read(device, second['seq'])
-        third = self.event('m-3')
+        self.event('m-3')
         await self.out.tick()
         self.assertEqual(3, self.provider.send.await_count)
         self.assertEqual(1, self.provider.send.call_args.args[0].get('badge'))
 
-        # Two unread assistant replies plus an unseen needs_input control report badge=3.
+        # Two unread assistant replies report badge=2 (unified with iOS assistant-only unread count).
         self.event('m-4')
-        self.out.emit('control:run-2:1:confirm', 'needs_input', run_id='run-2', control_id='confirm', generation=1)
         await self.out.tick()
-        self.assertEqual(5, self.provider.send.await_count)
-        self.assertEqual(3, self.provider.send.call_args_list[-2].args[0].get('badge'))
-        self.assertEqual(3, self.provider.send.call_args_list[-1].args[0].get('badge'))
+        self.assertEqual(4, self.provider.send.await_count)
+        self.assertEqual(2, self.provider.send.call_args.args[0].get('badge'))
 
-        # Verify GatewayProvider.check() detects badge capability from /v1/status.
+        # Verify EXPLAIN QUERY PLAN uses index for pre-read delivery query (no full table scan).
+        plan_rows = self.store.db.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT count(*)
+               FROM notification_deliveries d
+               JOIN push_events e ON e.event_key = d.event_key
+               WHERE d.device_id = ?
+                 AND d.state IN ('pending', 'retry', 'accepted')
+                 AND e.active = 1
+                 AND e.expires > ?
+                 AND e.message_seq IS NOT NULL""",
+            (device, time.time()),
+        ).fetchall()
+        plan_text = ' '.join(str(r[-1]) for r in plan_rows)
+        self.assertIn('idx_notification_deliveries_device_state', plan_text)
+        self.assertNotIn('SCAN d', plan_text)
+
+        # Verify GatewayProvider.check() detects badge capability from /v1/status and resets on failure.
         instance_id = self.connection['instance_id']
         cred = f"m1_{instance_id.replace('-', '')}_{'y' * 43}"
-        badge_flag = {'enabled': False}
+        status_state = {'enabled': False, 'http_status': 200}
 
         async def handle_status(request):
+            if status_state['http_status'] != 200:
+                return web.json_response({'error': 'unauthorized'}, status=status_state['http_status'])
             resp = dict(configured=True, instance_id=instance_id, topic=PUBLIC_TOPIC, environment='production')
-            if badge_flag['enabled']:
+            if status_state['enabled']:
                 resp['badge'] = True
             return web.json_response(resp)
 
@@ -283,9 +300,13 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
             gp = GatewayProvider(json.loads(cfg_path.read_text()), instance_id, config_path=cfg_path)
             self.assertTrue(await gp.check())
             self.assertFalse(gp.supports_badge)
-            badge_flag['enabled'] = True
+            status_state['enabled'] = True
             self.assertTrue(await gp.check())
             self.assertTrue(gp.supports_badge)
+            status_state['http_status'] = 401
+            self.assertFalse(await gp.check())
+            self.assertFalse(gp.ready)
+            self.assertFalse(gp.supports_badge)
         finally:
             await server.close()
 
