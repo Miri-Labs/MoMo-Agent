@@ -307,8 +307,13 @@ def _find_matching_inline_code_end(text: str, start_after_ticks: int, tick_len: 
     return -1
 
 
-def find_explicit_break_spans(text: str) -> list[tuple[int, int]]:
-    """Return `(start, end)` spans of explicit break tags outside fenced code blocks and inline code."""
+def find_explicit_break_spans(text: str, *, streaming: bool = False) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans of explicit break tags outside fenced code blocks and inline code.
+
+    When `streaming=True`, an unclosed inline backtick run holds off break matching for the rest
+    of the current paragraph (until a blank line or EOF) so tags inside an in-progress inline code
+    span never split prematurely or latch explicit mode.
+    """
     normalized = _normalize_newlines(text)
     if "<" not in normalized:
         return []
@@ -365,6 +370,14 @@ def find_explicit_break_spans(text: str) -> list[tuple[int, int]]:
                         line_end = n if next_nl == -1 else next_nl
                     i = close_end
                     continue
+                if streaming:
+                    para_break = normalized.find("\n\n", j)
+                    if para_break == -1:
+                        return spans
+                    next_nl = normalized.find("\n", para_break + 2)
+                    line_end = n if next_nl == -1 else next_nl
+                    i = para_break + 2
+                    continue
                 i = j
                 continue
             if ch == "<":
@@ -379,8 +392,8 @@ def find_explicit_break_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def has_explicit_break(text: str) -> bool:
-    return bool(find_explicit_break_spans(text))
+def has_explicit_break(text: str, *, streaming: bool = False) -> bool:
+    return bool(find_explicit_break_spans(text, streaming=streaming))
 
 
 def _is_partial_break_tag(fragment: str) -> bool:
@@ -766,11 +779,11 @@ class StreamingBubbleChunker:
             return []
 
         if self._emitted_count >= max(1, self.config.max_bubbles) - 1:
-            if not self._explicit_mode and has_explicit_break(self._buffer):
+            if not self._explicit_mode and has_explicit_break(self._buffer, streaming=True):
                 self._explicit_mode = True
             return []
 
-        if not self._explicit_mode and has_explicit_break(self._buffer):
+        if not self._explicit_mode and has_explicit_break(self._buffer, streaming=True):
             self._explicit_mode = True
 
         if self._explicit_mode:
@@ -789,7 +802,7 @@ class StreamingBubbleChunker:
         ready: list[str] = []
         max_early = max(1, self.config.max_bubbles) - 1
         while self._emitted_count < max_early:
-            spans = find_explicit_break_spans(self._buffer)
+            spans = find_explicit_break_spans(self._buffer, streaming=True)
             if not spans:
                 break
             start, end = spans[0]
@@ -798,6 +811,8 @@ class StreamingBubbleChunker:
             if not head:
                 self._buffer = tail
                 continue
+            if has_unclosed_fence(head) or has_unclosed_inline_code(head):
+                break
             if is_lead_in_paragraph(head):
                 # Keep lead-in colon sentence glued to whatever follows the break tag.
                 self._buffer = f"{head}\n\n{tail.lstrip()}"

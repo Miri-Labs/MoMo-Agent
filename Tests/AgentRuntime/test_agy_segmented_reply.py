@@ -449,6 +449,30 @@ class TestSegmentedReplyUnit(unittest.TestCase):
         self.assertEqual(chunker.feed("第一段开场话术在这里。\n\n第二段正式内容在这里。"), [])
         self.assertEqual(chunker.finish(), [])
 
+    def test_streaming_unclosed_inline_code_with_break_tag_never_splits_prematurely(self) -> None:
+        # Case 1: inline code span containing `<message_break/>` followed by more tokens in the same chunk.
+        c1 = StreamingBubbleChunker(SegmentedReplyConfig(max_bubbles=4))
+        self.assertEqual(c1.feed("刚才提到 `<message_break/> hello"), [])
+        self.assertFalse(c1.explicit_mode)
+        self.assertEqual(c1.feed(" world` 才是真正的代码。"), [])
+        self.assertFalse(c1.explicit_mode)
+        self.assertEqual(c1.finish(), ["刚才提到 `<message_break/> hello world` 才是真正的代码。"])
+
+        # Case 2: tag right at chunk boundary before closing backtick arrives.
+        c2 = StreamingBubbleChunker(SegmentedReplyConfig(max_bubbles=4))
+        self.assertEqual(c2.feed("你可以写 `<message_break/>"), [])
+        self.assertFalse(c2.explicit_mode)
+        self.assertEqual(c2.feed("` 来换泡。"), [])
+        self.assertFalse(c2.explicit_mode)
+        self.assertEqual(c2.finish(), ["你可以写 `<message_break/>` 来换泡。"])
+
+        # Case 3: inline code span closes cleanly, followed by a real explicit `<message_break/>`.
+        c3 = StreamingBubbleChunker(SegmentedReplyConfig(max_bubbles=4))
+        self.assertEqual(c3.feed("协议用 `<message_break/>"), [])
+        self.assertEqual(c3.feed("` 分泡。<message_break/>下一泡在这。"), ["协议用 `<message_break/>` 分泡。"])
+        self.assertTrue(c3.explicit_mode)
+        self.assertEqual(c3.finish(), ["下一泡在这。"])
+
     def test_delay_curve_zero_for_first_bounded_for_rest(self) -> None:
         cfg = SegmentedReplyConfig(min_delay_s=0.70, max_delay_s=1.55, jitter_s=0.22)
         self.assertEqual(compute_bubble_delay("任何文字", 0, cfg), 0.0)
@@ -958,10 +982,12 @@ class TestAgyGatewaySegmentedIntegration(unittest.IsolatedAsyncioTestCase):
         ).fetchall()
         self.assertEqual(len(worker_rows), 3)
         self.assertIn("全部指标都对上了", worker_rows[0]["content"])
+        self.assertEqual(json.loads(worker_rows[0]["attachments_json"] or "[]"), [])
         worker_atts = json.loads(worker_rows[1]["attachments_json"] or "[]")
         self.assertEqual(len(worker_atts), 1)
         self.assertEqual(worker_atts[0]["name"], "worker_report.md")
         self.assertIn("```momo-choices", worker_rows[2]["content"])
+        self.assertEqual(json.loads(worker_rows[2]["attachments_json"] or "[]"), [])
         worker_run = self.gateway.bridge.db.execute(
             "SELECT status, wait_reason FROM chat_runs WHERE run_id=?",
             (run_id,),
@@ -969,6 +995,38 @@ class TestAgyGatewaySegmentedIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker_run["status"], "completed")
         self.assertIsNone(worker_run["wait_reason"])
         self.assertEqual(len(push_calls), 1, f"Background worker segmented reply must emit 1 push, got {push_calls}")
+
+        # 1b. Legacy worker (no explicit `附件：` line, file in worktree) attaches worktree file ONCE on final bubble.
+        legacy_tid = f"agy-work-{uuid.uuid4().hex[:8]}"
+        legacy_wt = self.gateway.dsh_work_dir / legacy_tid
+        legacy_wt.mkdir(parents=True, exist_ok=True)
+        (legacy_wt / "legacy_preview.html").write_text("<html><body><h1>Preview</h1></body></html>", encoding="utf-8")
+        self.gateway._upsert_ticket(
+            {
+                "id": legacy_tid,
+                "title": "旧版工作区产物",
+                "state": "ended",
+                "strength": "inferred",
+                "directory": str(legacy_wt),
+                "ended": {"outcome": "completed"},
+            }
+        )
+        legacy_delivered = await self.gateway._deliver_segmented_reply(
+            out_id_prefix=f"agy-worker-{legacy_tid}",
+            text="页面已经搭好放到工作区啦。<message_break/>你直接点开看看布局合不合适。",
+            ticket_id=legacy_tid,
+            channel={"id": f"proactive:{legacy_tid}"},
+        )
+        self.assertEqual(legacy_delivered, 2)
+        legacy_rows = self.gateway.store.db.execute(
+            "SELECT content, attachments_json FROM messages WHERE run_id=? AND role='assistant' ORDER BY seq",
+            (f"run_proactive_{legacy_tid}",),
+        ).fetchall()
+        self.assertEqual(len(legacy_rows), 2)
+        self.assertEqual(json.loads(legacy_rows[0]["attachments_json"] or "[]"), [])
+        legacy_atts = json.loads(legacy_rows[1]["attachments_json"] or "[]")
+        self.assertEqual(len(legacy_atts), 1)
+        self.assertEqual(legacy_atts[0]["name"], "legacy_preview.html")
 
         # 2. Proactive segmented reply (prose + choices) creates 1 run_id, 1 push, and stitches cleanly in unseen tail.
         proactive_tid = f"agy-work-{uuid.uuid4().hex[:8]}"
@@ -1003,12 +1061,12 @@ class TestAgyGatewaySegmentedIntegration(unittest.IsolatedAsyncioTestCase):
         ).fetchone()
         self.assertEqual(proactive_run["status"], "completed")
         self.assertIsNone(proactive_run["wait_reason"])
-        # Total pushes across worker (3 bubbles) + proactive (2 bubbles) = exactly 2 pushes (1 each)!
-        self.assertEqual(len(push_calls), 2, f"Expected 1 push per segmented turn, got {push_calls}")
+        # Total pushes across worker (3 bubbles) + legacy worker (2 bubbles) + proactive (2 bubbles) = 3 pushes (1 each)!
+        self.assertEqual(len(push_calls), 3, f"Expected 1 push per segmented turn, got {push_calls}")
 
         # `_unseen_assistant_messages_since` stitches each multi-bubble run into ONE `[Momo 后台/主动回复]` entry.
         unseen_text, _ = self.gateway._unseen_assistant_messages_since(0)
-        self.assertEqual(unseen_text.count("[Momo 后台/主动回复]"), 2)
+        self.assertEqual(unseen_text.count("[Momo 后台/主动回复]"), 3)
         self.assertIn("全部指标都对上了", unseen_text)
         self.assertIn("改到了 18:00", unseen_text)
 

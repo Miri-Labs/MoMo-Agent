@@ -610,6 +610,7 @@ def collect_deliverable_attachments(
     delivery_errors: list[str] | None = None,
     delivery_cwd: Path | None = None,
     legacy_since_ns: int | None = None,
+    allow_legacy_scan: bool = True,
 ) -> list[dict] | None:
     """Resolve exact declarations; auto-discover legacy artifacts only absent explicit intent."""
     resolved_roots: list[Path] = []
@@ -761,7 +762,11 @@ def collect_deliverable_attachments(
 
     # Scan ticket-specific directories (depth <= 2) for legacy deliverables.
     extra_candidates: list[tuple[int, float, Path]] = []
-    for ed in (() if declared or legacy_reference or delivery_cwd is not None else explicit_dirs):
+    for ed in (
+        ()
+        if (not allow_legacy_scan or declared or legacy_reference or delivery_cwd is not None)
+        else explicit_dirs
+    ):
         try:
             entries = [ed, *[child for child in ed.iterdir() if child.is_dir() and not child.name.startswith('.') and child.name.lower() not in _IGNORED_DIRNAMES]]
         except OSError:

@@ -8736,6 +8736,7 @@ class SuperAgentGateway:
         delivery_errors: list[str] | None = None,
         delivery_cwd: Path | None = None,
         legacy_since_ns: int | None = None,
+        allow_legacy_scan: bool = True,
     ) -> list[dict] | None:
         workspace_root = self.data / "workspace"
         work_root = self.dsh_work_dir
@@ -8744,6 +8745,7 @@ class SuperAgentGateway:
                 text, allowed_roots=[workspace_root], source_key=source_key,
                 asset_directory=self.attachment_assets,
                 delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
+                allow_legacy_scan=allow_legacy_scan,
             )
         allowed_roots = [workspace_root, work_root]
         extra_dirs: list[Path] = []
@@ -8788,6 +8790,7 @@ class SuperAgentGateway:
             source_key=source_key,
             asset_directory=self.attachment_assets,
             delivery_errors=delivery_errors,
+            allow_legacy_scan=allow_legacy_scan,
         )
 
     def _clean_outbound_reply_text(self, text: str, deliverables: list[dict] | None) -> str:
@@ -9052,9 +9055,12 @@ class SuperAgentGateway:
         deliverables = None
         if not is_ack and not is_question:
             delivery_errors: list[str] = []
+            raw_allow_legacy_scan = body.get("allow_legacy_attachment_scan")
+            allow_legacy_scan = (not intermediate) if raw_allow_legacy_scan is None else bool(raw_allow_legacy_scan)
             deliverables = self._collect_ticket_attachments(
                 ticket_id=ticket_id, text=text, source_key=f"superagent:{out_id}",
                 delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
+                allow_legacy_scan=allow_legacy_scan,
             )
             text = self._clean_outbound_reply_text(strip_delivery_directives(text), deliverables)
             text = "\n\n".join(filter(None, [text, *delivery_errors])) or "附件见下方。"
@@ -9124,10 +9130,11 @@ class SuperAgentGateway:
                 parts = clean_channel.split(":")
                 if len(parts) >= 2 and parts[1]:
                     with suppress(Exception):
+                        outcome_summary = str(body.get("outcome_summary") or text)[:200]
                         self.scheduled_tasks.record_outcome(
                             parts[1],
                             status=terminal_status,
-                            summary=text[:200],
+                            summary=outcome_summary,
                             now_ts=now,
                         )
                         self._notify_scheduled_tasks_changed()

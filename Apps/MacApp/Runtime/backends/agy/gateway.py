@@ -23,6 +23,7 @@ import uuid
 from aiohttp import web
 
 from backends.registry import read_configured_model
+from conversation_store import strip_delivery_directives
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from runtime_logging import build_startup_banner, configure_runtime_logging
 from superagent_gateway import SuperAgentGateway
@@ -2267,6 +2268,9 @@ class AgyGateway(SuperAgentGateway):
         delivered = 0
         last_delivered_mono = 0.0
         aborted = False
+        has_explicit_delivery_intent = any(strip_delivery_directives(b).strip() != b.strip() for b in bubbles)
+        delivered_any_attachment = False
+        full_outcome_summary = sanitize_message_breaks(raw_text, replacement=" ").strip()
         for idx, bubble in enumerate(bubbles):
             if _should_abort():
                 aborted = True
@@ -2286,16 +2290,21 @@ class AgyGateway(SuperAgentGateway):
                 aborted = True
                 break
             is_final = idx == (len(bubbles) - 1)
+            seg_out_id = f"{out_id_prefix}-seg-{idx}"
+            allow_legacy_scan = bool(is_final and not has_explicit_delivery_intent and not delivered_any_attachment)
             seg_body: dict[str, Any] = {
-                "id": f"{out_id_prefix}-seg-{idx}",
+                "id": seg_out_id,
                 "kind": "reply",
                 "text": bubble,
                 "ticket_id": ticket_id,
                 "intermediate": not is_final,
                 "suppress_push": not is_final,
                 "wait_reason": SEGMENTED_REPLY_WAIT_REASON if not is_final else None,
+                "allow_legacy_attachment_scan": allow_legacy_scan,
                 "channel": channel,
             }
+            if is_final and full_outcome_summary:
+                seg_body["outcome_summary"] = full_outcome_summary
             if result_outcome is not None and is_final:
                 seg_body["result_outcome"] = result_outcome
             self._deliver_outbound(
@@ -2304,6 +2313,13 @@ class AgyGateway(SuperAgentGateway):
                 direct_run_id=direct_run_id,
                 legacy_since_ns=legacy_since_ns,
             )
+            if not delivered_any_attachment:
+                att_row = self.store.db.execute(
+                    "SELECT attachments_json FROM messages WHERE source_key=?",
+                    (f"superagent:{seg_out_id}",),
+                ).fetchone()
+                if att_row is not None and str(att_row["attachments_json"] or "").strip() not in ("", "[]", "null"):
+                    delivered_any_attachment = True
             delivered += 1
             last_delivered_mono = time.monotonic()
 
