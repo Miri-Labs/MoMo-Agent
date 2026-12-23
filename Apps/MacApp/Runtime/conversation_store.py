@@ -6,10 +6,13 @@ import base64
 from collections.abc import Iterator
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -434,6 +437,112 @@ def _store_deliverable_asset(asset_directory: Path, payload: bytes) -> str:
     return digest
 
 
+def _find_media_binary(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+        candidate = os.path.join(prefix, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _generate_image_preview_jpeg(source_path: Path, max_bytes: int = 64_000) -> bytes | None:
+    sips = _find_media_binary("sips")
+    if not sips:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="momo-img-thumb-") as tmp_dir:
+            out_path = Path(tmp_dir) / "thumb.jpg"
+            for max_side, quality in ((640, 78), (480, 68), (320, 58)):
+                proc = subprocess.run(
+                    [
+                        sips,
+                        "-s", "format", "jpeg",
+                        "-s", "formatOptions", str(quality),
+                        "-Z", str(max_side),
+                        str(source_path),
+                        "--out", str(out_path),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode != 0 or not out_path.is_file():
+                    return None
+                data = out_path.read_bytes()
+                if 0 < len(data) <= max_bytes:
+                    return data
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _generate_video_preview_and_duration(source_path: Path, max_bytes: int = 64_000) -> tuple[bytes | None, float | None]:
+    duration_seconds: float | None = None
+    preview_bytes: bytes | None = None
+    ffprobe = _find_media_binary("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(source_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raw_dur = (proc.stdout or "").strip()
+                parsed = float(raw_dur)
+                if math.isfinite(parsed) and 0 < parsed <= 86_400:
+                    duration_seconds = round(parsed, 1)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            duration_seconds = None
+
+    ffmpeg = _find_media_binary("ffmpeg")
+    if ffmpeg:
+        try:
+            with tempfile.TemporaryDirectory(prefix="momo-vid-thumb-") as tmp_dir:
+                out_path = Path(tmp_dir) / "poster.jpg"
+                seek_sec = "0.2" if (duration_seconds is not None and duration_seconds >= 0.4) else "0"
+                for max_side, qscale in ((640, "5"), (480, "8"), (320, "12")):
+                    proc = subprocess.run(
+                        [
+                            ffmpeg,
+                            "-y",
+                            "-v", "error",
+                            "-ss", seek_sec,
+                            "-i", str(source_path),
+                            "-frames:v", "1",
+                            "-vf", f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease",
+                            "-q:v", qscale,
+                            str(out_path),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=False,
+                    )
+                    if proc.returncode != 0 or not out_path.is_file():
+                        break
+                    data = out_path.read_bytes()
+                    if 0 < len(data) <= max_bytes:
+                        preview_bytes = data
+                        break
+        except (OSError, subprocess.SubprocessError):
+            preview_bytes = None
+
+    return preview_bytes, duration_seconds
+
+
 def is_immersive_story_html(name: str, media_type: str, text: str) -> bool:
     mime = str(media_type or "").lower()
     ext = Path(str(name or "")).suffix.lower()
@@ -813,11 +922,26 @@ def collect_deliverable_attachments(
             media_type = image_type or _DELIVERABLE_BINARY_TYPES[ext]
             kind = "image" if image_type else "document"
             preview_b64 = None
+            duration_seconds = None
             if image_type in {"image/png", "image/jpeg"} and len(raw_bytes) <= 64_000:
                 preview_b64 = base64.b64encode(raw_bytes).decode("ascii")
+            elif image_type:
+                thumb = _generate_image_preview_jpeg(rp)
+                if thumb is not None:
+                    preview_b64 = base64.b64encode(thumb).decode("ascii")
+            elif media_type.startswith("video/"):
+                poster, dur = _generate_video_preview_and_duration(rp)
+                if poster is not None:
+                    preview_b64 = base64.b64encode(poster).decode("ascii")
+                if dur is not None:
+                    duration_seconds = dur
             inlined = False
             if len(raw_bytes) <= max_inline_bytes:
-                b64 = preview_b64 if preview_b64 is not None else base64.b64encode(raw_bytes).decode("ascii")
+                b64 = (
+                    preview_b64
+                    if (preview_b64 is not None and image_type in {"image/png", "image/jpeg"} and len(raw_bytes) <= 64_000)
+                    else base64.b64encode(raw_bytes).decode("ascii")
+                )
                 item = {
                     "id": att_id,
                     "name": rp.name,
@@ -828,6 +952,8 @@ def collect_deliverable_attachments(
                 }
                 if preview_b64 is not None:
                     item["preview"] = preview_b64
+                if duration_seconds is not None:
+                    item["duration_seconds"] = duration_seconds
                 inlined = _append(item)
                 if inlined:
                     total_attachment_bytes += len(raw_bytes)
@@ -848,6 +974,8 @@ def collect_deliverable_attachments(
                     }
                     if preview_b64 is not None:
                         item["preview"] = preview_b64
+                    if duration_seconds is not None:
+                        item["duration_seconds"] = duration_seconds
                     if _append(item):
                         total_attachment_bytes += len(raw_bytes)
                     else:
@@ -957,9 +1085,34 @@ class ProductStore:
             rewritten, changed = externalize_text_attachments(parsed, target_dir)
             if changed:
                 updates.append((json.dumps(rewritten, ensure_ascii=False), row['id']))
-        if updates:
+        event_rows = self.db.execute(
+            """SELECT cursor, payload FROM conversation_events
+               WHERE kind='message.created' AND instr(payload, '"text"') > 0"""
+        ).fetchall()
+        event_updates: list[tuple[str, int]] = []
+        for row in event_rows:
+            try:
+                payload = json.loads(row['payload'])
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            message = payload.get('message')
+            if not isinstance(message, dict):
+                continue
+            attachments = message.get('attachments')
+            if not isinstance(attachments, list):
+                continue
+            rewritten, changed = externalize_text_attachments(attachments, target_dir)
+            if changed:
+                message['attachments'] = rewritten
+                event_updates.append((json.dumps(payload, ensure_ascii=False, separators=(',', ':')), row['cursor']))
+        if updates or event_updates:
             with self.db:
-                self.db.executemany('UPDATE messages SET attachments_json=? WHERE id=?', updates)
+                if updates:
+                    self.db.executemany('UPDATE messages SET attachments_json=? WHERE id=?', updates)
+                if event_updates:
+                    self.db.executemany('UPDATE conversation_events SET payload=? WHERE cursor=?', event_updates)
         return len(updates)
 
     def accept(self, operation, content, scope, target=None, generation=None, work_id=None, active_context=None, attachments=None):
