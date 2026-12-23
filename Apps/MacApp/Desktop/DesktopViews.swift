@@ -2226,6 +2226,9 @@ private struct DesktopChatTranscriptStage: View {
                 }
                 Task { _ = await store.respondToChoice(decision) }
             },
+            onReplyToMessage: { reference, focusComposer in
+                store.beginReply(to: reference, focusComposer: focusComposer)
+            },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             }

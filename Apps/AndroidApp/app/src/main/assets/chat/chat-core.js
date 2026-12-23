@@ -274,7 +274,12 @@
         turn.sentAtMs = message.sentAtMs;
       }
       turn.messageIDs.push(message.id);
+      if (message.canonicalMessageID && message.canonicalMessageID !== message.id) {
+        turn.messageIDs.push(message.canonicalMessageID);
+      }
       turn.state = message.state; turn.messageID = message.id;
+      turn.canonicalMessageID = message.canonicalMessageID || message.id;
+      turn.replyTo = message.replyTo || null;
       turn.reaction = message.reaction || null;
       turn.delivery = message.delivery; turn.deliveryError = message.deliveryError; turn.deliveryAction = message.deliveryAction;
       let messageText = '';

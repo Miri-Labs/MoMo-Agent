@@ -96,6 +96,188 @@ final class ChatRendererTests: XCTestCase {
         XCTAssertTrue(items.contains { if case .timestamp = $0 { return true }; return false })
     }
 
+    func testQuoteReplyModelContextMenuBubblePillAndComposerBanner() async throws {
+        // 1. Model & Snapshot propagation from RemoteTaskStore (including spine break on quoted user turn)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("tasks.json")
+        let connection = AgentConnection(
+            workspaceID: UUID(),
+            assistantID: UUID(),
+            instanceID: UUID(),
+            baseURL: URL(string: "https://reply-ui.invalid")!
+        )
+        let client = try AgentClient(baseURL: connection.baseURL, credential: "fixture", assistantID: connection.assistantID)
+        let sessionID = "momo-main-" + connection.assistantID.uuidString.lowercased()
+        let baseTs = 1_796_965_800.0
+
+        let seedStore = try RemoteTaskStore(file: file, connection: connection, client: client)
+        seedStore.background()
+        var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        doc["conversation"] = [
+            "conversation_id": "conv-reply-ui", "session_id": sessionID,
+            "assistant_id": connection.assistantID.uuidString, "instance_id": connection.instanceID.uuidString,
+            "capabilities": [
+                "shared_conversation": true, "server_owned_completion": true,
+                "durable_steering": true, "independent_chat_while_waiting": true,
+                "system_push": false, "conversation_events": true, "message_replies": true
+            ]
+        ]
+        doc["messages"] = [
+            ["id": "user-1", "seq": 1, "role": "user", "content": "明天评审定几点？", "created_at": baseTs, "run_id": "run-1"],
+            ["id": "assistant-2", "seq": 2, "role": "assistant", "content": "下午 4 点日历正好空着。", "created_at": baseTs + 5, "run_id": "run-1"],
+            ["id": "user-3", "seq": 3, "role": "user", "content": "先确认一下参会人", "created_at": baseTs + 10, "run_id": "run-2"],
+            [
+                "id": "user-4", "seq": 4, "role": "user", "content": "好，就定下午 4 点", "created_at": baseTs + 15, "run_id": "run-3",
+                "reply_to": ["message_id": "assistant-2", "role": "assistant", "excerpt": "下午 4 点日历正好空着。"]
+            ]
+        ]
+        doc["messageCursor"] = 4
+        try JSONSerialization.data(withJSONObject: doc).write(to: file)
+
+        let store = try RemoteTaskStore(file: file, connection: connection, client: client)
+        let snapshot = ChatRenderSnapshot(store: store)
+        let items = NativeChatModel.buildItems(from: snapshot)
+        let userRows = items.compactMap { if case .userTurn(let r) = $0 { return r }; return nil }
+        XCTAssertEqual(userRows.count, 3)
+        // user-3 and user-4 are consecutive user messages, but user-4 has replyTo so spine must NOT merge them.
+        XCTAssertEqual(userRows[1].spinePosition, .single)
+        XCTAssertFalse(userRows[1].continuesToNext)
+        XCTAssertEqual(userRows[2].spinePosition, .single)
+        XCTAssertEqual(userRows[2].replyTo?.messageID, "assistant-2")
+        XCTAssertEqual(userRows[2].replyTo?.excerpt, "下午 4 点日历正好空着。")
+
+        // 2. Live UIKit rendering: ReplyQuoteBubbleButton visible on quoted message, MuseBubbleView context menu stages reply & defers focus
+        let (window, previous) = try makeWindow()
+        var stagedReplies: [(ChatReplyReference, Bool)] = []
+        var focusRequests = 0
+        let host = UIHostingController(rootView: ChatRendererView(
+            snapshot: snapshot,
+            onReplyToMessage: { ref, focus in stagedReplies.append((ref, focus)) },
+            onRequestComposerFocus: { focusRequests += 1 }
+        ))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+
+        let cv = try XCTUnwrap(findSubview(ofType: NativeChatCollectionView.self, in: host.view))
+        let bubbles = allSubviews(ofType: MuseBubbleView.self, in: cv)
+        let assistantBubble = try XCTUnwrap(bubbles.first(where: { $0.canonicalMessageID == "assistant-2" }))
+        XCTAssertTrue(assistantBubble.canReply)
+
+        // Inspect real UIMenu produced for assistant bubble: must include "回复" action
+        let menu = try XCTUnwrap(assistantBubble.buildContextMenu(at: CGPoint(x: 12, y: 12)))
+        let replyAction = try XCTUnwrap(
+            menu.children.compactMap { $0 as? UIAction }.first(where: { $0.title == String(localized: "回复", bundle: AppLanguage.resourceBundle) }),
+            "Assistant bubble context menu must include 回复 action"
+        )
+        replyAction.performWithSender(nil, target: nil)
+        XCTAssertEqual(stagedReplies.count, 1)
+        XCTAssertEqual(stagedReplies[0].0.messageID, "assistant-2")
+        XCTAssertEqual(stagedReplies[0].0.role, .assistant)
+        XCTAssertEqual(stagedReplies[0].1, false, "Menu selection must defer composer focus until menu finishes dismissing")
+        XCTAssertEqual(focusRequests, 0)
+
+        let dummyInteraction = UIContextMenuInteraction(delegate: assistantBubble)
+        let dummyConfig = UIContextMenuConfiguration(identifier: nil, previewProvider: nil, actionProvider: nil)
+        assistantBubble.contextMenuInteraction(dummyInteraction, willEndFor: dummyConfig, animator: nil)
+        XCTAssertEqual(focusRequests, 1, "Dismissing context menu after Reply must request composer focus")
+
+        // Streaming assistant bubble must NOT expose Reply action
+        let streamingSnapshot = ChatRenderSnapshot(
+            sessionID: UUID(),
+            messages: [assistantMsg("a-stream", "正在输出中…", state: .streaming)],
+            busy: true, stopped: false, readingPosition: nil, contextState: .idle, canRegenerate: false
+        )
+        host.rootView = ChatRendererView(snapshot: streamingSnapshot)
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        let streamingBubble = try XCTUnwrap(
+            cv.visibleCells.compactMap { findSubview(ofType: MuseBubbleView.self, in: $0) }
+                .first(where: { $0.canonicalMessageID == "a-stream" })
+        )
+        XCTAssertFalse(streamingBubble.canReply)
+        let streamingMenu = try XCTUnwrap(streamingBubble.buildContextMenu(at: CGPoint(x: 12, y: 12)))
+        XCTAssertNil(streamingMenu.children.compactMap { $0 as? UIAction }.first(where: { $0.title == String(localized: "回复", bundle: AppLanguage.resourceBundle) }))
+
+        // Restore quoted snapshot and verify tucked quote pill is visible on quoted user cell
+        host.rootView = ChatRendererView(snapshot: snapshot)
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        let quotePills = cv.visibleCells
+            .flatMap { allSubviews(ofType: UIControl.self, in: $0) }
+            .filter { $0.accessibilityIdentifier == "assistant.replyQuote" && !$0.isHidden }
+        XCTAssertEqual(quotePills.count, 1, "Exactly one quoted user turn should display visible assistant.replyQuote pill")
+        XCTAssertTrue(quotePills[0].isAccessibilityElement, "ReplyQuoteBubbleButton must be an accessible button element for VoiceOver")
+        XCTAssertTrue(quotePills[0].accessibilityLabel?.contains("下午 4 点日历正好空着。") == true)
+        // Tapping the quote pill triggers jump-to-quoted-message highlight smoothly
+        quotePills[0].sendActions(for: .touchUpInside)
+
+        // Verify prepareForReuse resets highlight transform/state cleanly
+        if let cell = cv.visibleCells.compactMap({ $0 as? NativeBubbleCell }).first {
+            cell.flashQuoteHighlight(reduceMotion: true)
+            cell.prepareForReuse()
+            if let b = findSubview(ofType: MuseBubbleView.self, in: cell) {
+                XCTAssertEqual(b.transform, .identity)
+                XCTAssertFalse(b.canReply)
+            }
+        }
+
+        // Verify pure momo-choices message is NOT replyable
+        let choicesOnlyMsg = assistantMsg(
+            "a-choices",
+            "```momo-choices\n{\"kind\":\"decision\",\"title\":\"仅选择卡\",\"reply\":\"推进\"}\n```"
+        )
+        let choicesSnap = ChatRenderSnapshot(
+            sessionID: UUID(),
+            messages: [choicesOnlyMsg],
+            busy: false, stopped: false, readingPosition: nil, contextState: .idle, canRegenerate: false
+        )
+        XCTAssertFalse(choicesSnap.messages[0].canReply)
+
+        // 3. Pure-UIKit NativeChatComposerBarView displays & dismisses reply preview without touching draft text
+        let composerController = NativeComposerController()
+        let composerBar = NativeChatComposerBarView(
+            store: store,
+            controller: composerController,
+            onFallbackCommitText: { _ in },
+            onSend: {}
+        )
+        let composerContainer = UIView(frame: CGRect(x: 0, y: 0, width: 353, height: 260))
+        composerBar.translatesAutoresizingMaskIntoConstraints = false
+        composerContainer.addSubview(composerBar)
+        NSLayoutConstraint.activate([
+            composerBar.leadingAnchor.constraint(equalTo: composerContainer.leadingAnchor),
+            composerBar.trailingAnchor.constraint(equalTo: composerContainer.trailingAnchor),
+            composerBar.bottomAnchor.constraint(equalTo: composerContainer.bottomAnchor),
+        ])
+        composerContainer.layoutIfNeeded()
+
+        composerBar.textView.insertText("保留的草稿")
+        let previewView = try XCTUnwrap(
+            allSubviews(ofType: UIView.self, in: composerBar).first(where: { $0.accessibilityIdentifier == "assistant.reply.preview" })
+        )
+        XCTAssertTrue(previewView.isHidden)
+
+        store.beginReply(to: ChatReplyReference(messageID: "assistant-2", role: "assistant", excerpt: "下午 4 点日历正好空着。"))
+        try await Task.sleep(for: .milliseconds(50))
+        composerContainer.layoutIfNeeded()
+        XCTAssertFalse(previewView.isHidden, "Reply preview banner must appear when store.draftReplyTo is set")
+        XCTAssertEqual(composerBar.textView.text, "保留的草稿", "Staging a reply must never disturb typed draft text")
+
+        let cancelButton = try XCTUnwrap(
+            allSubviews(ofType: UIButton.self, in: composerBar).first(where: { $0.accessibilityIdentifier == "assistant.reply.cancel" })
+        )
+        cancelButton.sendActions(for: .touchUpInside)
+        try await Task.sleep(for: .milliseconds(50))
+        composerContainer.layoutIfNeeded()
+        XCTAssertNil(store.draftReplyTo)
+        XCTAssertTrue(previewView.isHidden)
+        XCTAssertEqual(composerBar.textView.text, "保留的草稿")
+    }
+
     func testMuseFileTransferCardsIntegrateInto21And6SpineAndRenderWithoutWKWebView() async throws {
         // Build tiny valid PNG for photo & video poster
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 100))

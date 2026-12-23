@@ -76,6 +76,7 @@
   const SVG_PENCIL = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.1 2.1L5.6 12.4 2.5 13.5l1.1-3.1 7.7-7.9Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_COPY = '<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><rect x="7" y="7" width="9" height="9" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
   const SVG_COPY_DONE = '<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="m5 10 3.2 3.2L15 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_REPLY = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M6.2 4.2 2.4 8l3.8 3.8M2.8 8H9a4.2 4.2 0 0 1 4.2 4.2v.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const isAndroidPlatform = () => document.documentElement.dataset.platform === 'android';
   const post = (type, value) => window.webkit?.messageHandlers?.chat?.postMessage({ type, value });
   const escape = text => text.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
@@ -408,17 +409,49 @@
     });
     if (payload && ctx.messageID) post('choiceDecision', payload);
   }
-  function isFeedbackEligiblePart(turn, part) {
+  function hasReplyableProse(text) {
+    if (!text) return false;
+    const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+    const kept = [];
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].replace(/^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*/, '').trim();
+      const fenceMatch = /^(`{3,}|~{3,})[ \t]*(.*)$/.exec(trimmed);
+      if (fenceMatch) {
+        const fenceChar = fenceMatch[1][0];
+        const fenceLen = fenceMatch[1].length;
+        const lang = fenceMatch[2].trim().split(/\s+/)[0].replace(/\\(.)/g, '$1').toLowerCase();
+        if (lang === 'momo-choices' || lang === 'language-momo-choices') {
+          i += 1;
+          while (i < lines.length) {
+            const end = lines[i].replace(/^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*/, '').trim();
+            if (end.length >= fenceLen && end.split('').every(ch => ch === fenceChar)) break;
+            i += 1;
+          }
+          continue;
+        }
+      }
+      kept.push(lines[i]);
+    }
+    return kept.join(' ').trim().length > 0;
+  }
+  function isSettledAssistantPart(turn, part) {
     const mid = String(part?.messageID || turn?.messageID || '');
     const state = String(part?.messageState || turn?.state || '');
-    return latest?.chatFeedbackSupported !== false
-      && turn?.role === 'assistant'
+    return turn?.role === 'assistant'
       && state === 'complete'
       && Boolean(part?.text && part.text.trim())
       && Boolean(mid)
       && !mid.startsWith('outgoing-')
       && !mid.startsWith('local-')
       && !mid.endsWith(':streaming');
+  }
+  function isFeedbackEligiblePart(turn, part) {
+    return latest?.chatFeedbackSupported !== false && isSettledAssistantPart(turn, part);
+  }
+  function isActionTriggerEligiblePart(turn, part) {
+    if (!isSettledAssistantPart(turn, part)) return false;
+    if (latest?.chatFeedbackSupported !== false) return true;
+    return !isAndroidPlatform() && hasReplyableProse(part?.text || '');
   }
   function reactionLabel(rid) {
     return ({
@@ -494,35 +527,51 @@
     });
   }
   function openReactionPopoverFor(messageID, row, wrap, turnNode, copyText) {
-    if (!messageID || !row || !wrap || latest?.chatFeedbackSupported === false) return;
+    const supportsFeedback = latest?.chatFeedbackSupported !== false;
+    const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);
+    if (!messageID || !row || !wrap || (!supportsFeedback && !canShowReply)) return;
     closeReactionPopover();
     const currentReaction = resolvedReactionForMessageID(messageID);
     const stack = element('div', 'momo-float-stack anim-pop');
     stack.dataset.reactionPopover = 'true';
     stack.dataset.messageId = messageID;
     stack.setAttribute('data-markdown-copy', 'exclude');
-    const pill = element('div', 'momo-pill-bar');
-    pill.setAttribute('role', 'toolbar');
-    pill.setAttribute('aria-label', t('表态'));
-    for (const rid of REACTION_ORDER) {
-      const slot = element('button', currentReaction === rid ? 'react-slot selected' : 'react-slot');
-      slot.type = 'button';
-      slot.dataset.action = 'pickReaction';
-      slot.dataset.messageId = messageID;
-      slot.dataset.reaction = rid;
-      slot.dataset.rid = rid;
-      const label = reactionLabel(rid);
-      slot.setAttribute('aria-label', label);
-      slot.setAttribute('aria-pressed', String(currentReaction === rid));
-      slot.title = label;
-      // Bundled static icon, never model HTML.
-      slot.innerHTML = PILL_ICONS[rid];
-      pill.append(slot);
+    if (supportsFeedback) {
+      const pill = element('div', 'momo-pill-bar');
+      pill.setAttribute('role', 'toolbar');
+      pill.setAttribute('aria-label', t('表态'));
+      for (const rid of REACTION_ORDER) {
+        const slot = element('button', currentReaction === rid ? 'react-slot selected' : 'react-slot');
+        slot.type = 'button';
+        slot.dataset.action = 'pickReaction';
+        slot.dataset.messageId = messageID;
+        slot.dataset.reaction = rid;
+        slot.dataset.rid = rid;
+        const label = reactionLabel(rid);
+        slot.setAttribute('aria-label', label);
+        slot.setAttribute('aria-pressed', String(currentReaction === rid));
+        slot.title = label;
+        // Bundled static icon, never model HTML.
+        slot.innerHTML = PILL_ICONS[rid];
+        pill.append(slot);
+      }
+      stack.append(pill);
     }
-    stack.append(pill);
     if (copyText) {
       const card = element('div', 'momo-action-card');
       card.setAttribute('role', 'menu');
+      if (canShowReply) {
+        const replyItem = element('button', 'menu-item');
+        replyItem.type = 'button';
+        replyItem.dataset.action = 'popoverReply';
+        replyItem.dataset.messageId = messageID;
+        replyItem.dataset.copyText = copyText;
+        replyItem.setAttribute('role', 'menuitem');
+        const replyIconWrap = element('span');
+        replyIconWrap.innerHTML = SVG_REPLY;
+        replyItem.append(replyIconWrap.firstChild, element('span', '', t('回复')));
+        card.append(replyItem);
+      }
       const copyItem = element('button', 'menu-item');
       copyItem.type = 'button';
       copyItem.dataset.action = 'popoverCopy';
@@ -941,11 +990,33 @@
       const busy = currentBusy && !completed;
       if (turn.role === 'user') {
         const showReceipt = ['delivered','read'].includes(turn.delivery) && index === receiptIndex && !items.slice(index + 1).some(item => item.role === 'assistant');
-        const signature = JSON.stringify([turn.text, turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size])]);
+        const replySig = turn.replyTo ? [turn.replyTo.message_id || turn.replyTo.messageID || '', turn.replyTo.role || '', turn.replyTo.excerpt || ''] : null;
+        const signature = JSON.stringify([turn.text, replySig, turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size])]);
         if (view.userSignature !== signature) {
           const firstBubble = view.userSignature === undefined;
           view.userSignature = signature;
           const nodes = [];
+          const replyRef = turn.replyTo;
+          const replyTargetID = replyRef?.message_id || replyRef?.messageID || '';
+          const replyExcerpt = replyRef?.excerpt || '';
+          if (replyTargetID && replyExcerpt) {
+            const quoteBtn = element('button', 'reply-quote');
+            quoteBtn.type = 'button';
+            quoteBtn.dataset.action = 'jumpToReply';
+            quoteBtn.dataset.replyTarget = replyTargetID;
+            quoteBtn.setAttribute('data-markdown-copy', 'exclude');
+            const senderName = replyRef.role === 'user' ? t('你') : 'MoMo';
+            quoteBtn.setAttribute('aria-label', `${t('回复')} ${senderName}：${replyExcerpt}`);
+            const bar = element('span', 'reply-quote-bar');
+            const body = element('span', 'reply-quote-body');
+            const head = element('span', 'reply-quote-head');
+            const icon = element('span', 'reply-quote-icon');
+            icon.innerHTML = SVG_REPLY;
+            head.append(icon, element('span', 'reply-quote-sender', senderName));
+            body.append(head, element('span', 'reply-quote-excerpt', replyExcerpt));
+            quoteBtn.append(bar, body);
+            nodes.push(quoteBtn);
+          }
           if (turn.attachments.length) {
             const attachments = element('div','message-attachments');
             for (const item of turn.attachments) {
@@ -965,6 +1036,8 @@
           }
           const bubble = element('div','user-bubble',turn.text);
           bubble.dataset.bubbleId = `${turn.id}:user`;
+          bubble.dataset.messageId = turn.messageID || turn.id;
+          bubble.dataset.canonicalMessageId = turn.canonicalMessageID || turn.messageID || turn.id;
           bubble.dataset.copyText = turn.text;
           if (!hydrated && !prepending && firstBubble && !replacingOutgoing) bubble.classList.add('user-enter');
           if (turn.text) {
@@ -1048,7 +1121,7 @@
         continue;
       }
       if (turnNode.classList.contains('user')) {
-        if (turnNode.querySelector('.message-attachments')) {
+        if (turnNode.querySelector('.message-attachments, .reply-quote')) {
           entries.push({ kind: 'break' });
         }
         const bubble = turnNode.querySelector('.user-bubble');
@@ -1152,6 +1225,7 @@
         piece.messageID = partMessageID;
         piece.node.dataset.bubbleId = `${turn.id}:${part.id}`;
         piece.node.dataset.messageId = partMessageID;
+        piece.node.dataset.canonicalMessageId = partMessageID;
         piece.node.dataset.copyText = part.text;
         patchMarkdown(piece,piece.shown,piece.streaming,!hydrated);
       } else {
@@ -1168,20 +1242,27 @@
       view.pieces.delete(id);
     }
     syncChoiceCardsForTurn(view, turn);
-    // Bind reactions per distinct assistant message ID so multi-message turns (e.g. interim m1 + final m2)
+    // Bind reactions & hover actions per distinct assistant message ID so multi-message turns
     // keep each message's Tapback chip, side trigger, and bubble attribution independent (NB2).
-    const feedbackEntryByMessage = new Map();
+    const actionEntryByMessage = new Map();
     for (const part of turn.parts) {
-      if (part.type !== 'text' || !isFeedbackEligiblePart(turn, part)) continue;
+      if (part.type !== 'text' || !isActionTriggerEligiblePart(turn, part)) continue;
       const partMid = String(part.messageID || turn.messageID || '');
       const piece = view.pieces.get(part.id);
-      if (piece && partMid) feedbackEntryByMessage.set(partMid, { piece, part, messageID: partMid });
+      if (piece && partMid) {
+        actionEntryByMessage.set(partMid, {
+          piece,
+          part,
+          messageID: partMid,
+          canFeedback: isFeedbackEligiblePart(turn, part)
+        });
+      }
     }
     const activePieceToEntry = new Map();
     const feedbackPieces = new Map();
-    for (const entry of feedbackEntryByMessage.values()) {
+    for (const entry of actionEntryByMessage.values()) {
       activePieceToEntry.set(entry.piece, entry);
-      feedbackPieces.set(entry.messageID, entry.piece);
+      if (entry.canFeedback) feedbackPieces.set(entry.messageID, entry.piece);
     }
     view.feedbackPieces = feedbackPieces;
     let turnHasReaction = false;
@@ -1189,11 +1270,11 @@
       if (piece.type !== 'text') continue;
       const entry = activePieceToEntry.get(piece);
       if (entry) {
-        const activeReaction = resolvedReactionForMessageID(entry.messageID, entry.part.reaction || null);
+        const activeReaction = entry.canFeedback ? resolvedReactionForMessageID(entry.messageID, entry.part.reaction || null) : null;
         if (activeReaction) turnHasReaction = true;
-        syncTapbackChip(piece, view.node, entry.messageID, true, activeReaction, false);
+        syncTapbackChip(piece, view.node, entry.messageID, entry.canFeedback, activeReaction, false);
         syncSideTrigger(piece, entry.messageID, true, entry.part.text);
-        if (openReactionPopover?.messageID === entry.messageID) {
+        if (openReactionPopover?.messageID === entry.messageID && entry.canFeedback) {
           syncOpenPopoverSelection(entry.messageID, activeReaction);
         }
       } else {
@@ -1202,7 +1283,7 @@
       }
     }
     view.node.classList.toggle('has-reaction', turnHasReaction);
-    if (openReactionPopover?.turnNode === view.node && !feedbackPieces.has(openReactionPopover.messageID)) {
+    if (openReactionPopover?.turnNode === view.node && !actionEntryByMessage.has(openReactionPopover.messageID)) {
       closeReactionPopover();
     }
     if (turn.attachments.length) {
@@ -1483,9 +1564,87 @@
       updateJump();
     }
   }
+  function canonicalMessageID(raw) {
+    const trimmed = String(raw || '').trim();
+    if (trimmed.endsWith(':user')) {
+      const prefix = trimmed.slice(0, -5);
+      if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(prefix)) {
+        return 'user-' + prefix.toLowerCase();
+      }
+    }
+    return trimmed;
+  }
   function messageAnchor(id) {
-    const row = [...root.children].find(node => JSON.parse(node.dataset.sourceIds || '[]').includes(id));
-    return row && ([...row.querySelectorAll('[data-source-message]')].find(node => node.dataset.sourceMessage === id) || row);
+    const targetCanonical = canonicalMessageID(id);
+    const row = [...root.children].find(node =>
+      JSON.parse(node.dataset.sourceIds || '[]').some(candidate => candidate === id || canonicalMessageID(candidate) === targetCanonical)
+    );
+    if (!row) return null;
+    const partMatch = [...row.querySelectorAll('[data-source-message]')].find(node =>
+      node.dataset.sourceMessage === id || canonicalMessageID(node.dataset.sourceMessage) === targetCanonical
+    );
+    return partMatch || row.querySelector('.user-bubble, section.prose') || row;
+  }
+  let pendingQuoteJumpID = null;
+  let pendingQuoteJumpRemainingPages = 0;
+  let quoteHighlightTimer = null;
+  let quoteScrollEndCleanup = null;
+  function cancelPendingQuoteHighlight() {
+    if (quoteHighlightTimer !== null) { clearTimeout(quoteHighlightTimer); quoteHighlightTimer = null; }
+    if (quoteScrollEndCleanup) { quoteScrollEndCleanup(); quoteScrollEndCleanup = null; }
+  }
+  function flashQuoteHighlight(anchor) {
+    if (!anchor) return;
+    const target = anchor.matches('.user-bubble, section.prose') ? anchor : (anchor.querySelector('.user-bubble, section.prose') || anchor);
+    target.classList.remove('quote-highlight');
+    void target.offsetWidth;
+    target.classList.add('quote-highlight');
+    setTimeout(() => { target.classList.remove('quote-highlight'); }, 950);
+  }
+  function jumpToQuotedMessage(id, allowLoadOlder = true) {
+    const anchor = messageAnchor(id);
+    if (!anchor) {
+      if (allowLoadOlder && latest?.hasOlderMessages && !latest.olderMessagesError) {
+        pendingQuoteJumpID = id;
+        pendingQuoteJumpRemainingPages = 3;
+        if (!latest.loadingOlderMessages && !loadingOlder) requestOlderMessages();
+      }
+      return false;
+    }
+    pendingQuoteJumpID = null;
+    pendingQuoteJumpRemainingPages = 0;
+    cancelPendingQuoteHighlight();
+    const rect = anchor.getBoundingClientRect();
+    const alreadyVisible = rect.top >= headerInset() + 8 && rect.bottom <= window.innerHeight - 8;
+    if (alreadyVisible) {
+      flashQuoteHighlight(anchor);
+      return true;
+    }
+    hasUserScrolled = true;
+    cancelScrollIntent(); pin.pinned = false;
+    const desiredTop = Math.max(0, Math.min(maximumScrollTop(true), scrollY + rect.top - (window.innerHeight - rect.height) * 0.42));
+    const instant = reduced || motionPreference.matches;
+    nativeScrollTo({ top: desiredTop, behavior: instant ? 'auto' : 'smooth' });
+    pin.top = desiredTop;
+    if (maximumScrollTop() - desiredTop <= 8) pin.pinned = true;
+    if (instant || Math.abs(desiredTop - scrollY) <= 4) {
+      flashQuoteHighlight(anchor);
+    } else {
+      let fired = false;
+      const fire = () => {
+        if (fired) return;
+        fired = true;
+        cancelPendingQuoteHighlight();
+        flashQuoteHighlight(messageAnchor(id) || anchor);
+      };
+      const onScrollEnd = () => fire();
+      window.addEventListener('scrollend', onScrollEnd, { once: true });
+      quoteScrollEndCleanup = () => window.removeEventListener('scrollend', onScrollEnd);
+      quoteHighlightTimer = setTimeout(fire, 380);
+    }
+    updateJump();
+    scheduleReadingPosition();
+    return true;
   }
   function showMessage(id, guardEntry = false) {
     const anchor = messageAnchor(id);
@@ -1693,6 +1852,21 @@
       loadingOlder = false;
       clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
     }
+    if (sessionChanged) {
+      pendingQuoteJumpID = null;
+      pendingQuoteJumpRemainingPages = 0;
+      cancelPendingQuoteHighlight();
+    } else if (pendingQuoteJumpID) {
+      if (messageAnchor(pendingQuoteJumpID)) {
+        jumpToQuotedMessage(pendingQuoteJumpID, false);
+      } else if (prependedOlderPage && pendingQuoteJumpRemainingPages > 1 && snapshot.hasOlderMessages && !snapshot.loadingOlderMessages && !snapshot.olderMessagesError) {
+        pendingQuoteJumpRemainingPages -= 1;
+        requestOlderMessages();
+      } else if (!snapshot.hasOlderMessages || snapshot.olderMessagesError || (prependedOlderPage && pendingQuoteJumpRemainingPages <= 1)) {
+        pendingQuoteJumpID = null;
+        pendingQuoteJumpRemainingPages = 0;
+      }
+    }
     if (snapshot.focus) {
       focusNotification(snapshot.focus);
     } else {
@@ -1768,6 +1942,7 @@
         regions.push({
           id: node.dataset.bubbleId || '',
           messageID: node.dataset.messageId || '',
+          canonicalMessageID: node.dataset.canonicalMessageId || node.dataset.messageId || '',
           isUser: node.classList.contains('user-bubble'),
           pos: node.dataset.pos || 'single',
           x: r.left - ox,
@@ -1941,6 +2116,7 @@
       hit: true,
       id: bubble.dataset.bubbleId || '',
       messageID: bubble.dataset.messageId || '',
+      canonicalMessageID: bubble.dataset.canonicalMessageId || bubble.dataset.messageId || '',
       isUser: bubble.classList.contains('user-bubble'),
       pos: bubble.dataset.pos || 'single',
       isLink: Boolean(target.closest('a,button,summary,input,.momo-choice-card')),
@@ -2242,7 +2418,6 @@
       return;
     }
     if (action.dataset.action === 'openReactionPopover') {
-      if (latest?.chatFeedbackSupported === false) return;
       const messageID = action.dataset.messageId || '';
       if (!messageID) return;
       if (openReactionPopover?.messageID === messageID) {
@@ -2268,6 +2443,20 @@
       const messageID = action.dataset.messageId || '';
       if (!messageID) return;
       applyMessageReaction(messageID, null, false);
+      return;
+    }
+    if (action.dataset.action === 'popoverReply') {
+      const messageID = action.dataset.messageId || '';
+      const value = action.dataset.copyText || '';
+      if (messageID && value) {
+        post('replyToMessage', { sessionID: session, messageID, role: 'assistant', text: value });
+      }
+      closeReactionPopover();
+      return;
+    }
+    if (action.dataset.action === 'jumpToReply') {
+      const targetID = action.dataset.replyTarget || '';
+      if (targetID) jumpToQuotedMessage(targetID);
       return;
     }
     if (action.dataset.action === 'popoverCopy') {
