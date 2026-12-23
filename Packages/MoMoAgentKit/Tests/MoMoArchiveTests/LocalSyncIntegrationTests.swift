@@ -273,11 +273,13 @@ struct LocalSyncIntegrationTests {
             expectedLibraryInstanceID: libraryID,
             preferDirectWiFi: true) != nil)
 
-        // 2. If listener is dropped without pending timer, ensureListening() (foreground/status poll) rebinds immediately.
+        // 2. If listener is dropped without pending timer, awaitCurrentEndpoint() (status_request reply)
+        //    rebinds and waits for .ready so the first reply carries a live endpoint immediately.
         server.simulateListenerFailureForTesting(autoRestart: false)
         #expect(server.currentEndpoint() == nil)
-        server.ensureListening()
-        let recoveredManual = try #require(try await waitForLoopbackEndpoint())
+        let awaited = try #require(await server.awaitCurrentEndpoint(timeout: 2.0))
+        let loopbackURL = try #require(awaited.baseURLs.first(where: { $0.contains("127.0.0.1") }))
+        let recoveredManual = try LocalSyncEndpoint(baseURLs: [loopbackURL], bearerToken: awaited.bearerToken)
         #expect(await client.probe(
             endpoint: recoveredManual,
             expectedReceiverDeviceID: receiverID,

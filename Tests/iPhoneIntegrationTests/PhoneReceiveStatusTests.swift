@@ -988,12 +988,10 @@ final class PhoneReceiveStatusTests: XCTestCase {
         }
 
         let coordinator = fixture.coordinator()
-        var observedPeerStates: [LinkPeerState] = []
-        coordinator.onPeerStateChanged = { observedPeerStates.append($0) }
         let clock = SelectedWatchEventClock()
         await coordinator.receive(.selectedWatchChanged(clock.select(
             activation: .activated, peerState: .companionNotInstalled, directoryURL: nil)))
-        XCTAssertEqual(observedPeerStates.last, .companionNotInstalled)
+        XCTAssertEqual(coordinator.peerState, .companionNotInstalled)
 
         // Any interactive Watch control (e.g. captureMark) during companionNotInstalled keeps the event
         // in controls for reconcile() AND piggybacks pending receipts onto the replyHandler.
@@ -1032,7 +1030,7 @@ final class PhoneReceiveStatusTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         await coordinator.receive(.selectedWatchChanged(clock.select(
             activation: .activated, peerState: .available, directoryURL: directory)))
-        XCTAssertEqual(observedPeerStates.last, .available)
+        XCTAssertEqual(coordinator.peerState, .available)
         let normalReply = await coordinator.inlineControlReply(for: .captureMark(mark))
         XCTAssertNil(normalReply)
     }

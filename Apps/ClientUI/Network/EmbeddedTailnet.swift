@@ -1383,16 +1383,14 @@ final class EmbeddedTailnet {
         }
     }
 
-    /// Returns `true` when a background wake should tear down DERP connections (after a genuinely long
-    /// suspension where NAT/DERP sockets may be silently half-open), and `false` for short back-to-back
-    /// background wakes (`< minimumSuspension`) so healthy DERP sockets stay warm instead of thrashing
-    /// `rebind-restun-break-derp` every 25s.
+    /// Returns `true` only when waking from a genuinely long suspension (`>= minimumSuspension`)
+    /// where NAT/DERP sockets may be silently half-open; short back-to-back background wakes and
+    /// already-awake passes keep healthy DERP sockets warm instead of thrashing `break-derp-conns`.
     func shouldBreakDERPForBackgroundWake(
         minimumSuspension: Duration = .seconds(60),
         now: ContinuousClock.Instant = .now
     ) -> Bool {
-        guard node != nil else { return false }
-        guard let lastSuspendedAt else { return true }
+        guard node != nil, isSuspended, let lastSuspendedAt else { return false }
         return lastSuspendedAt.duration(to: now) >= minimumSuspension
     }
 

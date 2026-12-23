@@ -434,13 +434,13 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         ))
 
         // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn),
-        // unless iPhone reports pending receipts waiting to drain (e.g. staged companion update blocking transferUserInfo).
+        // switching to interactive only when iPhone pending receipts exceed normal <5 deferred batching.
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false), .init(roundInterval: 300, graceInterval: 300))
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: true), .init(roundInterval: 90, graceInterval: 90))
-        XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false, phonePendingReceiptCount: 12), .init(roundInterval: 60, graceInterval: 30))
         XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false))
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: true))
-        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 12, isReachable: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 4, isReachable: true))
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 6, isReachable: true))
         XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 12, isReachable: false))
 
         // Backlog with stale/missing phone status refreshes status passively to discover fresh LocalSync URLs & receipt counts.

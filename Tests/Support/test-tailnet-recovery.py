@@ -1377,8 +1377,10 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.configureState("Running", peers: [], health: [])
         await directNet.refreshStatus()
 
-        // 5. Background wake DERP break guard: short back-to-back suspensions (<60s) must keep warm DERP
-        //    instead of tearing down the socket every 25s, while genuine long suspensions (>=60s) break DERP.
+        // 5. Background wake DERP break guard: already-awake nodes and short back-to-back suspensions (<60s)
+        //    keep warm DERP instead of tearing down the socket every 25s, while genuine long suspensions (>=60s) break DERP.
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(),
+                     "Already-awake node (isSuspended == false) must NOT breakDERP")
         directNet.suspendSessions()
         let suspendedAt = ContinuousClock.now
         precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(1))),
@@ -1387,6 +1389,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                      "30s after suspendSessions must NOT breakDERP")
         precondition(directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(61))),
                      "61s after suspendSessions MUST breakDERP to replace half-open DERP sockets")
+        await directNet.ensureForegroundReady(peer: nil, breakDERP: false)
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(120))),
+                     "Woken node (isSuspended == false) must NOT breakDERP again on follow-up loop iterations")
         await directNet.close()
         precondition(!directNet.shouldBreakDERPForBackgroundWake(),
                      "Closed node (node == nil) must return false since start() creates a fresh node")

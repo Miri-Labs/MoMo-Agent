@@ -47,7 +47,6 @@ final class PhoneReceiveCoordinator {
     var onAudioReceived: @MainActor (UUID) -> Void = { _ in }
     var onStatusChanged: @MainActor () async -> Void = {}
     var onCurrentWatchStatusChanged: @MainActor (WatchStatusObservation?) -> Void = { _ in }
-    var onPeerStateChanged: @MainActor (LinkPeerState) -> Void = { _ in }
     var onStatusFailure: @MainActor (String?) -> Void = { _ in }
     var onFailure: @MainActor (String) -> Void = { _ in }
     var onSyncFailure: @MainActor (String?) -> Void = { _ in }
@@ -69,16 +68,10 @@ final class PhoneReceiveCoordinator {
 
     func attach(_ transport: WatchConnectivityTransport) {
         self.transport = transport
-        setPeerState(transport.peerState)
+        peerState = transport.peerState
     }
     func attachLocalSync(_ server: LocalSyncServer?) { self.localSyncServer = server }
     func ensureLocalSyncListening() { localSyncServer?.ensureListening() }
-
-    private func setPeerState(_ next: LinkPeerState) {
-        guard peerState != next else { return }
-        peerState = next
-        onPeerStateChanged(next)
-    }
 
     func holdBackgroundSyncWindow(seconds: TimeInterval = 15) {
         if backgroundSyncRelease == nil {
@@ -163,11 +156,11 @@ final class PhoneReceiveCoordinator {
 
     /// Answers interactive Watch control requests over `replyHandler` even while a staged companion update reports `companionNotInstalled`.
     /// When outbound WatchConnectivity (`transferUserInfo` / `updateApplicationContext`) is blocked by `peerState != .available`,
-    /// also applies incoming receipt acknowledgements inline and piggybacks the next pending receipt batch onto the reply so
-    /// older Watch builds drain queued receipts without requiring matching app versions.
+    /// also applies incoming receipt acknowledgements inline and chains/piggybacks up to `ReceiptBatchLimits.maximumItems` pending
+    /// receipts onto the reply so already-deployed Watch builds drain queued receipts without requiring matching app versions.
     func inlineControlReply(for message: ControlMessage) async -> ControlMessage? {
         holdBackgroundSyncWindow(seconds: 15)
-        if let transport { setPeerState(transport.peerState) }
+        if let transport { peerState = transport.peerState }
         switch message {
         case .reconcileRequest(let request):
             do {
@@ -197,53 +190,44 @@ final class PhoneReceiveCoordinator {
             }
         case .receiptApplied(let value):
             guard peerState != .available else { return nil }
-            do {
-                let sourceDeviceID = try await archive.sourceDeviceID(for: value.receipt)
-                try await archive.applyReceipt(value)
-                try? confirmControlDelivery(.receipt(value.receipt))
-                try? controls.remove(message)
-                return await nextInlinePendingReceiptReply(sourceDeviceID: sourceDeviceID)
-            } catch {
-                logger.error("Inline receiptApplied reply deferred: \(String(describing: error), privacy: .public)")
-                return nil
-            }
+            return await applyInlineReceipts([value], removing: message)
         case .receiptAppliedBatch(let batch):
             guard peerState != .available else { return nil }
-            do {
-                var sourceDeviceID: UUID?
-                for item in batch.items {
-                    if let resolved = try? await archive.sourceDeviceID(for: item.receipt) {
-                        sourceDeviceID = resolved
-                        break
-                    }
-                }
-                _ = try await archive.applyReceipts(batch.items)
-                for item in batch.items {
-                    try? confirmControlDelivery(.receipt(item.receipt))
-                }
-                if let packed = try? ControlMessage.packReceipts(batch.items.map(\.receipt)) {
-                    try? confirmControlDelivery(packed)
-                }
-                try? controls.remove(message)
-                guard let sourceDeviceID else { return nil }
-                return await nextInlinePendingReceiptReply(sourceDeviceID: sourceDeviceID)
-            } catch {
-                logger.error("Inline receiptAppliedBatch reply deferred: \(String(describing: error), privacy: .public)")
-                return nil
-            }
+            return await applyInlineReceipts(batch.items, removing: message)
         case .epochEnded(let value):
-            guard peerState != .available else { return nil }
-            return await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
         case .epochInterrupted(let value):
-            guard peerState != .available else { return nil }
-            return await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
         case .captureMark(let value):
-            guard peerState != .available else { return nil }
-            return await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.sourceDeviceID)
         case .deleteApplied(let value):
-            guard peerState != .available else { return nil }
-            return await nextInlinePendingReceiptReply(sourceDeviceID: value.deviceID)
+            return peerState == .available ? nil : await nextInlinePendingReceiptReply(sourceDeviceID: value.deviceID)
         default:
+            return nil
+        }
+    }
+
+    private func applyInlineReceipts(_ items: [ReceiptApplied], removing message: ControlMessage) async -> ControlMessage? {
+        do {
+            var sourceDeviceID: UUID?
+            for item in items {
+                if let resolved = try? await archive.sourceDeviceID(for: item.receipt) {
+                    sourceDeviceID = resolved
+                    break
+                }
+            }
+            guard let sourceDeviceID else { return nil }
+            _ = try await archive.applyReceipts(items)
+            for item in items {
+                try? confirmControlDelivery(.receipt(item.receipt))
+            }
+            if items.count > 1, let packed = try? ControlMessage.packReceipts(items.map(\.receipt)) {
+                try? confirmControlDelivery(packed)
+            }
+            try? controls.remove(message)
+            return await nextInlinePendingReceiptReply(sourceDeviceID: sourceDeviceID)
+        } catch {
+            logger.error("Inline receipt acknowledgement reply deferred: \(String(describing: error), privacy: .public)")
             return nil
         }
     }
@@ -263,7 +247,7 @@ final class PhoneReceiveCoordinator {
     }
 
     func receive(_ event: LinkEvent) async {
-        if let transport { setPeerState(transport.peerState) }
+        if let transport { peerState = transport.peerState }
         switch event {
         case .audioBlockCommitted(let chunkID):
             holdBackgroundSyncWindow(seconds: 15)
@@ -433,7 +417,7 @@ final class PhoneReceiveCoordinator {
         guard context.sequence > (selectedWatchContext?.sequence ?? 0) else { return false }
         let changed = selectedWatchContext?.epoch != context.epoch
         selectedWatchContext = context
-        setPeerState(context.peerState)
+        peerState = context.peerState
         if changed {
             pendingWatchStatusSequence = 0
             receiverIdentityDispatch.markReplayRequired()

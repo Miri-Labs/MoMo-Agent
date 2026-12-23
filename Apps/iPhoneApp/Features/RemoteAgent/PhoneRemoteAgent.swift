@@ -38,7 +38,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var routeCatalog: ConnectionRouteCatalog?
     @ObservationIgnored private var pendingBetterRoute: ConnectionRoute?
     @ObservationIgnored private var latestWatchStatus: WatchStatusObservation?
-    @ObservationIgnored private var watchPeerStateLabel: String?
+    @ObservationIgnored var watchPeerStateLabel: (@MainActor () -> String)?
 
     func updateWatchStatus(_ observation: WatchStatusObservation?) {
         latestWatchStatus = observation
@@ -46,15 +46,11 @@ final class PhoneRemoteAgent {
         sources?.ingestWatchLocationAnchor(from: observation, expectedLibraryID: archive.libraryInstanceID)
     }
 
-    func updateWatchPeerStateLabel(_ label: String) {
-        watchPeerStateLabel = label
-    }
-
     /// Privacy-safe Watch sync/capture status summary for diagnostics uploads (no coordinates, no absolute timestamps).
     func watchStatusDiagnosticsSummary(now: Date = Date()) -> [String: String] {
         var summary: [String: String] = [:]
-        if let watchPeerStateLabel {
-            summary["watch_peer_state"] = watchPeerStateLabel
+        if let label = watchPeerStateLabel?() {
+            summary["watch_peer_state"] = label
         }
         guard let observation = latestWatchStatus,
               case .watch(let watch) = observation.snapshot.payload else {
@@ -104,7 +100,6 @@ final class PhoneRemoteAgent {
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor (ContinuousClock.Instant?) async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
-    @ObservationIgnored private var activeContextDeliveryBreakDERP = false
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteTranscriptsInvalidated: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteSummariesInvalidated: (@MainActor () -> Void)?
@@ -192,14 +187,14 @@ final class PhoneRemoteAgent {
                 guard let self else { throw CancellationError() }
                 let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive
                 if self.connection?.network == "tailscale" {
+                    let shouldBreakDERP = self.tailnet.shouldBreakDERPForBackgroundWake()
                     let armedFreshBreakDERP = await self.tailnet.ensureForegroundReady(
                         peer: self.connection?.baseURL.host,
-                        breakDERP: isColdBackgroundWake && self.activeContextDeliveryBreakDERP
+                        breakDERP: isColdBackgroundWake && shouldBreakDERP
                     )
-                    if isColdBackgroundWake && self.activeContextDeliveryBreakDERP && armedFreshBreakDERP {
+                    if isColdBackgroundWake && shouldBreakDERP && armedFreshBreakDERP {
                         self.store?.noteTransportRecovery()
                     }
-                    self.activeContextDeliveryBreakDERP = false
                 } else if self.connection?.network == "relay" {
                     if isColdBackgroundWake && self.needsRelayForegroundReset {
                         self.needsRelayForegroundReset = false
@@ -240,23 +235,12 @@ final class PhoneRemoteAgent {
                 await self.piggybackSituationalContextAfterDelivery()
             }, prepare: { [weak self] in
                 guard let self else { return }
-                if self.connection?.network == "tailscale" {
-                    let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive
-                    let shouldBreakDERP = isColdBackgroundWake && self.tailnet.shouldBreakDERPForBackgroundWake()
-                    self.activeContextDeliveryBreakDERP = shouldBreakDERP
-                    if shouldBreakDERP {
-                        self.tailnet.prepareForLongForegroundWake(peer: self.connection?.baseURL.host)
-                    } else {
-                        self.tailnet.prepareForForeground(peer: self.connection?.baseURL.host)
-                    }
-                } else {
-                    self.activeContextDeliveryBreakDERP = false
+                // Tailscale wake is owned solely by `deliver()` (`ensureForegroundReady`) so consecutive
+                // background wakes never double-wake (`prepareForForeground` + `breakDERP`).
+                if self.connection?.network != "tailscale" {
                     self.network?.resume()
                 }
-            }, suspend: { [weak self] in
-                self?.activeContextDeliveryBreakDERP = false
-                self?.suspendTransportIfIdle()
-            },
+            }, suspend: { [weak self] in self?.suspendTransportIfIdle() },
             cancel: { [weak self] in
                 guard let self else { return }
                 self.onAudioRelayCancel?()

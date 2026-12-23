@@ -1419,9 +1419,9 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
             archive: archive, deviceID: deviceID,
             speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe }
         )
-        // Deadline 6.0s from now => hardUploadDeadline = +4.0s, uploadCutoff = +2.0s.
-        // After 1st chunk (~1.3s), t < uploadCutoff so loop inspects chunk 2, where remaining (~2.7s)
-        // is below estimatedNeeded (~3.1s = 1.3*1.25 + 1.5), exercising canFitNextBackgroundUpload cleanly.
+        // Deadline 6.0s from now => uploadDeadline = +4.0s.
+        // After 1st chunk (~1.3s), remaining (~2.7s) >= 2.5s so loop inspects chunk 2, where
+        // remaining (~2.7s) < estimatedNeeded (~3.1s = 1.3*1.25 + 1.5), stopping cleanly via canFitNextBackgroundUpload.
         try await uploader.deliverInBackgroundPass(deadline: ContinuousClock.now.advanced(by: .seconds(6)))
         XCTAssertEqual(counter.value, 1, "Background pass must stop cleanly after 1st chunk once deadline leaves insufficient budget")
         let counts = try await archive.macAudioUploadCounts()

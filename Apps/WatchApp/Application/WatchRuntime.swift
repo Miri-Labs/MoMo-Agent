@@ -1084,7 +1084,6 @@ final class WatchRuntime {
         case .statusReceived(let snapshot, let origin):
             guard case .phone = snapshot.payload else { return }
             var unlockedAudioBlockRecovery = false
-            var unlockedReceiptDrain = false
             do {
                 if let receiver = try await store.boundReceiver() {
                     hasBoundReceiver = true
@@ -1097,23 +1096,16 @@ final class WatchRuntime {
                     guard case .phone(let payload) = phoneStatus?.payload else { return false }
                     return payload.audioBlockVersion == AudioBlock.version
                 }()
-                let hadPendingPhoneReceipts: Bool = {
-                    guard case .phone(let payload) = phoneStatus?.payload else { return false }
-                    return payload.pendingReceiptCount > 0
-                }()
                 try phoneStatuses.receive(snapshot)
                 phoneStatus = phoneStatuses.boundStatus
                 if origin != .restoredApplicationContext, phoneStatus != nil {
                     lastPhoneStatusReceivedUptime = ProcessInfo.processInfo.systemUptime
                 }
-                var currentPendingPhoneReceipts = 0
-                if case .phone(let currentPayload) = phoneStatus?.payload {
-                    currentPendingPhoneReceipts = currentPayload.pendingReceiptCount
-                    if currentPayload.localSync != lastObservedLocalSyncEndpoint {
-                        lastObservedLocalSyncEndpoint = currentPayload.localSync
-                        localSyncRetryAt = 0
-                        localSyncBackoff.reset()
-                    }
+                if case .phone(let currentPayload) = phoneStatus?.payload,
+                   currentPayload.localSync != lastObservedLocalSyncEndpoint {
+                    lastObservedLocalSyncEndpoint = currentPayload.localSync
+                    localSyncRetryAt = 0
+                    localSyncBackoff.reset()
                 }
                 let hasAudioBlockSupport: Bool = {
                     guard case .phone(let payload) = phoneStatus?.payload else { return false }
@@ -1129,18 +1121,12 @@ final class WatchRuntime {
                         try await submitAudioBlockCopy()
                     }
                 }
-                unlockedReceiptDrain = !hadPendingPhoneReceipts && currentPendingPhoneReceipts > 0
-                    && !connectivityGrant && pendingReceiver == nil
-                    && transport.isReachable && pendingChunkCount > 0 && localBulkSyncTask == nil
-                if unlockedReceiptDrain {
-                    reconciliationRequested = true
-                }
             } catch {
                 transportSyncFailure = String(localized: "无法核对手机状态：\(error.localizedDescription)")
                 refreshSyncFailure()
                 return
             }
-            if !unlockedAudioBlockRecovery && !unlockedReceiptDrain {
+            if !unlockedAudioBlockRecovery {
                 return // Replaceable observations never trigger a response or another reconciliation pass.
             }
         }
@@ -2082,10 +2068,9 @@ final class WatchRuntime {
         }()
         let timing = WatchTransportPolicy.reconciliationTiming(
             interactive: interactive,
-            phonePendingReceiptCount: phonePendingReceiptCount,
             baseGraceInterval: Self.reconciliationGraceInterval
         )
-        let allPendingInFlightOnBLE = !interactive && phonePendingReceiptCount == 0 && transport.outstandingFileCount >= pendingChunkCount
+        let allPendingInFlightOnBLE = !interactive && transport.outstandingFileCount >= pendingChunkCount
         if hasAdmittedAudio, !allPendingInFlightOnBLE,
            timing.isDue(now: nowUptime, lastRoundAt: lastReconciliationRoundAt,
                         oldestSubmissionAt: pendingAudioSubmissionTimes.values.min()) {
@@ -3053,14 +3038,10 @@ enum WatchTransportPolicy {
 
     static func reconciliationTiming(
         interactive: Bool,
-        phonePendingReceiptCount: Int = 0,
         baseGraceInterval: TimeInterval = 90
     ) -> ReconciliationTiming {
         if interactive {
             return ReconciliationTiming(roundInterval: 90, graceInterval: baseGraceInterval)
-        }
-        if phonePendingReceiptCount > 0 {
-            return ReconciliationTiming(roundInterval: 60, graceInterval: min(baseGraceInterval, 30))
         }
         return ReconciliationTiming(roundInterval: 300, graceInterval: max(baseGraceInterval, 300))
     }
@@ -3070,7 +3051,9 @@ enum WatchTransportPolicy {
         phonePendingReceiptCount: Int = 0,
         isReachable: Bool = false
     ) -> Bool {
-        interactive || (isReachable && phonePendingReceiptCount > 0)
+        // Above the <5 deferred receiptApplied batching threshold, allow one interactive reconcileRequest
+        // when reachable so blocked outbound transferUserInfo (e.g. staged companion update) drains via replyHandler.
+        interactive || (isReachable && phonePendingReceiptCount >= 6)
     }
 
     /// Once a receipt-applied batch has matured (5+ items or 300s old, or interactive/stopped/charging),

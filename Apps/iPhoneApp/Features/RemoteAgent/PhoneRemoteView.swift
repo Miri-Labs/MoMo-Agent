@@ -741,9 +741,8 @@ private struct RemoteWatchBadgeHost: View {
 
     var body: some View {
         let observation = currentWatchStatus
-        let peerState = library?.watchPeerState ?? .available
         TimelineView(.periodic(from: .now, by: active ? 5 : 3600)) { clock in
-            let status = WatchStatusPresentation(observation: observation, now: clock.date, peerState: peerState)
+            let status = WatchStatusPresentation(observation: observation, now: clock.date)
             Button { showingStatus.toggle() } label: {
                 HStack(spacing: 2) {
                     Image(systemName: "applewatch").font(.system(size: 11, weight: .medium))
@@ -756,7 +755,7 @@ private struct RemoteWatchBadgeHost: View {
                 .accessibilityLabel(status.title).accessibilityValue(status.indicator.title)
                 .accessibilityHint("查看录音与同步状态").accessibilityIdentifier("assistant.watchStatus")
                 .popover(isPresented: $showingStatus, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
-                    WatchStatusPopover(observation: observation, peerState: peerState, requestWatchStatus: requestWatchStatus) { showingStatus = false; openLibrary() }
+                    WatchStatusPopover(observation: observation, requestWatchStatus: requestWatchStatus) { showingStatus = false; openLibrary() }
                         .presentationCompactAdaptation(.popover)
                 }
         }.offset(x: 8, y: 8)

@@ -392,20 +392,12 @@ final class AudioUploadCoordinator {
     /// transient/auth failures so `PhoneContextDelivery` reports `success = false` and keeps
     /// `BGProcessingTask` scheduled.
     func deliverInBackgroundPass(deadline: ContinuousClock.Instant? = nil) async throws {
-        let passStartedAt = ContinuousClock.now
-        let passDeadline = deadline ?? passStartedAt.advanced(by: .seconds(25))
-        let hardUploadDeadline = passDeadline.advanced(by: .seconds(-2))
-        let uploadCutoff = min(
-            passStartedAt.advanced(by: .seconds(18)),
-            passDeadline.advanced(by: .seconds(-4))
-        )
+        let passDeadline = deadline ?? ContinuousClock.now.advanced(by: .seconds(25))
+        let uploadDeadline = passDeadline.advanced(by: .seconds(-2))
         if slowLinkBreatherRequired {
             // On slow DERP links, serialize audio upload before transcript pull so a 25s
             // OS background grant is never saturated by concurrent uploads + source fetches.
-            let failure = try await runBackgroundUploadPass(
-                uploadCutoff: uploadCutoff,
-                hardDeadline: hardUploadDeadline
-            )
+            let failure = try await runBackgroundUploadPass(deadline: uploadDeadline)
             try Task.checkCancellation()
             let skipSync = failure.map {
                 let kind = Self.classifyUploadError($0)
@@ -423,16 +415,13 @@ final class AudioUploadCoordinator {
             if let failure { throw failure }
             return
         }
-        let syncBudget = max(3.0, min(22.0, Self.secondsRemaining(until: passDeadline.advanced(by: .seconds(-2)))))
+        let syncBudget = max(3.0, min(22.0, Self.secondsRemaining(until: uploadDeadline)))
         async let transcriptSync: Void = syncRemoteTranscriptsFromMac(
             maxWait: .seconds(syncBudget), cancelOnTimeout: true, quickBackground: true
         )
         let failure: Error?
         do {
-            failure = try await runBackgroundUploadPass(
-                uploadCutoff: uploadCutoff,
-                hardDeadline: hardUploadDeadline
-            )
+            failure = try await runBackgroundUploadPass(deadline: uploadDeadline)
         } catch {
             await transcriptSync
             throw error
@@ -473,10 +462,7 @@ final class AudioUploadCoordinator {
         return remainingSeconds >= estimatedNeeded
     }
 
-    private func runBackgroundUploadPass(
-        uploadCutoff: ContinuousClock.Instant,
-        hardDeadline: ContinuousClock.Instant
-    ) async throws -> Error? {
+    private func runBackgroundUploadPass(deadline: ContinuousClock.Instant) async throws -> Error? {
         // Prevent any active foreground pass's defer from spawning an extra foreground grant behind our back.
         retryScheduled = false
         while let existing = uploadTask {
@@ -503,13 +489,12 @@ final class AudioUploadCoordinator {
                     ownsBackgroundGrant: false,
                     requestTimeout: 20,
                     syncAfterUpload: false,
-                    backgroundUploadCutoff: uploadCutoff,
-                    backgroundHardDeadline: hardDeadline
+                    backgroundDeadline: deadline
                 ) {
                     lastFailure = err
                     break
                 }
-            } while self.retryScheduled && !Task.isCancelled && ContinuousClock.now < uploadCutoff
+            } while self.retryScheduled && !Task.isCancelled && ContinuousClock.now < deadline
             return lastFailure
         }
         uploadTask = task
@@ -572,8 +557,7 @@ final class AudioUploadCoordinator {
         ownsBackgroundGrant: Bool,
         requestTimeout: TimeInterval,
         syncAfterUpload: Bool,
-        backgroundUploadCutoff: ContinuousClock.Instant? = nil,
-        backgroundHardDeadline: ContinuousClock.Instant? = nil
+        backgroundDeadline: ContinuousClock.Instant? = nil
     ) async -> Error? {
         await refreshCounts()
         guard uploadTaskToken == token, !Task.isCancelled else { return nil }
@@ -659,9 +643,8 @@ final class AudioUploadCoordinator {
         let effectiveTimeout: TimeInterval = ownsBackgroundGrant ? max(requestTimeout, 60) : requestTimeout
 
         while !Task.isCancelled {
-            if let cutoff = backgroundUploadCutoff, uploadedAny, ContinuousClock.now >= cutoff {
-                // Leave the remaining seconds of the 25s OS background grant for transcript pull
-                // instead of starting another 200 KB upload that will be cancelled mid-flight.
+            if let deadline = backgroundDeadline, uploadedAny, Self.secondsRemaining(until: deadline) < 2.5 {
+                // Stop before disk read/transcode once remaining grant cannot fit even a fast chunk.
                 break
             }
             let effectiveMaxChunks = allowMultiChunkBatches ? adaptiveMaxChunksPerBatch : 1
@@ -955,8 +938,8 @@ final class AudioUploadCoordinator {
                     for (idx, item) in fallbackSingles.enumerated() {
                         if Task.isCancelled { break }
                         var chunkTimeout = effectiveTimeout
-                        if let hardDeadline = backgroundHardDeadline {
-                            let remaining = Self.secondsRemaining(until: hardDeadline)
+                        if let deadline = backgroundDeadline {
+                            let remaining = Self.secondsRemaining(until: deadline)
                             if !Self.canFitNextBackgroundUpload(
                                 chunkBytes: item.payload.data.count,
                                 measuredBytesPerSec: lastUploadBytesPerSec,
@@ -967,7 +950,7 @@ final class AudioUploadCoordinator {
                                 hitBackgroundDeadline = true
                                 break
                             }
-                            chunkTimeout = min(effectiveTimeout, max(5.0, remaining))
+                            chunkTimeout = min(effectiveTimeout, max(3.0, remaining + 1.0))
                         }
                         let singleStart = Date()
                         do {

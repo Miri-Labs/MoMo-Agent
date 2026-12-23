@@ -218,18 +218,13 @@ final class PhoneRuntime {
                 self.transport?.requestPeerStatus(viewing: true)
             }
         }
-        let applyPeerState: @MainActor (LinkPeerState) -> Void = { [weak self] state in
-            guard let self else { return }
-            self.library.updateWatchPeerState(state)
-            let label: String = switch state {
+        remoteAgent.watchPeerStateLabel = { [weak receiver] in
+            switch receiver?.peerState ?? .notPaired {
             case .available: "available"
             case .notPaired: "not_paired"
             case .companionNotInstalled: "companion_not_installed"
             }
-            self.remoteAgent.updateWatchPeerStateLabel(label)
         }
-        applyPeerState(receiver.peerState)
-        receiver.onPeerStateChanged = applyPeerState
         library.timeline.preparePlayback = { [weak self] windows in
             guard let self else { return }
             let targets = windows.filter { !$0.sources.isEmpty }.map { AudioPlaybackTarget.window($0.id, $0.sources) }
