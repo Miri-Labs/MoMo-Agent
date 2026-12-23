@@ -196,6 +196,21 @@ final class ArchiveDatabase: @unchecked Sendable {
                     spans BLOB NOT NULL, PRIMARY KEY(source_id, offset))
                 """)
             try execute("CREATE TABLE IF NOT EXISTS mac_synced_source_revisions(source_id TEXT PRIMARY KEY,revision TEXT NOT NULL,updated_at REAL NOT NULL)")
+            let syncedRevColumns = try tableColumns("mac_synced_source_revisions")
+            if !syncedRevColumns.contains("generation") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN generation INTEGER")
+            }
+            if !syncedRevColumns.contains("sync_seq") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN sync_seq INTEGER")
+            }
+            if !syncedRevColumns.contains("bootstrap_active") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN bootstrap_active INTEGER NOT NULL DEFAULT 0")
+            }
+            try execute("""
+                CREATE TABLE IF NOT EXISTS mac_delta_bootstrap_spans(
+                    source_id TEXT NOT NULL, span_id TEXT NOT NULL,
+                    PRIMARY KEY(source_id, span_id))
+                """)
             try execute("""
                 CREATE TABLE IF NOT EXISTS mac_event_windows(
                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

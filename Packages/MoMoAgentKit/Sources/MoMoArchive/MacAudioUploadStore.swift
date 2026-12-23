@@ -179,10 +179,11 @@ extension ArchiveStore {
         return hasOrphans
     }
 
-    public func pendingMacAudioUploads(limit: Int = 16, now: Date = Date()) throws -> [PendingMacAudioChunk] {
+    public func pendingMacAudioUploads(limit: Int = 16, now: Date = Date(), oldestFirst: Bool = false) throws -> [PendingMacAudioChunk] {
         guard (1...128).contains(limit) else { throw ArchiveError.invalidQuery }
         let version = try currentMacUploadVersion()
         let nowTimestamp = now.timeIntervalSince1970
+        let orderDir = oldestFirst ? "ASC" : "DESC"
         let rows: [SQLRow]
         if try !hasOrphanChunksWithoutJob(version: version) {
             rows = try database.rows("""
@@ -208,8 +209,8 @@ extension ArchiveStore {
                   )
                   AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
                 ORDER BY CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
-                         c.sealed_at DESC,
-                         c.storage_sequence DESC
+                         c.sealed_at \(orderDir),
+                         c.storage_sequence \(orderDir)
                 LIMIT ?
                 """, [.double(nowTimestamp), .double(nowTimestamp), .integer(Int64(limit))])
         } else {
@@ -227,8 +228,8 @@ extension ArchiveStore {
                   )
                   AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
                 ORDER BY CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
-                         c.sealed_at DESC,
-                         c.storage_sequence DESC
+                         c.sealed_at \(orderDir),
+                         c.storage_sequence \(orderDir)
                 LIMIT ?
                 """, [.double(nowTimestamp), .integer(Int64(limit))])
         }
@@ -342,7 +343,7 @@ extension ArchiveStore {
     }
 
     public func macSyncedSourceRevisions() throws -> [String: String] {
-        let rows = try database.rows("SELECT source_id, revision FROM mac_synced_source_revisions")
+        let rows = try database.rows("SELECT source_id, revision FROM mac_synced_source_revisions WHERE revision != ''")
         var result: [String: String] = [:]
         result.reserveCapacity(rows.count)
         for row in rows {
@@ -351,6 +352,48 @@ extension ArchiveStore {
             }
         }
         return result
+    }
+
+    public func macSyncedSourceCursor(sourceID: String) throws -> (generation: Int64, syncSeq: Int64)? {
+        guard let row = try database.rows(
+            "SELECT generation, sync_seq FROM mac_synced_source_revisions WHERE source_id = ? AND generation IS NOT NULL AND sync_seq IS NOT NULL",
+            [.text(sourceID)]
+        ).first,
+              let gen = row.integer(0),
+              let seq = row.integer(1) else {
+            return nil
+        }
+        return (gen, seq)
+    }
+
+    public func setMacSyncedSourceCursor(sourceID: String, generation: Int64, syncSeq: Int64, completedRevision: String?) throws {
+        try database.transaction {
+            try upsertMacSyncedSourceCursorInTransaction(
+                sourceID: sourceID, generation: generation, syncSeq: syncSeq,
+                completedRevision: completedRevision, bootstrapActive: false
+            )
+        }
+    }
+
+    private func upsertMacSyncedSourceCursorInTransaction(
+        sourceID: String, generation: Int64, syncSeq: Int64,
+        completedRevision: String?, bootstrapActive: Bool
+    ) throws {
+        let now = Date().timeIntervalSince1970
+        let rev = completedRevision ?? ""
+        try database.execute("""
+            INSERT INTO mac_synced_source_revisions(source_id, revision, updated_at, generation, sync_seq, bootstrap_active)
+            VALUES(?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET
+                revision = excluded.revision,
+                updated_at = excluded.updated_at,
+                generation = excluded.generation,
+                sync_seq = excluded.sync_seq,
+                bootstrap_active = excluded.bootstrap_active
+            """, [.text(sourceID), .text(rev), .double(now), .integer(generation), .integer(syncSeq), .integer(bootstrapActive ? 1 : 0)])
+        if completedRevision != nil {
+            try database.execute("DELETE FROM mac_transcript_download_pages WHERE source_id = ?", [.text(sourceID)])
+        }
     }
 
     /// Only complete, consecutive pages of one revision may seed a resumed download.
@@ -392,7 +435,9 @@ extension ArchiveStore {
 
     public func clearMacSyncedSourceRevisions() throws {
         try database.transaction {
-            try database.execute("DELETE FROM mac_synced_source_revisions")
+            // Preserve persisted (generation, sync_seq) delta cursors so force-refresh (e.g. after speaker edits)
+            // re-checks every source incrementally instead of re-downloading full 8-hour sessions from seq 0.
+            try database.execute("UPDATE mac_synced_source_revisions SET revision = ''")
             try database.execute("DELETE FROM mac_transcript_download_pages")
             try database.execute("DELETE FROM mac_synced_event_hashes")
         }
@@ -1413,54 +1458,38 @@ extension ArchiveStore {
         )
     }
 
-    /// Caches a Mac-authoritative transcript into the local iPhone SQLite archive via `storeDocument`
-    /// so Timeline, RecordingDetail, search, and "Discuss with MoMo" citations work seamlessly online & offline.
-    public func cacheMacRemoteTranscript(
-        sessionID: UUID,
-        spans: [MacRemoteTranscriptSpanInput],
-        macGeneration: Int64? = nil,
-        macVersion: Int64? = nil
-    ) throws {
-        guard !spans.isEmpty else { return }
-        guard let sessionRow = try database.rows(
-            "SELECT generation, transcript_version, deleted FROM sessions WHERE id = ?",
-            [.text(sessionID.uuidString)]
-        ).first else { return }
-        guard (sessionRow.integer(2) ?? 0) == 0 else { return }
-        let currentGeneration = try sessionRow.requireInt(0)
-        let currentVersion = try sessionRow.requireInt(1)
+    private struct SessionChunkAnchor {
+        let chunkID: UUID
+        let epochID: UUID
+        let chunkStartDate: Date
+        let timebaseHz: Double
+        let frames: FrameRange
+    }
 
-        // Load chunks ordered by their real wall-clock start (`wallClockAnchor + frames.start / timebaseHz`)
+    private func loadSessionChunkAnchors(sessionID: UUID) throws -> [SessionChunkAnchor] {
+        // Read pre-indexed numeric columns via chunks_session without SQL TEMP B-TREE or manifest JSON decoding.
         let chunkRows = try database.rows("""
-            SELECT id, epoch_id, manifest FROM chunks
+            SELECT id, epoch_id, wall_clock_anchor, start_frame, end_frame, timebase_hz
+            FROM chunks
             WHERE session_id = ?
-            ORDER BY (wall_clock_anchor + CAST(start_frame AS REAL) / MAX(1.0, timebase_hz)) ASC, storage_sequence ASC
             """, [.text(sessionID.uuidString)])
-        struct ChunkAnchor {
-            let chunkID: UUID
-            let epochID: UUID
-            let chunkStartDate: Date
-            let chunkEndDate: Date
-            let timebaseHz: Double
-            let frames: FrameRange
-        }
-        var anchors: [ChunkAnchor] = []
+        var anchors: [SessionChunkAnchor] = []
         anchors.reserveCapacity(chunkRows.count)
         var isMonotonic = true
         for r in chunkRows {
             guard let cid = try? r.requireUUID(0),
                   let eid = try? r.requireUUID(1),
-                  let mdata = try? r.requireData(2),
-                  let m = try? WireJSON.decode(ChunkManifest.self, from: mdata) else { continue }
-            let hz = m.timebaseHz > 0 ? m.timebaseHz : Double(max(16_000, m.sampleRate))
-            let start = m.wallClockAnchor.addingTimeInterval(Double(m.frames.start) / hz)
-            let end = start.addingTimeInterval(Double(m.frames.count) / hz)
-            if let prev = anchors.last, start < prev.chunkStartDate {
+                  let anchorSec = r.double(2),
+                  let startFrame = r.integer(3),
+                  let endFrame = r.integer(4),
+                  let rawHz = r.double(5), rawHz > 0, endFrame > startFrame,
+                  let range = try? FrameRange(start: startFrame, count: endFrame - startFrame) else { continue }
+            let startDate = Date(timeIntervalSince1970: anchorSec + Double(startFrame) / rawHz)
+            if let prev = anchors.last, startDate < prev.chunkStartDate {
                 isMonotonic = false
             }
-            anchors.append(ChunkAnchor(chunkID: cid, epochID: eid, chunkStartDate: start, chunkEndDate: end, timebaseHz: hz, frames: m.frames))
+            anchors.append(SessionChunkAnchor(chunkID: cid, epochID: eid, chunkStartDate: startDate, timebaseHz: rawHz, frames: range))
         }
-        guard !anchors.isEmpty else { return }
         if !isMonotonic {
             anchors = anchors.enumerated().sorted { lhs, rhs in
                 lhs.element.chunkStartDate == rhs.element.chunkStartDate
@@ -1468,13 +1497,14 @@ extension ArchiveStore {
                     : lhs.element.chunkStartDate < rhs.element.chunkStartDate
             }.map(\.element)
         }
-        let firstAnchor = anchors[0]
+        return anchors
+    }
 
-        var transcriptSpans: [TranscriptSpan] = []
-        transcriptSpans.reserveCapacity(spans.count)
-        var lastSpeaker: String?
+    private func mapMacRemoteSpans(_ spans: [MacRemoteTranscriptSpanInput], anchors: [SessionChunkAnchor]) throws -> [TranscriptSpan] {
+        guard let firstAnchor = anchors.first, !spans.isEmpty else { return [] }
+        var out: [TranscriptSpan] = []
+        out.reserveCapacity(spans.count)
         for sp in spans {
-            // Binary search for the last anchor whose `chunkStartDate <= sp.recordedAt` (O(log C)).
             var lo = 0
             var hi = anchors.count
             while lo < hi {
@@ -1495,9 +1525,7 @@ extension ArchiveStore {
             let remaining = max(1, anchor.frames.end - startFrame)
             let countFrames = min(remaining, max(1600, Int64((durSec * hz).rounded())))
             let range = try FrameRange(start: startFrame, count: max(1, countFrames))
-            let isNewTurn = sp.speaker != nil && sp.speaker != lastSpeaker
-            lastSpeaker = sp.speaker
-            transcriptSpans.append(TranscriptSpan(
+            out.append(TranscriptSpan(
                 id: sp.id,
                 chunkID: anchor.chunkID,
                 frames: range,
@@ -1505,53 +1533,305 @@ extension ArchiveStore {
                 speaker: sp.speaker,
                 sourceRanges: [TranscriptAudioRange(chunkID: anchor.chunkID, frames: range)],
                 attribution: nil,
-                startsNewSpeakerTurn: isNewTurn
+                startsNewSpeakerTurn: false
             ))
         }
+        return out
+    }
 
-        // Preserve Mac's exact (generation, version) when higher so "Discuss with MoMo" recording references match Mac 1:1.
+    private static func recomputeSpeakerTurns(_ spans: [TranscriptSpan]) -> [TranscriptSpan] {
+        var lastSpeaker: String?
+        return spans.map { sp in
+            let isNewTurn = sp.speaker != nil && sp.speaker != lastSpeaker
+            lastSpeaker = sp.speaker
+            if sp.startsNewSpeakerTurn == isNewTurn { return sp }
+            return TranscriptSpan(
+                id: sp.id,
+                chunkID: sp.chunkID,
+                frames: sp.frames,
+                text: sp.text,
+                speaker: sp.speaker,
+                sourceRanges: sp.sourceRanges,
+                attribution: sp.attribution,
+                startsNewSpeakerTurn: isNewTurn
+            )
+        }
+    }
+
+    private func commitMacRemoteTranscriptInTransaction(
+        sessionID: UUID,
+        currentGeneration: Int64,
+        currentVersion: Int64,
+        projectionVersion: Int64,
+        hasDocumentDirectory: Bool,
+        targetGeneration: Int64,
+        targetVersion: Int64,
+        spans: [TranscriptSpan],
+        previous: TranscriptDocument?,
+        coveredChunkIDs: Set<UUID>,
+        searchDelta: (upserted: [TranscriptSpan], deletedIDs: Set<UUID>)?
+    ) throws -> (doc: TranscriptDocument, encodedBytes: Int, compactedPrefix: (fullSpanCount: Int, blockIDs: [Int64])?) {
+        let doc = TranscriptDocument(
+            sessionID: sessionID,
+            version: targetVersion,
+            generation: targetGeneration,
+            spans: spans,
+            updatedAt: Date()
+        )
+        let generationChanged = targetGeneration != currentGeneration
+        let cachedPrefix: (fullSpanCount: Int, blockIDs: [Int64])?
+        if let previous, !generationChanged, previous.version < targetVersion,
+           let entry = transcriptBlockPrefixCache[sessionID],
+           entry.version == previous.version, entry.generation == previous.generation {
+            cachedPrefix = (entry.fullSpanCount, entry.blockIDs)
+        } else {
+            cachedPrefix = nil
+        }
+
+        if generationChanged {
+            try database.execute(
+                "UPDATE sessions SET generation = ? WHERE id = ?",
+                [.integer(targetGeneration), .text(sessionID.uuidString)]
+            )
+        }
+        try database.execute(
+            "DELETE FROM transcript_versions WHERE session_id = ? AND version >= ?",
+            [.text(sessionID.uuidString), .integer(targetVersion)]
+        )
+        // Same-version multi-page replacement or generation-reset version drop can leave
+        // projection_version >= targetVersion; mark pending so projection re-writes disk cleanly
+        // instead of stalling or falsely setting projection_blocked = 1.
+        if hasDocumentDirectory && projectionVersion >= targetVersion && (generationChanged || targetVersion <= currentVersion) {
+            try database.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES(?, '1')",
+                [.text("recording_projection_pending/" + sessionID.uuidString)]
+            )
+        }
+        let result = try storeDocument(
+            doc,
+            invalidatesExistingSources: generationChanged,
+            knownPrevious: generationChanged ? .some(nil) : .some(previous),
+            trustedPreviousBlockPrefix: cachedPrefix,
+            searchDelta: searchDelta
+        )
+        // Only mark uploaded chunks actually covered by newly received transcript spans as complete.
+        for chunkID in coveredChunkIDs {
+            try database.execute("""
+                UPDATE transcription_jobs
+                SET state = 'complete', error_code = NULL
+                WHERE chunk_id = ? AND state != 'complete'
+                  AND chunk_id IN (SELECT chunk_id FROM mac_audio_uploads WHERE upload_state = 'uploaded')
+                """, [.text(chunkID.uuidString)])
+        }
+        return (doc, result.encodedBytes, result.compactedPrefix)
+    }
+
+    /// Incrementally applies a Mac `/v1/source/delta` page onto the cached local transcript
+    /// without decoding ChunkManifest BLOBs or rebuilding unchanged transcript_search rows.
+    /// When `deltaSource` is supplied, updates `mac_synced_source_revisions` and multi-page
+    /// bootstrap reconciliation state atomically in the same SQLite transaction.
+    @discardableResult
+    public func applyMacRemoteTranscriptDelta(
+        sessionID: UUID,
+        upsertedSpans: [MacRemoteTranscriptSpanInput],
+        deletedSpanIDs: Set<UUID>,
+        resetExisting: Bool,
+        retainOnlySpanIDs: Set<UUID>? = nil,
+        macGeneration: Int64? = nil,
+        macVersion: Int64? = nil,
+        deltaSource: (sourceID: String, afterSeq: Int64, nextSeq: Int64, hasMore: Bool, completedRevision: String?)? = nil
+    ) throws -> Bool {
+        guard resetExisting || !upsertedSpans.isEmpty || !deletedSpanIDs.isEmpty || retainOnlySpanIDs != nil || deltaSource != nil || macVersion != nil else {
+            return true
+        }
+        guard let sessionRow = try database.rows(
+            "SELECT generation, transcript_version, deleted, projection_version, document_directory FROM sessions WHERE id = ?",
+            [.text(sessionID.uuidString)]
+        ).first else { return false }
+        guard (sessionRow.integer(2) ?? 0) == 0 else { return false }
+        let currentGeneration = try sessionRow.requireInt(0)
+        let currentVersion = try sessionRow.requireInt(1)
+        let projectionVersion = sessionRow.integer(3) ?? 0
+        let hasDocumentDirectory = sessionRow.string(4) != nil
+        let previous = try currentTranscriptOrNil(sessionID: sessionID)
+
+        let anchors = try loadSessionChunkAnchors(sessionID: sessionID)
+        guard !anchors.isEmpty else { return false }
+        let mappedUpserts = try mapMacRemoteSpans(upsertedSpans, anchors: anchors)
+
+        // Preserve Mac's exact (generation, version) when >= current so citations match Mac 1:1.
         let targetGeneration = max(currentGeneration, macGeneration ?? currentGeneration)
         let targetVersion: Int64
         if targetGeneration > currentGeneration, let mv = macVersion, mv > 0 {
             targetVersion = mv
-        } else if let mv = macVersion, mv > currentVersion {
+        } else if let mv = macVersion, mv >= currentVersion, mv > 0 {
             targetVersion = mv
         } else {
             targetVersion = currentVersion + 1
         }
 
-        let doc = TranscriptDocument(
-            sessionID: sessionID,
-            version: targetVersion,
-            generation: targetGeneration,
-            spans: transcriptSpans,
-            updatedAt: Date()
-        )
+        let committed = try database.transaction { () -> (doc: TranscriptDocument, encodedBytes: Int, compactedPrefix: (fullSpanCount: Int, blockIDs: [Int64])?)? in
+            var effectiveRetainOnly = retainOnlySpanIDs
+            var nextBootstrapActive = false
 
-        try database.transaction {
-            if targetGeneration != currentGeneration {
-                try database.execute(
-                    "UPDATE sessions SET generation = ? WHERE id = ?",
-                    [.integer(targetGeneration), .text(sessionID.uuidString)]
+            if let ds = deltaSource {
+                if resetExisting {
+                    try database.execute("DELETE FROM mac_delta_bootstrap_spans WHERE source_id = ?", [.text(ds.sourceID)])
+                    nextBootstrapActive = false
+                } else if ds.afterSeq == 0 {
+                    try database.execute("DELETE FROM mac_delta_bootstrap_spans WHERE source_id = ?", [.text(ds.sourceID)])
+                    if ds.hasMore && previous != nil {
+                        nextBootstrapActive = true
+                    } else if !ds.hasMore && !mappedUpserts.isEmpty && effectiveRetainOnly == nil {
+                        // Single-page bootstrap onto existing local transcript: prune pre-upgrade zombies atomically with zero staging writes.
+                        effectiveRetainOnly = Set(mappedUpserts.map(\.id))
+                    }
+                } else {
+                    let wasActive = (try database.rows(
+                        "SELECT bootstrap_active FROM mac_synced_source_revisions WHERE source_id = ?",
+                        [.text(ds.sourceID)]
+                    ).first?.integer(0) ?? 0) != 0
+                    nextBootstrapActive = wasActive
+                }
+
+                if nextBootstrapActive {
+                    for sp in mappedUpserts {
+                        try database.execute(
+                            "INSERT OR IGNORE INTO mac_delta_bootstrap_spans(source_id, span_id) VALUES(?, ?)",
+                            [.text(ds.sourceID), .text(sp.id.uuidString)]
+                        )
+                    }
+                    for del in deletedSpanIDs {
+                        try database.execute(
+                            "DELETE FROM mac_delta_bootstrap_spans WHERE source_id = ? AND span_id = ?",
+                            [.text(ds.sourceID), .text(del.uuidString)]
+                        )
+                    }
+                    if !ds.hasMore {
+                        let staged = Set(
+                            try database.rows(
+                                "SELECT span_id FROM mac_delta_bootstrap_spans WHERE source_id = ?",
+                                [.text(ds.sourceID)]
+                            ).compactMap { try? $0.requireUUID(0) }
+                        )
+                        try database.execute("DELETE FROM mac_delta_bootstrap_spans WHERE source_id = ?", [.text(ds.sourceID)])
+                        nextBootstrapActive = false
+                        if !staged.isEmpty && effectiveRetainOnly == nil {
+                            effectiveRetainOnly = staged
+                        }
+                    }
+                }
+            }
+
+            let merged: [TranscriptSpan]
+            var effectiveDeletedIDs = deletedSpanIDs
+            var shouldCommitDoc = true
+            if resetExisting || previous == nil {
+                if !resetExisting && mappedUpserts.isEmpty {
+                    shouldCommitDoc = false
+                    merged = []
+                } else {
+                    merged = Self.recomputeSpeakerTurns(try orderedSpans(mappedUpserts, sessionID: sessionID))
+                }
+            } else {
+                // Replace existing span IDs in-place when their (chunkID, startFrame) did not move
+                // so clamped/tied timestamps preserve relative dialogue order across speaker relabels.
+                var upsertsByID = Dictionary(uniqueKeysWithValues: mappedUpserts.map { ($0.id, $0) })
+                var combined: [TranscriptSpan] = []
+                combined.reserveCapacity((previous?.spans.count ?? 0) + mappedUpserts.count)
+                var relocated: [TranscriptSpan] = []
+                if let prevSpans = previous?.spans {
+                    for sp in prevSpans {
+                        if deletedSpanIDs.contains(sp.id) { continue }
+                        if let keep = effectiveRetainOnly, !keep.contains(sp.id) {
+                            effectiveDeletedIDs.insert(sp.id)
+                            continue
+                        }
+                        if let replacement = upsertsByID.removeValue(forKey: sp.id) {
+                            if replacement.chunkID == sp.chunkID && replacement.frames.start == sp.frames.start {
+                                combined.append(replacement)
+                            } else {
+                                relocated.append(replacement)
+                            }
+                        } else {
+                            combined.append(sp)
+                        }
+                    }
+                }
+                let versionBumpOnly = mappedUpserts.isEmpty && effectiveDeletedIDs.isEmpty
+                    && targetGeneration == currentGeneration && targetVersion > currentVersion
+                if mappedUpserts.isEmpty && effectiveDeletedIDs.isEmpty && !versionBumpOnly {
+                    shouldCommitDoc = false
+                    merged = []
+                } else {
+                    if !relocated.isEmpty || !upsertsByID.isEmpty {
+                        combined.append(contentsOf: relocated)
+                        for sp in mappedUpserts where upsertsByID[sp.id] != nil {
+                            combined.append(sp)
+                        }
+                    }
+                    merged = versionBumpOnly
+                        ? (previous?.spans ?? [])
+                        : Self.recomputeSpeakerTurns(try orderedSpans(combined, sessionID: sessionID))
+                }
+            }
+
+            var commitOut: (doc: TranscriptDocument, encodedBytes: Int, compactedPrefix: (fullSpanCount: Int, blockIDs: [Int64])?)?
+            if shouldCommitDoc {
+                let effectiveSearchDelta: (upserted: [TranscriptSpan], deletedIDs: Set<UUID>)? =
+                    (resetExisting || previous == nil) ? nil : (upserted: mappedUpserts, deletedIDs: effectiveDeletedIDs)
+                commitOut = try commitMacRemoteTranscriptInTransaction(
+                    sessionID: sessionID,
+                    currentGeneration: currentGeneration,
+                    currentVersion: currentVersion,
+                    projectionVersion: projectionVersion,
+                    hasDocumentDirectory: hasDocumentDirectory,
+                    targetGeneration: targetGeneration,
+                    targetVersion: targetVersion,
+                    spans: merged,
+                    previous: previous,
+                    coveredChunkIDs: Set(mappedUpserts.map(\.chunkID)),
+                    searchDelta: effectiveSearchDelta
                 )
             }
-            // Remove any conflicting version row if targetVersion already existed from an older generation
-            try database.execute(
-                "DELETE FROM transcript_versions WHERE session_id = ? AND version >= ?",
-                [.text(sessionID.uuidString), .integer(targetVersion)]
-            )
-            _ = try storeDocument(doc, invalidatesExistingSources: targetGeneration != currentGeneration)
-            // Only mark uploaded chunks actually covered by received transcript spans as complete;
-            // remaining uploaded/pending chunks stay unsettled until Mac batch-status confirms done/silent/failed.
-            let coveredChunkIDs = Set(transcriptSpans.map(\.chunkID))
-            for chunkID in coveredChunkIDs {
-                try database.execute("""
-                    UPDATE transcription_jobs
-                    SET state = 'complete', error_code = NULL
-                    WHERE chunk_id = ? AND state != 'complete'
-                      AND chunk_id IN (SELECT chunk_id FROM mac_audio_uploads WHERE upload_state = 'uploaded')
-                    """, [.text(chunkID.uuidString)])
+
+            if let ds = deltaSource {
+                try upsertMacSyncedSourceCursorInTransaction(
+                    sourceID: ds.sourceID,
+                    generation: macGeneration ?? targetGeneration,
+                    syncSeq: ds.nextSeq,
+                    completedRevision: ds.completedRevision,
+                    bootstrapActive: nextBootstrapActive
+                )
             }
+            return commitOut
         }
+        if let committed {
+            cacheCommittedWindowTranscript(
+                committed.doc,
+                encodedByteCount: committed.encodedBytes,
+                previousCompactedPrefix: committed.compactedPrefix
+            )
+        }
+        return true
+    }
+
+    /// Caches a Mac-authoritative transcript into the local iPhone SQLite archive via `storeDocument`
+    /// so Timeline, RecordingDetail, search, and "Discuss with MoMo" citations work seamlessly online & offline.
+    public func cacheMacRemoteTranscript(
+        sessionID: UUID,
+        spans: [MacRemoteTranscriptSpanInput],
+        macGeneration: Int64? = nil,
+        macVersion: Int64? = nil
+    ) throws {
+        guard !spans.isEmpty else { return }
+        _ = try applyMacRemoteTranscriptDelta(
+            sessionID: sessionID,
+            upsertedSpans: spans,
+            deletedSpanIDs: [],
+            resetExisting: true,
+            macGeneration: macGeneration,
+            macVersion: macVersion
+        )
     }
 }

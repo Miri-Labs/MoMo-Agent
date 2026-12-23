@@ -464,6 +464,9 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                 ]
                 return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
             }
+            if path.hasSuffix("/v1/source/delta") {
+                return (404, [:], Data())
+            }
             if path.hasSuffix("/v1/source") {
                 counter.inc()
                 let body: [String: Any] = [
@@ -615,6 +618,8 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                 let url = request.url!
                 var body: [String: Any]
                 switch url.lastPathComponent {
+                case "delta":
+                    return (404, [:], Data())
                 case "sources":
                     body = ["revision": 2, "items": [["id": source, "revision": revision, "text_sha256": "abc",
                             "total_characters": 6, "preview": "", "recorded_at": date.timeIntervalSince1970]]]
@@ -855,6 +860,9 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                     ],
                 ]
                 return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/source/delta") {
+                return (404, [:], Data())
             }
             if path.hasSuffix("/v1/source") {
                 let query = req.url?.query ?? ""
@@ -1316,6 +1324,9 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                 ]
                 return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
             }
+            if path.hasSuffix("/v1/source/delta") {
+                return (404, [:], Data())
+            }
             if path.hasSuffix("/v1/source") {
                 let comps = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
                 if let limitStr = comps?.queryItems?.first(where: { $0.name == "limit" })?.value,
@@ -1428,5 +1439,330 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(counts.uploaded, 1)
         XCTAssertEqual(counts.failed, 0, "Graceful deadline stop must never mark remaining chunks failed")
         XCTAssertEqual(counts.pending, 2)
+    }
+
+    /// First-principles incremental delta sync:
+    /// 1) Resumes from persisted `(generation, sync_seq)` across interrupted multi-page pulls even when
+    ///    Mac appends new spans & bumps `source_revision` between passes (eliminating 409/offset-0 livelock).
+    /// 2) Applies subsequent speaker relabels and span deletions in O(delta) without re-fetching old spans.
+    func testIncrementalDeltaSyncResumesAcrossInterruptionsAndRevisionBumps() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoDeltaSync-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID(), session = UUID()
+        let base = Date().addingTimeInterval(-120)
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        _ = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: 5, wallClock: base)
+        let sourceID = "\(archive.libraryInstanceID.uuidString.lowercased())/\(session.uuidString.lowercased())"
+        let s1 = UUID(), s2 = UUID(), s3 = UUID(), s4 = UUID()
+
+        final class DeltaState: @unchecked Sendable {
+            private let lock = NSLock()
+            var phase = 1
+            var requestedAfterSeqs: [Int] = []
+            func setPhase(_ p: Int) { lock.withLock { phase = p } }
+            func getPhase() -> Int { lock.withLock { phase } }
+            func recordAfterSeq(_ v: Int) { lock.withLock { requestedAfterSeqs.append(v) } }
+            var snapshotSeqs: [Int] { lock.withLock { requestedAfterSeqs } }
+        }
+        let state = DeltaState()
+
+        let client = try makeStubClient { request, _ in
+            let url = request.url!
+            let path = url.path
+            let phase = state.getPhase()
+            if path.hasSuffix("/v1/sources") {
+                let rev = phase == 1 ? "1:2:r1:0" : (phase == 2 ? "1:3:r2:0" : "1:4:r3:0")
+                let body: [String: Any] = [
+                    "revision": phase,
+                    "items": [[
+                        "id": sourceID, "revision": rev, "text_sha256": "abc",
+                        "total_characters": 40, "preview": "第一句", "recorded_at": base.timeIntervalSince1970,
+                    ]],
+                ]
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/source/delta") {
+                let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let afterSeq = Int(comps.first(where: { $0.name == "after_seq" })?.value ?? "0") ?? 0
+                state.recordAfterSeq(afterSeq)
+                if phase == 1 {
+                    if afterSeq == 0 {
+                        let body: [String: Any] = [
+                            "source_id": sourceID, "source_revision": "1:2:r1:0",
+                            "generation": 1, "version": 2, "after_seq": 0, "next_seq": 2,
+                            "has_more": true, "reset_required": false,
+                            "spans": [
+                                ["id": s1.uuidString.lowercased(), "text": "[我] 第一句", "speaker": "我", "is_owner": true, "recorded_at": base.timeIntervalSince1970 + 0.5],
+                                ["id": s2.uuidString.lowercased(), "text": "[我] 第二句", "speaker": "我", "is_owner": true, "recorded_at": base.timeIntervalSince1970 + 1.5],
+                            ],
+                            "deleted_span_ids": [],
+                        ]
+                        return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+                    }
+                    // Interrupt page 2 (simulating 8s DERP background budget exhaustion).
+                    return (503, [:], Data())
+                }
+                if phase == 2 {
+                    XCTAssertEqual(afterSeq, 2, "Pass 2 must resume at after_seq=2 even though Mac revision bumped to 1:3:r2:0!")
+                    let body: [String: Any] = [
+                        "source_id": sourceID, "source_revision": "1:3:r2:0",
+                        "generation": 1, "version": 3, "after_seq": 2, "next_seq": 4,
+                        "has_more": false, "reset_required": false,
+                        "spans": [
+                            ["id": s3.uuidString.lowercased(), "text": "[张三] 第三句", "speaker": "张三", "is_owner": false, "recorded_at": base.timeIntervalSince1970 + 2.5],
+                            ["id": s4.uuidString.lowercased(), "text": "[张三] 第四句", "speaker": "张三", "is_owner": false, "recorded_at": base.timeIntervalSince1970 + 3.5],
+                        ],
+                        "deleted_span_ids": [],
+                    ]
+                    return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+                }
+                XCTAssertEqual(afterSeq, 4, "Pass 3 must request only changes after seq 4")
+                let body: [String: Any] = [
+                    "source_id": sourceID, "source_revision": "1:4:r3:0",
+                    "generation": 1, "version": 4, "after_seq": 4, "next_seq": 6,
+                    "has_more": false, "reset_required": false,
+                    "spans": [
+                        ["id": s2.uuidString.lowercased(), "text": "[李四] 第二句已改名", "speaker": "李四", "is_owner": false, "recorded_at": base.timeIntervalSince1970 + 1.5],
+                    ],
+                    "deleted_span_ids": [s1.uuidString.lowercased()],
+                ]
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/source") {
+                XCTFail("Must never fall back to full /v1/source when /v1/source/delta is supported")
+                return (500, [:], Data())
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"statuses\":{}}".utf8))
+        }
+
+        // Pass 1: page 1 commits immediately and persists cursor (1, 2) even though page 2 fails 503.
+        var uiUpdates = 0
+        let coord1 = AudioUploadCoordinator(
+            archive: archive, deviceID: device,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe },
+            onTranscriptsUpdated: { uiUpdates += 1 }
+        )
+        await coord1.syncRemoteTranscriptsFromMac(quickBackground: true)
+        XCTAssertEqual(uiUpdates, 1, "Partial delta progress must surface immediately")
+        let snap1 = try await archive.transcriptSnapshot(sessionID: session)
+        XCTAssertEqual(snap1.document.spans.map(\.id), [s1, s2])
+        let cur1 = try await archive.macSyncedSourceCursor(sourceID: sourceID)
+        XCTAssertEqual(cur1?.syncSeq, 2)
+        let revs1 = try await archive.macSyncedSourceRevisions()
+        XCTAssertNil(revs1[sourceID])
+
+        // Pass 2 (fresh coordinator simulating next background/foreground wake after Mac revision bump).
+        state.setPhase(2)
+        let coord2 = AudioUploadCoordinator(
+            archive: archive, deviceID: device,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe },
+            onTranscriptsUpdated: { uiUpdates += 1 }
+        )
+        await coord2.syncRemoteTranscriptsFromMac(quickBackground: true)
+        let snap2 = try await archive.transcriptSnapshot(sessionID: session)
+        XCTAssertEqual(snap2.document.spans.map(\.id), [s1, s2, s3, s4])
+        let revs2 = try await archive.macSyncedSourceRevisions()
+        XCTAssertEqual(revs2[sourceID], "1:3:r2:0")
+
+        // Pass 3: incremental speaker relabel + span deletion.
+        state.setPhase(3)
+        await coord2.syncRemoteTranscriptsFromMac(quickBackground: true)
+        let snap3 = try await archive.transcriptSnapshot(sessionID: session)
+        XCTAssertEqual(snap3.document.spans.map(\.id), [s2, s3, s4])
+        XCTAssertEqual(snap3.document.spans.first?.speaker, "李四")
+        XCTAssertEqual(snap3.document.spans.first?.text, "第二句已改名")
+        XCTAssertEqual(state.snapshotSeqs, [0, 2, 2, 4])
+    }
+
+    /// Slow-link persistence & anti-starvation upload interleaving:
+    /// 1) `foreground()` preserves `slowLinkBreatherRequired` on slow DERP links while `retryNow()` clears it.
+    /// 2) Under serial slow-link uploads, every 2 newest chunks interleave 1 oldest backlog chunk so old holes never starve.
+    func testForegroundPreservesSlowLinkStateAndInterleavesOldestBacklog() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoFairQueue-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        let now = Date()
+
+        var stagedIDs: [UUID] = []
+        for i in 0..<6 {
+            let chunk = try await stagePCMChunk(
+                in: archive, root: root, sessionID: UUID(),
+                seconds: 1, wallClock: now.addingTimeInterval(Double(-3600 + i * 60))
+            )
+            stagedIDs.append(chunk.chunkID)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        final class OrderCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var uploadedOrder: [String] = []
+            func record(_ cid: String) { lock.withLock { uploadedOrder.append(cid) } }
+            var snapshot: [String] { lock.withLock { uploadedOrder } }
+        }
+        let cap = OrderCapture()
+        let client = try makeStubClient { req, body in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/v1/audio/chunks") {
+                // ~32 KB in 0.45s => ~71 KB/s (< 120 KB/s mediumThroughputBytesPerSec -> slow link!)
+                Thread.sleep(forTimeInterval: 0.45)
+                guard let meta = Self.decodeMeta(from: req),
+                      let cid = (meta["chunk_id"] as? String)?.lowercased() else { return (400, [:], Data()) }
+                cap.record(cid)
+                let receipt: [String: Any] = [
+                    "accepted": true, "deduplicated": false, "chunk_id": cid,
+                    "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                    "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: receipt))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"items\":[],\"next_cursor\":null}".utf8))
+        }
+
+        let uploader = AudioUploadCoordinator(
+            archive: archive, deviceID: device,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe }
+        )
+        await uploader.drainUploadQueue()
+
+        // Expected 2:1 interleaving on 6 chunks [0,1,2,3,4,5]: newest 5, newest 4, oldest 0, newest 3, newest 2, oldest 1.
+        let expected = [stagedIDs[5], stagedIDs[4], stagedIDs[0], stagedIDs[3], stagedIDs[2], stagedIDs[1]].map { $0.uuidString.lowercased() }
+        XCTAssertEqual(cap.snapshot, expected, "Slow-link uploads must interleave 2 newest : 1 oldest so backlog never starves")
+
+        // Verify slow-link state stays sticky across foreground(), and clears on explicit retryNow().
+        let diagBeforeFG = await uploader.relayDiagnosticsSummary()
+        XCTAssertEqual(diagBeforeFG["audio_slow_link"], "true")
+
+        uploader.foreground()
+        let diagAfterFG = await uploader.relayDiagnosticsSummary()
+        XCTAssertEqual(diagAfterFG["audio_slow_link"], "true", "foreground() must preserve slowLinkBreatherRequired when throughput was slow")
+        uploader.background()
+
+        uploader.retryNow()
+        let diagAfterRetry = await uploader.relayDiagnosticsSummary()
+        XCTAssertEqual(diagAfterRetry["audio_slow_link"], "false", "Explicit retryNow() must clear slowLinkBreatherRequired")
+    }
+
+    /// P0-3 & P1-3 regression:
+    /// 1) Legacy Python Relay / WebRTC peers reject `/v1/source/delta` with a `TransientTransportError`
+    ///    (`RelayError.unavailable`). Coordinator must tentatively probe `/v1/source` and latch fallback
+    ///    ONLY once `/v1/source` succeeds (without latching on genuine link outages where both fail).
+    /// 2) Anti-starvation `preferOldest` considers `pendingCount + failedCount > 1` so failed DERP backlog
+    ///    chunks still interleave when only 1 fresh pending chunk exists.
+    func testLegacyRelayFallbackLatchingAndFailedBacklogAntiStarvation() async throws {
+        final class LegacyRelayTransport: AgentTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var deltaCalls = 0
+            var sourceCalls = 0
+            var outage = true
+            let sourceID: String
+            let spanID: String
+            let recordedAt: Double
+            var requiresExclusiveRouting: Bool { true }
+
+            init(sourceID: String, spanID: String, recordedAt: Double) {
+                self.sourceID = sourceID; self.spanID = spanID; self.recordedAt = recordedAt
+            }
+            func setOutage(_ value: Bool) { lock.withLock { outage = value } }
+            func counts() -> (delta: Int, source: Int) { lock.withLock { (deltaCalls, sourceCalls) } }
+
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                let path = request.url?.path ?? ""
+                let isOutage = lock.withLock { outage }
+                if path.hasSuffix("/v1/sources") {
+                    let body: [String: Any] = [
+                        "revision": 1,
+                        "items": [["id": sourceID, "revision": "1:2:r1:0", "text_sha256": "r1", "total_characters": 4, "preview": "旧端", "recorded_at": recordedAt]],
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: body)
+                    return AgentByteStream(status: 200, contentType: "application/json", retryAfter: nil, chunks: AsyncThrowingStream { c in c.yield(data); c.finish() })
+                }
+                if path.hasSuffix("/v1/source/delta") {
+                    lock.withLock { deltaCalls += 1 }
+                    throw RelayError.unavailable
+                }
+                if path.hasSuffix("/v1/source") {
+                    lock.withLock { sourceCalls += 1 }
+                    if isOutage { throw RelayError.unavailable }
+                    let body: [String: Any] = [
+                        "source_id": sourceID, "source_revision": "1:2:r1:0", "text_sha256": "r1",
+                        "offset": 0, "end": 4, "total_characters": 4, "truncated": false, "text": "",
+                        "spans": [["id": spanID, "recorded_at": recordedAt, "end_at": recordedAt + 0.5, "text": "旧端回退", "speaker": "我", "is_owner": true, "timezone_offset": 28800]],
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: body)
+                    return AgentByteStream(status: 200, contentType: "application/json", retryAfter: nil, chunks: AsyncThrowingStream { c in c.yield(data); c.finish() })
+                }
+                let ok = Data("{\"statuses\":{}}".utf8)
+                return AgentByteStream(status: 200, contentType: "application/json", retryAfter: nil, chunks: AsyncThrowingStream { c in c.yield(ok); c.finish() })
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoRelayFallback-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID(), session = UUID()
+        let base = Date().addingTimeInterval(-120)
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        _ = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: 1, wallClock: base)
+        let sourceID = "\(archive.libraryInstanceID.uuidString.lowercased())/\(session.uuidString.lowercased())"
+        let spanID = UUID().uuidString.lowercased()
+        let transport = LegacyRelayTransport(sourceID: sourceID, spanID: spanID, recordedAt: base.timeIntervalSince1970)
+        let client = try AgentClient(baseURL: URL(string: "https://relay.example.com/context")!, credential: "tok", assistantID: UUID(), transport: transport)
+        let uploader = AudioUploadCoordinator(archive: archive, deviceID: device, speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe })
+
+        // Pass 1: genuine outage -> BOTH delta and legacy /v1/source fail, so delta must NOT be latched off.
+        await uploader.syncRemoteTranscriptsFromMac(quickBackground: true)
+        XCTAssertEqual(transport.counts().delta, 1)
+        XCTAssertEqual(transport.counts().source, 1)
+
+        // Pass 2: link healthy on legacy Relay Mac -> delta throws RelayError.unavailable, legacy /v1/source succeeds and latches fallback!
+        transport.setOutage(false)
+        await uploader.syncRemoteTranscriptsFromMac(quickBackground: true)
+        XCTAssertEqual(transport.counts().delta, 2)
+        XCTAssertEqual(transport.counts().source, 2)
+        let snap = try await archive.transcriptSnapshot(sessionID: session)
+        XCTAssertEqual(snap.document.spans.first?.text, "旧端回退")
+
+        // Pass 3 (force): delta is now latched off so it goes straight to /v1/source without hitting delta again.
+        await uploader.syncRemoteTranscriptsFromMac(force: true, quickBackground: true)
+        XCTAssertEqual(transport.counts().delta, 2, "Once legacy Relay fallback succeeds, coordinator must not re-probe delta and tear down room")
+        XCTAssertEqual(transport.counts().source, 3)
+
+        // P1-3: Verify failed backlog chunks (failedCount > 0, pendingCount == 1) still interleave oldest-first.
+        let failRoot = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoFailedBacklog-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: failRoot) }
+        let failArchive = try ArchiveStore(rootURL: failRoot, receiverDeviceID: device)
+        let now = Date()
+        var ids: [UUID] = []
+        for i in 0..<4 {
+            let c = try await stagePCMChunk(in: failArchive, root: failRoot, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(Double(-3600 + i * 60)))
+            ids.append(c.chunkID)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Mark oldest 3 chunks as `failed` (due immediately) leaving only 1 fresh `pending` chunk.
+        for cid in ids.prefix(3) {
+            try await failArchive.markMacAudioChunkFailed(chunkID: cid, error: "408", now: now.addingTimeInterval(-60), retryDelay: 0)
+        }
+        final class SeqCap: @unchecked Sendable {
+            private let lock = NSLock()
+            var order: [String] = []
+            func add(_ s: String) { lock.withLock { order.append(s) } }
+            var value: [String] { lock.withLock { order } }
+        }
+        let seqCap = SeqCap()
+        let slowClient = try makeStubClient { req, body in
+            if req.url?.path.hasSuffix("/v1/audio/chunks") == true {
+                Thread.sleep(forTimeInterval: 0.45)
+                let meta = Self.decodeMeta(from: req) ?? [:]
+                let cid = (meta["chunk_id"] as? String ?? "").lowercased()
+                seqCap.add(cid)
+                let r: [String: Any] = ["accepted": true, "deduplicated": false, "chunk_id": cid, "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")", "sha256": Self.sha256Hex(body), "transcription_status": "pending"]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: r))
+            }
+            return (200, [:], Data("{\"items\":[]}".utf8))
+        }
+        let failUploader = AudioUploadCoordinator(archive: failArchive, deviceID: device, speechStatusProvider: { [probe = MacSpeechStatusProbe(client: slowClient)] in probe })
+        await failUploader.drainUploadQueue()
+        // Expected: newest pending (ids[3]), newest failed (ids[2]), then oldest failed (ids[0]) before ids[1]!
+        XCTAssertEqual(seqCap.value, [ids[3], ids[2], ids[0], ids[1]].map { $0.uuidString.lowercased() })
     }
 }

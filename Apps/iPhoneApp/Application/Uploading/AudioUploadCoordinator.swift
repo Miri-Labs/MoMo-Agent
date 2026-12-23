@@ -96,6 +96,8 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private var knownEventHashes: [String: String] = [:]
     @ObservationIgnored private var hydratedSourceRevisions = false
     @ObservationIgnored private var batchEndpointSupported: Bool?
+    @ObservationIgnored private var deltaEndpointSupported: Bool?
+    @ObservationIgnored private var uploadsSinceOldestBackfill = 0
     @ObservationIgnored private var consecutiveTransportOutages = 0
     @ObservationIgnored private(set) var adaptiveMaxChunksPerBatch = initialBatchChunks
     @ObservationIgnored private(set) var adaptiveMaxBytesPerBatch = initialBatchBytes
@@ -129,12 +131,18 @@ final class AudioUploadCoordinator {
         pendingUploadHint = true
     }
 
-    private func resetAdaptiveSizing() {
+    private func resetAdaptiveSizing(preserveSlowLink: Bool = false) {
+        consecutiveTransportOutages = 0
+        batchEndpointSupported = nil
+        deltaEndpointSupported = nil
         adaptiveMaxChunksPerBatch = Self.initialBatchChunks
         adaptiveMaxBytesPerBatch = Self.initialBatchBytes
         adaptiveMaxConcurrentBatches = 1
         adaptiveMaxConcurrentSingles = 1
-        slowLinkBreatherRequired = false
+        let keepSlow = preserveSlowLink
+            && slowLinkBreatherRequired
+            && (lastUploadBytesPerSec.map { $0 < Self.mediumThroughputBytesPerSec } ?? true)
+        slowLinkBreatherRequired = keepSlow
         consecutiveBatchTimeouts = 0
         consecutiveFastBatches = 0
     }
@@ -221,9 +229,7 @@ final class AudioUploadCoordinator {
 
     func foreground() {
         guard pollTask == nil else { return }
-        batchEndpointSupported = nil
-        consecutiveTransportOutages = 0
-        resetAdaptiveSizing()
+        resetAdaptiveSizing(preserveSlowLink: true)
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
             await self.refreshCounts()
@@ -297,9 +303,7 @@ final class AudioUploadCoordinator {
     func handleNetworkPathRecovered() {
         Task { [weak self] in
             guard let self else { return }
-            self.consecutiveTransportOutages = 0
-            self.batchEndpointSupported = nil
-            self.resetAdaptiveSizing()
+            self.resetAdaptiveSizing(preserveSlowLink: false)
             try? await self.archive.resetTransientMacAudioUploadBackoff()
             await self.refreshCounts()
             if self.pendingCount > 0 || self.failedCount > 0 {
@@ -315,9 +319,7 @@ final class AudioUploadCoordinator {
 
     func retryNow() {
         lastError = nil
-        consecutiveTransportOutages = 0
-        batchEndpointSupported = nil
-        resetAdaptiveSizing()
+        resetAdaptiveSizing(preserveSlowLink: false)
         Task { [weak self] in
             guard let self else { return }
             try? await self.archive.resetTransientMacAudioUploadBackoff()
@@ -405,7 +407,7 @@ final class AudioUploadCoordinator {
                 return kind == .transportOutage || kind == .unauthorized
             } ?? false
             let remainingForSync = Self.secondsRemaining(until: passDeadline.advanced(by: .seconds(-1.5)))
-            if !skipSync && remainingForSync >= 3.0 {
+            if !skipSync && remainingForSync >= 2.0 {
                 await syncRemoteTranscriptsFromMac(
                     maxWait: .seconds(min(8.0, remainingForSync)),
                     cancelOnTimeout: true,
@@ -659,12 +661,21 @@ final class AudioUploadCoordinator {
                     max(effectiveMaxChunks, effectiveMaxChunks * effectiveConcurrentBatches)
                 )
             }
-            guard let pending = try? await archive.pendingMacAudioUploads(limit: fetchLimit) else { break }
-            let batch = pending.filter { !attemptedInPass.contains($0.chunkID) }
+            // Interleave 2 newest : 1 oldest so live chunks stay responsive while backlog/failed holes never starve.
+            let preferOldest = (pendingCount + failedCount) > 1 && uploadsSinceOldestBackfill >= 2
+            guard var pending = try? await archive.pendingMacAudioUploads(limit: fetchLimit, oldestFirst: preferOldest) else { break }
+            var batch = pending.filter { !attemptedInPass.contains($0.chunkID) }
+            var usedOldestOrder = preferOldest
+            if batch.isEmpty && preferOldest {
+                usedOldestOrder = false
+                pending = (try? await archive.pendingMacAudioUploads(limit: fetchLimit, oldestFirst: false)) ?? []
+                batch = pending.filter { !attemptedInPass.contains($0.chunkID) }
+            }
             if batch.isEmpty { break }
             for chunk in batch {
                 attemptedInPass.insert(chunk.chunkID)
             }
+            var uploadedInIteration = 0
 
             // Prepare payloads (disk read + SHA-256 + >460 KB AAC transcode) off-MainActor in parallel.
             let preparedOutcomes = await Self.prepareBatchOffMainActor(chunks: batch)
@@ -920,6 +931,7 @@ final class AudioUploadCoordinator {
                         }
                         lastUploadedAt = Date()
                         uploadedAny = true
+                        uploadedInIteration += verifiedReceipts.count
                     } catch {
                         firstBlockingError = firstBlockingError ?? error
                         hitTransportOutage = true
@@ -992,6 +1004,7 @@ final class AudioUploadCoordinator {
                                 lastError = nil
                             }
                             uploadedAny = true
+                            uploadedInIteration += 1
                             await refreshCounts()
                             if slowLinkBreatherRequired && idx + 1 < fallbackSingles.count && !Task.isCancelled {
                                 try? await Task.sleep(for: .milliseconds(150))
@@ -1157,6 +1170,7 @@ final class AudioUploadCoordinator {
                             }
                             lastUploadedAt = Date()
                             uploadedAny = true
+                            uploadedInIteration += verifiedReceipts.count
                         } catch {
                             firstBlockingError = firstBlockingError ?? error
                             hitTransportOutage = true
@@ -1165,6 +1179,9 @@ final class AudioUploadCoordinator {
                 }
             }
 
+            if uploadedInIteration > 0 {
+                uploadsSinceOldestBackfill = usedOldestOrder ? 0 : (uploadsSinceOldestBackfill + uploadedInIteration)
+            }
             await refreshCounts()
             if hitTransportOutage || hitBackgroundDeadline { break }
             if slowLinkBreatherRequired && !Task.isCancelled {
@@ -1820,6 +1837,146 @@ final class AudioUploadCoordinator {
         }
     }
 
+    private enum DeltaSyncOutcome {
+        case handled(Bool)
+        case fallback(latchImmediately: Bool)
+    }
+
+    private func deltaFallbackMode(for error: Error) -> Bool? {
+        if case AgentClientError.http(let status, _, _, _) = error,
+           status == 404 || status == 405 || status == 501 {
+            return true
+        }
+        // Legacy Python Relay (`RelayError.unavailable` / `.protocolFailure`) and legacy WebRTC
+        // (`AgentRTCError.disconnected`) reject unknown allowlist routes via `TransientTransportError`.
+        // Probe fallback tentatively on unproven peers; only latch once legacy `/v1/source` succeeds.
+        if deltaEndpointSupported == nil,
+           let transient = error as? any TransientTransportError,
+           transient.isTransientTransportFailure {
+            return false
+        }
+        return nil
+    }
+
+    private nonisolated static func mapSourceTextSpansOffMainActor(
+        _ spans: [SourceTextSpan]
+    ) async -> [MacRemoteTranscriptSpanInput] {
+        guard !spans.isEmpty else { return [] }
+        return await Task.detached(priority: .utility) {
+            spans.compactMap { sp in
+                guard let uid = UUID(uuidString: sp.id),
+                      let rawTxt = sp.text, !rawTxt.isEmpty,
+                      let rec = sp.recordedAt else { return nil }
+                let cleanTxt = TranscriptText.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
+                return MacRemoteTranscriptSpanInput(
+                    id: uid,
+                    text: cleanTxt,
+                    recordedAt: Date(timeIntervalSince1970: rec),
+                    endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
+                    speaker: sp.speaker,
+                    isOwner: sp.isOwner,
+                    timezoneOffset: sp.timezoneOffset
+                )
+            }
+        }.value
+    }
+
+    /// Incrementally pulls only spans added/modified/deleted since the persisted `(generation, sync_seq)` cursor.
+    /// Returns `.fallback` when the connected Mac does not support `/v1/source/delta`.
+    private func downloadAndCacheMacSourceDelta(
+        _ initialSource: ContextSource,
+        sessionUUID: UUID,
+        client: AgentClient,
+        timeout: TimeInterval,
+        notifyImmediately: Bool,
+        quickBackground: Bool
+    ) async throws -> DeltaSyncOutcome {
+        let savedCursor = try await archive.macSyncedSourceCursor(sourceID: initialSource.id)
+        var afterSeq = savedCursor?.syncSeq ?? 0
+        var expectedGeneration = savedCursor?.generation
+        let pageLimit = (!client.supportsLargePayloads || quickBackground || slowLinkBreatherRequired) ? 200 : 500
+        var didApplyAny = false
+        var pageGuard = 0
+
+        while pageGuard < 256 {
+            if Task.isCancelled { break }
+            pageGuard += 1
+            let page: SourceDeltaPage
+            do {
+                page = try await client.sourceDelta(
+                    sourceID: initialSource.id,
+                    afterSeq: afterSeq,
+                    generation: expectedGeneration,
+                    limit: pageLimit,
+                    timeout: timeout
+                )
+                deltaEndpointSupported = true
+            } catch {
+                if !didApplyAny, let latchImmediately = deltaFallbackMode(for: error) {
+                    if latchImmediately {
+                        deltaEndpointSupported = false
+                    }
+                    return .fallback(latchImmediately: latchImmediately)
+                }
+                if didApplyAny && notifyImmediately {
+                    await onTranscriptsUpdated()
+                }
+                throw error
+            }
+
+            let inputs = await Self.mapSourceTextSpansOffMainActor(page.spans)
+            let deletedIDs = Set(page.deletedSpanIds.compactMap(UUID.init(uuidString:)))
+            let applied = try await archive.applyMacRemoteTranscriptDelta(
+                sessionID: sessionUUID,
+                upsertedSpans: inputs,
+                deletedSpanIDs: deletedIDs,
+                resetExisting: page.resetRequired,
+                macGeneration: page.generation,
+                macVersion: page.version,
+                deltaSource: (
+                    sourceID: initialSource.id,
+                    afterSeq: afterSeq,
+                    nextSeq: page.nextSeq,
+                    hasMore: page.hasMore,
+                    completedRevision: page.hasMore ? nil : page.sourceRevision
+                )
+            )
+            guard applied else { return .handled(false) }
+            if !inputs.isEmpty || !deletedIDs.isEmpty || page.resetRequired {
+                didApplyAny = true
+            }
+            if page.hasMore {
+                knownSourceRevisions.removeValue(forKey: initialSource.id)
+            } else {
+                knownSourceRevisions[initialSource.id] = page.sourceRevision
+                if let remoteEventsHash = initialSource.eventsHash,
+                   !remoteEventsHash.isEmpty,
+                   knownEventHashes[initialSource.id] != remoteEventsHash {
+                    if await refreshMacEventWindowsOnly(
+                        initialSource,
+                        sessionUUID: sessionUUID,
+                        client: client,
+                        timeout: timeout
+                    ) {
+                        didApplyAny = true
+                    }
+                }
+                if notifyImmediately && didApplyAny {
+                    await onTranscriptsUpdated()
+                }
+                return .handled(true)
+            }
+            guard page.nextSeq > afterSeq || page.resetRequired else { break }
+            afterSeq = page.nextSeq
+            expectedGeneration = page.generation
+        }
+
+        if notifyImmediately && didApplyAny {
+            await onTranscriptsUpdated()
+        }
+        return .handled(false)
+    }
+
     private func downloadAndCacheMacSource(
         _ initialSource: ContextSource,
         sessionUUID: UUID,
@@ -1829,6 +1986,22 @@ final class AudioUploadCoordinator {
         notifyImmediately: Bool = true,
         quickBackground: Bool = false
     ) async throws -> Bool {
+        var tentativeDeltaFallback = false
+        if !restoreIfMissing && deltaEndpointSupported != false {
+            switch try await downloadAndCacheMacSourceDelta(
+                initialSource,
+                sessionUUID: sessionUUID,
+                client: client,
+                timeout: timeout,
+                notifyImmediately: notifyImmediately,
+                quickBackground: quickBackground
+            ) {
+            case .handled(let complete):
+                return complete
+            case .fallback(let latchImmediately):
+                tentativeDeltaFallback = !latchImmediately
+            }
+        }
         var currentSource = initialSource
         var retriedConflict = false
         while true {
@@ -1889,6 +2062,10 @@ final class AudioUploadCoordinator {
                         compact: true,
                         timeout: timeout
                     )
+                    if tentativeDeltaFallback {
+                        deltaEndpointSupported = false
+                        tentativeDeltaFallback = false
+                    }
                     guard textPage.sourceRevision == currentSource.revision, textPage.offset == textOffset,
                           textPage.end >= textOffset, textPage.end <= textPage.totalCharacters,
                           textPage.nextOffset == (textPage.end < textPage.totalCharacters ? textPage.end : nil),
@@ -1941,24 +2118,7 @@ final class AudioUploadCoordinator {
                     return true
                 }
 
-                let rawSpansToMap = allRawSpans
-                let inputs: [MacRemoteTranscriptSpanInput] = await Task.detached(priority: .utility) {
-                    rawSpansToMap.compactMap { sp in
-                        guard let uid = UUID(uuidString: sp.id),
-                              let rawTxt = sp.text, !rawTxt.isEmpty,
-                              let rec = sp.recordedAt else { return nil }
-                        let cleanTxt = TranscriptText.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
-                        return MacRemoteTranscriptSpanInput(
-                            id: uid,
-                            text: cleanTxt,
-                            recordedAt: Date(timeIntervalSince1970: rec),
-                            endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
-                            speaker: sp.speaker,
-                            isOwner: sp.isOwner,
-                            timezoneOffset: sp.timezoneOffset
-                        )
-                    }
-                }.value
+                let inputs = await Self.mapSourceTextSpansOffMainActor(allRawSpans)
                 if !inputs.isEmpty {
                     if restoreIfMissing {
                         let remoteChunks = try await fetchRemoteAudioChunksForRestore(
@@ -1994,7 +2154,10 @@ final class AudioUploadCoordinator {
                             earlyHour: latestEarlyHour ?? TranscriptReadingBoundary.resolvedHour(),
                             eventsHash: latestEventsHash ?? currentSource.eventsHash
                         )
-                    } else if resumedFromSavedPages {
+                    } else if resumedFromSavedPages,
+                              let remoteEventsHash = currentSource.eventsHash,
+                              !remoteEventsHash.isEmpty,
+                              knownEventHashes[currentSource.id] != remoteEventsHash {
                         _ = await refreshMacEventWindowsOnly(
                             currentSource,
                             sessionUUID: sessionUUID,

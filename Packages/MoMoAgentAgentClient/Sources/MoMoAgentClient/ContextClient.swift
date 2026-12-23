@@ -378,6 +378,18 @@ public struct SourceTextPage: Decodable, Sendable {
     public let eventsHash: String?
     public let earlyHour: Int?
 }
+public struct SourceDeltaPage: Decodable, Sendable {
+    public let sourceId: String
+    public let sourceRevision: String
+    public let generation: Int64
+    public let version: Int64
+    public let afterSeq: Int64
+    public let nextSeq: Int64
+    public let hasMore: Bool
+    public let resetRequired: Bool
+    public let spans: [SourceTextSpan]
+    public let deletedSpanIds: [String]
+}
 extension AgentClient {
     public func readSearchMatch(_ hit: RecordingSearchMatch) async throws -> String {
         let query = [URLQueryItem(name: "source_id", value: hit.sourceId),
@@ -430,5 +442,21 @@ extension AgentClient {
         if compact { query.append(URLQueryItem(name: "compact", value: "1")) }
         if eventsOnly { query.append(URLQueryItem(name: "events_only", value: "1")) }
         return try decodeContext(await request(path: ["v1", "source"], query: query, timeout: timeout))
+    }
+
+    public func sourceDelta(
+        sourceID: String,
+        afterSeq: Int64 = 0,
+        generation: Int64? = nil,
+        limit: Int? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> SourceDeltaPage {
+        var query = [
+            URLQueryItem(name: "source_id", value: sourceID),
+            URLQueryItem(name: "after_seq", value: String(max(0, afterSeq)))
+        ]
+        if let generation { query.append(URLQueryItem(name: "generation", value: String(generation))) }
+        if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
+        return try decodeContext(await request(path: ["v1", "source", "delta"], query: query, timeout: timeout))
     }
 }
