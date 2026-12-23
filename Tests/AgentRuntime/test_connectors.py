@@ -1060,6 +1060,296 @@ class ConnectorsTests(unittest.TestCase):
         self.assertEqual(grp_item["metadata"]["chat_mode"], "group")
         self.assertTrue(grp_item["channel"].startswith("飞书群聊"))
 
+    def test_feishu_sync_resolves_text_and_post_mentions_and_tracks_bot_replies(self):
+        now = time.time()
+        connectors.save_connectors_config(
+            self.data,
+            {
+                "feishu": {
+                    "app_id": "cli_test",
+                    "app_secret": "sec_test",
+                    "access_token": "tok_live",
+                    "refresh_token": "ref_live",
+                    "expires_at": now + 3600,
+                    "open_id": "ou_owner",
+                    "user_name": "税昀昊",
+                    "enabled": True,
+                    "connected": True,
+                    "ignore_bots": True,
+                },
+            },
+        )
+
+        def fake_http(url, *, method="GET", headers=None, body=None, timeout=20.0):
+            if "/open-apis/im/v1/chats/" in url and "/members" in url:
+                return {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {"member_id": "ou_owner", "name": "税昀昊"},
+                            {"member_id": "ou_dai", "name": "戴佳辰"},
+                            {"member_id": "ou_zheng", "name": "郑皓予"},
+                            {"member_id": "ou_qa", "name": "田祥牛"},
+                        ]
+                    },
+                }
+            if "/open-apis/im/v1/chats" in url:
+                return {"code": 0, "data": {"items": [{"chat_id": "oc_ops", "name": "产研支持群", "chat_mode": "group"}]}}
+            if "/open-apis/search/v2/message" in url:
+                return {"code": 0, "data": {"items": []}}
+            if "/open-apis/im/v1/messages" in url:
+                return {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "message_id": "om_bot_done",
+                                "msg_type": "post",
+                                "create_time": str(int((now - 10) * 1000)),
+                                "sender": {"id": "cli_bot_1", "sender_type": "app"},
+                                "body": {"content": json.dumps({"content": [[{"tag": "text", "text": "✅ 已完成提权"}]]})},
+                            },
+                            {
+                                "message_id": "om_at_bot",
+                                "msg_type": "text",
+                                "create_time": str(int((now - 25) * 1000)),
+                                "sender": {"id": "ou_dai", "sender_type": "user"},
+                                "mentions": [{"key": "@_user_1", "id": "ou_bot_helper", "name": "西兰花的小号"}],
+                                "body": {"content": json.dumps({"text": "@_user_1 cxfu@mizzen.ai 拉到 M-GY59T9S 设置admin"})},
+                            },
+                            {
+                                "message_id": "om_post_at_qa",
+                                "msg_type": "post",
+                                "create_time": str(int((now - 120) * 1000)),
+                                "sender": {"id": "ou_zheng", "sender_type": "user"},
+                                "body": {
+                                    "content": json.dumps({
+                                        "title": "QA 提测",
+                                        "content": [[
+                                            {"tag": "at", "user_id": "ou_qa", "user_name": "田祥牛"},
+                                            {"tag": "text", "text": " 麻烦安排黑盒验收"},
+                                        ]],
+                                    })
+                                },
+                            },
+                            {
+                                "message_id": "om_at_owner",
+                                "msg_type": "text",
+                                "create_time": str(int((now - 200) * 1000)),
+                                "sender": {"id": "ou_dai", "sender_type": "user"},
+                                "mentions": [{"key": "@_user_1", "id": "ou_owner", "name": "税昀昊"}],
+                                "body": {"content": json.dumps({"text": "@_user_1 请确认今晚发版时间"})},
+                            },
+                        ]
+                    },
+                }
+            if "/open-apis/drive/v1/files" in url:
+                return {"code": 0, "data": {"files": []}}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        connectors.sync_feishu_connector(self.data, self.store, http_fn=fake_http)
+
+        # Bot reply itself must stay filtered out, while the human @bot request records bot_replied_after=True.
+        self.assertIsNone(connectors.read_connector_item(self.store, "feishu:msg:om_bot_done"))
+
+        at_bot = connectors.read_connector_item(self.store, "feishu:msg:om_at_bot")
+        self.assertIsNotNone(at_bot)
+        self.assertNotIn("@_user_1", at_bot["content"])
+        self.assertIn("@西兰花的小号", at_bot["content"])
+        self.assertFalse(at_bot["metadata"]["mentions_self"])
+        self.assertTrue(at_bot["metadata"]["mentions_others_only"])
+        self.assertEqual(at_bot["metadata"]["mentioned_names"], ["西兰花的小号"])
+        self.assertTrue(at_bot["metadata"]["bot_replied_after"])
+
+        post_qa = connectors.read_connector_item(self.store, "feishu:msg:om_post_at_qa")
+        self.assertIsNotNone(post_qa)
+        self.assertIn("@田祥牛", post_qa["content"])
+        self.assertFalse(post_qa["metadata"]["mentions_self"])
+        self.assertTrue(post_qa["metadata"]["mentions_others_only"])
+        self.assertEqual(post_qa["metadata"]["mentioned_names"], ["田祥牛"])
+
+        at_owner = connectors.read_connector_item(self.store, "feishu:msg:om_at_owner")
+        self.assertIsNotNone(at_owner)
+        self.assertIn("@我（税昀昊）", at_owner["content"])
+        self.assertTrue(at_owner["metadata"]["mentions_self"])
+        self.assertFalse(at_owner["metadata"]["mentions_others_only"])
+
+    def test_recent_connector_digest_action_purpose_and_email_cc_provenance(self):
+        now = time.time()
+        # 1. Newer noisy spectator group where someone @'d a bot and bot replied.
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_noisy_bot",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_noisy_38",
+            title="飞书群聊 (38人) · @小号 查询M码",
+            sender="万晨悦",
+            channel="飞书群聊 (38人)",
+            content="[飞书群聊 (38人)] [万晨悦] @小号 查询M码",
+            occurred_at=now - 60,
+            metadata={
+                "chat_id": "oc_noisy_38",
+                "chat_mode": "group",
+                "sender_id": "ou_wan",
+                "sender_name": "万晨悦",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": False,
+                "mentions_self": False,
+                "mentions_all": False,
+                "mentions_others_only": True,
+                "mentioned_names": ["小号"],
+                "bot_replied_after": True,
+                "policy_action": "allow",
+            },
+        )
+        # 2. Older group where owner actively participated and promised follow-up.
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_part_self",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_active_3",
+            title="飞书群聊 (3人) · 有消息第一时间通知您",
+            sender="我（税昀昊）",
+            channel="飞书群聊 (3人)",
+            content="[飞书群聊 (3人)] [我（税昀昊）] 有消息第一时间通知您",
+            occurred_at=now - 1800,
+            metadata={
+                "chat_id": "oc_active_3",
+                "chat_mode": "group",
+                "sender_id": "ou_owner",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": True,
+                "policy_action": "allow",
+            },
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_part_peer",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_active_3",
+            title="飞书群聊 (3人) · 谢谢，麻烦看下恢复耗时",
+            sender="张梦倩",
+            channel="飞书群聊 (3人)",
+            content="[飞书群聊 (3人)] [张梦倩] 谢谢，麻烦看下恢复耗时",
+            occurred_at=now - 1200,
+            metadata={
+                "chat_id": "oc_active_3",
+                "chat_mode": "group",
+                "sender_id": "ou_zhang",
+                "sender_name": "张梦倩",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": False,
+                "policy_action": "allow",
+            },
+        )
+        # 3. Older group explicitly @'ing owner.
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_grp_at_me",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_at_me",
+            title="飞书群聊 (核心群) · @我（税昀昊） 请评审架构图",
+            sender="覃鹏坤",
+            channel="飞书群聊 (核心群)",
+            content="[飞书群聊 (核心群)] [覃鹏坤] @我（税昀昊） 请评审架构图",
+            occurred_at=now - 2400,
+            metadata={
+                "chat_id": "oc_at_me",
+                "chat_mode": "group",
+                "sender_id": "ou_qin",
+                "sender_name": "覃鹏坤",
+                "sender_type": "user",
+                "msg_type": "text",
+                "is_self": False,
+                "mentions_self": True,
+                "mentions_all": False,
+                "mentions_others_only": False,
+                "policy_action": "allow",
+            },
+        )
+        # 4. DM ending with trivial "okok" should NOT be awaiting_reply.
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_dm_self",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_okok",
+            title="飞书私聊 (戴佳辰) · 明天聊吧",
+            sender="我（税昀昊）",
+            channel="飞书私聊 (戴佳辰)",
+            content="[飞书私聊 (戴佳辰)] [我（税昀昊）] 明天聊吧",
+            occurred_at=now - 3600,
+            metadata={"chat_id": "oc_dm_okok", "chat_mode": "p2p", "sender_id": "ou_owner", "sender_type": "user", "msg_type": "text", "is_self": True, "policy_action": "allow"},
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="feishu:msg:om_dm_okok",
+            connector="feishu",
+            item_type="feishu_message",
+            thread_id="oc_dm_okok",
+            title="飞书私聊 (戴佳辰) · okok",
+            sender="戴佳辰",
+            channel="飞书私聊 (戴佳辰)",
+            content="[飞书私聊 (戴佳辰)] [戴佳辰] okok",
+            occurred_at=now - 3500,
+            metadata={"chat_id": "oc_dm_okok", "chat_mode": "p2p", "sender_id": "ou_dai", "sender_name": "戴佳辰", "sender_type": "user", "msg_type": "text", "is_self": False, "policy_action": "allow"},
+        )
+        # 5. CC-only email vs direct-to-self email.
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="email:cc_only",
+            connector="email",
+            item_type="email",
+            thread_id="mail_cc",
+            title="FYI team update",
+            sender="boss@company.com",
+            channel="me@company.com/INBOX",
+            content="Please review with finance team",
+            occurred_at=now - 300,
+            metadata={"is_self": False, "addressed_to_self": False, "policy_action": "allow"},
+        )
+        connectors._upsert_connector_item(
+            self.store,
+            item_id="email:direct",
+            connector="email",
+            item_type="email",
+            thread_id="mail_direct",
+            title="Need your sign-off",
+            sender="partner@client.com",
+            channel="me@company.com/INBOX",
+            content="Could you confirm the launch date?",
+            occurred_at=now - 900,
+            metadata={"is_self": False, "addressed_to_self": True, "policy_action": "allow"},
+        )
+
+        digest = connectors.recent_connector_digest(self.store, hours=24.0, limit=10, now=now, purpose="action")
+        by_tid = {e["thread_id"]: e for e in digest}
+        order = [e["thread_id"] for e in digest]
+
+        self.assertTrue(by_tid["mail_direct"]["awaiting_reply"])
+        self.assertTrue(by_tid["mail_direct"]["addressed_to_self"])
+        self.assertFalse(by_tid["mail_cc"]["awaiting_reply"])
+        self.assertFalse(by_tid["mail_cc"]["addressed_to_self"])
+        self.assertFalse(by_tid["oc_dm_okok"]["awaiting_reply"])
+
+        self.assertTrue(by_tid["oc_at_me"]["mentions_self"])
+        self.assertTrue(by_tid["oc_active_3"]["owner_participated"])
+        self.assertFalse(by_tid["oc_noisy_38"]["owner_participated"])
+        self.assertTrue(by_tid["oc_noisy_38"]["mentions_others_only"])
+        self.assertTrue(by_tid["oc_noisy_38"]["bot_replied_after"])
+
+        # Action ranking puts direct awaiting email, @owner group, and owner-participated group ahead of noisy @bot group.
+        self.assertLess(order.index("mail_direct"), order.index("oc_noisy_38"))
+        self.assertLess(order.index("oc_at_me"), order.index("oc_noisy_38"))
+        self.assertLess(order.index("oc_active_3"), order.index("oc_noisy_38"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -312,8 +312,6 @@ class FeedbackConsolidator:
             undistilled_raw = conn.execute(
                 "SELECT COUNT(*) FROM chat_feedback_events WHERE distilled_at IS NULL"
             ).fetchone()[0]
-            if not undistilled_raw:
-                return False
 
             if _table_exists(conn, "feedback_distill_runs"):
                 day_runs = conn.execute(
@@ -345,12 +343,26 @@ class FeedbackConsolidator:
                 last_at = 0.0
 
         since_ts = ts - LOOKBACK_DAYS_DEFAULT * 86400.0
-        chat_signals = ChatFeedbackSource().collect(base, since_ts=since_ts, now_ts=ts)
-        effective_undistilled = sum(1 for s in chat_signals if s.undistilled)
-        if effective_undistilled >= IDLE_CONSOLIDATE_MIN_EVENTS:
-            return True
-        if effective_undistilled >= 1 and (ts - last_at) >= IDLE_CONSOLIDATE_MAX_AGE_SECONDS:
-            return True
+        if undistilled_raw:
+            chat_signals = ChatFeedbackSource().collect(base, since_ts=since_ts, now_ts=ts)
+            effective_undistilled = sum(1 for s in chat_signals if s.undistilled)
+            if effective_undistilled >= IDLE_CONSOLIDATE_MIN_EVENTS:
+                return True
+            if effective_undistilled >= 1 and (ts - last_at) >= IDLE_CONSOLIDATE_MAX_AGE_SECONDS:
+                return True
+
+        # Also wake when cross-day repeated todo dismissals accumulate new undistilled evidence.
+        todo_signals = ReadingTodoFeedbackSource().collect(base, since_ts=since_ts, now_ts=ts)
+        if todo_signals:
+            todo_report = FeedbackAggregator().aggregate(todo_signals, now_ts=ts, since_ts=since_ts)
+            if any(
+                b.source == "reading_todo"
+                and b.direction == "negative"
+                and b.promotion_eligible
+                and b.undistilled_hits >= 1
+                for b in todo_report.auxiliary_signals
+            ):
+                return True
         return False
 
     @staticmethod
@@ -474,7 +486,10 @@ class FeedbackConsolidator:
             "3. 单次无理由赞成（`observing_items`）只能产出 `add_observing`，绝不产出 `add_proposal`。\n"
             "4. 单次无理由不推进（`instance_declines`）绝不产出规则；仅当 `repeated_decline_topics`（跨多日 ≥3 次）或带明确 `explicit_reasons` 时才可提炼柔和降频/门槛规则。\n"
             "5. 绝不复活 `revoked_rules` 中的任何规则；绝不削弱或覆盖 `user_edited=true` 或更高优先级的规则。\n"
-            "6. 优先 `strengthen_rule` / `supersede_rule` 合并重写已有规则，避免无限追加；每条 `rule_text` 控制在 15–60 字清晰自然中文。"
+            "6. 优先 `strengthen_rule` / `supersede_rule` 合并重写已有规则，避免无限追加；每条 `rule_text` 控制在 15–60 字清晰自然中文。\n"
+            "7. 当 `auxiliary_signals` 中存在 `promotion_eligible=true` 且 `direction='negative'` 的待办删除桶（`source='reading_todo'`）时，"
+            "请结合样本上下文归纳为通用的待办筛选偏好规则（`target_file='PROACTIVE_PREFERENCES.md'`，`category='decision'`，写清应避开的场景特征与明确直接归属本人的例外前提），"
+            "使用 `add_proposal`、`strengthen_rule` 或 `supersede_rule`；严禁硬编码具体一次性事项或盲目屏蔽整个渠道。"
         )
         user_prompt = (
             "以下是近期已去重、经时间衰减与跨日门控统计后的反馈摘要（JSON）：\n"
@@ -578,7 +593,7 @@ class FeedbackConsolidator:
         )
         through_seq = max(max_undistilled_seq, report.through_seq)
         summary = {**applied, "archived": archived_count, "llm_invoked": True}
-        if through_seq > 0:
+        if through_seq > 0 or report.undistilled_effective_count > 0:
             mark_feedback_distilled(
                 base,
                 through_seq=through_seq,
@@ -586,6 +601,7 @@ class FeedbackConsolidator:
                 status="done" if (applied["proposals_added"] or applied["rules_updated"] or applied["observing_added"]) else "no_change",
                 summary=summary,
                 now_ts=ts,
+                allow_zero_seq=report.undistilled_effective_count > 0,
             )
         return {"status": "done", **summary}
 
@@ -753,7 +769,13 @@ class FeedbackConsolidator:
             and bucket.disposition == "decline"
             and bucket.has_explicit_reason
         )
-        if is_explicit_direct:
+        is_todo_pattern_direct = (
+            bucket.source == "reading_todo"
+            and bucket.direction == "negative"
+            and bucket.promotion_eligible
+            and target_file == "PROACTIVE_PREFERENCES.md"
+        )
+        if is_explicit_direct or is_todo_pattern_direct:
             rule_id = self._upsert_active_rule(
                 conn,
                 data_dir,

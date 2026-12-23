@@ -6,10 +6,11 @@ exposing credentials to the UI or LLM.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from contextlib import contextmanager
 import fcntl
 from email.header import decode_header, make_header
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 import hashlib
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -532,6 +533,8 @@ def sync_email_connector(data_dir: Path, store) -> dict[str, Any]:
             subject = subject or "(无主题邮件)"
             content = f"主题：{subject}\n发件人：{sender}\n收件人：{to}\n\n{body}".strip()[:MAX_ITEM_CONTENT_CHARS]
             is_self = parseaddr(sender)[1].casefold() == account.casefold()
+            to_addrs = {addr.casefold() for _, addr in getaddresses([to or ""]) if addr}
+            addressed_to_self = (account.casefold() in to_addrs) if (account and to_addrs) else True
             action, rule = evaluate_connector_policy(policy, {
                 "connector": "email", "sender": sender, "sender_type": "user", "channel": channel,
                 "title": subject, "content": content, "msg_type": "email", "is_self": is_self,
@@ -544,7 +547,8 @@ def sync_email_connector(data_dir: Path, store) -> dict[str, Any]:
                         store, item_id=item_id, connector="email", item_type="email", thread_id=thread,
                         title=subject[:500], sender=sender[:240], channel=channel, content=content, occurred_at=occurred,
                         metadata={"folder": "INBOX", "provider": cfg["provider"], "uid": uid, "to": to[:240], "account": account,
-                                  "is_self": is_self, "policy_action": action, "policy_rule": rule or ""},
+                                  "is_self": is_self, "addressed_to_self": addressed_to_self,
+                                  "policy_action": action, "policy_rule": rule or ""},
                     )
                     synced += 1
     except (ConnectorError, ValueError, KeyError, TypeError) as exc:
@@ -899,31 +903,171 @@ def start_feishu_oauth(data_dir: Path, payload: dict[str, Any], *, on_connected=
     )
 
 
+def _feishu_mention_id(raw_id: Any) -> str:
+    if isinstance(raw_id, dict):
+        return str(raw_id.get("open_id") or raw_id.get("user_id") or raw_id.get("union_id") or "").strip()
+    return str(raw_id or "").strip()
+
+
+def _replace_mention_keys(text: str, key_map: dict[str, str]) -> str:
+    if not text or not key_map:
+        return text
+    out = text
+    for key in sorted(key_map, key=len, reverse=True):
+        out = out.replace(key, key_map[key])
+    return out
+
+
+def _extract_feishu_text_and_mentions(
+    msg_type: str,
+    raw_content: str,
+    *,
+    mentions: list[dict[str, Any]] | None = None,
+    owner_open_id: str = "",
+    self_label: str = "我",
+    member_names: dict[str, str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Extract clean Feishu message text with resolved `@name` mentions plus factual mention metadata."""
+    names_lookup = member_names or {}
+    key_map: dict[str, str] = {}
+    id_to_name: dict[str, str] = {}
+    mentions_self = False
+    mentions_all = False
+    mentioned_names: list[str] = []
+
+    def _record_mention(mid: str, mname: str, key: str = "") -> str:
+        nonlocal mentions_self, mentions_all
+        clean_id = mid.strip()
+        clean_name = mname.strip() or id_to_name.get(clean_id, "") or names_lookup.get(clean_id, "")
+        if clean_id and clean_name:
+            id_to_name.setdefault(clean_id, clean_name)
+        if key == "@_all" or clean_id.lower() == "all" or clean_name in ("所有人", "All"):
+            mentions_all = True
+            rendered = "@所有人"
+        elif owner_open_id and clean_id == owner_open_id:
+            mentions_self = True
+            rendered = f"@{self_label}"
+        else:
+            display = clean_name or clean_id
+            if display and display not in mentioned_names:
+                mentioned_names.append(display)
+            rendered = f"@{display}" if display else ""
+        if key and rendered:
+            key_map[key] = rendered
+        return rendered
+
+    for mn in mentions or []:
+        if not isinstance(mn, dict):
+            continue
+        _record_mention(
+            _feishu_mention_id(mn.get("id")),
+            str(mn.get("name") or ""),
+            str(mn.get("key") or "").strip(),
+        )
+
+    text = ""
+    if raw_content:
+        try:
+            parsed = json.loads(raw_content)
+        except ValueError:
+            text = _replace_mention_keys(raw_content.strip(), key_map)
+            parsed = None
+        if parsed is not None:
+            if not isinstance(parsed, dict):
+                text = _replace_mention_keys(str(parsed).strip(), key_map)
+            elif msg_type == "text":
+                text = _replace_mention_keys(str(parsed.get("text") or "").strip(), key_map)
+            elif msg_type == "post":
+                post_body = parsed
+                if "content" not in post_body and "title" not in post_body:
+                    for val in post_body.values():
+                        if isinstance(val, dict) and ("content" in val or "title" in val):
+                            post_body = val
+                            break
+                parts: list[str] = []
+                title = _replace_mention_keys(str(post_body.get("title") or "").strip(), key_map)
+                if title:
+                    parts.append(title)
+                for para in post_body.get("content") or []:
+                    if isinstance(para, list):
+                        pieces: list[str] = []
+                        for el in para:
+                            if not isinstance(el, dict):
+                                continue
+                            if str(el.get("tag") or "").strip().lower() == "at":
+                                rendered = _record_mention(
+                                    str(el.get("user_id") or ""),
+                                    str(el.get("user_name") or ""),
+                                )
+                                if rendered:
+                                    pieces.append(rendered)
+                            else:
+                                raw_piece = str(el.get("text") or el.get("href") or "")
+                                if raw_piece:
+                                    pieces.append(_replace_mention_keys(raw_piece, key_map))
+                        line = "".join(pieces).strip()
+                        if line:
+                            parts.append(line)
+                text = "\n".join(parts).strip()
+            elif msg_type in ("interactive", "share_chat", "share_user"):
+                text = json.dumps(parsed, ensure_ascii=False)[:1500]
+            else:
+                text = f"[{msg_type}] {str(parsed.get('file_name') or parsed.get('title') or '').strip()}".strip()
+
+    mention_meta: dict[str, Any] = {}
+    if mentions_self or mentions_all or mentioned_names:
+        mention_meta = {
+            "mentions_self": mentions_self,
+            "mentions_all": mentions_all,
+            "mentions_others_only": bool(mentioned_names) and not mentions_self and not mentions_all,
+            "mentioned_names": mentioned_names[:8],
+        }
+    return text, mention_meta
+
+
 def _extract_feishu_message_text(msg_type: str, raw_content: str) -> str:
-    if not raw_content:
-        return ""
-    try:
-        parsed = json.loads(raw_content)
-    except ValueError:
-        return raw_content.strip()
-    if not isinstance(parsed, dict):
-        return str(parsed).strip()
-    if msg_type == "text":
-        return str(parsed.get("text") or "").strip()
-    if msg_type == "post":
-        parts: list[str] = []
-        title = str(parsed.get("title") or "").strip()
-        if title:
-            parts.append(title)
-        for para in parsed.get("content") or []:
-            if isinstance(para, list):
-                line = "".join(str(el.get("text") or el.get("href") or "") for el in para if isinstance(el, dict))
-                if line.strip():
-                    parts.append(line.strip())
-        return "\n".join(parts).strip()
-    if msg_type in ("interactive", "share_chat", "share_user"):
-        return json.dumps(parsed, ensure_ascii=False)[:1500]
-    return f"[{msg_type}] {str(parsed.get('file_name') or parsed.get('title') or '').strip()}".strip()
+    text, _ = _extract_feishu_text_and_mentions(msg_type, raw_content)
+    return text
+
+
+def _feishu_msg_timestamp(msg: dict[str, Any]) -> float:
+    create_ms = float(msg.get("create_time") or 0)
+    return (create_ms / 1000.0) if create_ms > 1e11 else (create_ms or time.time())
+
+
+def _collect_feishu_bot_reply_index(items: list[dict[str, Any]]) -> tuple[set[str], list[float]]:
+    """Capture bot reply parent IDs and timestamps before `ignore_bots` skips bot items."""
+    reply_parents: set[str] = set()
+    reply_times: list[float] = []
+    for m in items:
+        if m.get("deleted") or not _is_feishu_bot_message(m):
+            continue
+        if str(m.get("msg_type") or "").strip().lower() == "system":
+            continue
+        for key in ("parent_id", "root_id"):
+            ref = str(m.get(key) or "").strip()
+            if ref:
+                reply_parents.add(ref)
+        reply_times.append(_feishu_msg_timestamp(m))
+    reply_times.sort()
+    return reply_parents, reply_times
+
+
+def _has_bot_reply_after(
+    mid: str,
+    occurred_at: float,
+    *,
+    mentions_others_only: bool,
+    reply_parents: set[str],
+    reply_times: list[float],
+    max_window_seconds: float = 1800.0,
+) -> bool:
+    if mid and mid in reply_parents:
+        return True
+    if not mentions_others_only or not reply_times:
+        return False
+    idx = bisect_right(reply_times, occurred_at)
+    return idx < len(reply_times) and (reply_times[idx] - occurred_at) <= max_window_seconds
 
 
 def _is_feishu_bot_message(msg: dict[str, Any]) -> bool:
@@ -1222,6 +1366,7 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                 if chat_name.startswith("飞书私聊 ("):
                     chat_name = chat_name.replace("飞书私聊 (", "飞书群聊 (", 1)
                     p2p_chat_names[chat_id] = chat_name
+            bot_reply_parents, bot_reply_times = _collect_feishu_bot_reply_index(items)
             for m in items:
                 if m.get("deleted"):
                     continue
@@ -1232,7 +1377,15 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                     continue
                 mtype = str(m.get("msg_type") or "text")
                 body_content = str(((m.get("body") or {}).get("content")) or "")
-                text = _extract_feishu_message_text(mtype, body_content)
+                raw_mentions = m.get("mentions") if isinstance(m.get("mentions"), list) else None
+                text, mention_meta = _extract_feishu_text_and_mentions(
+                    mtype,
+                    body_content,
+                    mentions=raw_mentions,
+                    owner_open_id=owner_open_id,
+                    self_label=self_label,
+                    member_names=member_names,
+                )
                 if not text:
                     continue
                 sender_obj = m.get("sender") if isinstance(m.get("sender"), dict) else {}
@@ -1242,8 +1395,14 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                 peer_name = member_names.get(sender_id, "")
                 sender_display = self_label if is_self else (peer_name or sender_id)
                 role_tag = self_label if is_self else (peer_name or "对方")
-                create_ms = float(m.get("create_time") or 0)
-                occurred_at = (create_ms / 1000.0) if create_ms > 1e11 else (create_ms or time.time())
+                occurred_at = _feishu_msg_timestamp(m)
+                bot_replied_after = _has_bot_reply_after(
+                    mid,
+                    occurred_at,
+                    mentions_others_only=bool(mention_meta.get("mentions_others_only")),
+                    reply_parents=bot_reply_parents,
+                    reply_times=bot_reply_times,
+                )
                 title = f"{chat_name} · {text.splitlines()[0][:60]}"
                 policy = load_connector_policy(data_dir)
                 p_action, p_rule = evaluate_connector_policy(
@@ -1283,6 +1442,8 @@ def sync_feishu_connector(data_dir: Path, store, *, http_fn=_http_json) -> dict[
                         "sender_id": sender_id,
                         **({"sender_name": peer_name} if peer_name else {}),
                         "is_self": is_self,
+                        **mention_meta,
+                        **({"bot_replied_after": True} if bot_replied_after else {}),
                         "policy_action": p_action,
                         "policy_rule": p_rule or "",
                     },
@@ -1502,8 +1663,8 @@ def read_connector_item(store, item_id: str) -> dict[str, Any] | None:
 _P2P_CHANNEL_RE = re.compile(r"^飞书私聊(?:\s*\(([^)]+)\))?")
 _SENDER_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s*")
 _TRIVIAL_ACK_RE = re.compile(
-    r"^(?:好|好的|好滴|好哒|行|行吧|收到|嗯|嗯嗯|哦|哦哦|明白|了解|知道了|没问题|"
-    r"谢谢|多谢|感谢|辛苦|辛苦了|可以|ok|okay|k|thx|thanks|thank you|got it|roger|sure|"
+    r"^(?:好|好的|好的好的|好滴|好哒|行|行吧|收到|嗯|嗯嗯|哦|哦哦|明白|了解|知道了|没问题|"
+    r"谢谢|多谢|感谢|辛苦|辛苦了|可以|ok|okok|ok\s*ok|okay|k|thx|thanks|thank you|got it|roger|sure|"
     r"(?:\[[^\]]{1,8}\]\s*)+)[！!。.~～,，\s]*$",
     re.IGNORECASE,
 )
@@ -1557,23 +1718,50 @@ def _infer_feishu_chat_mode(msgs: list[dict[str, Any]], tid: str, non_self_sids:
     return "p2p"
 
 
+def _digest_rank(e: dict[str, Any], *, action_mode: bool) -> tuple[int, int, float]:
+    unreplied_first = 0 if (e["awaiting_reply"] and not e["_any_self"]) else 1
+    neg_ts = -float(e.get("occurred_at") or 0.0)
+    if e["highlighted"]:
+        tier = 0
+    elif e["awaiting_reply"]:
+        tier = 1
+    elif not action_mode:
+        tier = 2
+    elif e.get("mentions_self"):
+        tier = 2
+    elif e.get("owner_participated"):
+        tier = 3
+    elif e.get("chat_mode") != "group" and e.get("addressed_to_self", True):
+        tier = 4
+    elif e.get("mentions_others_only") or e.get("bot_replied_after"):
+        tier = 6
+    else:
+        tier = 5
+    return (tier, unreplied_first, neg_ts)
+
+
 def recent_connector_digest(
     store,
     *,
     hours: float = 24.0,
     limit: int = 12,
     now: float | None = None,
+    purpose: str = "awareness",
 ) -> list[dict[str, Any]]:
-    """Compact, thread-grouped recent Feishu & Email items for Life Pulse, Morning Briefing, and Dream.
+    """Compact, thread-grouped recent Feishu & Email items for Life Pulse, Morning Briefing, Dream, and Today Todos.
 
-    Scans the full lookback window across threads, detects 1v1 DMs / direct inquiries awaiting
-    an owner reply (`awaiting_reply: True`), reserves slots so overnight or daytime unanswered DMs
-    are never evicted by chatty group threads or cloud docs, and preserves full multi-message questions.
+    Preserves protocol-level ownership facts (`owner_participated`, `mentions_self`,
+    `mentions_others_only`, `bot_replied_after`, `addressed_to_self`) so downstream consumers
+    never have to guess who a message was directed to.
+    - `purpose="awareness"` (default): preserves broad cross-team recency after highlighted/awaiting slots.
+    - `purpose="action"`: prioritizes owner-involved threads (DMs, `@owner` groups, owner-participated threads)
+      ahead of uninvolved spectator groups or requests already directed to/handled by others.
     """
     ensure_connector_tables(store.db)
     now_ts = time.time() if now is None else float(now)
     since = now_ts - max(1.0, hours) * 3600.0
     cap = max(1, int(limit))
+    action_mode = str(purpose or "awareness").strip().lower() == "action"
     rows = store.db.execute(
         "SELECT id, connector, item_type, thread_id, title, sender, channel, "
         "substr(content, 1, 800) AS preview, occurred_at, metadata "
@@ -1632,8 +1820,24 @@ def recent_connector_digest(
                 if m["_meta"].get("is_self"):
                     last_self_idx = idx
 
+            trailing_msgs = msgs[last_self_idx + 1 :]
+            trailing_non_self = [m for m in trailing_msgs if not m["_meta"].get("is_self")]
+            mentions_self = any(bool(m["_meta"].get("mentions_self")) for m in trailing_non_self)
+            mentions_all = any(bool(m["_meta"].get("mentions_all")) for m in trailing_non_self)
+            trailing_mentioned_names: list[str] = []
+            for m in trailing_non_self:
+                for nm in m["_meta"].get("mentioned_names") or []:
+                    clean_nm = str(nm or "").strip()
+                    if clean_nm and clean_nm not in trailing_mentioned_names:
+                        trailing_mentioned_names.append(clean_nm)
+            mentions_others_only = (
+                bool(trailing_mentioned_names)
+                and not mentions_self
+                and not mentions_all
+            )
+            bot_replied_after = bool(trailing_non_self) and bool(trailing_non_self[-1]["_meta"].get("bot_replied_after"))
+
             if is_dm and not latest_is_self:
-                trailing_msgs = msgs[last_self_idx + 1 :]
                 trailing_clean = [
                     _extract_feishu_clean_line(str(m.get("preview") or ""), str(m.get("channel") or ""))
                     for m in trailing_msgs
@@ -1658,8 +1862,8 @@ def recent_connector_digest(
             if not clean_lines:
                 preview = ""
             elif len(clean_lines) == 1:
-                preview = clean_lines[0][: (450 if awaiting_reply else 240)]
-            elif awaiting_reply:
+                preview = clean_lines[0][: (450 if awaiting_reply or mentions_self else 240)]
+            elif awaiting_reply or mentions_self:
                 tail_lines = clean_lines[-6:]
                 per_msg_cap = max(180, 660 // len(tail_lines))
                 preview = " / ".join(ln[:per_msg_cap] for ln in tail_lines)[:680]
@@ -1678,6 +1882,7 @@ def recent_connector_digest(
                 "channel": latest["channel"],
                 "sender": latest["sender"],
                 "is_self": latest_is_self,
+                "owner_participated": any_self,
                 "highlighted": highlighted,
                 "awaiting_reply": awaiting_reply,
                 **(
@@ -1686,13 +1891,19 @@ def recent_connector_digest(
                     else {}
                 ),
                 "chat_mode": chat_mode,
+                "mentions_self": mentions_self,
+                **({"mentions_all": True} if mentions_all else {}),
+                "mentions_others_only": mentions_others_only,
+                **({"mentioned_names": trailing_mentioned_names[:4]} if trailing_mentioned_names else {}),
+                **({"bot_replied_after": True} if bot_replied_after else {}),
                 "title": latest["title"],
                 "preview": preview,
                 "occurred_at": latest["occurred_at"],
                 "message_count": len(msgs),
             }
         else:
-            if item_type == "email" and not latest_is_self and not any_self:
+            addressed_to_self = bool(latest_meta.get("addressed_to_self", True))
+            if item_type == "email" and not latest_is_self and not any_self and addressed_to_self:
                 probe = f"{latest.get('sender') or ''} {latest.get('title') or ''} {str(latest.get('preview') or '')[:300]}"
                 awaiting_reply = not bool(_AUTOMATED_EMAIL_RE.search(probe))
             preview = str(latest.get("preview") or "")[: (400 if awaiting_reply else 240)]
@@ -1707,6 +1918,8 @@ def recent_connector_digest(
                 "channel": latest["channel"],
                 "sender": latest["sender"],
                 "is_self": latest_is_self,
+                "owner_participated": any_self,
+                **({"addressed_to_self": addressed_to_self} if item_type == "email" else {}),
                 "highlighted": highlighted,
                 "awaiting_reply": awaiting_reply,
                 **(
@@ -1728,14 +1941,19 @@ def recent_connector_digest(
     selected: list[dict[str, Any]] = highlighted_items[:cap]
     selected_keys = {e["_key"] for e in selected}
 
-    # 2. Reserve guaranteed slots for awaiting_reply 1v1 DMs & personal emails so busy daytime chats
-    #    or cloud docs cannot evict unanswered overnight/daytime inquiries.
+    # 2. Reserve guaranteed slots for awaiting_reply DMs/direct emails (and `@owner` groups in action mode).
     if len(selected) < cap:
         awaiting_cap = min(max(2, cap // 2), cap - len(selected))
         awaiting_candidates = sorted(
-            (e for e in entries if e["_key"] not in selected_keys and e["awaiting_reply"]),
+            (
+                e for e in entries
+                if e["_key"] not in selected_keys
+                and (e["awaiting_reply"] or (action_mode and e.get("mentions_self")))
+            ),
             key=lambda e: (
-                0 if (e["_is_dm"] and not e["_any_self"]) else (1 if e["_is_dm"] else 2),
+                0 if (e["_is_dm"] and not e["_any_self"]) else (
+                    1 if e["_is_dm"] else (2 if e["awaiting_reply"] else 3)
+                ),
                 -float(e.get("occurred_at") or 0.0),
             ),
         )
@@ -1743,21 +1961,15 @@ def recent_connector_digest(
             selected.append(e)
             selected_keys.add(e["_key"])
 
-    # 3. Fill remaining slots by recency across all remaining threads/docs.
+    # 3. Fill remaining slots and apply final unified ranking.
     if len(selected) < cap:
         remaining = sorted(
             (e for e in entries if e["_key"] not in selected_keys),
-            key=lambda e: -float(e.get("occurred_at") or 0.0),
+            key=lambda e: _digest_rank(e, action_mode=action_mode),
         )
         selected.extend(remaining[: cap - len(selected)])
 
-    selected.sort(
-        key=lambda e: (
-            0 if e["highlighted"] else (1 if e["awaiting_reply"] else 2),
-            0 if (e["awaiting_reply"] and not e["_any_self"]) else 1,
-            -float(e.get("occurred_at") or 0.0),
-        )
-    )
+    selected.sort(key=lambda e: _digest_rank(e, action_mode=action_mode))
     for e in selected:
         e.pop("_key", None)
         e.pop("_is_dm", None)

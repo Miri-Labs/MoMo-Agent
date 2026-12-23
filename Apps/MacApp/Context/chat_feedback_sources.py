@@ -567,6 +567,22 @@ class ReadingTodoFeedbackSource:
 
     name = "reading_todo"
 
+    @staticmethod
+    def _last_distilled_at(data_dir: Path) -> float:
+        conv_conn = _open_conversation_db(data_dir, readonly=True)
+        if conv_conn is None:
+            return 0.0
+        try:
+            with closing(conv_conn):
+                if not _table_exists(conv_conn, "feedback_distill_runs"):
+                    return 0.0
+                row = conv_conn.execute(
+                    "SELECT COALESCE(MAX(created_at), 0.0) FROM feedback_distill_runs WHERE status IN ('done', 'no_change')"
+                ).fetchone()
+                return float(row[0] or 0.0) if row else 0.0
+        except Exception:
+            return 0.0
+
     def collect(
         self,
         data_dir: Path,
@@ -574,9 +590,11 @@ class ReadingTodoFeedbackSource:
         since_ts: float,
         now_ts: float,
     ) -> list[FeedbackSignal]:
-        db_path = Path(data_dir) / "runtime" / "interest_reading.sqlite"
+        base = Path(data_dir)
+        db_path = base / "runtime" / "interest_reading.sqlite"
         if not db_path.is_file():
             return []
+        last_distilled_at = self._last_distilled_at(base)
         signals: list[FeedbackSignal] = []
         try:
             with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
@@ -613,9 +631,30 @@ class ReadingTodoFeedbackSource:
                             )
                         )
                 if _table_exists(conn, "todo_feedback") and _table_exists(conn, "today_todos"):
+                    from todo_learning import derive_todo_feedback_topic, describe_provenance_slice, normalize_source_meta
+
+                    fb_cols = {r[1] for r in conn.execute("PRAGMA table_info(todo_feedback)").fetchall()}
+                    td_cols = {r[1] for r in conn.execute("PRAGMA table_info(today_todos)").fetchall()}
+                    detail_expr = (
+                        "COALESCE(NULLIF(f.detail, ''), t.detail, '')"
+                        if ("detail" in fb_cols and "detail" in td_cols)
+                        else ("COALESCE(t.detail, '')" if "detail" in td_cols else "''")
+                    )
+                    if "source_meta" in fb_cols and "source_meta" in td_cols:
+                        meta_expr = (
+                            "CASE WHEN f.source_meta IS NOT NULL AND f.source_meta NOT IN ('', '{}') "
+                            "THEN f.source_meta ELSE COALESCE(t.source_meta, '{}') END"
+                        )
+                    elif "source_meta" in td_cols:
+                        meta_expr = "COALESCE(t.source_meta, '{}')"
+                    else:
+                        meta_expr = "'{}'"
+
                     rows = conn.execute(
-                        """WITH effective AS (
+                        f"""WITH effective AS (
                                SELECT f.id, f.item_id, f.category, f.title, f.source, f.action, f.created_at,
+                                      {detail_expr} AS detail,
+                                      {meta_expr} AS source_meta,
                                       ROW_NUMBER() OVER (
                                           PARTITION BY f.item_id ORDER BY f.created_at DESC, f.id DESC
                                       ) AS item_rank
@@ -627,11 +666,11 @@ class ReadingTodoFeedbackSource:
                                    OR (t.completed = 0 AND t.dismissed = 0
                                        AND f.action IN ('confirmed', 'delegated', 'manual_added', 'renewed')))
                            )
-                           SELECT item_id, category, title, source, action, created_at
+                           SELECT item_id, category, title, detail, source, source_meta, action, created_at
                            FROM effective
                            WHERE item_rank = 1
                            ORDER BY created_at DESC
-                           LIMIT 60""",
+                           LIMIT 120""",
                         (float(since_ts), float(now_ts) + 60.0),
                     ).fetchall()
                     for row in rows:
@@ -640,9 +679,12 @@ class ReadingTodoFeedbackSource:
                             continue
                         created = float(row["created_at"] or 0.0)
                         cat = str(row["category"] or "work").strip().lower()
+                        meta = normalize_source_meta(row["source_meta"])
+                        slice_key, slice_label = describe_provenance_slice(meta, source=str(row["source"] or ""))
+                        has_structured_slice = bool(slice_key and not slice_key.startswith("legacy:"))
                         if action == "dismissed":
                             disp = "negative"
-                            topic = f"todo:{cat}"
+                            topic = derive_todo_feedback_topic(cat, meta) if has_structured_slice else f"todo:{cat}"
                             weight = 0.9
                         elif action == "completed":
                             # PR #339: completion serves deduplication and must not over-weight category preference.
@@ -651,8 +693,13 @@ class ReadingTodoFeedbackSource:
                             weight = 0.2
                         else:
                             disp = "positive"
-                            topic = f"todo:{cat}"
+                            topic = derive_todo_feedback_topic(cat, meta) if has_structured_slice else f"todo:{cat}"
                             weight = 0.8 if action == "delegated" else 0.5
+                        detail_text = " ".join(str(row["detail"] or "").split()).strip()[:80]
+                        ctx_parts = [f"今日待办({cat}/{action}" + (f" · {slice_label}" if slice_label else "") + ")"]
+                        if meta.get("channel"):
+                            ctx_parts.append(str(meta["channel"])[:40])
+                        ctx_body = str(row["title"] or "")[:90] + (f" — {detail_text}" if detail_text else "")
                         signals.append(
                             FeedbackSignal(
                                 source=self.name,
@@ -661,12 +708,13 @@ class ReadingTodoFeedbackSource:
                                 topic=topic,
                                 summary=str(row["title"] or "")[:120],
                                 reason="",
-                                context_excerpt=f"今日待办({cat}/{action}): {str(row['title'] or '')[:120]}",
+                                context_excerpt=f"{' | '.join(ctx_parts)}: {ctx_body}"[:180],
                                 created_at=created,
                                 day_key=_local_day_key(created),
                                 weight=weight,
                                 origin_kind="today_todo",
                                 priority_tier=SIGNAL_PRIORITY["implicit_engagement"],
+                                undistilled=bool(action == "dismissed" and created > last_distilled_at),
                             )
                         )
         except Exception as exc:
@@ -1044,6 +1092,10 @@ class FeedbackAggregator:
                     auxiliary_signals.append(bucket)
                 elif distinct_days >= 2 and hit_count >= 3:
                     bucket.promotion_eligible = True
+                    if source == "reading_todo" and direction == "negative":
+                        bucket.gentle_throttle = True
+                        if bucket.undistilled_hits > 0:
+                            undistilled_effective += bucket.undistilled_hits
                     auxiliary_signals.append(bucket)
                 else:
                     bucket.observing_only = True
@@ -1087,7 +1139,14 @@ class FeedbackAggregator:
         observing_items.sort(key=sort_key)
         instance_declines.sort(key=sort_key)
         repeated_decline_topics.sort(key=sort_key)
-        auxiliary_signals.sort(key=sort_key)
+        auxiliary_signals.sort(
+            key=lambda b: (
+                0 if (b.promotion_eligible and b.direction == "negative") else 1,
+                -b.priority_tier,
+                -b.decayed_score,
+                -b.latest_ts,
+            )
+        )
 
         return AggregationReport(
             now_ts=now_ts,

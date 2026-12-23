@@ -261,7 +261,13 @@ def should_regenerate_morning_briefing(
     return False
 
 
-def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = None) -> dict:
+def build_holistic_briefing_pack(
+    data: Path,
+    chat_db,
+    *,
+    now: float | None = None,
+    connector_purpose: str = "awareness",
+) -> dict:
     """Assemble 4-dimensional Morning Briefing evidence (Recordings + Physiology + Schedule + Vault/Chat)."""
     import memory_review
 
@@ -356,7 +362,9 @@ def build_holistic_briefing_pack(data: Path, chat_db, *, now: float | None = Non
                 try:
                     from connectors import recent_connector_digest
 
-                    connector_digest = recent_connector_digest(store, hours=24.0, limit=12, now=now_ts)
+                    connector_digest = recent_connector_digest(
+                        store, hours=24.0, limit=12, now=now_ts, purpose=connector_purpose
+                    )
                 except Exception:
                     connector_digest = []
         except Exception:
