@@ -239,7 +239,6 @@ class ContextStore:
                 CREATE TABLE IF NOT EXISTS source_span_state (
                     source_id TEXT PRIMARY KEY,
                     generation INTEGER NOT NULL,
-                    version INTEGER NOT NULL,
                     revision TEXT NOT NULL,
                     max_seq INTEGER NOT NULL DEFAULT 0,
                     override_sig TEXT NOT NULL DEFAULT '');
@@ -340,9 +339,10 @@ class ContextStore:
         seen = set()
         for span in spans:
             uuid.UUID(span["id"])
-            if span["id"] in seen or not isinstance(span["text"], str):
+            sid_key = span["id"].lower()
+            if sid_key in seen or not isinstance(span["text"], str):
                 raise ValueError("Invalid or duplicate transcript span")
-            seen.add(span["id"])
+            seen.add(sid_key)
             if type(span["recorded_at"]) not in (int, float) or not math.isfinite(span["recorded_at"]):
                 raise ValueError("Missing source time")
             offset = span.get("timezone_offset")
@@ -402,7 +402,7 @@ class ContextStore:
                                         (canonical(payload), time.time(), source_id))
                         if self.db.execute("SELECT 1 FROM source_span_state WHERE source_id=?", (source_id,)).fetchone():
                             self._sync_source_spans_in_transaction(
-                                source_id, generation=generation, version=version, revision=revision,
+                                source_id, generation=generation, revision=revision,
                                 raw_spans=payload["spans"],
                             )
                         self.advance()
@@ -429,7 +429,7 @@ class ContextStore:
                 self.db.execute("DELETE FROM source_span_state WHERE source_id=?", (source_id,))
             else:
                 self._sync_source_spans_in_transaction(
-                    source_id, generation=generation, version=version, revision=revision,
+                    source_id, generation=generation, revision=revision,
                     raw_spans=payload["spans"],
                 )
             current = self.advance()
@@ -1065,8 +1065,8 @@ class ContextStore:
                     (new_version, new_revision, new_hash, new_text, canonical(payload), now, source_id),
                 )
                 self._sync_source_spans_in_transaction(
-                    source_id, generation=generation, version=new_version, revision=new_revision,
-                    effective_spans=rebuilt_spans,
+                    source_id, generation=generation, revision=new_revision,
+                    raw_spans=rebuilt_spans,
                 )
                 # Keep unadmitted pending ingestion jobs aligned with the bumped revision so
                 # daily_review.enqueue() never stalls on a stale-revision Conflict and speaker
@@ -1092,43 +1092,49 @@ class ContextStore:
         return updated_count
 
     @staticmethod
-    def _compact_span_item(span: dict) -> dict:
+    def _compact_span_item(span: dict, *, include_internal_flags: bool = True) -> dict:
         item = {
             "id": span["id"],
             "recorded_at": span["recorded_at"],
             "text": span["text"],
         }
-        for key in ("is_owner", "speaker", "speaker_inferred_by_dream", "speaker_attribution_excluded",
-                    "timezone_offset", "end_at", "cluster_key", "voice_profile_id"):
+        keys = ("is_owner", "speaker", "timezone_offset", "end_at", "cluster_key", "voice_profile_id")
+        if include_internal_flags:
+            keys += ("speaker_inferred_by_dream", "speaker_attribution_excluded")
+        for key in keys:
             if key in span:
                 item[key] = span[key]
         return item
 
     def _source_override_sig(self, source_id: str) -> str:
-        ov = self.db.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM span_speaker_overrides WHERE source_id=?",
-            (source_id,),
-        ).fetchone()
-        ex_rows = self.db.execute(
-            "SELECT id FROM speaker_exclusions WHERE source_id IS NULL OR source_id=? ORDER BY id",
-            (source_id,),
-        ).fetchall()
-        ex_ids = ",".join(r[0] for r in ex_rows)
-        return f"{ov[0]}:{ov[1]}|{ex_ids}"
+        ov_rows = [
+            (r[0], r[1], r[2])
+            for r in self.db.execute(
+                "SELECT span_id, speaker, is_owner FROM span_speaker_overrides WHERE source_id=? ORDER BY span_id",
+                (source_id,),
+            ).fetchall()
+        ]
+        ex_rows = [
+            (r[0], r[1], r[2], r[3])
+            for r in self.db.execute(
+                "SELECT id, speaker, span_ids, recorded_from FROM speaker_exclusions WHERE source_id IS NULL OR source_id=? ORDER BY id",
+                (source_id,),
+            ).fetchall()
+        ]
+        if not ov_rows and not ex_rows:
+            return ""
+        return digest(canonical([ov_rows, ex_rows]))
 
     def _sync_source_spans_in_transaction(
         self,
         source_id: str,
         *,
         generation: int,
-        version: int,
         revision: str,
-        raw_spans: list[dict] | None = None,
-        effective_spans: list[dict] | None = None,
+        raw_spans: list[dict],
     ) -> int:
         """Maintains per-source monotonic span ledger (`source_spans`) in O(delta) writes."""
-        if effective_spans is None:
-            effective_spans = self._apply_speaker_overrides(source_id, raw_spans or [])
+        effective_spans = self._apply_speaker_overrides(source_id, raw_spans)
         override_sig = self._source_override_sig(source_id)
         state = self.db.execute(
             "SELECT generation, max_seq FROM source_span_state WHERE source_id=?",
@@ -1138,7 +1144,7 @@ class ContextStore:
         new_map: dict[str, str] = {}
         for sp in effective_spans:
             sid = str(sp["id"]).lower()
-            encoded = canonical(self._compact_span_item(sp))
+            encoded = canonical(self._compact_span_item(sp, include_internal_flags=False))
             new_rows.append((sid, encoded))
             new_map[sid] = encoded
 
@@ -1179,45 +1185,18 @@ class ContextStore:
             max_seq = seq
 
         self.db.execute(
-            """INSERT INTO source_span_state(source_id, generation, version, revision, max_seq, override_sig)
-               VALUES(?,?,?,?,?,?)
-               ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation, version=excluded.version,
+            """INSERT INTO source_span_state(source_id, generation, revision, max_seq, override_sig)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation,
                revision=excluded.revision, max_seq=excluded.max_seq, override_sig=excluded.override_sig""",
-            (source_id, generation, version, revision, max_seq, override_sig),
+            (source_id, generation, revision, max_seq, override_sig),
         )
         return max_seq
 
-    def read_source_delta(self, source_id: str, *, after_seq: int = 0, expected_generation: int | None = None, limit: int = 200) -> dict:
-        if type(after_seq) is not int or after_seq < 0:
-            raise ValueError("Invalid after_seq")
-        if expected_generation is not None and (type(expected_generation) is not int or expected_generation < 0):
-            raise ValueError("Invalid generation")
-        if type(limit) is not int or not 1 <= limit <= 500:
-            raise ValueError("Invalid delta limit")
-        live_row = self.source(source_id)
-        generation = int(live_row["generation"])
-        version = int(live_row["version"])
-        revision = live_row["revision"]
-        override_sig = self._source_override_sig(source_id)
-        state = self.db.execute(
-            "SELECT generation, version, revision, max_seq, override_sig FROM source_span_state WHERE source_id=?",
-            (source_id,),
-        ).fetchone()
-        if (state is None or int(state["generation"]) != generation
-                or state["revision"] != revision or state["override_sig"] != override_sig):
-            with (nullcontext() if self.db.in_transaction else self.write()):
-                live_row = self.source(source_id)
-                generation = int(live_row["generation"])
-                version = int(live_row["version"])
-                revision = live_row["revision"]
-                payload = json.loads(live_row["payload"])
-                max_seq = self._sync_source_spans_in_transaction(
-                    source_id, generation=generation, version=version, revision=revision,
-                    raw_spans=payload.get("spans") or [],
-                )
-        else:
-            max_seq = int(state["max_seq"])
-
+    def _read_source_delta_page_in_snapshot(
+        self, source_id: str, *, generation: int, version: int, revision: str,
+        max_seq: int, after_seq: int, expected_generation: int | None, limit: int,
+    ) -> dict:
         reset_required = (
             (expected_generation is not None and expected_generation != generation)
             or after_seq > max_seq
@@ -1257,6 +1236,69 @@ class ContextStore:
             "spans": spans,
             "deleted_span_ids": deleted_span_ids,
         }
+
+    def read_source_delta(self, source_id: str, *, after_seq: int = 0, expected_generation: int | None = None, limit: int = 200) -> dict:
+        if type(after_seq) is not int or after_seq < 0:
+            raise ValueError("Invalid after_seq")
+        if expected_generation is not None and (type(expected_generation) is not int or expected_generation < 0):
+            raise ValueError("Invalid generation")
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("Invalid delta limit")
+
+        # Keep sources, overrides, state, and span page on one atomic WAL snapshot to prevent torn reads.
+        started_read = not self.db.in_transaction
+        if started_read:
+            self.db.execute("BEGIN")
+        try:
+            live_row = self.source(source_id)
+            generation = int(live_row["generation"])
+            version = int(live_row["version"])
+            revision = live_row["revision"]
+            override_sig = self._source_override_sig(source_id)
+            state = self.db.execute(
+                "SELECT generation, revision, max_seq, override_sig FROM source_span_state WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            up_to_date = (
+                state is not None
+                and int(state["generation"]) == generation
+                and state["revision"] == revision
+                and state["override_sig"] == override_sig
+            )
+            if up_to_date:
+                return self._read_source_delta_page_in_snapshot(
+                    source_id, generation=generation, version=version, revision=revision,
+                    max_seq=int(state["max_seq"]), after_seq=after_seq,
+                    expected_generation=expected_generation, limit=limit,
+                )
+        finally:
+            if started_read and self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+
+        with (nullcontext() if self.db.in_transaction else self.write()):
+            live_row = self.source(source_id)
+            generation = int(live_row["generation"])
+            version = int(live_row["version"])
+            revision = live_row["revision"]
+            override_sig = self._source_override_sig(source_id)
+            state = self.db.execute(
+                "SELECT generation, revision, max_seq, override_sig FROM source_span_state WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            if (state is None or int(state["generation"]) != generation
+                    or state["revision"] != revision or state["override_sig"] != override_sig):
+                payload = json.loads(live_row["payload"])
+                max_seq = self._sync_source_spans_in_transaction(
+                    source_id, generation=generation, revision=revision,
+                    raw_spans=payload.get("spans") or [],
+                )
+            else:
+                max_seq = int(state["max_seq"])
+            return self._read_source_delta_page_in_snapshot(
+                source_id, generation=generation, version=version, revision=revision,
+                max_seq=max_seq, after_seq=after_seq,
+                expected_generation=expected_generation, limit=limit,
+            )
 
     def read_source(self, source_id, expected_revision=None, offset=0, limit=12_000, location_offset=0, compact=False):
         from personal_context import recording_locations

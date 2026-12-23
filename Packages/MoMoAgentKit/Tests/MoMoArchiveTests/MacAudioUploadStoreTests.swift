@@ -810,4 +810,154 @@ struct MacAudioUploadStoreTests {
         #expect(try await store.searchTranscripts(query: "西瓜").map(\.source.spanID) == [sp3])
         #expect(try await store.searchTranscripts(query: "橘子").isEmpty)
     }
+
+    /// Regression tests for adversarial review P0/P1 findings:
+    /// - P0-1: Interrupted multi-page `afterSeq == 0` bootstrap prunes pre-existing zombie spans across restarts.
+    /// - P0-2: Same-version multi-page replacement & generation-reset version drop mark projection pending
+    ///         instead of stalling or setting `projection_blocked = 1`, and leave zero orphaned `transcript_blocks`.
+    /// - P1-1 / P1-4 / P1-6: Empty-delta version advance, cursor-preserving `clearMacSyncedSourceRevisions()`,
+    ///         in-place order preservation on clamped/tied timestamps, and index-backed chunk anchor query plan.
+    @Test func deltaBootstrapZombiePruningProjectionSafetyTiedOrderAndCursorPreservation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let base = Date(timeIntervalSince1970: 1_790_000_000)
+
+        let c0 = UUID(), c1 = UUID()
+        let e0 = try fixture.envelope(chunkID: c0, startFrame: 0, frameCount: 32_000, sequence: 0, sealedAt: base.addingTimeInterval(2))
+        let e1 = try fixture.envelope(chunkID: c1, startFrame: 32_000, frameCount: 32_000, sequence: 1, sealedAt: base.addingTimeInterval(4))
+        for env in [e0, e1] {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        }
+        let anchor = e0.manifest.wallClockAnchor
+        let sourceID = "\(store.libraryInstanceID.uuidString.lowercased())/\(fixture.sessionID.uuidString.lowercased())"
+
+        // Seed pre-upgrade local transcript containing a zombie span + 2 tied-timestamp spans, then project to disk.
+        let zombieID = UUID(), s1 = UUID(), s2 = UUID(), s3 = UUID()
+        try await store.cacheMacRemoteTranscript(
+            sessionID: fixture.sessionID,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: zombieID, text: "已删除僵尸句", recordedAt: anchor.addingTimeInterval(0.3), endAt: anchor.addingTimeInterval(0.8), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s1, text: "同帧第一句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s2, text: "同帧第二句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "张三", isOwner: false, timezoneOffset: 28_800),
+            ],
+            macGeneration: 0,
+            macVersion: 2
+        )
+        try await store.projectPendingDocuments(sessionID: fixture.sessionID)
+        _ = try await store.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+
+        // P0-1 + P0-2: Interrupted multi-page afterSeq=0 bootstrap at SAME version (v2) onto existing projected transcript.
+        let applied1 = try await store.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: s1, text: "同帧第一句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 2,
+            deltaSource: (sourceID: sourceID, afterSeq: 0, nextSeq: 1, hasMore: true, completedRevision: nil)
+        )
+        #expect(applied1)
+        // Projecting between page 1 and page 2 must re-project cleanly without blocking!
+        try await store.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        _ = try await store.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+
+        // Simulate app restart before page 2 arrives: reopen ArchiveStore and complete bootstrap at afterSeq=1.
+        let reopened = try fixture.store()
+        let applied2 = try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: s2, text: "同帧第二句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "张三", isOwner: false, timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s3, text: "新增第三句", recordedAt: anchor.addingTimeInterval(2.5), endAt: anchor.addingTimeInterval(3.0), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 2,
+            deltaSource: (sourceID: sourceID, afterSeq: 1, nextSeq: 3, hasMore: false, completedRevision: "0:2:done:0")
+        )
+        #expect(applied2)
+        let afterBootstrap = try await reopened.transcriptSnapshot(sessionID: fixture.sessionID)
+        #expect(!afterBootstrap.document.spans.map(\.id).contains(zombieID), "Pre-bootstrap zombie span must be pruned even across restart")
+        #expect(Set(afterBootstrap.document.spans.map(\.id)) == [s1, s2, s3])
+        #expect(try await reopened.searchTranscripts(query: "已删除僵尸句").isEmpty)
+        // Same-version page 2 marked projection pending -> transcriptFileURL throws projectionPending (NOT projectionConflict!),
+        // and projectPendingDocuments(includeUnchanged: false) cleanly refreshes disk files.
+        do {
+            _ = try await reopened.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+            Issue.record("Expected projectionPending before re-projection")
+        } catch ArchiveError.projectionPending {}
+        try await reopened.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        let mdURL = try await reopened.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+        #expect(try String(contentsOf: mdURL, encoding: .utf8).contains("新增第三句"))
+
+        // P1-6: Speaker relabel on s1 (which shares clamped end frame with s2) must keep s1 BEFORE s2.
+        let beforeOrder = try await reopened.transcriptSnapshot(sessionID: fixture.sessionID).document.spans.map(\.id)
+        let s1Idx = try #require(beforeOrder.firstIndex(of: s1))
+        let s2Idx = try #require(beforeOrder.firstIndex(of: s2))
+        #expect(s1Idx < s2Idx)
+        try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: s1, text: "同帧第一句", recordedAt: anchor.addingTimeInterval(10.0), endAt: anchor.addingTimeInterval(10.5), speaker: "李四", isOwner: false, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 3,
+            deltaSource: (sourceID: sourceID, afterSeq: 3, nextSeq: 4, hasMore: false, completedRevision: "0:3:relabel:0")
+        )
+        let afterRelabel = try await reopened.transcriptSnapshot(sessionID: fixture.sessionID).document.spans
+        #expect(afterRelabel.map(\.id) == beforeOrder, "In-place speaker relabel on clamped timestamp must not scramble span order")
+
+        // P1-1: Empty delta version advance updates transcript_version to match Mac citations.
+        try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [],
+            deletedSpanIDs: [],
+            resetExisting: false,
+            macGeneration: 0,
+            macVersion: 4,
+            deltaSource: (sourceID: sourceID, afterSeq: 4, nextSeq: 4, hasMore: false, completedRevision: "0:4:bump:0")
+        )
+        #expect(try await reopened.transcriptSnapshot(sessionID: fixture.sessionID).document.version == 4)
+
+        // P1-4: clearMacSyncedSourceRevisions() clears completed revisions while preserving delta cursor.
+        try await reopened.clearMacSyncedSourceRevisions()
+        #expect(try await reopened.macSyncedSourceRevisions().isEmpty)
+        let preservedCursor = try await reopened.macSyncedSourceCursor(sourceID: sourceID)
+        #expect(preservedCursor?.generation == 0)
+        #expect(preservedCursor?.syncSeq == 4)
+
+        // P0-2 (generation bump lowering version 4 -> 1) + zero orphaned transcript_blocks.
+        try await reopened.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        let blocksBeforeGenBump = try await reopened.database.rows("SELECT COUNT(*) FROM transcript_blocks").first?.integer(0) ?? 0
+        let gen2Span = UUID()
+        try await reopened.applyMacRemoteTranscriptDelta(
+            sessionID: fixture.sessionID,
+            upsertedSpans: [
+                MacRemoteTranscriptSpanInput(id: gen2Span, text: "二代重转内容", recordedAt: anchor.addingTimeInterval(0.5), endAt: anchor.addingTimeInterval(1.0), speaker: "我", isOwner: true, timezoneOffset: 28_800),
+            ],
+            deletedSpanIDs: [],
+            resetExisting: true,
+            macGeneration: 1,
+            macVersion: 1,
+            deltaSource: (sourceID: sourceID, afterSeq: 4, nextSeq: 1, hasMore: false, completedRevision: "1:1:gen2:0")
+        )
+        let blocksAfterGenBump = try await reopened.database.rows("SELECT COUNT(*) FROM transcript_blocks").first?.integer(0) ?? 0
+        #expect(blocksAfterGenBump == blocksBeforeGenBump, "Generation bump must not leave orphaned transcript_blocks from deleted old generation")
+        try await reopened.projectPendingDocuments(sessionID: fixture.sessionID, includeUnchanged: false)
+        let gen2MD = try await reopened.transcriptFileURL(sessionID: fixture.sessionID, markdown: true)
+        #expect(try String(contentsOf: gen2MD, encoding: .utf8).contains("二代重转内容"))
+
+        // EXPLAIN QUERY PLAN for loadSessionChunkAnchors uses chunks_session with zero TEMP B-TREE.
+        let anchorPlan = try await reopened.database.rows(
+            "EXPLAIN QUERY PLAN SELECT id, epoch_id, wall_clock_anchor, start_frame, end_frame, timebase_hz FROM chunks WHERE session_id = ?",
+            [.text(fixture.sessionID.uuidString)]
+        ).compactMap { $0.string(3) }.joined(separator: "\n")
+        #expect(anchorPlan.contains("USING INDEX chunks_session"), "loadSessionChunkAnchors must use chunks_session index: \(anchorPlan)")
+        #expect(!anchorPlan.contains("TEMP B-TREE"), "loadSessionChunkAnchors must avoid SQL TEMP B-TREE: \(anchorPlan)")
+    }
 }

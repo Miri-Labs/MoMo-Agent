@@ -654,4 +654,83 @@ class ContextTests(unittest.TestCase):
         import rtc_transport
         self.assertIsNotNone(rtc_transport.permitted_route('GET', f'/context/v1/source/delta?source_id={sid}&after_seq=0&limit=200'))
 
+    def test_source_delta_atomic_wal_snapshot_override_sig_and_speaker_refresh_parity(self):
+        s1 = dict(id=str(uuid.uuid4()), recorded_at=1796011000, end_at=1796011004, text='第一句', timezone_offset=28800)
+        s2 = dict(id=str(uuid.uuid4()), recorded_at=1796011010, end_at=1796011014, text='第二句', timezone_offset=28800)
+        p1 = copy.deepcopy(self.payload)
+        p1.update(version=2, transcribed_on_mac=True, spans=[s1, s2], text_sha256=digest('\n'.join(s['text'] for s in (s1, s2))))
+        r1 = self.store.sync_source(p1)
+        sid = r1['source_id']
+
+        # 1. Mixed-case duplicate span_id is rejected cleanly in sync_source.
+        dup = copy.deepcopy(p1)
+        dup['version'] = 3
+        dup['spans'] = [s1, dict(s2, id=s1['id'].upper())]
+        dup['text_sha256'] = digest('\n'.join(s['text'] for s in dup['spans']))
+        with self.assertRaises(ValueError):
+            self.store.sync_source(dup)
+
+        # 2. span_speaker_overrides + refresh_mac_source_speakers + exclude_speaker + in-place exclusion UPDATE
+        #    MUST match read_source(compact=True) on all client-visible fields with zero spurious delta churn.
+        self.store.db.execute(
+            "INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at) VALUES(?,?,?,?,?,?)",
+            (sid, s1['id'], '张三', 0, 'test', 100.0),
+        )
+        self.store.db.execute(
+            "INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at) VALUES(?,?,?,?,?,?)",
+            (sid, s2['id'], '张三', 0, 'test', 100.0),
+        )
+        self.store.refresh_mac_source_speakers([sid])
+        d_after_refresh = self.store.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+        c_after_refresh = self.store.read_source(sid, offset=0, limit=24_000, compact=True)
+        strip_internal = lambda sp: {k: v for k, v in sp.items() if k not in ('speaker_inferred_by_dream', 'speaker_attribution_excluded')}
+        self.assertEqual(d_after_refresh['spans'], [strip_internal(sp) for sp in c_after_refresh['spans']])
+
+        # Exclude both spans, then narrow speaker_exclusions.span_ids in-place (same row id, same updated_at).
+        excl = self.store.exclude_speaker('张三', source_id=sid, span_ids=[s1['id'], s2['id']])
+        d_excl = self.store.read_source_delta(sid, after_seq=d_after_refresh['next_seq'], expected_generation=0, limit=200)
+        self.assertEqual({sp['id'] for sp in d_excl['spans']}, {s1['id'], s2['id']})
+        self.store.db.execute(
+            "UPDATE speaker_exclusions SET span_ids=? WHERE id=?",
+            (json.dumps([s2['id']]), excl['exclusion_id']),
+        )
+        d_narrow = self.store.read_source_delta(sid, after_seq=d_excl['next_seq'], expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d_narrow['spans']], [s1['id']])
+        self.assertEqual(d_narrow['spans'][0].get('speaker'), '张三')
+
+        # 3. Deterministic WAL race test: concurrent writer bumps generation between state check and span query.
+        #    Because read_source_delta uses a single BEGIN read snapshot, reader MUST see consistent gen=0 spans
+        #    (never a torn empty response claiming stale revision complete).
+        reader = ContextStore(self.store.directory)
+        writer = ContextStore(self.store.directory)
+        try:
+            # Ensure ledger is warm at gen=0.
+            warm = reader.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+            self.assertEqual(len(warm['spans']), 2)
+            injected = {'fired': False}
+
+            def trace_cb(sql):
+                if not injected['fired'] and 'FROM source_span_state' in sql:
+                    injected['fired'] = True
+                    s_new = dict(id=str(uuid.uuid4()), recorded_at=1796012000, end_at=1796012004, text='新世代', timezone_offset=28800)
+                    pg = copy.deepcopy(p1)
+                    pg.update(generation=2, version=1, spans=[s_new], text_sha256=digest(s_new['text']))
+                    writer.sync_source(pg)
+
+            reader.db.set_trace_callback(trace_cb)
+            snap = reader.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+            reader.db.set_trace_callback(None)
+            self.assertTrue(injected['fired'])
+            # Reader stayed on its atomic gen=0 snapshot and returned BOTH gen=0 spans (no silent drop!).
+            self.assertEqual(snap['generation'], 0)
+            self.assertEqual(len(snap['spans']), 2)
+            # Subsequent read sees gen=2 with reset_required=True.
+            after_gen = reader.read_source_delta(sid, after_seq=snap['next_seq'], expected_generation=0, limit=200)
+            self.assertTrue(after_gen['reset_required'])
+            self.assertEqual(after_gen['generation'], 2)
+            self.assertEqual(len(after_gen['spans']), 1)
+        finally:
+            reader.close()
+            writer.close()
+
 if __name__=='__main__': unittest.main()

@@ -464,6 +464,9 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                 ]
                 return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
             }
+            if path.hasSuffix("/v1/source/delta") {
+                return (404, [:], Data())
+            }
             if path.hasSuffix("/v1/source") {
                 counter.inc()
                 let body: [String: Any] = [
@@ -857,6 +860,9 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                     ],
                 ]
                 return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            if path.hasSuffix("/v1/source/delta") {
+                return (404, [:], Data())
             }
             if path.hasSuffix("/v1/source") {
                 let query = req.url?.query ?? ""
@@ -1318,6 +1324,9 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
                 ]
                 return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
             }
+            if path.hasSuffix("/v1/source/delta") {
+                return (404, [:], Data())
+            }
             if path.hasSuffix("/v1/source") {
                 let comps = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
                 if let limitStr = comps?.queryItems?.first(where: { $0.name == "limit" })?.value,
@@ -1632,5 +1641,128 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         uploader.retryNow()
         let diagAfterRetry = await uploader.relayDiagnosticsSummary()
         XCTAssertEqual(diagAfterRetry["audio_slow_link"], "false", "Explicit retryNow() must clear slowLinkBreatherRequired")
+    }
+
+    /// P0-3 & P1-3 regression:
+    /// 1) Legacy Python Relay / WebRTC peers reject `/v1/source/delta` with a `TransientTransportError`
+    ///    (`RelayError.unavailable`). Coordinator must tentatively probe `/v1/source` and latch fallback
+    ///    ONLY once `/v1/source` succeeds (without latching on genuine link outages where both fail).
+    /// 2) Anti-starvation `preferOldest` considers `pendingCount + failedCount > 1` so failed DERP backlog
+    ///    chunks still interleave when only 1 fresh pending chunk exists.
+    func testLegacyRelayFallbackLatchingAndFailedBacklogAntiStarvation() async throws {
+        final class LegacyRelayTransport: AgentTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var deltaCalls = 0
+            var sourceCalls = 0
+            var outage = true
+            let sourceID: String
+            let spanID: String
+            let recordedAt: Double
+            var requiresExclusiveRouting: Bool { true }
+
+            init(sourceID: String, spanID: String, recordedAt: Double) {
+                self.sourceID = sourceID; self.spanID = spanID; self.recordedAt = recordedAt
+            }
+            func setOutage(_ value: Bool) { lock.withLock { outage = value } }
+            func counts() -> (delta: Int, source: Int) { lock.withLock { (deltaCalls, sourceCalls) } }
+
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                let path = request.url?.path ?? ""
+                let isOutage = lock.withLock { outage }
+                if path.hasSuffix("/v1/sources") {
+                    let body: [String: Any] = [
+                        "revision": 1,
+                        "items": [["id": sourceID, "revision": "1:2:r1:0", "text_sha256": "r1", "total_characters": 4, "preview": "旧端", "recorded_at": recordedAt]],
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: body)
+                    return AgentByteStream(status: 200, contentType: "application/json", retryAfter: nil, chunks: AsyncThrowingStream { c in c.yield(data); c.finish() })
+                }
+                if path.hasSuffix("/v1/source/delta") {
+                    lock.withLock { deltaCalls += 1 }
+                    throw RelayError.unavailable
+                }
+                if path.hasSuffix("/v1/source") {
+                    lock.withLock { sourceCalls += 1 }
+                    if isOutage { throw RelayError.unavailable }
+                    let body: [String: Any] = [
+                        "source_id": sourceID, "source_revision": "1:2:r1:0", "text_sha256": "r1",
+                        "offset": 0, "end": 4, "total_characters": 4, "truncated": false, "text": "",
+                        "spans": [["id": spanID, "recorded_at": recordedAt, "end_at": recordedAt + 0.5, "text": "旧端回退", "speaker": "我", "is_owner": true, "timezone_offset": 28800]],
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: body)
+                    return AgentByteStream(status: 200, contentType: "application/json", retryAfter: nil, chunks: AsyncThrowingStream { c in c.yield(data); c.finish() })
+                }
+                let ok = Data("{\"statuses\":{}}".utf8)
+                return AgentByteStream(status: 200, contentType: "application/json", retryAfter: nil, chunks: AsyncThrowingStream { c in c.yield(ok); c.finish() })
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoRelayFallback-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID(), session = UUID()
+        let base = Date().addingTimeInterval(-120)
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        _ = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: 1, wallClock: base)
+        let sourceID = "\(archive.libraryInstanceID.uuidString.lowercased())/\(session.uuidString.lowercased())"
+        let spanID = UUID().uuidString.lowercased()
+        let transport = LegacyRelayTransport(sourceID: sourceID, spanID: spanID, recordedAt: base.timeIntervalSince1970)
+        let client = try AgentClient(baseURL: URL(string: "https://relay.example.com/context")!, credential: "tok", assistantID: UUID(), transport: transport)
+        let uploader = AudioUploadCoordinator(archive: archive, deviceID: device, speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe })
+
+        // Pass 1: genuine outage -> BOTH delta and legacy /v1/source fail, so delta must NOT be latched off.
+        await uploader.syncRemoteTranscriptsFromMac(quickBackground: true)
+        XCTAssertEqual(transport.counts().delta, 1)
+        XCTAssertEqual(transport.counts().source, 1)
+
+        // Pass 2: link healthy on legacy Relay Mac -> delta throws RelayError.unavailable, legacy /v1/source succeeds and latches fallback!
+        transport.setOutage(false)
+        await uploader.syncRemoteTranscriptsFromMac(quickBackground: true)
+        XCTAssertEqual(transport.counts().delta, 2)
+        XCTAssertEqual(transport.counts().source, 2)
+        let snap = try await archive.transcriptSnapshot(sessionID: session)
+        XCTAssertEqual(snap.document.spans.first?.text, "旧端回退")
+
+        // Pass 3 (force): delta is now latched off so it goes straight to /v1/source without hitting delta again.
+        await uploader.syncRemoteTranscriptsFromMac(force: true, quickBackground: true)
+        XCTAssertEqual(transport.counts().delta, 2, "Once legacy Relay fallback succeeds, coordinator must not re-probe delta and tear down room")
+        XCTAssertEqual(transport.counts().source, 3)
+
+        // P1-3: Verify failed backlog chunks (failedCount > 0, pendingCount == 1) still interleave oldest-first.
+        let failRoot = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoFailedBacklog-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: failRoot) }
+        let failArchive = try ArchiveStore(rootURL: failRoot, receiverDeviceID: device)
+        let now = Date()
+        var ids: [UUID] = []
+        for i in 0..<4 {
+            let c = try await stagePCMChunk(in: failArchive, root: failRoot, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(Double(-3600 + i * 60)))
+            ids.append(c.chunkID)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Mark oldest 3 chunks as `failed` (due immediately) leaving only 1 fresh `pending` chunk.
+        for cid in ids.prefix(3) {
+            try await failArchive.markMacAudioChunkFailed(chunkID: cid, error: "408", now: now.addingTimeInterval(-60), retryDelay: 0)
+        }
+        final class SeqCap: @unchecked Sendable {
+            private let lock = NSLock()
+            var order: [String] = []
+            func add(_ s: String) { lock.withLock { order.append(s) } }
+            var value: [String] { lock.withLock { order } }
+        }
+        let seqCap = SeqCap()
+        let slowClient = try makeStubClient { req, body in
+            if req.url?.path.hasSuffix("/v1/audio/chunks") == true {
+                Thread.sleep(forTimeInterval: 0.45)
+                let meta = Self.decodeMeta(from: req) ?? [:]
+                let cid = (meta["chunk_id"] as? String ?? "").lowercased()
+                seqCap.add(cid)
+                let r: [String: Any] = ["accepted": true, "deduplicated": false, "chunk_id": cid, "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")", "sha256": Self.sha256Hex(body), "transcription_status": "pending"]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: r))
+            }
+            return (200, [:], Data("{\"items\":[]}".utf8))
+        }
+        let failUploader = AudioUploadCoordinator(archive: failArchive, deviceID: device, speechStatusProvider: { [probe = MacSpeechStatusProbe(client: slowClient)] in probe })
+        await failUploader.drainUploadQueue()
+        // Expected: newest pending (ids[3]), newest failed (ids[2]), then oldest failed (ids[0]) before ids[1]!
+        XCTAssertEqual(seqCap.value, [ids[3], ids[2], ids[0], ids[1]].map { $0.uuidString.lowercased() })
     }
 }

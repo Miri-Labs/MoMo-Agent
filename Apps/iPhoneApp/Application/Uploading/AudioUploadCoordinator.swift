@@ -131,6 +131,9 @@ final class AudioUploadCoordinator {
     }
 
     private func resetAdaptiveSizing(preserveSlowLink: Bool = false) {
+        consecutiveTransportOutages = 0
+        batchEndpointSupported = nil
+        deltaEndpointSupported = nil
         adaptiveMaxChunksPerBatch = Self.initialBatchChunks
         adaptiveMaxBytesPerBatch = Self.initialBatchBytes
         adaptiveMaxConcurrentBatches = 1
@@ -225,9 +228,6 @@ final class AudioUploadCoordinator {
 
     func foreground() {
         guard pollTask == nil else { return }
-        batchEndpointSupported = nil
-        deltaEndpointSupported = nil
-        consecutiveTransportOutages = 0
         resetAdaptiveSizing(preserveSlowLink: true)
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -302,9 +302,6 @@ final class AudioUploadCoordinator {
     func handleNetworkPathRecovered() {
         Task { [weak self] in
             guard let self else { return }
-            self.consecutiveTransportOutages = 0
-            self.batchEndpointSupported = nil
-            self.deltaEndpointSupported = nil
             self.resetAdaptiveSizing(preserveSlowLink: false)
             try? await self.archive.resetTransientMacAudioUploadBackoff()
             await self.refreshCounts()
@@ -321,9 +318,6 @@ final class AudioUploadCoordinator {
 
     func retryNow() {
         lastError = nil
-        consecutiveTransportOutages = 0
-        batchEndpointSupported = nil
-        deltaEndpointSupported = nil
         resetAdaptiveSizing(preserveSlowLink: false)
         Task { [weak self] in
             guard let self else { return }
@@ -666,8 +660,8 @@ final class AudioUploadCoordinator {
                     max(effectiveMaxChunks, effectiveMaxChunks * effectiveConcurrentBatches)
                 )
             }
-            // Interleave 2 newest : 1 oldest so live chunks stay responsive while backlog holes never starve.
-            let preferOldest = pendingCount > 1 && uploadsSinceOldestBackfill >= 2
+            // Interleave 2 newest : 1 oldest so live chunks stay responsive while backlog/failed holes never starve.
+            let preferOldest = (pendingCount + failedCount) > 1 && uploadsSinceOldestBackfill >= 2
             guard var pending = try? await archive.pendingMacAudioUploads(limit: fetchLimit, oldestFirst: preferOldest) else { break }
             var batch = pending.filter { !attemptedInPass.contains($0.chunkID) }
             var usedOldestOrder = preferOldest
@@ -1842,18 +1836,25 @@ final class AudioUploadCoordinator {
         }
     }
 
-    private func shouldFallbackFromDeltaEndpoint(_ error: Error) -> Bool {
+    private enum DeltaSyncOutcome {
+        case handled(Bool)
+        case fallback(latchImmediately: Bool)
+    }
+
+    private func deltaFallbackMode(for error: Error) -> Bool? {
         if case AgentClientError.http(let status, _, _, _) = error,
            status == 404 || status == 405 || status == 501 {
             return true
         }
-        if error is DecodingError {
-            return true
+        // Legacy Python Relay (`RelayError.unavailable` / `.protocolFailure`) and legacy WebRTC
+        // (`AgentRTCError.disconnected`) reject unknown allowlist routes via `TransientTransportError`.
+        // Probe fallback tentatively on unproven peers; only latch once legacy `/v1/source` succeeds.
+        if deltaEndpointSupported == nil,
+           let transient = error as? any TransientTransportError,
+           transient.isTransientTransportFailure {
+            return false
         }
-        if deltaEndpointSupported == nil, case RelayError.protocolFailure = error {
-            return true
-        }
-        return false
+        return nil
     }
 
     private nonisolated static func mapSourceTextSpansOffMainActor(
@@ -1880,7 +1881,7 @@ final class AudioUploadCoordinator {
     }
 
     /// Incrementally pulls only spans added/modified/deleted since the persisted `(generation, sync_seq)` cursor.
-    /// Returns `nil` when the connected Mac does not support `/v1/source/delta` so the caller falls back cleanly.
+    /// Returns `.fallback` when the connected Mac does not support `/v1/source/delta`.
     private func downloadAndCacheMacSourceDelta(
         _ initialSource: ContextSource,
         sessionUUID: UUID,
@@ -1888,11 +1889,10 @@ final class AudioUploadCoordinator {
         timeout: TimeInterval,
         notifyImmediately: Bool,
         quickBackground: Bool
-    ) async throws -> Bool? {
+    ) async throws -> DeltaSyncOutcome {
         let savedCursor = try await archive.macSyncedSourceCursor(sourceID: initialSource.id)
         var afterSeq = savedCursor?.syncSeq ?? 0
         var expectedGeneration = savedCursor?.generation
-        var fullBootstrapIDs: Set<UUID>? = (afterSeq == 0) ? Set<UUID>() : nil
         let pageLimit = (!client.supportsLargePayloads || quickBackground || slowLinkBreatherRequired) ? 200 : 500
         var didApplyAny = false
         var pageGuard = 0
@@ -1911,9 +1911,11 @@ final class AudioUploadCoordinator {
                 )
                 deltaEndpointSupported = true
             } catch {
-                if !didApplyAny && shouldFallbackFromDeltaEndpoint(error) {
-                    deltaEndpointSupported = false
-                    return nil
+                if !didApplyAny, let latchImmediately = deltaFallbackMode(for: error) {
+                    if latchImmediately {
+                        deltaEndpointSupported = false
+                    }
+                    return .fallback(latchImmediately: latchImmediately)
                 }
                 if didApplyAny && notifyImmediately {
                     await onTranscriptsUpdated()
@@ -1923,41 +1925,33 @@ final class AudioUploadCoordinator {
 
             let inputs = await Self.mapSourceTextSpansOffMainActor(page.spans)
             let deletedIDs = Set(page.deletedSpanIds.compactMap(UUID.init(uuidString:)))
-            if page.resetRequired {
-                fullBootstrapIDs = Set<UUID>()
-            }
-            if fullBootstrapIDs != nil {
-                for item in inputs { fullBootstrapIDs?.insert(item.id) }
-                for del in deletedIDs { fullBootstrapIDs?.remove(del) }
-            }
-            let retainOnly: Set<UUID>? = (!page.hasMore && fullBootstrapIDs.map { !$0.isEmpty } == true)
-                ? fullBootstrapIDs
-                : nil
-
-            try await archive.applyMacRemoteTranscriptDelta(
+            let applied = try await archive.applyMacRemoteTranscriptDelta(
                 sessionID: sessionUUID,
                 upsertedSpans: inputs,
                 deletedSpanIDs: deletedIDs,
                 resetExisting: page.resetRequired,
-                retainOnlySpanIDs: retainOnly,
                 macGeneration: page.generation,
-                macVersion: page.version
+                macVersion: page.version,
+                deltaSource: (
+                    sourceID: initialSource.id,
+                    afterSeq: afterSeq,
+                    nextSeq: page.nextSeq,
+                    hasMore: page.hasMore,
+                    completedRevision: page.hasMore ? nil : page.sourceRevision
+                )
             )
-            try? await archive.setMacSyncedSourceCursor(
-                sourceID: initialSource.id,
-                generation: page.generation,
-                syncSeq: page.nextSeq,
-                completedRevision: page.hasMore ? nil : page.sourceRevision
-            )
+            guard applied else { return .handled(false) }
             if !inputs.isEmpty || !deletedIDs.isEmpty || page.resetRequired {
                 didApplyAny = true
             }
-            if !page.hasMore {
+            if page.hasMore {
+                knownSourceRevisions.removeValue(forKey: initialSource.id)
+            } else {
                 knownSourceRevisions[initialSource.id] = page.sourceRevision
                 if notifyImmediately && didApplyAny {
                     await onTranscriptsUpdated()
                 }
-                return true
+                return .handled(true)
             }
             guard page.nextSeq > afterSeq || page.resetRequired else { break }
             afterSeq = page.nextSeq
@@ -1967,7 +1961,7 @@ final class AudioUploadCoordinator {
         if notifyImmediately && didApplyAny {
             await onTranscriptsUpdated()
         }
-        return false
+        return .handled(false)
     }
 
     private func downloadAndCacheMacSource(
@@ -1979,8 +1973,9 @@ final class AudioUploadCoordinator {
         notifyImmediately: Bool = true,
         quickBackground: Bool = false
     ) async throws -> Bool {
+        var tentativeDeltaFallback = false
         if !restoreIfMissing && deltaEndpointSupported != false {
-            if let handled = try await downloadAndCacheMacSourceDelta(
+            switch try await downloadAndCacheMacSourceDelta(
                 initialSource,
                 sessionUUID: sessionUUID,
                 client: client,
@@ -1988,7 +1983,10 @@ final class AudioUploadCoordinator {
                 notifyImmediately: notifyImmediately,
                 quickBackground: quickBackground
             ) {
-                return handled
+            case .handled(let complete):
+                return complete
+            case .fallback(let latchImmediately):
+                tentativeDeltaFallback = !latchImmediately
             }
         }
         var currentSource = initialSource
@@ -2046,6 +2044,10 @@ final class AudioUploadCoordinator {
                         compact: true,
                         timeout: timeout
                     )
+                    if tentativeDeltaFallback {
+                        deltaEndpointSupported = false
+                        tentativeDeltaFallback = false
+                    }
                     guard textPage.sourceRevision == currentSource.revision, textPage.offset == textOffset,
                           textPage.end >= textOffset, textPage.end <= textPage.totalCharacters,
                           textPage.nextOffset == (textPage.end < textPage.totalCharacters ? textPage.end : nil),
