@@ -144,8 +144,7 @@ struct ChatRendererView: View {
                         readingPosition: onReadingPosition, systemAction: onSystemAction,
                         attachment: onAttachment, attachmentAction: onAttachmentAction, retryMessage: onRetryMessage,
                         quickReply: onQuickReply, messageFeedback: onMessageFeedback,
-                        choiceDecision: onChoiceDecision, loadOlder: onLoadOlder,
-                        dismissKeyboard: onDismissKeyboard
+                        choiceDecision: onChoiceDecision, loadOlder: onLoadOlder
                     )
                     .opacity(rendererReady ? 1 : 0)
                     .accessibilityHidden(!rendererReady)
@@ -367,13 +366,15 @@ private struct ChatWebSurface: NSViewRepresentable {
     let messageFeedback: (String, String?) -> Void
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     let loadOlder: (() -> Void)?
-    let dismissKeyboard: (() -> Void)?
 
-    func makeCoordinator() -> ChatWebCoordinator {
-        let coordinator = ChatWebCoordinator(failed: failed, open: open, regenerate: regenerate, readingPosition: readingPosition, systemAction: systemAction)
+    private func syncCallbacks(_ coordinator: ChatWebCoordinator) {
+        coordinator.failed = failed
         coordinator.rendered = rendered
         coordinator.recovering = recovering
-        coordinator.setActive(active)
+        coordinator.open = open
+        coordinator.regenerate = regenerate
+        coordinator.readingPosition = readingPosition
+        coordinator.systemAction = systemAction
         coordinator.attachment = attachment
         coordinator.attachmentAction = attachmentAction
         coordinator.retryMessage = retryMessage
@@ -381,17 +382,18 @@ private struct ChatWebSurface: NSViewRepresentable {
         coordinator.onMessageFeedback = messageFeedback
         coordinator.onChoiceDecision = choiceDecision
         coordinator.onLoadOlder = loadOlder
-        coordinator.onDismissKeyboard = dismissKeyboard
         coordinator.setBaseBottomInset(baseBottomInset)
         if let composerScroll {
             coordinator.setKeyboardBottomInset(composerScroll.bottomInset)
-            composerScroll.onBottomInsetChange = { [weak coordinator] inset in
-                coordinator?.setKeyboardBottomInset(inset)
-            }
-            composerScroll.onAnimatedJumpToBottom = { [weak coordinator] in
-                coordinator?.jumpToBottomAnimated()
-            }
+            composerScroll.onBottomInsetChange = { [weak coordinator] in coordinator?.setKeyboardBottomInset($0) }
+            composerScroll.onAnimatedJumpToBottom = { [weak coordinator] in coordinator?.jumpToBottomAnimated() }
         }
+    }
+
+    func makeCoordinator() -> ChatWebCoordinator {
+        let coordinator = ChatWebCoordinator(failed: failed, open: open, regenerate: regenerate, readingPosition: readingPosition, systemAction: systemAction)
+        syncCallbacks(coordinator)
+        coordinator.setActive(active)
         return coordinator
     }
 
@@ -428,32 +430,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         if context.coordinator.lastAppliedDark != dark {
             configureBackground(web, coordinator: context.coordinator)
         }
-        context.coordinator.failed = failed
-        context.coordinator.rendered = rendered
-        context.coordinator.recovering = recovering
-        context.coordinator.open = open
-        context.coordinator.regenerate = regenerate
-        context.coordinator.readingPosition = readingPosition
-        context.coordinator.systemAction = systemAction
-        context.coordinator.attachment = attachment
-        context.coordinator.attachmentAction = attachmentAction
-        context.coordinator.retryMessage = retryMessage
-        context.coordinator.quickReply = quickReply
-        context.coordinator.onMessageFeedback = messageFeedback
-        context.coordinator.onChoiceDecision = choiceDecision
-        context.coordinator.onLoadOlder = loadOlder
-        context.coordinator.onDismissKeyboard = dismissKeyboard
-        context.coordinator.setBaseBottomInset(baseBottomInset)
-        if let composerScroll {
-            let coordinator = context.coordinator
-            coordinator.setKeyboardBottomInset(composerScroll.bottomInset)
-            composerScroll.onBottomInsetChange = { [weak coordinator] inset in
-                coordinator?.setKeyboardBottomInset(inset)
-            }
-            composerScroll.onAnimatedJumpToBottom = { [weak coordinator] in
-                coordinator?.jumpToBottomAnimated()
-            }
-        }
+        syncCallbacks(context.coordinator)
         if !active { context.coordinator.setActive(false) }
         let appearance = ChatRenderPayload.Appearance(dark: dark, reduceMotion: reduceMotion, scale: scale, headerInset: headerInset)
         context.coordinator.update(.init(snapshot: snapshot, appearance: appearance), scrollRequest: scrollRequest)
@@ -522,7 +499,6 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onLoadOlder: (() -> Void)? = nil
-    var onDismissKeyboard: (() -> Void)? = nil
     var rendered: () -> Void = {}
     var recovering: () -> Void = {}
     var bubbleRegions: [ChatBubbleRegion] = []
