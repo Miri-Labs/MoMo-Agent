@@ -96,6 +96,114 @@ final class ChatRendererTests: XCTestCase {
         XCTAssertTrue(items.contains { if case .timestamp = $0 { return true }; return false })
     }
 
+    func testMuseFileTransferCardsIntegrateInto21And6SpineAndRenderWithoutWKWebView() async throws {
+        // Build tiny valid PNG for photo & video poster
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 100))
+        let photoPNG = renderer.pngData { ctx in
+            UIColor(red: 0.14, green: 0.22, blue: 0.48, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 100))
+        }
+        let posterRenderer = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 100))
+        let posterJPEG = posterRenderer.jpegData(withCompressionQuality: 0.8) { ctx in
+            UIColor(red: 0.10, green: 0.14, blue: 0.30, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 100))
+        }
+        let htmlDoc = AgentAttachment(
+            name: "你好，我是 MoMo.html",
+            kind: .document,
+            mediaType: "text/html",
+            byteCount: 9_216,
+            text: "<!doctype html><html><head><title>你好，我是 MoMo</title></head><body><h1>嗨，我是 MoMo</h1><p>随手做的轻交互卡片，支持多语言打招呼和 Canvas 小烟花。</p><button>换一种语言</button><button>放个小烟花</button></body></html>"
+        )
+        let photoAtt = AgentAttachment(
+            name: "starry-night-cat.png",
+            kind: .image,
+            mediaType: "image/png",
+            byteCount: photoPNG.count,
+            data: photoPNG,
+            preview: photoPNG
+        )
+        let videoAtt = AgentAttachment(
+            name: "starry-night-cat.mp4",
+            kind: .document,
+            mediaType: "video/mp4",
+            byteCount: 2_400_000,
+            data: Data([0x00, 0x00, 0x00, 0x18]),
+            preview: posterJPEG,
+            durationSeconds: 8.0
+        )
+        let mdDoc = AgentAttachment(
+            name: "文件传输 UI 升级备忘.md",
+            kind: .document,
+            mediaType: "text/markdown",
+            byteCount: 14_336,
+            text: "# 文件传输 UI 升级备忘\n聚焦 4 项核心改动：HTML 活窗首屏缩略、图片/MP4 零边框直出与 PR #439 21/6 脊柱融合。"
+        )
+
+        let msg1 = AgentChatMessage(
+            id: "a-html", turnID: "t-html", role: "assistant",
+            blocks: [
+                .init(id: "a-html:text", content: .text("好嘞，给你做了一个小交互页～")),
+                .init(id: "a-html:att", content: .attachment(htmlDoc))
+            ],
+            state: .complete
+        )
+        let msg2 = AgentChatMessage(
+            id: "a-media", turnID: "t-media", role: "assistant",
+            blocks: [
+                .init(id: "a-media:text", content: .text("图片和视频都做好啦 🌙")),
+                .init(id: "a-media:photo", content: .attachment(photoAtt)),
+                .init(id: "a-media:video", content: .attachment(videoAtt)),
+                .init(id: "a-media:md", content: .attachment(mdDoc))
+            ],
+            state: .complete
+        )
+        let snapshot = ChatRenderSnapshot(
+            sessionID: UUID(),
+            messages: [msg1, msg2],
+            busy: false, stopped: false, readingPosition: nil, contextState: .idle, canRegenerate: true
+        )
+        let items = NativeChatModel.buildItems(from: snapshot)
+        // Expected continuous assistant spine across both turns:
+        // [bubble1(first), html(middle), bubble2(middle), photo(middle), video(middle), md(last)]
+        let spinePositions: [NativeBubblePosition] = items.compactMap { item in
+            switch item {
+            case .assistantBubble(let r): return r.spinePosition
+            case .assistantAttachment(let r): return r.spinePosition
+            default: return nil
+            }
+        }
+        XCTAssertEqual(spinePositions, [.first, .middle, .middle, .middle, .middle, .last])
+
+        let attRows = items.compactMap { if case .assistantAttachment(let r) = $0 { return r }; return nil }
+        XCTAssertEqual(attRows.map(\.item.cardKind), ["html", "image", "video", "markdown"])
+        XCTAssertEqual(attRows[0].item.title, "你好，我是 MoMo")
+        XCTAssertEqual(attRows[0].item.htmlPreview?.heading, "嗨，我是 MoMo")
+        XCTAssertEqual(attRows[0].item.htmlPreview?.actions, ["换一种语言", "放个小烟花"])
+        XCTAssertEqual(attRows[1].item.aspectRatio ?? 0, 0.8, accuracy: 0.02)
+        XCTAssertEqual(attRows[2].item.duration, "0:08")
+        XCTAssertEqual(attRows[2].item.aspectRatio ?? 0, 1.6, accuracy: 0.02)
+        XCTAssertTrue(attRows[3].item.excerpt?.contains("聚焦 4 项核心改动") == true)
+
+        // Live UIKit render check in both light and dark modes (zero WKWebView inside transcript)
+        for dark in [false, true] {
+            let (window, previous) = try makeWindow()
+            let host = UIHostingController(
+                rootView: ChatRendererView(snapshot: snapshot)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+            )
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+
+            let cv = try XCTUnwrap(findSubview(ofType: NativeChatCollectionView.self, in: host.view))
+            XCTAssertNil(findSubview(ofType: WKWebView.self, in: host.view), "HTML live window card on iOS must stay native UIKit without WKWebView")
+            XCTAssertEqual(cv.numberOfItems(inSection: 0), 6)
+        }
+    }
+
     func testMarkdownBlocksCodeTablesMathCitationsAndChoiceCards() {
         let sourceURL = "momoagent://source/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222?version=1&generation=0"
         let md = """

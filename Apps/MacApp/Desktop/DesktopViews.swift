@@ -1802,6 +1802,7 @@ struct DesktopChat: View {
     @Binding var inspectorWidth: CGFloat
     @State private var composerScroll = ComposerScroll()
     @State private var previewAttachment: AgentAttachment?
+    @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @Environment(\.accessibilityReduceMotion) private var reduced
 
@@ -1855,7 +1856,10 @@ struct DesktopChat: View {
                             isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
-                            onPreviewAttachment: { previewAttachment = $0 },
+                            onPreviewAttachment: { item, action in
+                                previewAttachmentAction = action
+                                previewAttachment = item
+                            },
                             onNavigateSources: {
                                 model.failure = nil
                                 model.selection = "sources"
@@ -1897,7 +1901,10 @@ struct DesktopChat: View {
                         store: store,
                         focusRequestToken: composerFocusToken,
                         onSent: { composerScroll.requestLatest() },
-                        onPreviewAttachment: { previewAttachment = $0 },
+                        onPreviewAttachment: {
+                            previewAttachmentAction = .preview
+                            previewAttachment = $0
+                        },
                         onError: { model.failure = $0 }
                     )
                     .frame(maxWidth: 724)
@@ -2009,7 +2016,10 @@ struct DesktopChat: View {
                 await model.loadContextIfStale(maxAge: 15)
             }
         }
-        .clientAttachmentPreviewPresenter($previewAttachment) { item in
+        .onChange(of: previewAttachment != nil) { _, presenting in
+            if !presenting { previewAttachmentAction = .preview }
+        }
+        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction) { item in
             guard let store = model.taskStore else { return item }
             return try await store.resolveAttachment(item)
         }
@@ -2163,7 +2173,7 @@ private struct DesktopChatTranscriptStage: View {
     let isChatVisible: Bool
     let isChatSelected: Bool
     let onReadingPosition: (ChatReadingPosition) -> Void
-    let onPreviewAttachment: (AgentAttachment) -> Void
+    let onPreviewAttachment: (AgentAttachment, ChatAttachmentAction) -> Void
     let onNavigateSources: () -> Void
     let onError: (String) -> Void
 
@@ -2181,7 +2191,12 @@ private struct DesktopChatTranscriptStage: View {
             onReadingPosition: onReadingPosition,
             onAttachment: { id in
                 if let att = store.attachment(id: id) {
-                    onPreviewAttachment(att)
+                    onPreviewAttachment(att, .preview)
+                }
+            },
+            onAttachmentAction: { id, action in
+                if let att = store.attachment(id: id) {
+                    onPreviewAttachment(att, action)
                 }
             },
             onRetryMessage: { id in

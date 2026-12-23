@@ -895,4 +895,66 @@ test('mobile chat locks pinch-to-zoom on native iOS and Android/Web while preser
   assert.ok(nativeSurface.includes('bouncesZoom = false'), 'NativeChatSurface.swift: must disable bouncesZoom');
   assert.ok(nativeSurface.includes('pinchGestureRecognizer?.isEnabled = false'), 'NativeChatSurface.swift: must disable pinchGestureRecognizer');
 });
+
+test('Muse file transfer card classification, extension stripping, HTML sandbox sanitization, and 21/6 spine CSS', () => {
+  assert.equal(core.stripFileExtension('Hello-From-MoMo.html'), 'Hello-From-MoMo');
+  assert.equal(core.stripFileExtension('文件传输UI升级备忘.md'), '文件传输UI升级备忘');
+  assert.equal(core.stripFileExtension('starry-night-cat.mp4'), 'starry-night-cat');
+  assert.equal(core.stripFileExtension('report.v2'), 'report.v2');
+
+  assert.equal(core.classifyAttachmentCard({ kind: 'image', name: 'cat.jpg' }), 'image');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'video/mp4', name: 'clip.mp4' }), 'video');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'text/html', name: 'demo.html' }), 'html');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'text/html', name: 'story.html', htmlPreview: { isStory: true } }), 'story');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'text/markdown', name: 'notes.md' }), 'markdown');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', name: 'spec.pdf' }), 'document');
+  assert.equal(core.classifyAttachmentCard({ isGenerating: true, name: 'clip.mp4' }), 'generating');
+
+  const sanitized = core.sanitizeHtmlPreviewSrcdoc(
+    '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://evil.example"><script>alert(1)</script></head><body><h1>Hi</h1><iframe src="https://evil.example"></iframe></body></html>'
+  );
+  assert.ok(sanitized.includes("Content-Security-Policy"));
+  assert.ok(sanitized.includes("default-src 'none'"));
+  assert.ok(!sanitized.toLowerCase().includes('<script'));
+  assert.ok(!sanitized.toLowerCase().includes('<iframe'));
+  assert.ok(!sanitized.toLowerCase().includes('http-equiv="refresh"'));
+  assert.ok(sanitized.includes('<h1>Hi</h1>'));
+
+  // Text bubble + photo card + text bubble + video card form one continuous 21/6 spine
+  const mixedEntries = [
+    { kind: 'bubble', role: 'assistant', turnKey: 0 },
+    { kind: 'bubble', role: 'assistant', turnKey: 0 },
+    { kind: 'bubble', role: 'assistant', turnKey: 1 },
+    { kind: 'bubble', role: 'assistant', turnKey: 1 }
+  ];
+  const mixedPos = JSON.parse(JSON.stringify(core.computeBubblePositions(mixedEntries)));
+  assert.deepEqual(mixedPos, [
+    { pos: 'first', continuesToNextTurn: false },
+    { pos: 'middle', continuesToNextTurn: true },
+    { pos: 'middle', continuesToNextTurn: false },
+    { pos: 'last', continuesToNextTurn: false }
+  ]);
+
+  for (const baseDir of [web, path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat')]) {
+    const css = fs.readFileSync(path.join(baseDir, 'chat.css'), 'utf8');
+    const js = fs.readFileSync(path.join(baseDir, 'chat.js'), 'utf8');
+    for (const token of [
+      '.assistant-card[data-pos="first"]',
+      '.assistant-card[data-pos="middle"]',
+      '.assistant-card[data-pos="last"]',
+      '.assistant-media-photo',
+      '.assistant-media-video',
+      '.video-play-orb',
+      '.video-duration',
+      '.assistant-stage-card',
+      '.assistant-doc-card',
+      '.card-menu-popover',
+      '.assistant-gen-card'
+    ]) {
+      assert.ok(css.includes(token), `${baseDir}/chat.css: missing ${token}`);
+    }
+    assert.ok(js.includes("iframe.setAttribute('sandbox', '')"), `${baseDir}/chat.js: HTML live card must use strict sandbox=''`);
+    assert.ok(js.includes("card.classList.contains('assistant-card')"), `${baseDir}/chat.js: syncBubbleSpineGroups must include assistant-card`);
+  }
+});
 console.log(`${passed} renderer core tests passed`);

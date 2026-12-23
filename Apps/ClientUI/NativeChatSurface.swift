@@ -46,6 +46,7 @@ struct NativeChatSurface: UIViewRepresentable {
     let readingPosition: (ChatReadingPosition) -> Void
     let systemAction: (UUID) -> Void
     let attachment: (UUID) -> Void
+    var attachmentAction: ((UUID, ChatAttachmentAction) -> Void)? = nil
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
     let messageFeedback: (String, String?) -> Void
@@ -101,6 +102,7 @@ struct NativeChatSurface: UIViewRepresentable {
         coordinator.readingPosition = readingPosition
         coordinator.systemAction = systemAction
         coordinator.attachment = attachment
+        coordinator.attachmentAction = attachmentAction
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
         coordinator.onMessageFeedback = messageFeedback
@@ -163,6 +165,7 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     var readingPosition: (ChatReadingPosition) -> Void = { _ in }
     var systemAction: (UUID) -> Void = { _ in }
     var attachment: (UUID) -> Void = { _ in }
+    var attachmentAction: ((UUID, ChatAttachmentAction) -> Void)? = nil
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
@@ -219,7 +222,7 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
         cv.register(NativeUserTurnCell.self, forCellWithReuseIdentifier: NativeUserTurnCell.reuseID)
         cv.register(NativeProcessCell.self, forCellWithReuseIdentifier: NativeProcessCell.reuseID)
         cv.register(NativeAssistantBubbleCell.self, forCellWithReuseIdentifier: NativeAssistantBubbleCell.reuseID)
-        cv.register(NativeAssistantAttachmentsCell.self, forCellWithReuseIdentifier: NativeAssistantAttachmentsCell.reuseID)
+        cv.register(NativeAssistantAttachmentCell.self, forCellWithReuseIdentifier: NativeAssistantAttachmentCell.reuseID)
         cv.register(NativeTypingCell.self, forCellWithReuseIdentifier: NativeTypingCell.reuseID)
 
         dataSource = UICollectionViewDiffableDataSource<Int, String>(collectionView: cv) { [weak self] cv, indexPath, itemID in
@@ -253,8 +256,8 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
                 let cell = cv.dequeueReusableCell(withReuseIdentifier: NativeAssistantBubbleCell.reuseID, for: indexPath) as! NativeAssistantBubbleCell
                 cell.configure(row, dark: dark, scale: scale, delegate: self)
                 return cell
-            case .assistantAttachments(let row):
-                let cell = cv.dequeueReusableCell(withReuseIdentifier: NativeAssistantAttachmentsCell.reuseID, for: indexPath) as! NativeAssistantAttachmentsCell
+            case .assistantAttachment(let row):
+                let cell = cv.dequeueReusableCell(withReuseIdentifier: NativeAssistantAttachmentCell.reuseID, for: indexPath) as! NativeAssistantAttachmentCell
                 cell.configure(row, dark: dark, scale: scale, delegate: self)
                 return cell
             case .typing(let row):
@@ -837,7 +840,19 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     }
 
     func chatOpenAttachment(id: UUID) {
-        attachment(id)
+        if let attachmentAction {
+            attachmentAction(id, .preview)
+        } else {
+            attachment(id)
+        }
+    }
+
+    func chatPerformAttachmentAction(id: UUID, action: ChatAttachmentAction) {
+        if let attachmentAction {
+            attachmentAction(id, action)
+        } else {
+            attachment(id)
+        }
     }
 
     func chatOpenSystemAction(id: UUID) {

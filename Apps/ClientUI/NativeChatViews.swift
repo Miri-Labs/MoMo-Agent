@@ -12,6 +12,7 @@ protocol NativeChatActionDelegate: AnyObject {
     func chatRegenerate(messageID: String)
     func chatRetryMessage(turnID: UUID)
     func chatOpenAttachment(id: UUID)
+    func chatPerformAttachmentAction(id: UUID, action: ChatAttachmentAction)
     func chatOpenSystemAction(id: UUID)
     func chatSendQuickReply(_ text: String)
     func chatSetMessageFeedback(messageID: String, reaction: String?)
@@ -1510,86 +1511,690 @@ final class NativeProcessCell: UICollectionViewCell {
 }
 
 @MainActor
-final class NativeAssistantAttachmentsCell: UICollectionViewCell {
-    static let reuseID = "NativeAssistantAttachmentsCell"
-    private let stack = UIStackView()
+private final class MuseSpineCardContainerView: UIView {
+    private let maskLayer = CAShapeLayer()
+    private let borderLayer = CAShapeLayer()
+    var spinePosition: NativeBubblePosition = .single { didSet { if oldValue != spinePosition { setNeedsLayout() } } }
+    var borderColor: UIColor = .clear { didSet { borderLayer.strokeColor = borderColor.cgColor } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        stack.axis = .vertical
-        stack.spacing = 8
-        stack.alignment = .leading
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(stack)
+        layer.mask = maskLayer
+        borderLayer.fillColor = UIColor.clear.cgColor
+        borderLayer.lineWidth = 0.5
+        layer.addSublayer(borderLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let path = MuseBubbleView.musePath(in: bounds, isUser: false, position: spinePosition)
+        maskLayer.frame = bounds
+        maskLayer.path = path.cgPath
+        borderLayer.frame = bounds
+        borderLayer.path = MuseBubbleView.musePath(in: bounds.insetBy(dx: 0.25, dy: 0.25), isUser: false, position: spinePosition).cgPath
+        if borderLayer.superlayer === layer {
+            borderLayer.zPosition = 20
+        }
+    }
+}
+
+@MainActor
+private final class NativeGradientOverlayView: UIView {
+    override class var layerClass: AnyClass { CAGradientLayer.self }
+    var gradientLayer: CAGradientLayer { layer as! CAGradientLayer }
+}
+
+@MainActor
+final class NativeAssistantAttachmentCell: UICollectionViewCell {
+    static let reuseID = "NativeAssistantAttachmentCell"
+    private let host = UIView()
+    private var bottomConstraint: NSLayoutConstraint!
+    private var currentRow: NativeChatItem.AssistantAttachmentRow?
+    private weak var delegate: (any NativeChatActionDelegate)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        host.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(host)
+        bottomConstraint = host.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -14)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
-            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -20),
-            stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -14)
+            host.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+            host.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            host.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -20),
+            bottomConstraint
         ])
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(_ row: NativeChatItem.AssistantAttachmentsRow, dark: Bool, scale: CGFloat, delegate: (any NativeChatActionDelegate)?) {
-        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for item in row.items {
-            let btn = UIButton(type: .custom)
-            btn.backgroundColor = NativeChatPalette.elevated(dark: dark)
-            btn.layer.cornerRadius = 14
-            btn.layer.cornerCurve = .continuous
-            btn.layer.borderWidth = 0.5
-            btn.layer.borderColor = NativeChatPalette.line(dark: dark).cgColor
-            if let id = item.attachmentID {
-                btn.addAction(UIAction { [weak delegate] _ in delegate?.chatOpenAttachment(id: id) }, for: .touchUpInside)
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        host.subviews.forEach { $0.removeFromSuperview() }
+    }
+
+    func configure(_ row: NativeChatItem.AssistantAttachmentRow, dark: Bool, scale: CGFloat, delegate: (any NativeChatActionDelegate)?) {
+        self.currentRow = row
+        self.delegate = delegate
+        bottomConstraint.constant = row.continuesToNext ? -2 : -14
+        host.subviews.forEach { $0.removeFromSuperview() }
+
+        let cardView: UIView = switch row.item.cardKind {
+        case "generating":
+            makeGeneratingCard(row, dark: dark, scale: scale)
+        case "image":
+            makePhotoCard(row, dark: dark, scale: scale)
+        case "video":
+            makeVideoCard(row, dark: dark, scale: scale)
+        case "html", "story":
+            makeHtmlLiveCard(row, dark: dark, scale: scale)
+        default:
+            makeDocumentCard(row, dark: dark, scale: scale)
+        }
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(cardView)
+        NSLayoutConstraint.activate([
+            cardView.topAnchor.constraint(equalTo: host.topAnchor),
+            cardView.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            cardView.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            cardView.trailingAnchor.constraint(equalTo: host.trailingAnchor)
+        ])
+    }
+
+    private func clampedRatio(_ raw: Double?, fallback: CGFloat) -> CGFloat {
+        guard let raw, raw.isFinite, raw > 0 else { return fallback }
+        return CGFloat(min(1.85, max(0.62, raw)))
+    }
+
+    private func makePhotoCard(_ row: NativeChatItem.AssistantAttachmentRow, dark: Bool, scale: CGFloat) -> UIView {
+        let item = row.item
+        let card = MuseSpineCardContainerView()
+        card.spinePosition = row.spinePosition
+        card.backgroundColor = NativeChatPalette.surface(dark: dark)
+        card.borderColor = NativeChatPalette.line(dark: dark)
+        card.accessibilityIdentifier = "assistant.card.image"
+
+        let targetWidth: CGFloat = 276
+        let ratio = clampedRatio(item.aspectRatio, fallback: 4.0 / 3.0)
+        let targetHeight = min(340, max(140, (targetWidth / ratio).rounded()))
+
+        let tapBtn = UIButton(type: .custom)
+        tapBtn.translatesAutoresizingMaskIntoConstraints = false
+        tapBtn.accessibilityLabel = String(localized: "预览\(item.name)", bundle: AppLanguage.resourceBundle)
+        if let id = item.attachmentID {
+            tapBtn.addAction(UIAction { [weak self] _ in self?.delegate?.chatPerformAttachmentAction(id: id, action: .preview) }, for: .touchUpInside)
+        }
+        card.addSubview(tapBtn)
+
+        if let dataURL = item.previewDataURL, let img = DataURLImageCache.image(for: dataURL) {
+            let iv = UIImageView(image: img)
+            iv.contentMode = .scaleAspectFill
+            iv.clipsToBounds = true
+            iv.isUserInteractionEnabled = false
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            tapBtn.addSubview(iv)
+            NSLayoutConstraint.activate([
+                iv.topAnchor.constraint(equalTo: tapBtn.topAnchor),
+                iv.bottomAnchor.constraint(equalTo: tapBtn.bottomAnchor),
+                iv.leadingAnchor.constraint(equalTo: tapBtn.leadingAnchor),
+                iv.trailingAnchor.constraint(equalTo: tapBtn.trailingAnchor)
+            ])
+        } else {
+            let icon = UIImageView(image: UIImage(systemName: "photo", withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .regular)))
+            icon.tintColor = NativeChatPalette.muted(dark: dark)
+            let lbl = UILabel()
+            lbl.text = item.title
+            lbl.font = .systemFont(ofSize: 12.5 * scale, weight: .medium)
+            lbl.textColor = NativeChatPalette.muted(dark: dark)
+            let ph = UIStackView(arrangedSubviews: [icon, lbl])
+            ph.axis = .vertical
+            ph.spacing = 6
+            ph.alignment = .center
+            ph.isUserInteractionEnabled = false
+            ph.translatesAutoresizingMaskIntoConstraints = false
+            tapBtn.addSubview(ph)
+            NSLayoutConstraint.activate([
+                ph.centerXAnchor.constraint(equalTo: tapBtn.centerXAnchor),
+                ph.centerYAnchor.constraint(equalTo: tapBtn.centerYAnchor)
+            ])
+        }
+
+        NSLayoutConstraint.activate([
+            card.widthAnchor.constraint(equalToConstant: targetWidth),
+            card.heightAnchor.constraint(equalToConstant: targetHeight),
+            tapBtn.topAnchor.constraint(equalTo: card.topAnchor),
+            tapBtn.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            tapBtn.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            tapBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor)
+        ])
+        return card
+    }
+
+    private func makeVideoCard(_ row: NativeChatItem.AssistantAttachmentRow, dark: Bool, scale: CGFloat) -> UIView {
+        let item = row.item
+        let card = MuseSpineCardContainerView()
+        card.spinePosition = row.spinePosition
+        card.backgroundColor = UIColor(red: 16 / 255, green: 17 / 255, blue: 22 / 255, alpha: 1)
+        card.borderColor = NativeChatPalette.line(dark: dark)
+        card.accessibilityIdentifier = "assistant.card.video"
+
+        let targetWidth: CGFloat = 296
+        let ratio = clampedRatio(item.aspectRatio, fallback: 1.6)
+        let targetHeight = min(300, max(160, (targetWidth / ratio).rounded()))
+
+        let tapBtn = UIButton(type: .custom)
+        tapBtn.translatesAutoresizingMaskIntoConstraints = false
+        tapBtn.accessibilityLabel = "\(String(localized: "播放视频", bundle: AppLanguage.resourceBundle)) \(item.title)"
+        if let id = item.attachmentID {
+            tapBtn.addAction(UIAction { [weak self] _ in self?.delegate?.chatPerformAttachmentAction(id: id, action: .preview) }, for: .touchUpInside)
+        }
+        card.addSubview(tapBtn)
+
+        if let dataURL = item.previewDataURL, let poster = DataURLImageCache.image(for: dataURL) {
+            let iv = UIImageView(image: poster)
+            iv.contentMode = .scaleAspectFill
+            iv.clipsToBounds = true
+            iv.isUserInteractionEnabled = false
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            tapBtn.addSubview(iv)
+            NSLayoutConstraint.activate([
+                iv.topAnchor.constraint(equalTo: tapBtn.topAnchor),
+                iv.bottomAnchor.constraint(equalTo: tapBtn.bottomAnchor),
+                iv.leadingAnchor.constraint(equalTo: tapBtn.leadingAnchor),
+                iv.trailingAnchor.constraint(equalTo: tapBtn.trailingAnchor)
+            ])
+        } else {
+            let bg = NativeGradientOverlayView()
+            bg.isUserInteractionEnabled = false
+            bg.gradientLayer.colors = [
+                UIColor(red: 36 / 255, green: 46 / 255, blue: 78 / 255, alpha: 1).cgColor,
+                UIColor(red: 14 / 255, green: 16 / 255, blue: 23 / 255, alpha: 1).cgColor
+            ]
+            bg.gradientLayer.startPoint = CGPoint(x: 0.2, y: 0)
+            bg.gradientLayer.endPoint = CGPoint(x: 0.8, y: 1)
+            bg.translatesAutoresizingMaskIntoConstraints = false
+            tapBtn.addSubview(bg)
+            NSLayoutConstraint.activate([
+                bg.topAnchor.constraint(equalTo: tapBtn.topAnchor),
+                bg.bottomAnchor.constraint(equalTo: tapBtn.bottomAnchor),
+                bg.leadingAnchor.constraint(equalTo: tapBtn.leadingAnchor),
+                bg.trailingAnchor.constraint(equalTo: tapBtn.trailingAnchor)
+            ])
+        }
+
+        // Bottom subtle scrim for pure-white duration legibility
+        let scrim = NativeGradientOverlayView()
+        scrim.isUserInteractionEnabled = false
+        scrim.gradientLayer.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.44).cgColor]
+        scrim.gradientLayer.locations = [0.58, 1.0]
+        scrim.translatesAutoresizingMaskIntoConstraints = false
+        tapBtn.addSubview(scrim)
+        NSLayoutConstraint.activate([
+            scrim.topAnchor.constraint(equalTo: tapBtn.topAnchor),
+            scrim.bottomAnchor.constraint(equalTo: tapBtn.bottomAnchor),
+            scrim.leadingAnchor.constraint(equalTo: tapBtn.leadingAnchor),
+            scrim.trailingAnchor.constraint(equalTo: tapBtn.trailingAnchor)
+        ])
+
+        // Centered 50pt frosted circular play button
+        let orb = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+        orb.isUserInteractionEnabled = false
+        orb.layer.cornerRadius = 25
+        orb.clipsToBounds = true
+        orb.layer.borderWidth = 0.75
+        orb.layer.borderColor = UIColor.white.withAlphaComponent(0.34).cgColor
+        orb.translatesAutoresizingMaskIntoConstraints = false
+        let playGlyph = UIImageView(image: UIImage(systemName: "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)))
+        playGlyph.tintColor = .white
+        playGlyph.translatesAutoresizingMaskIntoConstraints = false
+        orb.contentView.addSubview(playGlyph)
+        tapBtn.addSubview(orb)
+        NSLayoutConstraint.activate([
+            orb.widthAnchor.constraint(equalToConstant: 50),
+            orb.heightAnchor.constraint(equalToConstant: 50),
+            orb.centerXAnchor.constraint(equalTo: tapBtn.centerXAnchor),
+            orb.centerYAnchor.constraint(equalTo: tapBtn.centerYAnchor),
+            playGlyph.centerXAnchor.constraint(equalTo: orb.contentView.centerXAnchor, constant: 1.5),
+            playGlyph.centerYAnchor.constraint(equalTo: orb.contentView.centerYAnchor)
+        ])
+
+        // Bottom-right pure white tabular-numeral duration watermark (no background pill)
+        if let duration = item.duration, !duration.isEmpty {
+            let durLbl = UILabel()
+            durLbl.text = duration
+            durLbl.font = .monospacedDigitSystemFont(ofSize: 13 * scale, weight: .semibold)
+            durLbl.textColor = .white
+            durLbl.layer.shadowColor = UIColor.black.cgColor
+            durLbl.layer.shadowOpacity = 0.65
+            durLbl.layer.shadowRadius = 3
+            durLbl.layer.shadowOffset = CGSize(width: 0, height: 1)
+            durLbl.isUserInteractionEnabled = false
+            durLbl.translatesAutoresizingMaskIntoConstraints = false
+            tapBtn.addSubview(durLbl)
+            NSLayoutConstraint.activate([
+                durLbl.trailingAnchor.constraint(equalTo: tapBtn.trailingAnchor, constant: -11),
+                durLbl.bottomAnchor.constraint(equalTo: tapBtn.bottomAnchor, constant: -9)
+            ])
+        }
+
+        NSLayoutConstraint.activate([
+            card.widthAnchor.constraint(equalToConstant: targetWidth),
+            card.heightAnchor.constraint(equalToConstant: targetHeight),
+            tapBtn.topAnchor.constraint(equalTo: card.topAnchor),
+            tapBtn.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            tapBtn.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            tapBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor)
+        ])
+        return card
+    }
+
+    private func makeHtmlLiveCard(_ row: NativeChatItem.AssistantAttachmentRow, dark: Bool, scale: CGFloat) -> UIView {
+        let item = row.item
+        let card = MuseSpineCardContainerView()
+        card.spinePosition = row.spinePosition
+        card.backgroundColor = NativeChatPalette.elevated(dark: dark)
+        card.borderColor = NativeChatPalette.line(dark: dark)
+        card.accessibilityIdentifier = "assistant.card.html"
+
+        let vStack = UIStackView()
+        vStack.axis = .vertical
+        vStack.spacing = 0
+        vStack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(vStack)
+
+        // Top Live Window Viewport (pure native UIKit — never embeds WKWebView in transcript)
+        let stageBtn = UIButton(type: .custom)
+        stageBtn.accessibilityLabel = String(localized: "预览\(item.name)", bundle: AppLanguage.resourceBundle)
+        if let id = item.attachmentID {
+            stageBtn.addAction(UIAction { [weak self] _ in self?.delegate?.chatPerformAttachmentAction(id: id, action: .preview) }, for: .touchUpInside)
+        }
+        let stageFrame = UIView()
+        stageFrame.isUserInteractionEnabled = false
+        stageFrame.backgroundColor = NativeChatPalette.stageFrame(dark: dark)
+        stageFrame.layer.cornerRadius = 15
+        stageFrame.layer.cornerCurve = .continuous
+        stageFrame.layer.borderWidth = 0.5
+        stageFrame.layer.borderColor = NativeChatPalette.line(dark: dark).cgColor
+        stageFrame.clipsToBounds = true
+        stageFrame.translatesAutoresizingMaskIntoConstraints = false
+        stageBtn.addSubview(stageFrame)
+        NSLayoutConstraint.activate([
+            stageFrame.topAnchor.constraint(equalTo: stageBtn.topAnchor, constant: 6),
+            stageFrame.leadingAnchor.constraint(equalTo: stageBtn.leadingAnchor, constant: 6),
+            stageFrame.trailingAnchor.constraint(equalTo: stageBtn.trailingAnchor, constant: -6),
+            stageFrame.bottomAnchor.constraint(equalTo: stageBtn.bottomAnchor)
+        ])
+
+        if let dataURL = item.previewDataURL, let snap = DataURLImageCache.image(for: dataURL) {
+            let iv = UIImageView(image: snap)
+            iv.contentMode = .scaleAspectFill
+            iv.clipsToBounds = true
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            stageFrame.addSubview(iv)
+            NSLayoutConstraint.activate([
+                iv.topAnchor.constraint(equalTo: stageFrame.topAnchor),
+                iv.bottomAnchor.constraint(equalTo: stageFrame.bottomAnchor),
+                iv.leadingAnchor.constraint(equalTo: stageFrame.leadingAnchor),
+                iv.trailingAnchor.constraint(equalTo: stageFrame.trailingAnchor),
+                stageFrame.heightAnchor.constraint(equalToConstant: 158)
+            ])
+        } else {
+            let stageStack = UIStackView()
+            stageStack.axis = .vertical
+            stageStack.spacing = 6
+            stageStack.alignment = .leading
+            stageStack.translatesAutoresizingMaskIntoConstraints = false
+
+            let pill = UILabel()
+            pill.text = "  \(item.htmlPreview?.badge ?? String(localized: "交互页面预览", bundle: AppLanguage.resourceBundle))  "
+            pill.font = .systemFont(ofSize: 9.5 * scale, weight: .semibold)
+            pill.textColor = NativeChatPalette.muted(dark: dark)
+            pill.backgroundColor = NativeChatPalette.surface(dark: dark)
+            pill.layer.cornerRadius = 9
+            pill.clipsToBounds = true
+            pill.heightAnchor.constraint(equalToConstant: 18).isActive = true
+            stageStack.addArrangedSubview(pill)
+
+            let heading = UILabel()
+            heading.text = item.htmlPreview?.heading ?? item.title
+            heading.font = .systemFont(ofSize: 15 * scale, weight: .semibold)
+            heading.textColor = NativeChatPalette.ink(dark: dark)
+            heading.numberOfLines = 2
+            stageStack.addArrangedSubview(heading)
+
+            if let summary = item.htmlPreview?.summary, !summary.isEmpty {
+                let sumLbl = UILabel()
+                sumLbl.text = summary
+                sumLbl.font = .systemFont(ofSize: 10.5 * scale, weight: .regular)
+                sumLbl.textColor = NativeChatPalette.muted(dark: dark)
+                sumLbl.numberOfLines = 2
+                stageStack.addArrangedSubview(sumLbl)
             }
 
-            let badge = UILabel()
-            badge.text = item.format.isEmpty ? "FILE" : item.format.uppercased()
-            badge.font = .monospacedSystemFont(ofSize: 11 * scale, weight: .semibold)
-            badge.textColor = NativeChatPalette.ink(dark: dark)
-            badge.textAlignment = .center
-            badge.backgroundColor = NativeChatPalette.surface(dark: dark)
-            badge.layer.cornerRadius = 8
-            badge.clipsToBounds = true
-            badge.widthAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
-            badge.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            let actions = Array((item.htmlPreview?.actions ?? []).prefix(2))
+            if !actions.isEmpty {
+                let miniCard = UIView()
+                miniCard.backgroundColor = NativeChatPalette.elevated(dark: dark)
+                miniCard.layer.cornerRadius = 10
+                miniCard.layer.borderWidth = 0.5
+                miniCard.layer.borderColor = NativeChatPalette.line(dark: dark).cgColor
+                let actRow = UIStackView()
+                actRow.axis = .horizontal
+                actRow.spacing = 6
+                actRow.translatesAutoresizingMaskIntoConstraints = false
+                for (idx, label) in actions.enumerated() {
+                    let chip = UILabel()
+                    chip.text = "  \(label)  "
+                    chip.font = .systemFont(ofSize: 9.5 * scale, weight: idx == 0 ? .semibold : .medium)
+                    chip.textColor = idx == 0 ? NativeChatPalette.canvas(dark: dark) : NativeChatPalette.ink(dark: dark)
+                    chip.backgroundColor = idx == 0 ? NativeChatPalette.ink(dark: dark) : NativeChatPalette.surface(dark: dark)
+                    chip.layer.cornerRadius = 10
+                    chip.clipsToBounds = true
+                    chip.heightAnchor.constraint(equalToConstant: 20).isActive = true
+                    actRow.addArrangedSubview(chip)
+                }
+                miniCard.addSubview(actRow)
+                NSLayoutConstraint.activate([
+                    actRow.topAnchor.constraint(equalTo: miniCard.topAnchor, constant: 8),
+                    actRow.bottomAnchor.constraint(equalTo: miniCard.bottomAnchor, constant: -8),
+                    actRow.leadingAnchor.constraint(equalTo: miniCard.leadingAnchor, constant: 9),
+                    actRow.trailingAnchor.constraint(lessThanOrEqualTo: miniCard.trailingAnchor, constant: -9)
+                ])
+                stageStack.addArrangedSubview(miniCard)
+                miniCard.widthAnchor.constraint(equalTo: stageStack.widthAnchor).isActive = true
+            }
 
-            let name = UILabel()
-            name.text = item.name
-            name.numberOfLines = 2
-            name.font = .systemFont(ofSize: 14 * scale, weight: .medium)
-            name.textColor = NativeChatPalette.ink(dark: dark)
-            let meta = UILabel()
-            meta.text = item.size
-            meta.font = .monospacedDigitSystemFont(ofSize: 12 * scale, weight: .regular)
-            meta.textColor = NativeChatPalette.muted(dark: dark)
-            let info = UIStackView(arrangedSubviews: item.size.isEmpty ? [name] : [name, meta])
-            info.axis = .vertical
-            info.spacing = 2
-            info.isUserInteractionEnabled = false
-
-            let chev = UIImageView(image: UIImage(systemName: "chevron.right"))
-            chev.tintColor = NativeChatPalette.muted(dark: dark)
-            chev.setContentHuggingPriority(.required, for: .horizontal)
-
-            let inner = UIStackView(arrangedSubviews: [badge, info, chev])
-            inner.axis = .horizontal
-            inner.spacing = 12
-            inner.alignment = .center
-            inner.isUserInteractionEnabled = false
-            inner.translatesAutoresizingMaskIntoConstraints = false
-            btn.addSubview(inner)
+            stageFrame.addSubview(stageStack)
             NSLayoutConstraint.activate([
-                btn.widthAnchor.constraint(lessThanOrEqualToConstant: 348),
-                btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
-                inner.topAnchor.constraint(equalTo: btn.topAnchor, constant: 10),
-                inner.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -10),
-                inner.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 12),
-                inner.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -12)
+                stageStack.topAnchor.constraint(equalTo: stageFrame.topAnchor, constant: 12),
+                stageStack.leadingAnchor.constraint(equalTo: stageFrame.leadingAnchor, constant: 12),
+                stageStack.trailingAnchor.constraint(equalTo: stageFrame.trailingAnchor, constant: -12),
+                stageStack.bottomAnchor.constraint(equalTo: stageFrame.bottomAnchor, constant: -12)
             ])
-            stack.addArrangedSubview(btn)
+        }
+
+        // Bottom subtle fade on stage viewport
+        let fade = NativeGradientOverlayView()
+        fade.isUserInteractionEnabled = false
+        let stageBg = NativeChatPalette.stageFrame(dark: dark)
+        fade.gradientLayer.colors = [stageBg.withAlphaComponent(0).cgColor, stageBg.withAlphaComponent(0.9).cgColor]
+        fade.translatesAutoresizingMaskIntoConstraints = false
+        stageFrame.addSubview(fade)
+        NSLayoutConstraint.activate([
+            fade.leadingAnchor.constraint(equalTo: stageFrame.leadingAnchor),
+            fade.trailingAnchor.constraint(equalTo: stageFrame.trailingAnchor),
+            fade.bottomAnchor.constraint(equalTo: stageFrame.bottomAnchor),
+            fade.heightAnchor.constraint(equalToConstant: 20)
+        ])
+
+        vStack.addArrangedSubview(stageBtn)
+        vStack.addArrangedSubview(makeCardFooter(item, isHtml: true, dark: dark, scale: scale))
+
+        NSLayoutConstraint.activate([
+            card.widthAnchor.constraint(equalToConstant: 320),
+            vStack.topAnchor.constraint(equalTo: card.topAnchor),
+            vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            vStack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            vStack.trailingAnchor.constraint(equalTo: card.trailingAnchor)
+        ])
+        return card
+    }
+
+    private func makeDocumentCard(_ row: NativeChatItem.AssistantAttachmentRow, dark: Bool, scale: CGFloat) -> UIView {
+        let item = row.item
+        let card = MuseSpineCardContainerView()
+        card.spinePosition = row.spinePosition
+        card.backgroundColor = NativeChatPalette.elevated(dark: dark)
+        card.borderColor = NativeChatPalette.line(dark: dark)
+        card.accessibilityIdentifier = item.cardKind == "markdown" ? "assistant.card.markdown" : "assistant.card.document"
+
+        let vStack = UIStackView()
+        vStack.axis = .vertical
+        vStack.spacing = 0
+        vStack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(vStack)
+
+        if let excerpt = item.excerpt, !excerpt.isEmpty {
+            let exBtn = UIButton(type: .custom)
+            exBtn.accessibilityLabel = String(localized: "预览\(item.name)", bundle: AppLanguage.resourceBundle)
+            if let id = item.attachmentID {
+                exBtn.addAction(UIAction { [weak self] _ in self?.delegate?.chatPerformAttachmentAction(id: id, action: .preview) }, for: .touchUpInside)
+            }
+            let box = UIView()
+            box.isUserInteractionEnabled = false
+            box.backgroundColor = NativeChatPalette.surface(dark: dark)
+            box.layer.cornerRadius = 10
+            box.translatesAutoresizingMaskIntoConstraints = false
+            let exLbl = UILabel()
+            exLbl.text = excerpt
+            exLbl.font = .systemFont(ofSize: 11.5 * scale)
+            exLbl.textColor = NativeChatPalette.muted(dark: dark)
+            exLbl.numberOfLines = 2
+            exLbl.translatesAutoresizingMaskIntoConstraints = false
+            box.addSubview(exLbl)
+            exBtn.addSubview(box)
+            NSLayoutConstraint.activate([
+                box.topAnchor.constraint(equalTo: exBtn.topAnchor, constant: 8),
+                box.leadingAnchor.constraint(equalTo: exBtn.leadingAnchor, constant: 11),
+                box.trailingAnchor.constraint(equalTo: exBtn.trailingAnchor, constant: -11),
+                box.bottomAnchor.constraint(equalTo: exBtn.bottomAnchor),
+                exLbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+                exLbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+                exLbl.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+                exLbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10)
+            ])
+            vStack.addArrangedSubview(exBtn)
+        }
+
+        vStack.addArrangedSubview(makeCardFooter(item, isHtml: false, dark: dark, scale: scale))
+
+        NSLayoutConstraint.activate([
+            card.widthAnchor.constraint(equalToConstant: 320),
+            vStack.topAnchor.constraint(equalTo: card.topAnchor),
+            vStack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            vStack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            vStack.trailingAnchor.constraint(equalTo: card.trailingAnchor)
+        ])
+        return card
+    }
+
+    private func makeGeneratingCard(_ row: NativeChatItem.AssistantAttachmentRow, dark: Bool, scale: CGFloat) -> UIView {
+        let item = row.item
+        let card = MuseSpineCardContainerView()
+        card.spinePosition = row.spinePosition
+        card.backgroundColor = NativeChatPalette.assistantBubbleBg(dark: dark)
+        card.borderColor = NativeChatPalette.assistantBubbleRing(dark: dark)
+        card.accessibilityIdentifier = "assistant.card.generating"
+
+        let box = UIView()
+        box.backgroundColor = NativeChatPalette.surface(dark: dark)
+        box.layer.cornerRadius = 12
+        box.heightAnchor.constraint(equalToConstant: 84).isActive = true
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.color = NativeChatPalette.muted(dark: dark)
+        spinner.startAnimating()
+        let titleLbl = UILabel()
+        titleLbl.text = item.title.isEmpty ? String(localized: "正在生成文件…", bundle: AppLanguage.resourceBundle) : item.title
+        titleLbl.font = .systemFont(ofSize: 12 * scale, weight: .medium)
+        titleLbl.textColor = NativeChatPalette.muted(dark: dark)
+        let inner = UIStackView(arrangedSubviews: [spinner, titleLbl])
+        inner.axis = .vertical
+        inner.spacing = 6
+        inner.alignment = .center
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.centerXAnchor.constraint(equalTo: box.centerXAnchor),
+            inner.centerYAnchor.constraint(equalTo: box.centerYAnchor)
+        ])
+
+        let sub = UILabel()
+        sub.text = [item.format, item.size].filter { !$0.isEmpty }.joined(separator: " · ")
+        sub.font = .monospacedDigitSystemFont(ofSize: 11.5 * scale, weight: .regular)
+        sub.textColor = NativeChatPalette.muted(dark: dark)
+
+        let stack = UIStackView(arrangedSubviews: sub.text?.isEmpty == false ? [box, sub] : [box])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            card.widthAnchor.constraint(equalToConstant: 296),
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 13),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -13)
+        ])
+        return card
+    }
+
+    private func makeCardFooter(_ item: NativeChatItem.AttachmentItem, isHtml: Bool, dark: Bool, scale: CGFloat) -> UIView {
+        let foot = UIStackView()
+        foot.axis = .horizontal
+        foot.spacing = 8
+        foot.alignment = .center
+        foot.layoutMargins = UIEdgeInsets(top: 10, left: 11, bottom: 10, right: 10)
+        foot.isLayoutMarginsRelativeArrangement = true
+
+        let mainBtn = UIButton(type: .custom)
+        mainBtn.accessibilityLabel = String(localized: "预览\(item.name)", bundle: AppLanguage.resourceBundle)
+        if let id = item.attachmentID {
+            mainBtn.addAction(UIAction { [weak self] _ in self?.delegate?.chatPerformAttachmentAction(id: id, action: .preview) }, for: .touchUpInside)
+        }
+
+        let iconView = UIImageView(image: Self.foldedDocumentIcon(isHtml: isHtml, dark: dark))
+        iconView.contentMode = .scaleAspectFit
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([iconView.widthAnchor.constraint(equalToConstant: 32), iconView.heightAnchor.constraint(equalToConstant: 36)])
+
+        let titleLbl = UILabel()
+        titleLbl.text = item.title.isEmpty ? item.name : item.title
+        titleLbl.font = .systemFont(ofSize: 13.5 * scale, weight: .semibold)
+        titleLbl.textColor = NativeChatPalette.ink(dark: dark)
+        titleLbl.lineBreakMode = .byTruncatingTail
+
+        let fmt = item.format.isEmpty ? (isHtml ? "HTML" : "FILE") : item.format
+        let metaLbl = UILabel()
+        metaLbl.text = [fmt, item.size].filter { !$0.isEmpty }.joined(separator: " · ")
+        metaLbl.font = .monospacedDigitSystemFont(ofSize: 11.5 * scale, weight: .regular)
+        metaLbl.textColor = NativeChatPalette.muted(dark: dark)
+
+        let metaStack = UIStackView(arrangedSubviews: [titleLbl, metaLbl])
+        metaStack.axis = .vertical
+        metaStack.spacing = 2
+        metaStack.isUserInteractionEnabled = false
+
+        let mainInner = UIStackView(arrangedSubviews: [iconView, metaStack])
+        mainInner.axis = .horizontal
+        mainInner.spacing = 10
+        mainInner.alignment = .center
+        mainInner.isUserInteractionEnabled = false
+        mainInner.translatesAutoresizingMaskIntoConstraints = false
+        mainBtn.addSubview(mainInner)
+        NSLayoutConstraint.activate([
+            mainInner.topAnchor.constraint(equalTo: mainBtn.topAnchor),
+            mainInner.bottomAnchor.constraint(equalTo: mainBtn.bottomAnchor),
+            mainInner.leadingAnchor.constraint(equalTo: mainBtn.leadingAnchor),
+            mainInner.trailingAnchor.constraint(equalTo: mainBtn.trailingAnchor)
+        ])
+
+        let moreBtn = UIButton(type: .system)
+        moreBtn.setImage(UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium)), for: .normal)
+        moreBtn.tintColor = NativeChatPalette.muted(dark: dark)
+        moreBtn.accessibilityLabel = String(localized: "更多操作", bundle: AppLanguage.resourceBundle)
+        moreBtn.showsMenuAsPrimaryAction = true
+        moreBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([moreBtn.widthAnchor.constraint(equalToConstant: 30), moreBtn.heightAnchor.constraint(equalToConstant: 30)])
+
+        if let id = item.attachmentID {
+            let b = AppLanguage.resourceBundle
+            var actions: [UIAction] = [
+                UIAction(
+                    title: String(localized: isHtml ? "全屏交互预览" : "阅读全文", bundle: b),
+                    image: UIImage(systemName: isHtml ? "arrow.up.left.and.arrow.down.right" : "doc.text")
+                ) { [weak self] _ in
+                    self?.delegate?.chatPerformAttachmentAction(id: id, action: .preview)
+                }
+            ]
+            if isHtml || item.cardKind == "markdown" {
+                actions.append(UIAction(
+                    title: String(localized: "查看源码", bundle: b),
+                    image: UIImage(systemName: "chevron.left.forwardslash.chevron.right")
+                ) { [weak self] _ in
+                    self?.delegate?.chatPerformAttachmentAction(id: id, action: .source)
+                })
+            }
+            actions.append(UIAction(
+                title: String(localized: "分享 / 导出", bundle: b),
+                image: UIImage(systemName: "square.and.arrow.up")
+            ) { [weak self] _ in
+                self?.delegate?.chatPerformAttachmentAction(id: id, action: .export)
+            })
+            moreBtn.menu = UIMenu(title: "", children: actions)
+        }
+
+        foot.addArrangedSubview(mainBtn)
+        foot.addArrangedSubview(moreBtn)
+        return foot
+    }
+
+    private static func foldedDocumentIcon(isHtml: Bool, dark: Bool) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 36))
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            let bodyPath = UIBezierPath()
+            bodyPath.move(to: CGPoint(x: 8, y: 1))
+            bodyPath.addLine(to: CGPoint(x: 20, y: 1))
+            bodyPath.addLine(to: CGPoint(x: 28, y: 9))
+            bodyPath.addLine(to: CGPoint(x: 28, y: 31))
+            bodyPath.addArc(withCenter: CGPoint(x: 24, y: 31), radius: 4, startAngle: 0, endAngle: .pi / 2, clockwise: true)
+            bodyPath.addLine(to: CGPoint(x: 8, y: 35))
+            bodyPath.addArc(withCenter: CGPoint(x: 8, y: 31), radius: 4, startAngle: .pi / 2, endAngle: .pi, clockwise: true)
+            bodyPath.addLine(to: CGPoint(x: 4, y: 5))
+            bodyPath.addArc(withCenter: CGPoint(x: 8, y: 5), radius: 4, startAngle: .pi, endAngle: 1.5 * .pi, clockwise: true)
+            bodyPath.close()
+
+            NativeChatPalette.surface(dark: dark).setFill()
+            bodyPath.fill()
+            NativeChatPalette.lineStrong(dark: dark).setStroke()
+            bodyPath.lineWidth = 0.75
+            bodyPath.stroke()
+
+            let fold = UIBezierPath()
+            fold.move(to: CGPoint(x: 20, y: 1))
+            fold.addLine(to: CGPoint(x: 20, y: 7))
+            fold.addArc(withCenter: CGPoint(x: 22, y: 7), radius: 2, startAngle: .pi, endAngle: .pi / 2, clockwise: false)
+            fold.addLine(to: CGPoint(x: 28, y: 9))
+            fold.close()
+            NativeChatPalette.lineStrong(dark: dark).setFill()
+            fold.fill()
+
+            let ink = NativeChatPalette.ink(dark: dark)
+            if isHtml {
+                let rects: [(CGRect, CGFloat)] = [
+                    (CGRect(x: 9.5, y: 15.5, width: 5.5, height: 5.5), 0.78),
+                    (CGRect(x: 17, y: 15.5, width: 5.5, height: 5.5), 0.45),
+                    (CGRect(x: 9.5, y: 23, width: 5.5, height: 5.5), 0.45),
+                    (CGRect(x: 17, y: 23, width: 5.5, height: 5.5), 0.78),
+                ]
+                for (r, alpha) in rects {
+                    ink.withAlphaComponent(alpha).setFill()
+                    UIBezierPath(roundedRect: r, cornerRadius: 1.4).fill()
+                }
+            } else {
+                cg.setStrokeColor(ink.withAlphaComponent(0.72).cgColor)
+                cg.setLineWidth(1.5)
+                cg.setLineCap(.round)
+                for (y, xEnd) in [(17.5, 22.5), (22.0, 22.5), (26.5, 18.0)] {
+                    cg.move(to: CGPoint(x: 9.5, y: y))
+                    cg.addLine(to: CGPoint(x: xEnd, y: y))
+                }
+                cg.strokePath()
+            }
         }
     }
 }

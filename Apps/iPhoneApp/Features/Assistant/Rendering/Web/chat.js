@@ -952,7 +952,7 @@
               const card = element('button','message-attachment');
               card.type = 'button'; card.setAttribute('aria-label',t("预览{0}", item.name || t("附件")));
               card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
-              if (typeof item.preview === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(item.preview)) {
+              if (isSafeImageDataURL(item.preview)) {
                 card.classList.add('is-image');
                 const image = element('img','attachment-preview'); image.src = item.preview; image.alt = ''; image.decoding = 'async'; card.append(image);
               } else {
@@ -1077,8 +1077,17 @@
           }
         }
         const attachments = turnNode.querySelector(':scope > .assistant-attachments');
+        if (attachments) {
+          for (const card of attachments.children) {
+            if (card.classList.contains('assistant-card')) {
+              entries.push({ kind: 'bubble', role: 'assistant', node: card, turnNode, turnKey: tIdx });
+            } else {
+              entries.push({ kind: 'break' });
+            }
+          }
+        }
         const actions = turnNode.querySelector(':scope > .actions');
-        if (attachments || (actions && !actions.hidden)) {
+        if (actions && !actions.hidden) {
           entries.push({ kind: 'break' });
         }
       }
@@ -1197,7 +1206,11 @@
       closeReactionPopover();
     }
     if (turn.attachments.length) {
-      const attachmentSignature = JSON.stringify(turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size]));
+      const attachmentSignature = JSON.stringify(turn.attachments.map(item => [
+        item.attachmentID, item.name, item.title, item.preview, item.kind, item.cardKind,
+        item.format, item.size, item.duration, item.aspectRatio, item.excerpt,
+        item.isGenerating, item.htmlPreview
+      ]));
       if (view.attachmentSignature !== attachmentSignature) {
         view.attachmentSignature = attachmentSignature;
         if (!view.assistantAttachments) {
@@ -1205,30 +1218,11 @@
           view.assistantAttachments.setAttribute('data-markdown-copy','exclude');
           view.node.insertBefore(view.assistantAttachments, view.actions || null);
         }
-        const cards = [];
-        for (const item of turn.attachments) {
-          const card = element('button','assistant-attachment');
-          card.type = 'button';
-          const nameText = item.name || t("附件");
-          const fmtRaw = String(item.format || '').trim();
-          const fmtLower = fmtRaw.toLowerCase();
-          if (fmtLower) card.dataset.format = fmtLower;
-          card.setAttribute('aria-label',t("预览{0}", nameText));
-          card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
-          const badge = element('span','assistant-attachment-badge',fmtRaw || t("文件"));
-          const info = element('span','assistant-attachment-info');
-          info.append(
-            element('span','assistant-attachment-name',nameText),
-            element('span','assistant-attachment-meta',item.size ? `${item.size} · ${t("点击查看")}` : t("点击查看"))
-          );
-          const chevron = element('span','assistant-attachment-chevron','›');
-          chevron.setAttribute('aria-hidden','true');
-          card.append(badge, info, chevron);
-          cards.push(card);
-        }
+        const cards = turn.attachments.map(item => buildAssistantAttachmentCard(item, view.node));
         view.assistantAttachments.replaceChildren(...cards);
       }
     } else if (view.assistantAttachments) {
+      closeCardMenus();
       view.assistantAttachments.remove();
       view.assistantAttachments = null;
       view.attachmentSignature = null;
@@ -1272,9 +1266,11 @@
     const waitingFollowsAssistant = Boolean(
       waiting
       && lastTurnEl?.classList.contains('assistant')
-      && !lastTurnEl.querySelector(':scope > .assistant-attachments')
       && !(lastTurnEl.querySelector(':scope > .actions') && !lastTurnEl.querySelector(':scope > .actions').hidden)
-      && Boolean(lastTurnEl.querySelector(':scope > .parts > .assistant-bubble-row:last-child'))
+      && Boolean(
+        lastTurnEl.querySelector(':scope > .assistant-attachments > .assistant-card:last-child')
+        || lastTurnEl.querySelector(':scope > .parts > .assistant-bubble-row:last-child')
+      )
     );
     if (waitingFollowsAssistant) root.dataset.waitingFollowsAssistant = 'true';
     else root.removeAttribute('data-waiting-follows-assistant');
@@ -1962,6 +1958,235 @@
       selectedText: (window.getSelection()?.toString() || '').trim()
     });
   }, { passive: true });
+  let openCardMenuState = null;
+  function closeCardMenus() {
+    if (!openCardMenuState) return;
+    openCardMenuState.popover.classList.remove('open');
+    openCardMenuState.card.classList.remove('card-menu-open');
+    openCardMenuState.trigger.setAttribute('aria-expanded', 'false');
+    if (openCardMenuState.turnNode && openReactionPopover?.turnNode !== openCardMenuState.turnNode) {
+      openCardMenuState.turnNode.classList.remove('popover-open');
+    }
+    openCardMenuState = null;
+  }
+  function isSafeImageDataURL(value) {
+    return typeof value === 'string' && /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(value);
+  }
+  function clampedMediaRatio(raw, fallback) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return Math.min(1.85, Math.max(0.62, raw));
+    }
+    return fallback;
+  }
+  function openAttachmentAction(attachmentID, action) {
+    closeCardMenus();
+    if (!attachmentID) return;
+    const payload = { attachmentID, sessionID: latest.sessionID };
+    if (action && action !== 'preview') payload.action = action;
+    post('attachment', payload);
+  }
+  function makeCardFileIconSVG(kind) {
+    if (kind === 'html' || kind === 'story') {
+      return '<svg viewBox="0 0 32 36" width="32" height="36" fill="none" aria-hidden="true"><path d="M4 5a4 4 0 0 1 4-4h12l8 8v22a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V5Z" fill="var(--surface-hover)" stroke="var(--line-strong)" stroke-width="0.75"/><path d="M20 1v6a2 2 0 0 0 2 2h6l-8-8Z" fill="var(--line-strong)"/><rect x="9.5" y="15.5" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.78"/><rect x="17" y="15.5" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.45"/><rect x="9.5" y="23" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.45"/><rect x="17" y="23" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.78"/></svg>';
+    }
+    return '<svg viewBox="0 0 32 36" width="32" height="36" fill="none" aria-hidden="true"><path d="M4 5a4 4 0 0 1 4-4h12l8 8v22a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V5Z" fill="var(--surface-hover)" stroke="var(--line-strong)" stroke-width="0.75"/><path d="M20 1v6a2 2 0 0 0 2 2h6l-8-8Z" fill="var(--line-strong)"/><path d="M9.5 17.5h13M9.5 22h13M9.5 26.5h8.5" stroke="var(--ink)" stroke-width="1.5" stroke-linecap="round" opacity="0.72"/></svg>';
+  }
+  function makeCardMenuItem(iconSVG, label, onSelect) {
+    const item = element('button', 'card-menu-item');
+    item.type = 'button';
+    item.setAttribute('role', 'menuitem');
+    item.innerHTML = iconSVG;
+    item.append(document.createTextNode(label));
+    item.addEventListener('click', event => {
+      event.stopPropagation();
+      onSelect();
+    });
+    return item;
+  }
+  function buildAssistantAttachmentCard(item, turnNode) {
+    const cardKind = core.classifyAttachmentCard(item);
+    const nameText = item.name || t("附件");
+    const cleanTitle = item.title || core.stripFileExtension(nameText) || nameText;
+    const fmtRaw = String(item.format || '').trim();
+    const fmtLabel = fmtRaw || (cardKind === 'html' ? 'HTML' : cardKind === 'markdown' ? 'Markdown' : cardKind === 'video' ? 'MP4' : t("文件"));
+    const subMeta = [fmtLabel, item.size].filter(Boolean).join(' · ');
+
+    if (cardKind === 'generating') {
+      const gen = element('div', 'assistant-card assistant-gen-card');
+      gen.dataset.cardKind = 'generating';
+      const prev = element('div', 'momo-gen-preview');
+      prev.append(element('span', '', cleanTitle || t("正在生成文件…")));
+      const bar = element('div', 'momo-gen-bar');
+      bar.append(element('span'));
+      const row = element('div', 'momo-gen-row');
+      row.append(element('span', '', subMeta || t("正在生成文件…")));
+      gen.append(prev, bar, row);
+      return gen;
+    }
+
+    if (cardKind === 'image') {
+      const btn = element('button', 'assistant-card assistant-media-photo');
+      btn.type = 'button';
+      btn.dataset.cardKind = 'image';
+      btn.setAttribute('aria-label', t("预览{0}", nameText));
+      const ratio = clampedMediaRatio(item.aspectRatio, 0);
+      if (ratio > 0) btn.style.setProperty('--media-ratio', String(ratio));
+      btn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      if (isSafeImageDataURL(item.preview)) {
+        const img = element('img', 'assistant-media-photo-img');
+        img.src = item.preview;
+        img.alt = cleanTitle;
+        img.decoding = 'async';
+        btn.append(img);
+      } else {
+        const ph = element('div', 'assistant-media-photo-placeholder');
+        ph.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="m21 16-5-5-6 6-2.5-2.5L3 19"/></svg>';
+        ph.append(element('span', '', cleanTitle || t("查看图片")));
+        btn.append(ph);
+      }
+      return btn;
+    }
+
+    if (cardKind === 'video') {
+      const btn = element('button', 'assistant-card assistant-media-video');
+      btn.type = 'button';
+      btn.dataset.cardKind = 'video';
+      btn.setAttribute('aria-label', `${t("播放视频")} ${cleanTitle}`);
+      const ratio = clampedMediaRatio(item.aspectRatio, 1.6);
+      btn.style.setProperty('--media-ratio', String(ratio));
+      btn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      if (isSafeImageDataURL(item.preview)) {
+        const poster = element('img', 'assistant-media-video-poster');
+        poster.src = item.preview;
+        poster.alt = cleanTitle;
+        poster.decoding = 'async';
+        btn.append(poster);
+      } else {
+        btn.append(element('div', 'assistant-media-video-fallback'));
+      }
+      btn.append(element('div', 'video-scrim'));
+      const orb = element('div', 'video-play-orb');
+      orb.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7.5 5.2v13.6L19 12 7.5 5.2Z"/></svg>';
+      btn.append(orb);
+      if (item.duration) {
+        btn.append(element('span', 'video-duration', item.duration));
+      }
+      return btn;
+    }
+
+    const isHtml = cardKind === 'html' || cardKind === 'story';
+    const card = element('div', `assistant-card ${isHtml ? 'assistant-stage-card' : 'assistant-doc-card'}`);
+    card.dataset.cardKind = cardKind;
+    if (fmtRaw) card.dataset.format = fmtRaw.toLowerCase();
+    const inner = element('div', 'momo-stage-inner');
+
+    if (isHtml) {
+      const stageBtn = element('button', 'momo-stage-viewport-btn');
+      stageBtn.type = 'button';
+      stageBtn.setAttribute('aria-label', t("预览{0}", nameText));
+      stageBtn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      const viewport = element('div', 'momo-stage-viewport');
+      const safeSrcdoc = item.htmlPreview?.inlineHTML ? core.sanitizeHtmlPreviewSrcdoc(item.htmlPreview.inlineHTML) : '';
+      if (isSafeImageDataURL(item.preview)) {
+        viewport.classList.add('is-snapshot');
+        const snap = element('img', 'momo-stage-snapshot-img');
+        snap.src = item.preview;
+        snap.alt = cleanTitle;
+        snap.decoding = 'async';
+        viewport.append(snap);
+      } else if (safeSrcdoc) {
+        viewport.classList.add('is-iframe');
+        const iframe = document.createElement('iframe');
+        iframe.className = 'momo-stage-iframe';
+        iframe.setAttribute('sandbox', '');
+        iframe.setAttribute('loading', 'lazy');
+        iframe.setAttribute('tabindex', '-1');
+        iframe.setAttribute('aria-hidden', 'true');
+        iframe.title = cleanTitle;
+        iframe.srcdoc = safeSrcdoc;
+        viewport.append(iframe);
+      } else {
+        viewport.classList.add('is-mock');
+        const badgeRow = element('div', 'momo-mini-badge-row');
+        badgeRow.append(element('span', 'momo-mini-pill', item.htmlPreview?.badge || t("交互页面预览")));
+        viewport.append(badgeRow);
+        viewport.append(element('div', 'momo-mini-h', item.htmlPreview?.heading || cleanTitle));
+        if (item.htmlPreview?.summary) {
+          viewport.append(element('div', 'momo-mini-p', item.htmlPreview.summary));
+        }
+        const actions = Array.isArray(item.htmlPreview?.actions) ? item.htmlPreview.actions.filter(Boolean).slice(0, 2) : [];
+        if (actions.length) {
+          const miniCard = element('div', 'momo-mini-card');
+          const actRow = element('div', 'momo-mini-actions');
+          actions.forEach((label, idx) => actRow.append(element('span', idx === 0 ? 'momo-mini-cta' : 'momo-mini-ghost', label)));
+          miniCard.append(actRow);
+          viewport.append(miniCard);
+        }
+      }
+      stageBtn.append(viewport);
+      inner.append(stageBtn);
+    } else if (item.excerpt) {
+      const exBtn = element('button', 'momo-doc-excerpt-btn');
+      exBtn.type = 'button';
+      exBtn.setAttribute('aria-label', t("预览{0}", nameText));
+      exBtn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      const box = element('div', 'momo-doc-excerpt-box');
+      box.append(element('div', 'momo-doc-excerpt', item.excerpt));
+      exBtn.append(box);
+      inner.append(exBtn);
+    }
+
+    const foot = element('div', 'momo-card-foot');
+    const footMain = element('button', 'momo-card-foot-main');
+    footMain.type = 'button';
+    footMain.setAttribute('aria-label', t("预览{0}", nameText));
+    footMain.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+    const iconWrap = element('span', 'momo-file-icon');
+    iconWrap.innerHTML = makeCardFileIconSVG(cardKind);
+    const metaWrap = element('span', 'momo-file-meta');
+    metaWrap.append(
+      element('span', 'momo-file-title', cleanTitle),
+      element('span', 'momo-file-sub', subMeta || fmtLabel)
+    );
+    footMain.append(iconWrap, metaWrap);
+
+    const moreBtn = element('button', 'momo-more-trigger', '···');
+    moreBtn.type = 'button';
+    moreBtn.setAttribute('aria-label', t("更多操作"));
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.setAttribute('aria-expanded', 'false');
+
+    const popover = element('div', 'card-menu-popover');
+    popover.setAttribute('role', 'menu');
+    const iconExpand = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>';
+    const iconCode = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/></svg>';
+    const iconShare = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 10V2.5M5 5.5 8 2.5l3 3M3 9.5v3a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3"/></svg>';
+    popover.append(makeCardMenuItem(iconExpand, isHtml ? t("全屏交互预览") : t("阅读全文"), () => openAttachmentAction(item.attachmentID, 'preview')));
+    if (isHtml || cardKind === 'markdown') {
+      popover.append(makeCardMenuItem(iconCode, t("查看源码"), () => openAttachmentAction(item.attachmentID, 'source')));
+    }
+    popover.append(makeCardMenuItem(iconShare, t("分享 / 导出"), () => openAttachmentAction(item.attachmentID, 'export')));
+
+    moreBtn.addEventListener('click', event => {
+      event.stopPropagation();
+      const wasOpen = openCardMenuState?.popover === popover;
+      closeReactionPopover();
+      closeCardMenus();
+      if (!wasOpen) {
+        popover.classList.add('open');
+        card.classList.add('card-menu-open');
+        moreBtn.setAttribute('aria-expanded', 'true');
+        if (turnNode) turnNode.classList.add('popover-open');
+        openCardMenuState = { popover, card, trigger: moreBtn, turnNode };
+      }
+    });
+
+    foot.append(footMain, moreBtn);
+    inner.append(foot);
+    card.append(inner, popover);
+    return card;
+  }
+
   document.addEventListener('click',event => {
     const target = event.target;
     const activeInput = activeDeclineReasonInput();
@@ -1970,6 +2195,9 @@
     }
     if (openReactionPopover && (!(target instanceof Element) || (!target.closest('[data-reaction-popover]') && !target.closest('[data-action="openReactionPopover"]')))) {
       closeReactionPopover();
+    }
+    if (openCardMenuState && (!(target instanceof Element) || (!target.closest('.card-menu-popover') && !target.closest('.momo-more-trigger')))) {
+      closeCardMenus();
     }
     if (!(target instanceof Element)) return;
     const anchor = target.closest('a');
@@ -2151,6 +2379,11 @@
     if (saveBtn) saveBtn.disabled = !target.value.trim();
   });
   document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && openCardMenuState) {
+      event.preventDefault();
+      closeCardMenus();
+      return;
+    }
     if (event.key === 'Escape' && openReactionPopover) {
       event.preventDefault();
       closeReactionPopover();
@@ -2270,7 +2503,7 @@
     scheduleLoadOlderIfNeeded();
   },{ passive:true });
   window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
-  window.addEventListener('wheel',() => { closeReactionPopover(); pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
+  window.addEventListener('wheel',() => { closeReactionPopover(); closeCardMenus(); pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
   window.addEventListener('touchstart',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
   window.addEventListener('keydown',event => {
     if (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable]')) return;

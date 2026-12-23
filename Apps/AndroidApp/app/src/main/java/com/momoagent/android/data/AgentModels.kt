@@ -51,6 +51,7 @@ data class AgentAttachment(
     val preview: String? = null,
     val recording: RecordingReference? = null,
     @SerialName("asset_sha256") val assetSha256: String? = null,
+    @SerialName("duration_seconds") val durationSeconds: Double? = null,
     val presentation: String? = null,
 ) {
     companion object {

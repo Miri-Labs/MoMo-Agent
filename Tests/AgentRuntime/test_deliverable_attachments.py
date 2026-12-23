@@ -394,6 +394,35 @@ class DeliverableAttachmentTests(unittest.TestCase):
                 cursor = page['next_cursor']
             self.assertEqual(seqs, [3, 2, 1] if backwards else [1, 2, 3])
 
+    def test_video_deliverable_extracts_bounded_poster_and_duration(self):
+        import shutil
+        import subprocess
+        ffmpeg = shutil.which('ffmpeg') or ('/opt/homebrew/bin/ffmpeg' if Path('/opt/homebrew/bin/ffmpeg').exists() else None)
+        if not ffmpeg:
+            self.skipTest('ffmpeg unavailable')
+        video_path = self.ticket / 'starry-night-cat.mp4'
+        proc = subprocess.run(
+            [
+                ffmpeg, '-y', '-v', 'error',
+                '-f', 'lavfi', '-i', 'color=c=#1b2a5b:s=320x200:d=2.0',
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                str(video_path),
+            ],
+            check=False,
+        )
+        if proc.returncode != 0 or not video_path.is_file():
+            self.skipTest('ffmpeg could not synthesize mp4')
+        [item] = self.collect('附件：`starry-night-cat.mp4`')
+        self.assertEqual(item['kind'], 'document')
+        self.assertEqual(item['media_type'], 'video/mp4')
+        self.assertIn('preview', item)
+        poster_bytes = base64.b64decode(item['preview'], validate=True)
+        self.assertGreater(len(poster_bytes), 200)
+        self.assertLessEqual(len(poster_bytes), 64_000)
+        self.assertIn('duration_seconds', item)
+        self.assertGreaterEqual(item['duration_seconds'], 1.5)
+        self.assertLessEqual(item['duration_seconds'], 2.5)
+
 
 if __name__ == '__main__':
     unittest.main()

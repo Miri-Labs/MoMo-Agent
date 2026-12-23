@@ -67,6 +67,7 @@ struct ChatRendererView: View {
     var onReadingPosition: (ChatReadingPosition) -> Void = { _ in }
     var onSystemAction: (UUID) -> Void = { _ in }
     var onAttachment: (UUID) -> Void = { _ in }
+    var onAttachmentAction: ((UUID, ChatAttachmentAction) -> Void)? = nil
     var onRetryMessage: (UUID) -> Void = { _ in }
     var onQuickReply: (String) -> Void = { _ in }
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
@@ -103,6 +104,7 @@ struct ChatRendererView: View {
             readingPosition: onReadingPosition,
             systemAction: onSystemAction,
             attachment: onAttachment,
+            attachmentAction: onAttachmentAction,
             retryMessage: onRetryMessage,
             quickReply: onQuickReply,
             messageFeedback: onMessageFeedback,
@@ -140,7 +142,7 @@ struct ChatRendererView: View {
                         recovering: { rendererReady = false; nativeEntryPlaced = false },
                         open: { openURL($0) }, regenerate: onRegenerate,
                         readingPosition: onReadingPosition, systemAction: onSystemAction,
-                        attachment: onAttachment, retryMessage: onRetryMessage,
+                        attachment: onAttachment, attachmentAction: onAttachmentAction, retryMessage: onRetryMessage,
                         quickReply: onQuickReply, messageFeedback: onMessageFeedback,
                         choiceDecision: onChoiceDecision, loadOlder: onLoadOlder,
                         dismissKeyboard: onDismissKeyboard
@@ -359,6 +361,7 @@ private struct ChatWebSurface: NSViewRepresentable {
     let readingPosition: (ChatReadingPosition) -> Void
     let systemAction: (UUID) -> Void
     let attachment: (UUID) -> Void
+    let attachmentAction: ((UUID, ChatAttachmentAction) -> Void)?
     let retryMessage: (UUID) -> Void
     let quickReply: (String) -> Void
     let messageFeedback: (String, String?) -> Void
@@ -372,6 +375,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         coordinator.recovering = recovering
         coordinator.setActive(active)
         coordinator.attachment = attachment
+        coordinator.attachmentAction = attachmentAction
         coordinator.retryMessage = retryMessage
         coordinator.quickReply = quickReply
         coordinator.onMessageFeedback = messageFeedback
@@ -432,6 +436,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         context.coordinator.readingPosition = readingPosition
         context.coordinator.systemAction = systemAction
         context.coordinator.attachment = attachment
+        context.coordinator.attachmentAction = attachmentAction
         context.coordinator.retryMessage = retryMessage
         context.coordinator.quickReply = quickReply
         context.coordinator.onMessageFeedback = messageFeedback
@@ -511,6 +516,7 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     var readingPosition: (ChatReadingPosition) -> Void
     var systemAction: (UUID) -> Void
     var attachment: (UUID) -> Void = { _ in }
+    var attachmentAction: ((UUID, ChatAttachmentAction) -> Void)? = nil
     var retryMessage: (UUID) -> Void = { _ in }
     var quickReply: (String) -> Void = { _ in }
     var onMessageFeedback: (String, String?) -> Void = { _, _ in }
@@ -794,9 +800,14 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             if let value = body["value"] as? [String: String] { requestRegeneration(value) }
         case "attachment":
             if let value = body["value"] as? [String: String], let raw = value["attachmentID"], let id = UUID(uuidString: raw),
-               let snapshot = pending?.snapshot, value["sessionID"] == snapshot.sessionID,
+               let snapshot = pending?.snapshot ?? sent?.snapshot, value["sessionID"] == snapshot.sessionID,
                snapshot.messages.flatMap(\.blocks).contains(where: { $0.type == "attachment" && $0.attachmentID == raw }) {
-                attachment(id)
+                let action = value["action"].flatMap(ChatAttachmentAction.init(rawValue:)) ?? .preview
+                if let attachmentAction {
+                    attachmentAction(id, action)
+                } else {
+                    attachment(id)
+                }
             }
         case "systemAction":
             if let value = body["value"] as? [String: String], let raw = value["actionID"], let id = UUID(uuidString: raw),
@@ -910,7 +921,10 @@ final class ChatWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         let url = navigationAction.request.url
         let localDocument = url?.isFileURL == true && url?.deletingLastPathComponent() == resourceDirectory
-        decisionHandler(localDocument && navigationAction.navigationType == .other ? .allow : .cancel)
+        let isSandboxedSrcdocSubframe = navigationAction.targetFrame?.isMainFrame == false
+            && url?.absoluteString == "about:srcdoc"
+            && navigationAction.navigationType == .other
+        decisionHandler(((localDocument && navigationAction.navigationType == .other) || isSandboxedSrcdocSubframe) ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
