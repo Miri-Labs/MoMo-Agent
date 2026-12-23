@@ -252,6 +252,7 @@ class ContextStoreTest {
             warm.loadSources()
             val loaded = withTimeout(5_000) { warm.state.first { !it.sourcesLoading && it.sources.isNotEmpty() } }
             assertEquals("summary s1", loaded.sources.single().windows.single().summary)
+            assertTrue(java.io.File(cacheDir, "sources-cache-v1.json").isFile)
 
             // Restart against an offline/failing server: cached transcripts & summaries hydrate from disk immediately.
             val cold = ContextStore(api, this, connection(), "token", cacheDir = cacheDir)

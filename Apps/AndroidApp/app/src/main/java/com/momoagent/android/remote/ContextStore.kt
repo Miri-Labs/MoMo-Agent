@@ -410,9 +410,12 @@ class ContextStore(
                 val items = fetchSources()
                 hasLiveSources = true
                 _state.update {
-                    it.copy(sources = items, sourcesLoading = false, sourcesFailure = null)
+                    it.copy(sources = items, sourcesFailure = null)
                 }
                 persistSourcesDiskCache(items)
+                _state.update {
+                    it.copy(sourcesLoading = false)
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
