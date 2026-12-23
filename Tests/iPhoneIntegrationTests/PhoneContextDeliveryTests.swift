@@ -1,5 +1,9 @@
+import Network
+import Security
 import UIKit
 import XCTest
+import MoMoAgentClient
+import MoMoArchive
 @testable import MoMoAgent
 
 @MainActor final class PhoneContextDeliveryTests: XCTestCase {
@@ -140,5 +144,381 @@ import XCTest
         XCTAssertTrue(pending)
         XCTAssertFalse(delivery.isActive)
         gate.continuation.finish()
+    }
+}
+
+@MainActor
+final class PhoneNotificationBadgeTests: XCTestCase {
+    private final class StubHTTPServer: @unchecked Sendable {
+        private let listener: NWListener
+        private let queue = DispatchQueue(label: "momo.test.badge-http")
+        private let lock = NSLock()
+        private var activeConnections: [NWConnection] = []
+        let port: UInt16
+        let workspaceID = UUID()
+        let assistantID = UUID()
+        let instanceID = UUID()
+        private var _readThrough: Int = 1
+        private var _readSeqs: [Int] = []
+        private var _messages: [[String: Any]] = []
+
+        var readSeqs: [Int] {
+            lock.lock(); defer { lock.unlock() }
+            return _readSeqs
+        }
+
+        func setMessages(_ items: [[String: Any]], readThrough: Int = 1) {
+            lock.lock(); defer { lock.unlock() }
+            _messages = items
+            _readThrough = readThrough
+        }
+
+        init() async throws {
+            listener = try NWListener(using: .tcp, on: .any)
+            let ready = AsyncThrowingStream<UInt16, Error>.makeStream()
+            listener.stateUpdateHandler = { [weak listener] state in
+                switch state {
+                case .ready:
+                    if let p = listener?.port?.rawValue {
+                        ready.continuation.yield(p)
+                        ready.continuation.finish()
+                    }
+                case .failed(let error):
+                    ready.continuation.finish(throwing: error)
+                default:
+                    break
+                }
+            }
+            let box = WeakServerBox()
+            listener.newConnectionHandler = { conn in
+                box.value?.handle(conn)
+            }
+            listener.start(queue: queue)
+            var resolvedPort: UInt16 = 0
+            for try await p in ready.stream { resolvedPort = p; break }
+            port = resolvedPort
+            box.value = self
+        }
+
+        func stop() {
+            listener.cancel()
+            lock.lock()
+            let conns = activeConnections
+            activeConnections.removeAll()
+            lock.unlock()
+            for conn in conns { conn.cancel() }
+        }
+
+        private func handle(_ conn: NWConnection) {
+            lock.lock()
+            activeConnections.append(conn)
+            lock.unlock()
+            conn.start(queue: queue)
+            receive(conn, buffer: Data())
+        }
+
+        private func receive(_ conn: NWConnection, buffer: Data) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, _ in
+                guard let self else { conn.cancel(); return }
+                var acc = buffer
+                if let data { acc.append(data) }
+                if let headerRange = acc.range(of: Data("\r\n\r\n".utf8)) {
+                    let headerText = String(decoding: acc[..<headerRange.lowerBound], as: UTF8.self)
+                    let contentLength = headerText
+                        .split(separator: "\r\n")
+                        .first { $0.lowercased().hasPrefix("content-length:") }
+                        .flatMap { Int($0.split(separator: ":").last?.trimmingCharacters(in: .whitespaces) ?? "") } ?? 0
+                    let bodyStart = headerRange.upperBound
+                    if acc.count - bodyStart >= contentLength {
+                        let body = acc[bodyStart..<(bodyStart + contentLength)]
+                        let response = self.respond(headerText: headerText, body: Data(body))
+                        conn.send(content: response, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+                        return
+                    }
+                }
+                if isComplete { conn.cancel(); return }
+                self.receive(conn, buffer: acc)
+            }
+        }
+
+        private func respond(headerText: String, body: Data) -> Data {
+            let firstLine = headerText.split(separator: "\r\n").first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let method = parts.count > 0 ? String(parts[0]) : "GET"
+            let rawTarget = parts.count > 1 ? String(parts[1]) : "/"
+            let path = rawTarget.split(separator: "?").first.map(String.init) ?? "/"
+
+            let payload: [String: Any]
+            switch (method, path) {
+            case ("GET", "/v1/capabilities"):
+                payload = [
+                    "features": [
+                        "run_submission": true,
+                        "runs_idempotency": ["supported": true, "durable": true, "retention_seconds": 86400]
+                    ]
+                ]
+            case ("GET", "/transport/v1/config"):
+                payload = ["enabled": false]
+            case ("GET", "/context/v1/status"):
+                payload = [
+                    "workspace_id": workspaceID.uuidString,
+                    "source_sync": true,
+                    "memory_writer": "SuperAgent",
+                    "memory_pending": 0,
+                    "memory_needs_review": 0
+                ]
+            case ("GET", "/momo/v1/conversation"):
+                lock.lock()
+                let readThrough = _readThrough
+                lock.unlock()
+                payload = [
+                    "conversation_id": "conversation-" + assistantID.uuidString.lowercased(),
+                    "session_id": "momo-main-" + assistantID.uuidString.lowercased(),
+                    "assistant_id": assistantID.uuidString,
+                    "instance_id": instanceID.uuidString,
+                    "read_through": readThrough,
+                    "capabilities": [
+                        "shared_conversation": true,
+                        "server_owned_completion": true,
+                        "durable_steering": true,
+                        "independent_chat_while_waiting": true,
+                        "system_push": false,
+                        "conversation_events": false
+                    ]
+                ]
+            case ("GET", "/momo/v1/conversation/messages"):
+                let after = URLComponents(string: "http://127.0.0.1" + rawTarget)?
+                    .queryItems?.first(where: { $0.name == "after" })?.value.flatMap(Int.init) ?? 0
+                lock.lock()
+                let rows = _messages.filter { ($0["seq"] as? Int ?? 0) > after }
+                lock.unlock()
+                let nextCursor = rows.last?["seq"] as? Int ?? after
+                payload = ["data": rows, "next_cursor": nextCursor, "has_more": false]
+            case ("GET", "/momo/v1/conversation/runs"):
+                payload = ["data": [], "has_more": false]
+            case ("POST", "/momo/v1/conversation/read"):
+                if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let seq = obj["through_seq"] as? Int {
+                    lock.lock()
+                    _readSeqs.append(seq)
+                    _readThrough = max(_readThrough, seq)
+                    lock.unlock()
+                }
+                payload = ["ok": true]
+            default:
+                payload = ["ok": true]
+            }
+
+            let json = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            var out = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(json.count)\r\nConnection: close\r\n\r\n".utf8)
+            out.append(json)
+            return out
+        }
+    }
+
+    private final class WeakServerBox: @unchecked Sendable {
+        weak var value: StubHTTPServer?
+    }
+
+    private func makeFixture() async throws -> (URL, PhoneRemoteAgent, StubHTTPServer) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("momo-badge-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let server = try await StubHTTPServer()
+        server.setMessages([
+            ["id": "msg-1", "seq": 1, "role": "user", "content": "hi", "created_at": 1700000001.0],
+            ["id": "msg-2", "seq": 2, "role": "assistant", "content": "first unread", "created_at": 1700000002.0],
+            ["id": "msg-3", "seq": 3, "role": "assistant", "content": "second unread", "created_at": 1700000003.0],
+        ], readThrough: 1)
+
+        let deviceID = UUID()
+        let archive = try ArchiveStore(rootURL: root.appendingPathComponent("archive"), receiverDeviceID: deviceID)
+        let agent = try PhoneRemoteAgent(directory: root.appendingPathComponent("remote"), archive: archive, deviceID: deviceID)
+        let connJSON = """
+        {"workspace_id":"\(server.workspaceID.uuidString)","assistant_id":"\(server.assistantID.uuidString)","instance_id":"\(server.instanceID.uuidString)","base_url":"http://127.0.0.1:\(server.port)","data_url":"http://127.0.0.1:\(server.port)/context"}
+        """
+        let connected = await agent.connect(configuration: connJSON, credential: "badge-secret")
+        XCTAssertTrue(connected, "connect failed: \(agent.failure ?? "nil")")
+        return (root, agent, server)
+    }
+
+    private func cleanup(root: URL, server: StubHTTPServer) {
+        server.stop()
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "MoMoAgent.MacConnection",
+            kSecAttrAccount as String: server.instanceID.uuidString
+        ]
+        SecItemDelete(query as CFDictionary)
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func eventually(_ condition: @MainActor () -> Bool) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func testAppBadgeTracksUnreadMessagesAndClearsWhenMessagesBecomeVisible() async throws {
+        let previousEnabled = UserDefaults.standard.object(forKey: "notifications.enabled")
+        UserDefaults.standard.set(true, forKey: "notifications.enabled")
+        defer {
+            if let previousEnabled { UserDefaults.standard.set(previousEnabled, forKey: "notifications.enabled") }
+            else { UserDefaults.standard.removeObject(forKey: "notifications.enabled") }
+        }
+
+        let (root, agent, server) = try await makeFixture()
+        defer { cleanup(root: root, server: server) }
+
+        var appliedBadges: [Int] = []
+        agent.notifications.currentApplicationState = { .active }
+        agent.notifications.fetchDeliveredNotifications = { [] }
+        agent.notifications.setSystemBadgeCount = { count in
+            appliedBadges.append(count)
+        }
+
+        // Before initial sync completes, an idle 0-unread check must not wipe an APNs-applied badge.
+        agent.notifications.chatVisible = false
+        agent.notifications.syncAppBadge()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(appliedBadges.isEmpty)
+
+        // Syncing 2 unread assistant messages while not on Chat updates Home Screen badge to 2 immediately.
+        let store = try XCTUnwrap(agent.store)
+        await store.refresh()
+        await eventually { appliedBadges.last == 2 }
+        XCTAssertEqual(store.unreadMessageCount, 2)
+        XCTAssertEqual(appliedBadges.last, 2)
+
+        // Viewing the first unread message drops unread count to 1; leaving Chat flushes badge to 1 immediately.
+        agent.notifications.chatVisible = true
+        agent.notifications.rendered(messageIDs: ["msg-2"], failedRunIDs: [])
+        await eventually { store.unreadMessageCount == 1 }
+        agent.notifications.chatVisible = false
+        await eventually { appliedBadges.last == 1 }
+        XCTAssertEqual(appliedBadges.last, 1)
+
+        // Viewing the remaining unread message clears Home Screen badge to 0 immediately and sends /read.
+        agent.notifications.chatVisible = true
+        agent.notifications.rendered(messageIDs: ["msg-3"], failedRunIDs: [])
+        await eventually { store.unreadMessageCount == 0 && appliedBadges.last == 0 && server.readSeqs.last == 3 }
+        XCTAssertEqual(store.unreadMessageCount, 0)
+        XCTAssertEqual(appliedBadges.last, 0)
+        XCTAssertEqual(server.readSeqs.last, 3)
+
+        // Steady-state scroll / layout renders at 0 unread must NOT spam badge or delivered-notification XPCs.
+        var deliveredFetches = 0
+        agent.notifications.fetchDeliveredNotifications = {
+            deliveredFetches += 1
+            return []
+        }
+        let badgeCallsAtZero = appliedBadges.count
+        for _ in 0..<5 {
+            agent.notifications.rendered(messageIDs: ["msg-3"], failedRunIDs: [])
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(appliedBadges.count, badgeCallsAtZero)
+        XCTAssertEqual(deliveredFetches, 0)
+    }
+
+    func testBadgeDrainSerializesConcurrentUpdatesAndRetriesAfterFailure() async throws {
+        let previousEnabled = UserDefaults.standard.object(forKey: "notifications.enabled")
+        UserDefaults.standard.set(true, forKey: "notifications.enabled")
+        defer {
+            if let previousEnabled { UserDefaults.standard.set(previousEnabled, forKey: "notifications.enabled") }
+            else { UserDefaults.standard.removeObject(forKey: "notifications.enabled") }
+        }
+
+        let (root, agent, server) = try await makeFixture()
+        defer { cleanup(root: root, server: server) }
+
+        var attempts: [Int] = []
+        var failFirst = true
+        let firstAttemptGate = AsyncStream<Void>.makeStream()
+        var inFlight = 0
+        var maxConcurrent = 0
+        agent.notifications.currentApplicationState = { .active }
+        agent.notifications.fetchDeliveredNotifications = { [] }
+        agent.notifications.setSystemBadgeCount = { count in
+            inFlight += 1
+            maxConcurrent = max(maxConcurrent, inFlight)
+            defer { inFlight -= 1 }
+            attempts.append(count)
+            if attempts.count == 1 {
+                for await _ in firstAttemptGate.stream { break }
+                if failFirst {
+                    failFirst = false
+                    throw URLError(.cannotConnectToHost)
+                }
+            }
+        }
+
+        let store = try XCTUnwrap(agent.store)
+        agent.notifications.chatVisible = false
+        await store.refresh()
+        await eventually { attempts.count == 1 }
+        // While first XPC(2) is still blocked, clearAppBadge() queues 0 behind it without overlapping.
+        agent.notifications.clearAppBadge()
+        firstAttemptGate.continuation.yield(())
+        firstAttemptGate.continuation.finish()
+        await eventually { attempts == [2, 0] }
+        XCTAssertEqual(maxConcurrent, 1, "Badge XPC updates must execute strictly single-flight")
+        XCTAssertEqual(attempts, [2, 0])
+
+        // Re-syncing after the initial failure of `2` must retry `2` (error did not poison cache).
+        agent.notifications.syncAppBadge()
+        await eventually { attempts == [2, 0, 2] }
+        XCTAssertEqual(attempts, [2, 0, 2])
+    }
+
+    func testBackgroundPushUpdatesBadgeAndPreservesAuthoritativeApnsBadgeOnFetchFailure() async throws {
+        let previousEnabled = UserDefaults.standard.object(forKey: "notifications.enabled")
+        UserDefaults.standard.set(true, forKey: "notifications.enabled")
+        defer {
+            if let previousEnabled { UserDefaults.standard.set(previousEnabled, forKey: "notifications.enabled") }
+            else { UserDefaults.standard.removeObject(forKey: "notifications.enabled") }
+        }
+
+        let (root, agent, server) = try await makeFixture()
+        defer { cleanup(root: root, server: server) }
+        let connection = try XCTUnwrap(agent.connection)
+        let store = try XCTUnwrap(agent.store)
+
+        var appliedBadges: [Int] = []
+        agent.notifications.currentApplicationState = { .background }
+        agent.notifications.fetchDeliveredNotifications = { [] }
+        agent.notifications.setSystemBadgeCount = { count in
+            appliedBadges.append(count)
+        }
+
+        let target = try XCTUnwrap(AgentNotificationTarget.parse([
+            "v": 1,
+            "kind": "final",
+            "instance_id": connection.instanceID.uuidString,
+            "assistant_id": connection.assistantID.uuidString,
+            "conversation_id": "conversation-" + connection.assistantID.uuidString.lowercased(),
+            "run_id": "run-1",
+            "message_id": "msg-3",
+            "delivery_id": UUID().uuidString
+        ]))
+
+        // Legacy push gateway (apnsBadge == nil) + failed background fetch still sets badge >= 1.
+        await agent.notifications.handleBackgroundPush(target: target, fetchResult: .failed, apnsBadge: nil)
+        XCTAssertEqual(appliedBadges.last, 1)
+
+        // Failed background fetch with authoritative APNs badge=4 must NOT overwrite it with stale local count.
+        let countBefore = appliedBadges.count
+        await agent.notifications.handleBackgroundPush(target: target, fetchResult: .failed, apnsBadge: 4)
+        XCTAssertEqual(appliedBadges.count, countBefore)
+
+        // Successful background fetch sets exact unread count from synced store (2).
+        await store.refresh()
+        await agent.notifications.handleBackgroundPush(target: target, fetchResult: .newData, apnsBadge: nil)
+        XCTAssertEqual(appliedBadges.last, 2)
+
+        // Clearing badge resets to 0 immediately.
+        agent.notifications.clearAppBadge()
+        await eventually { appliedBadges.last == 0 }
+        XCTAssertEqual(appliedBadges.last, 0)
     }
 }

@@ -252,7 +252,7 @@ export function validateNotificationRequest(instanceId, value) {
     !("device_id" in value) ||
     !("revision" in value) ||
     !("payload" in value) ||
-    topKeys.some((k) => k !== "device_id" && k !== "revision" && k !== "payload" && k !== "preview")
+    topKeys.some((k) => k !== "device_id" && k !== "revision" && k !== "payload" && k !== "preview" && k !== "badge")
   ) {
     throw new Error("Invalid notification");
   }
@@ -268,6 +268,13 @@ export function validateNotificationRequest(instanceId, value) {
     }
     const cleaned = value.preview.replace(/[\x00-\x1f\x7f]/g, " ").trim();
     preview = cleaned || null;
+  }
+  let badge = null;
+  if ("badge" in value && value.badge !== null && value.badge !== undefined) {
+    if (!Number.isInteger(value.badge) || value.badge < 0 || value.badge > 999) {
+      throw new Error("Invalid badge");
+    }
+    badge = value.badge;
   }
   const payload = value.payload;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -310,13 +317,14 @@ export function validateNotificationRequest(instanceId, value) {
   if (!normalizeUuid(payload.delivery_id) || !normalizeUuid(payload.assistant_id)) {
     throw new Error("Invalid UUID locator");
   }
-  return { deviceId, revision: value.revision, payload, preview };
+  return { deviceId, revision: value.revision, payload, preview, badge };
 }
 
 export async function sendApnsAlert({
   deviceToken,
   payload,
   preview = null,
+  badge = null,
   topic,
   environment,
   getBearer,
@@ -328,13 +336,17 @@ export async function sendApnsAlert({
       ? "https://api.sandbox.push.apple.com"
       : "https://api.push.apple.com";
   const alertBody = typeof preview === "string" && preview ? preview : COPY[payload.kind];
+  const aps = {
+    "content-available": 1,
+    alert: { title: "MoMo", body: alertBody },
+    sound: "default",
+    "thread-id": payload.conversation_id,
+  };
+  if (Number.isInteger(badge) && badge >= 0 && badge <= 999) {
+    aps.badge = badge;
+  }
   const body = {
-    aps: {
-      "content-available": 1,
-      alert: { title: "MoMo", body: alertBody },
-      sound: "default",
-      "thread-id": payload.conversation_id,
-    },
+    aps,
     momo: payload,
   };
   const collapse = await sha256Hex(payload.conversation_id + payload.kind);
@@ -730,7 +742,7 @@ export class InstanceGateway {
       return jsonResponse({ error: "invalid_request" }, 400);
     }
 
-    const { deviceId, revision, payload, preview } = validated;
+    const { deviceId, revision, payload, preview, badge } = validated;
     const deliveryId = payload.delivery_id;
     const fpInput = preview !== null ? { device_id: deviceId, payload, preview } : { device_id: deviceId, payload };
     const fingerprint = await sha256Hex(canonicalJson(fpInput));
@@ -738,7 +750,7 @@ export class InstanceGateway {
     // Serialize concurrent retries for the same delivery_id.
     const previous = this.inFlight.get(deliveryId);
     const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() =>
-      this.executeNotify({ deviceId, revision, payload, preview, deliveryId, fingerprint })
+      this.executeNotify({ deviceId, revision, payload, preview, badge, deliveryId, fingerprint })
     );
     this.inFlight.set(deliveryId, run);
     try {
@@ -750,7 +762,7 @@ export class InstanceGateway {
     }
   }
 
-  async executeNotify({ deviceId, revision, payload, preview, deliveryId, fingerprint }) {
+  async executeNotify({ deviceId, revision, payload, preview, badge, deliveryId, fingerprint }) {
     const oldRows = this.sql
       .exec("SELECT payload_hash, state, result FROM deliveries WHERE id = ?", deliveryId)
       .toArray();
@@ -797,6 +809,7 @@ export class InstanceGateway {
           deviceToken: device.token,
           payload,
           preview,
+          badge,
           topic: cfg.topic,
           environment: cfg.environment,
           getBearer: (refresh) => this.getProviderBearer(refresh),
@@ -881,6 +894,7 @@ export class InstanceGateway {
         instance_id: instanceId,
         topic: cfg.topic,
         environment: cfg.environment,
+        badge: true,
       });
     }
 

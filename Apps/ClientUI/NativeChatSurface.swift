@@ -157,9 +157,13 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
 
         cv.onLayoutChange = { [weak self] in
             guard let self, self.internalScrollDepth == 0 else { return }
+            let wasPlaced = self.entryPlaced
             self.applyEntryPlacementIfNeeded()
             if self.pinned && self.entryPlaced && !self.isUserInteracting && !self.pendingJumpToBottom { self.scrollToBottom(animated: false) }
             self.updateJumpButtonState()
+            if self.lastAppearance?.active == true && self.entryPlaced && (!wasPlaced || self.pinned) {
+                self.scheduleReadingPositionReport()
+            }
         }
     }
 
@@ -182,6 +186,7 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
         let appearance = Appearance(dark: surface.dark, reduceMotion: surface.reduceMotion, active: surface.active,
                                     scale: surface.scale, headerInset: surface.headerInset, baseBottomInset: surface.baseBottomInset)
         let scaleChanged = lastAppearance?.scale != appearance.scale
+        let becameActive = lastAppearance?.active != true && appearance.active
         let typingAnimChanged = lastAppearance?.active != appearance.active || lastAppearance?.reduceMotion != appearance.reduceMotion
         let appearanceChanged = lastAppearance != appearance
         let requestChanged = lastScrollRequest != surface.scrollRequest
@@ -242,6 +247,9 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
             }
         }
         updateJumpButtonState()
+        if appearance.active && entryPlaced && (snapshotChanged || requestChanged || becameActive) {
+            scheduleReadingPositionReport()
+        }
     }
 
     // MARK: - Diff & Zero-Jump Prepend
@@ -385,6 +393,7 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     // MARK: - UIScrollViewDelegate
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        entryPlaced = true
         pendingJumpToBottom = false
         pendingHighlightItemID = nil
         highlightFallbackTask?.cancel(); highlightFallbackTask = nil
@@ -448,7 +457,7 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
 
     private func reportReadingPositionNow() {
         readingPositionTask?.cancel(); readingPositionTask = nil
-        guard lastAppearance?.active == true, let cv = collectionView, let snap = lastSnapshot,
+        guard lastAppearance?.active == true, entryPlaced, let cv = collectionView, cv.bounds.height > 0, let snap = lastSnapshot,
               let sessionUUID = UUID(uuidString: snap.sessionID) else { return }
         let top = cv.contentOffset.y + cv.adjustedContentInset.top, bot = cv.contentOffset.y + cv.bounds.height - cv.adjustedContentInset.bottom
         var anchorID: String?, anchorOffset: Double = 0, visibleIDs: [String] = [], seen: Set<String> = []
