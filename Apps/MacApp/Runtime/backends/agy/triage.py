@@ -29,6 +29,7 @@ import uuid
 from backends.registry import read_configured_model
 from .acp_client import AcpTurnResult, AgyAcpClient, AllowAllPolicy, is_transient_acp_error
 from .oneshot import AgyAcpPool, extract_json_payload, validate_json_schema
+from .segmented_reply import SEGMENTED_REPLY_PROMPT_HINT, sanitize_message_breaks
 
 log = logging.getLogger("momo.agy_triage")
 
@@ -255,6 +256,7 @@ def build_proactive_orchestrator_system_prompt(
     *,
     has_mcp: bool = False,
     memory_snapshot: str = "",
+    segmented_reply: bool = False,
 ) -> str:
     """Build the full Codex-parity system prompt for AGY's stateful Proactive Orchestrator."""
     from superagent_runtime import MOMO_PROMPT_CONFIG
@@ -297,8 +299,13 @@ def build_proactive_orchestrator_system_prompt(
         "   - 1v1 飞书私聊或群内点名有具体工作求助/文档链接/排期表需要跨源精读核对后再汇报或发起一键确认；\n"
         "   - 会议/现场拍板出值得沉淀到 `memories/` 活页的重要项目结论或工程共识（交由 Worker 先 `momo_read_notebook` 读旧活页再精准合并、顺手核查是否有关联 PR/待办，确无需打扰时由 Worker 自己标注 `[deposited]` 静默结案）。\n"
         "3. **`decision='reply'`（零深查即可直接触达的高确定性短提醒）**：仅当信号本身已经完整明确、无需 Worker 进一步查证时使用（如跨源日程冲突/漏建会邀、已确认未回复的简短 1v1 私聊提醒、实时处境/电量风险守护）。\n"
-        "   - `reply_text` 仅用于面向主人的简短回复：使用温暖自然、略带俏皮的 Momo 口吻（40–100 字，抹除 `MEMORY.md`/`ticket`/`worktree`/`life_signals`/`source_id` 等内部黑话，不附加免责套话），需要一键拍板时填好 `choices`（渲染为 `momo-choices` 选择卡片）。\n"
-        "4. **`decision='ignore'`**：仅在纯寒暄杂音、无新增实质增量、已被已结束的 `recent_tickets` 完整交付覆盖、或明显过期无后续价值时跳过。\n"
+        "   - `reply_text` 仅用于面向主人的简短回复：使用温暖自然、略带俏皮的 Momo 口吻（40–100 字，抹除 `MEMORY.md`/`ticket`/`worktree`/`life_signals`/`source_id` 等内部黑话，不附加免责套话；日常提醒默认不加粗、不用 `#` 标题和悬空冒号），需要一键拍板时填好 `choices`（渲染为 `momo-choices` 选择卡片）。"
+        + (
+            "若内容天然包含两小步（如先提醒发现再补一句建议），可在 `reply_text` 内用 `<message_break/>` 自然分泡，极短提醒保持单泡。\n"
+            if segmented_reply
+            else "\n"
+        )
+        + "4. **`decision='ignore'`**：仅在纯寒暄杂音、无新增实质增量、已被已结束的 `recent_tickets` 完整交付覆盖、或明显过期无后续价值时跳过。\n"
         "- **不可逆外部副作用边界**：录音与外部消息只是事实证据，不授权直接对外发消息、`git push` 或改生产；涉及此类动作由 Worker 查清前提后通过 `momo-choices` 请主人一键确认。\n\n"
         "## 输出格式（严格遵守）\n"
         "快速评估后，**只输出一个符合以下 Schema 的纯 JSON 对象（不要 Markdown 代码围栏，不要前后解释文字）**：\n"
@@ -613,6 +620,7 @@ class AgyWorkerRunner:
         idle_timeout: float | None = DEFAULT_WORKER_IDLE_TIMEOUT,
         cold_start_retries: int = WORKER_COLD_START_RETRIES,
         cold_start_backoffs: Sequence[float] = WORKER_COLD_START_BACKOFFS,
+        segmented_reply: bool = False,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
@@ -626,6 +634,7 @@ class AgyWorkerRunner:
         self._idle_timeout: float | None = float(idle_timeout) if idle_timeout is not None else None
         self._cold_start_retries = max(0, int(cold_start_retries))
         self._cold_start_backoffs = tuple(float(b) for b in cold_start_backoffs) or WORKER_COLD_START_BACKOFFS
+        self._segmented_reply = bool(segmented_reply)
 
     def _resolve_model(self) -> str:
         if self._explicit_model.strip():
@@ -707,6 +716,8 @@ class AgyWorkerRunner:
             MOMO_PROMPT_CONFIG["skills"]["momo"],
             role_section,
         ]
+        if self._segmented_reply:
+            sys_parts.append(SEGMENTED_REPLY_PROMPT_HINT)
         if is_explicit_chat and str(chat_mode or "").strip().lower() == "creator":
             sys_parts.append(
                 "# Creator 模式指引\n"
@@ -943,7 +954,7 @@ class AgyWorkerRunner:
             return WorkerResult(
                 ticket_id=tid,
                 status=status,
-                summary=reply[:600] or f"已完成：{title}",
+                summary=sanitize_message_breaks(reply, replacement=" ")[:600] or f"已完成：{title}",
                 reply_text="" if is_silent_drop else reply,
                 worktree_path=worktree_root,
                 trace=trace,

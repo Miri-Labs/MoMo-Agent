@@ -23,6 +23,7 @@ import uuid
 from aiohttp import web
 
 from backends.registry import read_configured_model
+from conversation_store import strip_delivery_directives
 from runtime_engine import PROACTIVE_MODES, read_engine_config, write_engine_config
 from runtime_logging import build_startup_banner, configure_runtime_logging
 from superagent_gateway import SuperAgentGateway
@@ -49,6 +50,18 @@ from .oneshot import (
     AgyOneshotRunner,
     apply_reasoning_effort_suffix,
     close_shared_oneshot_pool,
+)
+from .segmented_reply import (
+    SEGMENTED_REPLY_PROMPT_HINT,
+    SEGMENTED_REPLY_WAIT_REASON,
+    SegmentedReplyConfig,
+    StreamingBubbleChunker,
+    compute_bubble_delay,
+    interruptible_sleep,
+    load_segmented_reply_config,
+    sanitize_message_breaks,
+    split_into_bubbles,
+    stitch_assistant_turns,
 )
 from .triage import (
     AgyTriageRunner,
@@ -165,6 +178,8 @@ class AgyGateway(SuperAgentGateway):
         base_env: dict[str, str],
         client_factory: Callable[[Path], AgyAcpClient] | None = None,
         manage_acp: bool = True,
+        segmented_reply: bool | None = None,
+        segmented_reply_config: SegmentedReplyConfig | None = None,
     ) -> None:
         super().__init__(
             data,
@@ -175,6 +190,14 @@ class AgyGateway(SuperAgentGateway):
         )
         self._client_factory = client_factory
         self._manage_acp = manage_acp
+        self._segmented_reply_config: SegmentedReplyConfig = load_segmented_reply_config(
+            self.data,
+            base_env=base_env,
+            enabled_override=segmented_reply,
+            config_override=segmented_reply_config,
+            default_enabled=False,
+        )
+        self._segmented_reply_enabled: bool = self._segmented_reply_config.enabled
         _, cfg_model = read_configured_model(self.data)
         self.dsh_provider = "agy"
         self.model_name = cfg_model or DEFAULT_AGY_CHAT_MODEL
@@ -225,6 +248,8 @@ class AgyGateway(SuperAgentGateway):
         self._notebook_index_cache: tuple[str, str, str] | None = None
         self._main_session_lock = asyncio.Lock()
         self._active_router_turn: dict[str, Any] | None = None
+        self._active_segmented_pacer: dict[str, Any] | None = None
+        self._pending_barge_in_notice: str = ""
         self._recent_chat_worker_outcomes: list[dict[str, Any]] = []
         self._chat_total_timeout: float | None = DEFAULT_CHAT_TOTAL_TIMEOUT
         self._chat_idle_timeout: float | None = DEFAULT_CHAT_IDLE_TIMEOUT
@@ -640,6 +665,8 @@ class AgyGateway(SuperAgentGateway):
             MOMO_PROMPT_CONFIG["communication"],
             router_protocol,
         ]
+        if self._segmented_reply_enabled and self._segmented_reply_config.enabled:
+            parts.append(SEGMENTED_REPLY_PROMPT_HINT)
         if chat_mode == "creator":
             parts.append(
                 "# Creator 模式指引\n"
@@ -1410,23 +1437,24 @@ class AgyGateway(SuperAgentGateway):
     def _recent_conversation_excerpt(self, *, limit: int = 6, exclude_run_id: str = "") -> str:
         """Return a compact recent chat transcript tail for worker continuity or fresh router sessions."""
         try:
+            bubble_cap = max(4, int(self._segmented_reply_config.max_bubbles))
+            fetch_limit = max(6, int(limit) * bubble_cap + 4)
             rows = self.store.db.execute(
                 "SELECT role, content, run_id FROM messages WHERE role IN ('user', 'assistant') "
                 "ORDER BY seq DESC LIMIT ?",
-                (max(1, int(limit) + 2),),
+                (fetch_limit,),
             ).fetchall()
         except Exception as exc:
             log.debug("AGY failed reading recent conversation excerpt: %s", exc)
             return ""
+        stitched = stitch_assistant_turns(
+            ({"role": row["role"], "content": row["content"], "run_id": row["run_id"]} for row in reversed(rows)),
+            exclude_run_id=exclude_run_id,
+        )
         lines: list[str] = []
-        for row in reversed(rows):
-            if exclude_run_id and str(row["run_id"] or "") == exclude_run_id and row["role"] == "user":
-                continue
-            body = str(row["content"] or "").strip()
-            if not body:
-                continue
-            speaker = "主人" if row["role"] == "user" else "Momo"
-            clipped = self._clip_with_choices_tail(body, 600 if row["role"] == "assistant" else 360)
+        for item in stitched:
+            speaker = "主人" if item["role"] == "user" else "Momo"
+            clipped = self._clip_with_choices_tail(item["content"], 600 if item["role"] == "assistant" else 360)
             lines.append(f"[{speaker}] {clipped}")
         if len(lines) > limit:
             lines = lines[-limit:]
@@ -1435,8 +1463,10 @@ class AgyGateway(SuperAgentGateway):
     def _unseen_assistant_messages_since(self, after_seq: int) -> tuple[str, int]:
         """Return assistant messages produced outside the Chat Router (Workers/Proactive/Scheduled) since `after_seq`."""
         try:
+            bubble_cap = max(4, int(self._segmented_reply_config.max_bubbles))
+            fetch_limit = max(6, 6 * bubble_cap + 4)
             rows = self.store.db.execute(
-                """SELECT seq, content FROM messages
+                """SELECT seq, content, run_id FROM messages
                    WHERE role='assistant' AND seq > ?
                      AND (
                          source_key IS NULL
@@ -1445,8 +1475,8 @@ class AgyGateway(SuperAgentGateway):
                              AND source_key NOT LIKE 'superagent:agy-router-%'
                          )
                      )
-                   ORDER BY seq DESC LIMIT 6""",
-                (max(0, int(after_seq)),),
+                   ORDER BY seq DESC LIMIT ?""",
+                (max(0, int(after_seq)), fetch_limit),
             ).fetchall()
         except Exception as exc:
             log.debug("AGY failed reading unseen assistant messages: %s", exc)
@@ -1454,10 +1484,15 @@ class AgyGateway(SuperAgentGateway):
         if not rows:
             return "", max(0, int(after_seq))
         max_seq = max(int(r["seq"]) for r in rows)
+        stitched = stitch_assistant_turns(
+            ({"role": "assistant", "content": r["content"], "run_id": r["run_id"]} for r in reversed(rows))
+        )
+        if len(stitched) > 6:
+            stitched = stitched[-6:]
         lines: list[str] = []
         budget = 3600
-        for row in reversed(rows):
-            body = str(row["content"] or "").strip()
+        for item in stitched:
+            body = str(item.get("content") or "").strip()
             if not body:
                 continue
             clipped = self._clip_with_choices_tail(body, 1400)
@@ -1632,7 +1667,7 @@ class AgyGateway(SuperAgentGateway):
 
         title = str(args.get("title") or "").strip()[:64]
         scope = str(args.get("scope") or "").strip()
-        ack = str(args.get("acknowledgement") or "").strip()
+        ack = sanitize_message_breaks(str(args.get("acknowledgement") or ""), replacement=" ").strip()
         missing: list[str] = []
         if not title:
             missing.append("title")
@@ -1812,7 +1847,7 @@ class AgyGateway(SuperAgentGateway):
             }
 
         ticket_id = str(args.get("ticket_id") or "").strip()
-        ack = str(args.get("acknowledgement") or "").strip()[:240]
+        ack = sanitize_message_breaks(str(args.get("acknowledgement") or ""), replacement=" ").strip()[:240]
         note = str(args.get("note") or "").strip()[:600]
         if not ticket_id or not ack:
             return {
@@ -2123,6 +2158,11 @@ class AgyGateway(SuperAgentGateway):
             self._active_work_turns[work_id] = (run_id, stop_ev, task)
 
     def _mark_chat_run_cancelled(self, run_id: str, *, ticket_id: str = "") -> None:
+        pacer = self._active_segmented_pacer
+        if pacer is not None and pacer.get("run_id") == run_id:
+            abort_ev = pacer.get("abort_event")
+            if isinstance(abort_ev, asyncio.Event):
+                abort_ev.set()
         if ticket_id:
             existing_ticket = next((t for t in self._cached_tickets if t.get("id") == ticket_id), None)
             if existing_ticket is not None and existing_ticket.get("state") != "ended":
@@ -2130,7 +2170,7 @@ class AgyGateway(SuperAgentGateway):
         with self.bridge.db:
             changed = self.bridge.db.execute(
                 """UPDATE chat_runs
-                   SET status='cancelled', cancellable=0, cancel_requested=1, updated_at=?
+                   SET status='cancelled', wait_reason=NULL, cancellable=0, cancel_requested=1, updated_at=?
                    WHERE run_id=? AND status IN ('queued', 'started', 'waiting_for_input')""",
                 (time.time(), run_id),
             ).rowcount
@@ -2140,6 +2180,168 @@ class AgyGateway(SuperAgentGateway):
                 self._settle_steer(cancelled_row, "not_applied")
             self._finish_run_stream(run_id, "cancelled")
             self.publish_live_state()
+
+    async def _abort_active_segmented_pacer(self, *, excluding_run_id: str = "") -> None:
+        """Immediately abort and settle any prior foreground pacing loop released from `_main_session_lock`."""
+        pacer = self._active_segmented_pacer
+        if pacer is None or (excluding_run_id and pacer.get("run_id") == excluding_run_id):
+            return
+        abort_ev = pacer.get("abort_event")
+        if isinstance(abort_ev, asyncio.Event):
+            abort_ev.set()
+        task = pacer.get("task")
+        if isinstance(task, asyncio.Task) and not task.done():
+            with suppress(Exception):
+                await task
+        if self._active_segmented_pacer is pacer:
+            self._active_segmented_pacer = None
+
+    async def _deliver_segmented_reply(
+        self,
+        *,
+        out_id_prefix: str,
+        text: str,
+        ticket_id: str | None,
+        channel: dict[str, Any],
+        direct_run_id: str | None = None,
+        result_outcome: str | None = None,
+        delivery_cwd: Path | None = None,
+        legacy_since_ns: int | None = None,
+        stop_ev: threading.Event | None = None,
+    ) -> int:
+        """Deliver a completed Worker or proactive reply across 1..max_bubbles paced bubbles.
+
+        - Always strips explicit `<message_break/>` tags outside code even when segmentation is disabled.
+        - Single-bubble replies preserve the exact legacy receipt ID (`out_id_prefix`) with zero overhead.
+        - Multi-bubble replies emit Bubble 0 with 0s added delay, keep `wait_reason="segmented_reply"`
+          and `suppress_push=True` on intermediate bubbles, deduct elapsed wall-clock time on subsequent
+          pauses, and fire a single mobile notification on the final bubble.
+        """
+        raw_text = str(text or "").strip()
+        if not raw_text:
+            return 0
+        use_segmented = bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled)
+        if use_segmented:
+            bubbles = split_into_bubbles(raw_text, self._segmented_reply_config)
+        else:
+            cleaned = sanitize_message_breaks(raw_text).strip()
+            bubbles = [cleaned] if cleaned else []
+        if not bubbles:
+            return 0
+
+        if len(bubbles) == 1:
+            body: dict[str, Any] = {
+                "id": out_id_prefix,
+                "kind": "reply",
+                "text": bubbles[0],
+                "ticket_id": ticket_id,
+                "channel": channel,
+            }
+            if result_outcome is not None:
+                body["result_outcome"] = result_outcome
+            self._deliver_outbound(
+                body,
+                delivery_cwd=delivery_cwd,
+                direct_run_id=direct_run_id,
+                legacy_since_ns=legacy_since_ns,
+            )
+            return 1
+
+        def _should_abort() -> bool:
+            if self._stopping:
+                return True
+            if stop_ev is not None and stop_ev.is_set():
+                return True
+            if direct_run_id:
+                try:
+                    cur = self.bridge.db.execute(
+                        "SELECT status, cancel_requested FROM chat_runs WHERE run_id=?",
+                        (direct_run_id,),
+                    ).fetchone()
+                    if cur is not None and (cur["cancel_requested"] or cur["status"] == "cancelled"):
+                        return True
+                except Exception:
+                    return False
+            return False
+
+        cfg = self._segmented_reply_config
+        delivered = 0
+        last_delivered_mono = 0.0
+        aborted = False
+        has_explicit_delivery_intent = any(strip_delivery_directives(b).strip() != b.strip() for b in bubbles)
+        delivered_any_attachment = False
+        full_outcome_summary = sanitize_message_breaks(raw_text, replacement=" ").strip()
+        for idx, bubble in enumerate(bubbles):
+            if _should_abort():
+                aborted = True
+                break
+            if idx > 0:
+                elapsed_s = max(0.0, time.monotonic() - last_delivered_mono) if last_delivered_mono > 0.0 else 0.0
+                delay_s = compute_bubble_delay(bubble, idx, cfg, elapsed_s=elapsed_s)
+                if delay_s > 0.0:
+                    if await interruptible_sleep(
+                        delay_s,
+                        should_abort=_should_abort,
+                        poll_interval_s=cfg.poll_interval_s,
+                    ):
+                        aborted = True
+                        break
+            if _should_abort():
+                aborted = True
+                break
+            is_final = idx == (len(bubbles) - 1)
+            seg_out_id = f"{out_id_prefix}-seg-{idx}"
+            allow_legacy_scan = bool(is_final and not has_explicit_delivery_intent and not delivered_any_attachment)
+            seg_body: dict[str, Any] = {
+                "id": seg_out_id,
+                "kind": "reply",
+                "text": bubble,
+                "ticket_id": ticket_id,
+                "intermediate": not is_final,
+                "suppress_push": not is_final,
+                "wait_reason": SEGMENTED_REPLY_WAIT_REASON if not is_final else None,
+                "allow_legacy_attachment_scan": allow_legacy_scan,
+                "channel": channel,
+            }
+            if is_final and full_outcome_summary:
+                seg_body["outcome_summary"] = full_outcome_summary
+            if result_outcome is not None and is_final:
+                seg_body["result_outcome"] = result_outcome
+            self._deliver_outbound(
+                seg_body,
+                delivery_cwd=delivery_cwd,
+                direct_run_id=direct_run_id,
+                legacy_since_ns=legacy_since_ns,
+            )
+            if not delivered_any_attachment:
+                att_row = self.store.db.execute(
+                    "SELECT attachments_json FROM messages WHERE source_key=?",
+                    (f"superagent:{seg_out_id}",),
+                ).fetchone()
+                if att_row is not None and str(att_row["attachments_json"] or "").strip() not in ("", "[]", "null"):
+                    delivered_any_attachment = True
+            delivered += 1
+            last_delivered_mono = time.monotonic()
+
+        if aborted and delivered > 0 and delivered < len(bubbles):
+            with self.bridge.db:
+                if direct_run_id:
+                    self.bridge.db.execute(
+                        """UPDATE chat_runs
+                           SET wait_reason=NULL, updated_at=?
+                           WHERE run_id=? AND wait_reason=?""",
+                        (time.time(), direct_run_id, SEGMENTED_REPLY_WAIT_REASON),
+                    )
+                elif ticket_id:
+                    self.bridge.db.execute(
+                        """UPDATE chat_runs
+                           SET status='completed', wait_reason=NULL, cancellable=0, updated_at=?
+                           WHERE ticket_id=? AND wait_reason=?""",
+                        (time.time(), ticket_id, SEGMENTED_REPLY_WAIT_REASON),
+                    )
+            self.publish_live_state()
+
+        return delivered
 
     async def _dispatch_chat_trigger(
         self,
@@ -2155,6 +2357,8 @@ class AgyGateway(SuperAgentGateway):
         intent = str(run_info.get("intent") or "new")
         router_turn_ctx: dict[str, Any] | None = None
         dispatched = False
+        pending_pacer_task: asyncio.Task[dict[str, Any]] | None = None
+        pending_pacer_entry: dict[str, Any] | None = None
         try:
             if wait_for_prior is not None:
                 try:
@@ -2167,6 +2371,7 @@ class AgyGateway(SuperAgentGateway):
                     log.debug("AGY prior steered turn ended with error (%s): %s", run_id, exc)
 
             async with self._main_session_lock:
+                await self._abort_active_segmented_pacer(excluding_run_id=run_id)
                 latest_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
                 if latest_row is None or latest_row["status"] in ("cancelled", "completed"):
                     return
@@ -2245,6 +2450,10 @@ class AgyGateway(SuperAgentGateway):
                         )
                     else:
                         prompt_prefixes.append("[系统提示：当前对话已切换回标准（standard）模式。]")
+                if self._pending_barge_in_notice:
+                    if target_sid:
+                        prompt_prefixes.append(self._pending_barge_in_notice)
+                    self._pending_barge_in_notice = ""
                 router_visible_msg = self._summarize_prompt_for_router(raw_prompt)
                 prompt_text = "\n\n".join(prompt_prefixes) + f"\n\n[用户本轮消息]\n{router_visible_msg}"
                 system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot, chat_mode=chat_mode)
@@ -2278,6 +2487,301 @@ class AgyGateway(SuperAgentGateway):
                 )
 
                 prompt_started = False
+                loop = asyncio.get_running_loop()
+                use_segmented = bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled)
+                seg_chunker = StreamingBubbleChunker(self._segmented_reply_config) if use_segmented else None
+                seg_queue: asyncio.Queue[str | None] | None = asyncio.Queue() if use_segmented else None
+                seg_router_done = asyncio.Event() if use_segmented else None
+                seg_abort_ev = asyncio.Event() if use_segmented else None
+                seg_state: dict[str, Any] = {"close_mode": "complete", "sentinel_sent": False}
+                seg_turn_started_ns = 0
+                active_tool_calls: set[str] = set()
+                terminal_tool_statuses = frozenset(
+                    {"completed", "done", "success", "failed", "error", "denied", "rejected", "cancelled"}
+                )
+
+                def _finish_seg_queue(close_mode: str) -> None:
+                    if seg_router_done is None or seg_queue is None:
+                        return
+                    seg_state["close_mode"] = close_mode
+                    seg_router_done.set()
+                    if not seg_state["sentinel_sent"]:
+                        seg_state["sentinel_sent"] = True
+                        seg_queue.put_nowait(None)
+
+                def _clear_segmented_wait_reason() -> None:
+                    with self.bridge.db:
+                        self.bridge.db.execute(
+                            """UPDATE chat_runs
+                               SET wait_reason=NULL, updated_at=?
+                               WHERE run_id=? AND wait_reason=?""",
+                            (time.time(), run_id, SEGMENTED_REPLY_WAIT_REASON),
+                        )
+
+                def _is_explicit_cancel() -> bool:
+                    if stop_ev.is_set() or self._stopping:
+                        return True
+                    try:
+                        cur_row = self.bridge.db.execute(
+                            "SELECT status, cancel_requested FROM chat_runs WHERE run_id=?",
+                            (run_id,),
+                        ).fetchone()
+                        if cur_row is None or cur_row["cancel_requested"] or cur_row["status"] == "cancelled":
+                            return True
+                    except Exception:
+                        return False
+                    return False
+
+                def _has_newer_run() -> bool:
+                    if seg_abort_ev is not None and seg_abort_ev.is_set() and not _is_explicit_cancel():
+                        return True
+                    try:
+                        cur_row = self.bridge.db.execute(
+                            "SELECT status, seq FROM chat_runs WHERE run_id=?",
+                            (run_id,),
+                        ).fetchone()
+                        if cur_row is None or cur_row["status"] in ("completed", "failed"):
+                            return True
+                        newer = self.bridge.db.execute(
+                            "SELECT 1 FROM chat_runs WHERE seq > ? AND status IN ('queued', 'started') LIMIT 1",
+                            (cur_row["seq"],),
+                        ).fetchone()
+                        return newer is not None
+                    except Exception:
+                        return False
+
+                def _has_barge_in() -> bool:
+                    return (
+                        _is_explicit_cancel()
+                        or bool(router_turn_ctx["dispatched"])
+                        or (seg_abort_ev is not None and seg_abort_ev.is_set())
+                        or _has_newer_run()
+                    )
+
+                def _on_router_update(su: dict[str, Any]) -> None:
+                    if seg_chunker is None or seg_queue is None:
+                        return
+                    utype = str(su.get("sessionUpdate") or "")
+                    if utype == "tool_call":
+                        call_id = str(su.get("toolCallId") or su.get("id") or f"tc-{len(active_tool_calls)}")
+                        raw_status = str(su.get("status") or "in_progress").lower()
+                        if raw_status not in terminal_tool_statuses:
+                            active_tool_calls.add(call_id)
+                        seg_chunker.begin_tool_call()
+                        return
+                    if utype == "tool_call_update":
+                        call_id = str(su.get("toolCallId") or su.get("id") or "")
+                        raw_status = str(su.get("status") or "").lower()
+                        if raw_status in terminal_tool_statuses:
+                            active_tool_calls.discard(call_id)
+                            if (
+                                not active_tool_calls
+                                and not router_turn_ctx["dispatched"]
+                                and not denied_tools
+                                and not stop_ev.is_set()
+                            ):
+                                seg_chunker.end_tool_call()
+                        else:
+                            if call_id:
+                                active_tool_calls.add(call_id)
+                            seg_chunker.begin_tool_call()
+                        return
+                    if utype != "agent_message_chunk":
+                        return
+                    if router_turn_ctx["dispatched"] or denied_tools or stop_ev.is_set():
+                        seg_chunker.suppress()
+                        return
+                    if active_tool_calls:
+                        active_tool_calls.clear()
+                        seg_chunker.end_tool_call()
+                    body = su.get("content") if isinstance(su.get("content"), dict) else {}
+                    piece = body.get("text")
+                    if not isinstance(piece, str) or not piece:
+                        return
+                    for ready_bubble in seg_chunker.feed(piece):
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(seg_queue.put_nowait, ready_bubble)
+
+                async def _pump_segmented_bubbles() -> dict[str, Any]:
+                    assert seg_queue is not None and seg_router_done is not None
+                    delivered = 0
+                    dropped = 0
+                    final_delivered = False
+                    aborted_by_barge_in = False
+                    aborted_by_cancel = False
+                    last_out_id = ""
+                    last_delivered_mono = 0.0
+                    cfg = self._segmented_reply_config
+                    while True:
+                        item = await seg_queue.get()
+                        if item is None:
+                            break
+                        if router_turn_ctx["dispatched"] or seg_state["close_mode"] == "dispatched":
+                            dropped += 1
+                            break
+                        if seg_state["close_mode"] == "failed":
+                            dropped += 1
+                            break
+                        if _is_explicit_cancel() or seg_state["close_mode"] == "cancelled":
+                            aborted_by_cancel = True
+                            dropped += 1
+                            break
+                        if _has_newer_run():
+                            aborted_by_barge_in = True
+                            dropped += 1
+                            break
+                        if delivered > 0:
+                            elapsed_s = (
+                                max(0.0, time.monotonic() - last_delivered_mono)
+                                if last_delivered_mono > 0.0
+                                else 0.0
+                            )
+                            delay_s = compute_bubble_delay(item, delivered, cfg, elapsed_s=elapsed_s)
+                            if delay_s > 0.0:
+                                was_aborted = await interruptible_sleep(
+                                    delay_s,
+                                    should_abort=_has_barge_in,
+                                    poll_interval_s=cfg.poll_interval_s,
+                                    wake_event=seg_abort_ev,
+                                )
+                                if was_aborted:
+                                    dropped += 1
+                                    if router_turn_ctx["dispatched"] or seg_state["close_mode"] == "dispatched":
+                                        break
+                                    if _is_explicit_cancel() or seg_state["close_mode"] == "cancelled":
+                                        aborted_by_cancel = True
+                                    else:
+                                        aborted_by_barge_in = True
+                                    break
+                        if router_turn_ctx["dispatched"] or seg_state["close_mode"] in ("dispatched", "failed"):
+                            dropped += 1
+                            break
+                        if _is_explicit_cancel() or seg_state["close_mode"] == "cancelled":
+                            aborted_by_cancel = True
+                            dropped += 1
+                            break
+                        if _has_newer_run():
+                            aborted_by_barge_in = True
+                            dropped += 1
+                            break
+                        # Close the turn atomically on the final queued bubble once the router finished cleanly.
+                        is_final = (
+                            seg_router_done.is_set()
+                            and seg_queue.qsize() == 1
+                            and seg_state["close_mode"] == "complete"
+                        )
+                        out_id = (
+                            f"agy-router-{run_id}"
+                            if (delivered == 0 and is_final)
+                            else f"agy-router-{run_id}-seg-{delivered}"
+                        )
+                        if delivered == 0:
+                            direct_row = self.bridge.db.execute(
+                                "SELECT * FROM chat_runs WHERE run_id=?",
+                                (run_id,),
+                            ).fetchone()
+                            if (
+                                direct_row is not None
+                                and not direct_row["cancel_requested"]
+                                and direct_row["status"] != "cancelled"
+                            ):
+                                self._settle_steer(direct_row, "applied")
+                        clean_item = sanitize_message_breaks(item).strip() or item
+                        self._deliver_outbound(
+                            {
+                                "id": out_id,
+                                "kind": "reply",
+                                "text": clean_item,
+                                "ticket_id": None,
+                                "intermediate": not is_final,
+                                "suppress_push": not is_final,
+                                "wait_reason": SEGMENTED_REPLY_WAIT_REASON if not is_final else None,
+                                "channel": {
+                                    "id": thread_id,
+                                    "address": {"messageId": message_id},
+                                },
+                            },
+                            delivery_cwd=workspace,
+                            direct_run_id=run_id,
+                            legacy_since_ns=seg_turn_started_ns,
+                        )
+                        delivered += 1
+                        last_out_id = out_id
+                        last_delivered_mono = time.monotonic()
+                        if is_final:
+                            final_delivered = True
+
+                    # Count any remaining unsent segments already buffered in the queue.
+                    while not seg_queue.empty():
+                        with suppress(asyncio.QueueEmpty):
+                            leftover = seg_queue.get_nowait()
+                            if leftover is not None:
+                                dropped += 1
+
+                    close_mode = str(seg_state.get("close_mode") or "complete")
+                    if close_mode == "dispatched" or router_turn_ctx["dispatched"]:
+                        if delivered > 0:
+                            _clear_segmented_wait_reason()
+                    elif close_mode == "failed":
+                        if delivered > 0:
+                            _clear_segmented_wait_reason()
+                    elif close_mode == "cancelled" or aborted_by_cancel:
+                        self._mark_chat_run_cancelled(run_id)
+                        self.publish_live_state()
+                    elif (delivered > 0 or aborted_by_barge_in) and not final_delivered:
+                        with self.bridge.db:
+                            self.bridge.db.execute(
+                                """UPDATE chat_runs
+                                   SET status='completed', wait_reason=NULL, error=NULL, cancellable=0, updated_at=?
+                                   WHERE run_id=? AND status IN ('queued','started','waiting_for_input')""",
+                                (time.time(), run_id),
+                            )
+                        # Only fire fallback mobile push on normal empty-tail completion, NOT on active user barge-in.
+                        if not aborted_by_barge_in and last_out_id:
+                            last_msg = self.store.db.execute(
+                                "SELECT * FROM messages WHERE source_key=?",
+                                (f"superagent:{last_out_id}",),
+                            ).fetchone()
+                            if last_msg is not None:
+                                self.push.emit(
+                                    f"terminal:superagent:{last_out_id}",
+                                    "final",
+                                    run_id=run_id,
+                                    message=self.store._format_message(last_msg),
+                                    historical=False,
+                                )
+                        self._finish_run_stream(run_id, "completed")
+                        self.publish_live_state()
+
+                    has_buffered = bool(seg_chunker is not None and seg_chunker.has_buffered_text)
+                    has_unsent_remainder = dropped > 0 or has_buffered
+                    if aborted_by_barge_in and has_unsent_remainder:
+                        if delivered == 0:
+                            count_phrase = f"至少 {dropped} 条" if (dropped > 0 and has_buffered) else f"{max(1, dropped)} 条"
+                            self._pending_barge_in_notice = (
+                                f"[系统提示：上一轮你的分段回复尚未向主人发出（共 {count_phrase}已因主人插话取消），"
+                                "主人并未看到。请直接回应主人本轮新消息。]"
+                            )
+                        elif dropped > 0:
+                            count_phrase = f"其余至少 {dropped} 条" if has_buffered else f"其余 {dropped} 条"
+                            self._pending_barge_in_notice = (
+                                f"[系统提示：上一轮你的分段回复只向主人发出了前 {delivered} 条气泡，"
+                                f"{count_phrase}已因主人插话取消，主人并未看到未发出的段落。请直接衔接并回应主人本轮新消息。]"
+                            )
+                        else:
+                            self._pending_barge_in_notice = (
+                                f"[系统提示：上一轮你的分段回复只向主人发出了前 {delivered} 条气泡，"
+                                "后续未发出的段落已因主人插话取消，主人并未看到。请直接衔接并回应主人本轮新消息。]"
+                            )
+
+                    return {
+                        "delivered": delivered,
+                        "dropped": dropped,
+                        "final_delivered": final_delivered,
+                        "aborted": aborted_by_barge_in or aborted_by_cancel,
+                        "aborted_by_barge_in": aborted_by_barge_in,
+                        "aborted_by_cancel": aborted_by_cancel,
+                    }
 
                 def _run_router_turn() -> tuple[str, bool, str, str]:
                     nonlocal prompt_started
@@ -2328,6 +2832,7 @@ class AgyGateway(SuperAgentGateway):
                         timeout=self._chat_total_timeout,
                         idle_timeout=self._chat_idle_timeout,
                         stop=stop_ev,
+                        on_update=_on_router_update if use_segmented else None,
                     )
                     # Self-healing nudge: if the router attempted a forbidden built-in tool (denied by
                     # McpOnlyPolicy) and did not dispatch a worker (whether ACP cancelled OR returned
@@ -2337,6 +2842,8 @@ class AgyGateway(SuperAgentGateway):
                         and not router_turn_ctx["dispatched"]
                         and not stop_ev.is_set()
                     ):
+                        if seg_chunker is not None:
+                            seg_chunker.suppress()
                         log.info(
                             "agy.chat_router_nudge run_id=%s denied_tools=%s",
                             run_id,
@@ -2357,9 +2864,13 @@ class AgyGateway(SuperAgentGateway):
                         )
                     return active_sid, reused, turn.text.strip(), turn.stop_reason
 
+                pacer_task: asyncio.Task[dict[str, Any]] | None = None
                 try:
                     turn_started_ns = time.time_ns()
+                    seg_turn_started_ns = turn_started_ns
                     turn_mono = time.monotonic()
+                    if use_segmented:
+                        pacer_task = asyncio.create_task(_pump_segmented_bubbles())
                     log.info("agy.chat_start run_id=%s model=%s intent=%s", run_id, desired_model, intent)
                     active_sid, reused_session, reply_text, stop_reason = await asyncio.to_thread(_run_router_turn)
                     elapsed_ms = int((time.monotonic() - turn_mono) * 1000)
@@ -2378,6 +2889,11 @@ class AgyGateway(SuperAgentGateway):
 
                     dispatched = bool(router_turn_ctx["dispatched"])
                     if dispatched:
+                        if seg_chunker is not None:
+                            seg_chunker.suppress()
+                        _finish_seg_queue("dispatched")
+                        if pacer_task is not None:
+                            await pacer_task
                         # Acknowledgement is already delivered and the background Chat Worker owns run_id!
                         log.info(
                             "agy.chat_router_done run_id=%s ticket_id=%s elapsed_ms=%d routed=worker",
@@ -2390,6 +2906,11 @@ class AgyGateway(SuperAgentGateway):
                     # Second policy denial after nudge (model still tried forbidden tools instead of MCP):
                     # NEVER silently cancel the user's run; drop poisoned router session & auto-dispatch Worker!
                     if denied_tools and not stop_ev.is_set() and (stop_reason == "cancelled" or not reply_text):
+                        if seg_chunker is not None:
+                            seg_chunker.suppress()
+                        _finish_seg_queue("dispatched")
+                        if pacer_task is not None:
+                            await pacer_task
                         log.warning(
                             "agy.chat_router_fallback_dispatch run_id=%s denied_tools=%s",
                             run_id,
@@ -2410,7 +2931,16 @@ class AgyGateway(SuperAgentGateway):
                             return
 
                     if stop_reason == "cancelled" or stop_ev.is_set():
-                        log.info("agy.chat_cancelled run_id=%s elapsed_ms=%d", run_id, elapsed_ms)
+                        if seg_chunker is not None:
+                            seg_chunker.suppress()
+                        _finish_seg_queue("cancelled")
+                        pacer_summary = await pacer_task if pacer_task is not None else {"delivered": 0}
+                        log.info(
+                            "agy.chat_cancelled run_id=%s elapsed_ms=%d delivered=%d",
+                            run_id,
+                            elapsed_ms,
+                            int(pacer_summary.get("delivered") or 0),
+                        )
                         self._mark_chat_run_cancelled(run_id)
                         return
 
@@ -2423,25 +2953,51 @@ class AgyGateway(SuperAgentGateway):
                         stop_reason or "end_turn",
                         len(reply_text),
                     )
-                    direct_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
-                    if direct_row is not None and not direct_row["cancel_requested"] and direct_row["status"] != "cancelled":
-                        self._settle_steer(direct_row, "applied")
-                    self._deliver_outbound(
-                        {
-                            "id": f"agy-router-{run_id}",
-                            "kind": "reply",
-                            "text": reply_text,
-                            "ticket_id": None,
-                            "channel": {
-                                "id": thread_id,
-                                "address": {"messageId": message_id},
+
+                    if use_segmented and seg_chunker is not None and seg_queue is not None and seg_router_done is not None and pacer_task is not None:
+                        tail_bubbles = seg_chunker.finish()
+                        if not tail_bubbles and seg_chunker.emitted_count == 0:
+                            tail_bubbles = split_into_bubbles(reply_text, self._segmented_reply_config) or [
+                                sanitize_message_breaks(reply_text).strip() or reply_text
+                            ]
+                        for seg in tail_bubbles:
+                            seg_queue.put_nowait(seg)
+                        _finish_seg_queue("complete")
+                        # Release `_main_session_lock` BEFORE awaiting outbound pacing delays so
+                        # barge-in follow-ups acquire the router session immediately without waiting.
+                        pending_pacer_entry = {
+                            "run_id": run_id,
+                            "abort_event": seg_abort_ev,
+                            "task": pacer_task,
+                        }
+                        self._active_segmented_pacer = pending_pacer_entry
+                        pending_pacer_task = pacer_task
+                    else:
+                        direct_row = self.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                        if direct_row is not None and not direct_row["cancel_requested"] and direct_row["status"] != "cancelled":
+                            self._settle_steer(direct_row, "applied")
+                        self._deliver_outbound(
+                            {
+                                "id": f"agy-router-{run_id}",
+                                "kind": "reply",
+                                "text": sanitize_message_breaks(reply_text).strip() or reply_text,
+                                "ticket_id": None,
+                                "channel": {
+                                    "id": thread_id,
+                                    "address": {"messageId": message_id},
+                                },
                             },
-                        },
-                        delivery_cwd=workspace,
-                        direct_run_id=run_id,
-                        legacy_since_ns=turn_started_ns,
-                    )
+                            delivery_cwd=workspace,
+                            direct_run_id=run_id,
+                            legacy_since_ns=turn_started_ns,
+                        )
                 except Exception as exc:
+                    if seg_chunker is not None:
+                        seg_chunker.suppress()
+                    if pacer_task is not None and not pacer_task.done():
+                        _finish_seg_queue("dispatched" if router_turn_ctx["dispatched"] else ("cancelled" if stop_ev.is_set() else "failed"))
+                        with suppress(Exception):
+                            await pacer_task
                     dispatched = bool(router_turn_ctx["dispatched"])
                     if dispatched:
                         # Worker was already spawned and acknowledgement was already delivered;
@@ -2478,7 +3034,7 @@ class AgyGateway(SuperAgentGateway):
                     with self.bridge.db:
                         changed = self.bridge.db.execute(
                             """UPDATE chat_runs
-                               SET status='failed', error=?, cancellable=0, updated_at=?
+                               SET status='failed', error=?, wait_reason=NULL, cancellable=0, updated_at=?
                                WHERE run_id=? AND status IN ('queued','started','waiting_for_input')""",
                             (err_msg, time.time(), run_id),
                         ).rowcount
@@ -2492,6 +3048,20 @@ class AgyGateway(SuperAgentGateway):
                     self._chat_client_last_used_at = time.monotonic()
                     if self._active_router_turn is router_turn_ctx:
                         self._active_router_turn = None
+
+            if pending_pacer_task is not None:
+                try:
+                    pacer_summary = await pending_pacer_task
+                finally:
+                    if self._active_segmented_pacer is pending_pacer_entry:
+                        self._active_segmented_pacer = None
+                log.info(
+                    "agy.chat_segmented_done run_id=%s bubbles=%d dropped=%d aborted=%s",
+                    run_id,
+                    int(pacer_summary.get("delivered") or 0),
+                    int(pacer_summary.get("dropped") or 0),
+                    bool(pacer_summary.get("aborted")),
+                )
         except asyncio.CancelledError:
             was_dispatched = dispatched or bool(router_turn_ctx and router_turn_ctx.get("dispatched"))
             if not was_dispatched:
@@ -2584,6 +3154,7 @@ class AgyGateway(SuperAgentGateway):
                     model=self.model_name,
                     timeout=self._chat_total_timeout,
                     idle_timeout=self._chat_idle_timeout,
+                    segmented_reply=bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled),
                 )
 
                 def _publish_if_running() -> None:
@@ -2639,6 +3210,7 @@ class AgyGateway(SuperAgentGateway):
                     return
 
                 reply_text = (res.reply_text or "").strip() or "任务已处理完毕，但未生成具体回复内容。"
+                clean_summary = sanitize_message_breaks(reply_text, replacement=" ").strip()
                 log.info(
                     "agy.chat_worker_done ticket_id=%s elapsed_ms=%d turns=%d reply_chars=%d",
                     ticket_id,
@@ -2646,12 +3218,12 @@ class AgyGateway(SuperAgentGateway):
                     res.trace.turn_count if res.trace is not None else 0,
                     len(reply_text),
                 )
-                self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=reply_text[:400])
+                self._upsert_ticket_state(ticket_id, state="ended", outcome="completed", summary=clean_summary[:400])
                 self._record_chat_worker_outcome(
                     ticket_id=ticket_id,
                     title=title,
                     outcome="completed",
-                    summary=reply_text[:320],
+                    summary=clean_summary[:320],
                     worktree_path=worktree_dir,
                 )
                 self._persist_proactive_state_on_loop()
@@ -2662,19 +3234,17 @@ class AgyGateway(SuperAgentGateway):
                     target_run_id = str(target["run_id"])
                     # Omit delivery_cwd so SuperAgentGateway._collect_ticket_attachments validates
                     # deliverables strictly against ticket["directory"] (this worktree) + workspace.
-                    self._deliver_outbound(
-                        {
-                            "id": f"agy-out-{target_run_id}",
-                            "kind": "reply",
-                            "text": reply_text,
-                            "ticket_id": ticket_id,
-                            "result_outcome": "completed",
-                            "channel": {
-                                "id": str(target["thread_id"]),
-                                "address": {"messageId": str(target["message_id"])},
-                            },
+                    await self._deliver_segmented_reply(
+                        out_id_prefix=f"agy-out-{target_run_id}",
+                        text=reply_text,
+                        ticket_id=ticket_id,
+                        result_outcome="completed",
+                        channel={
+                            "id": str(target["thread_id"]),
+                            "address": {"messageId": str(target["message_id"])},
                         },
                         direct_run_id=target_run_id,
+                        stop_ev=stop_ev,
                     )
                     _settle_other_runs(target_run_id, "completed")
                 self.publish_live_state()
@@ -2968,10 +3538,12 @@ class AgyGateway(SuperAgentGateway):
                 triage_dir = self.data / "agy/triage"
                 triage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
+                proactive_segmented = bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled)
                 sys_prompt_base = build_proactive_orchestrator_system_prompt(
                     self._momo_cli_path,
                     has_mcp=bool(mcp_servers),
                     memory_snapshot="",
+                    segmented_reply=proactive_segmented,
                 )
                 prompt_hash = hashlib.sha256(sys_prompt_base.encode("utf-8")).hexdigest()[:16]
                 prompt_changed = bool(self._proactive_session_id and self._proactive_prompt_hash != prompt_hash)
@@ -2991,6 +3563,7 @@ class AgyGateway(SuperAgentGateway):
                         self._momo_cli_path,
                         has_mcp=bool(mcp_servers),
                         memory_snapshot=mem_snapshot,
+                        segmented_reply=proactive_segmented,
                     )
                     if mem_snapshot.strip()
                     else sys_prompt_base
@@ -3286,7 +3859,13 @@ class AgyGateway(SuperAgentGateway):
         if decision.decision == "reply" and decision.reply_text:
             body_text = decision.reply_text
             if decision.choices and "```momo-choices" not in body_text:
-                body_text += "\n\n```momo-choices\n" + json.dumps(decision.choices, ensure_ascii=False) + "\n```"
+                sep = (
+                    "<message_break/>"
+                    if (self._segmented_reply_enabled and self._segmented_reply_config.enabled)
+                    else "\n\n"
+                )
+                body_text += f"{sep}```momo-choices\n" + json.dumps(decision.choices, ensure_ascii=False) + "\n```"
+            clean_summary = sanitize_message_breaks(body_text, replacement=" ").strip()
             self._upsert_ticket(
                 {
                     "id": ticket_id,
@@ -3296,19 +3875,16 @@ class AgyGateway(SuperAgentGateway):
                     "threads": [f"momo:{thread_id}"],
                     "createdAt": now_iso,
                     "updatedAt": now_iso,
-                    "summary": body_text[:400],
+                    "summary": clean_summary[:400],
                     "ended": {"outcome": "completed", "at": now_iso, "reason": decision.reason},
                 }
             )
             self._persist_proactive_state_on_loop()
-            self._deliver_outbound(
-                {
-                    "id": f"agy-proactive-{ticket_id}",
-                    "kind": "reply",
-                    "text": body_text,
-                    "ticket_id": ticket_id,
-                    "channel": {"id": f"proactive:{ticket_id}"},
-                }
+            await self._deliver_segmented_reply(
+                out_id_prefix=f"agy-proactive-{ticket_id}",
+                text=body_text,
+                ticket_id=ticket_id,
+                channel={"id": f"proactive:{ticket_id}"},
             )
             return
 
@@ -3470,6 +4046,7 @@ class AgyGateway(SuperAgentGateway):
                     mcp_servers=self._mcp_servers(read_only=False),
                     worktrees_root=self.dsh_work_dir,
                     model=self.model_name,
+                    segmented_reply=bool(self._segmented_reply_enabled and self._segmented_reply_config.enabled),
                 )
 
                 def _on_trace(tr: WorkerTrace) -> None:
@@ -3511,14 +4088,12 @@ class AgyGateway(SuperAgentGateway):
                 if res.status == "completed" and res.reply_text:
                     # Omit delivery_cwd so SuperAgentGateway._collect_ticket_attachments uses
                     # allowed_roots=[workspace_root, work_root] + ticket["directory"] (worktree_dir).
-                    self._deliver_outbound(
-                        {
-                            "id": f"agy-worker-{ticket_id}",
-                            "kind": "reply",
-                            "text": res.reply_text,
-                            "ticket_id": ticket_id,
-                            "channel": {"id": channel_id or f"proactive:{ticket_id}"},
-                        }
+                    await self._deliver_segmented_reply(
+                        out_id_prefix=f"agy-worker-{ticket_id}",
+                        text=res.reply_text,
+                        ticket_id=ticket_id,
+                        channel={"id": channel_id or f"proactive:{ticket_id}"},
+                        stop_ev=stop_ev,
                     )
                 else:
                     self.publish_live_state()

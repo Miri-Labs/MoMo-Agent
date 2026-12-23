@@ -8756,6 +8756,7 @@ class SuperAgentGateway:
         delivery_errors: list[str] | None = None,
         delivery_cwd: Path | None = None,
         legacy_since_ns: int | None = None,
+        allow_legacy_scan: bool = True,
     ) -> list[dict] | None:
         workspace_root = self.data / "workspace"
         work_root = self.dsh_work_dir
@@ -8764,6 +8765,7 @@ class SuperAgentGateway:
                 text, allowed_roots=[workspace_root], source_key=source_key,
                 asset_directory=self.attachment_assets,
                 delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
+                allow_legacy_scan=allow_legacy_scan,
             )
         allowed_roots = [workspace_root, work_root]
         extra_dirs: list[Path] = []
@@ -8808,6 +8810,7 @@ class SuperAgentGateway:
             source_key=source_key,
             asset_directory=self.attachment_assets,
             delivery_errors=delivery_errors,
+            allow_legacy_scan=allow_legacy_scan,
         )
 
     def _clean_outbound_reply_text(self, text: str, deliverables: list[dict] | None) -> str:
@@ -8918,7 +8921,16 @@ class SuperAgentGateway:
 
         is_ack = kind == "acknowledgement"
         is_question = kind == "reply" and bool(body.get("attention_id"))
-        intermediate = kind == "reply" and body.get("intermediate") is True and not is_question and chat_channel
+        intermediate = (
+            kind == "reply"
+            and body.get("intermediate") is True
+            and not is_question
+            and (
+                chat_channel
+                or str(body.get("wait_reason") or "").strip() == "segmented_reply"
+                or bool(body.get("suppress_push"))
+            )
+        )
         confirmation = None
         original_id = out_id
         explanation_id = None
@@ -8983,7 +8995,7 @@ class SuperAgentGateway:
         if existing:
             # Older receipts could precede push enqueue. Repair that gap idempotently on replay.
             message = self.store.db.execute("SELECT * FROM messages WHERE id=?", (existing["message_id"],)).fetchone()
-            if message and not is_ack:
+            if message and not is_ack and not (bool(body.get("suppress_push")) and intermediate):
                 self.push.emit("terminal:" + message["source_key"], "final", run_id=message["run_id"],
                                message=self.store._format_message(message), historical=False)
             with self.bridge.db:
@@ -9046,7 +9058,7 @@ class SuperAgentGateway:
                         self.store.identity["root"],
                         work_id,
                         proactive_title,
-                        "completed",
+                        "started" if intermediate else "completed",
                         ticket_id,
                         "new",
                         0,
@@ -9063,9 +9075,12 @@ class SuperAgentGateway:
         deliverables = None
         if not is_ack and not is_question:
             delivery_errors: list[str] = []
+            raw_allow_legacy_scan = body.get("allow_legacy_attachment_scan")
+            allow_legacy_scan = (not intermediate) if raw_allow_legacy_scan is None else bool(raw_allow_legacy_scan)
             deliverables = self._collect_ticket_attachments(
                 ticket_id=ticket_id, text=text, source_key=f"superagent:{out_id}",
                 delivery_errors=delivery_errors, delivery_cwd=delivery_cwd, legacy_since_ns=legacy_since_ns,
+                allow_legacy_scan=allow_legacy_scan,
             )
             text = self._clean_outbound_reply_text(strip_delivery_directives(text), deliverables)
             text = "\n\n".join(filter(None, [text, *delivery_errors])) or "附件见下方。"
@@ -9082,10 +9097,13 @@ class SuperAgentGateway:
             with self.bridge.db:
                 self.bridge.db.execute("INSERT OR IGNORE INTO confirmation_messages VALUES(?,?,?)",
                                        (msg_id, episode_ticket_id, generation))
-        if not is_ack:
+        suppress_push = bool(body.get("suppress_push")) and intermediate
+        if not is_ack and not suppress_push:
             # Enqueue before acknowledging delivery; append and push both dedupe after a partial failure.
             # Intermediate milestone answers (e.g., PR created / review bot passed while ticket stays open)
             # still notify the owner on mobile while keeping chat_runs open until final settlement.
+            # Segmented conversational bubbles set `suppress_push=True` on intermediate segments so mobile
+            # receives a single notification instead of buzzing per bubble.
             self.push.emit(f"terminal:superagent:{out_id}", "final", run_id=run_id,
                            message=self.store._format_message(msg_row), historical=False)
         with self.bridge.db:
@@ -9093,15 +9111,17 @@ class SuperAgentGateway:
                 self.bridge.db.execute("INSERT OR IGNORE INTO outbound_receipts VALUES(?,?,?,?,?,?)",
                                        (alias, "progress" if intermediate else kind, channel_id, ticket_id, msg_id, now))
             if intermediate:
+                intermediate_wait_reason = str(body.get("wait_reason") or "").strip() or None
                 self.bridge.db.execute(
                     """UPDATE chat_runs SET ticket_id=coalesce(ticket_id, ?), updated_at=?,
+                       wait_reason=coalesce(?, wait_reason),
                        status=CASE WHEN status='queued' THEN 'started' ELSE status END WHERE run_id=?""",
-                    (ticket_id, now, run_id),
+                    (ticket_id, now, intermediate_wait_reason, run_id),
                 )
             elif is_ack:
                 self.bridge.db.execute(
                     """UPDATE chat_runs SET status='started', ticket_id=coalesce(?, ticket_id), updated_at=?,
-                       wait_reason=CASE WHEN wait_reason='fanout' AND ? IS NOT NULL THEN NULL ELSE wait_reason END
+                       wait_reason=CASE WHEN wait_reason IN ('fanout', 'segmented_reply') AND ? IS NOT NULL THEN NULL ELSE wait_reason END
                        WHERE run_id=?""",
                     (ticket_id, now, ticket_id, run_id),
                 )
@@ -9130,10 +9150,11 @@ class SuperAgentGateway:
                 parts = clean_channel.split(":")
                 if len(parts) >= 2 and parts[1]:
                     with suppress(Exception):
+                        outcome_summary = str(body.get("outcome_summary") or text)[:200]
                         self.scheduled_tasks.record_outcome(
                             parts[1],
                             status=terminal_status,
-                            summary=text[:200],
+                            summary=outcome_summary,
                             now_ts=now,
                         )
                         self._notify_scheduled_tasks_changed()
