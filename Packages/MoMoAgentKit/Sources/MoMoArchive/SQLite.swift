@@ -211,6 +211,23 @@ final class ArchiveDatabase: @unchecked Sendable {
                     source_id TEXT NOT NULL, span_id TEXT NOT NULL,
                     PRIMARY KEY(source_id, span_id))
                 """)
+            try execute("""
+                CREATE TABLE IF NOT EXISTS mac_event_windows(
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    early_hour INTEGER NOT NULL,
+                    start_at REAL NOT NULL,
+                    end_at REAL NOT NULL,
+                    first_span_id TEXT NOT NULL,
+                    last_span_id TEXT NOT NULL,
+                    timezone_offset INTEGER NOT NULL,
+                    scene TEXT,
+                    chapters_json TEXT,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(session_id, early_hour, first_span_id))
+                """)
+            try execute("CREATE INDEX IF NOT EXISTS mac_event_windows_lookup ON mac_event_windows(session_id, early_hour, start_at)")
+            try execute("CREATE INDEX IF NOT EXISTS mac_event_windows_session_start ON mac_event_windows(session_id, start_at)")
+            try execute("CREATE TABLE IF NOT EXISTS mac_synced_event_hashes(source_id TEXT PRIMARY KEY,events_hash TEXT NOT NULL,updated_at REAL NOT NULL)")
             // Overlap joining reads one durable neighbor, not every completed window in a long recording.
             try execute("CREATE INDEX IF NOT EXISTS analysis_windows_core_ends ON analysis_windows(configuration_hash,epoch_id,json_extract(CAST(descriptor AS TEXT),'$.coreFrames.start')+json_extract(CAST(descriptor AS TEXT),'$.coreFrames.count')) WHERE state='complete'")
             try ensurePerformanceSchema()
@@ -241,7 +258,8 @@ final class ArchiveDatabase: @unchecked Sendable {
             macUploadRevision &+= 1
         }
         if ["sessions", "chunks", "epochs", "transcript_versions", "capture_events", "epoch_closures",
-            "analysis_windows", "analysis_coverage", "transcription_jobs", "processing_failures", "watch_status"].contains(table) {
+            "analysis_windows", "analysis_coverage", "transcription_jobs", "processing_failures", "watch_status",
+            "mac_event_windows"].contains(table) {
             timelineRevision &+= 1
         }
         guard ["sessions", "chunks", "transcript_versions", "capture_events", "epoch_closures", "analysis_windows", "analysis_coverage"].contains(table) else { return }

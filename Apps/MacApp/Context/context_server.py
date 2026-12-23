@@ -22,6 +22,7 @@ import daily_review
 import transcript_ingestion
 import memory_review
 import recording_summary
+import timeline_events
 from life_illustrations import LifeIllustrations
 from device_telemetry import read_device_telemetry, sync_device_telemetry
 from health_store import read_health, sync_health
@@ -639,6 +640,7 @@ class ContextService:
                             item["summary"] = item.pop("recorded_summary", None); item["organization"] = None
                     elif url.path == "/v1/source":
                         compact = query.get("compact", ["0"])[0] == "1"
+                        events_only = query.get("events_only", ["0"])[0] == "1"
                         max_source_limit = 120_000 if compact else 24_000
                         source_limit = min(int(query.get("limit", ["12000"])[0]), max_source_limit)
                         result = store.read_source(
@@ -648,6 +650,7 @@ class ContextService:
                             source_limit,
                             location_offset=int(query.get("location_offset", ["0"])[0]),
                             compact=compact,
+                            events_only=events_only,
                         )
                     elif url.path == "/v1/source/delta" and self.command == "GET":
                         gen_param = query.get("generation", [None])[0]
@@ -951,6 +954,8 @@ class ContextService:
                 pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     stats = pipeline.process_pending_acoustic_batch(self.speech_bridge, limit=4)
+                    if stats.get("tagged", 0) > 0:
+                        self.notify_domain_changed("transcripts")
                     if stats["processed"] == 0 or stats["failed"] > 0:
                         break
             except Exception as error:
@@ -1105,6 +1110,7 @@ class ContextService:
                 store.close()
 
     def dispatch_summaries(self):
+        last_event_scan = 0.0
         while not self.stopped.wait(2):
             store = ContextStore(self.directory)
             try:
@@ -1112,7 +1118,9 @@ class ContextService:
                 if recording_summary.backfill_canonical_fingerprints(store):
                     self.notify_domain_changed("summaries")
                 recording_summary.prune_orphaned_auto_jobs(store)
-                job = recording_summary.next_job(store, provider_blocked=self.background_provider_paused(time.time()))
+                now_ts = time.time()
+                blocked = self.background_provider_paused(now_ts)
+                job = recording_summary.next_job(store, now=now_ts, provider_blocked=blocked)
                 if job:
                     before = (job["state"], job["result"], job["error"])
                     recording_summary.advance(store, job, self.request)
@@ -1122,6 +1130,27 @@ class ContextService:
                     ).fetchone()
                     if after is not None and (after["state"], after["result"], after["error"]) != before:
                         self.notify_domain_changed("summaries")
+                else:
+                    # When summary queue is idle, advance Layer 2 semantic event boundaries & chapters.
+                    now_mono = time.monotonic()
+                    if blocked:
+                        has_active_ev = store.db.execute(
+                            "SELECT 1 FROM source_event_boundaries WHERE state='running' LIMIT 1"
+                        ).fetchone()
+                    else:
+                        has_active_ev = store.db.execute(
+                            """SELECT 1 FROM source_event_boundaries
+                               WHERE state='running'
+                                  OR (state IN ('pending','waiting_provider') AND COALESCE(defer_until, 0) <= ?)
+                               LIMIT 1""",
+                            (now_ts,),
+                        ).fetchone()
+                    if has_active_ev or (not blocked and now_mono - last_event_scan >= 30.0):
+                        last_event_scan = now_mono
+                        ev_job = timeline_events.next_refinement_job(store, now=now_ts, provider_blocked=blocked)
+                        if ev_job is not None:
+                            if timeline_events.advance_refinement(store, ev_job, self.request):
+                                self.notify_domain_changed("transcripts")
             except Exception as error:
                 logging.error('MoMo summary dispatch failed: %s', type(error).__name__)
             finally:

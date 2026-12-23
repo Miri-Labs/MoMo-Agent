@@ -232,6 +232,43 @@ extension AgentClient {
     }
 }
 
+public struct ContextEventChapter: Codable, Sendable, Equatable, Hashable {
+    public let at: Double
+    public let title: String
+    public init(at: Double, title: String) {
+        self.at = at
+        self.title = title
+    }
+}
+
+public struct ContextEventWindow: Codable, Sendable, Equatable {
+    public let startAt: Double
+    public let endAt: Double
+    public let firstSpanId: String
+    public let lastSpanId: String
+    public let timezoneOffset: Int
+    public let scene: String?
+    public let chapters: [ContextEventChapter]?
+
+    public init(
+        startAt: Double,
+        endAt: Double,
+        firstSpanId: String,
+        lastSpanId: String,
+        timezoneOffset: Int,
+        scene: String? = nil,
+        chapters: [ContextEventChapter]? = nil
+    ) {
+        self.startAt = startAt
+        self.endAt = endAt
+        self.firstSpanId = firstSpanId
+        self.lastSpanId = lastSpanId
+        self.timezoneOffset = timezoneOffset
+        self.scene = scene
+        self.chapters = chapters
+    }
+}
+
 public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable {
     public let id: String
     public let sourceId: String
@@ -246,6 +283,8 @@ public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable 
     public let naturalDay: String?
     public let timezoneOffset: Int?
     public let dateEvidence: String?
+    public let scene: String?
+    public let chapters: [ContextEventChapter]?
 
     public init(
         id: String,
@@ -258,7 +297,8 @@ public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable 
         totalCharacters: Int,
         summary: String?,
         preview: String?,
-        naturalDay: String? = nil, timezoneOffset: Int? = nil, dateEvidence: String? = nil
+        naturalDay: String? = nil, timezoneOffset: Int? = nil, dateEvidence: String? = nil,
+        scene: String? = nil, chapters: [ContextEventChapter]? = nil
     ) {
         self.id = id
         self.sourceId = sourceId
@@ -273,12 +313,15 @@ public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable 
         self.naturalDay = naturalDay
         self.timezoneOffset = timezoneOffset
         self.dateEvidence = dateEvidence
+        self.scene = scene
+        self.chapters = chapters
     }
 }
 public struct ContextSource: Decodable, Sendable, Identifiable, Equatable {
     public struct Organization: Decodable, Sendable, Equatable { public let state: String; public let error: String? }
     public let id: String
     public let revision: String
+    public let eventsHash: String?
     public let recordedAt: Double?
     public let totalCharacters: Int
     public let summary: String?
@@ -331,6 +374,9 @@ public struct SourceTextPage: Decodable, Sendable {
     public let totalCharacters: Int
     public let nextOffset: Int?
     public let spans: [SourceTextSpan]?
+    public let eventWindows: [ContextEventWindow]?
+    public let eventsHash: String?
+    public let earlyHour: Int?
 }
 public struct SourceDeltaPage: Decodable, Sendable {
     public let sourceId: String
@@ -384,6 +430,7 @@ extension AgentClient {
         offset: Int = 0,
         limit: Int? = nil,
         compact: Bool = false,
+        eventsOnly: Bool = false,
         timeout: TimeInterval? = nil
     ) async throws -> SourceTextPage {
         var query = [
@@ -393,6 +440,7 @@ extension AgentClient {
         ]
         if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
         if compact { query.append(URLQueryItem(name: "compact", value: "1")) }
+        if eventsOnly { query.append(URLQueryItem(name: "events_only", value: "1")) }
         return try decodeContext(await request(path: ["v1", "source"], query: query, timeout: timeout))
     }
 

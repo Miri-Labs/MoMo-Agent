@@ -442,6 +442,12 @@ data class MemoryPage(
 )
 
 @Serializable
+data class ContextEventChapter(
+    val at: Double = 0.0,
+    val title: String = "",
+)
+
+@Serializable
 data class ContextWindow(
     val id: String,
     @SerialName("source_id") val sourceID: String = "",
@@ -453,12 +459,15 @@ data class ContextWindow(
     @SerialName("total_characters") val totalCharacters: Int = 0,
     val preview: String? = null,
     val summary: String? = null,
+    val scene: String? = null,
+    val chapters: List<ContextEventChapter> = emptyList(),
 )
 
 @Serializable
 data class ContextSource(
     val id: String,
     val revision: String = "",
+    @SerialName("events_hash") val eventsHash: String? = null,
     @SerialName("recorded_at") val recordedAt: Double? = null,
     @SerialName("total_characters") val totalCharacters: Int = 0,
     val summary: String? = null,
