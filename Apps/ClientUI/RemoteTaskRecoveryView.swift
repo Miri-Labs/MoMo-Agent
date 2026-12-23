@@ -291,7 +291,7 @@ struct RemoteTaskControlsView: View {
                                 Label("这条补充未应用", systemImage: "arrow.uturn.backward")
                                 Text(task.input).lineLimit(2).foregroundStyle(.secondary)
                                 Button("改为新消息") { store.restoreAsNewMessage(task) }
-                                    .disabled(store.hasDraftContent)
+                                    .disabled(store.hasDraftContent || store.draftReplyTo != nil)
                                     .accessibilityIdentifier("remote.restoreSupplement.\(task.id)")
                             }.font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -300,7 +300,7 @@ struct RemoteTaskControlsView: View {
                                 Label("这条补充未应用", systemImage: "arrow.uturn.backward")
                                 Text(message.content).lineLimit(2).foregroundStyle(.secondary)
                                 Button("改为新消息") { store.restoreAsNewMessage(message) }
-                                    .disabled(store.hasDraftContent)
+                                    .disabled(store.hasDraftContent || store.draftReplyTo != nil)
                             }.font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }

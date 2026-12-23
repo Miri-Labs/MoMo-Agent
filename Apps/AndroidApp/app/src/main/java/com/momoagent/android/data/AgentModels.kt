@@ -93,6 +93,13 @@ data class RecordingReference(
 }
 
 @Serializable
+data class ChatReplyReference(
+    @SerialName("message_id") val messageID: String,
+    val role: String = "assistant",
+    val excerpt: String = "",
+)
+
+@Serializable
 data class ConversationMessage(
     val id: String,
     val seq: Int,
@@ -104,6 +111,7 @@ data class ConversationMessage(
     @SerialName("source_session") val sourceSession: String? = null,
     @SerialName("delivery_state") val deliveryState: String? = null,
     val attachments: List<AgentAttachment>? = null,
+    @SerialName("reply_to") val replyTo: ChatReplyReference? = null,
 )
 
 @Serializable

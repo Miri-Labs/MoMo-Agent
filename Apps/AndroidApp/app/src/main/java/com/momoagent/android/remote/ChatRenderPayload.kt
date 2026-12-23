@@ -1,6 +1,7 @@
 package com.momoagent.android.remote
 
 import com.momoagent.android.data.ChatChoiceState
+import com.momoagent.android.data.ChatReplyReference
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -43,6 +44,8 @@ data class RenderMessage(
     val role: String,
     val state: String,
     val blocks: List<RenderBlock>,
+    val canonicalMessageID: String? = null,
+    val replyTo: ChatReplyReference? = null,
     val sentAtMs: Double? = null,
     val delivery: String? = null,
     val deliveryError: String? = null,

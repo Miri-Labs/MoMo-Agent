@@ -576,6 +576,12 @@ private struct PhoneTranscriptHost: View {
                 }
                 Task { _ = await store.respondToChoice(decision) }
             },
+            onReplyToMessage: { reference, focusComposer in
+                store.beginReply(to: reference, focusComposer: focusComposer)
+            },
+            onRequestComposerFocus: {
+                store.requestComposerFocus()
+            },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             },

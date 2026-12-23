@@ -28,6 +28,7 @@ from momo_choices_parser import (
     is_action_confirm_card_key as _is_action_confirm_card_key,
     is_action_confirm_text as _is_action_confirm_text,
     redact_grant_tokens as _redact_grant_tokens,
+    sanitize_prompt_grant_text as _sanitize_prompt_grant_text,
     strip_momo_choices_blocks as _strip_momo_choices_blocks,
     value_contains_action_confirm as _value_contains_action_confirm,
 )
@@ -108,6 +109,8 @@ _DELIVERY_LINE = re.compile(
     _DELIVERY_PREFIX + r"[ \t]*(?:`([^`\r\n]+)`|\[[^\[\]\r\n]+\]\((?:<([^<>\r\n]+)>|([^\s()<>]+))\))[ \t]*"
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_REPLY_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\((?:https?://|momoagent://)[^)\s]+\)")
+_REPLY_SOURCE_URL_RE = re.compile(r"momoagent://source/[^\s<>\"'`，。；！？、（）【】\[\]()]+", re.IGNORECASE)
 _FEEDBACK_CONTEXT_MAX_CHARS = 400
 _FEEDBACK_SINCE_DEFAULT_LIMIT = 500
 _FEEDBACK_SINCE_MAX_LIMIT = 1000
@@ -260,6 +263,29 @@ def _resolve_conn_db_identity(
     except sqlite3.Error:
         return None
     return None
+
+
+def _compact_reply_excerpt(text: str | None, *, strip_choices: bool = True, limit: int = 200) -> str:
+    """Clean and bound a quote-reply excerpt in exact parity with Swift `ChatReplyReference.compactExcerpt`."""
+    raw = str(text or "").replace("\r\n", "\n")
+    if strip_choices:
+        raw = _strip_momo_choices_blocks(raw)
+    raw = _sanitize_prompt_grant_text(raw)
+    raw = _REPLY_MARKDOWN_LINK_RE.sub(r"\1", raw)
+    raw = _REPLY_SOURCE_URL_RE.sub("", raw)
+    compact = " ".join(raw.split()).strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _sanitize_reply_prompt_body(text: str | None, *, strip_choices: bool = True, limit: int = 1200) -> str:
+    """Sanitize quoted message text for LLM prompt injection while preserving multi-line readability."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if strip_choices:
+        raw = _strip_momo_choices_blocks(raw)
+    cleaned = _redact_grant_tokens(raw).replace(_CONFIRM_PREFIX_LITERAL, "").strip()
+    return cleaned[:limit].strip()
 
 
 def _compact_excerpt(text: str | None, *, strip_choices: bool = False, limit: int = _FEEDBACK_CONTEXT_MAX_CHARS) -> str:
@@ -1030,12 +1056,12 @@ class ProductStore:
         self.events = ConversationEvents(self.db, self.identity['id'])
         if not schema_ready:
             self.db.executescript("CREATE TABLE IF NOT EXISTS works(id TEXT PRIMARY KEY,native_root TEXT UNIQUE NOT NULL,origin_run_id TEXT,title TEXT NOT NULL,created_at REAL NOT NULL,context_through_seq INTEGER NOT NULL,context_json TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_children(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,origin_run_id TEXT,kind TEXT NOT NULL,native_id TEXT NOT NULL,incarnation REAL NOT NULL,generation INTEGER NOT NULL,title TEXT NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_cancels(operation_id TEXT PRIMARY KEY,target TEXT NOT NULL,generation INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending');\nCREATE TABLE IF NOT EXISTS computer_waits(run_id TEXT PRIMARY KEY,work_id TEXT NOT NULL,generation INTEGER NOT NULL,tool_call_id TEXT,lease_epoch INTEGER,state TEXT NOT NULL);")
-            for name, declaration in [('work_id','TEXT'),('intent',"TEXT NOT NULL DEFAULT 'legacy'"),('delivery_state',"TEXT NOT NULL DEFAULT 'pending'"),('attachments_json','TEXT')]:
+            for name, declaration in [('work_id','TEXT'),('intent',"TEXT NOT NULL DEFAULT 'legacy'"),('delivery_state',"TEXT NOT NULL DEFAULT 'pending'"),('attachments_json','TEXT'),('reply_to_json','TEXT')]:
                 if name not in {row[1] for row in self.db.execute('PRAGMA table_info(inputs)')}:
                     self.db.execute(f'ALTER TABLE inputs ADD COLUMN {name} {declaration}')
             for table, name, declaration in [('works','active_context',"TEXT NOT NULL DEFAULT '[]'"),
                     ('work_cancels','target_run_id','TEXT'),('completions','report_attempt','INTEGER NOT NULL DEFAULT 0'),
-                    ('messages','attachments_json','TEXT'), ('messages','confirmation_json','TEXT')]:
+                    ('messages','attachments_json','TEXT'), ('messages','confirmation_json','TEXT'), ('messages','reply_to_json','TEXT')]:
                 if name not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
                     self.db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}')
             self.db.executescript('''
@@ -1115,11 +1141,85 @@ class ProductStore:
                     self.db.executemany('UPDATE conversation_events SET payload=? WHERE cursor=?', event_updates)
         return len(updates)
 
-    def accept(self, operation, content, scope, target=None, generation=None, work_id=None, active_context=None, attachments=None):
+    @staticmethod
+    def _canonical_reply_message_id(raw_id: str) -> str:
+        trimmed = raw_id.strip()
+        if trimmed.endswith(':user'):
+            prefix = trimmed[:-len(':user')]
+            try:
+                return 'user-' + str(uuid.UUID(prefix))
+            except ValueError:
+                pass
+        return trimmed
+
+    def resolve_reply_to(self, raw) -> tuple[dict | None, str | None, bool]:
+        """Validate and canonically resolve an optional quote-reply target against persisted messages.
+
+        Returns `(reply_to_dict, prompt_body, verified_from_db)`.
+        """
+        if raw is None:
+            return None, None, False
+        if not isinstance(raw, dict):
+            raise ValueError('Invalid reply_to')
+        if set(raw) - {'message_id', 'role', 'excerpt'}:
+            raise ValueError('Invalid reply_to fields')
+        raw_id = raw.get('message_id')
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id.strip()
+            or len(raw_id.encode('utf-8')) > 256
+            or any(c in raw_id for c in ('\n', '\r', '\0'))
+        ):
+            raise ValueError('Invalid reply_to message_id')
+        raw_role = raw.get('role', 'assistant')
+        if raw_role not in ('assistant', 'user'):
+            raise ValueError('Invalid reply_to role')
+        raw_excerpt = raw.get('excerpt', '')
+        if not isinstance(raw_excerpt, str) or len(raw_excerpt.encode('utf-8')) > 2048:
+            raise ValueError('Invalid reply_to excerpt')
+
+        canonical_id = self._canonical_reply_message_id(raw_id)
+        row = self.db.execute(
+            'SELECT id, role, content, attachments_json FROM messages WHERE id=?',
+            (canonical_id,),
+        ).fetchone()
+        if row is None and canonical_id != raw_id.strip():
+            row = self.db.execute(
+                'SELECT id, role, content, attachments_json FROM messages WHERE id=?',
+                (raw_id.strip(),),
+            ).fetchone()
+
+        if row is not None:
+            if row['role'] not in ('assistant', 'user'):
+                raise ValueError('Cannot reply to system message')
+            resolved_id = str(row['id'])
+            resolved_role = str(row['role'])
+            prompt_body = _sanitize_reply_prompt_body(row['content'] or '', strip_choices=True, limit=1200)
+            if not prompt_body and row['attachments_json']:
+                try:
+                    atts = json.loads(row['attachments_json'])
+                    if isinstance(atts, list):
+                        names = [str(a.get('name', '')).strip() for a in atts if isinstance(a, dict) and a.get('name')]
+                        prompt_body = ', '.join(names)[:1200].strip()
+                except ValueError:
+                    pass
+            excerpt = _compact_reply_excerpt(prompt_body, strip_choices=False, limit=200)
+            if not excerpt:
+                raise ValueError('Referenced message has no replyable content')
+            return {'message_id': resolved_id, 'role': resolved_role, 'excerpt': excerpt}, prompt_body, True
+
+        excerpt = _compact_reply_excerpt(raw_excerpt, strip_choices=True, limit=200)
+        if not excerpt:
+            raise ValueError('Invalid reply_to excerpt')
+        return {'message_id': canonical_id, 'role': raw_role, 'excerpt': excerpt}, excerpt, False
+
+    def accept(self, operation, content, scope, target=None, generation=None, work_id=None, active_context=None, attachments=None, reply_to=None):
+        reply_to_json = json.dumps(reply_to, ensure_ascii=False, separators=(',', ':')) if reply_to else None
         with self.db:
             existing = self.db.execute('SELECT * FROM inputs WHERE operation_id=?', (operation,)).fetchone()
             if existing:
-                if (existing['content'],existing['target_run_id'],existing['target_generation']) != (content,target,generation) or (work_id and existing['work_id'] != work_id):
+                existing_reply_to_json = existing['reply_to_json'] if 'reply_to_json' in existing.keys() else None
+                if (existing['content'],existing['target_run_id'],existing['target_generation'],existing_reply_to_json) != (content,target,generation,reply_to_json) or (work_id and existing['work_id'] != work_id):
                     raise web.HTTPConflict(reason='operation_conflict')
                 return dict(existing)
             run = 'run_momo_' + operation.replace('-', '')
@@ -1142,10 +1242,10 @@ class ProductStore:
                 self.db.execute('INSERT INTO works(id,native_root,origin_run_id,title,created_at,context_through_seq,context_json) VALUES(?,?,?,?,?,?,?)',
                     (work_id,'momo-work-' + operation,run,title,time.time(), rows[0]['seq'] if rows else 0,json.dumps(history[::-1],ensure_ascii=False)))
                 self.db.execute('UPDATE works SET active_context=? WHERE id=?',(json.dumps(active_context or [],ensure_ascii=False),work_id))
-            self.db.execute('INSERT INTO inputs(operation_id,content,run_id,owner_scope,target_run_id,target_generation,work_id,intent,attachments_json) VALUES(?,?,?,?,?,?,?,?,?)',
-                            (operation,content,run,scope,target,generation,work_id,'steer' if target else 'new',attachments_json))
-            self.db.execute('INSERT INTO messages(id,role,content,created_at,operation_id,run_id,attachments_json) VALUES(?,?,?,?,?,?,?)',
-                            ('user-' + operation, 'user', content, time.time(), operation, run, msg_attachments_json))
+            self.db.execute('INSERT INTO inputs(operation_id,content,run_id,owner_scope,target_run_id,target_generation,work_id,intent,attachments_json,reply_to_json) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                            (operation,content,run,scope,target,generation,work_id,'steer' if target else 'new',attachments_json,reply_to_json))
+            self.db.execute('INSERT INTO messages(id,role,content,created_at,operation_id,run_id,attachments_json,reply_to_json) VALUES(?,?,?,?,?,?,?,?)',
+                            ('user-' + operation, 'user', content, time.time(), operation, run, msg_attachments_json, reply_to_json))
             self.message_event('user-' + operation)
         return dict(self.db.execute('SELECT * FROM inputs WHERE operation_id=?', (operation,)).fetchone())
 
@@ -1159,6 +1259,14 @@ class ProductStore:
         confirmation = item.pop('confirmation_json', None)
         if confirmation:
             item['confirmation'] = json.loads(confirmation)
+        raw_reply_to = item.pop('reply_to_json', None)
+        if raw_reply_to:
+            try:
+                parsed_reply_to = json.loads(raw_reply_to)
+                if isinstance(parsed_reply_to, dict):
+                    item['reply_to'] = parsed_reply_to
+            except ValueError:
+                pass
         return item
 
     def message_states(self, operation_ids=None):

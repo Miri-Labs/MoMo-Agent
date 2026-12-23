@@ -928,6 +928,8 @@ class ConversationStore(
                 role = message.role,
                 state = "complete",
                 blocks = blocks,
+                canonicalMessageID = message.id,
+                replyTo = message.replyTo,
                 sentAtMs = sentAtMs,
                 delivery = if (message.role == "user") receipt(message) else null,
                 reaction = if (message.role == "assistant") current.messageFeedback[message.id] else null,

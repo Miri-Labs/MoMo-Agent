@@ -6,16 +6,18 @@ import AppKit
 /// instead of wrapping SwiftUI's TextField inside a nested NSHostingController (eliminating double layout on every keystroke).
 struct ComposerReturnKeyHandler<Content: View>: View {
     var send: () -> Void
+    var onCancel: (() -> Void)? = nil
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         content()
-            .background(ComposerReturnKeyProbe(send: send))
+            .background(ComposerReturnKeyProbe(send: send, onCancel: onCancel))
     }
 }
 
 struct ComposerReturnKeyProbe: NSViewRepresentable {
     var send: () -> Void
+    var onCancel: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -23,6 +25,7 @@ struct ComposerReturnKeyProbe: NSViewRepresentable {
         let probe = NSView(frame: .zero)
         context.coordinator.probe = probe
         context.coordinator.send = send
+        context.coordinator.onCancel = onCancel
         context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator = context.coordinator] event in
             let handled = MainActor.assumeIsolated {
                 guard let coordinator else { return false }
@@ -36,6 +39,7 @@ struct ComposerReturnKeyProbe: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.probe = nsView
         context.coordinator.send = send
+        context.coordinator.onCancel = onCancel
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -45,15 +49,17 @@ struct ComposerReturnKeyProbe: NSViewRepresentable {
         coordinator.monitor = nil
         coordinator.probe = nil
         coordinator.send = {}
+        coordinator.onCancel = nil
     }
 
     @MainActor final class Coordinator {
         weak var probe: NSView?
         var send: () -> Void = {}
+        var onCancel: (() -> Void)?
         var monitor: Any?
 
         func handle(_ event: NSEvent) -> NSEvent? {
-            guard event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76,
+            guard event.type == .keyDown,
                   let probe, !probe.isHiddenOrHasHiddenAncestor,
                   let window = probe.window, window.isKeyWindow, event.window === window,
                   let editor = window.firstResponder as? NSTextView,
@@ -64,6 +70,11 @@ struct ComposerReturnKeyProbe: NSViewRepresentable {
             let fieldRect = field.convert(field.bounds, to: nil)
             guard probeRect.intersects(fieldRect) else { return event }
             let modifiers = event.modifierFlags.intersection([.shift, .command, .option, .control])
+            if event.keyCode == 53, modifiers.isEmpty, !editor.hasMarkedText(), let onCancel {
+                if !event.isARepeat { onCancel() }
+                return nil
+            }
+            guard event.keyCode == 36 || event.keyCode == 76 else { return event }
             if modifiers == .command {
                 return editor.hasMarkedText() || event.isARepeat ? nil : event
             }
@@ -183,6 +194,7 @@ import Observation
 import PhotosUI
 import UniformTypeIdentifiers
 import MoMoAgentClient
+import MoMoContracts
 
 /// Privacy-safe rolling diagnostics for iOS keyboard lifecycle, frame transitions, and UITextInput milestones.
 /// Logs ONLY static event names, frame dimensions, text length counts, responder booleans, and IME language
@@ -1622,6 +1634,12 @@ final class NativeChatComposerBarView: UIView,
     // Pure UIKit subviews
     let pillGlassView = UIVisualEffectView(effect: nil)
     private let rootStack = UIStackView()
+    private let replyPreviewContainer = UIView()
+    private let replyAccentBar = UIView()
+    private let replyIconView = UIImageView()
+    private let replyHeaderLabel = UILabel()
+    private let replyExcerptLabel = UILabel()
+    private let replyCancelButton = UIButton(type: .system)
     private let attachmentScrollView = UIScrollView()
     private let attachmentStack = UIStackView()
     private var attachmentScrollHeightConstraint: NSLayoutConstraint!
@@ -1651,6 +1669,7 @@ final class NativeChatComposerBarView: UIView,
     private var lastObservedExternalRevision: UInt64 = 0
     private var lastObservedFocusToken: UInt64 = 0
     private var lastObservedAttachmentSignature: [UUID] = []
+    private var lastObservedReplyTo: ChatReplyReference?
     private var lastMeasuredTextWidth: CGFloat = 0
     private var lastHasStoreForAttachmentButton: Bool?
     private var lastSendButtonCanSend: Bool?
@@ -1915,6 +1934,10 @@ final class NativeChatComposerBarView: UIView,
             rootStack.bottomAnchor.constraint(equalTo: pillGlassView.contentView.bottomAnchor, constant: -4),
         ])
 
+        // 0. Pure UIKit iMessage-style reply quote preview banner
+        configureReplyPreviewBanner()
+        rootStack.addArrangedSubview(replyPreviewContainer)
+
         // 1. Pure UIKit horizontal attachment strip
         attachmentScrollView.translatesAutoresizingMaskIntoConstraints = false
         attachmentScrollView.showsHorizontalScrollIndicator = false
@@ -2047,6 +2070,84 @@ final class NativeChatComposerBarView: UIView,
         }
     }
 
+    private func configureReplyPreviewBanner() {
+        replyPreviewContainer.translatesAutoresizingMaskIntoConstraints = false
+        replyPreviewContainer.layer.cornerRadius = 14
+        replyPreviewContainer.layer.cornerCurve = .continuous
+        replyPreviewContainer.clipsToBounds = true
+        replyPreviewContainer.isHidden = true
+        replyPreviewContainer.accessibilityIdentifier = "assistant.reply.preview"
+
+        replyAccentBar.translatesAutoresizingMaskIntoConstraints = false
+        replyAccentBar.layer.cornerRadius = 1.25
+        replyAccentBar.isUserInteractionEnabled = false
+
+        replyIconView.translatesAutoresizingMaskIntoConstraints = false
+        replyIconView.image = UIImage(
+            systemName: "arrowshape.turn.up.left.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        )
+        replyIconView.setContentHuggingPriority(.required, for: .horizontal)
+        replyIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        replyIconView.isUserInteractionEnabled = false
+
+        replyHeaderLabel.font = Self.resolvedReplyHeaderFont()
+        replyHeaderLabel.adjustsFontForContentSizeCategory = true
+        replyHeaderLabel.numberOfLines = 1
+
+        replyExcerptLabel.font = Self.resolvedCaptionFont()
+        replyExcerptLabel.adjustsFontForContentSizeCategory = true
+        replyExcerptLabel.numberOfLines = 1
+        replyExcerptLabel.lineBreakMode = .byTruncatingTail
+
+        let headerRow = UIStackView(arrangedSubviews: [replyIconView, replyHeaderLabel])
+        headerRow.axis = .horizontal
+        headerRow.alignment = .center
+        headerRow.spacing = 4
+
+        let textStack = UIStackView(arrangedSubviews: [headerRow, replyExcerptLabel])
+        textStack.axis = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1.5
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+
+        replyCancelButton.translatesAutoresizingMaskIntoConstraints = false
+        replyCancelButton.setImage(
+            UIImage(systemName: "xmark.circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)),
+            for: .normal
+        )
+        replyCancelButton.accessibilityLabel = String(localized: "取消回复", bundle: AppLanguage.resourceBundle)
+        replyCancelButton.accessibilityIdentifier = "assistant.reply.cancel"
+        replyCancelButton.addAction(UIAction { [weak self] _ in
+            self?.store?.cancelReply()
+        }, for: .touchUpInside)
+
+        replyPreviewContainer.addSubview(replyAccentBar)
+        replyPreviewContainer.addSubview(textStack)
+        replyPreviewContainer.addSubview(replyCancelButton)
+
+        NSLayoutConstraint.activate([
+            replyAccentBar.leadingAnchor.constraint(equalTo: replyPreviewContainer.leadingAnchor, constant: 10),
+            replyAccentBar.topAnchor.constraint(equalTo: replyPreviewContainer.topAnchor, constant: 8),
+            replyAccentBar.bottomAnchor.constraint(equalTo: replyPreviewContainer.bottomAnchor, constant: -8),
+            replyAccentBar.widthAnchor.constraint(equalToConstant: 2.5),
+
+            textStack.leadingAnchor.constraint(equalTo: replyAccentBar.trailingAnchor, constant: 8),
+            textStack.trailingAnchor.constraint(equalTo: replyCancelButton.leadingAnchor, constant: -4),
+            textStack.topAnchor.constraint(equalTo: replyPreviewContainer.topAnchor, constant: 7),
+            textStack.bottomAnchor.constraint(equalTo: replyPreviewContainer.bottomAnchor, constant: -7),
+
+            replyCancelButton.trailingAnchor.constraint(equalTo: replyPreviewContainer.trailingAnchor, constant: -4),
+            replyCancelButton.centerYAnchor.constraint(equalTo: replyPreviewContainer.centerYAnchor),
+            replyCancelButton.widthAnchor.constraint(equalToConstant: 34),
+            replyCancelButton.heightAnchor.constraint(equalToConstant: 34),
+        ])
+    }
+
+    private static func resolvedReplyHeaderFont() -> UIFont {
+        UIFontMetrics(forTextStyle: .caption2).scaledFont(for: .systemFont(ofSize: 11.5, weight: .semibold))
+    }
+
     private static func resolvedCaptionFont() -> UIFont {
         UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .systemFont(ofSize: PhoneTextStyle.caption.size))
     }
@@ -2066,6 +2167,8 @@ final class NativeChatComposerBarView: UIView,
 
     private func applyDynamicTypeMetrics() {
         let captionFont = Self.resolvedCaptionFont()
+        replyHeaderLabel.font = Self.resolvedReplyHeaderFont()
+        replyExcerptLabel.font = captionFont
         importingLabel.font = captionFont
         voiceFailureLabel.font = captionFont
         applyVoiceSettingsButtonConfiguration()
@@ -2183,6 +2286,12 @@ final class NativeChatComposerBarView: UIView,
         attachButton.tintColor = ink
         attachIconView.tintColor = ink
         attachCircleView.backgroundColor = .clear
+        replyPreviewContainer.backgroundColor = ink.withAlphaComponent(0.055)
+        replyAccentBar.backgroundColor = ink.withAlphaComponent(0.45)
+        replyIconView.tintColor = muted
+        replyHeaderLabel.textColor = ink.withAlphaComponent(0.78)
+        replyExcerptLabel.textColor = muted
+        replyCancelButton.tintColor = muted.withAlphaComponent(0.72)
         micButton.tintColor = ink
         importingLabel.textColor = muted
         voiceFailureLabel.textColor = muted
@@ -2246,6 +2355,7 @@ final class NativeChatComposerBarView: UIView,
         withObservationTracking {
             _ = store?.draftExternalRevision
             _ = store?.draftAttachments
+            _ = store?.draftReplyTo
             _ = bridge?.focusRequestToken
             _ = bridge?.voiceInputEnabled
             _ = voice.isActive
@@ -2320,6 +2430,7 @@ final class NativeChatComposerBarView: UIView,
             }
         }
         rebuildAttachmentStrip(attachments: newStore?.draftAttachments ?? [])
+        syncReplyPreview(replyTo: newStore?.draftReplyTo)
         updateSendButtonState()
     }
 
@@ -2339,7 +2450,24 @@ final class NativeChatComposerBarView: UIView,
         updateSendButtonState()
     }
 
+    private func syncReplyPreview(replyTo: ChatReplyReference?) {
+        let validReply = (replyTo?.isValid == true) ? replyTo : nil
+        guard validReply != lastObservedReplyTo || (validReply == nil) != replyPreviewContainer.isHidden else { return }
+        lastObservedReplyTo = validReply
+        if let reply = validReply {
+            replyHeaderLabel.text = reply.composerBannerTitle
+            replyExcerptLabel.text = reply.excerpt
+            replyPreviewContainer.isHidden = false
+        } else {
+            replyPreviewContainer.isHidden = true
+        }
+        invalidateIntrinsicContentSize()
+        setNeedsLayout()
+        superview?.setNeedsLayout()
+    }
+
     private func syncObservedControls() {
+        syncReplyPreview(replyTo: store?.draftReplyTo)
         let attachments = store?.draftAttachments ?? []
         let signature = attachments.map(\.id)
         if signature != lastObservedAttachmentSignature {

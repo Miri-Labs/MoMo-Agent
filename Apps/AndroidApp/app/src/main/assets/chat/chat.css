@@ -253,9 +253,76 @@ button[hidden], [hidden] { display: none !important; }
 .turn.user { display: flex; flex-direction: column; margin-bottom: 20px; }
 .turn.user > .parts {
   align-self: flex-end;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   max-width: min(620px, calc(100% - 36px));
   min-width: 0;
   position: relative;
+}
+.reply-quote {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 8px;
+  max-width: min(460px, 100%);
+  margin: 0 0 4px;
+  padding: 7px 11px 7px 9px;
+  border-radius: 14px;
+  background: var(--assistant-bubble-bg);
+  border: .5px solid var(--assistant-bubble-ring);
+  color: var(--ink);
+  text-align: start;
+  cursor: pointer;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.reply-quote:hover { opacity: .88; }
+.reply-quote:active { opacity: .72; }
+.reply-quote-bar {
+  flex: none;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--muted);
+  opacity: .5;
+  margin: 2px 0;
+}
+.reply-quote-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+  min-width: 0;
+}
+.reply-quote-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font: 600 .72rem/1.25 var(--ui);
+}
+.reply-quote-icon {
+  display: inline-flex;
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+.reply-quote-icon svg { width: 11px; height: 11px; display: block; }
+.reply-quote-excerpt {
+  font: 400 .8rem/1.38 var(--ui);
+  color: var(--ink);
+  opacity: .76;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+.quote-highlight {
+  animation: quote-highlight-pulse 900ms cubic-bezier(.22, 1, .36, 1);
+}
+@keyframes quote-highlight-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(30, 134, 252, 0); }
+  18% { box-shadow: 0 0 0 2px rgba(30, 134, 252, .55), 0 0 18px rgba(30, 134, 252, .16); }
+  62% { box-shadow: 0 0 0 2px rgba(30, 134, 252, .42), 0 0 14px rgba(30, 134, 252, .12); }
+  100% { box-shadow: 0 0 0 0 rgba(30, 134, 252, 0); }
 }
 .message-attachments { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:10px; margin-bottom:8px; }
 .message-attachment {

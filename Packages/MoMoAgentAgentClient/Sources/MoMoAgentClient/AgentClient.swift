@@ -364,9 +364,9 @@ public struct AgentClient: Sendable {
         let events: AsyncThrowingStream<AgentRunEvent, Error>
     }
 
-    func submitMessageFeed(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?, attachments: [AgentAttachment]? = nil) async throws -> SubmissionFeed {
+    func submitMessageFeed(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil) async throws -> SubmissionFeed {
         let activeRoute = endpoint.route
-        let body = try messageBody(input: input, operationID: operationID, targetRunID: targetRunID, generation: generation, workID: workID, attachments: attachments)
+        let body = try messageBody(input: input, operationID: operationID, targetRunID: targetRunID, generation: generation, workID: workID, attachments: attachments, replyTo: replyTo)
         let request = try makeRequest(baseURL: activeRoute.baseURL, path: ["momo", "v1", "conversation", "messages"], method: "POST", body: body)
         let feed = events(for: request, transport: activeRoute.transport)
         // Consume only the receipt. The same bounded feed retains subsequent frames,

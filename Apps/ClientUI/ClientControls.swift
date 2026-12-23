@@ -4,6 +4,7 @@ import Observation
 import OSLog
 import UniformTypeIdentifiers
 import MoMoAgentClient
+import MoMoContracts
 #if os(macOS)
 import AppKit
 #else
@@ -79,8 +80,12 @@ struct ClientComposer: View {
     #endif
     #if os(macOS)
     private var attachments: [AgentAttachment] { store?.draftAttachments ?? [] }
+    private var replyTo: ChatReplyReference? {
+        guard let item = store?.draftReplyTo, item.isValid else { return nil }
+        return item
+    }
     private var isExpandedMacComposer: Bool {
-        !attachments.isEmpty || importingAttachments || text.contains("\n") || text.count > 52
+        replyTo != nil || !attachments.isEmpty || importingAttachments || text.contains("\n") || text.count > 52
     }
 
     private func presentHeldReason(_ reason: String) {
@@ -171,25 +176,34 @@ struct ClientComposer: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
             }
             VStack(alignment: .leading, spacing: 0) {
+                if let reply = replyTo {
+                    macReplyPreviewBanner(reply)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 8)
+                        .padding(.bottom, attachments.isEmpty ? 2 : 4)
+                }
                 if !attachments.isEmpty {
                     ClientAttachmentStrip(attachments: attachments, remove: { store?.removeAttachment($0) },
                                           preview: { onPreviewAttachment?($0) })
-                        .padding(.top, 5)
+                        .padding(.top, replyTo == nil ? 5 : 2)
                         .padding(.bottom, 4)
                 }
                 if importingAttachments {
                     Text("正在读取附件…").phoneText(.caption).foregroundStyle(MoMoPalette.muted)
                         .padding(.horizontal, 16)
-                        .padding(.top, attachments.isEmpty ? 8 : 4)
+                        .padding(.top, (attachments.isEmpty && replyTo == nil) ? 8 : 4)
                         .padding(.bottom, 4)
                 }
                 MacComposerAdaptiveLayout(
                     expanded: expanded,
                     hasAttachmentControl: store != nil,
-                    hasTopAccessories: !attachments.isEmpty || importingAttachments
+                    hasTopAccessories: replyTo != nil || !attachments.isEmpty || importingAttachments
                 ) {
                     if store != nil { attachmentButton }
-                    ComposerReturnKeyHandler(send: { if canSend { send() } }) {
+                    ComposerReturnKeyHandler(
+                        send: { if canSend { send() } },
+                        onCancel: replyTo != nil ? { store?.cancelReply() } : nil
+                    ) {
                         inputField
                     }
                     Text("⇧⏎ 换行")
@@ -239,6 +253,48 @@ struct ClientComposer: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: focused)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: heldReasonMessage != nil)
         .tint(MoMoPalette.ink)
+    }
+
+    @ViewBuilder private func macReplyPreviewBanner(_ reply: ChatReplyReference) -> some View {
+        HStack(spacing: 8) {
+            Capsule()
+                .fill(MoMoPalette.ink.opacity(0.42))
+                .frame(width: 2.5)
+                .padding(.vertical, 2)
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrowshape.turn.up.left.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.muted)
+                    Text(reply.composerBannerTitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MoMoPalette.ink.opacity(0.78))
+                }
+                Text(reply.excerpt)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 4)
+            Button {
+                store?.cancelReply()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.72))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(String(localized: "取消回复", bundle: AppLanguage.resourceBundle))
+            .accessibilityLabel(String(localized: "取消回复", bundle: AppLanguage.resourceBundle))
+            .accessibilityIdentifier("assistant.reply.cancel")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(MoMoPalette.ink.opacity(0.05), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .accessibilityIdentifier("assistant.reply.preview")
     }
 
     @ViewBuilder private var attachmentButton: some View {
