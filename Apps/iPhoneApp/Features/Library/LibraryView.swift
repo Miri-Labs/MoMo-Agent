@@ -1079,20 +1079,22 @@ private struct TimelineReadingEdge: ViewModifier {
                 self.pastTop = pastTop
             }
             .overlay(alignment: .top) {
-                VStack(spacing: 0) {
-                    Rectangle()
-                        .fill(reduceTransparency ? MoMoPalette.line : MoMoPalette.line.opacity(0.65))
-                        .frame(height: 0.5)
-                    if !reduceTransparency {
-                        LinearGradient(colors: [MoMoPalette.canvas, MoMoPalette.canvas.opacity(0)],
-                            startPoint: .top, endPoint: .bottom)
-                            .frame(height: 16)
-                    }
+                if !reduceTransparency {
+                    LinearGradient(
+                        stops: [
+                            .init(color: MoMoPalette.canvas, location: 0),
+                            .init(color: MoMoPalette.canvas.opacity(0.88), location: 0.35),
+                            .init(color: MoMoPalette.canvas.opacity(0), location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 22)
+                    .opacity(pastTop ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: pastTop)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
-                .opacity(pastTop ? 1 : 0)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: pastTop)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
             }
     }
 }
