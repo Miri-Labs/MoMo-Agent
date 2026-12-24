@@ -1,6 +1,7 @@
 import AVFAudio
 import Foundation
 import Observation
+import os
 import SwiftUI
 import XCTest
 import MoMoContracts
@@ -1070,10 +1071,10 @@ final class WatchNativeCaptureTests: XCTestCase {
             let renderer = ImageRenderer(
                 content: MoMoCompactWaveformCanvas(
                     history: meter.displayHistory(at: time),
-                    mode: .voice,
+                    mode: .listening,
                     isRecording: true,
-                    now: time,
-                    animated: true
+                    now: 0,
+                    animated: false
                 )
                 .environment(\.colorScheme, .dark)
                 .frame(width: 92, height: 18)
@@ -1094,8 +1095,13 @@ final class WatchNativeCaptureTests: XCTestCase {
         let meter = CaptureMeter()
         for index in 0..<40 { meter.record(rms: 0.1, at: 100 + Double(index) / 10) }
         for size in [CGSize(width: 104, height: 18), CGSize(width: 88, height: 18), CGSize(width: 72, height: 18)] {
-            let view = MoMoCompactWaveform(meter: meter, mode: .voice, isRecording: true)
-                .environment(\.scenePhase, .inactive)
+            let view = MoMoCompactWaveformCanvas(
+                history: meter.history,
+                mode: .listening,
+                isRecording: true,
+                now: 0,
+                animated: false
+            )
                 .environment(\.colorScheme, .dark)
                 .frame(width: size.width, height: size.height)
                 .background(.white)
@@ -1123,10 +1129,37 @@ final class WatchNativeCaptureTests: XCTestCase {
             }
             let left = try XCTUnwrap(visible.first)
             let right = try XCTUnwrap(visible.last)
-            XCTAssertLessThan(Double(left) / 2, 16, "The 11-bar compact waveform must span close to the leading edge.")
-            XCTAssertLessThan(Double(image.width - 1 - right) / 2, 16,
+            XCTAssertLessThan(Double(left) / 2, 8, "The 11-bar compact waveform must span close to the leading edge.")
+            XCTAssertLessThan(Double(image.width - 1 - right) / 2, 8,
                               "A short chin layout must not collapse the 11-bar waveform into a single center dot.")
         }
+    }
+
+    func testCaptureMeterCoalescesVoiceAndSignalFlagsDuringSustainedSpeech() {
+        let meter = CaptureMeter()
+        XCTAssertFalse(meter.hasSignal)
+        XCTAssertFalse(meter.isVoiceActive)
+
+        meter.record(rms: 0.15, at: 10.0)
+        XCTAssertTrue(meter.hasSignal)
+        XCTAssertTrue(meter.isVoiceActive)
+
+        let flagInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = meter.hasSignal
+            _ = meter.isVoiceActive
+        } onChange: {
+            flagInvalidations.withLock { $0 += 1 }
+        }
+        // Sustained 10 Hz speech ticks must NOT invalidate coalesced Bool observers.
+        for tick in 1...10 {
+            meter.record(rms: 0.12 + Float(tick % 3) * 0.05, at: 10.0 + Double(tick) / 10.0)
+        }
+        XCTAssertEqual(flagInvalidations.withLock { $0 }, 0)
+
+        meter.reset()
+        XCTAssertFalse(meter.hasSignal)
+        XCTAssertFalse(meter.isVoiceActive)
     }
 
     func testNativeMicrophoneRotatesAACStopsAndReopens() async throws {

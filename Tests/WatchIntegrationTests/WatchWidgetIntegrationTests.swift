@@ -90,6 +90,42 @@ final class WatchWidgetIntegrationTests: XCTestCase {
         XCTAssertEqual(try store.read(), newer)
     }
 
+    func testWidgetPausePausesActiveRecordingAndRejectsStoppedOrStaleRequests() async throws {
+        let fixture = try WatchComposition.makeSimulatorTest(runID: UUID())
+        let runtime = fixture.runtime
+        addTeardownBlock { if await runtime.sessionID != nil { try await runtime.stop() } }
+        await runtime.bootstrap()
+        try await runtime.start()
+        let deadline = ContinuousClock.now + .seconds(15)
+        while runtime.captureState.activity != .recording, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(runtime.captureState.activity, .recording)
+        let (snapshots, continuation) = AsyncStream.makeStream(of: WatchWidgetSnapshot.self)
+        defer { continuation.finish() }
+        runtime.widgetPublisher = { continuation.yield($0) }
+        await runtime.foreground()
+        var iterator = snapshots.makeAsyncIterator()
+        let firstLive = await iterator.next()
+        let live = try XCTUnwrap(firstLive)
+
+        // Stale runtime ID must be rejected.
+        let stale = WatchWidgetRequest(action: .pause, runtimeID: UUID(), generation: live.generation, sessionID: live.sessionID)
+        let staleHandled = try await runtime.performWidgetRequest(stale)
+        XCTAssertFalse(staleHandled)
+        XCTAssertEqual(runtime.captureState.intent, .recording)
+
+        // Matching pause pauses the live recording and rejects a duplicate pause.
+        let pauseHandled = try await runtime.performWidgetRequest(live.request(.pause))
+        XCTAssertTrue(pauseHandled)
+        XCTAssertEqual(runtime.captureState.intent, .paused)
+        XCTAssertNil(runtime.epochID)
+        let nextSnapshot = await iterator.next()
+        let pausedSnapshot = try XCTUnwrap(nextSnapshot)
+        let duplicatePauseHandled = try await runtime.performWidgetRequest(pausedSnapshot.request(.pause))
+        XCTAssertFalse(duplicatePauseHandled)
+    }
+
     func testSuspendedWidgetWriterDoesNotBlockRuntimeBootstrap() async throws {
         let fixture = try WatchComposition.makeSimulatorTest(runID: UUID())
         let gate = WidgetWriterGate()

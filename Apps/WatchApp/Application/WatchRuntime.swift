@@ -963,8 +963,10 @@ final class WatchRuntime {
     }
 
     func pause() async throws {
-        guard let sessionID else { throw WatchRuntimeError.noActiveSession }
+        guard let sessionID, captureState.intent == .recording else { throw WatchRuntimeError.noActiveSession }
         guard !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
+        finalizing = true
+        defer { finalizing = false }
         let event = makeDiagnostic(.paused, trigger: .user)
         captureState.pause()
         captureRecovery.cancel()
@@ -977,7 +979,7 @@ final class WatchRuntime {
         var firstError: (any Error)?
         do { try await saveDiagnostic(event) } catch { firstError = error }
         do { try await store.saveIntent(.paused, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
-        do { if !finalizing { try await finishEpoch(reason: .paused) } } catch { if firstError == nil { firstError = error } }
+        do { try await finishEpoch(reason: .paused, alreadyFinalizing: true) } catch { if firstError == nil { firstError = error } }
         await continuitySession.stop()
         publishWidgetStatus()
         if let firstError { throw firstError }
@@ -1315,15 +1317,18 @@ final class WatchRuntime {
 
     private func finishEpoch(reason: CaptureEndReason, deletingSession: UUID? = nil,
                              allowInputRouteChange: Bool = false,
-                             allowRecoverableStreamEnd: Bool = false) async throws {
-        guard !finalizing else { throw WatchRuntimeError.busy }
-        finalizing = true
+                             allowRecoverableStreamEnd: Bool = false,
+                             alreadyFinalizing: Bool = false) async throws {
+        if !alreadyFinalizing {
+            guard !finalizing else { throw WatchRuntimeError.busy }
+            finalizing = true
+        }
         let beganFinalizing = ProcessInfo.processInfo.systemUptime
         let ending = makeDiagnostic(.finalized, trigger: .lifecycle)
         inputLevel = 0
         defer {
             if resetEngineAfterFinalization { engine = AudioCaptureEngine(); resetEngineAfterFinalization = false }
-            finalizing = false
+            if !alreadyFinalizing { finalizing = false }
             recordEnergyIfDue(force: true)
         }
         watchdog?.cancel(); watchdog = nil

@@ -108,12 +108,39 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertTrue(muteButton.waitForExistence(timeout: 5))
         attach(app, name: "watch-scheme-s-listening")
 
-        // Tap right cheek button to pause/mute and verify napping state, then resume.
+        // Tap right cheek button to pause/mute and verify napping state (Watch Face toggle disabled while paused), then resume.
         muteButton.tap()
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "已静音暂歇", timeout: 10)
+        XCTAssertFalse(app.buttons["capture.watchFaceToggle"].isEnabled)
         attach(app, name: "watch-scheme-s-muted")
         muteButton.tap()
         waitListeningStatus(in: app)
+        XCTAssertTrue(app.buttons["capture.watchFaceToggle"].isEnabled)
+
+        // Switch right cheek button role to Recording Details via More menu, verify shortcut opens details, then restore to Mute.
+        toolbarButton("capture.more", in: app).tap()
+        let roleRow = app.buttons["capture.more.rightButtonRole"]
+        for _ in 0..<8 {
+            if roleRow.exists && roleRow.isHittable { break }
+            app.swipeUp()
+        }
+        wait(roleRow, matches: "hittable == true")
+        roleRow.tap()
+        toolbarButton("capture.more.close", in: app).tap()
+        let detailsShortcut = app.buttons["capture.detailsShortcut"]
+        XCTAssertTrue(detailsShortcut.waitForExistence(timeout: 5))
+        detailsShortcut.tap()
+        XCTAssertTrue(app.staticTexts["capture.elapsed"].waitForExistence(timeout: 5))
+        closeDetails(in: app)
+        toolbarButton("capture.more", in: app).tap()
+        for _ in 0..<8 {
+            if roleRow.exists && roleRow.isHittable { break }
+            app.swipeUp()
+        }
+        wait(roleRow, matches: "hittable == true")
+        roleRow.tap()
+        toolbarButton("capture.more.close", in: app).tap()
+        XCTAssertTrue(muteButton.waitForExistence(timeout: 5))
 
         let elapsed = openDetails(in: app)
         let initial = try XCTUnwrap(elapsed.value as? String)

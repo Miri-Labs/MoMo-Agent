@@ -1,31 +1,57 @@
 import SwiftUI
 import MoMoContracts
 
-/// Visual listening state for Scheme S ("满屏探头") on Apple Watch.
+/// Phase-only visual state for Scheme S ("满屏探头") on Apple Watch.
+/// Live speech intensity smoothly modulates `.listening` inside `MoMoPeekCanvas` without mode churn.
 enum MoMoPeekMode: Equatable, Sendable {
-    case idle
-    case listening
-    case voice
-    case muted
-    case syncing
-    case interrupted
-    case aod
+    case idle, listening, muted, syncing, interrupted, aod
+
+    var bodyOpacity: Double {
+        switch self {
+        case .aod: 0.45
+        case .muted: 0.92
+        default: 1.0
+        }
+    }
+
+    var sinkFraction: Double {
+        switch self {
+        case .aod: 24.0 / 280.0
+        case .muted: 16.0 / 280.0
+        case .idle: 10.0 / 280.0
+        case .listening, .syncing, .interrupted: 0.0
+        }
+    }
 }
 
-enum MoMoTapReaction: Equatable, Sendable {
-    case wink
-    case settled
+enum MoMoTapReaction: Equatable, Sendable { case wink, settled }
+
+struct MoMoReactionEvent: Equatable, Sendable {
+    let kind: MoMoTapReaction
+    let startedAt: TimeInterval
+    let id: UInt64
+    var duration: TimeInterval { kind == .settled ? 1.45 : 0.72 }
+}
+
+struct MoMoChinWaveform {
+    let caption: String
+    let captionColor: Color
+    let captionSize: CGFloat
+    let sideInset: CGFloat
+    let bottomInset: CGFloat
+    let minHeight: CGFloat
 }
 
 /// Full-bleed peeking MoMo companion canvas with independent ear perk, expressive procedural eyes,
-/// dynamic vertical sink on pause/idle/AOD, top-sky amber sync aura, and haptic tap ripple.
+/// dynamic vertical sink on pause/idle/AOD, top-sky amber sync aura, haptic tap ripple, and a
+/// single unified 20 Hz `TimelineView` shared with the chin 11-bar waveform.
 struct MoMoPeekStageView: View {
     let mode: MoMoPeekMode
     let meter: CaptureMeter
     let isRecording: Bool
-    let reaction: MoMoTapReaction?
-    let reactionStartedAt: TimeInterval
-    let reactionID: UInt64
+    let isPresented: Bool
+    let reaction: MoMoReactionEvent?
+    let chinWaveform: MoMoChinWaveform?
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
@@ -42,43 +68,24 @@ struct MoMoPeekStageView: View {
     @State private var rippleScale: CGFloat = 0.72
     @State private var rippleOpacity: Double = 0.0
 
-    private var effectiveMode: MoMoPeekMode {
-        isLuminanceReduced ? .aod : mode
-    }
-
-    private var showsSkyGlow: Bool {
-        !isLuminanceReduced && (effectiveMode == .syncing || effectiveMode == .interrupted)
-    }
-
-    private var isWarmSurface: Bool {
-        !isLuminanceReduced && effectiveMode == .interrupted
-    }
-
-    private var bodyOpacity: Double {
-        switch effectiveMode {
-        case .aod: 0.45
-        case .muted: 0.92
-        default: 1.0
-        }
-    }
-
+    private var effectiveMode: MoMoPeekMode { isLuminanceReduced ? .aod : mode }
+    private var showsSkyGlow: Bool { !isLuminanceReduced && (effectiveMode == .syncing || effectiveMode == .interrupted) }
     private var allowsBlink: Bool {
-        !isLuminanceReduced && !reduceMotion && scenePhase == .active
-            && (effectiveMode == .idle || effectiveMode == .listening || effectiveMode == .voice || effectiveMode == .syncing || effectiveMode == .interrupted)
+        visible && isPresented && !isLuminanceReduced && !reduceMotion && scenePhase == .active
+            && (effectiveMode == .listening || effectiveMode == .syncing)
     }
 
     private var shouldAnimate: Bool {
-        guard visible, scenePhase == .active, !isLuminanceReduced, !reduceMotion else { return false }
-        if isRecording && meter.history.contains(where: { $0 > 0.02 }) { return true }
+        guard visible, isPresented, scenePhase == .active, !isLuminanceReduced, !reduceMotion else { return false }
+        if isRecording && meter.hasSignal { return true }
         if effectiveMode == .syncing { return true }
         return isTransitioning || isReacting || isBlinking
     }
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black.ignoresSafeArea().accessibilityHidden(true)
 
-            // Top sky warm amber aura during syncing or interrupted recovery
             if showsSkyGlow {
                 Ellipse()
                     .fill(
@@ -97,38 +104,65 @@ struct MoMoPeekStageView: View {
                     .offset(y: 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                     .transition(.opacity)
             }
 
             TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !shouldAnimate)) { _ in
-                let sampleTime = ProcessInfo.processInfo.systemUptime
-                let energy = computeAudioEnergy(at: sampleTime, animated: shouldAnimate)
-                MoMoPeekCanvas(
-                    mode: effectiveMode,
-                    previousMode: previousMode,
-                    modeChangedAt: modeChangedAt,
-                    reaction: reaction,
-                    reactionStartedAt: reactionStartedAt,
-                    blinkStartedAt: blinkStartedAt,
-                    audioEnergy: energy,
-                    bodyOpacity: bodyOpacity,
-                    isWarmSurface: isWarmSurface,
-                    isAOD: isLuminanceReduced,
-                    reduceMotion: reduceMotion,
-                    now: sampleTime
-                )
-            }
-            .ignoresSafeArea()
+                let now = ProcessInfo.processInfo.systemUptime
+                let history = (isRecording && !isLuminanceReduced)
+                    ? (shouldAnimate ? meter.displayHistory(at: now) : meter.history)
+                    : []
+                ZStack(alignment: .bottom) {
+                    MoMoPeekCanvas(
+                        mode: effectiveMode,
+                        previousMode: previousMode,
+                        modeChangedAt: modeChangedAt,
+                        reaction: reaction,
+                        blinkStartedAt: blinkStartedAt,
+                        audioEnergy: Self.audioEnergy(from: history),
+                        isAOD: isLuminanceReduced,
+                        reduceMotion: reduceMotion,
+                        now: now
+                    )
+                    .ignoresSafeArea()
+                    .accessibilityHidden(true)
 
-            // Subtle dark tactile ripple on MoMo's bright cheek when tapped
+                    if let chinWaveform {
+                        VStack(spacing: 2) {
+                            MoMoCompactWaveformCanvas(
+                                history: history,
+                                mode: effectiveMode,
+                                isRecording: isRecording,
+                                now: now,
+                                animated: shouldAnimate
+                            )
+                            .frame(height: 18)
+                            .accessibilityHidden(true)
+                            Text(chinWaveform.caption)
+                                .font(.system(size: chinWaveform.captionSize, weight: .semibold))
+                                .foregroundStyle(chinWaveform.captionColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.68)
+                                .accessibilityIdentifier("capture.status")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: chinWaveform.minHeight)
+                        .padding(.horizontal, chinWaveform.sideInset)
+                        .padding(.bottom, chinWaveform.bottomInset)
+                        .allowsHitTesting(false)
+                    }
+                }
+            }
+
             if !isLuminanceReduced && !reduceMotion && rippleOpacity > 0.001 {
                 Circle()
-                    .strokeBorder(MoMoPeekColors.rippleStroke, lineWidth: 1.8)
+                    .strokeBorder(MoMoPeekColors.charcoal.opacity(0.26), lineWidth: 1.8)
                     .frame(width: 112, height: 112)
                     .scaleEffect(rippleScale)
                     .opacity(rippleOpacity)
                     .offset(y: 12)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: showsSkyGlow)
@@ -159,53 +193,48 @@ struct MoMoPeekStageView: View {
             guard !Task.isCancelled else { return }
             isTransitioning = false
         }
-        .task(id: reactionID) {
-            guard reactionID > 0, let reaction, !isLuminanceReduced, !reduceMotion else {
+        .task(id: reaction?.id) {
+            guard let reaction, isPresented, !isLuminanceReduced, !reduceMotion else {
+                isReacting = false
+                return
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - reaction.startedAt
+            let remaining = reaction.duration - elapsed
+            guard elapsed >= 0, remaining > 0.05 else {
                 isReacting = false
                 return
             }
             isReacting = true
-            rippleScale = 0.72
-            rippleOpacity = 0.75
-            withAnimation(.easeOut(duration: 0.52)) {
-                rippleScale = 1.48
-                rippleOpacity = 0.0
+            if elapsed < 0.15 {
+                rippleScale = 0.72
+                rippleOpacity = 0.75
+                withAnimation(.easeOut(duration: 0.52)) {
+                    rippleScale = 1.48
+                    rippleOpacity = 0.0
+                }
             }
-            let durationMs = reaction == .settled ? 1_500 : 760
-            try? await Task.sleep(for: .milliseconds(durationMs))
+            try? await Task.sleep(for: .milliseconds(Int((remaining * 1_000).rounded(.up)) + 40))
             guard !Task.isCancelled else { return }
             isReacting = false
         }
-        .task(id: blinkLoopKey) {
+        .task(id: allowsBlink) {
             isBlinking = false
             guard allowsBlink else { return }
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .milliseconds(4_200))
-                    guard !Task.isCancelled, allowsBlink else {
-                        isBlinking = false
-                        return
-                    }
+                    guard !Task.isCancelled, allowsBlink else { break }
                     blinkStartedAt = ProcessInfo.processInfo.systemUptime
                     isBlinking = true
                     try await Task.sleep(for: .milliseconds(240))
                     isBlinking = false
-                } catch {
-                    isBlinking = false
-                    return
-                }
+                } catch { break }
             }
+            isBlinking = false
         }
-        .accessibilityHidden(true)
     }
 
-    private var blinkLoopKey: String {
-        "\(effectiveMode)-\(allowsBlink)-\(visible)"
-    }
-
-    private func computeAudioEnergy(at uptime: TimeInterval, animated: Bool) -> Double {
-        guard isRecording, !isLuminanceReduced else { return 0 }
-        let samples = animated ? meter.displayHistory(at: uptime) : meter.history
+    private static func audioEnergy(from samples: [Float]) -> Double {
         guard !samples.isEmpty else { return 0 }
         let recent = samples.suffix(6)
         let recentPeak = recent.max().map(Double.init) ?? 0
@@ -222,255 +251,157 @@ private struct MoMoPeekCanvas: View {
     let mode: MoMoPeekMode
     let previousMode: MoMoPeekMode
     let modeChangedAt: TimeInterval
-    let reaction: MoMoTapReaction?
-    let reactionStartedAt: TimeInterval
+    let reaction: MoMoReactionEvent?
     let blinkStartedAt: TimeInterval
     let audioEnergy: Double
-    let bodyOpacity: Double
-    let isWarmSurface: Bool
     let isAOD: Bool
     let reduceMotion: Bool
     let now: TimeInterval
 
     var body: some View {
         Canvas { context, size in
-            let w = size.width
-            let h = size.height
+            let w = size.width, h = size.height
             guard w > 1, h > 1 else { return }
 
             // Scale head width to ~109% of watch screen width for the signature full-bleed cheek peek.
             let unitScale = (w * 1.09) / MoMoPeekGeometry.headWidth
-            let transitionProgress: Double = reduceMotion ? 1.0 : easeOutCubic(min(1.0, max(0.0, (now - modeChangedAt) / 0.38)))
+            let rawT = min(1.0, max(0.0, (now - modeChangedAt) / 0.38))
+            let t = reduceMotion ? 1.0 : 1.0 - pow(1.0 - rawT, 3)
 
-            // Active reaction override (tap wink or sync-settled crescent smile)
-            let activeReaction: (type: MoMoTapReaction, progress: Double)? = {
+            let activeReaction: (kind: MoMoTapReaction, progress: Double)? = {
                 guard !isAOD, let reaction else { return nil }
-                let duration: TimeInterval = reaction == .settled ? 1.45 : 0.72
-                let elapsed = now - reactionStartedAt
-                guard elapsed >= 0, elapsed < duration else { return nil }
-                return (reaction, elapsed / duration)
+                let elapsed = now - reaction.startedAt
+                guard elapsed >= 0, elapsed < reaction.duration else { return nil }
+                return (reaction.kind, elapsed / reaction.duration)
             }()
 
-            let resolvedMode: MoMoPeekMode = {
-                if mode == .listening && audioEnergy > 0.06 { return .voice }
-                return mode
-            }()
+            let fromPreset = MoMoExpression.forMode(previousMode)
+            var toPreset = MoMoExpression.forMode(mode)
+            let voiceWeight = (mode == .listening && !isAOD) ? min(1.0, max(0.0, (audioEnergy - 0.03) / 0.28)) : 0.0
+            if voiceWeight > 0 {
+                toPreset = MoMoExpression.lerp(toPreset, .voice, t: voiceWeight)
+            }
+            var expression = MoMoExpression.lerp(fromPreset, toPreset, t: t)
 
-            let baseFromPreset = MoMoExpressionPreset.forMode(previousMode)
-            let baseToPreset = MoMoExpressionPreset.forMode(resolvedMode)
-            var leftEye = MoMoEyeSpec.lerp(baseFromPreset.left, baseToPreset.left, t: transitionProgress)
-            var rightEye = MoMoEyeSpec.lerp(baseFromPreset.right, baseToPreset.right, t: transitionProgress)
-            var headTilt = lerp(baseFromPreset.headTilt, baseToPreset.headTilt, t: transitionProgress)
-
-            // Blend transient reaction eyes smoothly
             if let activeReaction {
-                let reactPreset = activeReaction.type == .settled ? MoMoExpressionPreset.settled : MoMoExpressionPreset.wink
-                let envelope = sin(min(1.0, activeReaction.progress * 1.15) * .pi)
-                let blend = min(1.0, envelope * 1.6)
-                leftEye = MoMoEyeSpec.lerp(leftEye, reactPreset.left, t: blend)
-                rightEye = MoMoEyeSpec.lerp(rightEye, reactPreset.right, t: blend)
-                headTilt = lerp(headTilt, reactPreset.headTilt, t: blend)
+                let target: MoMoExpression = activeReaction.kind == .settled ? .settled : .wink
+                let blend = min(1.0, sin(min(1.0, activeReaction.progress * 1.15) * .pi) * 1.6)
+                expression = MoMoExpression.lerp(expression, target, t: blend)
             }
 
-            // Dynamic vertical sink: resting/muted/AOD gently tuck downward so waking pops MoMo up
-            let sinkFrom = sinkFraction(for: previousMode)
-            let sinkTo = sinkFraction(for: resolvedMode)
-            let sinkOffset = lerp(sinkFrom, sinkTo, t: transitionProgress) * h
-
-            // Subtle procedural life motion (disabled in AOD & Reduce Motion)
-            var liftUnits: Double = 0
-            var scaleY: Double = 1.0
-            var earPerk: Double = 0
-            var gazeX: Double = 0
-            var gazeY: Double = 0
+            let sinkOffset = (previousMode.sinkFraction + (mode.sinkFraction - previousMode.sinkFraction) * t) * h
+            var liftUnits = 0.0, scaleY = 1.0, earPerk = 0.0, gazeX = 0.0, gazeY = 0.0
 
             if !isAOD && !reduceMotion {
                 if let activeReaction {
                     let p = activeReaction.progress
-                    if activeReaction.type == .wink {
-                        liftUnits = sin(p * .pi) * 8.0
-                        scaleY = 1.0 + sin(p * .pi * 2.0) * 0.04
-                        earPerk = sin(p * .pi) * 6.0
-                    } else {
-                        liftUnits = sin(min(1.0, p * 1.4) * .pi) * 7.0
-                        scaleY = 1.0 + sin(p * .pi * 2.0) * 0.035
-                        earPerk = 4.5 * sin(min(1.0, p * 1.2) * .pi)
-                    }
-                } else if resolvedMode == .voice {
-                    headTilt = sin(now * 1.05) * 2.4 - audioEnergy * 1.8
-                    liftUnits = sin(now * 1.9) * 1.8 + audioEnergy * 4.4
-                    scaleY = 1.0 + audioEnergy * 0.026
+                    let isWink = activeReaction.kind == .wink
+                    liftUnits = sin(min(1.0, p * (isWink ? 1.0 : 1.4)) * .pi) * (isWink ? 8.0 : 7.0)
+                    scaleY = 1.0 + sin(p * .pi * 2.0) * (isWink ? 0.04 : 0.035)
+                    earPerk = sin(min(1.0, p * (isWink ? 1.0 : 1.2)) * .pi) * (isWink ? 6.0 : 4.5)
+                } else if voiceWeight > 0 {
+                    expression.headTilt += (sin(now * 1.05) * 2.4 - audioEnergy * 1.8) * voiceWeight
+                    liftUnits = (sin(now * 1.9) * 1.8 + audioEnergy * 4.4) * voiceWeight
+                    scaleY = 1.0 + audioEnergy * 0.026 * voiceWeight
                     earPerk = audioEnergy * 5.8
-                    gazeX = sin(now * 0.9) * 3.2
+                    gazeX = sin(now * 0.9) * 3.2 * voiceWeight
                     gazeY = -audioEnergy * 2.0
-                } else if resolvedMode == .syncing {
-                    headTilt = sin(now * 0.65) * 1.8
-                    liftUnits = sin(now * 1.2) * 2.0
-                    scaleY = 1.0 + sin(now * 1.2) * 0.012
-                    earPerk = sin(now * 0.65) * 1.8
-                    gazeX = sin(now * 0.45) * 1.8
+                } else if mode == .syncing {
+                    expression.headTilt += sin(now * 0.65) * 1.8 * t
+                    liftUnits = sin(now * 1.2) * 2.0 * t
+                    scaleY = 1.0 + sin(now * 1.2) * 0.012 * t
+                    earPerk = sin(now * 0.65) * 1.8 * t
+                    gazeX = sin(now * 0.45) * 1.8 * t
                 }
             }
             let scaleX = 1.0 + (1.0 - scaleY) * 0.52
 
-            // Blink envelope (190ms total: 90ms close, 100ms open)
             let blinkScale: Double = {
-                guard !isAOD, !reduceMotion, resolvedMode != .muted, activeReaction == nil else { return 1.0 }
+                guard !isAOD, !reduceMotion, mode != .muted, activeReaction == nil else { return 1.0 }
                 let dt = now - blinkStartedAt
-                if dt >= 0 && dt < 0.09 {
-                    return 1.0 - (dt / 0.09) * 0.86
-                } else if dt >= 0.09 && dt < 0.19 {
-                    return 0.14 + ((dt - 0.09) / 0.10) * 0.86
-                }
+                if dt >= 0 && dt < 0.09 { return 1.0 - (dt / 0.09) * 0.86 }
+                if dt >= 0.09 && dt < 0.19 { return 0.14 + ((dt - 0.09) / 0.10) * 0.86 }
                 return 1.0
             }()
 
-            // Anchor head center at 62.5% of screen height so top ~25-27% remains pure black sky
-            // for watchOS system time & ••• button, while ears peek gracefully into the night sky.
-            let centerX = w * 0.5
-            let centerY = h * 0.625 + sinkOffset
+            // Anchor head at 62.5% height so top ~25-27% stays pure black sky for clock & ••• menu.
+            var root = context
+            root.opacity = mode.bodyOpacity
+            root.translateBy(x: w * 0.5, y: h * 0.625 + sinkOffset)
+            root.scaleBy(x: unitScale, y: unitScale)
+            root.translateBy(x: 0, y: -liftUnits)
+            root.rotate(by: .degrees(expression.headTilt))
+            root.scaleBy(x: scaleX, y: scaleY)
 
-            var rootContext = context
-            rootContext.opacity = bodyOpacity
-            rootContext.translateBy(x: centerX, y: centerY)
-            rootContext.scaleBy(x: unitScale, y: unitScale)
-            rootContext.translateBy(x: 0, y: -liftUnits)
-            rootContext.rotate(by: .degrees(headTilt))
-            rootContext.scaleBy(x: scaleX, y: scaleY)
-
-            // Draw unified marshmallow silhouette inside a single sublayer so the subtle top white
-            // glow wraps the outer silhouette cleanly with zero internal seams.
-            rootContext.drawLayer { layer in
-                if !isAOD {
-                    layer.addFilter(.shadow(color: Color.white.opacity(0.16), radius: 5, x: 0, y: -2))
-                }
-
-                let bodyShading: GraphicsContext.Shading = {
-                    if isAOD {
-                        return .color(MoMoPeekColors.aodMatte)
-                    }
-                    let stops: [Gradient.Stop] = isWarmSurface
-                        ? [
-                            .init(color: Color(.sRGB, red: 1.0, green: 253.0 / 255, blue: 248.0 / 255), location: 0.0),
-                            .init(color: Color(.sRGB, red: 245.0 / 255, green: 236.0 / 255, blue: 224.0 / 255), location: 0.60),
-                            .init(color: Color(.sRGB, red: 220.0 / 255, green: 202.0 / 255, blue: 179.0 / 255), location: 1.0),
-                        ]
-                        : [
-                            .init(color: Color.white, location: 0.0),
-                            .init(color: Color(.sRGB, red: 250.0 / 255, green: 248.0 / 255, blue: 243.0 / 255), location: 0.56),
-                            .init(color: Color(.sRGB, red: 235.0 / 255, green: 230.0 / 255, blue: 220.0 / 255), location: 0.86),
-                            .init(color: Color(.sRGB, red: 218.0 / 255, green: 212.0 / 255, blue: 200.0 / 255), location: 1.0),
-                        ]
-                    return .radialGradient(
-                        Gradient(stops: stops),
-                        center: CGPoint(x: -10, y: -42),
-                        startRadius: 6,
-                        endRadius: 176
+            // Lightweight rim halo in place of a per-frame offscreen Gaussian shadow pass.
+            if !isAOD {
+                let haloRect = CGRect(x: -112, y: -124, width: 224, height: 150)
+                root.fill(
+                    Path(ellipseIn: haloRect),
+                    with: .radialGradient(
+                        Gradient(colors: [Color.white.opacity(0.11), .clear]),
+                        center: CGPoint(x: 0, y: -62),
+                        startRadius: 36,
+                        endRadius: 112
                     )
-                }()
-
-                // 1. Lower chin skirt
-                layer.fill(MoMoPeekGeometry.baseSkirt, with: bodyShading)
-
-                // 2. Left ear (pivoted independently around (-39, -67))
-                var leftEarCtx = layer
-                leftEarCtx.translateBy(x: MoMoPeekGeometry.leftEarPivot.x, y: MoMoPeekGeometry.leftEarPivot.y)
-                leftEarCtx.rotate(by: .degrees(-earPerk))
-                leftEarCtx.translateBy(x: -MoMoPeekGeometry.leftEarPivot.x, y: -MoMoPeekGeometry.leftEarPivot.y)
-                leftEarCtx.fill(MoMoPeekGeometry.leftEar, with: bodyShading)
-
-                // 3. Right ear (pivoted independently around (30, -61))
-                var rightEarCtx = layer
-                rightEarCtx.translateBy(x: MoMoPeekGeometry.rightEarPivot.x, y: MoMoPeekGeometry.rightEarPivot.y)
-                rightEarCtx.rotate(by: .degrees(earPerk * 0.85))
-                rightEarCtx.translateBy(x: -MoMoPeekGeometry.rightEarPivot.x, y: -MoMoPeekGeometry.rightEarPivot.y)
-                rightEarCtx.fill(MoMoPeekGeometry.rightEar, with: bodyShading)
-
-                // 4. Main head
-                layer.fill(MoMoPeekGeometry.head, with: bodyShading)
+                )
             }
 
-            // 5. Expressive glossy charcoal capsule eyes
+            let bodyShading: GraphicsContext.Shading = isAOD
+                ? .color(MoMoPeekColors.aodMatte)
+                : .radialGradient(
+                    mode == .interrupted ? Self.warmBodyGradient : Self.snowBodyGradient,
+                    center: CGPoint(x: -10, y: -42),
+                    startRadius: 6,
+                    endRadius: 176
+                )
+
+            root.fill(MoMoPeekGeometry.baseSkirt, with: bodyShading)
+            drawEar(MoMoPeekGeometry.leftEar, pivot: MoMoPeekGeometry.leftEarPivot, angle: -earPerk, shading: bodyShading, in: root)
+            drawEar(MoMoPeekGeometry.rightEar, pivot: MoMoPeekGeometry.rightEarPivot, angle: earPerk * 0.85, shading: bodyShading, in: root)
+            root.fill(MoMoPeekGeometry.head, with: bodyShading)
+
             let leftCenter = CGPoint(x: -MoMoPeekGeometry.eyeHalfSpacingX + gazeX, y: MoMoPeekGeometry.eyeBaseY + gazeY)
             let rightCenter = CGPoint(x: MoMoPeekGeometry.eyeHalfSpacingX + gazeX, y: MoMoPeekGeometry.eyeBaseY + gazeY)
-
-            let leftPath = MoMoPeekGeometry.eyePath(center: leftCenter, spec: leftEye, blinkScale: blinkScale)
-            let rightPath = MoMoPeekGeometry.eyePath(center: rightCenter, spec: rightEye, blinkScale: blinkScale)
-
-            if isAOD {
-                rootContext.fill(leftPath, with: .color(.black))
-                rootContext.fill(rightPath, with: .color(.black))
-            } else {
-                rootContext.fill(leftPath, with: eyeGlossShading(around: leftCenter))
-                rootContext.fill(rightPath, with: eyeGlossShading(around: rightCenter))
+            for (center, spec) in [(leftCenter, expression.left), (rightCenter, expression.right)] {
+                let path = MoMoPeekGeometry.eyePath(center: center, spec: spec, blinkScale: blinkScale)
+                let shading: GraphicsContext.Shading = isAOD
+                    ? .color(.black)
+                    : .radialGradient(Self.eyeGlossGradient, center: CGPoint(x: center.x - 3.5, y: center.y - 7.0), startRadius: 1, endRadius: 24)
+                root.fill(path, with: shading)
             }
         }
     }
 
-    private func eyeGlossShading(around center: CGPoint) -> GraphicsContext.Shading {
-        .radialGradient(
-            Gradient(stops: [
-                .init(color: Color(.sRGB, red: 41.0 / 255, green: 38.0 / 255, blue: 35.0 / 255), location: 0.0),
-                .init(color: Color(.sRGB, red: 20.0 / 255, green: 19.0 / 255, blue: 17.0 / 255), location: 0.45),
-                .init(color: Color(.sRGB, red: 9.0 / 255, green: 8.0 / 255, blue: 7.0 / 255), location: 1.0),
-            ]),
-            center: CGPoint(x: center.x - 3.5, y: center.y - 7.0),
-            startRadius: 1,
-            endRadius: 24
-        )
+    private func drawEar(_ path: Path, pivot: CGPoint, angle: Double, shading: GraphicsContext.Shading, in context: GraphicsContext) {
+        var ctx = context
+        ctx.translateBy(x: pivot.x, y: pivot.y)
+        ctx.rotate(by: .degrees(angle))
+        ctx.translateBy(x: -pivot.x, y: -pivot.y)
+        ctx.fill(path, with: shading)
     }
 
-    private func sinkFraction(for mode: MoMoPeekMode) -> Double {
-        switch mode {
-        case .aod: 24.0 / 280.0
-        case .muted: 16.0 / 280.0
-        case .idle: 10.0 / 280.0
-        case .listening, .voice, .syncing, .interrupted: 0.0
-        }
-    }
+    private static let snowBodyGradient = Gradient(stops: [
+        .init(color: .white, location: 0.0),
+        .init(color: Color(.sRGB, red: 250 / 255, green: 248 / 255, blue: 243 / 255), location: 0.56),
+        .init(color: Color(.sRGB, red: 235 / 255, green: 230 / 255, blue: 220 / 255), location: 0.86),
+        .init(color: Color(.sRGB, red: 218 / 255, green: 212 / 255, blue: 200 / 255), location: 1.0),
+    ])
 
-    private func lerp(_ a: Double, _ b: Double, t: Double) -> Double {
-        a + (b - a) * min(1, max(0, t))
-    }
+    private static let warmBodyGradient = Gradient(stops: [
+        .init(color: Color(.sRGB, red: 1.0, green: 253 / 255, blue: 248 / 255), location: 0.0),
+        .init(color: Color(.sRGB, red: 245 / 255, green: 236 / 255, blue: 224 / 255), location: 0.60),
+        .init(color: Color(.sRGB, red: 220 / 255, green: 202 / 255, blue: 179 / 255), location: 1.0),
+    ])
 
-    private func easeOutCubic(_ t: Double) -> Double {
-        let inv = 1.0 - t
-        return 1.0 - inv * inv * inv
-    }
+    private static let eyeGlossGradient = Gradient(stops: [
+        .init(color: Color(.sRGB, red: 41 / 255, green: 38 / 255, blue: 35 / 255), location: 0.0),
+        .init(color: Color(.sRGB, red: 20 / 255, green: 19 / 255, blue: 17 / 255), location: 0.45),
+        .init(color: Color(.sRGB, red: 9 / 255, green: 8 / 255, blue: 7 / 255), location: 1.0),
+    ])
 }
 
 /// Compact 11-bar deep charcoal waveform nested on MoMo's chin between the two frosted cheek buttons.
-struct MoMoCompactWaveform: View {
-    let meter: CaptureMeter
-    let mode: MoMoPeekMode
-    let isRecording: Bool
-
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var visible = false
-
-    private static let barCount = 11
-
-    var body: some View {
-        let activeEnergy = isRecording && meter.history.contains(where: { $0 > 0.02 })
-        let animating = visible && scenePhase == .active && !isLuminanceReduced && !reduceMotion
-            && (activeEnergy || mode == .syncing)
-
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !animating)) { _ in
-            let now = ProcessInfo.processInfo.systemUptime
-            let history = isRecording
-                ? (animating ? meter.displayHistory(at: now) : meter.history)
-                : []
-            MoMoCompactWaveformCanvas(history: history, mode: mode, isRecording: isRecording, now: now, animated: animating)
-        }
-        .frame(height: 18)
-        .onAppear { visible = true }
-        .onDisappear { visible = false }
-        .accessibilityHidden(true)
-    }
-}
-
 struct MoMoCompactWaveformCanvas: View {
     let history: [Float]
     let mode: MoMoPeekMode
@@ -484,7 +415,7 @@ struct MoMoCompactWaveformCanvas: View {
         Canvas { context, size in
             let count = Self.barCount
             let barWidth: CGFloat = min(2.8, max(2.0, size.width / 22.0))
-            let spacing: CGFloat = min(5.2, max(2.0, (size.width - CGFloat(count) * barWidth) / CGFloat(count - 1)))
+            let spacing: CGFloat = min(6.2, max(2.0, (size.width - CGFloat(count) * barWidth) / CGFloat(count - 1)))
             let totalWidth = CGFloat(count) * barWidth + CGFloat(count - 1) * spacing
             let startX = (size.width - totalWidth) / 2.0
             let midY = size.height / 2.0
@@ -492,7 +423,7 @@ struct MoMoCompactWaveformCanvas: View {
 
             let recentPeak = Double(history.suffix(6).max() ?? history.max() ?? 0)
             let isVoice = isRecording && recentPeak > 0.02
-            let baseColor: Color = (mode == .syncing) ? MoMoPeekColors.syncAmberInk : MoMoPeekColors.charcoalInk
+            let baseColor: Color = (mode == .syncing) ? MoMoPeekColors.syncInk : MoMoPeekColors.charcoal
 
             for idx in 0..<count {
                 let dist = abs(Double(idx) - midIndex) / midIndex
@@ -501,8 +432,7 @@ struct MoMoCompactWaveformCanvas: View {
                 let opacity: Double
 
                 if mode == .muted || !isRecording {
-                    barHeight = 3.0
-                    opacity = 0.34
+                    barHeight = 3.0; opacity = 0.34
                 } else if isVoice {
                     let sampleIdx = min(history.count - 1, max(0, history.count - count + idx))
                     let sampleVal = history.isEmpty ? 0.0 : Double(history[sampleIdx])
@@ -515,98 +445,143 @@ struct MoMoCompactWaveformCanvas: View {
                     barHeight = CGFloat(3.0 + bell * (2.0 + phase * 4.5))
                     opacity = 0.78
                 } else {
-                    barHeight = 3.0
-                    opacity = 0.42
+                    barHeight = 3.0; opacity = 0.42
                 }
 
-                let x = startX + CGFloat(idx) * (barWidth + spacing)
-                let rect = CGRect(x: x, y: midY - barHeight / 2.0, width: barWidth, height: barHeight)
-                context.fill(
-                    Path(roundedRect: rect, cornerRadius: barWidth / 2.0),
-                    with: .color(baseColor.opacity(opacity))
-                )
+                let rect = CGRect(x: startX + CGFloat(idx) * (barWidth + spacing), y: midY - barHeight / 2.0, width: barWidth, height: barHeight)
+                context.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2.0), with: .color(baseColor.opacity(opacity)))
             }
         }
     }
 }
 
 enum MoMoPeekColors {
-    static let amber = Color(.sRGB, red: 217.0 / 255, green: 160.0 / 255, blue: 91.0 / 255)
-    static let aodMatte = Color(.sRGB, red: 61.0 / 255, green: 57.0 / 255, blue: 51.0 / 255)
-    static let charcoalInk = Color(.sRGB, red: 28.0 / 255, green: 25.0 / 255, blue: 22.0 / 255)
-    static let syncAmberInk = Color(.sRGB, red: 184.0 / 255, green: 122.0 / 255, blue: 46.0 / 255)
-    static let syncCaptionInk = Color(.sRGB, red: 166.0 / 255, green: 109.0 / 255, blue: 38.0 / 255)
-    static let settledGreenInk = Color(.sRGB, red: 45.0 / 255, green: 122.0 / 255, blue: 66.0 / 255)
-    static let rippleStroke = Color(.sRGB, red: 24.0 / 255, green: 22.0 / 255, blue: 19.0 / 255, opacity: 0.26)
-    static let cheekFrostedFill = Color(.sRGB, red: 145.0 / 255, green: 140.0 / 255, blue: 132.0 / 255, opacity: 0.44)
-    static let cheekMutedFill = Color(.sRGB, red: 214.0 / 255, green: 78.0 / 255, blue: 66.0 / 255, opacity: 0.84)
-    static let cheekShadow = Color(.sRGB, red: 24.0 / 255, green: 21.0 / 255, blue: 18.0 / 255, opacity: 0.08)
-    static let pillDarkFill = Color(.sRGB, red: 22.0 / 255, green: 20.0 / 255, blue: 18.0 / 255, opacity: 0.84)
-    static let pillDarkText = Color(.sRGB, red: 250.0 / 255, green: 247.0 / 255, blue: 241.0 / 255)
-    static let pillAmberFill = Color(.sRGB, red: 27.0 / 255, green: 24.0 / 255, blue: 21.0 / 255)
-    static let pillAmberText = Color(.sRGB, red: 246.0 / 255, green: 208.0 / 255, blue: 150.0 / 255)
+    static let amber = Color(.sRGB, red: 217 / 255, green: 160 / 255, blue: 91 / 255)
+    static let syncInk = Color(.sRGB, red: 176 / 255, green: 116 / 255, blue: 42 / 255)
+    static let charcoal = Color(.sRGB, red: 28 / 255, green: 25 / 255, blue: 22 / 255)
+    static let aodMatte = Color(.sRGB, red: 61 / 255, green: 57 / 255, blue: 51 / 255)
+    static let settledGreen = Color(.sRGB, red: 45 / 255, green: 122 / 255, blue: 66 / 255)
+    static let coral = Color(.sRGB, red: 214 / 255, green: 78 / 255, blue: 66 / 255)
+    static let cream = Color(.sRGB, red: 250 / 255, green: 247 / 255, blue: 241 / 255)
+    static let frosted = Color(.sRGB, red: 145 / 255, green: 140 / 255, blue: 132 / 255)
 }
 
-private struct MoMoExpressionPreset {
-    let left: MoMoEyeSpec
-    let right: MoMoEyeSpec
-    let headTilt: Double
+/// Analytic silhouette geometry matching `MoMoWatchMarkSolid.svg` in canonical `(-150, -168, 300, 300)` space
+/// to within <0.08 pt on Apple Watch, replacing 638 auto-traced SVG segments with zero runtime parsing.
+private enum MoMoPeekGeometry {
+    static let headWidth: CGFloat = 188.22
+    static let leftEarPivot = CGPoint(x: -39, y: -67)
+    static let rightEarPivot = CGPoint(x: 30, y: -61)
+    static let eyeBaseY: CGFloat = -4.0
+    static let eyeHalfSpacingX: CGFloat = 30.5
 
-    static let idle = MoMoExpressionPreset(
-        left: .init(width: 17.0, height: 29.0, bend: 0, tilt: 0, offsetX: 0, offsetY: 0),
-        right: .init(width: 17.0, height: 29.0, bend: 0, tilt: 0, offsetX: 0, offsetY: 0),
-        headTilt: 0
-    )
-    static let listening = MoMoExpressionPreset(
-        left: .init(width: 18.5, height: 31.0, bend: -1.0, tilt: -2.5, offsetX: 0, offsetY: -1.0),
-        right: .init(width: 18.5, height: 31.0, bend: -1.0, tilt: 2.5, offsetX: 0, offsetY: -1.0),
-        headTilt: -1.8
-    )
-    static let voice = MoMoExpressionPreset(
-        left: .init(width: 20.5, height: 34.0, bend: -1.5, tilt: -4.0, offsetX: 1.5, offsetY: -2.5),
-        right: .init(width: 19.5, height: 32.0, bend: -1.5, tilt: 3.5, offsetX: 1.5, offsetY: -2.0),
-        headTilt: -3.2
-    )
-    static let muted = MoMoExpressionPreset(
-        left: .init(width: 22.0, height: 5.2, bend: 5.5, tilt: 4.0, offsetX: 0, offsetY: 3.0),
-        right: .init(width: 22.0, height: 5.2, bend: 5.5, tilt: -4.0, offsetX: 0, offsetY: 3.0),
-        headTilt: -1.0
-    )
-    static let syncing = MoMoExpressionPreset(
-        left: .init(width: 19.0, height: 28.0, bend: -1.0, tilt: -2.0, offsetX: 0, offsetY: -2.0),
-        right: .init(width: 19.0, height: 28.0, bend: -1.0, tilt: 2.0, offsetX: 0, offsetY: -2.0),
-        headTilt: 1.6
-    )
-    static let settled = MoMoExpressionPreset(
-        left: .init(width: 29.0, height: 6.8, bend: -10.0, tilt: -4.0, offsetX: 0, offsetY: 0),
-        right: .init(width: 29.0, height: 6.8, bend: -10.0, tilt: 4.0, offsetX: 0, offsetY: 0),
-        headTilt: 2.5
-    )
-    static let wink = MoMoExpressionPreset(
-        left: .init(width: 28.0, height: 6.4, bend: -8.5, tilt: -7.0, offsetX: 0, offsetY: 0),
-        right: .init(width: 20.5, height: 34.0, bend: 0, tilt: 5.0, offsetX: 1.0, offsetY: -2.0),
-        headTilt: 4.0
-    )
-    static let interrupted = MoMoExpressionPreset(
-        left: .init(width: 21.0, height: 28.0, bend: 1.0, tilt: 13.0, offsetX: -2.0, offsetY: 2.0),
-        right: .init(width: 20.0, height: 15.0, bend: 1.0, tilt: -13.0, offsetX: 2.0, offsetY: -2.0),
-        headTilt: 4.8
-    )
-    static let aod = MoMoExpressionPreset(
-        left: .init(width: 24.0, height: 4.5, bend: 7.5, tilt: 0, offsetX: 0, offsetY: 2.0),
-        right: .init(width: 24.0, height: 4.5, bend: 7.5, tilt: 0, offsetX: 0, offsetY: 2.0),
-        headTilt: 0
-    )
+    static let baseSkirt = Path(roundedRect: CGRect(x: -94, y: 6, width: 188, height: 160), cornerRadius: 32)
+    static let leftEar = rotatedCapsule(center: CGPoint(x: -38.95, y: -66.91), size: CGSize(width: 53.94, height: 95.87), degrees: -7.0)
+    static let rightEar = rotatedCapsule(center: CGPoint(x: 29.96, y: -60.93), size: CGSize(width: 53.94, height: 71.91), degrees: 8.0)
+    static let head = superellipse(rx: 94.11, ry: 78.08, exponent: 3.36, samples: 64)
 
-    static func forMode(_ mode: MoMoPeekMode) -> MoMoExpressionPreset {
+    static func eyePath(center: CGPoint, spec: MoMoEyeSpec, blinkScale: Double) -> Path {
+        let h = max(4.2, spec.height * blinkScale), w = spec.width, hw = w / 2, hh = h / 2
+        let r = min(hw, hh)
+        if abs(spec.bend) < 0.01 && abs(spec.tilt) < 0.01 {
+            let rect = CGRect(x: Double(center.x) + spec.offsetX - hw, y: Double(center.y) + spec.offsetY - hh, width: w, height: h)
+            return Path(roundedRect: rect, cornerRadius: r)
+        }
+        let rad = spec.tilt * .pi / 180.0, cosA = cos(rad), sinA = sin(rad), safeHW = max(1.0, hw)
+        let ix = hw - r, iy = hh - r
+        var path = Path()
+        for i in 0..<32 {
+            let seg = i / 4, t = Double(i % 4) / 4.0
+            let x: Double
+            var y: Double
+            if seg % 2 == 0 {
+                let c = seg / 2, theta = (Double(c) + t) * .pi / 2.0
+                x = (c == 0 || c == 3 ? ix : -ix) + r * cos(theta)
+                y = (c < 2 ? iy : -iy) + r * sin(theta)
+            } else if seg == 1 { x = ix * (1 - 2 * t); y = hh }
+            else if seg == 3 { x = -hw; y = iy * (1 - 2 * t) }
+            else if seg == 5 { x = ix * (2 * t - 1); y = -hh }
+            else { x = hw; y = iy * (2 * t - 1) }
+            let nx = x / safeHW
+            y += spec.bend * (1 - nx * nx)
+            let pt = CGPoint(x: Double(center.x) + spec.offsetX + x * cosA - y * sinA,
+                             y: Double(center.y) + spec.offsetY + x * sinA + y * cosA)
+            if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    private static func rotatedCapsule(center: CGPoint, size: CGSize, degrees: Double) -> Path {
+        let local = Path(roundedRect: CGRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height),
+                         cornerRadius: min(size.width, size.height) / 2)
+        let transform = CGAffineTransform(translationX: center.x, y: center.y).rotated(by: degrees * .pi / 180.0)
+        return local.applying(transform)
+    }
+
+    private static func superellipse(rx: Double, ry: Double, exponent n: Double, samples: Int) -> Path {
+        let inv = 2.0 / n
+        var path = Path()
+        for i in 0..<samples {
+            let theta = Double(i) * (2.0 * .pi / Double(samples))
+            let c = cos(theta), s = sin(theta)
+            let pt = CGPoint(x: copysign(pow(abs(c), inv) * rx, c), y: copysign(pow(abs(s), inv) * ry, s))
+            if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct MoMoEyeSpec: Equatable, Sendable {
+    var width: Double, height: Double, bend: Double, tilt: Double, offsetX: Double, offsetY: Double
+
+    static func lerp(_ a: Self, _ b: Self, t: Double) -> Self {
+        let k = min(1, max(0, t))
+        return Self(
+            width: a.width + (b.width - a.width) * k, height: a.height + (b.height - a.height) * k,
+            bend: a.bend + (b.bend - a.bend) * k, tilt: a.tilt + (b.tilt - a.tilt) * k,
+            offsetX: a.offsetX + (b.offsetX - a.offsetX) * k, offsetY: a.offsetY + (b.offsetY - a.offsetY) * k
+        )
+    }
+}
+
+private struct MoMoExpression: Sendable {
+    var left: MoMoEyeSpec, right: MoMoEyeSpec, headTilt: Double
+
+    static let idle = Self(left: .init(width: 17, height: 29, bend: 0, tilt: 0, offsetX: 0, offsetY: 0),
+                           right: .init(width: 17, height: 29, bend: 0, tilt: 0, offsetX: 0, offsetY: 0), headTilt: 0)
+    static let listening = Self(left: .init(width: 18.5, height: 31, bend: -1, tilt: -2.5, offsetX: 0, offsetY: -1),
+                                right: .init(width: 18.5, height: 31, bend: -1, tilt: 2.5, offsetX: 0, offsetY: -1), headTilt: -1.8)
+    static let voice = Self(left: .init(width: 20.5, height: 34, bend: -1.5, tilt: -4, offsetX: 1.5, offsetY: -2.5),
+                            right: .init(width: 19.5, height: 32, bend: -1.5, tilt: 3.5, offsetX: 1.5, offsetY: -2), headTilt: -3.2)
+    static let muted = Self(left: .init(width: 22, height: 5.2, bend: 5.5, tilt: 4, offsetX: 0, offsetY: 3),
+                            right: .init(width: 22, height: 5.2, bend: 5.5, tilt: -4, offsetX: 0, offsetY: 3), headTilt: -1)
+    static let syncing = Self(left: .init(width: 19, height: 28, bend: -1, tilt: -2, offsetX: 0, offsetY: -2),
+                              right: .init(width: 19, height: 28, bend: -1, tilt: 2, offsetX: 0, offsetY: -2), headTilt: 1.6)
+    static let settled = Self(left: .init(width: 29, height: 6.8, bend: -10, tilt: -4, offsetX: 0, offsetY: 0),
+                              right: .init(width: 29, height: 6.8, bend: -10, tilt: 4, offsetX: 0, offsetY: 0), headTilt: 2.5)
+    static let wink = Self(left: .init(width: 28, height: 6.4, bend: -8.5, tilt: -7, offsetX: 0, offsetY: 0),
+                           right: .init(width: 20.5, height: 34, bend: 0, tilt: 5, offsetX: 1, offsetY: -2), headTilt: 4)
+    static let interrupted = Self(left: .init(width: 21, height: 28, bend: 1, tilt: 13, offsetX: -2, offsetY: 2),
+                                  right: .init(width: 20, height: 15, bend: 1, tilt: -13, offsetX: 2, offsetY: -2), headTilt: 4.8)
+    static let aod = Self(left: .init(width: 24, height: 4.5, bend: 7.5, tilt: 0, offsetX: 0, offsetY: 2),
+                          right: .init(width: 24, height: 4.5, bend: 7.5, tilt: 0, offsetX: 0, offsetY: 2), headTilt: 0)
+
+    static func forMode(_ mode: MoMoPeekMode) -> Self {
         switch mode {
         case .idle: .idle
         case .listening: .listening
-        case .voice: .voice
         case .muted: .muted
         case .syncing: .syncing
         case .interrupted: .interrupted
         case .aod: .aod
         }
+    }
+
+    static func lerp(_ a: Self, _ b: Self, t: Double) -> Self {
+        let k = min(1, max(0, t))
+        return Self(left: .lerp(a.left, b.left, t: k), right: .lerp(a.right, b.right, t: k),
+                    headTilt: a.headTilt + (b.headTilt - a.headTilt) * k)
     }
 }

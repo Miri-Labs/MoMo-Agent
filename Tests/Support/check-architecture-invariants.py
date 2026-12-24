@@ -6580,6 +6580,13 @@ def main() -> int:
     ):
         FAILURES.append(f"Today Todo provenance & learning loop: {violation}")
 
+    # 65. Watch CaptureView observation isolation: never read 10 Hz captureMeter.history directly in CaptureView
+    watch_capture_view = read("Apps/WatchApp/Features/Capture/CaptureView.swift")
+    if "captureMeter.history" in watch_capture_view:
+        FAILURES.append(
+            "Watch CaptureView observation isolation: CaptureView.swift must not read captureMeter.history directly (use coalesced isVoiceActive/hasSignal)"
+        )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

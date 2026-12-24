@@ -1245,12 +1245,19 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let persistedIntent = try await fixture.store.intent(sessionID: sessionID)
         XCTAssertEqual(persistedIntent, .paused)
 
-        // Late system interruption/reset events must never undo an explicit user pause.
+        // Late system interruption/reset events and foregrounding must never undo an explicit user pause.
         let pausedState = runtime.captureState
         await runtime.handleAudioEvent(.interruptionEnded(shouldResume: true))
         await runtime.handleAudioEvent(.mediaServicesReset)
+        await runtime.foreground()
         XCTAssertEqual(runtime.captureState, pausedState)
         XCTAssertNil(runtime.epochID)
+
+        // Pausing an already-paused session must be rejected without mutating state.
+        do {
+            try await runtime.pause()
+            XCTFail("Expected pause() while already paused to throw noActiveSession.")
+        } catch WatchRuntimeError.noActiveSession {}
 
         // Resuming starts a new epoch in the same session and preserves all audio.
         try await runtime.resume()
@@ -1262,6 +1269,15 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertEqual(runtime.captureState.activity, .recording)
 
         try await runtime.stop()
+        // Pausing after stop() must fail and must never resurrect a stopped session.
+        do {
+            try await runtime.pause()
+            XCTFail("Expected pause() after stop() to throw noActiveSession.")
+        } catch WatchRuntimeError.noActiveSession {}
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
+        let stoppedIntent = try await fixture.store.intent(sessionID: sessionID)
+        XCTAssertEqual(stoppedIntent, .stopped)
+
         let chunks = try await fixture.store.pendingChunks()
         XCTAssertTrue(chunks.contains { $0.envelope.manifest.epochID == firstEpoch })
         XCTAssertTrue(chunks.contains { $0.envelope.manifest.epochID == secondEpoch })
