@@ -764,6 +764,88 @@ struct TimelineTests {
         #expect(keptIDs == Set(expectedKept))
     }
 
+    @Test func internalPendingHolesMergeIntoContainingContentWindowAndTagSilentPending() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let rate: Double = 16_000
+        let audio60 = makeWAV(frames: 60 * 16_000)
+
+        // Transcribed conversation spanning 14:50 -> 15:27 (37 minutes) in chunks <= 5m apart
+        // with two unreceived/pending backfill holes strictly INSIDE it (15:06 and 15:11).
+        let mainSession = UUID()
+        let offsetsMinutes = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36]
+        var mainSpans: [MacRemoteTranscriptSpanInput] = []
+        for (idx, mins) in offsetsMinutes.enumerated() {
+            let startAt = anchor.addingTimeInterval(Double(mins * 60))
+            let m = try ChunkManifest(
+                sessionID: mainSession, epochID: UUID(), sourceDeviceID: fixture.deviceID,
+                sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 60 * 16_000),
+                timebaseHz: rate, wallClockAnchor: startAt, timezoneOffset: 28_800,
+                codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 60 * 16_000,
+                byteCount: Int64(audio60.count), audioSHA256: ContentHash.sha256(audio60), sourceKind: .fixture
+            )
+            _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: m), to: store, audio: audio60))
+            _ = try await store.markMacAudioChunksStatus([m.chunkID: "done"])
+            mainSpans.append(MacRemoteTranscriptSpanInput(
+                id: UUID(),
+                text: "第 \(idx + 1) 段已转出对话正文。",
+                recordedAt: startAt.addingTimeInterval(5),
+                endAt: startAt.addingTimeInterval(45),
+                timezoneOffset: 28_800
+            ))
+        }
+        try await store.cacheMacRemoteTranscript(sessionID: mainSession, spans: mainSpans, macGeneration: 1, macVersion: 1)
+
+        // Two pending holes from separate epochs falling strictly inside [14:50, 15:27]: +16m30s (15:06) and +21m30s (15:11).
+        for holeOffsetSec in [16.0 * 60 + 30, 21.0 * 60 + 30] {
+            let holeManifest = try ChunkManifest(
+                sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,
+                sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 60 * 16_000),
+                timebaseHz: rate, wallClockAnchor: anchor.addingTimeInterval(holeOffsetSec), timezoneOffset: 28_800,
+                codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 60 * 16_000,
+                byteCount: Int64(audio60.count), audioSHA256: ContentHash.sha256(audio60), sourceKind: .fixture,
+                audioActivity: ChunkAudioActivity(peakFrameDbfs: -80, activeMs: 0, likelySilent: true)
+            )
+            _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: holeManifest), to: store, audio: audio60))
+        }
+
+        // One standalone likely-silent pending chunk 20m AFTER the conversation (+57m).
+        let silentTail = try ChunkManifest(
+            sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 60 * 16_000),
+            timebaseHz: rate, wallClockAnchor: anchor.addingTimeInterval(57 * 60), timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 60 * 16_000,
+            byteCount: Int64(audio60.count), audioSHA256: ContentHash.sha256(audio60), sourceKind: .fixture,
+            audioActivity: ChunkAudioActivity(peakFrameDbfs: -80, activeMs: 0, likelySilent: true)
+        )
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: silentTail), to: store, audio: audio60))
+
+        // One standalone speech pending chunk 30m AFTER (+67m).
+        let speechTail = try ChunkManifest(
+            sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 60 * 16_000),
+            timebaseHz: rate, wallClockAnchor: anchor.addingTimeInterval(67 * 60), timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 60 * 16_000,
+            byteCount: Int64(audio60.count), audioSHA256: ContentHash.sha256(audio60), sourceKind: .fixture,
+            audioActivity: ChunkAudioActivity(peakFrameDbfs: -18, activeMs: 4_000, likelySilent: false)
+        )
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: speechTail), to: store, audio: audio60))
+
+        let day = TimelineDay(anchor.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
+        let windows = try await store.timelineDay(day)
+        // Must have exactly 3 windows: main conversation (absorbing both internal holes), silentTail, and speechTail.
+        #expect(windows.count == 3)
+        let mainWin = try #require(windows.first { $0.paragraphs.count == offsetsMinutes.count })
+        #expect(mainWin.id.start == anchor.addingTimeInterval(5))
+        #expect(mainWin.isLikelySilentPending == nil)
+
+        let silentWin = try #require(windows.first { $0.id.start == anchor.addingTimeInterval(57 * 60) })
+        #expect(silentWin.isLikelySilentPending == true)
+
+        let speechWin = try #require(windows.first { $0.id.start == anchor.addingTimeInterval(67 * 60) })
+        #expect(speechWin.isLikelySilentPending == nil)
+    }
+
     @discardableResult
     private func add(_ fixture: Fixture, store: ArchiveStore, at date: Date, text: String, finish: Bool = true) async throws -> ChunkManifest {
         let manifest = try ChunkManifest(sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,

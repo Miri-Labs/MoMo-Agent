@@ -513,7 +513,7 @@ final class TimelineDateNavigationTests: XCTestCase {
 
         let pager = try await waitForSingleAlignedPane(stage: "initial-26-day-entry")
         XCTAssertEqual(model.timeline.selectedDay, today)
-        try await assertProgressText(in: window, contains: "1分钟等待转录", excludes: ["%"], name: "pager-initial-today")
+        try await assertProgressText(in: window, contains: "原音暂未完成转录", excludes: ["%"], name: "pager-initial-today")
 
         // Simulate a swipe interrupted mid-page (45% yesterday / 55% today, matching the 181pt split).
         let todayAlignedX = pager.contentOffset.x
@@ -580,13 +580,14 @@ final class TimelineDateNavigationTests: XCTestCase {
         window.overrideUserInterfaceStyle = .light
         window.makeKeyAndVisible()
         if dayOffset == 0 {
-            try await assertProgressText(in: window, contains: "1分钟等待转录", excludes: ["%"],
-                name: "today-processing-remaining")
+            // Readable text with an absorbed pending hole stays quiet (L0): no top progress bar, keeps duration.
+            try await assertProgressText(in: window, contains: "独立测试录音", excludes: ["等待转录", "%", "补传"],
+                name: "today-processing-silent-absorbed")
             try await receive(archive, root: root, at: at.addingTimeInterval(240), offset: offset, frames: 960_000)
             await model.refresh()
             await model.timeline.load(day)
-            try await assertProgressText(in: window, contains: "2分钟等待转录", excludes: ["%"],
-                name: "today-processing-new-arrival")
+            try await assertProgressText(in: window, contains: "独立测试录音", excludes: ["等待转录", "%", "补传"],
+                name: "today-processing-new-arrival-silent")
             while let job = try await archive.claimAnalysisJob(configurationHash: fingerprint) {
                 _ = try await archive.commitTranscript(ticket: job, spans: [TranscriptSpan(chunkID: job.chunkID,
                     frames: job.manifest.frames, text: "新的录音已经整理完成。")])
@@ -597,8 +598,9 @@ final class TimelineDateNavigationTests: XCTestCase {
             try await assertProgressText(in: window, contains: "今天", excludes: ["等待转录", "%", "后台整理"],
                 name: "today-processing-complete")
         } else {
-            try await assertProgressText(in: window, contains: "50%", excludes: ["1分钟等待转录", "2分钟等待转录"],
-                name: "yesterday-processing-progress")
+            // Yesterday's backfill stays completely silent (L0): no percentage bar or backfill banners.
+            try await assertProgressText(in: window, contains: "独立测试录音", excludes: ["50%", "等待转录", "补传"],
+                name: "yesterday-processing-silent")
         }
     }
 
@@ -675,11 +677,17 @@ final class TimelineDateNavigationTests: XCTestCase {
             start: start, span: 30 * 60, state: .failed,
             paragraphs: [makeParagraph(at: start, text: "已转出的一段可读文本")]
         )
+        let readableWithPendingHole = makeWindow(
+            start: start, span: 37 * 60, state: .waitingForTranscription,
+            paragraphs: [makeParagraph(at: start, text: "已转出的对话正文")],
+            speech: 10 * 60
+        )
         let cases: [(TimelineWindow, Bool, String?)] = [
             (makeWindow(start: start, span: 30 * 60, speech: 7 * 60), false, "7m"),
             (makeWindow(start: start, span: 31, speech: 31), false, "31s"),
             (makeWindow(start: start, span: 30 * 60), false, nil),
             (partialLong, false, String(localized: "部分未完成")),
+            (readableWithPendingHole, false, "10m"),
             (makeWindow(start: start, span: 30 * 60, state: .waitingForTranscription, sources: [shortSource]), true, "2m"),
             (makeWindow(start: start, span: 128 * 60, state: .waitingForTranscription), true, "2h08m"),
             (makeWindow(start: start, span: 0, state: .waitingForTranscription), true, nil),
@@ -690,6 +698,121 @@ final class TimelineDateNavigationTests: XCTestCase {
             XCTAssertEqual(label, expected)
             XCTAssertFalse(label?.contains("至") == true)
         }
+    }
+
+    func testTimelineV2SpanAndL0L2PendingStates() throws {
+        // 14:50 +08:00
+        let t1450 = Date(timeIntervalSince1970: 1_798_095_000)
+        let t1527 = t1450.addingTimeInterval(37 * 60)
+        let t1529 = t1450.addingTimeInterval(39 * 60)
+
+        // 1. V2 span end clock uses latest readable utterance end time (15:27), ignoring un-transcribed tail padding,
+        //    and stays nil for short (<5m) recordings.
+        let longParagraphs = (0..<7).map { idx in
+            let pStart = t1450.addingTimeInterval(Double(idx * 6 * 60))
+            let src = TimelineAudioSource(
+                sessionID: UUID(), generation: 1, epochID: UUID(),
+                frames: try! FrameRange(start: 0, count: 60 * 16_000),
+                timebaseHz: 16_000, wallClockAnchor: pStart
+            )
+            return TimelineParagraph(
+                source: SourceReference(sessionID: src.sessionID, spanID: UUID(), transcriptVersion: 1, generation: 1),
+                text: "这是第 \(idx + 1) 段已转出正文内容。",
+                recordedAt: pStart, audioAvailable: true, speaker: "我", attribution: nil, audioSource: src
+            )
+        }
+        let w1450 = TimelineWindow(
+            id: TimelineWindowID(start: t1450, timezoneOffset: 28_800),
+            end: t1450.addingTimeInterval(40 * 60),
+            sources: [],
+            paragraphs: longParagraphs,
+            state: .waitingForTranscription,
+            isFinal: false,
+            isMarked: false,
+            unavailableAudio: false,
+            revision: UUID().uuidString,
+            configurationFingerprint: nil,
+            speechIntervals: [DateInterval(start: t1450, duration: 10 * 60)]
+        )
+        XCTAssertEqual(TimelinePresentation.spanEndClock(for: w1450), TimelineDate.time(t1527, offset: 28_800))
+
+        // Preview must NOT include "最新 · " prefix even for long active unsummarized windows.
+        let previewText = TimelinePresentation.preview(w1450, summary: nil)
+        XCTAssertFalse(previewText.contains("最新"))
+        XCTAssertTrue(previewText.contains("第 7 段"))
+
+        // Short recording (<5m) keeps single timestamp (nil end clock).
+        let shortWindow = makeWindow(
+            start: t1450.addingTimeInterval(-35 * 60),
+            span: 18,
+            paragraphs: [makeParagraph(at: t1450.addingTimeInterval(-35 * 60), text: "短录音测试")],
+            speech: 18
+        )
+        XCTAssertNil(TimelinePresentation.spanEndClock(for: shortWindow))
+
+        // 2. Bug 2 + L0: historical pending hole (15:06-15:08) ending <= latestTranscribedEnd (15:27)
+        //    and likely-silent pending slices are silently omitted with zero top alert banner.
+        let hole1506 = makeWindow(start: t1450.addingTimeInterval(16 * 60), span: 2 * 60, state: .waitingForTranscription)
+        var silentTail = makeWindow(start: t1529.addingTimeInterval(-30), span: 20, state: .waitingForTranscription)
+        silentTail.isLikelySilentPending = true
+
+        let normalEntries = TimelinePresentation.spineEntries(
+            windows: [shortWindow, w1450, hole1506, silentTail],
+            dayContext: nil,
+            isMacDisconnected: false,
+            now: t1529
+        )
+        XCTAssertEqual(normalEntries.count, 2, "Historical pending hole & likely-silent slice must be L0 silent.")
+        XCTAssertNil(TimelinePresentation.alertBanner(windows: [shortWindow, w1450, hole1506, silentTail], isMacDisconnected: false, now: t1529))
+
+        // 3. L1: freshly spoken live tail (<=2m old, online) renders as calm live row, zero top banner.
+        let liveTail1528 = makeWindow(start: t1529.addingTimeInterval(-45), span: 28, state: .waitingForTranscription)
+        let liveEntries = TimelinePresentation.spineEntries(
+            windows: [w1450, hole1506, liveTail1528],
+            dayContext: nil,
+            isMacDisconnected: false,
+            now: t1529
+        )
+        XCTAssertEqual(liveEntries.count, 2)
+        if case .window(let tailWin) = liveEntries[1] {
+            XCTAssertEqual(tailWin.id, liveTail1528.id)
+            XCTAssertEqual(TimelinePresentation.liveTailStatusLabel(for: tailWin, now: t1529), String(localized: "刚说完 · 整理中"))
+        } else {
+            XCTFail("Expected live tail to stay a calm L1 window entry")
+        }
+        XCTAssertNil(TimelinePresentation.alertBanner(windows: [w1450, liveTail1528], isMacDisconnected: false, now: t1529))
+
+        // 4. L2 (Mac disconnected): 3 pending segments collapse into 1 alert row with V2 span + top warm-orange banner.
+        let disc1 = makeWindow(start: t1529, span: 7 * 60, state: .waitingForTranscription)
+        let disc2 = makeWindow(start: t1529.addingTimeInterval(8 * 60), span: 6 * 60, state: .waitingForTranscription)
+        let disc3 = makeWindow(start: t1529.addingTimeInterval(15 * 60), span: 5 * 60, state: .waitingForTranscription)
+        let t1550 = t1529.addingTimeInterval(21 * 60)
+        let discEntries = TimelinePresentation.spineEntries(
+            windows: [w1450, hole1506, disc1, disc2, disc3],
+            dayContext: nil,
+            isMacDisconnected: true,
+            now: t1550
+        )
+        XCTAssertEqual(discEntries.count, 2, "3 disconnected pending segments must aggregate into 1 L2 alert row")
+        if case .alertPendingGroup(_, let primary, let startClock, let endClock, let label, let dur, _) = discEntries[1] {
+            XCTAssertEqual(primary.id, disc1.id)
+            XCTAssertEqual(startClock, TimelineDate.time(disc1.id.start, offset: 28_800))
+            XCTAssertEqual(endClock, TimelineDate.time(disc3.end, offset: 28_800))
+            XCTAssertTrue(label.contains("暂存手机"))
+            XCTAssertEqual(dur, "18m")
+        } else {
+            XCTFail("Expected aggregated alertPendingGroup row when Mac is disconnected")
+        }
+        let banner = TimelinePresentation.alertBanner(windows: [w1450, hole1506, disc1, disc2, disc3], isMacDisconnected: true, now: t1550)
+        XCTAssertEqual(banner?.isDisconnected, true)
+        XCTAssertTrue(banner?.title.contains("18m") == true)
+
+        // 5. L2 (Online stall > 5m): escalates to alertPendingGroup + non-disconnect alert banner.
+        let stalledOnline = makeWindow(start: t1529, span: 60, state: .waitingForTranscription)
+        let tStallNow = t1529.addingTimeInterval(7 * 60)
+        let stallBanner = TimelinePresentation.alertBanner(windows: [w1450, stalledOnline], isMacDisconnected: false, now: tStallNow)
+        XCTAssertEqual(stallBanner?.isDisconnected, false)
+        XCTAssertNotNil(stallBanner)
     }
 
     func testPendingTranscriptionRowAlignsStatusOnLeadingColumnAndTrailingMetaOnRightEdge() async throws {
@@ -716,7 +839,7 @@ final class TimelineDateNavigationTests: XCTestCase {
             span: 20 * 60, // 21:52 +08:00 (>= 15m span)
             paragraphs: [
                 makeParagraph(at: completedStart, text: "录音夹杂了家庭起居对话、电影的剧情伏笔与镜头解说，以及试穿穿搭讨论。", speaker: "说话人 1"),
-                makeParagraph(at: completedStart.addingTimeInterval(60), text: "顺便聊了几个镜头调度细节。", speaker: "说话人 2"),
+                makeParagraph(at: completedStart.addingTimeInterval(20 * 60), text: "顺便聊了几个镜头调度细节。", speaker: "说话人 2"),
             ],
             speech: 6 * 60
         )
@@ -744,7 +867,8 @@ final class TimelineDateNavigationTests: XCTestCase {
             summary: nil,
             status: TimelinePresentation.status(shortPending),
             connected: true,
-            continuesFromPrevious: true
+            continuesFromPrevious: true,
+            now: shortPending.end.addingTimeInterval(30)
         ))
         let fitted = singleRowHost.sizeThatFits(in: CGSize(width: 345, height: CGFloat.greatestFiniteMagnitude))
         XCTAssertGreaterThanOrEqual(fitted.height, 44, "Status-only pending row must keep a 44pt tap target.")
@@ -752,32 +876,32 @@ final class TimelineDateNavigationTests: XCTestCase {
 
         let timelineStack = ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                TimelineBackfillSpineRow(
-                    timeLabel: "09:51",
-                    count: 9,
-                    durationLabel: "1h04m",
-                    isExpanded: false,
-                    connected: true,
-                    continuesFromPrevious: false
-                ) {}
                 TimelineRow(
                     window: completedLong,
                     summary: completedSummary,
                     status: TimelinePresentation.status(completedLong),
                     connected: true,
-                    continuesFromPrevious: true
+                    continuesFromPrevious: false
                 )
                 TimelineRow(
                     window: shortPending,
                     summary: nil,
                     status: TimelinePresentation.status(shortPending),
                     connected: true,
-                    continuesFromPrevious: true
+                    continuesFromPrevious: true,
+                    now: shortPending.end.addingTimeInterval(30)
                 )
-                TimelineRow(
-                    window: longPending,
-                    summary: nil,
-                    status: TimelinePresentation.status(longPending),
+                TimelineTranscriptSpineRow(
+                    timeLabel: "21:52",
+                    endTimeLabel: "00:00",
+                    title: nil,
+                    lead: "",
+                    statusLabel: String(localized: "已暂存手机 · 等 Mac 连接后转录"),
+                    statusTone: .alert,
+                    trailingLabel: "2h08m",
+                    isStatusTrailing: false,
+                    speakersText: nil,
+                    markCount: 0,
                     connected: true,
                     continuesFromPrevious: true
                 )
@@ -839,21 +963,25 @@ final class TimelineDateNavigationTests: XCTestCase {
                         ($0.topCandidates(1).first?.string ?? "").replacingOccurrences(of: " ", with: "").contains(needle)
                     }
                 }
-                let pendingObs = find("等待转录")
+                let liveObs = try XCTUnwrap(find("刚说完").first)
+                let alertObs = try XCTUnwrap(find("已暂存手机").first)
                 let titleObs = try XCTUnwrap(find("居家试衣闲聊").first)
                 let completedDurObs = try XCTUnwrap(find("6m").first)
                 let shortDurObs = try XCTUnwrap(find("2m").first)
                 let longDurObs = try XCTUnwrap(find("2h08m").first)
                 let fallbackTrailingObs = try XCTUnwrap(find("42s").first)
+                let startClockObs = try XCTUnwrap(find("21:32").first)
+                let endClockObs = try XCTUnwrap(find("21:52").first)
 
                 XCTAssertTrue(find("至").isEmpty,
                               "Timeline rows must not render '至 HH:mm' end-time spans.")
+                XCTAssertEqual(startClockObs.boundingBox.midX, endClockObs.boundingBox.midX, accuracy: 0.02,
+                               "V2 micro-tick start and end clocks must share the same vertical center axis.")
                 XCTAssertGreaterThan(completedDurObs.boundingBox.minX, 0.70,
                                      "Completed long row duration must stay pinned to the trailing edge.")
                 XCTAssertEqual(titleObs.boundingBox.midY, completedDurObs.boundingBox.midY, accuracy: 0.025,
                                "Completed long row title and duration must align on the first baseline.")
-                XCTAssertEqual(pendingObs.count, 2, "Both pending rows must render their status label.")
-                for obs in pendingObs {
+                for obs in [liveObs, alertObs] {
                     let text = (obs.topCandidates(1).first?.string ?? "").replacingOccurrences(of: " ", with: "")
                     XCTAssertFalse(text.contains("2h08m"),
                                    "Trailing duration must be separated on the right edge instead of concatenated with status.")
@@ -864,19 +992,13 @@ final class TimelineDateNavigationTests: XCTestCase {
                 }
                 XCTAssertGreaterThan(shortDurObs.boundingBox.minX, 0.70,
                                      "Short pending duration must stay pinned to the trailing edge.")
-                let matchingShort = try XCTUnwrap(pendingObs.min {
-                    abs($0.boundingBox.midY - shortDurObs.boundingBox.midY) < abs($1.boundingBox.midY - shortDurObs.boundingBox.midY)
-                })
-                XCTAssertEqual(matchingShort.boundingBox.midY, shortDurObs.boundingBox.midY, accuracy: 0.025,
-                               "Short pending status and duration must sit on the same horizontal baseline.")
+                XCTAssertEqual(liveObs.boundingBox.midY, shortDurObs.boundingBox.midY, accuracy: 0.025,
+                               "Short live pending status and duration must sit on the same horizontal baseline.")
 
                 XCTAssertGreaterThan(longDurObs.boundingBox.minX, 0.65,
-                                     "Long pending duration label must stay pinned to the trailing edge.")
-                let matchingLong = try XCTUnwrap(pendingObs.min {
-                    abs($0.boundingBox.midY - longDurObs.boundingBox.midY) < abs($1.boundingBox.midY - longDurObs.boundingBox.midY)
-                })
-                XCTAssertEqual(matchingLong.boundingBox.midY, longDurObs.boundingBox.midY, accuracy: 0.025,
-                               "Pending status and trailing duration must sit on the same horizontal baseline.")
+                                     "Long alert pending duration label must stay pinned to the trailing edge.")
+                XCTAssertEqual(alertObs.boundingBox.midY, longDurObs.boundingBox.midY, accuracy: 0.025,
+                               "Alert pending status and trailing duration must sit on the same horizontal baseline.")
                 XCTAssertGreaterThan(fallbackTrailingObs.boundingBox.minX, 0.65,
                                      "Fallback empty-body trailing metadata must stay pinned to the right edge.")
             }

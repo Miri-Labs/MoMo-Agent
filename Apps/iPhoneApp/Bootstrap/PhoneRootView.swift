@@ -245,6 +245,21 @@ private struct PhoneTranscriptsTabHost: View {
     let discuss: (SourceReference) -> Void
     let discussSources: ([SourceReference], TimelineWindow) -> Void
 
+    private var isMacDisconnected: Bool {
+        guard runtime.remoteAgent.store != nil else { return false }
+        let conn = runtime.remoteAgent.connectionManager
+        if conn.isSilentRecovering { return false }
+        switch conn.state {
+        case .unavailable, .waitingForNetwork, .authenticationRequired, .retrying:
+            return true
+        case .idle, .checking, .ready:
+            if let probe = runtime.remoteAgent.speechStatus, case .failed = probe.state {
+                return true
+            }
+            return false
+        }
+    }
+
     var body: some View {
         LibraryView(
             model: runtime.library,
@@ -255,6 +270,7 @@ private struct PhoneTranscriptsTabHost: View {
             refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },
             onAppearRefresh: { await runtime.refreshLibraryOnAppear() },
             canDiscuss: runtime.remoteAgent.store != nil,
+            isMacDisconnected: isMacDisconnected,
             discuss: discuss,
             illustrations: runtime.lifeIllustrations,
             dayContext: runtime.dayContext,

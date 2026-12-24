@@ -116,27 +116,70 @@ struct TimelineEditorialMastheadView: View {
     }
 }
 
+/// Visual tone for status-only timeline rows:
+/// - `.live`: L1 calm neutral-gray breathing dot for freshly spoken live tail segments.
+/// - `.alert`: L2 warm-orange dot reserved strictly for real disconnects, stalls (>5m), or failures.
+enum TimelineStatusTone: Equatable {
+    case live
+    case alert
+}
+
 /// Vertical 1px timeline rail broken cleanly around the left-column time label.
 /// Never draws a stub above the first row (`continuesFromPrevious == false`).
+/// When `endTimeLabel` is provided (V2 vertical micro-tick stack), start & end clocks
+/// stay centered on the same colon axis separated by a 1pt × 6pt vertical micro-tick.
 struct TimelineSpineRail: View {
     let timeLabel: String
+    var endTimeLabel: String? = nil
     let continuesFromPrevious: Bool
     let connected: Bool
     var canvasColor: Color = MoMoPalette.canvas
     var topMaskOffset: CGFloat = 1
 
+    private var resolvedEndLabel: String? {
+        guard let endTimeLabel, !endTimeLabel.isEmpty, endTimeLabel != timeLabel else { return nil }
+        return endTimeLabel
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            Text(timeLabel)
-                .font(.system(size: 13, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(MoMoPalette.muted)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .padding(.vertical, 3)
-                .frame(width: TimelineSpineLayout.railWidth)
-                .background(canvasColor)
-                .padding(.top, topMaskOffset)
+            Group {
+                if let endLabel = resolvedEndLabel {
+                    VStack(spacing: 2.5) {
+                        Text(timeLabel)
+                            .font(.system(size: 12.8, weight: .medium))
+                            .monospacedDigit()
+                            .tracking(-0.1)
+                            .foregroundStyle(MoMoPalette.ink.opacity(0.72))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Capsule()
+                            .fill(MoMoPalette.ink.opacity(0.24))
+                            .frame(width: 1, height: 6)
+                            .accessibilityHidden(true)
+                        Text(endLabel)
+                            .font(.system(size: 11, weight: .regular))
+                            .monospacedDigit()
+                            .tracking(-0.1)
+                            .foregroundStyle(MoMoPalette.muted.opacity(0.62))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(timeLabel) 至 \(endLabel)")
+                } else {
+                    Text(timeLabel)
+                        .font(.system(size: 13, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(MoMoPalette.muted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .padding(.vertical, 3)
+            .frame(width: TimelineSpineLayout.railWidth)
+            .background(canvasColor)
+            .padding(.top, topMaskOffset)
             Spacer(minLength: 0)
         }
         .frame(width: TimelineSpineLayout.railWidth, alignment: .top)
@@ -160,9 +203,11 @@ struct TimelineSpineRail: View {
 /// Cardless editorial transcript row on the vertical timeline spine (zero recording/waveform icons).
 struct TimelineTranscriptSpineRow: View {
     let timeLabel: String
+    var endTimeLabel: String? = nil
     let title: String?
     let lead: String
     var statusLabel: String? = nil
+    var statusTone: TimelineStatusTone = .alert
     let trailingLabel: String?
     let isStatusTrailing: Bool
     let speakersText: String?
@@ -173,6 +218,8 @@ struct TimelineTranscriptSpineRow: View {
     var bottomSpacing: CGFloat = 22
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var livePulse = false
 
     private var hasCaption: Bool {
         (speakersText.map { !$0.isEmpty } ?? false) || markCount > 0
@@ -188,6 +235,7 @@ struct TimelineTranscriptSpineRow: View {
         HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
             TimelineSpineRail(
                 timeLabel: timeLabel,
+                endTimeLabel: endTimeLabel,
                 continuesFromPrevious: continuesFromPrevious,
                 connected: connected,
                 canvasColor: canvasColor
@@ -199,28 +247,46 @@ struct TimelineTranscriptSpineRow: View {
                 standardContent
             }
         }
-        .frame(maxWidth: .infinity, minHeight: isStatusOnlyRow ? 44 : 54, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: isStatusOnlyRow ? (endTimeLabel != nil ? 52 : 44) : 54, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .contentShape(Rectangle())
     }
 
     private func statusOnlyContent(_ statusText: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let isLive = statusTone == .live
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 8) {
                 ZStack {
                     Circle()
-                        .fill(TimelineAccentColors.orange.opacity(0.18))
+                        .fill(isLive ? MoMoPalette.ink.opacity(0.14) : TimelineAccentColors.orange.opacity(0.20))
                         .frame(width: 12, height: 12)
+                        .scaleEffect(isLive && !reduceMotion && livePulse ? 1.45 : 0.96)
+                        .opacity(isLive && !reduceMotion && livePulse ? 0.16 : 0.65)
                     Circle()
-                        .fill(TimelineAccentColors.orange.opacity(0.9))
+                        .fill(isLive ? MoMoPalette.ink.opacity(0.52) : TimelineAccentColors.orange.opacity(0.92))
                         .frame(width: 6, height: 6)
                 }
                 .frame(width: 20, height: 20)
                 .accessibilityHidden(true)
+                .onAppear {
+                    guard isLive, !reduceMotion else { return }
+                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+                        livePulse = true
+                    }
+                }
+                .onChange(of: statusTone) { _, tone in
+                    if tone == .live, !reduceMotion {
+                        withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+                            livePulse = true
+                        }
+                    } else {
+                        livePulse = false
+                    }
+                }
 
                 Text(statusText)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(MoMoPalette.muted)
+                    .font(.system(size: 13.5, weight: isLive ? .regular : .medium))
+                    .foregroundStyle(isLive ? MoMoPalette.muted : TimelineAccentColors.orange)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .minimumScaleFactor(0.85)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -455,66 +521,6 @@ struct TimelineEarlySpineRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("timeline.early.toggle")
-        .accessibilityValue(isExpanded ? String(localized: "已展开") : String(localized: "已折叠"))
-    }
-}
-
-/// Collapsible status row folding historical pure-backfill pending windows so live events stay clear.
-struct TimelineBackfillSpineRow: View {
-    let timeLabel: String
-    let count: Int
-    let durationLabel: String
-    let isExpanded: Bool
-    let connected: Bool
-    let continuesFromPrevious: Bool
-    var canvasColor: Color = MoMoPalette.canvas
-    let toggle: () -> Void
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
-                TimelineSpineRail(
-                    timeLabel: timeLabel,
-                    continuesFromPrevious: continuesFromPrevious,
-                    connected: connected,
-                    canvasColor: canvasColor
-                )
-
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(TimelineAccentColors.orange.opacity(0.85))
-                        .frame(width: 20, height: 20)
-                        .accessibilityHidden(true)
-
-                    Text(count == 1
-                         ? String(localized: "较早录音同步/转录中")
-                         : String(localized: "较早录音同步/转录中 · \(count) 段"))
-                        .font(.system(size: 13.5, weight: .regular))
-                        .foregroundStyle(MoMoPalette.muted)
-
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(MoMoPalette.muted.opacity(0.75))
-
-                    Spacer(minLength: 8)
-
-                    if !durationLabel.isEmpty {
-                        Text(durationLabel)
-                            .font(.system(size: 12.5, weight: .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(MoMoPalette.muted.opacity(0.75))
-                    }
-                }
-                .padding(.top, 3)
-                .padding(.bottom, 18)
-            }
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("timeline.backfill.toggle")
         .accessibilityValue(isExpanded ? String(localized: "已展开") : String(localized: "已折叠"))
     }
 }

@@ -605,8 +605,13 @@ struct TimelineDetailView: View {
     }
 
     private func updateEntries(_ window: TimelineWindow) {
-        entries = TimelineDetailEntry.ordered(window: window,
-            issues: TimelineIssuePresentation.rows(for: window))
+        let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
+        let issues = TimelineIssuePresentation.rows(for: window).filter { issue in
+            // L0 silent self-healing: never inject internal historical backfill gaps between
+            // already-transcribed paragraphs; keep real failures and unavailability notices.
+            !(hasReadable && issue.isPendingWaiting)
+        }
+        entries = TimelineDetailEntry.ordered(window: window, issues: issues)
     }
 
     private func rememberVisibleParagraph() {
