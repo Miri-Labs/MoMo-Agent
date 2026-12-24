@@ -382,6 +382,16 @@ public final class RemoteTaskStore {
     public var hasActiveNotificationCatchUp: Bool {
         notificationCatchUp != nil || catchingUpNotificationInbox != nil || loadingOlderMessagesForNotification
     }
+    /// True while foreground chat catch-up (initial snapshot/replay, stale-subscription
+    /// reconnect, active inbox catch-up read, or pending notification tap) is still in flight.
+    public var hasPendingForegroundChatSync: Bool {
+        !initialMessagesSynced
+            || hasPendingNotificationCatchUp
+            || catchingUpInbox != nil
+            || catchingUpNotificationInbox != nil
+            || (staleSubscriptionEpoch.map { subscriptionReadyEpoch <= $0 } ?? false)
+            || (subscription != nil && subscription?.isConnected != true)
+    }
     @ObservationIgnored private var snapshotRunHistory: Task<Void, Never>?
     @ObservationIgnored private var snapshotRunsBefore: Int?
     public private(set) var eventCursor: Int?
@@ -441,6 +451,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var journalWriteCount: Int { journalWriter.writeCount }
     @ObservationIgnored public var draftSidecarWriteCount: Int { draftWriter.writeCount }
     @ObservationIgnored public var outboxSidecarWriteCount: Int { outboxWriter.writeCount }
+    @ObservationIgnored public private(set) var outboxAsyncOffMainPersistCount = 0
     #endif
 
     private struct OutboxSidecar: Codable, Sendable {
@@ -3531,7 +3542,9 @@ public final class RemoteTaskStore {
             // This event can overtake another device's messages. Only contiguous
             // cursor reads advance messageCursor; stable IDs dedupe the later replay.
             do {
-                try update(id, persistImmediately: persistImmediately, dirtyMessageIDs: incoming.map(\.id)) {
+                let dirtyIDs = incoming.map(\.id)
+                let asyncOffMain = hasDirtyBinaryAttachments(extraTaskIDs: [id], extraMessageIDs: dirtyIDs)
+                try update(id, persistImmediately: persistImmediately, dirtyMessageIDs: dirtyIDs, asyncOffMain: asyncOffMain) {
                     if $0.firstCommittedTextAt == nil { $0.firstCommittedTextAt = now() }
                 }
             }
@@ -3541,7 +3554,8 @@ public final class RemoteTaskStore {
         reply.apply(event)
         if reply != task.reply {
             var replyStarted = false
-            try update(id, persistImmediately: persistImmediately) {
+            let asyncOffMain = hasDirtyBinaryAttachments(extraTaskIDs: [id])
+            try update(id, persistImmediately: persistImmediately, asyncOffMain: asyncOffMain) {
                 $0.reply = reply
                 if $0.firstTextReceivedAt == nil, event.event == "message.delta", event.delta?.isEmpty == false {
                     $0.firstTextReceivedAt = now()
@@ -4023,11 +4037,10 @@ public final class RemoteTaskStore {
             eventCursor = cursor
             if shouldPersist {
                 let dirtyTaskIDs = mutatedTaskID.map { [$0] } ?? []
-                let hasBinaryAttachments = draftAttachments.contains { $0.data != nil || $0.preview != nil }
-                    || tasks.contains { task in
-                        (dirtyTaskRevisions[task.id] != nil || dirtyTaskIDs.contains(task.id))
-                            && (task.attachments?.contains { $0.data != nil || $0.preview != nil } == true)
-                    }
+                let hasBinaryAttachments = hasDirtyBinaryAttachments(
+                    extraTaskIDs: dirtyTaskIDs,
+                    extraMessageIDs: mutatedMessageIDs
+                )
                 try persistOutbox(
                     tasks: tasks,
                     draft: draft,
@@ -4239,7 +4252,30 @@ public final class RemoteTaskStore {
         }
     }
 
-    private func update(_ id: UUID, persistImmediately: Bool = true, dirtyMessageIDs: [String] = [], change: (inout RemoteTask) -> Void) throws {
+    private func hasDirtyBinaryAttachments(
+        tasks: [RemoteTask]? = nil,
+        extraTaskIDs: [UUID] = [],
+        extraMessageIDs: [String] = []
+    ) -> Bool {
+        if draftAttachments.contains(where: { $0.data != nil || $0.preview != nil }) {
+            return true
+        }
+        let taskList = tasks ?? self.tasks
+        let extraTasks = Set(extraTaskIDs)
+        if taskList.contains(where: { task in
+            (dirtyTaskRevisions[task.id] != nil || extraTasks.contains(task.id))
+                && (task.attachments?.contains { $0.data != nil || $0.preview != nil } == true)
+        }) {
+            return true
+        }
+        let extraMessages = Set(extraMessageIDs)
+        return messages.contains { msg in
+            (dirtyMessageRevisions[msg.id] != nil || extraMessages.contains(msg.id))
+                && (msg.attachments?.contains { $0.data != nil || $0.preview != nil } == true)
+        }
+    }
+
+    private func update(_ id: UUID, persistImmediately: Bool = true, dirtyMessageIDs: [String] = [], asyncOffMain: Bool = false, change: (inout RemoteTask) -> Void) throws {
         var updated = tasks
         guard let index = updated.firstIndex(where: { $0.id == id }) else { throw StoreError.invalidJournal }
         change(&updated[index])
@@ -4249,7 +4285,7 @@ public final class RemoteTaskStore {
         if updated[index].run?.isTerminal == true, updated[index].finishedAt == nil { updated[index].finishedAt = now() }
         updated = stripConfirmedAttachmentPayloads(updated)
         if persistImmediately {
-            try persistOutbox(tasks: updated, draft: draft, dirtyTaskIDs: [id], dirtyMessageIDs: dirtyMessageIDs)
+            try persistOutbox(tasks: updated, draft: draft, dirtyTaskIDs: [id], dirtyMessageIDs: dirtyMessageIDs, asyncOffMain: asyncOffMain)
         }
         tasks = updated
     }
@@ -4399,6 +4435,9 @@ public final class RemoteTaskStore {
             sharedRuns: dirtySharedRunsOutboxRev > 0 ? sharedRuns : nil
         )
         if asyncOffMain {
+            #if DEBUG
+            outboxAsyncOffMainPersistCount += 1
+            #endif
             outboxWriter.stage(sidecar)
             draftWriter.clearIfNotNewer(than: nextDraftRev)
             draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false

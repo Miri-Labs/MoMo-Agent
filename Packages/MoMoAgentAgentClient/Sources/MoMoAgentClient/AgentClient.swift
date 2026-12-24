@@ -646,8 +646,13 @@ public struct AgentClient: Sendable {
                                     throw AgentClientError.http(status: response.statusCode, code: nil, message: nil, retryAfter: Self.retryDelay(response.value(forHTTPHeaderField: "Retry-After")))
                                 }
                                 guard response.mimeType == "text/event-stream" else { throw AgentClientError.invalidResponse }
+                                var bytesSinceTouch = 0
                                 for try await byte in bytes {
-                                    if byte == 10 { activity.touch() }
+                                    bytesSinceTouch += 1
+                                    if byte == 10 || bytesSinceTouch >= 4096 {
+                                        activity.touch()
+                                        bytesSinceTouch = 0
+                                    }
                                     try consume(byte)
                                 }
                             }

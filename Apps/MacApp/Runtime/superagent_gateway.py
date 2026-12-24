@@ -671,11 +671,11 @@ class SuperAgentGateway:
             asset_directory=self.attachment_assets,
         )
         try:
-            migrated = self.store.externalize_inline_text_attachments()
+            migrated = self.store.externalize_inline_attachments()
             if migrated:
-                log.info("Externalized inline text attachments in %d historical messages", migrated)
+                log.info("Externalized inline attachments in %d historical messages", migrated)
         except OSError as exc:
-            log.warning("Failed to externalize historical inline text attachments: %s", exc)
+            log.warning("Failed to externalize historical inline attachments: %s", exc)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
         default_push_url = None
         if self.manage_dsh:
@@ -8435,7 +8435,19 @@ class SuperAgentGateway:
         return event
 
     def _emit_run_stream(self, run_id: str, event: dict) -> None:
-        self.store.events.publish("run.event", {"run_event": event})
+        durable_event = event
+        if (
+            isinstance(event, dict)
+            and event.get("event") == "message.committed"
+            and isinstance(event.get("message"), dict)
+            and event["message"].get("attachments")
+        ):
+            # Canonical `message.created` (written before this `run.event`) owns attachment metadata/previews;
+            # omitting duplicate attachments from the durable `run.event` halves SSE replay traffic while
+            # per-run POST streams (`_run_streams`) still carry the full committed message.
+            stripped_msg = {k: v for k, v in event["message"].items() if k != "attachments"}
+            durable_event = {**event, "message": stripped_msg}
+        self.store.events.publish("run.event", {"run_event": durable_event})
         for queue in list(self._run_streams.get(run_id, ())):
             queue.put_nowait(event)
 

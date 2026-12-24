@@ -29,7 +29,6 @@ struct LibraryView: View {
     let discuss: (SourceReference) -> Void
     var illustrations: LifeIllustrationStore? = nil
     var dayContext: TimelineDayContextStore? = nil
-    var openSettings: (() -> Void)? = nil
     var discussSources: (([SourceReference], TimelineWindow) -> Void)? = nil
     var requestWatchStatus: ((Bool) -> Void)? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
@@ -131,13 +130,6 @@ struct LibraryView: View {
                 }
                 .accessibilityLabel("分享")
                 .accessibilityIdentifier("timeline.share")
-
-                if let openSettings {
-                    Menu { Button("设置", systemImage: "gearshape", action: openSettings) }
-                    label: { Image(systemName: "ellipsis") }
-                    .accessibilityLabel("转录更多操作")
-                    .accessibilityIdentifier("library.more")
-                }
             }
         }
         .sheet(item: $remoteSelection) { hit in

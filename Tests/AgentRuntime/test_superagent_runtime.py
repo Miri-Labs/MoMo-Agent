@@ -2306,10 +2306,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 plan = gateway.bridge.db.execute("EXPLAIN QUERY PLAN SELECT * FROM chat_runs WHERE status IN ('queued','started','waiting_for_input') ORDER BY seq DESC")
                 self.assertIn('USING INDEX chat_runs_active_seq', ' '.join(row[3] for row in plan))
 
-            archive = base64.b64encode(b'x' * (3 * 1024**2)).decode()
+            archive_bytes = b'x' * (3 * 1024**2)
+            archive = base64.b64encode(archive_bytes).decode()
             attachment = {'kind': 'file', 'id': 'archive', 'name': 'report.zip', 'data': archive}
             image = {'kind': 'image', 'id': 'image', 'name': 'chart.png', 'data': base64.b64encode(b'x' * 1024**2).decode()}
-            ids = [gateway.store.append_assistant(str(n), 'delivery', n, attachments=attachments)
+            large_body = 'd' * (4 * 1024**2)
+            ids = [gateway.store.append_assistant(str(n), large_body, n, attachments=attachments)
                    for n, attachments in enumerate(([attachment], [attachment, image]))]
             path = '/momo/v1/conversation'
             auth = {'Authorization': f'Bearer {gateway.api_key}'}
@@ -2333,7 +2335,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 message_page = initial['messages']
                 self.assertTrue(message_page['has_more'])
                 self.assertEqual([r['id'] for r in message_page['data']], ids[-1:])
-                self.assertEqual(message_page['data'][0]['attachments'][0]['data'], archive)
+                self.assertEqual(message_page['data'][0]['content'], large_body)
+                self.assertNotIn('data', message_page['data'][0]['attachments'][0])
+                self.assertEqual(
+                    message_page['data'][0]['attachments'][0]['asset_sha256'],
+                    hashlib.sha256(archive_bytes).hexdigest(),
+                )
                 # Explicit ?runs_before= continuation still pages older history without advancing the anchor.
                 continuation = 7001
                 recovered = set(initial_ids)
@@ -2358,7 +2365,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 older = await get(f"/messages?before={message_page['next_cursor']}")
                 self.assertEqual([r['id'] for r in older['data']], ['user-' + old_operation, ids[0]])
                 self.assertEqual(older['data'][0]['delivery_state'], 'not_applied')
-                self.assertEqual(older['data'][1]['attachments'][0]['data'], archive)
+                self.assertEqual(older['data'][1]['content'], large_body)
+                self.assertNotIn('data', older['data'][1]['attachments'][0])
+                self.assertEqual(
+                    older['data'][1]['attachments'][0]['asset_sha256'],
+                    hashlib.sha256(archive_bytes).hexdigest(),
+                )
                 self.assertFalse(older['has_more'])
                 self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&runs_before=2'))
                 self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&after_seq=1'))
@@ -4086,7 +4098,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('clip.mp4', delivery['content'])
                 self.assertNotIn('附件：[下载]', delivery['content'])
                 self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf', 'dream.png', 'poster.png'])
-                self.assertIn('data', delivery['attachments'][1])
+                dream_att = delivery['attachments'][1]
+                self.assertNotIn('data', dream_att)
+                dream_sha = dream_att['asset_sha256']
+                async with client.get(f"/momo/v1/conversation/attachments/{dream_sha}", headers=auth) as dream_resp:
+                    self.assertEqual(dream_resp.status, 200)
+                    self.assertEqual(await dream_resp.read(), dream_png)
                 poster_att = delivery['attachments'][2]
                 self.assertNotIn('data', poster_att)
                 poster_sha = poster_att['asset_sha256']
