@@ -203,7 +203,7 @@ extension ArchiveStore {
 
             let epochIDText = anchor.epochID.uuidString
             let chunkRows = try database.rows("""
-                SELECT c.id,c.start_frame,c.end_frame,c.retention,c.relative_path,j.state,j.error_code,(u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>'')
+                SELECT c.id,c.start_frame,c.end_frame,c.retention,c.relative_path,j.state,j.error_code,(u.upload_state='uploaded' AND COALESCE(u.remote_sha256,'')<>''),COALESCE(c.speech_priority, 0)
                 FROM chunks c LEFT JOIN transcription_jobs j ON j.chunk_id=c.id
                 LEFT JOIN mac_audio_uploads u ON u.chunk_id=c.id
                 WHERE c.epoch_id=? AND c.end_frame > ? AND c.start_frame < ?
@@ -633,9 +633,18 @@ extension ArchiveStore {
                         builder.unavailable = builder.unavailable || !available
                         if isMissingUnexpected[cIdx] { builder.failed = true }
                         if configurationFingerprint == nil {
+                            // Mac-first mode only; on-device Whisper (configurationFingerprint != nil) does not use chunk-level silent-pending suppression.
                             let jState = cRow.string(5)
                             builder.failed = builder.failed || jState == "failed"
-                            builder.pending = builder.pending || (available && jState != "complete" && jState != "failed")
+                            let chunkPending = available && jState != "complete" && jState != "failed"
+                            builder.pending = builder.pending || chunkPending
+                            if chunkPending {
+                                if (cRow.integer(8) ?? 0) != 0 {
+                                    builder.hasSilentPendingChunk = true
+                                } else {
+                                    builder.hasNonSilentPendingChunk = true
+                                }
+                            }
                         }
                     }
                     cIdx += 1
@@ -740,31 +749,44 @@ extension ArchiveStore {
 
             var standalonePending: [TimelineBuilder] = []
             for pGroup in pendingGroups {
+                let pEarly = TranscriptReadingBoundary.isEarly(pGroup.start, offset: pGroup.offset, hour: earlyHour)
+                // Absorb any pending hole lying strictly inside an already-transcribed content window
+                // without shifting that window's start/end identity or bridging across two windows.
+                if let containingIdx = contentGroups.firstIndex(where: { cg in
+                    cg.offset == pGroup.offset
+                        && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
+                        && cg.start <= pGroup.start
+                        && pGroup.end <= cg.end
+                }) {
+                    contentGroups[containingIdx].merge(pGroup)
+                    continue
+                }
                 let pDuration = pGroup.end.timeIntervalSince(pGroup.start)
                 guard pDuration <= TimelineWindow.inactivityGap else {
                     standalonePending.append(pGroup)
                     continue
                 }
-                let pEarly = TranscriptReadingBoundary.isEarly(pGroup.start, offset: pGroup.offset, hour: earlyHour)
                 let prevContentIdx = contentGroups.lastIndex { cg in
                     cg.offset == pGroup.offset
                         && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
                         && cg.start <= pGroup.start
-                        && cg.end <= pGroup.start.addingTimeInterval(1)
-                        && pGroup.start.timeIntervalSince(cg.end) <= TimelineWindow.inactivityGap
-                }
-                let nextContentIdx = contentGroups.firstIndex { cg in
-                    cg.offset == pGroup.offset
-                        && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
-                        && cg.start >= pGroup.end.addingTimeInterval(-1)
-                        && cg.start.timeIntervalSince(pGroup.end) <= TimelineWindow.inactivityGap
+                        && pGroup.start <= cg.end.addingTimeInterval(TimelineWindow.inactivityGap)
+                        && pGroup.end.timeIntervalSince(cg.end) <= TimelineWindow.inactivityGap
                 }
                 if let prevIdx = prevContentIdx {
-                    if let nextIdx = nextContentIdx, nextIdx != prevIdx {
-                        // Never bridge two distinct content groups or blur a Mac event split.
+                    let nextContentIdx = contentGroups.indices.first { idx in
+                        guard idx > prevIdx else { return false }
+                        let cg = contentGroups[idx]
+                        return cg.offset == pGroup.offset
+                            && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
+                            && cg.start.timeIntervalSince(pGroup.end) <= TimelineWindow.inactivityGap
+                    }
+                    if let nextIdx = nextContentIdx {
+                        // Never bridge two distinct content groups, overlap a later group, or blur a Mac event split.
                         let interContentGap = contentGroups[nextIdx].start.timeIntervalSince(contentGroups[prevIdx].end)
                         let hasMacSplit = contentGroups[prevIdx].hasMacSplitConflict(with: contentGroups[nextIdx])
-                        if !hasMacSplit && interContentGap <= TimelineWindow.inactivityGap {
+                        let overlapsNext = pGroup.end > contentGroups[nextIdx].start
+                        if !hasMacSplit && !overlapsNext && interContentGap <= TimelineWindow.inactivityGap {
                             contentGroups[prevIdx].merge(pGroup)
                         } else {
                             standalonePending.append(pGroup)
@@ -1150,6 +1172,8 @@ private struct TimelineBuilder {
     var isFinal = true
     var waitingForSync = false
     var pending = false
+    var hasSilentPendingChunk = false
+    var hasNonSilentPendingChunk = false
     var failed = false
     var unavailable = false
     var discarded = false
@@ -1203,6 +1227,8 @@ private struct TimelineBuilder {
         marks += other.marks
         paragraphLocations.merge(other.paragraphLocations) { current, _ in current }
         waitingForSync = waitingForSync || other.waitingForSync; pending = pending || other.pending
+        hasSilentPendingChunk = hasSilentPendingChunk || other.hasSilentPendingChunk
+        hasNonSilentPendingChunk = hasNonSilentPendingChunk || other.hasNonSilentPendingChunk
         failed = failed || other.failed; unavailable = unavailable || other.unavailable; discarded = discarded || other.discarded
     }
 
@@ -1244,6 +1270,11 @@ private struct TimelineBuilder {
             ch.at >= start.addingTimeInterval(-1) && ch.at <= end.addingTimeInterval(1)
         }.sorted { $0.at < $1.at }
         let optionalChapters: [TimelineChapter]? = boundedChapters.isEmpty ? nil : boundedChapters
+        let likelySilentPending: Bool? = (state == .waitingForTranscription
+            && !marked
+            && !sortedText.contains(where: \.hasReadableText)
+            && hasSilentPendingChunk
+            && !hasNonSilentPendingChunk) ? true : nil
         // Appending text elsewhere in the same session must not regenerate an unchanged summary.
         let stableParagraphs = sortedText.map { paragraph in
             TimelineParagraph(source: SourceReference(sessionID: paragraph.source.sessionID, spanID: paragraph.source.spanID,
@@ -1254,12 +1285,12 @@ private struct TimelineBuilder {
         let stable = TimelineWindow(id: id, end: end, sources: sortedSources, paragraphs: stableParagraphs, state: state,
             isFinal: isFinal, isMarked: marked, unavailableAudio: unavailable, revision: "", configurationFingerprint: configurationFingerprint, speechIntervals: intervals,
             discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks,
-            scene: scene, chapters: optionalChapters)
+            scene: scene, chapters: optionalChapters, isLikelySilentPending: likelySilentPending)
         return TimelineWindow(id: id, end: end, sources: sortedSources, paragraphs: sortedText, state: state,
             isFinal: isFinal, isMarked: marked, unavailableAudio: unavailable,
             revision: ContentHash.sha256(try WireJSON.encode(stable)), configurationFingerprint: configurationFingerprint, speechIntervals: intervals,
             discardedTranscription: discarded, issues: sortedIssues, hasUnknownTail: unknownTail, marks: sortedMarks,
-            scene: scene, chapters: optionalChapters)
+            scene: scene, chapters: optionalChapters, isLikelySilentPending: likelySilentPending)
     }
 }
 

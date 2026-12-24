@@ -6,7 +6,7 @@ import SwiftUI
 
 @main
 enum DesktopTranscriptSelectionChecks {
-    private static func makeSource(id: String, recordedAt: Double, preview: String) throws -> ContextSource {
+    private static func makeSource(id: String, recordedAt: Double, spanSeconds: Double = 300, preview: String) throws -> ContextSource {
         let payload: [String: Any] = [
             "id": id,
             "kind": "recording",
@@ -20,7 +20,7 @@ enum DesktopTranscriptSelectionChecks {
                     "source_id": id,
                     "source_revision": "1",
                     "recorded_at": recordedAt,
-                    "end_at": recordedAt + 300,
+                    "end_at": recordedAt + spanSeconds,
                     "offset": 0,
                     "end": preview.count,
                     "total_characters": preview.count,
@@ -47,19 +47,22 @@ enum DesktopTranscriptSelectionChecks {
     @MainActor
     static func main() throws {
         _ = NSApplication.shared
-        let s1 = try makeSource(id: "src-1", recordedAt: 1_764_470_400, preview: "上午产品评审\n讨论转录页面选中高亮细节")
-        let s2 = try makeSource(id: "src-2", recordedAt: 1_764_474_000, preview: "下午客户端联调\n验证输入框连续打字焦点")
+        let s1 = try makeSource(id: "src-1", recordedAt: 1_764_470_400, spanSeconds: 18, preview: "上午产品评审\n讨论转录页面选中高亮细节")
+        let s2 = try makeSource(id: "src-2", recordedAt: 1_764_474_000, spanSeconds: 2_220, preview: "下午客户端联调\n验证输入框连续打字焦点")
         let snapshot = DesktopTranscriptSnapshot.build(sources: [s1, s2], dayStartHour: 8, version: 1)
         precondition(snapshot.ordered.count == 2)
         let w1 = snapshot.ordered[0]
         let w2 = snapshot.ordered[1]
+        precondition(w1.endTimeLabel == nil, "Short recording (<5m) must stay single-timestamp on macOS")
+        precondition(w2.endTimeLabel != nil && w2.endTimeLabel != w2.startTimeLabel, "Long recording (>=5m) must carry V2 endTimeLabel on macOS")
 
         func buildEntries(activeID: String?) -> [MacTranscriptListEntry] {
             snapshot.ordered.map { item in
                 let (headline, excerpt) = MacTranscriptListEntry.splitDigest(item.displayPreview)
                 return .window(
                     item: item,
-                    timeLabel: item.rangeTimeLabel,
+                    timeLabel: item.startTimeLabel,
+                    endTimeLabel: item.endTimeLabel,
                     headline: headline,
                     excerpt: excerpt,
                     isSelected: activeID == item.id
@@ -174,20 +177,25 @@ enum DesktopTranscriptSelectionChecks {
         precondition(!builtEntries[0].isInteractive && !builtEntries[3].isInteractive)
         precondition(MacTranscriptAmbientTone.amber.nsColor != MacTranscriptAmbientTone.orange.nsColor)
 
-        // Search mode suppresses ambient solar anchors.
+        // Search mode suppresses ambient solar anchors and clears V2 endTimeLabel.
         let searchEntries = DesktopSources.buildTimelineEntries(
-            currentVisible: [w1],
+            currentVisible: [w2],
             early: [],
-            daytime: [w1],
+            daytime: [w2],
             expanded: true,
             activeWindowID: nil,
             dayContext: dayContext,
-            query: "评审",
+            query: "联调",
             dayStartHour: 8,
             calendar: shanghaiCal,
             now: tNow
         )
         precondition(searchEntries.count == 1)
+        if case let .window(_, _, searchEndLabel, _, _, _, _) = searchEntries[0] {
+            precondition(searchEndLabel == nil, "Search results use datedTimeLabel and must not attach V2 endTimeLabel")
+        } else {
+            fatalError("Expected window entry in search results")
+        }
 
         // Early-only collapsed day (daytime empty, currentVisible non-empty) preserves occurred sunrise & sunset.
         let collapsedEarlyEntries = DesktopSources.buildTimelineEntries(
