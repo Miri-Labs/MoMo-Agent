@@ -1,4 +1,54 @@
+import CryptoKit
 import Foundation
+
+/// Bounded in-memory resume offset cache shared across `AgentClient` copies and route hot-swaps
+/// so interrupted attachment uploads pick up at the exact committed byte offset on the next wake.
+final class AttachmentUploadOffsetCache: @unchecked Sendable {
+    struct Entry: Sendable {
+        var offset: Int
+        var needsProbe: Bool
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var order: [String] = []
+    private let maxEntries = 64
+
+    func entry(for sha256: String) -> Entry {
+        lock.withLock { entries[sha256] ?? Entry(offset: 0, needsProbe: false) }
+    }
+
+    private func store(_ entry: Entry, for sha256: String) {
+        if entries[sha256] == nil {
+            order.append(sha256)
+            if order.count > maxEntries {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+        }
+        entries[sha256] = entry
+    }
+
+    func set(offset: Int, needsProbe: Bool, for sha256: String) {
+        lock.withLock {
+            store(Entry(offset: max(0, offset), needsProbe: needsProbe), for: sha256)
+        }
+    }
+
+    func markNeedsProbe(for sha256: String) {
+        lock.withLock {
+            let current = entries[sha256]?.offset ?? 0
+            store(Entry(offset: current, needsProbe: true), for: sha256)
+        }
+    }
+
+    func remove(_ sha256: String) {
+        lock.withLock {
+            entries.removeValue(forKey: sha256)
+            order.removeAll { $0 == sha256 }
+        }
+    }
+}
 
 /// Hot-swappable Mac Backend route endpoint (LAN / Tailscale / E2EE Relay).
 /// All feature stores share `AgentClient` instances backed by this single router so route
@@ -18,6 +68,7 @@ public final class RoutedBackendEndpoint: @unchecked Sendable {
 
     private let lock = NSLock()
     private var current: Route
+    let attachmentUploadOffsets = AttachmentUploadOffsetCache()
 
     public init(baseURL: URL, transport: (any AgentTransport)? = nil) throws {
         self.current = try Route(baseURL: baseURL, transport: transport)
@@ -193,6 +244,10 @@ public struct AgentClient: Sendable {
 
     public static let maxAttachmentDownloadBytes = 50 * 1024 * 1024
     public static let maxAttachmentUploadBytes = 50 * 1024 * 1024
+    /// 192 KiB chunks finish in ~3-6s even over degraded DERP (~30-60 KB/s), fit inside
+    /// RelayTransport's 256 KiB single-frame encryption ceiling, and preserve monotonic
+    /// progress across iOS 25s background grants and transient disconnects.
+    public static let resumableAttachmentChunkBytes = 192 * 1024
 
     public struct UploadedAttachmentReceipt: Codable, Sendable, Equatable {
         public let assetSHA256: String
@@ -206,22 +261,45 @@ public struct AgentClient: Sendable {
         }
     }
 
+    private struct ResumableUploadProgress: Decodable, Sendable {
+        let receivedBytes: Int
+
+        enum CodingKeys: String, CodingKey {
+            case receivedBytes = "received_bytes"
+        }
+    }
+
     public func uploadConversationAttachment(
         _ data: Data,
         mediaType: String,
         filename: String,
         operationID: UUID,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        resumable: Bool = false,
+        probeServerOffsetFirst: Bool = false,
+        chunkSize: Int = AgentClient.resumableAttachmentChunkBytes
     ) async throws -> UploadedAttachmentReceipt {
         guard !data.isEmpty, data.count <= Self.maxAttachmentUploadBytes,
               !mediaType.isEmpty, !mediaType.unicodeScalars.contains(where: { $0.value < 32 }) else {
             throw AgentClientError.invalidInput
         }
-        let resolvedTimeout = timeout ?? min(300, max(60, 30 + TimeInterval(data.count) / (64 * 1024)))
         let safeFilename = filename
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "attachment"
+        let trimmedFilename = String(safeFilename.prefix(256))
+        if resumable {
+            return try await uploadConversationAttachmentResumable(
+                data,
+                mediaType: mediaType,
+                safeFilename: trimmedFilename,
+                operationID: operationID,
+                timeout: timeout,
+                probeServerOffsetFirst: probeServerOffsetFirst,
+                chunkSize: chunkSize
+            )
+        }
+        let resolvedTimeout = timeout ?? min(300, max(60, 30 + TimeInterval(data.count) / (64 * 1024)))
         let response = try await rawRequest(
             path: ["momo", "v1", "conversation", "attachments"],
             method: "POST",
@@ -229,7 +307,7 @@ public struct AgentClient: Sendable {
             contentType: mediaType,
             extraHeaders: [
                 "Idempotency-Key": operationID.uuidString.lowercased(),
-                "X-MoMo-Filename": String(safeFilename.prefix(256)),
+                "X-MoMo-Filename": trimmedFilename,
             ],
             timeout: resolvedTimeout,
             bypassDataChannel: true
@@ -240,6 +318,111 @@ public struct AgentClient: Sendable {
             throw AgentClientError.invalidResponse
         }
         return receipt
+    }
+
+    private func uploadConversationAttachmentResumable(
+        _ data: Data,
+        mediaType: String,
+        safeFilename: String,
+        operationID: UUID,
+        timeout: TimeInterval?,
+        probeServerOffsetFirst: Bool,
+        chunkSize: Int
+    ) async throws -> UploadedAttachmentReceipt {
+        let expectedSHA256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let resolvedChunkSize = max(16 * 1024, min(chunkSize, 4 * 1024 * 1024))
+        let chunkTimeout = timeout ?? min(90, max(35, 20 + TimeInterval(resolvedChunkSize) / (16 * 1024)))
+        let total = data.count
+        let cached = endpoint.attachmentUploadOffsets.entry(for: expectedSHA256)
+        var offset = min(cached.offset, total)
+        var needsProbe = cached.needsProbe || (probeServerOffsetFirst && offset == 0 && total > resolvedChunkSize)
+        var conflictSeeks = 0
+        var digestRetries = 0
+
+        func validateReceipt(_ responseData: Data) throws -> UploadedAttachmentReceipt {
+            let receipt = try JSONDecoder().decode(UploadedAttachmentReceipt.self, from: responseData)
+            guard receipt.assetSHA256 == expectedSHA256, receipt.byteCount == total else {
+                throw AgentClientError.invalidResponse
+            }
+            endpoint.attachmentUploadOffsets.remove(expectedSHA256)
+            return receipt
+        }
+
+        while true {
+            try Task.checkCancellation()
+            let sendProbe = needsProbe || offset >= total
+            let sendOffset = sendProbe ? 0 : offset
+            let chunkData: Data
+            if sendProbe {
+                chunkData = Data()
+            } else {
+                let end = min(total, offset + resolvedChunkSize)
+                chunkData = Data(data[offset..<end])
+            }
+            let headers: [String: String] = [
+                "Idempotency-Key": "\(operationID.uuidString.lowercased())-\(sendProbe ? "probe" : String(sendOffset))",
+                "X-MoMo-Filename": safeFilename,
+                "X-MoMo-Upload-SHA256": expectedSHA256,
+                "X-MoMo-Upload-Offset": String(sendOffset),
+                "X-MoMo-Upload-Total": String(total),
+            ]
+            // Probe timeout (<=30s) outlives a stalled writer's 20s idle read release on the gateway.
+            let attemptTimeout = sendProbe ? min(30, chunkTimeout) : chunkTimeout
+            let result: (data: Data, status: Int, retryAfter: String?)
+            do {
+                result = try await rawResponse(
+                    path: ["momo", "v1", "conversation", "attachments"],
+                    method: "POST",
+                    body: chunkData,
+                    contentType: mediaType,
+                    extraHeaders: headers,
+                    timeout: attemptTimeout,
+                    bypassDataChannel: true
+                )
+            } catch {
+                if !sendProbe {
+                    endpoint.attachmentUploadOffsets.markNeedsProbe(for: expectedSHA256)
+                }
+                throw error
+            }
+            switch result.status {
+            case 200:
+                return try validateReceipt(result.data)
+            case 202:
+                let progress = try JSONDecoder().decode(ResumableUploadProgress.self, from: result.data)
+                let minExpected = sendProbe ? 0 : (offset + 1)
+                guard progress.receivedBytes >= minExpected, progress.receivedBytes < total else {
+                    throw AgentClientError.invalidResponse
+                }
+                offset = progress.receivedBytes
+                needsProbe = false
+                if !sendProbe { conflictSeeks = 0 }
+                endpoint.attachmentUploadOffsets.set(offset: offset, needsProbe: false, for: expectedSHA256)
+            case 409:
+                guard let progress = try? JSONDecoder().decode(ResumableUploadProgress.self, from: result.data),
+                      (0...total).contains(progress.receivedBytes),
+                      conflictSeeks < 4 else {
+                    throw Self.httpError(status: result.status, data: result.data, retryAfter: result.retryAfter)
+                }
+                conflictSeeks += 1
+                offset = progress.receivedBytes
+                needsProbe = (offset >= total)
+                endpoint.attachmentUploadOffsets.set(offset: min(offset, total), needsProbe: needsProbe, for: expectedSHA256)
+            default:
+                let err = Self.httpError(status: result.status, data: result.data, retryAfter: result.retryAfter)
+                if case AgentClientError.http(400, "digest_mismatch", _, _) = err {
+                    endpoint.attachmentUploadOffsets.remove(expectedSHA256)
+                    if digestRetries < 1 {
+                        digestRetries += 1
+                        offset = 0
+                        needsProbe = false
+                        conflictSeeks = 0
+                        continue
+                    }
+                }
+                throw err
+            }
+        }
     }
 
     public func conversationAttachment(sha256: String, timeout: TimeInterval = 180) async throws -> Data {
@@ -292,17 +475,23 @@ public struct AgentClient: Sendable {
             data = result.0; status = response.statusCode; retryAfter = response.value(forHTTPHeaderField: "Retry-After")
         }
         guard (200..<300).contains(status) else {
-            let failure = try? JSONDecoder().decode(FailureEnvelope.self, from: data)
-            throw AgentClientError.http(status: status, code: failure?.error.code,
-                                        message: failure?.error.message, retryAfter: Self.retryDelay(retryAfter))
+            throw Self.httpError(status: status, data: data, retryAfter: retryAfter)
         }
         return data
     }
 
-    /// Sends a request with custom Content-Type / extra headers. For binary payloads (>24 KB) or when
-    /// `bypassDataChannel` is true, avoids the 32 KB WebRTC DataChannel limit by going directly over
-    /// Tailscale/LAN/Relay HTTPS (still using `transport` if it provides exclusive Tailnet routing).
-    func rawRequest(
+    private static func httpError(status: Int, data: Data, retryAfter: String?) -> AgentClientError {
+        let failure = try? JSONDecoder().decode(FailureEnvelope.self, from: data)
+        return AgentClientError.http(
+            status: status,
+            code: failure?.error.code,
+            message: failure?.error.message,
+            retryAfter: Self.retryDelay(retryAfter)
+        )
+    }
+
+    /// Sends a request with custom Content-Type / extra headers and returns the raw status + body.
+    private func rawResponse(
         path: [String],
         method: String = "GET",
         body: Data? = nil,
@@ -311,7 +500,7 @@ public struct AgentClient: Sendable {
         query: [URLQueryItem] = [],
         timeout: TimeInterval = 90,
         bypassDataChannel: Bool = false
-    ) async throws -> Data {
+    ) async throws -> (data: Data, status: Int, retryAfter: String?) {
         let activeRoute = endpoint.route
         var req = try makeRequest(baseURL: activeRoute.baseURL, path: path, method: method, body: body, query: query)
         req.timeoutInterval = timeout
@@ -329,9 +518,6 @@ public struct AgentClient: Sendable {
         } else {
             useTransport = false
         }
-        let data: Data
-        let status: Int
-        let retryAfter: String?
         if useTransport, let stream = try await activeRoute.transport?.open(req) {
             var received = Data()
             for try await chunk in stream.chunks {
@@ -339,20 +525,43 @@ public struct AgentClient: Sendable {
                 guard received.count + chunk.count <= 8 * 1024 * 1024 else { throw AgentClientError.responseTooLarge }
                 received.append(chunk)
             }
-            data = received; status = stream.status; retryAfter = stream.retryAfter
+            return (received, stream.status, stream.retryAfter)
         } else {
             guard activeRoute.transport?.requiresExclusiveRouting != true else { throw URLError(.notConnectedToInternet) }
             defer { _ = managedSession }
             let result = try await session.data(for: req, delegate: NoRedirects.shared)
             guard let response = result.1 as? HTTPURLResponse else { throw AgentClientError.invalidResponse }
-            data = result.0; status = response.statusCode; retryAfter = response.value(forHTTPHeaderField: "Retry-After")
+            return (result.0, response.statusCode, response.value(forHTTPHeaderField: "Retry-After"))
         }
-        guard (200..<300).contains(status) else {
-            let failure = try? JSONDecoder().decode(FailureEnvelope.self, from: data)
-            throw AgentClientError.http(status: status, code: failure?.error.code,
-                                        message: failure?.error.message, retryAfter: Self.retryDelay(retryAfter))
+    }
+
+    /// Sends a request with custom Content-Type / extra headers. For binary payloads (>24 KB) or when
+    /// `bypassDataChannel` is true, avoids the 32 KB WebRTC DataChannel limit by going directly over
+    /// Tailscale/LAN/Relay HTTPS (still using `transport` if it provides exclusive Tailnet routing).
+    func rawRequest(
+        path: [String],
+        method: String = "GET",
+        body: Data? = nil,
+        contentType: String = "application/json",
+        extraHeaders: [String: String] = [:],
+        query: [URLQueryItem] = [],
+        timeout: TimeInterval = 90,
+        bypassDataChannel: Bool = false
+    ) async throws -> Data {
+        let result = try await rawResponse(
+            path: path,
+            method: method,
+            body: body,
+            contentType: contentType,
+            extraHeaders: extraHeaders,
+            query: query,
+            timeout: timeout,
+            bypassDataChannel: bypassDataChannel
+        )
+        guard (200..<300).contains(result.status) else {
+            throw Self.httpError(status: result.status, data: result.data, retryAfter: result.retryAfter)
         }
-        return data
+        return result.data
     }
 
     public func authorizedURLRequest(path: [String], query: [URLQueryItem] = []) throws -> URLRequest {

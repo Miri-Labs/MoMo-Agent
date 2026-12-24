@@ -389,6 +389,7 @@ class RelayTunnel:
             allowed = {
                 'authorization', 'content-type', 'accept', 'last-event-id', 'idempotency-key',
                 'range', 'x-momo-chunk-meta', 'x-momo-filename', 'x-momo-device-kind',
+                'x-momo-upload-sha256', 'x-momo-upload-offset', 'x-momo-upload-total',
             }
             headers = {k: v for k, v in source.items() if k.lower() in allowed}
             headers['Accept-Encoding'] = 'identity'

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -315,6 +316,109 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
             )
             XCTFail("Expected 50 MiB upload limit")
         } catch AgentClientError.invalidInput { }
+    }
+
+    func testConversationAttachmentResumableUploadSurvivesInterruptsAndConflictSeek() async throws {
+        actor ResumableServerStub: AgentTransport {
+            let requiresExclusiveRouting = true
+            var received = Data()
+            var requests: [(offset: Int, bodyCount: Int)] = []
+            var dropOnChunkIndex: Int? = 1 // Simulate mid-chunk disconnect after persisting 64 KiB
+            var forceConflictOnce = true
+
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                let offset = Int(request.value(forHTTPHeaderField: "X-MoMo-Upload-Offset") ?? "") ?? -1
+                let total = Int(request.value(forHTTPHeaderField: "X-MoMo-Upload-Total") ?? "") ?? 0
+                let expectedSHA = request.value(forHTTPHeaderField: "X-MoMo-Upload-SHA256") ?? ""
+                let body = request.httpBody ?? Data()
+                requests.append((offset: offset, bodyCount: body.count))
+
+                // 0-byte resume probe
+                if body.isEmpty {
+                    let payload = Data(#"{"received_bytes":\#(received.count),"total_bytes":\#(total),"complete":false}"#.utf8)
+                    return AgentByteStream(status: 202, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                if let dropIdx = dropOnChunkIndex, requests.count - 1 == dropIdx {
+                    // Persist partial prefix (64 KiB) before simulating 25s background disconnect!
+                    let partialPrefix = min(64 * 1024, body.count)
+                    received.append(body.prefix(partialPrefix))
+                    dropOnChunkIndex = nil
+                    throw URLError(.networkConnectionLost)
+                }
+                if forceConflictOnce && offset == received.count && received.count > 200 * 1024 {
+                    // Simulate another retry having already advanced the offset by 16 KiB -> 409 auto-seek
+                    forceConflictOnce = false
+                    let extra = min(16 * 1024, body.count)
+                    received.append(body.prefix(extra))
+                    let payload = Data(#"{"error":{"code":"upload_offset_mismatch","message":"mismatch"},"received_bytes":\#(received.count)}"#.utf8)
+                    return AgentByteStream(status: 409, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                if offset != received.count {
+                    let payload = Data(#"{"error":{"code":"upload_offset_mismatch","message":"mismatch"},"received_bytes":\#(received.count)}"#.utf8)
+                    return AgentByteStream(status: 409, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                received.append(body)
+                if received.count < total {
+                    let payload = Data(#"{"received_bytes":\#(received.count),"total_bytes":\#(total),"complete":false}"#.utf8)
+                    return AgentByteStream(status: 202, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                let actualSHA = SHA256.hash(data: received).map { String(format: "%02x", $0) }.joined()
+                XCTAssertEqual(actualSHA, expectedSHA)
+                let receipt = Data(#"{"asset_sha256":"\#(actualSHA)","byte_count":\#(received.count),"media_type":"image/png"}"#.utf8)
+                return AgentByteStream(status: 200, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                    c.yield(receipt); c.finish()
+                })
+            }
+        }
+
+        let payload = Data((0..<(520 * 1024)).map { UInt8(($0 * 31) & 0xFF) })
+        let expectedSHA = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let stub = ResumableServerStub()
+        let c = try client(transport: stub)
+        let opID = UUID()
+
+        // Wake 1: uploads chunk 0 (192 KiB), then disconnects mid-chunk 1 (server saved 64 KiB prefix).
+        do {
+            _ = try await c.uploadConversationAttachment(
+                payload,
+                mediaType: "image/png",
+                filename: "retina.png",
+                operationID: opID,
+                resumable: true,
+                chunkSize: 192 * 1024
+            )
+            XCTFail("Expected simulated disconnect on wake 1")
+        } catch let err as URLError {
+            XCTAssertEqual(err.code, .networkConnectionLost)
+        }
+
+        // Wake 2: automatically probes exact persisted offset (256 KiB), handles 409 seek, and finishes!
+        let receipt = try await c.uploadConversationAttachment(
+            payload,
+            mediaType: "image/png",
+            filename: "retina.png",
+            operationID: opID,
+            resumable: true,
+            chunkSize: 192 * 1024
+        )
+        XCTAssertEqual(receipt.assetSHA256, expectedSHA)
+        XCTAssertEqual(receipt.byteCount, payload.count)
+        let serverBytes = await stub.received
+        XCTAssertEqual(serverBytes, payload)
+        let reqs = await stub.requests
+        // Verify wake 2 started with a 0-byte probe (NOT restarting from byte 0!) and never re-sent chunk 0.
+        XCTAssertEqual(reqs[0].offset, 0)
+        XCTAssertEqual(reqs[0].bodyCount, 192 * 1024)
+        XCTAssertEqual(reqs[2].bodyCount, 0, "Wake 2 after mid-chunk disconnect must send a 0-byte probe first")
+        XCTAssertEqual(reqs[3].offset, 256 * 1024, "Wake 2 must resume at server's exact saved prefix (192 KiB + 64 KiB)")
     }
 
     func testAgentAttachmentValidationAndRemotePayloadResolution() throws {

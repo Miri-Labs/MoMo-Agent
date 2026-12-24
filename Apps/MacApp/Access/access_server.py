@@ -280,7 +280,11 @@ class AccessService:
                          and request.headers.get('Accept') == 'text/event-stream'):
             return await self.stream(request, target)
         headers = {'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
-        for passthrough in ('Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta', 'X-MoMo-Filename', 'X-MoMo-Device-Kind'):
+        for passthrough in (
+            'Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta',
+            'X-MoMo-Filename', 'X-MoMo-Device-Kind',
+            'X-MoMo-Upload-SHA256', 'X-MoMo-Upload-Offset', 'X-MoMo-Upload-Total',
+        ):
             if passthrough in request.headers:
                 headers[passthrough] = request.headers[passthrough]
         if request.method == 'POST' and target == ATTACHMENT_UPLOAD_PATH:

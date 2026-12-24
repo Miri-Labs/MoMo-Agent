@@ -85,6 +85,7 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private let onTranscriptsUpdated: @MainActor () async -> Void
     @ObservationIgnored private let onLinkFailure: @MainActor (Error) -> Void
     @ObservationIgnored private let onAuthenticationRequired: @MainActor (Error) -> Void
+    @ObservationIgnored private let shouldYieldForPriorityTransfer: @MainActor () -> Bool
     @ObservationIgnored private var uploadTask: Task<Error?, Never>?
     @ObservationIgnored private var uploadTaskToken = UUID()
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -117,7 +118,8 @@ final class AudioUploadCoordinator {
         speechStatusProvider: @escaping @MainActor () -> MacSpeechStatusProbe?,
         onTranscriptsUpdated: @escaping @MainActor () async -> Void = {},
         onLinkFailure: @escaping @MainActor (Error) -> Void = { _ in },
-        onAuthenticationRequired: @escaping @MainActor (Error) -> Void = { _ in }
+        onAuthenticationRequired: @escaping @MainActor (Error) -> Void = { _ in },
+        shouldYieldForPriorityTransfer: @escaping @MainActor () -> Bool = { false }
     ) {
         self.archive = archive
         self.deviceID = deviceID
@@ -125,6 +127,7 @@ final class AudioUploadCoordinator {
         self.onTranscriptsUpdated = onTranscriptsUpdated
         self.onLinkFailure = onLinkFailure
         self.onAuthenticationRequired = onAuthenticationRequired
+        self.shouldYieldForPriorityTransfer = shouldYieldForPriorityTransfer
     }
 
     func notePendingUploadArrived() {
@@ -555,6 +558,23 @@ final class AudioUploadCoordinator {
         }
     }
 
+    /// Yields audio bulk upload bandwidth while a higher-priority interactive chat attachment or
+    /// message upload is actively transmitting, bounded to 20s per pause so audio never starves.
+    private func waitForPriorityTransferYieldIfNeeded(deadline: ContinuousClock.Instant?) async -> Bool {
+        guard shouldYieldForPriorityTransfer() else { return false }
+        let maxYieldDeadline = ContinuousClock.now.advanced(by: .seconds(20))
+        while !Task.isCancelled && shouldYieldForPriorityTransfer() {
+            if let deadline, Self.secondsRemaining(until: deadline) < 3.0 {
+                return true
+            }
+            if ContinuousClock.now >= maxYieldDeadline {
+                return false
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return true }
+        }
+        return Task.isCancelled
+    }
+
     private func runSerializedUploadLoop(
         token: UUID,
         ownsBackgroundGrant: Bool,
@@ -646,6 +666,9 @@ final class AudioUploadCoordinator {
         let effectiveTimeout: TimeInterval = ownsBackgroundGrant ? max(requestTimeout, 60) : requestTimeout
 
         while !Task.isCancelled {
+            if await waitForPriorityTransferYieldIfNeeded(deadline: backgroundDeadline) {
+                break
+            }
             if let deadline = backgroundDeadline, uploadedAny, Self.secondsRemaining(until: deadline) < 2.5 {
                 // Stop before disk read/transcode once remaining grant cannot fit even a fast chunk.
                 break
@@ -743,6 +766,10 @@ final class AudioUploadCoordinator {
             var hitTransportOutage = false
             var hitBackgroundDeadline = false
             var fallbackSingles: [ReadyUploadItem] = []
+
+            if await waitForPriorityTransferYieldIfNeeded(deadline: backgroundDeadline) {
+                break
+            }
 
             if allowMultiChunkBatches && client.supportsLargePayloads && batchEndpointSupported != false && effectiveMaxChunks >= 2 && readyItems.count >= 2 {
                 let allBatches = Self.packHTTPBatches(
@@ -950,6 +977,10 @@ final class AudioUploadCoordinator {
                     // immediately on the first transport outage without hammering a congested/dead link.
                     for (idx, item) in fallbackSingles.enumerated() {
                         if Task.isCancelled { break }
+                        if await waitForPriorityTransferYieldIfNeeded(deadline: backgroundDeadline) {
+                            if backgroundDeadline != nil { hitBackgroundDeadline = true }
+                            break
+                        }
                         var chunkTimeout = effectiveTimeout
                         if let deadline = backgroundDeadline {
                             let remaining = Self.secondsRemaining(until: deadline)

@@ -178,6 +178,86 @@ import MoMoArchive
         await fulfillment(of: [finished], timeout: 5)
         XCTAssertNil(delivery.currentPassDeadline)
     }
+
+    func testHandOffToForegroundReleasesGrantWithoutCancellingOrSuspending() async {
+        let entered = expectation(description: "Background pass entered")
+        let deliverFinished = expectation(description: "Detached background pass wound down cleanly")
+        let gate = AsyncStream<Void>.makeStream()
+        var ends = 0, cancels = 0, suspends = 0, sysResults: [Bool] = []
+        var taskWasCancelledDuringDeliver: Bool?
+        let delivery = PhoneContextDelivery(
+            needsDelivery: { true },
+            deliver: {
+                entered.fulfill()
+                for await _ in gate.stream { break }
+                taskWasCancelledDuringDeliver = Task.isCancelled
+                deliverFinished.fulfill()
+            },
+            prepare: {},
+            suspend: { suspends += 1 },
+            cancel: { cancels += 1 },
+            schedule: { _ in },
+            begin: { _ in UIBackgroundTaskIdentifier(rawValue: 7) },
+            end: { _ in ends += 1 },
+            budget: .milliseconds(80)
+        )
+        delivery.request()
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertTrue(delivery.isActive)
+
+        // Foreground takeover must cancel the 25s background deadline and release the UIKit grant
+        // WITHOUT cancelling the in-flight chunk, calling cancel(), or calling suspend().
+        delivery.handOffToForeground()
+        XCTAssertFalse(delivery.isActive)
+        XCTAssertNil(delivery.currentPassDeadline)
+        XCTAssertEqual(ends, 1)
+        XCTAssertEqual(cancels, 0)
+        XCTAssertEqual(suspends, 0)
+
+        // Wait past the original 80ms budget to prove the cancelled timer never fires expire().
+        try? await Task.sleep(for: .milliseconds(140))
+        XCTAssertEqual(cancels, 0)
+        XCTAssertEqual(suspends, 0)
+
+        // Let the detached background task finish unwinding: it must NOT have been cancelled,
+        // and rotated generation must prevent its completion from calling suspend()!
+        gate.continuation.yield(())
+        gate.continuation.finish()
+        await fulfillment(of: [deliverFinished], timeout: 5)
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(taskWasCancelledDuringDeliver, false, "handOffToForeground must let in-flight chunk complete without Task cancellation")
+        XCTAssertEqual(suspends, 0, "Detached background pass unwinding after handOffToForeground must never suspend foreground transport")
+
+        // Also verify system BGTask grant completes cleanly on handOffToForeground().
+        let sysEntered = expectation(description: "System pass entered")
+        let sysFinished = expectation(description: "System pass wound down cleanly")
+        let sysGate = AsyncStream<Void>.makeStream()
+        let sysDelivery = PhoneContextDelivery(
+            needsDelivery: { true },
+            deliver: {
+                sysEntered.fulfill()
+                for await _ in sysGate.stream { break }
+                sysFinished.fulfill()
+            },
+            prepare: {},
+            suspend: { suspends += 1 },
+            cancel: { cancels += 1 },
+            schedule: { _ in },
+            begin: { _ in .invalid },
+            end: { _ in },
+            budget: .milliseconds(80)
+        )
+        sysDelivery.requestWithSystemGrant(id: UUID()) { sysResults.append($0) }
+        await fulfillment(of: [sysEntered], timeout: 5)
+        sysDelivery.handOffToForeground()
+        XCTAssertEqual(sysResults, [true])
+        sysGate.continuation.yield(())
+        sysGate.continuation.finish()
+        await fulfillment(of: [sysFinished], timeout: 5)
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(cancels, 0)
+        XCTAssertEqual(suspends, 0)
+    }
 }
 
 @MainActor

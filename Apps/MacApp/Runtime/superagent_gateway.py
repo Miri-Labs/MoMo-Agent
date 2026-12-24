@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from aiohttp import web
+from aiohttp import ClientError, web
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
@@ -117,6 +117,7 @@ CAPABILITIES = dict(
     domain_events=True,
     recording_references=True,
     binary_attachment_upload=True,
+    resumable_attachment_upload=True,
     proactive_agent=True,
     chat_feedback=True,
     snapshot_delta=True,
@@ -129,6 +130,8 @@ _ACTIVE_RUN_STATUSES = frozenset({"queued", "started", "waiting_for_input"})
 MAX_MESSAGE_ATTACHMENT_COUNT = 9
 MAX_ATTACHMENT_ASSET_BYTES = 50 * 1024 * 1024
 MAX_MESSAGE_ATTACHMENTS_BYTES = 100 * 1024 * 1024
+PARTIAL_ATTACHMENT_TTL_SECONDS = 24 * 3600
+MAX_PARTIAL_ATTACHMENT_STORE_BYTES = 200 * 1024 * 1024
 MAX_INLINE_USER_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_INLINE_USER_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024
 _SUPPORTED_UPLOAD_IMAGE_TYPES = frozenset(
@@ -660,6 +663,8 @@ class SuperAgentGateway:
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self._conversation_db_path = self.data / "runtime/conversation.sqlite"
         self.attachment_assets = self.data / "runtime/conversation-assets"
+        self._attachment_upload_locks: dict[str, list[Any]] = {}
+        self._last_partial_cleanup_at: float = 0.0
         self.store = ProductStore(
             self._conversation_db_path,
             connection,
@@ -7334,6 +7339,303 @@ class SuperAgentGateway:
         snapshot["runs"] = [selected[seq] for seq in sorted(selected)]
         return snapshot
 
+    @staticmethod
+    def _hash_file_sha256(path: Path) -> str:
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while True:
+                block = handle.read(64 * 1024)
+                if not block:
+                    break
+                hasher.update(block)
+        return hasher.hexdigest()
+
+    @staticmethod
+    async def _drain_request_body(request: web.Request, *, limit: int = 1024 * 1024, timeout: float = 5.0) -> None:
+        if request.content_length is not None and request.content_length > limit:
+            return
+        async def _consume() -> None:
+            drained = 0
+            async for chunk in request.content.iter_chunked(64 * 1024):
+                drained += len(chunk)
+                if drained > limit:
+                    break
+        with suppress(OSError, ClientError, asyncio.TimeoutError):
+            await asyncio.wait_for(_consume(), timeout=timeout)
+
+    def _cleanup_partial_attachments(self, partial_dir: Path, *, keep_name: str | None = None) -> None:
+        import stat
+        now_ts = time.time()
+        if now_ts - self._last_partial_cleanup_at < 300.0:
+            return
+        self._last_partial_cleanup_at = now_ts
+        active_shas = set(self._attachment_upload_locks.keys())
+        entries: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+        try:
+            for item in partial_dir.iterdir():
+                if item.name == keep_name or not item.name.endswith(".part"):
+                    continue
+                if item.stem in active_shas:
+                    continue
+                try:
+                    st = item.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    with suppress(OSError):
+                        item.unlink()
+                    continue
+                if now_ts - st.st_mtime > PARTIAL_ATTACHMENT_TTL_SECONDS:
+                    with suppress(OSError):
+                        item.unlink()
+                    continue
+                total_bytes += st.st_size
+                entries.append((st.st_mtime, st.st_size, item))
+        except OSError:
+            return
+        if total_bytes > MAX_PARTIAL_ATTACHMENT_STORE_BYTES:
+            entries.sort(key=lambda row: row[0])
+            for _, sz, item in entries:
+                if total_bytes <= MAX_PARTIAL_ATTACHMENT_STORE_BYTES:
+                    break
+                with suppress(OSError):
+                    item.unlink()
+                    total_bytes -= sz
+
+    ATTACHMENT_CHUNK_READ_IDLE_TIMEOUT_SECONDS = 20.0
+
+    async def _handle_resumable_attachment_upload(
+        self,
+        request: web.Request,
+        media_type: str,
+    ) -> web.Response:
+        raw_sha = (request.headers.get("X-MoMo-Upload-SHA256") or "").strip().lower()
+        raw_offset = (request.headers.get("X-MoMo-Upload-Offset") or "").strip()
+        raw_total = (request.headers.get("X-MoMo-Upload-Total") or "").strip()
+        if (
+            not re.fullmatch(r"[a-f0-9]{64}", raw_sha)
+            or not re.fullmatch(r"\d+", raw_offset)
+            or not re.fullmatch(r"\d+", raw_total)
+        ):
+            raise ValueError("Invalid resumable attachment upload headers")
+        offset = int(raw_offset)
+        expected_total = int(raw_total)
+        if expected_total <= 0:
+            raise ValueError("Empty attachment upload")
+        if expected_total > MAX_ATTACHMENT_ASSET_BYTES:
+            return web.json_response(
+                {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
+                status=413,
+                dumps=self.store.wire_json,
+            )
+        if offset > expected_total:
+            raise ValueError("Upload offset exceeds declared total")
+        if request.content_length is not None and offset + request.content_length > expected_total:
+            raise ValueError("Upload chunk exceeds declared total")
+
+        idle_timeout = float(self.ATTACHMENT_CHUNK_READ_IDLE_TIMEOUT_SECONDS)
+        entry = self._attachment_upload_locks.get(raw_sha)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._attachment_upload_locks[raw_sha] = entry
+        entry[1] += 1
+        should_drain = False
+        response: web.Response | None = None
+        try:
+            async with entry[0]:
+                self.attachment_assets.mkdir(mode=0o700, parents=True, exist_ok=True)
+                target = self.attachment_assets / raw_sha
+                partial_dir = self.attachment_assets / ".partial"
+                part_path = partial_dir / f"{raw_sha}.part"
+
+                def _receipt_response() -> web.Response:
+                    return web.json_response(
+                        {"asset_sha256": raw_sha, "byte_count": expected_total, "media_type": media_type},
+                        dumps=self.store.wire_json,
+                    )
+
+                async def _finalize_part() -> web.Response | None:
+                    actual_digest = (
+                        await asyncio.to_thread(self._hash_file_sha256, part_path)
+                        if expected_total > 1024 * 1024
+                        else self._hash_file_sha256(part_path)
+                    )
+                    if actual_digest != raw_sha:
+                        with suppress(OSError):
+                            part_path.unlink()
+                        return None
+                    if target.is_file() and not target.is_symlink():
+                        with suppress(OSError):
+                            part_path.unlink()
+                    else:
+                        os.replace(part_path, target)
+                    return _receipt_response()
+
+                if target.is_file() and not target.is_symlink():
+                    try:
+                        if target.stat().st_size == expected_total:
+                            with suppress(OSError):
+                                part_path.unlink()
+                            should_drain = True
+                            response = _receipt_response()
+                    except OSError:
+                        pass
+
+                if response is None:
+                    partial_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    self._cleanup_partial_attachments(partial_dir, keep_name=part_path.name)
+
+                    if part_path.is_symlink():
+                        with suppress(OSError):
+                            part_path.unlink()
+                    existing_size = 0
+                    if part_path.is_file():
+                        try:
+                            existing_size = part_path.stat().st_size
+                        except OSError:
+                            existing_size = 0
+                    if existing_size > expected_total:
+                        with suppress(OSError):
+                            part_path.unlink()
+                        existing_size = 0
+
+                    if existing_size == expected_total:
+                        finalized = await _finalize_part()
+                        if finalized is not None:
+                            should_drain = True
+                            response = finalized
+                        else:
+                            existing_size = 0
+
+                if response is None:
+                    # Read first non-empty chunk so 0-byte resume probes work over both Content-Length: 0
+                    # and chunked transfer encoding (e.g. access_server.py streaming proxy).
+                    iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+
+                    async def _next_chunk() -> bytes | None:
+                        try:
+                            return await asyncio.wait_for(iterator.__anext__(), timeout=idle_timeout)
+                        except StopAsyncIteration:
+                            return None
+
+                    first_chunk = b""
+                    try:
+                        while not first_chunk:
+                            nxt = await _next_chunk()
+                            if nxt is None:
+                                break
+                            if nxt:
+                                first_chunk = nxt
+                    except asyncio.TimeoutError:
+                        return web.json_response(
+                            {
+                                "error": {"code": "upload_idle_timeout", "message": "Attachment upload stream timed out"},
+                                "received_bytes": existing_size,
+                                "total_bytes": expected_total,
+                            },
+                            status=408,
+                            dumps=self.store.wire_json,
+                        )
+
+                    if not first_chunk:
+                        response = web.json_response(
+                            {
+                                "received_bytes": existing_size,
+                                "total_bytes": expected_total,
+                                "complete": False,
+                            },
+                            status=202,
+                            dumps=self.store.wire_json,
+                        )
+                    elif offset != existing_size:
+                        should_drain = True
+                        response = web.json_response(
+                            {
+                                "error": {"code": "upload_offset_mismatch", "message": "Upload offset mismatch"},
+                                "received_bytes": existing_size,
+                                "total_bytes": expected_total,
+                            },
+                            status=409,
+                            dumps=self.store.wire_json,
+                        )
+                    elif existing_size + len(first_chunk) > expected_total:
+                        raise ValueError("Upload chunk exceeds declared total")
+                    else:
+                        open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(str(part_path), open_flags, 0o600)
+                        written = 0
+                        timed_out = False
+                        with os.fdopen(fd, "r+b") as handle:
+                            os.fchmod(handle.fileno(), 0o600)
+                            handle.seek(existing_size)
+                            handle.write(first_chunk)
+                            written += len(first_chunk)
+                            try:
+                                while True:
+                                    chunk = await _next_chunk()
+                                    if chunk is None:
+                                        break
+                                    if not chunk:
+                                        continue
+                                    if existing_size + written + len(chunk) > expected_total:
+                                        handle.truncate(existing_size)
+                                        handle.flush()
+                                        raise ValueError("Upload chunk exceeds declared total")
+                                    handle.write(chunk)
+                                    written += len(chunk)
+                            except asyncio.TimeoutError:
+                                with suppress(OSError):
+                                    handle.flush()
+                                timed_out = True
+                            except BaseException:
+                                # Preserve all validly received prefix bytes on mid-chunk disconnect/cancel
+                                # so the next wake resumes strictly forward instead of restarting from byte 0.
+                                with suppress(OSError):
+                                    handle.flush()
+                                raise
+                            handle.flush()
+
+                        new_size = existing_size + written
+                        if timed_out:
+                            response = web.json_response(
+                                {
+                                    "error": {"code": "upload_idle_timeout", "message": "Attachment upload stream timed out"},
+                                    "received_bytes": new_size,
+                                    "total_bytes": expected_total,
+                                },
+                                status=408,
+                                dumps=self.store.wire_json,
+                            )
+                        elif new_size < expected_total:
+                            response = web.json_response(
+                                {
+                                    "received_bytes": new_size,
+                                    "total_bytes": expected_total,
+                                    "complete": False,
+                                },
+                                status=202,
+                                dumps=self.store.wire_json,
+                            )
+                        else:
+                            finalized = await _finalize_part()
+                            if finalized is None:
+                                response = web.json_response(
+                                    {"error": {"code": "digest_mismatch", "message": "Attachment SHA-256 mismatch"}},
+                                    status=400,
+                                    dumps=self.store.wire_json,
+                                )
+                            else:
+                                response = finalized
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._attachment_upload_locks.get(raw_sha) is entry:
+                self._attachment_upload_locks.pop(raw_sha, None)
+
+        if should_drain:
+            await self._drain_request_body(request)
+        return response
+
     async def handle_conversation(self, request: web.Request) -> web.Response | web.StreamResponse:
         if (refused := self._check_bearer(request)) is not None:
             return refused
@@ -7375,14 +7677,19 @@ class SuperAgentGateway:
             if request.method == "POST" and suffix == "/attachments":
                 if request.query:
                     raise ValueError("Invalid attachment query")
+                raw_content_type = (request.content_type or "application/octet-stream").strip().lower()
+                media_type = raw_content_type if raw_content_type and len(raw_content_type) <= 128 else "application/octet-stream"
+                if any(
+                    name in request.headers
+                    for name in ("X-MoMo-Upload-SHA256", "X-MoMo-Upload-Offset", "X-MoMo-Upload-Total")
+                ):
+                    return await self._handle_resumable_attachment_upload(request, media_type)
                 if request.content_length is not None and request.content_length > MAX_ATTACHMENT_ASSET_BYTES:
                     return web.json_response(
                         {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
                         status=413,
                         dumps=self.store.wire_json,
                     )
-                raw_content_type = (request.content_type or "application/octet-stream").strip().lower()
-                media_type = raw_content_type if raw_content_type and len(raw_content_type) <= 128 else "application/octet-stream"
                 self.attachment_assets.mkdir(mode=0o700, parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix=".upload-", dir=self.attachment_assets)
                 hasher = hashlib.sha256()
