@@ -1,5 +1,8 @@
 import SwiftUI
 import MoMoAgentClient
+#if os(macOS)
+import AppKit
+#endif
 
 enum TimelineAccentColors {
     static let sky = Color(red: 0.41, green: 0.72, blue: 0.96)
@@ -7,6 +10,15 @@ enum TimelineAccentColors {
     static let green = Color(red: 0.27, green: 0.77, blue: 0.40)
     static let orange = Color(red: 0.95, green: 0.55, blue: 0.24)
     static let indigo = Color(red: 0.56, green: 0.62, blue: 0.96)
+}
+
+extension DaySunSummary.EventKind {
+    var symbolColor: Color {
+        switch self {
+        case .sunrise: return TimelineAccentColors.amber
+        case .sunset: return TimelineAccentColors.orange
+        }
+    }
 }
 
 enum TimelineSpineLayout {
@@ -341,7 +353,7 @@ struct TimelineTranscriptSpineRow: View {
     }
 }
 
-/// Compact ambient anchor row on the timeline spine (e.g. `17:01 🌅 日落`, `全天 🏃 锻炼 15m`).
+/// Compact ambient anchor row on the timeline spine (e.g. `06:48 🌅 日出`, `17:01 🌇 日落`, `全天 🏃 锻炼 15m`).
 struct TimelineAmbientSpineRow: View {
     let timeLabel: String
     let symbolName: String
@@ -504,6 +516,56 @@ struct TimelineBackfillSpineRow: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier("timeline.backfill.toggle")
         .accessibilityValue(isExpanded ? String(localized: "已展开") : String(localized: "已折叠"))
+    }
+}
+
+private struct SunTransitionObserver: ViewModifier {
+    let sun: DaySunSummary?
+    let renderedCount: Int
+    let onAdvance: () -> Void
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
+
+    func body(content: Content) -> some View {
+        let base = content
+            .task(id: sun) {
+                guard let sun else { return }
+                var lastCount = renderedCount
+                func syncIfAdvanced() {
+                    let current = sun.occurredEvents(by: Date()).count
+                    guard current != lastCount else { return }
+                    lastCount = current
+                    onAdvance()
+                }
+                syncIfAdvanced()
+                for date in sun.orderedTimestamps {
+                    let delay = date.timeIntervalSinceNow
+                    guard delay > 0 else { continue }
+                    guard delay <= 86_400 else { break }
+                    do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
+                    syncIfAdvanced()
+                }
+            }
+        #if os(macOS)
+        return base.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if let sun, sun.occurredEvents(by: Date()).count != renderedCount {
+                onAdvance()
+            }
+        }
+        #else
+        return base.onChange(of: scenePhase) { _, phase in
+            if phase == .active, let sun, sun.occurredEvents(by: Date()).count != renderedCount {
+                onAdvance()
+            }
+        }
+        #endif
+    }
+}
+
+extension View {
+    func observeSunTransitions(sun: DaySunSummary?, renderedCount: Int, onAdvance: @escaping () -> Void) -> some View {
+        modifier(SunTransitionObserver(sun: sun, renderedCount: renderedCount, onAdvance: onAdvance))
     }
 }
 

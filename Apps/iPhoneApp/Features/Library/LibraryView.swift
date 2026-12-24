@@ -824,8 +824,7 @@ private struct TimelineDayPage: View {
     let illustrationFailure: (String) -> Void
 
     @AppStorage(TranscriptReadingBoundary.defaultsKey) private var earlyHour = TranscriptReadingBoundary.defaultHour
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var sunsetClockTick = 0
+    @State private var sunClockTick = 0
 
     private var isToday: Bool { day == TimelineDay(Date()) }
     private var hasIllustrations: Bool { illustrations != nil && !dayIllustrations.isEmpty }
@@ -869,12 +868,15 @@ private struct TimelineDayPage: View {
         let expanded = reading.earlyExpanded ?? TranscriptReadingBoundary.initiallyExpanded(
             hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
         let visible = expanded ? windows : daytime
-        let _ = sunsetClockTick
+        let _ = sunClockTick
+        let now = Date()
+        let renderedSunCount = dayContext?.sun?.occurredEvents(by: now).count ?? 0
         let spineEntries = TimelinePresentation.spineEntries(
             windows: visible,
             dayContext: dayContext,
             historicalBackfillDisplay: reading.backfillExpanded ? .expanded : .collapsed,
-            now: Date()
+            hasAnyWindows: !windows.isEmpty,
+            now: now
         )
         let hasEarlyRow = !early.isEmpty
 
@@ -952,17 +954,17 @@ private struct TimelineDayPage: View {
                             ) {
                                 reading.backfillExpanded.toggle()
                             }
-                        case .sunset(let timeLabel, _):
+                        case .sun(let kind, let timeLabel, _):
                             TimelineAmbientSpineRow(
                                 timeLabel: timeLabel,
-                                symbolName: "sunset.fill",
-                                symbolColor: TimelineAccentColors.amber,
-                                title: String(localized: "日落"),
+                                symbolName: kind.symbolName,
+                                symbolColor: kind.symbolColor,
+                                title: kind.displayTitle,
                                 trailingLabel: nil,
                                 connected: connected,
                                 continuesFromPrevious: continues,
                                 canvasColor: MoMoPalette.canvas,
-                                accessibilityID: "timeline.ambient.sunset"
+                                accessibilityID: kind.accessibilityID
                             )
                         case .workout(_, let timeLabel, _, let symbolName, let title, let durationMinutes):
                             TimelineAmbientSpineRow(
@@ -1059,17 +1061,8 @@ private struct TimelineDayPage: View {
         // regrouping replaces a row ID, scrollTo(id:) can otherwise align that
         // inset target horizontally and consume the 24pt page margin.
         .padding(.horizontal, 24)
-        .task(id: dayContext?.sun?.sunset) {
-            guard let sunset = dayContext?.sun?.sunset else { return }
-            let delay = sunset.timeIntervalSinceNow
-            guard delay > 0, delay <= 86_400 else { return }
-            do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
-            sunsetClockTick &+= 1
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active, let sunset = dayContext?.sun?.sunset, sunset <= Date() {
-                sunsetClockTick &+= 1
-            }
+        .observeSunTransitions(sun: dayContext?.sun, renderedCount: renderedSunCount) {
+            sunClockTick &+= 1
         }
     }
 }

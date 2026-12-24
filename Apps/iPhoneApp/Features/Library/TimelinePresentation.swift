@@ -155,7 +155,7 @@ enum HistoricalBackfillDisplay: Equatable {
 enum TimelineSpineEntry: Identifiable {
     case window(TimelineWindow)
     case backfillGroup(id: String, timeLabel: String, count: Int, totalDuration: TimeInterval, timestamp: Date)
-    case sunset(timeLabel: String, timestamp: Date)
+    case sun(kind: DaySunSummary.EventKind, timeLabel: String, timestamp: Date)
     case workout(id: String, timeLabel: String, timestamp: Date, symbolName: String, title: String, durationMinutes: Int)
     case exercise(minutes: Int, workoutCount: Int)
 
@@ -163,7 +163,7 @@ enum TimelineSpineEntry: Identifiable {
         switch self {
         case .window(let w): return "window:\(w.id.key)"
         case .backfillGroup(let id, _, _, _, _): return id
-        case .sunset(_, let date): return "sunset:\(Int(date.timeIntervalSince1970))"
+        case .sun(let kind, _, let date): return "\(kind.rawValue):\(Int(date.timeIntervalSince1970))"
         case .workout(let id, _, _, _, _, _): return id
         case .exercise(let minutes, _): return "exercise:\(minutes)"
         }
@@ -224,8 +224,8 @@ enum TimelinePresentation {
         return names.joined(separator: "、")
     }
 
-    /// Merges chronological transcript windows with timed workouts and the day's sunset anchor
-    /// (positioned at their real wall-clock timestamps; sunset is only shown once `sunset <= now`).
+    /// Merges chronological transcript windows with timed workouts and the day's solar anchors
+    /// (sunrise & sunset positioned at their real wall-clock timestamps once `timestamp <= now`).
     /// Falls back to an all-day exercise row at the bottom only when the day has Exercise ring
     /// minutes without explicit HKWorkout entries.
     static func isHistoricalPendingBackfill(_ window: TimelineWindow, latestTranscribedStart: Date?) -> Bool {
@@ -239,14 +239,14 @@ enum TimelinePresentation {
         windows: [TimelineWindow],
         dayContext: TimelineDayContext?,
         historicalBackfillDisplay: HistoricalBackfillDisplay = .flat,
+        hasAnyWindows: Bool? = nil,
         now: Date = Date(),
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
         let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
         let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
-        let sunsetDate = dayContext?.sun?.sunset
-        let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
-        let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+        let hasTimelineContent = (hasAnyWindows ?? !windows.isEmpty) || hasExercise || dayContext?.weather != nil
+        let sunEvents = hasTimelineContent ? (dayContext?.sun?.occurredEvents(by: now) ?? []) : []
 
         let latestTranscribedStart: Date? = historicalBackfillDisplay != .flat
             ? windows.filter { $0.paragraphs.contains(where: \.hasReadableText) }.map(\.id.start).max()
@@ -271,20 +271,21 @@ enum TimelinePresentation {
         timed.reserveCapacity(
             primaryWindows.count
                 + workouts.count
-                + (showSunset ? 1 : 0)
+                + sunEvents.count
                 + (historicalBackfill.isEmpty ? 0 : 1 + (showExpandedBackfill ? historicalBackfill.count : 0))
         )
 
-        if showSunset, let sunset = sunsetDate {
-            let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
-                ?? fallbackTimeZone.secondsFromGMT(for: sunset)
+        for (idx, event) in sunEvents.enumerated() {
+            let offset = dayContext?.sun?.timezoneOffsetSeconds
+                ?? fallbackTimeZone.secondsFromGMT(for: event.timestamp)
             timed.append((
-                timestamp: sunset.timeIntervalSince1970,
+                timestamp: event.timestamp.timeIntervalSince1970,
                 priority: 0,
-                order: 0,
-                entry: .sunset(
-                    timeLabel: TimelineDate.time(sunset, offset: sunsetOffset),
-                    timestamp: sunset
+                order: idx,
+                entry: .sun(
+                    kind: event.kind,
+                    timeLabel: TimelineDate.time(event.timestamp, offset: offset),
+                    timestamp: event.timestamp
                 )
             ))
         }

@@ -348,26 +348,40 @@ final class DesktopModel {
     }
 
     /// Resolves day ambient context synced from iPhone, falling back to zero-network local NOAA solar
-    /// times when a day's life illustrations carry verified GPS coordinates.
+    /// times when synced sun data is absent and a day's life illustrations carry verified GPS coordinates.
     func resolvedDayContext(forDayKey key: String) -> TimelineDayContext? {
-        let synced = dayContexts[key]
-        if synced?.sun?.sunset != nil {
+        let coord = lifeIllustrations.readyItems(forDay: key).compactMap(\.coordinate).first
+        return Self.resolvedDayContext(
+            forDayKey: key,
+            synced: dayContexts[key],
+            coordinate: coord.map { ($0.latitude, $0.longitude) }
+        )
+    }
+
+    static func resolvedDayContext(
+        forDayKey key: String,
+        synced: TimelineDayContext?,
+        coordinate: (latitude: Double, longitude: Double)?,
+        timeZone: TimeZone = .current
+    ) -> TimelineDayContext? {
+        if synced?.sun != nil {
             return synced
         }
-        guard let coord = lifeIllustrations.readyItems(forDay: key).compactMap(\.coordinate).first,
+        guard let coord = coordinate,
               let solar = SolarCalculator.solarTimes(
                 forDayKey: key,
                 latitude: coord.latitude,
                 longitude: coord.longitude,
-                timeZone: .current
+                timeZone: timeZone
               ),
               solar.sunrise != nil || solar.sunset != nil else {
             return synced
         }
+        let referenceDate = solar.sunset ?? solar.sunrise
         let sun = DaySunSummary(
             sunrise: solar.sunrise,
             sunset: solar.sunset,
-            timezoneOffsetSeconds: solar.sunset.map { TimeZone.current.secondsFromGMT(for: $0) } ?? TimeZone.current.secondsFromGMT(),
+            timezoneOffsetSeconds: referenceDate.map { timeZone.secondsFromGMT(for: $0) } ?? timeZone.secondsFromGMT(),
             source: "local_noaa"
         )
         return TimelineDayContext(

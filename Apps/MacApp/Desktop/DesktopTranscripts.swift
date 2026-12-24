@@ -221,7 +221,7 @@ struct DesktopSources: View {
     @State private var expandedDays: [String: Bool] = [:]
     @State private var selectedSpanID: String?
     @State private var revealWindowID: String?
-    @State private var sunsetClockTick = 0
+    @State private var sunClockTick = 0
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     private let calendar = Calendar.current
     private let defaultLocalOffset = TimeZone.current.secondsFromGMT()
@@ -405,18 +405,6 @@ struct DesktopSources: View {
             guard isActive else { return }
             await model.loadContextIfStale(maxAge: 10)
         }
-        .task(id: model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset) {
-            guard let sunset = model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset else { return }
-            let delay = sunset.timeIntervalSinceNow
-            guard delay > 0, delay <= 86_400 else { return }
-            do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
-            sunsetClockTick &+= 1
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if let sunset = model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset, sunset <= Date() {
-                sunsetClockTick &+= 1
-            }
-        }
         .onChange(of: model.dayStartHour) {
             expandedDays.removeAll()
             expandedDays[selectedDayKey] = TranscriptReadingBoundary.initiallyExpanded(
@@ -439,13 +427,16 @@ struct DesktopSources: View {
         }
     }
 
-    private func buildTimelineEntries(
+    static func buildTimelineEntries(
         currentVisible: [DesktopTranscriptWindow],
         early: [DesktopTranscriptWindow],
         daytime: [DesktopTranscriptWindow],
         expanded: Bool,
         activeWindowID: String?,
         dayContext: TimelineDayContext?,
+        query: String,
+        dayStartHour: Int,
+        calendar: Calendar = .current,
         now: Date = Date()
     ) -> [MacTranscriptListEntry] {
         var entries: [MacTranscriptListEntry] = []
@@ -453,7 +444,7 @@ struct DesktopSources: View {
         if !isSearching && !early.isEmpty {
             entries.append(.earlyHeader(
                 count: early.count,
-                rangeText: "00:00–" + TranscriptReadingBoundary.label(for: model.dayStartHour),
+                rangeText: "00:00–" + TranscriptReadingBoundary.label(for: dayStartHour),
                 isExpanded: expanded
             ))
         }
@@ -505,26 +496,25 @@ struct DesktopSources: View {
 
         let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
         let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
-        let sunsetDate = dayContext?.sun?.sunset
-        let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
-        let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+        let hasTimelineContent = !currentVisible.isEmpty || hasExercise || dayContext?.weather != nil
+        let sunEvents = hasTimelineContent ? (dayContext?.sun?.occurredEvents(by: now) ?? []) : []
 
         var timed: [(timestamp: Double, priority: Int, order: Int, entry: MacTranscriptListEntry)] = []
-        timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))
+        timed.reserveCapacity(windows.count + workouts.count + sunEvents.count)
 
-        if showSunset, let sunset = sunsetDate {
-            let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
-                ?? calendar.timeZone.secondsFromGMT(for: sunset)
+        for (idx, event) in sunEvents.enumerated() {
+            let offset = dayContext?.sun?.timezoneOffsetSeconds
+                ?? calendar.timeZone.secondsFromGMT(for: event.timestamp)
             timed.append((
-                timestamp: sunset.timeIntervalSince1970,
+                timestamp: event.timestamp.timeIntervalSince1970,
                 priority: 0,
-                order: 0,
+                order: idx,
                 entry: .ambient(
-                    id: "ambient|sunset|\(Int(sunset.timeIntervalSince1970))",
-                    timeLabel: formatClock(sunset, offset: sunsetOffset),
-                    symbolName: "sunset.fill",
-                    tone: .amber,
-                    title: String(localized: "日落"),
+                    id: "ambient|\(event.kind.rawValue)|\(Int(event.timestamp.timeIntervalSince1970))",
+                    timeLabel: formatClock(event.timestamp, offset: offset),
+                    symbolName: event.kind.symbolName,
+                    tone: event.kind == .sunrise ? .amber : .orange,
+                    title: event.kind.displayTitle,
                     trailingLabel: ""
                 )
             ))
@@ -601,15 +591,20 @@ struct DesktopSources: View {
             hour: model.dayStartHour
         )
         let currentDayContext = query.isEmpty ? model.resolvedDayContext(forDayKey: selectedDayKey) : nil
-        let _ = sunsetClockTick
-        let entries = buildTimelineEntries(
+        let _ = sunClockTick
+        let now = Date()
+        let renderedSunCount = currentDayContext?.sun?.occurredEvents(by: now).count ?? 0
+        let entries = Self.buildTimelineEntries(
             currentVisible: currentVisible,
             early: early,
             daytime: daytime,
             expanded: expanded,
             activeWindowID: activeWindowID,
             dayContext: currentDayContext,
-            now: Date()
+            query: query,
+            dayStartHour: model.dayStartHour,
+            calendar: calendar,
+            now: now
         )
         let currentDayIllustrations = (!searching && query.isEmpty) ? dayIllustrations : []
 
@@ -801,7 +796,7 @@ struct DesktopSources: View {
                                             TimelineAmbientSpineRow(
                                                 timeLabel: item.timeLabel,
                                                 symbolName: item.symbolName,
-                                                symbolColor: item.tone == .amber ? TimelineAccentColors.amber : TimelineAccentColors.green,
+                                                symbolColor: item.tone.swiftUIColor,
                                                 title: item.title,
                                                 trailingLabel: item.trailingLabel.isEmpty ? nil : item.trailingLabel,
                                                 connected: idx < ambientOnly.count - 1,
@@ -894,6 +889,9 @@ struct DesktopSources: View {
         }
         .onChange(of: currentVisible.isEmpty, initial: true) { _, empty in
             if !empty, expandedDays[selectedDayKey] == nil { expandedDays[selectedDayKey] = expanded }
+        }
+        .observeSunTransitions(sun: currentDayContext?.sun, renderedCount: renderedSunCount) {
+            sunClockTick &+= 1
         }
     }
 
@@ -1005,7 +1003,18 @@ struct DesktopSources: View {
 
 enum MacTranscriptAmbientTone: Equatable {
     case amber
+    case orange
     case green
+
+    var swiftUIColor: Color {
+        switch self {
+        case .amber: return TimelineAccentColors.amber
+        case .orange: return TimelineAccentColors.orange
+        case .green: return TimelineAccentColors.green
+        }
+    }
+
+    var nsColor: NSColor { NSColor(swiftUIColor) }
 }
 
 enum MacTranscriptListEntry: Equatable {
@@ -1400,9 +1409,7 @@ final class MacTranscriptRowCellView: NSTableCellView {
             timeBadgeLabel.textColor = muted
             headlineLabel.textColor = ink
             durationLabel.textColor = muted
-            ambientIconView.contentTintColor = tone == .amber
-                ? NSColor(srgbRed: 0.95, green: 0.72, blue: 0.29, alpha: 1.0)
-                : NSColor(srgbRed: 0.27, green: 0.77, blue: 0.40, alpha: 1.0)
+            ambientIconView.contentTintColor = tone.nsColor
 
         case .none:
             selectionBarView.isHidden = true
