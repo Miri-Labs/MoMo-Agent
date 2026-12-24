@@ -3005,28 +3005,42 @@ class SuperAgentGateway:
         silent: bool = False,
         daytime_update: bool = False,
     ) -> dict | None:
+        import interest_reading
         import memory_review
         import morning_briefing
 
+        day_hour = read_day_start_hour(self.data)
+        now_dt = datetime.now()
+
         def due_day():
-            now = datetime.now()
+            cur = datetime.now()
             if force or silent:
-                return now.date().isoformat()
-            return now.date().isoformat() if now.hour >= read_day_start_hour(self.data) else None
+                return cur.date().isoformat()
+            return cur.date().isoformat() if cur.hour >= day_hour else None
 
         if self._background_hold():
             return None
         day = due_day()
         if not day:
             return None
-        # Recognise dated bubbles from releases which used a content hash for the key.
+        # Recognise dated bubbles from releases which used a content hash for the key,
+        # AND editions already persisted after today's day_start_hour (including calm 0-item days
+        # that intentionally skip posting a Chat bubble).
         heading = "# 晨间简报 · " + day
-        if not force and not silent and self.store.db.execute(
-            "SELECT 1 FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%' "
-            "AND (source_key=? OR trim(substr(content,1,instr(content || char(10),char(10))-1)) LIKE ?)",
-            ("dream-briefing:" + day, "# %" + day + "%"),
-        ).fetchone():
-            return None
+        ir_store = interest_reading.InterestReadingStore(self.data)
+        today_gate = now_dt.replace(hour=day_hour, minute=0, second=0, microsecond=0)
+        delivered_ts: float | None = None
+        with suppress(Exception):
+            delivered_ts = ir_store.get_delivered_briefing_at(day)
+        if not force and not silent:
+            if delivered_ts is not None and datetime.fromtimestamp(delivered_ts) >= today_gate:
+                return None
+            if self.store.db.execute(
+                "SELECT 1 FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%' "
+                "AND (source_key=? OR trim(substr(content,1,instr(content || char(10),char(10))-1)) LIKE ?)",
+                ("dream-briefing:" + day, "# %" + day + "%"),
+            ).fetchone():
+                return None
 
         # Kick off 'Related to your interests' discovery and Work/Life Todos in parallel (never blocks BRIEFING.md).
         with suppress(Exception):
@@ -3041,7 +3055,6 @@ class SuperAgentGateway:
             if alt.is_file():
                 note = alt
         markdown = note.read_text(encoding="utf-8").strip() if note.is_file() else ""
-        now_dt = datetime.now()
         needs_regen = force or silent or morning_briefing.should_regenerate_morning_briefing(
             note if note.is_file() else None, markdown, day, self.data, now_dt
         )
@@ -3053,7 +3066,7 @@ class SuperAgentGateway:
                 return None
             generated_ok = False
             markdown = heading + "\n\n" + fallback
-            if bundle["evidence_json"]:
+            if bundle["evidence_json"] or bundle.get("todo_ledger"):
                 prompt = morning_briefing.build_morning_briefing_prompt(
                     day,
                     bundle,
@@ -3062,10 +3075,21 @@ class SuperAgentGateway:
                 )
                 try:
                     usage_token = _ONESHOT_USAGE_SOURCE.set("today_briefing")
+                    is_rich = bool(bundle.get("has_rich_context"))
+                    oneshot_timeout = 200.0 if is_rich else 105.0
+                    oneshot_kwargs = (
+                        {"timeout": oneshot_timeout, "reasoning_effort": "high", "max_tokens": 8192}
+                        if is_rich
+                        else {"timeout": oneshot_timeout, "max_tokens": 1024}
+                    )
                     try:
                         generated = await asyncio.wait_for(
-                            asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
-                            timeout=110 if bundle.get("has_rich_context") else 105,
+                            asyncio.to_thread(
+                                self._call_configured_llm_oneshot,
+                                prompt,
+                                **oneshot_kwargs,
+                            ),
+                            timeout=oneshot_timeout + 15.0,
                         )
                     finally:
                         _ONESHOT_USAGE_SOURCE.reset(usage_token)
@@ -3086,7 +3110,7 @@ class SuperAgentGateway:
             if silent and not generated_ok:
                 # Never overwrite a good existing edition with a terse fallback during silent daytime updates.
                 return None
-            if generated_ok and (bundle.get("has_rich_context") or force or silent):
+            if generated_ok:
                 with suppress(Exception):
                     from momo_memory import MoMoMemory
                     momo_mem = MoMoMemory(self.data)
@@ -3095,22 +3119,27 @@ class SuperAgentGateway:
                         note.write_text(markdown.rstrip() + "\n", encoding="utf-8")
 
         if force or silent or due_day() == day:
-            now_ts = time.time()
+            now_ts = datetime.now().timestamp()
             saved_edition = False
-            with suppress(Exception):
-                import interest_reading
-                interest_reading.InterestReadingStore(self.data).save_briefing_edition(day, markdown, now=now_ts)
-                saved_edition = True
+            if needs_regen or delivered_ts is None:
+                with suppress(Exception):
+                    ir_store.save_briefing_edition(day, markdown, now=now_ts)
+                    saved_edition = True
             if saved_edition:
                 self._notify_today_changed()
-            if silent:
-                log.info("Silently refreshed Today edition for %s at %s", day, now_dt.strftime("%H:%M"))
+            if silent or not morning_briefing.has_briefing_items(markdown):
+                log.info(
+                    "Stored Today briefing without chat bubble (day=%s silent=%s has_items=%s)",
+                    day,
+                    silent,
+                    morning_briefing.has_briefing_items(markdown),
+                )
                 return {
                     "day": day,
                     "message_id": None,
                     "briefing_markdown": markdown,
                     "chat_content": None,
-                    "silent": True,
+                    "silent": silent,
                 }
             key = f"dream-briefing:{day}:r{int(now_ts * 1000)}" if force else "dream-briefing:" + day
             chat_body = memory_review.format_briefing_chat_message(markdown)

@@ -1016,20 +1016,26 @@ def build_anthropic_kwargs_for_llm(
     caps = ReasoningCapabilities.from_mapping(llm.get("reasoning") if isinstance(llm, dict) else None)
     reasoning_config: dict[str, Any] = {"enabled": False}
     effective_max_tokens = max(1, int(max_tokens))
-    if caps is not None and caps.adaptive and caps.mandatory:
+    req_effort = str(reasoning_effort or "").strip().lower()
+    effort: str | None = None
+    if caps is not None and caps.adaptive and (caps.mandatory or req_effort):
         effort = caps.resolve_effort(reasoning_effort)
-        if effort:
-            reasoning_config = {"adaptive": True, "effort": effort}
-            if effective_max_tokens >= _ADAPTIVE_THINKING_MIN_REQUEST_TOKENS:
-                expanded = effective_max_tokens + min(
-                    effective_max_tokens,
-                    _ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS,
-                )
-                max_cap = llm.get("default_max_tokens") if isinstance(llm, dict) else None
-                if isinstance(max_cap, int) and not isinstance(max_cap, bool) and max_cap > 0:
-                    effective_max_tokens = min(expanded, max_cap)
-                else:
-                    effective_max_tokens = expanded
+    elif req_effort in ("low", "medium", "high", "xhigh", "max"):
+        norm_lower = _normalize_model_name(model).lower()
+        if "claude" in norm_lower and not any(s in norm_lower for s in _LEGACY_MANUAL_THINKING_CLAUDE):
+            effort = "max" if req_effort == "xhigh" else req_effort
+    if effort:
+        reasoning_config = {"adaptive": True, "effort": effort}
+        if effective_max_tokens >= _ADAPTIVE_THINKING_MIN_REQUEST_TOKENS:
+            expanded = effective_max_tokens + min(
+                effective_max_tokens,
+                _ADAPTIVE_THINKING_MAX_HEADROOM_TOKENS,
+            )
+            max_cap = llm.get("default_max_tokens") if isinstance(llm, dict) else None
+            if isinstance(max_cap, int) and not isinstance(max_cap, bool) and max_cap > 0:
+                effective_max_tokens = min(expanded, max_cap)
+            else:
+                effective_max_tokens = expanded
     return build_anthropic_kwargs(
         model=model,
         messages=messages,
