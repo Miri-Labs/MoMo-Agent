@@ -931,14 +931,6 @@ struct MemoryCardDigest: Equatable, Sendable {
     }
 }
 
-struct MemoryVaultRowMeta: Equatable, Sendable {
-    let title: String
-    let symbol: String
-    let badgeTitle: String
-    let dateBadge: String?
-    let shortJournalDate: String?
-}
-
 struct MemoryVaultFolderNode: Identifiable, Equatable, Sendable {
     let id: String              // Full relative folder path, e.g. "projects", "projects/AI访谈", "core"
     let name: String            // Display title of this folder level
@@ -1247,11 +1239,11 @@ struct MemoryVaultTree: Equatable, Sendable {
 struct MemoryVaultSnapshot: Equatable, Sendable {
     let activeMemories: [ContextMemory]
     let byID: [String: ContextMemory]
-    let rowMetaByID: [String: MemoryVaultRowMeta]
     let searchTextByID: [String: String]
     let tree: MemoryVaultTree
-    let folders: [DreamMemorySection]
-    let defaultExpandedFolderIDs: Set<String>
+    let overview: MemoryOverviewSnapshot
+    let pathTitles: [String: String]
+    let overviewReferenceDay: Date?
     let flatVisibleItems: [ContextMemory]
     let siblingsByMemoryID: [String: [ContextMemory]]
     let childrenByParentID: [String: [ContextMemory]]
@@ -1261,11 +1253,11 @@ struct MemoryVaultSnapshot: Equatable, Sendable {
     static let empty = MemoryVaultSnapshot(
         activeMemories: [],
         byID: [:],
-        rowMetaByID: [:],
         searchTextByID: [:],
         tree: .empty,
-        folders: [],
-        defaultExpandedFolderIDs: [],
+        overview: .empty,
+        pathTitles: [:],
+        overviewReferenceDay: nil,
         flatVisibleItems: [],
         siblingsByMemoryID: [:],
         childrenByParentID: [:],
@@ -1273,28 +1265,21 @@ struct MemoryVaultSnapshot: Equatable, Sendable {
         briefingDocument: nil
     )
 
-    nonisolated static func build(from memories: [ContextMemory]) -> MemoryVaultSnapshot {
+    nonisolated static func build(
+        from memories: [ContextMemory],
+        referenceDate: Date = Date()
+    ) -> MemoryVaultSnapshot {
         let active = memories.filter { $0.status != "forgotten" }
         guard !active.isEmpty else { return .empty }
 
         var byID: [String: ContextMemory] = [:]
         byID.reserveCapacity(active.count)
-        var rowMetaByID: [String: MemoryVaultRowMeta] = [:]
-        rowMetaByID.reserveCapacity(active.count)
         var searchTextByID: [String: String] = [:]
         searchTextByID.reserveCapacity(active.count)
 
         for item in active {
             byID[item.id] = item
             let digest = MemoryCardDigest.cached(for: item)
-            let shortDate: String? = (item.kind == "journal") ? digest.dateBadge.map { String($0.suffix(5)) } : nil
-            rowMetaByID[item.id] = MemoryVaultRowMeta(
-                title: digest.title,
-                symbol: digest.badge.symbol,
-                badgeTitle: digest.badge.title,
-                dateBadge: digest.dateBadge,
-                shortJournalDate: shortDate
-            )
             let pathText = item.path ?? ""
             searchTextByID[item.id] = "\(digest.title)\n\(pathText)\n\(digest.badge.title)\n\(item.text)".lowercased()
             // Only prewarm BRIEFING.md eagerly; warming hundreds of notebook files on cold start burns CPU
@@ -1308,8 +1293,9 @@ struct MemoryVaultSnapshot: Equatable, Sendable {
         }
 
         let tree = MemoryVaultTree.build(from: active)
-        let folders = DreamMemoryCategory.directoryFolders(from: active)
-        let defaultExpanded = tree.defaultExpandedFolderIDs
+        let referenceDay = Calendar.autoupdatingCurrent.startOfDay(for: referenceDate)
+        let pathTitles = MemoryOverviewSnapshot.buildPathTitleMap(from: active)
+        let overview = MemoryOverviewSnapshot.build(from: active, referenceDate: referenceDay, pathTitles: pathTitles)
         let flatItems = tree.flatOrderedItems
 
         var siblingsByID: [String: [ContextMemory]] = [:]
@@ -1337,11 +1323,11 @@ struct MemoryVaultSnapshot: Equatable, Sendable {
         return MemoryVaultSnapshot(
             activeMemories: active,
             byID: byID,
-            rowMetaByID: rowMetaByID,
             searchTextByID: searchTextByID,
             tree: tree,
-            folders: folders,
-            defaultExpandedFolderIDs: defaultExpanded,
+            overview: overview,
+            pathTitles: pathTitles,
+            overviewReferenceDay: referenceDay,
             flatVisibleItems: flatItems,
             siblingsByMemoryID: siblingsByID,
             childrenByParentID: childrenMap,
@@ -1352,19 +1338,6 @@ struct MemoryVaultSnapshot: Equatable, Sendable {
 
     func filteredTree(matching rawQuery: String) -> MemoryVaultTree {
         tree.filtered(matching: rawQuery, searchTextByID: searchTextByID)
-    }
-
-    func filteredFolders(matching rawQuery: String) -> [DreamMemorySection] {
-        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return folders }
-        return folders.compactMap { folder in
-            let matches = folder.items.filter { item in
-                (searchTextByID[item.id] ?? "").contains(q)
-            }
-            return matches.isEmpty
-                ? nil
-                : DreamMemorySection(id: folder.id, title: folder.title, subtitle: folder.subtitle, items: matches)
-        }
     }
 }
 

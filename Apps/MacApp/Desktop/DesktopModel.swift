@@ -223,6 +223,10 @@ final class DesktopModel {
     var sources: [ContextSource] = []
     var dayContexts: [String: TimelineDayContext] = [:]
     var vaultSnapshot: MemoryVaultSnapshot = .empty
+    private(set) var activeWorkspaceID: UUID?
+    var memoryGraph: MemoryGraphSnapshot?
+    var isRefreshingMemoryGraph = false
+    var memoryGraphFailure: String?
     var transcriptSnapshot: DesktopTranscriptSnapshot = .empty
     @ObservationIgnored private var transcriptVersionCounter: UInt64 = 0
     var memoryError: String?
@@ -238,6 +242,9 @@ final class DesktopModel {
     @ObservationIgnored private var lastContextRefreshAt = Date.distantPast
     @ObservationIgnored private var notebookRevision: Int64?
     @ObservationIgnored private var lastMemoriesWatermark: String?
+    @ObservationIgnored private var lastMemoryGraphWatermark: String?
+    @ObservationIgnored private var memoryGraphGeneration = UUID()
+    @ObservationIgnored private var memoryGraphTask: Task<Void, Never>?
     @ObservationIgnored private var lastSourcesWatermark: String?
     @ObservationIgnored private var lastSourcesDayStartHour: Int?
     @ObservationIgnored private var transcriptSnapshotDayHour: Int?
@@ -688,8 +695,19 @@ final class DesktopModel {
     }
 
     private func loadConnection() throws {
+        let previousWorkspaceID = connection?.workspaceID
         let credentialDirectory = liveSourceDirectory ?? dataDirectory
         connection = try JSONDecoder().decode(AgentConnection.self, from: Data(contentsOf: credentialDirectory.appendingPathComponent("connection.json")))
+        activeWorkspaceID = connection?.workspaceID
+        memoryGraphFailure = nil
+        if let previousWorkspaceID, connection?.workspaceID != previousWorkspaceID {
+            memoryGraphGeneration = UUID()
+            memoryGraphTask?.cancel()
+            memoryGraphTask = nil
+            memoryGraph = nil
+            lastMemoryGraphWatermark = nil
+            isRefreshingMemoryGraph = false
+        }
         key = try String(contentsOf: credentialDirectory.appendingPathComponent("api-key"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
         if let connection, let url = connection.dataURL {
             lifeIllustrations.configure(client: try dataClient(for: connection, url: url), scope: connection.workspaceID.uuidString)
@@ -1687,6 +1705,17 @@ final class DesktopModel {
                         vaultSnapshot = builtVault
                     }
                 }
+                let rawGraphWatermark = contextStatus.memoryGraphWatermark?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let graphWatermark = (rawGraphWatermark?.isEmpty == false) ? rawGraphWatermark : nil
+                if memoryGraph != nil {
+                    let graphStale = (graphWatermark != nil && graphWatermark != lastMemoryGraphWatermark)
+                        || (graphWatermark == nil && fetchedMemories?.items != nil)
+                    if graphStale {
+                        Task { [weak self] in
+                            await self?.refreshMemoryGraph(force: false)
+                        }
+                    }
+                }
                 if let recordings = fetchedSources {
                     lastSourcesWatermark = srcWatermark
                     lastSourcesDayStartHour = currentStartHour
@@ -1732,6 +1761,77 @@ final class DesktopModel {
             }
             runSilent = true
         } while contextRefreshRequested && !Task.isCancelled
+    }
+
+    func refreshOverviewForCurrentDayIfNeeded() async {
+        guard !vaultSnapshot.activeMemories.isEmpty else { return }
+        let today = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+        guard vaultSnapshot.overviewReferenceDay != today else { return }
+        let snapshotMemories = memories
+        let rebuilt = await Task.detached(priority: .userInitiated) {
+            MemoryVaultSnapshot.build(from: snapshotMemories, referenceDate: today)
+        }.value
+        guard !Task.isCancelled, memories == snapshotMemories else { return }
+        vaultSnapshot = rebuilt
+    }
+
+    func refreshMemoryGraph(force: Bool = false) async {
+        while let existing = memoryGraphTask, !existing.isCancelled {
+            await existing.value
+            if !force { return }
+        }
+        guard let connection, let url = connection.dataURL else {
+            if memoryGraph == nil {
+                memoryGraphFailure = String(localized: "Mac 尚未连接。")
+            }
+            return
+        }
+        let expectedWorkspace = connection.workspaceID
+        let sinceWatermark = (force || (memoryGraph?.version ?? 0) < 2) ? nil : memoryGraph?.watermark
+        let client: AgentClient
+        do {
+            client = try dataClient(for: connection, url: url)
+        } catch {
+            if memoryGraph == nil {
+                memoryGraphFailure = error.localizedDescription
+            }
+            return
+        }
+
+        let owner = UUID()
+        memoryGraphGeneration = owner
+        isRefreshingMemoryGraph = true
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.memoryGraphGeneration == owner {
+                    self.isRefreshingMemoryGraph = false
+                }
+            }
+            do {
+                let response = try await client.memoryGraph(sinceWatermark: sinceWatermark, forceRefresh: force)
+                guard let self, !Task.isCancelled, self.memoryGraphGeneration == owner else { return }
+                guard self.connection?.workspaceID == expectedWorkspace else { return }
+                if let ws = response.workspaceId, ws != expectedWorkspace { return }
+                self.memoryGraphFailure = nil
+                let normalizedWatermark = response.watermark.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !normalizedWatermark.isEmpty {
+                    self.lastMemoryGraphWatermark = normalizedWatermark
+                }
+                if !response.unchanged, let snap = response.snapshot {
+                    self.memoryGraph = snap
+                }
+            } catch {
+                guard let self, self.memoryGraphGeneration == owner, !AgentTransportFailure.isCancelled(error) else { return }
+                if self.memoryGraph == nil {
+                    self.memoryGraphFailure = error.localizedDescription
+                }
+            }
+        }
+        memoryGraphTask = task
+        await task.value
+        if memoryGraphGeneration == owner {
+            memoryGraphTask = nil
+        }
     }
 
     func forgetMemory(_ memory: ContextMemory) async throws {
