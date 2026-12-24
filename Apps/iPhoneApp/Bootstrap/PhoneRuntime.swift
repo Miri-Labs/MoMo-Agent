@@ -125,6 +125,9 @@ final class PhoneRuntime {
             },
             onAuthenticationRequired: { [weak remoteAgent] error in
                 remoteAgent?.store?.recordConnectionFailure(error)
+            },
+            shouldYieldForPriorityTransfer: { [weak remoteAgent] in
+                remoteAgent?.store?.hasActiveOutboxUpload == true
             }
         )
         refreshCallback = { [weak self] in
@@ -148,6 +151,10 @@ final class PhoneRuntime {
         remoteAgent.onConnectionConfirmed = { [weak uploader, weak dayContext] in
             uploader?.handleNetworkPathRecovered()
             dayContext?.flushPendingSyncToMac()
+        }
+        remoteAgent.onOutboxUploadActivityChanged = { [weak self] uploadActive in
+            guard let self, !uploadActive, self.isForeground, self.uploader.hasPendingWork else { return }
+            self.uploader.requestUpload()
         }
         remoteAgent.onHealthDisabled = { [weak dayContext] in
             dayContext?.handleHealthDisabled()

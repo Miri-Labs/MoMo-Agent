@@ -105,6 +105,7 @@ final class PhoneRemoteAgent {
     @ObservationIgnored var onAudioRelayCycle: (@MainActor (ContinuousClock.Instant?) async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
+    @ObservationIgnored var onOutboxUploadActivityChanged: (@MainActor (Bool) -> Void)?
     @ObservationIgnored var onRemoteTranscriptsInvalidated: (@MainActor () -> Void)?
     @ObservationIgnored var onRemoteSummariesInvalidated: (@MainActor () -> Void)?
     private(set) var connection: AgentConnection?
@@ -127,6 +128,9 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var deferredAncillarySyncTask: Task<Void, Never>?
     @ObservationIgnored private var deferredAncillarySyncToken = UUID()
     @ObservationIgnored private var ancillaryContentRefresh: Task<Void, Never>?
+    @ObservationIgnored private var foregroundContextSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var foregroundContextSyncToken = UUID()
+    @ObservationIgnored private var foregroundContextSyncRequested = false
     @ObservationIgnored private var hasCompletedInitialColdAncillary = false
     @ObservationIgnored var isChatTabPreferredForColdStart = false
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
@@ -191,13 +195,15 @@ final class PhoneRemoteAgent {
                 guard let self else { throw CancellationError() }
                 let isColdBackgroundWake = !self.active && self.store?.isObserving != true && !self.replyContinuation.isActive
                 if self.connection?.network == "tailscale" {
-                    let shouldBreakDERP = self.tailnet.shouldBreakDERPForBackgroundWake()
-                    let armedFreshBreakDERP = await self.tailnet.ensureForegroundReady(
-                        peer: self.connection?.baseURL.host,
-                        breakDERP: isColdBackgroundWake && shouldBreakDERP
-                    )
-                    if isColdBackgroundWake && shouldBreakDERP && armedFreshBreakDERP {
-                        self.store?.noteTransportRecovery()
+                    if !self.active || self.tailnet.state != "Running" {
+                        let shouldBreakDERP = self.tailnet.shouldBreakDERPForBackgroundWake()
+                        let armedFreshBreakDERP = await self.tailnet.ensureForegroundReady(
+                            peer: self.connection?.baseURL.host,
+                            breakDERP: isColdBackgroundWake && shouldBreakDERP
+                        )
+                        if isColdBackgroundWake && shouldBreakDERP && armedFreshBreakDERP {
+                            self.store?.noteTransportRecovery()
+                        }
                     }
                 } else if self.connection?.network == "relay" {
                     if isColdBackgroundWake && self.needsRelayForegroundReset {
@@ -208,34 +214,19 @@ final class PhoneRemoteAgent {
                 } else {
                     self.network?.resume()
                 }
-                if let store = self.store, store.hasPendingOutboxDelivery {
+                if let store = self.store, store.hasPendingOutboxDelivery, !self.active {
                     try await store.deliverPendingInBackground()
                 }
-                guard let context = self.context else { return }
+                guard !self.active, self.context != nil else { return }
                 do {
                     try await self.onAudioRelayCycle?(self.contextDelivery.currentPassDeadline)
                 } catch {
                     if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
                     throw error
                 }
-                if context.needsDelivery { try await context.synchronize(includeMemories: false) }
-                if self.interestReading.hasPendingMutations {
-                    do {
-                        try await self.interestReading.synchronizePendingMutations()
-                    } catch {
-                        if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
-                        throw error
-                    }
-                }
-                let sourceRevision = context.sourceChangeRevision
-                do {
-                    try context.requestIllustrationRefresh()
-                    try await self.lifeIllustrations.synchronize()
-                    try context.didRefreshIllustrations(enabled: self.lifeIllustrations.settings.enabled, sourceRevision: sourceRevision)
-                } catch {
-                    if case AgentClientError.http(401, _, _, _) = error { self.store?.recordConnectionFailure(error) }
-                    throw error
-                }
+                guard !self.active else { return }
+                try await self.runContextSyncPass()
+                guard !self.active else { return }
                 await self.piggybackSituationalContextAfterDelivery()
             }, prepare: { [weak self] in
                 guard let self else { return }
@@ -247,12 +238,13 @@ final class PhoneRemoteAgent {
             }, suspend: { [weak self] in self?.suspendTransportIfIdle() },
             cancel: { [weak self] in
                 guard let self else { return }
+                // Foreground owns live uploads & sync; never let a background pass expiration
+                // kill active foreground audio batches or context synchronization mid-flight.
+                guard !self.active else { return }
                 self.onAudioRelayCancel?()
                 self.context?.cancelSynchronization()
                 self.lifeIllustrations.cancelSynchronization()
-                if !self.active {
-                    self.store?.cancelBackgroundOutboxDelivery()
-                }
+                self.store?.cancelBackgroundOutboxDelivery()
             },
             schedule: { [weak self] pending in
                 guard let self else { return }
@@ -396,6 +388,7 @@ final class PhoneRemoteAgent {
             ancillaryStartTask?.cancel(); ancillaryStartTask = nil
             deferredAncillarySyncTask?.cancel(); deferredAncillarySyncTask = nil
             ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
+            cancelForegroundContextSync()
             onAudioRelayCancel?()
             connectionManager.reset(clearHistory: true)
             ancillaryStarted = false
@@ -485,6 +478,61 @@ final class PhoneRemoteAgent {
         return try Self.readKey(connection.instanceID)
     }
 
+    private func runContextSyncPass() async throws {
+        guard let context else { return }
+        if context.needsDelivery { try await context.synchronize(includeMemories: false) }
+        if interestReading.hasPendingMutations {
+            do {
+                try await interestReading.synchronizePendingMutations()
+            } catch {
+                if case AgentClientError.http(401, _, _, _) = error { store?.recordConnectionFailure(error) }
+                throw error
+            }
+        }
+        let sourceRevision = context.sourceChangeRevision
+        do {
+            try context.requestIllustrationRefresh()
+            try await lifeIllustrations.synchronize()
+            try context.didRefreshIllustrations(enabled: lifeIllustrations.settings.enabled, sourceRevision: sourceRevision)
+        } catch {
+            if case AgentClientError.http(401, _, _, _) = error { store?.recordConnectionFailure(error) }
+            throw error
+        }
+    }
+
+    /// Runs foreground source/interest/illustration sync without entering `PhoneContextDelivery`'s
+    /// 25s background timer, `tailnet.ensureForegroundReady` `rebind-restun` wake, or `onAudioRelayCancel`.
+    private func requestForegroundContextSync() {
+        guard active, store?.canContactServer != false, context != nil else { return }
+        foregroundContextSyncRequested = true
+        guard foregroundContextSyncTask == nil else { return }
+        let token = UUID()
+        foregroundContextSyncToken = token
+        foregroundContextSyncTask = Task(priority: .utility) { [weak self] in
+            defer {
+                if self?.foregroundContextSyncToken == token {
+                    self?.foregroundContextSyncTask = nil
+                }
+            }
+            while let self, self.active, self.foregroundContextSyncRequested, !Task.isCancelled {
+                self.foregroundContextSyncRequested = false
+                do {
+                    try await self.runContextSyncPass()
+                } catch {
+                    if Task.isCancelled || !self.active { return }
+                    break
+                }
+            }
+        }
+    }
+
+    private func cancelForegroundContextSync() {
+        foregroundContextSyncToken = UUID()
+        foregroundContextSyncRequested = false
+        foregroundContextSyncTask?.cancel()
+        foregroundContextSyncTask = nil
+    }
+
     func reconnect() async {
         let restored = connectionManager.restorationCount
         guard let store, let task = connectionManager.request(.manual) else { return }
@@ -493,7 +541,11 @@ final class PhoneRemoteAgent {
         if restored == connectionManager.restorationCount { refreshConnectedContent() }
         do {
             try context?.allowSourceDeliveryRetry()
-            contextDelivery.request()
+            if active {
+                requestForegroundContextSync()
+            } else {
+                contextDelivery.request()
+            }
         } catch { failure = error.localizedDescription }
     }
 
@@ -955,6 +1007,7 @@ final class PhoneRemoteAgent {
             contentRefresh?.cancel()
             ancillaryStartTask?.cancel(); ancillaryStartTask = nil
             ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
+            cancelForegroundContextSync()
             onAudioRelayCancel?()
             contextDelivery.expire()
             let newNetwork = promoted.network == nil ? try AgentRTCTransport(connection: promoted, credential: key) : nil
@@ -1014,7 +1067,7 @@ final class PhoneRemoteAgent {
             if active, existingStore.canContactServer {
                 existingStore.foreground()
                 if ancillaryStarted {
-                    contextDelivery.request()
+                    requestForegroundContextSync()
                     if !deferredAncillaryForegroundStarted {
                         scheduleDeferredAncillarySync()
                     }
@@ -1130,7 +1183,7 @@ final class PhoneRemoteAgent {
                 context?.foreground()
             }
             lifeIllustrations.startPolling()
-            contextDelivery.request()
+            requestForegroundContextSync()
         }
         refreshAncillaryConnectedContent()
         context?.recordingSummaries?.resetCompletedFeedAvailability()
@@ -1451,6 +1504,7 @@ final class PhoneRemoteAgent {
     func foreground() {
         guard !active else { return }
         active = true
+        contextDelivery.handOffToForeground()
         notificationOpeningUntil = nil
         ancillaryStarted = false
         deferredAncillaryForegroundStarted = false
@@ -1498,6 +1552,7 @@ final class PhoneRemoteAgent {
         ancillaryStartTask?.cancel(); ancillaryStartTask = nil
         deferredAncillarySyncTask?.cancel(); deferredAncillarySyncTask = nil
         ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil
+        cancelForegroundContextSync()
         connectionManager.background()
         ancillaryStarted = false
         deferredAncillaryForegroundStarted = false
@@ -1579,7 +1634,11 @@ final class PhoneRemoteAgent {
             failure = String(localized: "同步进度暂时无法保存，录音原文仍保留在手机。")
             return
         }
-        if !active || ancillaryStarted { contextDelivery.request() }
+        if active {
+            if ancillaryStarted { requestForegroundContextSync() }
+        } else {
+            contextDelivery.request()
+        }
     }
 
     func rememberReadingPosition(_ position: ChatReadingPosition) {
@@ -1797,6 +1856,7 @@ final class PhoneRemoteAgent {
                     self.ancillaryStartTask?.cancel(); self.ancillaryStartTask = nil
                     self.deferredAncillarySyncTask?.cancel(); self.deferredAncillarySyncTask = nil
                     self.ancillaryContentRefresh?.cancel(); self.ancillaryContentRefresh = nil
+                    self.cancelForegroundContextSync()
                     self.connectionManager.reset(authenticationRequired: true)
                     self.ancillaryStarted = false
                     self.deferredAncillaryForegroundStarted = false
@@ -1819,6 +1879,10 @@ final class PhoneRemoteAgent {
                 opened.onNotificationCatchUpLinkFailure = { [weak self, weak opened] error in
                     guard let self, let opened, self.store === opened, self.active else { return }
                     self.connectionManager.requestFailed(error)
+                }
+                opened.onOutboxUploadActivityChanged = { [weak self, weak opened] uploadActive in
+                    guard let self, let opened, self.store === opened else { return }
+                    self.onOutboxUploadActivityChanged?(uploadActive)
                 }
                 tasks = opened
             }

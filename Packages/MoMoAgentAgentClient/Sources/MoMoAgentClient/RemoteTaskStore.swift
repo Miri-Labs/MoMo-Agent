@@ -98,6 +98,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var onAssistantMessage: (() -> Void)?
     @ObservationIgnored public var onUnreadStateChanged: ((_ unreadCount: Int, _ initialSynced: Bool) -> Void)?
     @ObservationIgnored public var onConnectionRestored: (() -> Void)?
+    @ObservationIgnored public var onOutboxUploadActivityChanged: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onConnectionDiagnostic: ((StaticString, ConnectionState, Error?, Date?) -> Void)?
     @ObservationIgnored private var connectionFailures = 0
     @ObservationIgnored private var connectionConfirmation: UInt64 = 0
@@ -144,9 +145,20 @@ public final class RemoteTaskStore {
     public var supportsChatFeedback: Bool {
         conversation?.capabilities.chatFeedback == true
     }
-    @ObservationIgnored private var chatFeedbackCapabilityProbed = false
-    @ObservationIgnored private var snapshotDeltaCapabilityProbed = false
-    @ObservationIgnored private var messageRepliesCapabilityProbed = false
+    @ObservationIgnored private var conversationCapabilitiesProbed = false
+
+    private var needsCapabilityContractRefresh: Bool {
+        lastSeenMessageSequence == nil
+            || conversation?.capabilities.messageIdempotency == nil
+            || conversation?.capabilities.conversationEvents == nil
+            || conversation?.capabilities.domainEvents == nil
+            || (!conversationCapabilitiesProbed && (
+                conversation?.capabilities.chatFeedback == nil
+                    || conversation?.capabilities.snapshotDelta == nil
+                    || conversation?.capabilities.messageReplies == nil
+                    || conversation?.capabilities.resumableAttachmentUpload == nil
+            ))
+    }
 
     private var deltaSnapshotAfterSeq: Int? {
         guard conversation?.capabilities.snapshotDelta == true,
@@ -399,8 +411,23 @@ public final class RemoteTaskStore {
     @ObservationIgnored private let journalWriter: JournalWriter
     @ObservationIgnored private let draftWriter: DraftWriter
     @ObservationIgnored private let outboxWriter: OutboxWriter
-    @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:]
-    @ObservationIgnored private var pendingAttachmentUploads: [UUID: (generation: UInt64, task: Task<AgentClient.UploadedAttachmentReceipt, Error>)] = [:]
+    @ObservationIgnored private var activeOutboxSubmissions: Set<UUID> = [] {
+        didSet { notifyOutboxUploadActivityIfChanged() }
+    }
+    @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:] {
+        didSet { notifyOutboxUploadActivityIfChanged() }
+    }
+    @ObservationIgnored private var pendingAttachmentUploads: [UUID: (generation: UInt64, task: Task<AgentClient.UploadedAttachmentReceipt, Error>)] = [:] {
+        didSet { notifyOutboxUploadActivityIfChanged() }
+    }
+    @ObservationIgnored private var lastNotifiedOutboxUploadActive = false
+
+    private func notifyOutboxUploadActivityIfChanged() {
+        let active = hasActiveOutboxUpload
+        guard active != lastNotifiedOutboxUploadActive else { return }
+        lastNotifiedOutboxUploadActive = active
+        onOutboxUploadActivityChanged?(active)
+    }
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     /// Invoked when the Mac SSE stream pushes an ephemeral domain invalidation (`resource.changed`)
     /// so illustrations, memories, summaries, Today, transcripts, and voiceprints refresh immediately.
@@ -1645,7 +1672,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil || (self?.chatFeedbackCapabilityProbed == false && self?.conversation?.capabilities.chatFeedback == nil) || (self?.snapshotDeltaCapabilityProbed == false && self?.conversation?.capabilities.snapshotDelta == nil) || (self?.messageRepliesCapabilityProbed == false && self?.conversation?.capabilities.messageReplies == nil))
+            await self?.discoverConversation(refreshContract: self?.needsCapabilityContractRefresh == true)
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -1727,6 +1754,13 @@ public final class RemoteTaskStore {
     /// and remains eligible for automatic delivery (not permanently failed or needing review).
     public var hasPendingOutboxDelivery: Bool {
         tasks.contains { Self.isEligibleForOutboxDelivery($0) }
+    }
+
+    /// True strictly while a user chat attachment upload or message POST is actively transmitting
+    /// over the network (never while a failed task sits in retry backoff), spanning multi-attachment
+    /// uploads + message submission without flickering false between attachments.
+    public var hasActiveOutboxUpload: Bool {
+        !activeOutboxSubmissions.isEmpty || !pendingAttachmentUploads.isEmpty || !pendingMessagePosts.isEmpty
     }
 
     private static func isEligibleForOutboxDelivery(_ task: RemoteTask) -> Bool {
@@ -2377,9 +2411,7 @@ public final class RemoteTaskStore {
             // Older journals without a server receipt have no reliable unread boundary.
             lastSeenMessageSequence = max(lastSeenMessageSequence ?? found.readThrough ?? messageCursor, visibleReadSeq)
             conversation = found
-            chatFeedbackCapabilityProbed = true
-            snapshotDeltaCapabilityProbed = true
-            messageRepliesCapabilityProbed = true
+            conversationCapabilitiesProbed = true
             do { try persist(tasks: tasks, draft: draft) } catch { conversation = nil }
             commitUnreadState()
             flushPendingReadReceiptIfNeeded()
@@ -3232,6 +3264,8 @@ public final class RemoteTaskStore {
                 if original.backgroundMessageIDs != nil { failures[.delivery] = StoreError.expiredReceipt.localizedDescription }
                 return
             }
+            activeOutboxSubmissions.insert(id)
+            defer { activeOutboxSubmissions.remove(id) }
             var submissionAttachments = current.attachments
             if original.sessionID == sharedSessionID,
                let pendingAttachments = submissionAttachments,
@@ -3246,7 +3280,8 @@ public final class RemoteTaskStore {
                         || !["image/jpeg", "image/png"].contains(item.mediaType.lowercased())
                 }) || inlineImageTotal > AgentAttachment.maxInlineLegacyTotalImageBytes
                 var supportsBinary = conversation?.capabilities.binaryAttachmentUpload == true
-                if requiresBinary && !supportsBinary {
+                if (requiresBinary && !supportsBinary)
+                    || (supportsBinary && conversation?.capabilities.resumableAttachmentUpload == nil && !conversationCapabilitiesProbed) {
                     await discoverConversation(refreshContract: true)
                     supportsBinary = conversation?.capabilities.binaryAttachmentUpload == true
                 }
@@ -3255,6 +3290,8 @@ public final class RemoteTaskStore {
                     throw StoreError.unsupportedBinaryAttachmentUpload
                 }
                 if supportsBinary {
+                    let supportsResumable = conversation?.capabilities.resumableAttachmentUpload == true
+                    let probeServerOffsetFirst = original.firstAttemptAt != nil
                     var resolvedList = pendingAttachments
                     for index in resolvedList.indices {
                         let item = resolvedList[index]
@@ -3266,7 +3303,9 @@ public final class RemoteTaskStore {
                                 raw,
                                 mediaType: item.mediaType,
                                 filename: item.name,
-                                operationID: item.id
+                                operationID: item.id,
+                                resumable: supportsResumable,
+                                probeServerOffsetFirst: probeServerOffsetFirst
                             )
                         }
                         pendingAttachmentUploads[id] = (generation: uploadGeneration, task: uploadTask)
@@ -3303,7 +3342,7 @@ public final class RemoteTaskStore {
                     }
                 }
             }
-            if original.replyTo != nil && conversation?.capabilities.messageReplies == nil && !messageRepliesCapabilityProbed {
+            if original.replyTo != nil && conversation?.capabilities.messageReplies == nil && !conversationCapabilitiesProbed {
                 await discoverConversation(refreshContract: true)
             }
             let supportsStructuredReplies = conversation?.capabilities.messageReplies == true
@@ -3527,6 +3566,11 @@ public final class RemoteTaskStore {
                     $0.deliveryFailure = .recordingReferenceChanged
                     $0.lastError = StoreError.recordingReferenceChanged.localizedDescription
                     $0.needsReview = true
+                case AgentClientError.http(409, "upload_offset_mismatch", _, _),
+                     AgentClientError.http(400, "digest_mismatch", _, _):
+                    // Recoverable resumable-upload state drift (server already purged corrupt .part or
+                    // reported authoritative received_bytes); keep eligible for automatic retry.
+                    $0.retryableDeliveryError = true
                 case AgentClientError.http(let status, _, _, _) where [400, 403, 404, 409, 410, 413, 422].contains(status):
                     $0.needsReview = true
                 case is StoreError:

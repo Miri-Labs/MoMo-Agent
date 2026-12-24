@@ -4134,6 +4134,78 @@ def _find_attachment_preview_hygiene_violations(
     return violations
 
 
+def _find_resumable_attachment_and_fg_delivery_violations(
+    gateway_py: str,
+    access_py: str,
+    relay_access_py: str,
+    native_relay_swift: str,
+    phone_remote_swift: str,
+    phone_context_delivery_swift: str,
+    tailnet_transport_swift: str,
+) -> list[str]:
+    """Verify resumable attachment upload parity and prevent PhoneContextDelivery foreground self-sabotage.
+
+    Guards against three empirically-proven mobile delivery regressions:
+    1. `PhoneRemoteAgent` invoking 25s background `contextDelivery.request()` from foreground-only paths
+       (`startAncillaryConnectedServicesNow`) or letting background `expire()` cancel foreground transfers.
+    2. Missing `X-MoMo-Upload-*` passthrough headers (Access + Python/Swift Relay) or `resumable_attachment_upload`
+       gateway capability.
+    3. `EmbeddedTailnetTransport.canRetryBeforeResponse` silently retrying `>32 KiB` POST bodies on
+       `.cannotConnectToHost` / socket errors after bytes may have left the device.
+    """
+    violations: list[str] = []
+
+    if "resumable_attachment_upload=True" not in gateway_py:
+        violations.append("superagent_gateway.py: CAPABILITIES must advertise resumable_attachment_upload=True")
+    for hdr in ("X-MoMo-Upload-SHA256", "X-MoMo-Upload-Offset", "X-MoMo-Upload-Total"):
+        if hdr not in access_py:
+            violations.append(f"access_server.py: missing passthrough header {hdr!r}")
+        lower = hdr.lower()
+        if lower not in relay_access_py:
+            violations.append(f"relay_access.py: missing allowed header {lower!r}")
+        if lower not in native_relay_swift:
+            violations.append(f"NativeRelayHost.swift: missing allowedRequestHeaders entry {lower!r}")
+
+    phone_funcs = {name: body for name, _, body in _extract_swift_functions(phone_remote_swift)}
+    ancillary_body = _strip_swift_comments_and_strings(phone_funcs.get("startAncillaryConnectedServicesNow", ""))
+    if "contextDelivery.request" in ancillary_body:
+        violations.append(
+            "PhoneRemoteAgent.swift: startAncillaryConnectedServicesNow() must not invoke 25s background "
+            "contextDelivery.request() in foreground (use requestForegroundContextSync())"
+        )
+    fg_body = _strip_swift_comments_and_strings(phone_funcs.get("foreground", ""))
+    if "contextDelivery.handOffToForeground()" not in fg_body:
+        violations.append(
+            "PhoneRemoteAgent.swift: foreground() must call contextDelivery.handOffToForeground() so an active "
+            "25s background timer cannot expire into foreground transfers"
+        )
+    if "func handOffToForeground(" not in _strip_swift_comments_and_strings(phone_context_delivery_swift):
+        violations.append("PhoneContextDelivery.swift: missing handOffToForeground()")
+
+    cleaned_phone = _strip_swift_comments_and_strings(phone_remote_swift)
+    cd_match = re.search(r"\bPhoneContextDelivery\s*\(", cleaned_phone)
+    cd_ext = _extract_balanced_parens(cleaned_phone, cd_match.end() - 1) if cd_match else None
+    cd_args = cd_ext[0] if cd_ext else ""
+    cancel_match = re.search(r"\bcancel\s*:\s*\{", cd_args)
+    cancel_ext = _extract_brace_block(cd_args, cancel_match.end() - 1) if cancel_match else None
+    cancel_body = cancel_ext[0] if cancel_ext else ""
+    if not re.search(r"\bguard\s+!self\.active\b", cancel_body):
+        violations.append(
+            "PhoneRemoteAgent.swift: PhoneContextDelivery cancel closure must guard `!self.active` so "
+            "background expiration never kills foreground audio/context transfers"
+        )
+
+    transport_funcs = {name: body for name, _, body in _extract_swift_functions(tailnet_transport_swift)}
+    retry_body = _strip_swift_comments_and_strings(transport_funcs.get("canRetryBeforeResponse", ""))
+    if "isLargeBody" not in retry_body or "code != .badURL" not in retry_body:
+        violations.append(
+            "EmbeddedTailnetTransport.swift: canRetryBeforeResponse() must block silent retries for >32 KiB "
+            "bodies on all URL/socket errors other than pre-connect .badURL / ATS"
+        )
+
+    return violations
+
+
 def _find_todo_learning_provenance_violations(
     todo_learning_py: str,
     chat_feedback_py: str,
@@ -6579,6 +6651,17 @@ def main() -> int:
         todo_learning_py, chat_feedback_py, connectors_py
     ):
         FAILURES.append(f"Today Todo provenance & learning loop: {violation}")
+
+    # 65. Resumable chat attachment upload parity, foreground PhoneContextDelivery separation, and >32 KiB no-blind-retry guard
+    relay_access_py = read("Apps/MacApp/Access/relay_access.py")
+    native_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    phone_context_delivery_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextDelivery.swift")
+    tailnet_transport_swift = read("Apps/ClientUI/Network/EmbeddedTailnetTransport.swift")
+    for violation in _find_resumable_attachment_and_fg_delivery_violations(
+        gateway_py, access, relay_access_py, native_relay_swift,
+        phone_remote, phone_context_delivery_swift, tailnet_transport_swift,
+    ):
+        FAILURES.append(f"Resumable attachment & foreground delivery hygiene: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
