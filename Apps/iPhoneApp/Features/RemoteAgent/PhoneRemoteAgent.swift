@@ -124,10 +124,10 @@ final class PhoneRemoteAgent {
     @ObservationIgnored private var ancillaryStarted = false
     @ObservationIgnored private var deferredAncillaryForegroundStarted = false
     @ObservationIgnored private var ancillaryStartTask: Task<Void, Never>?
+    @ObservationIgnored private var ancillaryStartToken = UUID()
     @ObservationIgnored private var deferredAncillarySyncTask: Task<Void, Never>?
     @ObservationIgnored private var deferredAncillarySyncToken = UUID()
     @ObservationIgnored private var ancillaryContentRefresh: Task<Void, Never>?
-    @ObservationIgnored private var hasCompletedInitialColdAncillary = false
     @ObservationIgnored var isChatTabPreferredForColdStart = false
     @ObservationIgnored private var contentRefresh: Task<Void, Never>?
     @ObservationIgnored private var notificationOpeningUntil: ContinuousClock.Instant?
@@ -1087,7 +1087,7 @@ final class PhoneRemoteAgent {
         store?.retryPendingNotificationCatchUp(queueIfInFlight: true, supersedeInFlight: true)
         refreshChatContent()
         onConnectionConfirmed?()
-        if isChatTabPreferredForColdStart && !hasCompletedInitialColdAncillary {
+        if isAwaitingChatPriorityWindow {
             scheduleDeferredAncillaryStart()
         } else {
             startAncillaryConnectedServicesNow()
@@ -1098,32 +1098,51 @@ final class PhoneRemoteAgent {
         isChatTabPreferredForColdStart = false
         guard active, connectionManager.state == .ready else { return }
         if !ancillaryStarted {
+            ancillaryStartToken = UUID()
             ancillaryStartTask?.cancel()
             ancillaryStartTask = nil
             startAncillaryConnectedServicesNow()
         }
     }
 
+    private var isAwaitingChatPriorityWindow: Bool {
+        !ancillaryStarted
+            && (isChatTabPreferredForColdStart || store?.hasPendingNotificationCatchUp == true)
+            && store?.hasPendingForegroundChatSync == true
+    }
+
     func waitForColdLaunchQuietWindowIfNeeded() async {
-        guard isChatTabPreferredForColdStart, !hasCompletedInitialColdAncillary, !ancillaryStarted else { return }
-        for _ in 0..<15 {
-            if !isChatTabPreferredForColdStart || hasCompletedInitialColdAncillary || ancillaryStarted { return }
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        guard isAwaitingChatPriorityWindow else { return }
+        for _ in 0..<30 {
+            if !isAwaitingChatPriorityWindow { return }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
         }
     }
 
     private func scheduleDeferredAncillaryStart() {
         guard !ancillaryStarted, ancillaryStartTask == nil else { return }
+        let token = UUID()
+        ancillaryStartToken = token
         ancillaryStartTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            defer {
+                if let self, self.ancillaryStartToken == token {
+                    self.ancillaryStartTask = nil
+                }
+            }
+            // Give foreground chat catch-up (delta snapshot / SSE replay / notification tap) exclusive
+            // DERP bandwidth on both cold and warm resumes, releasing ancillary sync immediately once
+            // foreground chat sync settles (capped at 1.5s so ancillary sync never starves).
+            for _ in 0..<30 {
+                guard let self, !Task.isCancelled, self.active, self.connectionManager.state == .ready else { return }
+                if !self.isAwaitingChatPriorityWindow { break }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
             guard let self, !Task.isCancelled, self.active, self.connectionManager.state == .ready else { return }
-            self.ancillaryStartTask = nil
             self.startAncillaryConnectedServicesNow()
         }
     }
 
     private func startAncillaryConnectedServicesNow() {
-        hasCompletedInitialColdAncillary = true
         if !ancillaryStarted {
             ancillaryStarted = true
             if active, store?.canContactServer == true {
@@ -1495,6 +1514,7 @@ final class PhoneRemoteAgent {
             needsRelayForegroundReset = true
         }
         contentRefresh?.cancel()
+        ancillaryStartToken = UUID()
         ancillaryStartTask?.cancel(); ancillaryStartTask = nil
         deferredAncillarySyncTask?.cancel(); deferredAncillarySyncTask = nil
         ancillaryContentRefresh?.cancel(); ancillaryContentRefresh = nil

@@ -1653,7 +1653,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             [pdf] = message.get("attachments", [])
             self.assertEqual(pdf["name"], "报告 终稿.pdf")
             self.assertEqual(pdf["media_type"], "application/pdf")
-            self.assertEqual(base64.b64decode(pdf["data"]), b"%PDF-1.7\nAGY chat result")
+            self.assertNotIn("data", pdf)
+            self.assertEqual(
+                (gw.attachment_assets / pdf["asset_sha256"]).read_bytes(),
+                b"%PDF-1.7\nAGY chat result",
+            )
             self.assertIn("未发送", message["content"])
             self.assertNotIn(str(other_worktree), message["content"])
             stored = gw.store.db.execute("SELECT * FROM messages WHERE id=?", (message["id"],)).fetchone()
