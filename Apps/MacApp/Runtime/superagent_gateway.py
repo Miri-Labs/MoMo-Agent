@@ -693,6 +693,7 @@ class SuperAgentGateway:
             connection,
             self.data / "access/devices.sqlite3",
             provider,
+            data_dir=self.data,
         )
         self.dsh_port = _allocate_loopback_port(
             {connection["port"], connection["port"] + 1, connection["port"] + 2, connection["port"] + 3}
@@ -831,6 +832,14 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "unauthorized", "message": "Invalid bearer token"}}, status=401)
         return None
 
+    def _record_interactive_language(self, request: web.Request) -> None:
+        """Persist `X-MoMo-Language` only for explicit foreground user requests (never background polls/prefetches)."""
+        if request.headers.get("X-MoMo-Prefetch", "").strip() == "1":
+            return
+        if lang_header := request.headers.get("X-MoMo-Language"):
+            from app_language import record_app_language
+            record_app_language(self.data, lang_header)
+
     def _check_bridge_secret(self, request: web.Request) -> web.Response | None:
         provided = request.headers.get("X-MoMo-Bridge", "").strip()
         if not self.bridge_secret or not provided or not hmac.compare_digest(provided, self.bridge_secret):
@@ -843,6 +852,9 @@ class SuperAgentGateway:
         self._stopping = False
         if hasattr(self.store.events, "_closing"):
             self.store.events._closing = False
+        with suppress(Exception):
+            from app_language import sync_launch_language
+            sync_launch_language(self.data)
         # Remove transcript snapshots created by the earlier recording-reference implementation.
         for path in (self.data / "workspace/attachments").glob("recording-*.jsonl"):
             operation = path.stem.removeprefix("recording-")
@@ -3019,8 +3031,10 @@ class SuperAgentGateway:
         day = due_day()
         if not day:
             return None
+        from app_language import briefing_heading, resolve_app_language
+        app_lang = resolve_app_language(data_dir=self.data)
         # Recognise dated bubbles from releases which used a content hash for the key.
-        heading = "# 晨间简报 · " + day
+        heading = briefing_heading(day, app_lang)
         if not force and not silent and self.store.db.execute(
             "SELECT 1 FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%' "
             "AND (source_key=? OR trim(substr(content,1,instr(content || char(10),char(10))-1)) LIKE ?)",
@@ -3059,6 +3073,7 @@ class SuperAgentGateway:
                     bundle,
                     daytime_update=is_daytime,
                     local_time=now_dt.strftime("%H:%M"),
+                    language=app_lang,
                 )
                 try:
                     usage_token = _ONESHOT_USAGE_SOURCE.set("today_briefing")
@@ -3069,7 +3084,7 @@ class SuperAgentGateway:
                         )
                     finally:
                         _ONESHOT_USAGE_SOURCE.reset(usage_token)
-                    normalized = morning_briefing.normalize_generated_briefing(day, generated)
+                    normalized = morning_briefing.normalize_generated_briefing(day, generated, language=app_lang)
                     if normalized:
                         markdown = normalized
                         generated_ok = True
@@ -3135,6 +3150,7 @@ class SuperAgentGateway:
     async def handle_regenerate_briefing(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         silent = False
@@ -3245,7 +3261,12 @@ class SuperAgentGateway:
             limit=3,
             exclude_edition_id=resolved_edition,
         )
-        prompt = weekly_wrapped.build_weekly_wrapped_prompt(facts, recent_ledgers)
+        from app_language import resolve_app_language
+        prompt = weekly_wrapped.build_weekly_wrapped_prompt(
+            facts,
+            recent_ledgers,
+            language=resolve_app_language(data_dir=self.data),
+        )
 
         try:
             usage_token = _ONESHOT_USAGE_SOURCE.set("weekly_wrapped")
@@ -3376,6 +3397,7 @@ class SuperAgentGateway:
     async def handle_generate_weekly_wrapped(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         body: dict = {}
@@ -4145,6 +4167,7 @@ class SuperAgentGateway:
     async def handle_refresh_today_todos(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         import interest_reading
@@ -4178,6 +4201,7 @@ class SuperAgentGateway:
     async def handle_refresh_interest_reading(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         import interest_reading
@@ -7795,6 +7819,7 @@ class SuperAgentGateway:
             if request.method == "GET" and suffix == "/subscribe":
                 return await self.store.events.subscribe(request, lambda: self._check_bearer(request) is None)
             if request.method == "POST" and suffix == "/messages":
+                self._record_interactive_language(request)
                 return await self._handle_post_message(request)
             if request.method == "GET" and suffix == "/feedback":
                 if set(request.query) - {"after_ts", "limit"}:
@@ -7815,6 +7840,7 @@ class SuperAgentGateway:
             if request.method == "POST" and suffix == "/feedback":
                 return await self._handle_post_feedback(request)
             if request.method == "POST" and suffix == "/choices/respond":
+                self._record_interactive_language(request)
                 return await self._handle_choice_respond(request)
             if request.method == "GET" and suffix == "/works":
                 if set(request.query) - {"limit"}:

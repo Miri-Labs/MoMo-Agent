@@ -726,11 +726,16 @@ def operation(job):
     return str(uuid.uuid5(uuid.UUID(job['id']), f"{job['stage']}:{job['part']}:{job['attempt']}"))
 
 
-def prompt(job):
+def prompt(job, *, language=None, data_dir=None):
+    from app_language import prompt_language_directive
+
     parts = json.loads(job['parts'])
     evidence = {'kind': 'transcript' if job['stage'] == 0 else 'partial_summaries',
                 'part': job['part'] + 1, 'parts': len(parts), 'text': parts[job['part']]}
-    return 'MOMO_RECORDING_SUMMARY\n' + POLICY + '\nEVIDENCE_JSON=' + canonical(evidence)
+    policy = POLICY
+    if language is not None or data_dir is not None:
+        policy += prompt_language_directive(language, data_dir=data_dir, scope='recording_summary')
+    return 'MOMO_RECORDING_SUMMARY\n' + policy + '\nEVIDENCE_JSON=' + canonical(evidence)
 
 
 def accept_result(store, job, output):
@@ -785,13 +790,13 @@ def reserve_admission(store, job, text, now):
     return True
 
 
-def advance(store, job, request):
+def advance(store, job, request, *, data_dir=None):
     session = 'momo-summary-' + operation(job)
     try:
         if job['run_id'] and job['state'] != 'waiting_provider':
             run = request('/v1/runs/' + urllib.parse.quote(job['run_id'], safe=''))
         else:
-            body = {'input': prompt(job), 'session_id': session}
+            body = {'input': prompt(job, data_dir=data_dir), 'session_id': session}
             resuming = job['state'] == 'waiting_provider'
             if resuming:
                 body['resume_failed_at'] = job['resume_failed_at']

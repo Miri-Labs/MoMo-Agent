@@ -116,7 +116,7 @@ def child_environment(data: Path) -> dict[str, str]:
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-        "MOMO_APP_VERSION", "MOMO_APP_BUILD", "MOMO_LOG_LEVEL",
+        "MOMO_APP_VERSION", "MOMO_APP_BUILD", "MOMO_APP_LANGUAGE", "MOMO_LOG_LEVEL",
         "MOMO_DIAGNOSTICS_UPLOAD_URL",
     )
     environment = {key: os.environ[key] for key in allowed if key in os.environ}

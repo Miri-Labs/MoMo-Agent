@@ -1055,9 +1055,19 @@ def _refinement_operation(job: sqlite3.Row) -> str:
     )
 
 
-def _refinement_prompt(job: sqlite3.Row) -> str:
+def _refinement_prompt(
+    job: sqlite3.Row,
+    *,
+    language: str | None = None,
+    data_dir: str | Path | None = None,
+) -> str:
+    from app_language import prompt_language_directive
+
     payload = json.loads(job["input_json"] or "{}")
-    return "MOMO_EVENT_SEGMENTATION\n" + REFINEMENT_POLICY + "\nEVIDENCE_JSON=" + _canonical_json(payload)
+    policy = REFINEMENT_POLICY
+    if language is not None or data_dir is not None:
+        policy += prompt_language_directive(language, data_dir=data_dir, scope="timeline_chapters")
+    return "MOMO_EVENT_SEGMENTATION\n" + policy + "\nEVIDENCE_JSON=" + _canonical_json(payload)
 
 
 def _parse_json_object(output: str) -> dict[str, Any]:
@@ -1360,7 +1370,7 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
     return material_changed
 
 
-def advance_refinement(store: Any, job: sqlite3.Row, request: Any) -> bool:
+def advance_refinement(store: Any, job: sqlite3.Row, request: Any, *, data_dir: str | Path | None = None) -> bool:
     """Advance one durable semantic event refinement job via `/v1/runs`.
 
     Returns True if boundaries or chapters were committed (caller should notify clients).
@@ -1373,7 +1383,7 @@ def advance_refinement(store: Any, job: sqlite3.Row, request: Any) -> bool:
         if job["run_id"] and job["state"] != "waiting_provider":
             run = request("/v1/runs/" + urllib.parse.quote(job["run_id"], safe=""))
         else:
-            body: dict[str, Any] = {"input": _refinement_prompt(job), "session_id": session}
+            body: dict[str, Any] = {"input": _refinement_prompt(job, data_dir=data_dir), "session_id": session}
             resuming = job["state"] == "waiting_provider"
             if resuming and job["resume_failed_at"] is not None:
                 body["resume_failed_at"] = job["resume_failed_at"]
