@@ -422,6 +422,21 @@ enum TimelinePresentation {
         }
     }
 
+    static func trailingLabel(for window: TimelineWindow, status: String?, isStatusOnly: Bool) -> String? {
+        if isStatusOnly {
+            let recordedSeconds = recordedDuration(window)
+            let spanSeconds = max(0, window.end.timeIntervalSince(window.id.start))
+            let durationSeconds = recordedSeconds > 0 ? recordedSeconds : spanSeconds
+            let compact = TimelineDate.compactDuration(durationSeconds)
+            return compact.isEmpty ? nil : compact
+        }
+        if let status {
+            return status
+        }
+        guard window.state == .complete, window.speechDuration > 0 else { return nil }
+        return TimelineDate.compactDuration(window.speechDuration)
+    }
+
     static func explanation(_ window: TimelineWindow) -> String? {
         switch statusKind(window) {
         case .waitingForSync: String(localized: "还有原音尚未传到手机，已收到的文字和原音可以先查看。")
@@ -443,9 +458,6 @@ struct TimelineRow: View {
     var body: some View {
         let digest = TimelinePresentation.digest(window, summary: summary)
         let startClock = TimelineDate.time(window.id.start, offset: window.id.timezoneOffset)
-        let endClock = TimelineDate.time(window.end, offset: window.id.timezoneOffset)
-        let spanSeconds = window.end.timeIntervalSince(window.id.start)
-        let showEndSpan = spanSeconds >= 15 * 60 && endClock != startClock
         let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
             title
         } else if includeUTCOffset {
@@ -454,31 +466,7 @@ struct TimelineRow: View {
             nil
         }
         let isStatusOnly = status != nil && resolvedTitle == nil && digest.lead.isEmpty
-        let trailing: String? = {
-            if isStatusOnly {
-                if showEndSpan {
-                    return String(localized: "至 \(endClock)")
-                }
-                let recordedSeconds = TimelinePresentation.recordedDuration(window)
-                let durationSeconds = recordedSeconds > 0 ? recordedSeconds : max(0, spanSeconds)
-                let compact = TimelineDate.compactDuration(durationSeconds)
-                return compact.isEmpty ? nil : compact
-            }
-            if let status {
-                return showEndSpan ? String(localized: "\(status) · 至 \(endClock)") : status
-            }
-            guard window.state == .complete else { return nil }
-            if showEndSpan {
-                let dur = window.speechDuration > 0
-                    ? TimelineDate.compactDuration(window.speechDuration)
-                    : TimelineDate.compactDuration(spanSeconds)
-                return dur.isEmpty ? String(localized: "至 \(endClock)") : String(localized: "至 \(endClock) · \(dur)")
-            }
-            if window.speechDuration > 0 {
-                return TimelineDate.compactDuration(window.speechDuration)
-            }
-            return nil
-        }()
+        let trailing = TimelinePresentation.trailingLabel(for: window, status: status, isStatusOnly: isStatusOnly)
         return TimelineTranscriptSpineRow(
             timeLabel: startClock,
             title: resolvedTitle,
