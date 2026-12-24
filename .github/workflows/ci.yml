@@ -29,6 +29,11 @@ jobs:
       - name: Run static architecture invariants
         run: python3 -B Tests/Support/check-architecture-invariants.py
 
+      - name: Validate four-language string catalogs and chat dictionary sync
+        run: |
+          python3 -B Tests/Support/check-localization.py --catalog-only
+          python3 -B Tests/Support/sync-chat-localization.py
+
       - name: Install minimal runtime test dependencies
         run: python3 -m pip install --quiet aiohttp aiortc cryptography pillow httpx openai anthropic pyyaml ruamel.yaml mcp==2.3.0
 
