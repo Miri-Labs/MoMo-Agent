@@ -2129,7 +2129,7 @@ struct DesktopSourceReader: View {
                         DesktopAudioPlaybackBar(player: audioPlayer)
                     } else if audioLookup == .failed {
                         HStack {
-                            Text("无法加载这段录音的原音。")
+                            Text("无法加载原音")
                             Button("重试") { audioRetry += 1 }
                                 .accessibilityIdentifier("desktop.source.audio.retry")
                         }
@@ -2139,7 +2139,7 @@ struct DesktopSourceReader: View {
                             Image(systemName: "waveform.slash")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(MoMoPalette.muted)
-                            Text("该段录音原音未同步至此 Mac 或已按保留策略清理，仅展示转写文字")
+                            Text("原音未同步或已清理")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(MoMoPalette.muted)
                             Spacer(minLength: 0)

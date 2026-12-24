@@ -125,19 +125,12 @@ enum TimelineDate {
     }
 }
 
-struct TimelineDayAlertBanner: Equatable {
-    let title: String
-    let durationLabel: String?
-    let isDisconnected: Bool
-}
-
 struct TimelineDayProjection {
     let anchorEnd: Date?
     let visibleWindows: [TimelineWindow]
     let earlyWindows: [TimelineWindow]
     let daytimeWindows: [TimelineWindow]
-    let alertBanner: TimelineDayAlertBanner?
-    let nextPendingDeadline: Date?
+    let hasEarlyAlertPending: Bool
 }
 
 enum TimelineSpineEntry: Identifiable {
@@ -285,6 +278,17 @@ enum TimelinePresentation {
         return isHistoricalPendingBackfill(window, latestTranscribedEnd: latestTranscribedEnd)
     }
 
+    private static func isAlertPending(
+        _ window: TimelineWindow,
+        isMacDisconnected: Bool,
+        now: Date
+    ) -> Bool {
+        guard isPurePending(window) else { return false }
+        let isStalled = now.timeIntervalSince(window.end) > pendingStallThreshold
+        let isBlockedByMacDisconnect = isMacDisconnected && window.state != .waitingForSync
+        return isBlockedByMacDisconnect || isStalled
+    }
+
     private static func classifyWindows(
         _ windows: [TimelineWindow],
         anchorEnd: Date?,
@@ -299,17 +303,11 @@ enum TimelinePresentation {
                 // L0: silent self-healing (historical backfill, internal holes, likely-silent slices).
                 continue
             }
-            if isPurePending(window) {
-                let isStalled = now.timeIntervalSince(window.end) > pendingStallThreshold
-                let isBlockedByMacDisconnect = isMacDisconnected && window.state != .waitingForSync
-                if isBlockedByMacDisconnect || isStalled {
-                    // L2: real disconnect blocking Mac upload or >5m stall — aggregate into a single calm alert row.
-                    alertPending.append(window)
-                } else {
-                    // L1: freshly spoken live tail — calm neutral-gray breathing row.
-                    primary.append(window)
-                }
+            if isAlertPending(window, isMacDisconnected: isMacDisconnected, now: now) {
+                // L2: real disconnect blocking Mac upload or >5m stall — aggregate into a single calm alert row.
+                alertPending.append(window)
             } else {
+                // L1 live tail or standard window.
                 primary.append(window)
             }
         }
@@ -338,23 +336,29 @@ enum TimelinePresentation {
             : String(localized: "转录较慢")
     }
 
-    private static func makeAlertBanner(
-        for alertPending: [TimelineWindow],
-        isMacDisconnected: Bool
-    ) -> TimelineDayAlertBanner? {
-        guard !alertPending.isEmpty else { return nil }
-        let totalDuration = alertPending.reduce(0.0) { $0 + effectiveDuration(for: $1) }
-        let compact = TimelineDate.compactDuration(totalDuration)
-        let allWaitingForSync = alertPending.allSatisfy { $0.state == .waitingForSync }
-        return TimelineDayAlertBanner(
-            title: alertStatusLabel(for: alertPending, isMacDisconnected: isMacDisconnected),
-            durationLabel: compact.isEmpty ? nil : compact,
-            isDisconnected: isMacDisconnected && !allWaitingForSync
-        )
+    /// Next timestamp when a non-silent L1 pending window escalates past the 5m stall threshold.
+    static func nextPendingDeadline(
+        windows: [TimelineWindow],
+        isMacDisconnected: Bool,
+        now: Date = Date()
+    ) -> Date? {
+        let anchorEnd = latestTranscribedEnd(in: windows)
+        var nextDeadline: Date?
+        for window in windows where !isSilentPending(window, latestTranscribedEnd: anchorEnd) && isUnreadablePending(window) {
+            if isMacDisconnected && window.state != .waitingForSync { continue }
+            let candidate = window.end.addingTimeInterval(pendingStallThreshold)
+            guard candidate > now else { continue }
+            if let current = nextDeadline {
+                if candidate < current { nextDeadline = candidate }
+            } else {
+                nextDeadline = candidate
+            }
+        }
+        return nextDeadline
     }
 
     /// Computes a single day's non-silent projection BEFORE early/daytime splitting so early folds,
-    /// empty-day states, top L2 banners, and timeline spine rows stay 100% consistent.
+    /// empty-day states, and timeline spine rows stay 100% consistent.
     static func projectDay(
         windows: [TimelineWindow],
         earlyHour: Int,
@@ -369,43 +373,16 @@ enum TimelinePresentation {
         let daytime = visible.filter {
             !TranscriptReadingBoundary.isEarly($0.id.start, offset: $0.id.timezoneOffset, hour: earlyHour)
         }
-        let (_, alertPending) = classifyWindows(
-            visible,
-            anchorEnd: anchorEnd,
-            isMacDisconnected: isMacDisconnected,
-            now: now
-        )
-        var nextDeadline: Date?
-        for window in visible where isUnreadablePending(window) {
-            if isMacDisconnected && window.state != .waitingForSync { continue }
-            let candidate = window.end.addingTimeInterval(pendingStallThreshold)
-            guard candidate > now else { continue }
-            if let current = nextDeadline {
-                if candidate < current { nextDeadline = candidate }
-            } else {
-                nextDeadline = candidate
-            }
+        let hasEarlyAlertPending = early.contains {
+            isAlertPending($0, isMacDisconnected: isMacDisconnected, now: now)
         }
         return TimelineDayProjection(
             anchorEnd: anchorEnd,
             visibleWindows: visible,
             earlyWindows: early,
             daytimeWindows: daytime,
-            alertBanner: makeAlertBanner(for: alertPending, isMacDisconnected: isMacDisconnected),
-            nextPendingDeadline: nextDeadline
+            hasEarlyAlertPending: hasEarlyAlertPending
         )
-    }
-
-    /// Top L2 warm-orange banner shown ONLY when Mac is truly disconnected or non-historical speech
-    /// has been stalled >5m. Zero banners during normal live tail or silent historical backfill.
-    static func alertBanner(
-        windows: [TimelineWindow],
-        isMacDisconnected: Bool,
-        now: Date = Date()
-    ) -> TimelineDayAlertBanner? {
-        let anchorEnd = latestTranscribedEnd(in: windows)
-        let (_, alertPending) = classifyWindows(windows, anchorEnd: anchorEnd, isMacDisconnected: isMacDisconnected, now: now)
-        return makeAlertBanner(for: alertPending, isMacDisconnected: isMacDisconnected)
     }
 
     /// Merges chronological transcript windows with timed workouts and the day's solar anchors
@@ -544,7 +521,7 @@ enum TimelinePresentation {
         }
         switch window.state {
         case .waitingForTranscription, .waitingForSync: return ""
-        case .failed: return String(localized: "暂未生成文字，原音仍保留。")
+        case .failed: return String(localized: "未能生成文字")
         case .complete:
             return window.speechDuration > 0 ? String(localized: "这段有语音，可回听原音。") : String(localized: "未识别到语音")
         }
@@ -611,11 +588,13 @@ enum TimelinePresentation {
         let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
         switch statusKind(window) {
         case .waitingForSync:
-            return hasReadable ? nil : String(localized: "还有原音尚未传到手机，已收到的文字和原音可以先查看。")
+            return hasReadable ? nil : String(localized: "等待手表同步原音")
         case .pending:
-            return hasReadable ? nil : String(localized: "原音已收到，将由 Mac 自动转录。")
-        case .partialFailure, .failed:
-            return String(localized: "部分文字未能生成，已有文字和原音会保留。")
+            return hasReadable ? nil : String(localized: "等待 Mac 转录")
+        case .partialFailure:
+            return String(localized: "部分文字未能生成")
+        case .failed:
+            return String(localized: "未能生成文字")
         default:
             return nil
         }

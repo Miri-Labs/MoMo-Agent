@@ -53,9 +53,7 @@ struct LibraryView: View {
     @State private var navigationFailure: String?
     @State private var readingStates = TimelineDayReadingStates()
     @State private var pendingClockTick = 0
-    @AppStorage(TranscriptReadingBoundary.defaultsKey) private var earlyHour = TranscriptReadingBoundary.defaultHour
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var timeline: TimelineModel { model.timeline }
     private var dateRange: TimelineDateRange {
@@ -64,12 +62,13 @@ struct LibraryView: View {
 
     var body: some View {
         let _ = pendingClockTick
-        let selectedProjection = TimelinePresentation.projectDay(
-            windows: timeline.listWindows[timeline.selectedDay] ?? [],
-            earlyHour: earlyHour,
-            isMacDisconnected: isMacDisconnected
-        )
-        let pendingDeadlineKey: String = if isTabSelected, let deadline = selectedProjection.nextPendingDeadline {
+        let nextPendingDeadline: Date? = isTabSelected
+            ? TimelinePresentation.nextPendingDeadline(
+                windows: timeline.listWindows[timeline.selectedDay] ?? [],
+                isMacDisconnected: isMacDisconnected
+            )
+            : nil
+        let pendingDeadlineKey: String = if let deadline = nextPendingDeadline {
             "\(timeline.selectedDay.id):\(Int(deadline.timeIntervalSince1970.rounded())):\(pendingClockTick)"
         } else {
             ""
@@ -77,9 +76,6 @@ struct LibraryView: View {
         VStack(spacing: 8) {
             if !searching, !selectedDayFileIssues.isEmpty {
                 fileIssueBanner(selectedDayFileIssues).padding(.horizontal, 24)
-            }
-            if !searching, let alertBanner = selectedProjection.alertBanner {
-                timelineAlertBanner(alertBanner).padding(.horizontal, 24)
             }
             if searching { searchField.padding(.horizontal, 24).padding(.top, 6) }
             if searching && !query.isEmpty { searchResults }
@@ -89,7 +85,7 @@ struct LibraryView: View {
         .phonePageSurface()
         .watchStatusRefresh(requestWatchStatus, active: isTabSelected, initialViewing: true, continuousViewing: false, intervalSeconds: 6)
         .task(id: pendingDeadlineKey) {
-            guard isTabSelected, let deadline = selectedProjection.nextPendingDeadline else { return }
+            guard isTabSelected, let deadline = nextPendingDeadline else { return }
             let waitSeconds = max(0.1, deadline.timeIntervalSinceNow + 0.25)
             do {
                 try await Task.sleep(for: .seconds(waitSeconds))
@@ -277,38 +273,6 @@ struct LibraryView: View {
                 selectedWindow = TimelineDestination(windowID: window.id, spanID: spanID ?? paragraph?.id, revealInTimeline: true)
             } else { navigationFailure = String(localized: "这段转录已不可用，请刷新后重试。") }
         }
-    }
-
-    private func timelineAlertBanner(_ banner: TimelineDayAlertBanner) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: banner.isDisconnected ? "wifi.slash" : "exclamationmark.circle")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(TimelineAccentColors.orange)
-                .accessibilityHidden(true)
-            Text(banner.title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(MoMoPalette.ink)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                .minimumScaleFactor(0.85)
-            Spacer(minLength: 8)
-            if let duration = banner.durationLabel, !duration.isEmpty {
-                Text(duration)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(MoMoPalette.muted)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(TimelineAccentColors.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(TimelineAccentColors.orange.opacity(0.26), lineWidth: 0.75)
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("timeline.alertBanner")
     }
 
     private var selectedDayFileIssues: [RecordingFileIssue] {
@@ -869,8 +833,10 @@ private struct TimelineDayPage: View {
         )
         let early = projection.earlyWindows
         let daytime = projection.daytimeWindows
-        let expanded = reading.earlyExpanded ?? TranscriptReadingBoundary.initiallyExpanded(
-            hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
+        let expanded = reading.earlyExpanded ?? (
+            projection.hasEarlyAlertPending
+                || TranscriptReadingBoundary.initiallyExpanded(hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
+        )
         let visible = expanded ? projection.visibleWindows : daytime
         let renderedSunCount = dayContext?.sun?.occurredEvents(by: now).count ?? 0
         let spineEntries = TimelinePresentation.spineEntries(
@@ -1083,8 +1049,8 @@ private struct TimelineDayPage: View {
                 scrollToTop()
             }
             .onChange(of: earlyHour) {
-                reading.earlyExpanded = TranscriptReadingBoundary.initiallyExpanded(
-                    hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
+                reading.earlyExpanded = projection.hasEarlyAlertPending
+                    || TranscriptReadingBoundary.initiallyExpanded(hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
             }
             .refreshable { await refresh() }
             .modifier(TimelineReadingEdge())

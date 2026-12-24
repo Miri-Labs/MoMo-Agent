@@ -12133,36 +12133,6 @@
         }
       }
     },
-    "原音保存在本机": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio is saved in this machine"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声は本機に保存されています"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원음이 이 기기에 저장되어 있습니다"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音保存在本机"
-          }
-        }
-      }
-    },
     "原音保留": {
       "localizations": {
         "zh-Hans": {
@@ -12187,36 +12157,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "원본 오디오 보관"
-          }
-        }
-      }
-    },
-    "原音同步后会自动转录。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transcription starts automatically after the audio syncs."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "音声の同期が完了すると、自動で文字起こしが始まります。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "오디오 동기화가 끝나면 텍스트 변환이 자동으로 시작됩니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音同步后会自动转录。"
           }
         }
       }
@@ -12311,96 +12251,6 @@
         }
       }
     },
-    "原音已按保留设置清理": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio has been cleaned according to the retention settings."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音は保持設定に従ってクリーン化されました。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보존 설정에 따라 원음이 정리되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音已按保留设置清理"
-          }
-        }
-      }
-    },
-    "原音已按保留设置清理，文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio has been cleaned up according to the retention setting, and the text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声は保持設定に従ってクリーンアップされており、テキストは引き続き読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보존 설정에 따라 원음이 정리되어 텍스트를 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音已按保留设置清理，文字仍可阅读。"
-          }
-        }
-      }
-    },
-    "原音已按保留设置清理，转录文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio has been cleaned according to the retention settings, and the transcribed text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声は保持設定に従ってクリーンアップされており、文字起こしされたテキストは引き続き読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보존 설정에 따라 원본 오디오가 정리되었으며, 복사된 텍스트를 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音已按保留设置清理，转录文字仍可阅读。"
-          }
-        }
-      }
-    },
     "原音已收到，尚未完成语音分析；回到 App 后会自动继续。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -12491,36 +12341,6 @@
         }
       }
     },
-    "原音文件意外缺失或校验失败，请到转录资料检查。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio file is unexpectedly missing or verification failed. Please check the transcription data."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声ファイルが予期せず見つからないか、検証に失敗しました。文字起こしデータをご確認ください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원본 오디오 파일이 예기치 않게 누락되었거나 확인에 실패했습니다. 텍스트 변환 데이터를 확인하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音文件意外缺失或校验失败，请到转录资料检查。"
-          }
-        }
-      }
-    },
     "原音暂时无法播放，请检查可回听范围后重试。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -12607,36 +12427,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "原音暂时无法继续播放，请打开录音检查。"
-          }
-        }
-      }
-    },
-    "原音正在清理，转录文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio is being cleaned, but the transcribed text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声は消去されていますが、書き起こされたテキストは引き続き読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원본 사운드는 정리 중이지만, 복사된 텍스트는 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音正在清理，转录文字仍可阅读。"
           }
         }
       }
@@ -16896,66 +16686,6 @@
         }
       }
     },
-    "处理未完成": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Processing not completed"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理が完了していません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "처리가 완료되지 않았습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "处理未完成"
-          }
-        }
-      }
-    },
-    "处理未完成，已有文字和原音已保留": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Processing is not completed, existing text and original audio have been retained"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理は完了していません。既存のテキストと元の音声は保持されています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "처리가 완료되지 않았습니다. 기존 텍스트와 원본 사운드가 유지되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "处理未完成，已有文字和原音已保留"
-          }
-        }
-      }
-    },
     "处理请求": {
       "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
       "extractionState": "manual",
@@ -18537,36 +18267,6 @@
         }
       }
     },
-    "尚未收到原音": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio has not been received yet"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声をまだ受信していません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원본 오디오가 아직 수신되지 않았습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "尚未收到原音"
-          }
-        }
-      }
-    },
     "尚未收到电脑画面，请确认显示器已唤醒。": {
       "localizations": {
         "en": {
@@ -19919,66 +19619,6 @@
         }
       }
     },
-    "已处理完当前收到的音频。结束回执尚未同步，不影响现有文字和回听。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The currently received audio has been processed. The end receipt has not yet been synchronized and does not affect existing text and listenbacks."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "現在受信している音声は処理されました。終了レシートはまだ同期されていないため、既存のテキストとリッスンバックには影響しません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "현재 수신된 오디오가 처리되었습니다. 최종 확인은 아직 동기화되지 않았으며 기존 텍스트 및 청취에 영향을 미치지 않습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已处理完当前收到的音频。结束回执尚未同步，不影响现有文字和回听。"
-          }
-        }
-      }
-    },
-    "已处理，无正文": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Processed, no text"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理済み、テキストなし"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "처리됨, 텍스트 없음"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已处理，无正文"
-          }
-        }
-      }
-    },
     "已复制": {
       "localizations": {
         "zh-Hans": {
@@ -20734,66 +20374,6 @@
         }
       }
     },
-    "已收到的原音会先处理，不等待结束回执。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original message that has been received will be processed first without waiting for the completion receipt."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "受信した元のメッセージは、完了の受信を待たずに最初に処理されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "완료 수신을 기다리지 않고 수신된 원본 메시지가 먼저 처리됩니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已收到的原音会先处理，不等待结束回执。"
-          }
-        }
-      }
-    },
-    "已收到的录音会保留。重新打开 App 后会再检查待处理内容。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Received recordings will be retained. Pending content will be checked again after reopening the app."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "受信した録音は保持されます。保留中のコンテンツは、アプリを再度開いた後に再度確認されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "수신된 녹음은 유지됩니다. 보류 중인 콘텐츠는 앱을 다시 연 후 다시 확인됩니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已收到的录音会保留。重新打开 App 后会再检查待处理内容。"
-          }
-        }
-      }
-    },
     "已收起": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -21062,36 +20642,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已有聊天会保留。到访记录开启时，会继续记录新地点。"
-          }
-        }
-      }
-    },
-    "已有转录": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transcript available"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "文字起こしあり"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "텍스트 변환 완료"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已有转录"
           }
         }
       }
@@ -28917,36 +28467,6 @@
         }
       }
     },
-    "按说话片段连接回听，跳过长静默和未录音的间隔。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connect listenback by speaking segments, skipping long silence and unrecorded intervals."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "長い沈黙や未録音の間隔をスキップして、セグメントを話してリッスンバックを接続します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "긴 침묵과 녹음되지 않은 간격을 건너뛰고 세그먼트를 말하여 청취를 연결합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "按说话片段连接回听，跳过长静默和未录音的间隔。"
-          }
-        }
-      }
-    },
     "按键无效。": {
       "localizations": {
         "en": {
@@ -31458,36 +30978,6 @@
         }
       }
     },
-    "整理这一段": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Process this section"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この部分を処理"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 부분 처리"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "整理这一段"
-          }
-        }
-      }
-    },
     "整理进度": {
       "extractionState": "manual",
       "localizations": {
@@ -32071,34 +31561,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法保存设置，尚未停用，请重试。"
-          }
-        }
-      }
-    },
-    "无法加载这段录音的原音。": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Could not load the original audio for this recording."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この録音の元の音声を読み込めませんでした。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 녹음의 원본 오디오를 불러올 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法加载这段录音的原音。"
           }
         }
       }
@@ -35440,36 +34902,6 @@
         }
       }
     },
-    "暂未生成文字，原音仍保留。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No text has been generated yet, the original audio is still retained."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "テキストはまだ生成されていません。元のサウンドがまだ保持されています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "아직 텍스트가 생성되지 않았으며 원래 사운드가 계속 유지됩니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂未生成文字，原音仍保留。"
-          }
-        }
-      }
-    },
     "暂未能申请后台整理，已有原音和进度会保留。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -37446,36 +36878,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "本地模型准备暂未完成，录音已保留，转写时会重试。"
-          }
-        }
-      }
-    },
-    "本地语音处理未完成；已有文字和原音保留。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local speech processing is not completed; text and original audios have been retained."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ローカル音声処理が完了していません。テキストと元の音声は保持されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "로컬 음성 처리가 완료되지 않았습니다. 텍스트와 원래 소리가 유지되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "本地语音处理未完成；已有文字和原音保留。"
           }
         }
       }
@@ -39490,66 +38892,6 @@
         }
       }
     },
-    "标记位于当前录音末尾，可查看附近文字。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Marker is at the end of the current recording and nearby text can be viewed.\nThe original audio at the"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "マーカーは現在の記録の最後にあり、近くのテキストを表示できます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "마커가 현재 녹음의 끝 부분에 있으며 근처의 텍스트를 볼 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "标记位于当前录音末尾，可查看附近文字。"
-          }
-        }
-      }
-    },
-    "标记处的原音暂时无法回听，请检查是否已同步或已清理。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "mark cannot be played back temporarily. Please check whether it has been synchronized or cleared."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "マークの原音が一時的に再生できなくなります。同期またはクリアされているかを確認してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "표시의 원래 사운드는 일시적으로 재생할 수 없습니다. 동기화 또는 삭제되었는지 확인해주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "标记处的原音暂时无法回听，请检查是否已同步或已清理。"
-          }
-        }
-      }
-    },
     "标记完成：%@": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -39576,36 +38918,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "标记完成：%@"
-          }
-        }
-      }
-    },
-    "标记已保留，此处原音尚未同步或已不可用。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tag reserved, the original audio here has not been synchronized or is no longer available."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "タグが予約されています。ここにある元のオーディオは同期されていないか、使用できなくなりました。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "태그가 예약되어 있습니다. 여기의 원본 오디오는 동기화되지 않았거나 더 이상 사용할 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "标记已保留，此处原音尚未同步或已不可用。"
           }
         }
       }
@@ -42897,66 +42209,6 @@
         }
       }
     },
-    "正在清理到期原音": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cleaning up expired original audios"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "期限切れの元の音声のクリーンアップ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "만료된 원본 사운드 정리"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在清理到期原音"
-          }
-        }
-      }
-    },
-    "正在清理到期原音，文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The expired original audios are being cleaned, and the text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "有効期限が切れたオリジナルの音声は消去されており、テキストは引き続き読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "만료된 원본 사운드를 정리하는 중이며 텍스트를 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在清理到期原音，文字仍可阅读。"
-          }
-        }
-      }
-    },
     "正在生成今日刊…": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -43601,36 +42853,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在转录"
-          }
-        }
-      }
-    },
-    "正在转录，已有内容可以先阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transcribing. You can read the text available so far."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "文字起こし中です。完了した部分から読めます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "텍스트 변환 중입니다. 완료된 부분부터 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在转录，已有内容可以先阅读。"
           }
         }
       }
@@ -52488,36 +51710,6 @@
         }
       }
     },
-    "识别未返回文字，或正文已被修改为空。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The recognition did not return text, or the text has been modified to be empty."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "認識でテキストが返されなかったか、テキストが空に変更されました。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "인식이 텍스트를 반환하지 않았거나 텍스트가 비어 있도록 수정되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "识别未返回文字，或正文已被修改为空。"
-          }
-        }
-      }
-    },
     "识别语言": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -52632,34 +51824,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "试试其他关键词。"
-          }
-        }
-      }
-    },
-    "该段录音原音未同步至此 Mac 或已按保留策略清理，仅展示转写文字": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Original audio is not synced to this Mac or has been cleaned up by retention policy; showing transcript text only"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この録音の元の音声はこの Mac に未同期か保持ルールにより整理済みのため、文字起こしのみを表示しています"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 녹음의 원본 오디오가 이 Mac에 동기화되지 않았거나 보관 정책에 따라 정리되어 전사 텍스트만 표시합니다"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "该段录音原音未同步至此 Mac 或已按保留策略清理，仅展示转写文字"
           }
         }
       }
@@ -54769,66 +53933,6 @@
         }
       }
     },
-    "资料文件当前不可用，已有记录仍保留。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The data file is currently unavailable and existing records are still retained."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "データ ファイルは現在使用できませんが、既存のレコードはまだ保持されています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "데이터 파일은 현재 사용할 수 없으며 기존 기록은 계속 유지됩니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "资料文件当前不可用，已有记录仍保留。"
-          }
-        }
-      }
-    },
-    "资料文件需要处理，修复后可回听原音。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The data file needs to be processed. After repair, the original audio can be played back."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "データ ファイルを処理する必要があります。修復後は元の音を再生することができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "데이터 파일을 처리해야 합니다. 수리 후에는 원래의 소리를 재생할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "资料文件需要处理，修复后可回听原音。"
-          }
-        }
-      }
-    },
     "资料暂不可用": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -56406,66 +55510,6 @@
         }
       }
     },
-    "还有原音尚未传到手机，已收到的文字和原音可以先查看。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "There is still original audio that has not yet been sent to the mobile phone. The text and original audio that have been received can be viewed first."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "携帯電話に送信されていない原音が残っています。受信したテキストと原音を先に見ることができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "아직 휴대폰으로 전송되지 않은 원음이 남아있습니다. 수신된 텍스트와 원음을 먼저 보실 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有原音尚未传到手机，已收到的文字和原音可以先查看。"
-          }
-        }
-      }
-    },
-    "还有录音未传到手机，已收到的内容可以先阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "There are still recordings that have not been transferred to the mobile phone. The content that has been received can be read first."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "携帯電話に転送されていない録音が残っています。受信したコンテンツを先に読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "아직 휴대폰으로 전송되지 않은 녹음이 있습니다. 수신된 내용을 먼저 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有录音未传到手机，已收到的内容可以先阅读。"
-          }
-        }
-      }
-    },
     "还有更多结果": {
       "comment": "Chat renderer UI. Keep {0}, {1} and other numbered arguments unchanged.",
       "extractionState": "manual",
@@ -57606,36 +56650,6 @@
         }
       }
     },
-    "这次录音尚未收到可回听的原音。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This recording has not yet received the original audio for playback."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この録音は、再生用の元のオーディオをまだ受信していません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "녹음은 아직 재생할 원본 오디오를 수신하지 않았습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这次录音尚未收到可回听的原音。"
-          }
-        }
-      }
-    },
     "这次录音已不可用，请刷新转录。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -57968,66 +56982,6 @@
         }
       }
     },
-    "这段原音尚未收到，转录文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The original audio has not been received, but the transcript can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声は受信されていませんが、トランスクリプトは引き続き読み取ることができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원본 오디오가 수신되지 않았지만 스크립트는 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这段原音尚未收到，转录文字仍可阅读。"
-          }
-        }
-      }
-    },
-    "这段原音已按保留设置清理，转录文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This original audio has been cleaned according to the retention settings, and the transcribed text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このオリジナルのサウンドは保存設定に従ってクリーンアップされており、文字起こしされたテキストは引き続き読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원본 사운드는 보존 설정에 따라 정리되었으며, 복사된 텍스트를 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这段原音已按保留设置清理，转录文字仍可阅读。"
-          }
-        }
-      }
-    },
     "这段原音暂时不可用，请到转录资料检查。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -58112,36 +57066,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "这段原音未同步或已清理"
-          }
-        }
-      }
-    },
-    "这段原音正在按保留设置清理，转录文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This original audio is being cleaned according to the retention settings, and the transcribed text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このオリジナルのサウンドは保存設定に従ってクリーンアップされており、文字起こしされたテキストは引き続き読み取ることができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원본 사운드는 보존 설정에 따라 정리되고 있으며, 복사된 텍스트는 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这段原音正在按保留设置清理，转录文字仍可阅读。"
           }
         }
       }
@@ -58401,66 +57325,6 @@
         }
       }
     },
-    "这部分仍未整理完成，已有文字和原音已保留。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This part has not yet been processed, and the existing text and original audios have been retained."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この部分はまだ整理されておらず、既存のテキストとオリジナルの音声が残されています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "부분은 아직 정리가 안되어 기존 텍스트와 원음이 그대로 유지되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这部分仍未整理完成，已有文字和原音已保留。"
-          }
-        }
-      }
-    },
-    "这部分原音文件目前不可用，无法重新整理；已有文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This part of the original audio file is currently unavailable and cannot be rearranged; existing text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元のサウンド ファイルのこの部分は現在利用できず、再配置できません。既存のテキストは引き続き読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원본 사운드 파일의 이 부분은 현재 사용할 수 없으며 재정렬할 수 없습니다. 기존 텍스트를 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这部分原音文件目前不可用，无法重新整理；已有文字仍可阅读。"
-          }
-        }
-      }
-    },
     "这部分处理未完成，未记录更具体的原因；已有内容保留。": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -58487,66 +57351,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "这部分处理未完成，未记录更具体的原因；已有内容保留。"
-          }
-        }
-      }
-    },
-    "这部分处理未完成；已有文字和原音保留。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This part of the processing is not completed; the text and original audio have been retained."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "処理のこの部分は完了していません。テキストと元のサウンドは保持されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "처리 부분은 완료되지 않았습니다. 텍스트와 원본 사운드가 유지되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这部分处理未完成；已有文字和原音保留。"
-          }
-        }
-      }
-    },
-    "这部分本地档案处理未完成；已有内容保留。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The processing of this part of the local file is not complete; the content has been retained."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ローカル ファイルのこの部分の処理は完了していません。内容は保持されています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "로컬 파일의 이 부분 처리가 완료되지 않았습니다. 내용은 그대로 유지되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这部分本地档案处理未完成；已有内容保留。"
           }
         }
       }
@@ -60430,96 +59234,6 @@
         }
       }
     },
-    "部分原音尚不可用或已清理，播放器中的断点不可定位，文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Some of the original audios are not yet available or have been cleaned, the breakpoints in the player cannot be located, and the text can still be read."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オリジナルのサウンドの一部はまだ利用できないか、クリーンアップされていますが、プレーヤーのブレークポイントは見つかりませんが、テキストはまだ読み取ることができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원래 사운드 중 일부는 아직 사용할 수 없거나 정리되었으며 플레이어의 중단점을 찾을 수 없으며 텍스트를 계속 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "部分原音尚不可用或已清理，播放器中的断点不可定位，文字仍可阅读。"
-          }
-        }
-      }
-    },
-    "部分原音已按保留设置清理": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Part of the original audio has been cleaned according to the retention settings"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音の一部が保持設定に従ってクリーン化されました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보존 설정에 따라 원음 일부가 정리되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "部分原音已按保留设置清理"
-          }
-        }
-      }
-    },
-    "部分原音已清理，文字仍可阅读。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Some of the original audios have been cleaned up, but the text is still readable."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "元の音声の一部がクリーンアップされましたが、テキストはまだ読むことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "원래 소리 중 일부가 정리되었지만 텍스트는 여전히 읽을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "部分原音已清理，文字仍可阅读。"
-          }
-        }
-      }
-    },
     "部分原音当前不可用，完整性可在录音信息中查看": {
       "extractionState": "manual",
       "generatesSymbol": false,
@@ -60546,36 +59260,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "部分原音当前不可用，完整性可在录音信息中查看"
-          }
-        }
-      }
-    },
-    "部分原音文件意外缺失": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Some original audio files are missing unexpectedly"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一部のオリジナルのサウンド ファイルが予期せず失われます"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일부 원본 사운드 파일이 예기치 않게 누락되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "部分原音文件意外缺失"
           }
         }
       }
@@ -60681,36 +59365,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "部分整理未完成"
-          }
-        }
-      }
-    },
-    "部分文字未能生成，已有文字和原音会保留。": {
-      "extractionState": "manual",
-      "generatesSymbol": false,
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Some text could not be generated, existing text and original audios will be retained."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一部のテキストを生成できませんでした。既存のテキストと元のサウンドは保持されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일부 텍스트를 생성할 수 없습니다. 기존 텍스트와 원본 사운드가 유지됩니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "部分文字未能生成，已有文字和原音会保留。"
           }
         }
       }
@@ -77032,30 +75686,698 @@
         }
       }
     },
-    "原音已收到，将由 Mac 自动转录。": {
+    "等待手表同步原音": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Audio received. Mac will transcribe it automatically."
+            "value": "Waiting for Watch audio to sync"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "音声を受信しました。Mac で自動的に文字起こしされます。"
+            "value": "Apple Watch からの音声同期待ち"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "오디오를 받았습니다. Mac에서 자동으로 전사됩니다."
+            "value": "Watch 오디오 동기화 대기 중"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "原音已收到，将由 Mac 自动转录。"
+            "value": "等待手表同步原音"
+          }
+        }
+      }
+    },
+    "等待 Mac 转录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Mac to transcribe"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac での文字起こし待ち"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac 전사 대기 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待 Mac 转录"
+          }
+        }
+      }
+    },
+    "部分文字未能生成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some text could not be generated"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部の文字起こしを生成できませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 텍스트를 생성하지 못했습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分文字未能生成"
+          }
+        }
+      }
+    },
+    "未能生成文字": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not generate transcript"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしを生成できませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트를 생성하지 못했습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能生成文字"
+          }
+        }
+      }
+    },
+    "此处原音暂时无法回听": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio at this mark is unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このマークの音声は現在再生できません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 표시의 오디오를 재생할 수 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此处原音暂时无法回听"
+          }
+        }
+      }
+    },
+    "标记位于录音末尾": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark is at the end of the recording"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "マークは録音の末尾にあります"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "표시가 녹음 끝에 있습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标记位于录音末尾"
+          }
+        }
+      }
+    },
+    "此处原音暂不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio at this spot is unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この部分の音声は現在利用できません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 위치의 오디오를 사용할 수 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此处原音暂不可用"
+          }
+        }
+      }
+    },
+    "语音处理未能完成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speech processing did not finish"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声処理を完了できませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "음성 처리를 완료하지 못했습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "语音处理未能完成"
+          }
+        }
+      }
+    },
+    "无法读取这段原音": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read this audio segment"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この音声区間を読み込めませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 오디오 구간을 읽을 수 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取这段原音"
+          }
+        }
+      }
+    },
+    "本地存档写入未完成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local archive save did not finish"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルアーカイブの保存が完了しませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 아카이브 저장이 완료되지 않았습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地存档写入未完成"
+          }
+        }
+      }
+    },
+    "转录未能完成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcription did not finish"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字起こしを完了できませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "전사를 완료하지 못했습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转录未能完成"
+          }
+        }
+      }
+    },
+    "同步后自动转录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcribes automatically after sync"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同期後に自動で文字起こしされます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "동기화 후 자동으로 전사됩니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同步后自动转录"
+          }
+        }
+      }
+    },
+    "原音未同步或已清理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio not synced or already cleared"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声は未同期または削除済みです"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오가 동기화되지 않았거나 정리되었습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原音未同步或已清理"
+          }
+        }
+      }
+    },
+    "本地导出文件与记录不一致，恢复后可继续查看。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local export differs from records. Restore to continue viewing."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルのエクスポートファイルと記録が一致しません。復元すると閲覧を続けられます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로컬 내보내기 파일이 기록과 다릅니다. 복원하면 계속 볼 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地导出文件与记录不一致，恢复后可继续查看。"
+          }
+        }
+      }
+    },
+    "资料文件暂不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Library files are unavailable"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリファイルは現在利用できません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자료 파일을 사용할 수 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "资料文件暂不可用"
+          }
+        }
+      }
+    },
+    "修复资料文件后可回听": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repair library files to play audio"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリファイルを修復すると音声を再生できます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자료 파일을 복구하면 오디오를 재생할 수 있습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修复资料文件后可回听"
+          }
+        }
+      }
+    },
+    "原音已清理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio cleared"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声は削除済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오 정리됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原音已清理"
+          }
+        }
+      }
+    },
+    "原音正在清理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clearing audio"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声を削除中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오 정리 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原音正在清理"
+          }
+        }
+      }
+    },
+    "暂无可回听的原音": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No audio available to play"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再生可能な音声はありません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "재생할 오디오가 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无可回听的原音"
+          }
+        }
+      }
+    },
+    "还有录音待手表同步": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More audio waiting to sync from Watch"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Watch からの同期待ち音声があります"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch에서 동기화 대기 중인 녹음이 있습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有录音待手表同步"
+          }
+        }
+      }
+    },
+    "部分原音已清理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some audio cleared"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部の音声は削除済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 오디오 정리됨"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分原音已清理"
+          }
+        }
+      }
+    },
+    "部分原音文件缺失": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some audio files are missing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部の音声ファイルが見つかりません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 오디오 파일이 누락되었습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分原音文件缺失"
+          }
+        }
+      }
+    },
+    "稍后会自动重试": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Will retry automatically later"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "後ほど自動で再試行します"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "잠시 후 자동으로 다시 시도합니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍后会自动重试"
+          }
+        }
+      }
+    },
+    "无法加载原音": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load audio"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声を読み込めませんでした"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오디오를 불러올 수 없습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载原音"
           }
         }
       }

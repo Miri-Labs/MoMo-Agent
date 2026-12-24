@@ -131,17 +131,8 @@ struct TimelineDetailView: View {
                             Text(explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                         }
                         if window.unavailableAudio {
-                            Text("部分原音尚不可用或已清理，播放器中的断点不可定位，文字仍可阅读。")
+                            Text("部分原音暂不可用")
                                 .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                        }
-                        if window.sources.count > 1 {
-                            Text("按说话片段连接回听，跳过长静默和未录音的间隔。")
-                                .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                        }
-                        if window.hasUnknownTail {
-                            Text(window.state == .complete ? String(localized: "已处理完当前收到的音频。结束回执尚未同步，不影响现有文字和回听。") : String(localized: "已收到的原音会先处理，不等待结束回执。"))
-                                .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                                .accessibilityIdentifier("timeline.detail.unknownTail")
                         }
                         if let failure { Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure) }
                     } header: {
@@ -324,7 +315,7 @@ struct TimelineDetailView: View {
             Text("\(TimelineDate.time(issue.start, offset: window.id.timezoneOffset, seconds: false))–\(TimelineDate.time(issue.end, offset: window.id.timezoneOffset, seconds: false)) · \(issue.title)")
                 .phoneText(.metadata).monospacedDigit()
                 .foregroundStyle(issue.isPendingWaiting ? MoMoPalette.muted : MoMoPalette.ink)
-            if !issue.isPendingWaiting || issue.issue.kind == .transcriptUnavailable {
+            if !issue.isPendingWaiting {
                 Text(issue.explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
             }
             if issue.issue.kind == .transcriptionFailed, let uploader {
@@ -495,7 +486,7 @@ struct TimelineDetailView: View {
                 Task {
                     do { try await playback.play(.window(window.id, window.sources), from: position) }
                     catch is CancellationError { }
-                    catch { failure = String(localized: "标记处的原音暂时无法回听，请检查是否已同步或已清理。") }
+                    catch { failure = String(localized: "此处原音暂时无法回听") }
                 }
             } label: {
                 Label("从 \(TimelineDate.time(mark.recordedAt, offset: window.id.timezoneOffset, seconds: true)) 标记处回听", systemImage: "play.fill")
@@ -505,10 +496,10 @@ struct TimelineDetailView: View {
             .disabled(!mark.audioAvailable || mark.playbackPosition(in: window.sources) == nil)
             .accessibilityIdentifier("timeline.mark.play.\(mark.id)")
             if mark.playbackPosition(in: window.sources) == nil {
-                Text("标记位于当前录音末尾，可查看附近文字。")
+                Text("标记位于录音末尾")
                     .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
             } else if !mark.audioAvailable {
-                Text("标记已保留，此处原音尚未同步或已不可用。")
+                Text("此处原音暂不可用")
                     .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
             }
         }

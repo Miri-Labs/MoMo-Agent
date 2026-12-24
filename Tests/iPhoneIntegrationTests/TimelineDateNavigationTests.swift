@@ -453,7 +453,7 @@ final class TimelineDateNavigationTests: XCTestCase {
             _ = try await archive.commitTranscript(ticket: job, spans: [TranscriptSpan(chunkID: job.chunkID,
                 frames: job.manifest.frames, text: "已整理完的历史转录片段。")])
         }
-        // Leave an unprocessed recording on today only, so today renders the pending banner while yesterday does not.
+        // Leave an unprocessed recording on today only, so today renders the pending alert row while yesterday does not.
         try await receive(archive, root: root, at: todayAt.addingTimeInterval(3_600), offset: todayOffset, frames: 960_000)
 
         let model = LibraryModel(archive: archive, configurationFingerprint: fingerprint)
@@ -513,7 +513,12 @@ final class TimelineDateNavigationTests: XCTestCase {
 
         let pager = try await waitForSingleAlignedPane(stage: "initial-26-day-entry")
         XCTAssertEqual(model.timeline.selectedDay, today)
-        try await assertProgressText(in: window, contains: "转录较慢", excludes: ["%", "原音已安全", "有声优先"], name: "pager-initial-today")
+        try await assertProgressText(in: window, contains: "转录较慢", expectedOccurrences: 1, excludes: ["%", "原音已安全", "有声优先"], name: "pager-initial-today")
+        func hasAccessibilityID(_ id: String, in view: UIView) -> Bool {
+            if view.accessibilityIdentifier == id { return true }
+            return view.subviews.contains { hasAccessibilityID(id, in: $0) }
+        }
+        XCTAssertFalse(hasAccessibilityID("timeline.alertBanner", in: window), "Top L2 alert banner must not render on timeline page.")
 
         // Simulate a swipe interrupted mid-page (45% yesterday / 55% today, matching the 181pt split).
         let todayAlignedX = pager.contentOffset.x
@@ -604,7 +609,7 @@ final class TimelineDateNavigationTests: XCTestCase {
         }
     }
 
-    private func assertProgressText(in window: UIWindow, contains expected: String, excludes: [String], name: String) async throws {
+    private func assertProgressText(in window: UIWindow, contains expected: String, expectedOccurrences: Int? = nil, excludes: [String], name: String) async throws {
         var visible = false
         var text = ""
         let deadline = ContinuousClock.now + .seconds(5)
@@ -617,13 +622,18 @@ final class TimelineDateNavigationTests: XCTestCase {
             try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([request])
             text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
                 .replacingOccurrences(of: " ", with: "")
-            visible = text.contains(expected) && !excludes.contains(where: { text.contains($0) })
+            let countMatches: Bool = if let expectedOccurrences {
+                text.components(separatedBy: expected).count - 1 == expectedOccurrences
+            } else {
+                text.contains(expected)
+            }
+            visible = countMatches && !excludes.contains(where: { text.contains($0) })
             if visible {
                 let attachment = XCTAttachment(image: image); attachment.name = name; attachment.lifetime = .keepAlways
                 add(attachment)
             }
         } while !visible && ContinuousClock.now < deadline
-        XCTAssertTrue(visible, "Expected \(expected), excluding \(excludes); rendered: \(text)")
+        XCTAssertTrue(visible, "Expected \(expected) (occurrences=\(String(describing: expectedOccurrences))), excluding \(excludes); rendered: \(text)")
     }
 
     private func makeParagraph(at date: Date, text: String, speaker: String? = nil) -> TimelineParagraph {
@@ -745,7 +755,7 @@ final class TimelineDateNavigationTests: XCTestCase {
         XCTAssertNil(TimelinePresentation.spanEndClock(for: shortWindow))
 
         // 2. Bug 2 + L0: historical pending hole (15:06-15:08) ending <= latestTranscribedEnd (15:27)
-        //    and likely-silent pending slices are silently omitted with zero top alert banner.
+        //    and likely-silent pending slices are silently omitted.
         let hole1506 = makeWindow(start: t1450.addingTimeInterval(16 * 60), span: 2 * 60, state: .waitingForTranscription)
         var silentTail = makeWindow(start: t1529.addingTimeInterval(-30), span: 20, state: .waitingForTranscription)
         silentTail.isLikelySilentPending = true
@@ -757,9 +767,8 @@ final class TimelineDateNavigationTests: XCTestCase {
             now: t1529
         )
         XCTAssertEqual(normalEntries.count, 2, "Historical pending hole & likely-silent slice must be L0 silent.")
-        XCTAssertNil(TimelinePresentation.alertBanner(windows: [shortWindow, w1450, hole1506, silentTail], isMacDisconnected: false, now: t1529))
 
-        // 3. L1: freshly spoken live tail (online, <=5m old) renders as calm live row, zero top banner.
+        // 3. L1: freshly spoken live tail (online, <=5m old) renders as calm live row.
         let liveTail1528 = makeWindow(start: t1529.addingTimeInterval(-45), span: 28, state: .waitingForTranscription)
         let liveEntries = TimelinePresentation.spineEntries(
             windows: [w1450, hole1506, liveTail1528],
@@ -774,9 +783,8 @@ final class TimelineDateNavigationTests: XCTestCase {
         } else {
             XCTFail("Expected live tail to stay a calm L1 window entry")
         }
-        XCTAssertNil(TimelinePresentation.alertBanner(windows: [w1450, liveTail1528], isMacDisconnected: false, now: t1529))
 
-        // 4. L2 (Mac disconnected): 3 pending segments collapse into 1 alert row with V2 span + top warm-orange banner.
+        // 4. L2 (Mac disconnected): 3 pending segments collapse into 1 orange alert row on the spine (zero top banner).
         let disc1 = makeWindow(start: t1529, span: 7 * 60, state: .waitingForTranscription)
         let disc2 = makeWindow(start: t1529.addingTimeInterval(8 * 60), span: 6 * 60, state: .waitingForTranscription)
         let disc3 = makeWindow(start: t1529.addingTimeInterval(15 * 60), span: 5 * 60, state: .waitingForTranscription)
@@ -797,29 +805,31 @@ final class TimelineDateNavigationTests: XCTestCase {
         } else {
             XCTFail("Expected aggregated alertPendingGroup row when Mac is disconnected")
         }
-        let banner = TimelinePresentation.alertBanner(windows: [w1450, hole1506, disc1, disc2, disc3], isMacDisconnected: true, now: t1550)
-        XCTAssertEqual(banner?.isDisconnected, true)
-        XCTAssertEqual(banner?.title, String(localized: "Mac 未连接 · 待转录"))
-        XCTAssertEqual(banner?.durationLabel, "18m")
 
-        // 5. L2 (Online stall > 5m): escalates to alertPendingGroup + non-disconnect alert banner.
+        // 5. L2 (Online stall > 5m): escalates to alertPendingGroup on the spine.
         let stalledOnline = makeWindow(start: t1529, span: 60, state: .waitingForTranscription)
         let tStallNow = t1529.addingTimeInterval(7 * 60)
-        let stallBanner = TimelinePresentation.alertBanner(windows: [w1450, stalledOnline], isMacDisconnected: false, now: tStallNow)
-        XCTAssertEqual(stallBanner?.isDisconnected, false)
-        XCTAssertEqual(stallBanner?.title, String(localized: "转录较慢"))
-        XCTAssertEqual(stallBanner?.durationLabel, "1m")
+        let stallEntries = TimelinePresentation.spineEntries(windows: [w1450, stalledOnline], dayContext: nil, isMacDisconnected: false, now: tStallNow)
+        if case .alertPendingGroup(_, let stalledWindows, _, _, let stallLabel, let stallDur, _) = stallEntries.last {
+            XCTAssertEqual(stalledWindows.map(\.id), [stalledOnline.id])
+            XCTAssertEqual(stallLabel, String(localized: "转录较慢"))
+            XCTAssertEqual(stallDur, "1m")
+        } else {
+            XCTFail("Expected online >5m stall to escalate to alertPendingGroup")
+        }
 
         // 6. .waitingForSync honesty: empty preview (enables L1), calm L1 label (stays L1 <5m even when Mac disconnected),
         //    and honest Watch-sync L2 copy once stalled >5m.
         let watchSyncTail = makeWindow(start: t1529.addingTimeInterval(-30), span: 20, state: .waitingForSync)
         XCTAssertEqual(TimelinePresentation.preview(watchSyncTail, summary: nil), "")
         XCTAssertEqual(TimelinePresentation.liveTailStatusLabel(for: watchSyncTail), String(localized: "同步中"))
-        XCTAssertNil(TimelinePresentation.alertBanner(windows: [w1450, watchSyncTail], isMacDisconnected: true, now: t1529))
+        let watchFreshEntries = TimelinePresentation.spineEntries(windows: [w1450, watchSyncTail], dayContext: nil, isMacDisconnected: true, now: t1529)
+        if case .window(let freshWatchWin) = watchFreshEntries.last {
+            XCTAssertEqual(freshWatchWin.id, watchSyncTail.id)
+        } else {
+            XCTFail("Fresh Watch waitingForSync (<5m) must stay calm L1 even while Mac is disconnected")
+        }
         let watchStallNow = watchSyncTail.end.addingTimeInterval(6 * 60)
-        let watchOnlyBanner = TimelinePresentation.alertBanner(windows: [w1450, watchSyncTail], isMacDisconnected: true, now: watchStallNow)
-        XCTAssertEqual(watchOnlyBanner?.isDisconnected, false)
-        XCTAssertEqual(watchOnlyBanner?.title, String(localized: "待手表同步"))
         let watchOnlyEntries = TimelinePresentation.spineEntries(windows: [w1450, watchSyncTail], dayContext: nil, isMacDisconnected: true, now: watchStallNow)
         if case .alertPendingGroup(_, let grouped, _, _, let statusLabel, _, _) = watchOnlyEntries.last {
             XCTAssertEqual(grouped.map(\.id), [watchSyncTail.id])
@@ -827,15 +837,27 @@ final class TimelineDateNavigationTests: XCTestCase {
         } else {
             XCTFail("Expected Watch waitingForSync L2 group")
         }
-        let mixedBanner = TimelinePresentation.alertBanner(windows: [w1450, watchSyncTail, disc1], isMacDisconnected: true, now: t1550)
-        XCTAssertEqual(mixedBanner?.isDisconnected, true)
-        XCTAssertEqual(mixedBanner?.title, String(localized: "Mac 未连接 · 待同步与转录"))
-        let onlineMixedBanner = TimelinePresentation.alertBanner(windows: [w1450, watchSyncTail, disc1], isMacDisconnected: false, now: t1550)
-        XCTAssertEqual(onlineMixedBanner?.isDisconnected, false)
-        XCTAssertEqual(onlineMixedBanner?.title, String(localized: "待同步与转录"))
-        XCTAssertEqual(TimelinePresentation.explanation(disc1), String(localized: "原音已收到，将由 Mac 自动转录。"))
+        let mixedDiscEntries = TimelinePresentation.spineEntries(windows: [w1450, watchSyncTail, disc1], dayContext: nil, isMacDisconnected: true, now: t1550)
+        if case .alertPendingGroup(_, _, _, _, let mixedLabel, _, _) = mixedDiscEntries.last {
+            XCTAssertEqual(mixedLabel, String(localized: "Mac 未连接 · 待同步与转录"))
+        } else {
+            XCTFail("Expected disconnected mixed alertPendingGroup")
+        }
+        let onlineMixedEntries = TimelinePresentation.spineEntries(windows: [w1450, watchSyncTail, disc1], dayContext: nil, isMacDisconnected: false, now: t1550)
+        if case .alertPendingGroup(_, _, _, _, let onlineMixedLabel, _, _) = onlineMixedEntries.last {
+            XCTAssertEqual(onlineMixedLabel, String(localized: "待同步与转录"))
+        } else {
+            XCTFail("Expected online mixed alertPendingGroup")
+        }
+        XCTAssertEqual(TimelinePresentation.explanation(disc1), String(localized: "等待 Mac 转录"))
+        XCTAssertEqual(TimelinePresentation.explanation(watchSyncTail), String(localized: "等待手表同步原音"))
+        let failedEmpty = makeWindow(start: t1529, span: 60, state: .failed)
+        XCTAssertEqual(TimelinePresentation.explanation(failedEmpty), String(localized: "未能生成文字"))
+        let failedPartial = makeWindow(start: t1529, span: 60, state: .failed, paragraphs: [makeParagraph(at: t1529, text: "已有文字")])
+        XCTAssertEqual(TimelinePresentation.explanation(failedPartial), String(localized: "部分文字未能生成"))
 
-        // 7. projectDay filters L0 silent windows BEFORE early/daytime split and tracks 5m stall deadline.
+        // 7. projectDay filters L0 silent windows BEFORE early/daytime split, tracks hasEarlyAlertPending for fold visibility,
+        //    and nextPendingDeadline tracks 5m stall deadline without early/daytime projection overhead.
         let t0200 = t1450.addingTimeInterval(-12 * 3_600 - 50 * 60) // 02:00 +08:00 (early)
         var earlySilent = makeWindow(start: t0200, span: 60, state: .waitingForTranscription)
         earlySilent.isLikelySilentPending = true
@@ -847,7 +869,8 @@ final class TimelineDateNavigationTests: XCTestCase {
         )
         XCTAssertTrue(earlyOnlySilentProjection.earlyWindows.isEmpty, "L0 silent early windows must not create phantom early fold.")
         XCTAssertTrue(earlyOnlySilentProjection.visibleWindows.isEmpty, "Day with only L0 silent windows must project empty.")
-        XCTAssertNil(earlyOnlySilentProjection.nextPendingDeadline)
+        XCTAssertFalse(earlyOnlySilentProjection.hasEarlyAlertPending)
+        XCTAssertNil(TimelinePresentation.nextPendingDeadline(windows: [earlySilent], isMacDisconnected: false, now: t1529))
 
         let earlyBackfillWithDaytime = TimelinePresentation.projectDay(
             windows: [makeWindow(start: t0200, span: 60, state: .waitingForTranscription), w1450, liveTail1528],
@@ -857,17 +880,55 @@ final class TimelineDateNavigationTests: XCTestCase {
         )
         XCTAssertTrue(earlyBackfillWithDaytime.earlyWindows.isEmpty, "Historical early backfill before daytime transcript must stay L0 silent.")
         XCTAssertEqual(earlyBackfillWithDaytime.daytimeWindows.count, 2)
+        XCTAssertFalse(earlyBackfillWithDaytime.hasEarlyAlertPending)
         XCTAssertEqual(
-            earlyBackfillWithDaytime.nextPendingDeadline,
+            TimelinePresentation.nextPendingDeadline(
+                windows: [makeWindow(start: t0200, span: 60, state: .waitingForTranscription), w1450, liveTail1528],
+                isMacDisconnected: false,
+                now: t1529
+            ),
             liveTail1528.end.addingTimeInterval(TimelinePresentation.pendingStallThreshold)
         )
-        let disconnectedProjection = TimelinePresentation.projectDay(
-            windows: [w1450, liveTail1528],
+        XCTAssertNil(
+            TimelinePresentation.nextPendingDeadline(
+                windows: [w1450, liveTail1528],
+                isMacDisconnected: true,
+                now: t1529
+            )
+        )
+
+        // Edge case: when daytime has only an unreadable failed window (anchorEnd == nil) while early morning
+        // has a stalled/disconnected L2 pending window, hasEarlyAlertPending must stay true so the early fold auto-opens.
+        let earlyStalled = makeWindow(start: t0200, span: 60, state: .waitingForTranscription)
+        let daytimeFailedOnly = makeWindow(start: t1450, span: 60, state: .failed)
+        let earlyAlertProjection = TimelinePresentation.projectDay(
+            windows: [earlyStalled, daytimeFailedOnly],
             earlyHour: 8,
-            isMacDisconnected: true,
+            isMacDisconnected: false,
             now: t1529
         )
-        XCTAssertNil(disconnectedProjection.nextPendingDeadline)
+        XCTAssertTrue(earlyAlertProjection.hasEarlyAlertPending, "Early L2 alert must not hide behind a collapsed early fold when anchorEnd is nil.")
+
+        // 8. Slimmed TimelineIssuePresentation copy covers all failure reasons and issue kinds without redundant defensive tails.
+        let issueSource = TimelineAudioSource(
+            sessionID: UUID(), generation: 1, epochID: UUID(),
+            frames: try FrameRange(start: 0, count: 16_000),
+            timebaseHz: 16_000, wallClockAnchor: t1529
+        )
+        func issueExplanation(_ kind: TimelineIssue.Kind, reason: TimelineIssue.FailureReason? = nil) -> String {
+            TimelineIssuePresentation(issue: TimelineIssue(kind: kind, source: issueSource, failureReason: reason)).explanation
+        }
+        XCTAssertEqual(issueExplanation(.transcriptionFailed, reason: .speechProcessing), String(localized: "语音处理未能完成"))
+        XCTAssertEqual(issueExplanation(.transcriptionFailed, reason: .audioRead), String(localized: "无法读取这段原音"))
+        XCTAssertEqual(issueExplanation(.transcriptionFailed, reason: .archiveStorage), String(localized: "本地存档写入未完成"))
+        XCTAssertEqual(issueExplanation(.transcriptionFailed, reason: .unspecified), String(localized: "转录未能完成"))
+        XCTAssertEqual(issueExplanation(.transcriptionFailed), String(localized: "转录未能完成"))
+        XCTAssertEqual(issueExplanation(.waitingForSync), String(localized: "同步后自动转录"))
+        XCTAssertEqual(issueExplanation(.waitingForAnalysis), String(localized: "转录完成后，文字会显示在这里。"))
+        XCTAssertEqual(issueExplanation(.waitingForTranscription), String(localized: "转录完成后，文字会显示在这里。"))
+        XCTAssertEqual(issueExplanation(.audioUnavailable), String(localized: "原音未同步或已清理"))
+        XCTAssertEqual(issueExplanation(.transcriptUnavailable), String(localized: "本地导出文件与记录不一致，恢复后可继续查看。"))
+        XCTAssertEqual(TimelinePresentation.preview(failedEmpty, summary: nil), String(localized: "未能生成文字"))
     }
 
     func testPendingTranscriptionRowAlignsStatusOnLeadingColumnAndTrailingMetaOnRightEdge() async throws {
