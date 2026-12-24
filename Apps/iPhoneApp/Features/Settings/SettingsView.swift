@@ -134,7 +134,6 @@ struct SettingsView: View {
             Section {
                 externalSettingsLink("隐私政策", symbol: "hand.raised", url: privacyPolicyURL, id: "settings.privacyPolicy")
                 externalSettingsLink("帮助与支持", symbol: "questionmark.circle", url: supportURL, id: "settings.helpSupport")
-                externalSettingsLink("天气数据来源 ·  Weather", symbol: "cloud.sun", url: WeatherAttributionInfo.fallbackLegalURL, id: "settings.weatherAttribution")
             } header: {
                 Text("关于与隐私")
             } footer: {
