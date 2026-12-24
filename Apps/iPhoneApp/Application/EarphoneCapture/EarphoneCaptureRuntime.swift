@@ -50,6 +50,7 @@ final class EarphoneCaptureRuntime {
     @ObservationIgnored private var liveAudioRecorder: LiveAudioWAVRecorder?
     /// Runs only when a model package was copied into the data container; no build carries one.
     @ObservationIgnored private var wakeWord: WakeWordListener?
+    @ObservationIgnored private var wakeChime: WakeWordChime?
 
     @ObservationIgnored private let store: RecordingStore
     @ObservationIgnored private let delivery: EarphoneLocalDelivery
@@ -113,18 +114,33 @@ final class EarphoneCaptureRuntime {
     private func startWakeWord(in directory: URL) {
         let model = directory.appendingPathComponent("WakeWordModel", isDirectory: true)
         guard FileManager.default.fileExists(atPath: model.appendingPathComponent("spec.json").path) else { return }
+        do { wakeChime = try WakeWordChime() }
+        catch { log.record("wakeword.chime", ["error": EarphoneCaptureLog.describe(error)]) }
         wakeWord = WakeWordListener(hub: liveAudio, model: model,
-                                    clips: directory.appendingPathComponent("WakeWordClips", isDirectory: true)) { [log] event in
+                                    clips: directory.appendingPathComponent("WakeWordClips", isDirectory: true)) { [weak self, log] event in
             Task { @MainActor in
                 switch event {
                 case .ready: log.record("wakeword.ready")
                 case .candidate(let score, let clip):
                     log.record(score.wake ? "wakeword.wake" : "wakeword.candidate",
                                ["stage1": "\(score.stage1)", "stage2": score.stage2.map { "\($0)" } ?? "", "clip": clip ?? ""])
+                    if score.wake { await self?.playWakeChime() }
                 case .failed(let error): log.record("wakeword.failed", ["error": "\(error)"])
                 }
             }
         }
+    }
+
+    /// Logs the live frames of the second after the chime started: about 50 with no discontinuity
+    /// means capture never paused for it.
+    private func playWakeChime() async {
+        guard let wakeChime else { return }
+        let before = liveAudio.snapshot
+        let played = wakeChime.play()
+        try? await Task.sleep(for: .seconds(1))
+        let after = liveAudio.snapshot
+        log.record("wakeword.chime", ["played": "\(played)", "frames": "\(after.frames - before.frames)",
+                                      "discontinuities": "\(after.discontinuities - before.discontinuities)"])
     }
 
     // MARK: Lifecycle

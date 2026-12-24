@@ -5,6 +5,19 @@ import Testing
 @testable import MoMoWakeWord
 
 struct WakeWordDetectorTests {
+    @Test @MainActor func theChimeIsAShortPlayableFileThatNeverClips() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        try WakeWordChime.wav().write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try AVAudioFile(forReading: url)
+        #expect(file.fileFormat.sampleRate == 16_000 && file.length == 3_840)
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 3_840))
+        try file.read(into: buffer)
+        let samples = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: 3_840)
+        #expect(samples.map(abs).max()! < 0.5 && samples.first == 0 && abs(samples.last!) < 0.01)
+        _ = try WakeWordChime()
+    }
+
     @Test func scoresStartAfterFullHistoryAndComeOncePerFourFrames() throws {
         var detector = try makeDetector(stage1: 0)
         var scored: [Int] = []
