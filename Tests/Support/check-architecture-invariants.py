@@ -464,6 +464,25 @@ def _strip_swift_comments_and_strings(source: str) -> str:
                     out.append("\n" if source[i] == "\n" else " ")
                     i += 1
             continue
+        if ch == "#" and i + 1 < n:
+            j = i
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = "#" * (j - i)
+                is_multi = source.startswith('"""', j)
+                delim = ('"""' if is_multi else '"') + hashes
+                open_len = (j - i) + (3 if is_multi else 1)
+                out.append(" " * open_len)
+                i += open_len
+                while i < n:
+                    if source.startswith(delim, i):
+                        out.append(" " * len(delim))
+                        i += len(delim)
+                        break
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                continue
         if source.startswith('"""', i):
             out.append("   ")
             i += 3
@@ -4274,6 +4293,175 @@ def _find_todo_learning_provenance_violations(
     return violations
 
 
+def _find_watch_test_run_defaults_isolation_violations(
+    watch_sources: dict[str, str],
+    watch_composition_src: str,
+) -> list[str]:
+    """Ensure every Watch persisted preference is cleared on a new `MOMO_WATCH_TEST_RUN_ID`.
+
+    Passes if WatchComposition.make() writes `momo.watch.lastTestRunID` inside its reset block AND either:
+    - sweeps `dictionaryRepresentation()` keys with `.hasPrefix("momo.watch.")` via a non-literal
+      `removeObject(forKey:)` while preserving `momo.watch.lastTestRunID` (and all declared keys match), or
+    - explicitly calls `removeObject(forKey:)` for every declared Watch preference key.
+    """
+    sentinel = "momo.watch.lastTestRunID"
+    declared_keys: dict[str, str] = {}
+    violations: list[str] = []
+
+    for rel_path, source in sorted(watch_sources.items()):
+        code_only = _strip_swift_comments_and_strings(source)
+        no_comments = _strip_c_style_comments(source)
+        local_consts = {
+            m.group(1): m.group(2)
+            for m in re.finditer(r'\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String)?\s*=\s*"([^"]+)"', no_comments)
+        }
+
+        for m in re.finditer(r"@AppStorage\s*\(", code_only):
+            extracted = _extract_balanced_parens(code_only, m.end() - 1)
+            if not extracted:
+                continue
+            _, close_idx = extracted
+            raw_args = no_comments[m.end() : close_idx]
+            key_scan = re.sub(r'\bwrappedValue\s*:\s*"[^"]*"', "", raw_args)
+            key_match = re.search(r'"([^"]+)"', key_scan)
+            if key_match:
+                key = key_match.group(1)
+            else:
+                ident_match = re.search(r'(?:^|,)\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:,|$)', key_scan)
+                if ident_match and ident_match.group(1) in local_consts:
+                    key = local_consts[ident_match.group(1)]
+                else:
+                    violations.append(
+                        f"{rel_path}: @AppStorage({raw_args.strip()}) uses a non-literal key that cannot be verified for MOMO_WATCH_TEST_RUN_ID reset"
+                    )
+                    continue
+            if key != sentinel and key not in declared_keys:
+                declared_keys[key] = rel_path
+
+        for m in re.finditer(r"\.(?:set|setValue)\s*\(", code_only):
+            extracted = _extract_balanced_parens(code_only, m.end() - 1)
+            if not extracted:
+                continue
+            _, close_idx = extracted
+            raw_args = no_comments[m.end() : close_idx]
+            fk_lit = re.search(r'\bforKey\s*:\s*"(momo\.watch\.[^"]+)"', raw_args)
+            if fk_lit:
+                key = fk_lit.group(1)
+            else:
+                fk_id = re.search(r"\bforKey\s*:\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)\b", raw_args)
+                key = local_consts.get(fk_id.group(1), "") if fk_id else ""
+                if not key.startswith("momo.watch."):
+                    continue
+            if key != sentinel and key not in declared_keys:
+                declared_keys[key] = rel_path
+
+    comp_code = _strip_swift_comments_and_strings(watch_composition_src)
+    comp_nocomm = _strip_c_style_comments(watch_composition_src)
+    make_match = re.search(r"\bstatic\s+func\s+make\s*\(\s*\)[^{]*\{", comp_code)
+    if not make_match:
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: missing static func make()"]
+    make_extracted = _extract_brace_block(comp_code, make_match.end() - 1)
+    if not make_extracted:
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: unterminated static func make()"]
+    make_start = make_match.end() - 1
+    _, make_end = make_extracted
+    make_code = comp_code[make_start : make_end + 1]
+    make_nocomm = comp_nocomm[make_start : make_end + 1]
+
+    if not re.search(r'(?<!#)\b(?:if|guard)\b[\s\S]*?"MOMO_WATCH_TEST_RUN_ID"', make_nocomm):
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: missing MOMO_WATCH_TEST_RUN_ID simulator test-isolation check in make()"]
+
+    sentinel_idents = {
+        m.group(1)
+        for m in re.finditer(
+            r'\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String)?\s*=\s*"momo\.watch\.lastTestRunID"',
+            make_nocomm,
+        )
+    }
+    sentinel_alts = [r'"momo\.watch\.lastTestRunID"'] + [rf"\b{re.escape(name)}\b" for name in sorted(sentinel_idents)]
+    sentinel_pat = "(?:" + "|".join(sentinel_alts) + ")"
+
+    reset_span: tuple[int, int] | None = None
+    for if_m in re.finditer(r"(?<!#)\bif\b", make_code):
+        idx = if_m.end()
+        while idx < len(make_code):
+            ch = make_code[idx]
+            if ch == "(":
+                bal = _extract_balanced_parens(make_code, idx)
+                idx = bal[1] + 1 if bal else idx + 1
+                continue
+            if ch == "{":
+                cond_text = make_nocomm[if_m.end() : idx]
+                if re.search(sentinel_pat, cond_text):
+                    body_ex = _extract_brace_block(make_code, idx)
+                    if body_ex:
+                        reset_span = (idx, body_ex[1] + 1)
+                break
+            idx += 1
+        if reset_span is not None:
+            break
+
+    if reset_span is None:
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: missing momo.watch.lastTestRunID reset guard inside make()"]
+
+    reset_code = make_code[reset_span[0] : reset_span[1]]
+    reset_nocomm = make_nocomm[reset_span[0] : reset_span[1]]
+
+    sentinel_set_positions: list[int] = []
+    for m in re.finditer(r"\.(?:set|setValue)\s*\(", reset_code):
+        ex = _extract_balanced_parens(reset_code, m.end() - 1)
+        if ex and re.search(rf"\bforKey\s*:\s*{sentinel_pat}", reset_nocomm[m.end() : ex[1]]):
+            sentinel_set_positions.append(m.start())
+    if not sentinel_set_positions:
+        violations.append(
+            "Apps/WatchApp/Bootstrap/WatchComposition.swift: reset block must persist momo.watch.lastTestRunID via set(..., forKey:)"
+        )
+
+    literal_removed_keys: set[str] = set()
+    dynamic_remove_positions: list[int] = []
+    for m in re.finditer(r"\bremoveObject\s*\(", reset_code):
+        ex = _extract_balanced_parens(reset_code, m.end() - 1)
+        if not ex:
+            continue
+        raw_arg = reset_nocomm[m.end() : ex[1]]
+        lit_m = re.search(r'\bforKey\s*:\s*"([^"]+)"', raw_arg)
+        if lit_m:
+            literal_removed_keys.add(lit_m.group(1))
+        elif re.search(r"\bforKey\s*:", raw_arg):
+            dynamic_remove_positions.append(m.start())
+
+    has_dynamic_prefix_sweep = bool(
+        dynamic_remove_positions
+        and re.search(r"\bdictionaryRepresentation\s*\(\s*\)", reset_code)
+        and re.search(r'\.hasPrefix\s*\(\s*"momo\.watch\."\s*\)', reset_nocomm)
+    )
+    if has_dynamic_prefix_sweep:
+        excludes_sentinel = bool(
+            re.search(rf"!=\s*{sentinel_pat}|{sentinel_pat}\s*!=", reset_nocomm)
+            or re.search(rf"(?:==\s*{sentinel_pat}|{sentinel_pat}\s*==)[\s\S]{{0,80}}\bcontinue\b", reset_nocomm)
+        )
+        sets_after_remove = bool(sentinel_set_positions and sentinel_set_positions[-1] > dynamic_remove_positions[-1])
+        if not (excludes_sentinel or sets_after_remove):
+            violations.append(
+                "Apps/WatchApp/Bootstrap/WatchComposition.swift: momo.watch.* prefix sweep wipes "
+                "momo.watch.lastTestRunID; exclude it or write it after removeObject(forKey:)"
+            )
+        for key, rel_path in sorted(declared_keys.items()):
+            if not key.startswith("momo.watch.") and key not in literal_removed_keys:
+                violations.append(
+                    f"{rel_path}: Watch preference '{key}' lacks the 'momo.watch.' prefix and escapes the prefix sweep in WatchComposition.swift"
+                )
+        return violations
+
+    for key, rel_path in sorted(declared_keys.items()):
+        if key not in literal_removed_keys:
+            violations.append(
+                f"{rel_path}: Watch preference '{key}' is not cleared on new MOMO_WATCH_TEST_RUN_ID in "
+                "Apps/WatchApp/Bootstrap/WatchComposition.swift (add removeObject(forKey:) or sweep momo.watch.* by prefix)"
+            )
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -6670,6 +6858,17 @@ def main() -> int:
         phone_remote, phone_context_delivery_swift, tailnet_transport_swift,
     ):
         FAILURES.append(f"Resumable attachment & foreground delivery hygiene: {violation}")
+
+    # 66. Watch UI-test state isolation: every Watch persisted preference must reset on new `MOMO_WATCH_TEST_RUN_ID`
+    watch_app_root = ROOT / "Apps/WatchApp"
+    watch_sources = {
+        swift_file.relative_to(ROOT).as_posix(): swift_file.read_text(encoding="utf-8")
+        for swift_file in sorted(watch_app_root.rglob("*.swift"))
+        if ".build" not in swift_file.parts and "Tests" not in swift_file.parts
+    }
+    watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
+    for violation in _find_watch_test_run_defaults_isolation_violations(watch_sources, watch_composition_swift):
+        FAILURES.append(f"Watch UI-test defaults isolation: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

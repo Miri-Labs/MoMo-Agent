@@ -5,4 +5,8 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 echo "[pre-push] Running MoMo Agent architecture invariants..."
-python3 Tests/Support/check-architecture-invariants.py
+python3 -B Tests/Support/check-architecture-invariants.py
+
+echo "[pre-push] Validating four-language string catalogs and chat dictionary sync..."
+python3 -B Tests/Support/check-localization.py --catalog-only
+python3 -B Tests/Support/sync-chat-localization.py
