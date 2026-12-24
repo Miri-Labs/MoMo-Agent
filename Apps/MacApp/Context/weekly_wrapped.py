@@ -1085,8 +1085,16 @@ function momo({ mood = "blink", body = "#F4F4F4", eye = "#171717", accent = "#17
 - 零外部 URL/CDN/字体链接；`<audio>` 和 `<img>` 只能用 `{{AUDIO_CLIP:...}}` 与 `{{STICKER:...}}` 占位符。"""
 
 
-def build_weekly_wrapped_prompt(facts: dict, recent_ledgers: list[dict] | None = None) -> str:
+def build_weekly_wrapped_prompt(
+    facts: dict,
+    recent_ledgers: list[dict] | None = None,
+    *,
+    language: str | None = None,
+) -> str:
+    from app_language import prompt_language_directive
+
     facts_json = json.dumps(facts, ensure_ascii=False, indent=2)
+    lang_directive = prompt_language_directive(language, scope="weekly_wrapped")
     ledgers = recent_ledgers or []
     if ledgers:
         ledger_block = (
@@ -1140,7 +1148,7 @@ def build_weekly_wrapped_prompt(facts: dict, recent_ledgers: list[dict] | None =
 ===HTML===
 <!DOCTYPE html>
 ...完整单文件 HTML...
-</html>
+</html>{lang_directive}
 """
 
 

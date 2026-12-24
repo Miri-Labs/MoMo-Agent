@@ -1122,7 +1122,7 @@ class ContextService:
         try:
             running_ev = timeline_events.next_running_refinement_job(store, now=now_ts, require_run_id=True)
             if running_ev is not None:
-                if timeline_events.advance_refinement(store, running_ev, self.request):
+                if timeline_events.advance_refinement(store, running_ev, self.request, data_dir=self.data):
                     self.notify_domain_changed("transcripts")
                 else:
                     still = store.db.execute(
@@ -1135,7 +1135,7 @@ class ContextService:
         job = recording_summary.next_job(store, now=now_ts, provider_blocked=blocked)
         if job:
             before = (job["state"], job["result"], job["error"])
-            recording_summary.advance(store, job, self.request)
+            recording_summary.advance(store, job, self.request, data_dir=self.data)
             after = store.db.execute(
                 "SELECT state, result, error FROM recording_summaries WHERE id=?",
                 (job["id"],),
@@ -1163,7 +1163,7 @@ class ContextService:
                 last_event_scan = now_mono
                 ev_job = timeline_events.next_refinement_job(store, now=now_ts, provider_blocked=blocked)
                 if ev_job is not None:
-                    if timeline_events.advance_refinement(store, ev_job, self.request):
+                    if timeline_events.advance_refinement(store, ev_job, self.request, data_dir=self.data):
                         self.notify_domain_changed("transcripts")
         return last_event_scan
 
@@ -1303,7 +1303,13 @@ class ContextService:
                             job = daily_review.skip_superseded_in_transaction(store, job)
                 if time.time() >= deadline:
                     raise Conflict('Memory review admission receipt expired; inspect the original run')
-                prompt = daily_review.prompt(store, job) if json.loads(job['input']).get('daily') else memory_review.prompt(job)
+                from app_language import resolve_app_language
+                app_lang = resolve_app_language(data_dir=self.data)
+                prompt = (
+                    daily_review.prompt(store, job, language=app_lang)
+                    if json.loads(job['input']).get('daily')
+                    else memory_review.prompt(job, language=app_lang)
+                )
                 snapshot = self.request('/v1/runs', {'input': prompt, 'session_id': session}, job['id'])
                 store.db.execute("UPDATE memory_reviews SET run_id=?,state='running',error=NULL WHERE id=?", (snapshot['run_id'],job['id']))
                 snapshot = self.request('/v1/runs/' + urllib.parse.quote(snapshot['run_id'], safe=''))

@@ -620,14 +620,15 @@ enum NativeChatModel {
             if let h = weekly["hour"] as? Int, let m = weekly["minute"] as? Int { timeText = String(format: "%02d:%02d", h, m) }
             let names: [String.LocalizationValue] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
             let days = ((weekly["weekdays"] as? [Int]) ?? []).sorted().compactMap { (1...7).contains($0) ? L(names[$0 - 1]) : nil }
-            if !days.isEmpty { detailText = days.joined(separator: "、") }
+            if !days.isEmpty { detailText = days.joined(separator: AppLanguage.current.listSeparator) }
         } else if let rawDate = (kind == "alarm" ? fields["fireAt"] : (kind == "reminder" ? (fields["dueAt"] ?? fields["dueDate"]) : fields["start"])) as? String {
             let dateOnly = rawDate.count == 10 && rawDate.contains("-")
             let isoStr = dateOnly ? "\(rawDate)T12:00:00Z" : rawDate
             if let parsed = (try? isoFractional.parse(isoStr)) ?? (try? isoPlain.parse(isoStr)) {
                 let df = DateFormatter()
-                df.locale = Locale(identifier: AppLanguage.current.rawValue == "zh-Hans" ? "zh-CN" : AppLanguage.current.rawValue)
-                df.dateFormat = "M月d日 EEE"; detailText = df.string(from: parsed)
+                df.locale = AppLanguage.current.locale
+                df.setLocalizedDateFormatFromTemplate("MMMdEEE")
+                detailText = df.string(from: parsed)
                 if !dateOnly { df.dateFormat = "HH:mm"; timeText = df.string(from: parsed) }
             }
         }

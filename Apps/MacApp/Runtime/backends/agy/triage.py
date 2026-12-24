@@ -257,6 +257,8 @@ def build_proactive_orchestrator_system_prompt(
     has_mcp: bool = False,
     memory_snapshot: str = "",
     segmented_reply: bool = False,
+    language: str | None = None,
+    data_dir: Path | None = None,
 ) -> str:
     """Build the full Codex-parity system prompt for AGY's stateful Proactive Orchestrator."""
     from superagent_runtime import MOMO_PROMPT_CONFIG
@@ -320,6 +322,10 @@ def build_proactive_orchestrator_system_prompt(
     ]
     if memory_snapshot.strip():
         parts.append("# 当前个人长期记忆与主动偏好快照\n\n" + memory_snapshot.strip())
+    if language is not None or data_dir is not None:
+        from app_language import prompt_language_directive
+        if lang_directive := prompt_language_directive(language, data_dir=data_dir, scope="proactive_triage"):
+            parts.append(lang_directive.strip())
     parts.append(
         "重申：只输出单个合法 JSON 对象（不含 Markdown 围栏或多余文字），"
         "Schema：" + json.dumps(TRIAGE_DECISION_SCHEMA, ensure_ascii=False)
@@ -551,6 +557,7 @@ class AgyTriageRunner:
             self.momo_cli_path,
             has_mcp=bool(self._mcp_servers),
             memory_snapshot=memory_snapshot,
+            data_dir=self.data_dir,
         )
         user_prompt = build_proactive_trigger_prompt(
             kind=kind,
@@ -727,6 +734,9 @@ class AgyWorkerRunner:
             )
         if memory_snapshot.strip():
             sys_parts.append("# 当前个人长期记忆与主动偏好快照\n\n" + memory_snapshot.strip())
+        from app_language import prompt_language_directive
+        if lang_directive := prompt_language_directive(data_dir=self.data_dir):
+            sys_parts.append(lang_directive.strip())
         sys_prompt = "\n\n".join(sys_parts)
 
         worker_env = dict(self._env) if self._env is not None else {}

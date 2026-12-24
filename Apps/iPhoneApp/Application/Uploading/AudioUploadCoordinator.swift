@@ -29,11 +29,11 @@ final class AudioUploadCoordinator {
         var errorDescription: String? {
             switch self {
             case .corruptedLocalAudio:
-                return "本地录音原音校验异常，暂不上传以防覆盖。"
+                return String(localized: "本地录音原音校验异常，暂不上传以防覆盖。")
             case .transcodeFailed(let reason):
-                return "音频压缩转码失败：\(reason)"
+                return String(localized: "音频压缩转码失败：\(reason)")
             case .receiptIntegrityMismatch:
-                return "Mac 音频上传回执校验不一致，保留本地原音等待重试。"
+                return String(localized: "Mac 音频上传回执校验不一致，保留本地原音等待重试。")
             case .transientDeliveryIncomplete(let msg):
                 return msg
             }

@@ -100,10 +100,10 @@ struct PhoneRemoteView: View {
         }.padding(.horizontal, 16).frame(height: 72)
     }
 
-    private func headerButton(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+    private func headerButton(_ title: LocalizedStringKey, icon: String, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             headerSymbol(icon)
-        }.buttonStyle(.plain).accessibilityLabel(LocalizedStringKey(title)).accessibilityIdentifier(id)
+        }.buttonStyle(.plain).accessibilityLabel(title).accessibilityIdentifier(id)
     }
 
     @ViewBuilder private func headerSymbol(_ icon: String) -> some View {

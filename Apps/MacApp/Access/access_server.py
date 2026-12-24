@@ -283,7 +283,7 @@ class AccessService:
         headers = {'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
         for passthrough in (
             'Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta',
-            'X-MoMo-Filename', 'X-MoMo-Device-Kind',
+            'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language',
             'X-MoMo-Upload-SHA256', 'X-MoMo-Upload-Offset', 'X-MoMo-Upload-Total',
         ):
             if passthrough in request.headers:
@@ -470,6 +470,7 @@ class AccessService:
     async def stream(self, request, path):
         headers = {'Accept': 'text/event-stream', 'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
         if 'Last-Event-ID' in request.headers: headers['Last-Event-ID'] = request.headers['Last-Event-ID']
+        if 'X-MoMo-Language' in request.headers: headers['X-MoMo-Language'] = request.headers['X-MoMo-Language']
         has_body = request.method == 'POST'
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'

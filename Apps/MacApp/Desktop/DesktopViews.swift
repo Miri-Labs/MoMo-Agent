@@ -605,8 +605,8 @@ private struct DesktopSidebarRail: View {
     }
 
     private var brandHelpText: String {
-        if busy { return "MoMo 正在处理任务…" }
-        return online ? "MoMo 本地在线就绪" : "MoMo 服务未运行"
+        if busy { return String(localized: "MoMo 正在处理任务…") }
+        return online ? String(localized: "MoMo 本地在线就绪") : String(localized: "MoMo 服务未运行")
     }
 
     private var memoryHelpText: String {
@@ -1229,16 +1229,16 @@ private struct DesktopSidebarQuotaButton: View {
     }
 
     private var captionText: String {
-        if isInitialLoading { return "额度" }
-        if errorMessage != nil && snapshot == nil { return "额度" }
+        if isInitialLoading { return String(localized: "额度") }
+        if errorMessage != nil && snapshot == nil { return String(localized: "额度") }
         if let bucket = primaryBucket {
             let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
             return "\(value)%"
         }
         if let snapshot, !snapshot.balanceText.isEmpty {
-            return snapshot.compactBalanceLabel ?? (snapshot.exhausted ? "耗尽" : "余额")
+            return snapshot.compactBalanceLabel ?? (snapshot.exhausted ? String(localized: "耗尽") : String(localized: "余额"))
         }
-        return "额度"
+        return String(localized: "额度")
     }
 
     private var hasNumericCaption: Bool {
@@ -1270,7 +1270,7 @@ private struct DesktopSidebarQuotaButton: View {
         if let snapshot {
             let provider = snapshot.displayProviderLabel.isEmpty ? String(localized: "模型额度") : snapshot.displayProviderLabel
             if !snapshot.buckets.isEmpty {
-                let prefix = displayMode.showingRemaining ? "剩余" : "已用"
+                let prefix = displayMode.showingRemaining ? String(localized: "剩余") : String(localized: "已用")
                 let parts = snapshot.buckets.prefix(3).map { bucket in
                     let label = bucket.name.isEmpty ? bucket.window : bucket.name
                     let pct = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
@@ -1284,7 +1284,7 @@ private struct DesktopSidebarQuotaButton: View {
             if !snapshot.summary.isEmpty {
                 return "\(provider) · \(snapshot.summary)"
             }
-            return "\(provider) 额度详情"
+            return String(localized: "\(provider) 额度详情")
         }
         if let errorMessage, !errorMessage.isEmpty {
             return errorMessage
@@ -2047,14 +2047,14 @@ private struct DesktopMascotStatusAnchor: View {
     }
 
     private var statusTitle: String {
-        if !online { return "MoMo 尚未运行" }
-        return busy ? "MoMo 正在思考…" : "MoMo 正在运行"
+        if !online { return String(localized: "MoMo 尚未运行") }
+        return busy ? String(localized: "MoMo 正在思考…") : String(localized: "MoMo 正在运行")
     }
 
     private var moodText: String {
-        if !online { return "本地引擎休眠中，可前往设置检查连接" }
-        if busy { return "正在认真处理你的任务，稍等片刻 ✦" }
-        return "耳朵竖着，等你随时喊我 ✦"
+        if !online { return String(localized: "本地引擎休眠中，可前往设置检查连接") }
+        if busy { return String(localized: "正在认真处理你的任务，稍等片刻 ✦") }
+        return String(localized: "耳朵竖着，等你随时喊我 ✦")
     }
 
     private func scheduleCloseIfNeeded() {
@@ -2495,6 +2495,14 @@ struct DesktopSettings: View {
         case devicesAndSystem = "设备与系统"
         var id: Self { self }
 
+        var title: LocalizedStringKey {
+            switch self {
+            case .personal: "个人"
+            case .voiceAndSources: "语音与来源"
+            case .devicesAndSystem: "设备与系统"
+            }
+        }
+
         var pages: [Page] {
             switch self {
             case .personal: [.general, .proactive, .model]
@@ -2514,6 +2522,17 @@ struct DesktopSettings: View {
         case advanced = "高级与诊断"
 
         var id: Self { self }
+        var title: LocalizedStringKey {
+            switch self {
+            case .general: "通用"
+            case .proactive: "主动守护"
+            case .model: "模型"
+            case .speech: "声纹与转录"
+            case .connectors: "连接器"
+            case .devices: "设备与权限"
+            case .advanced: "高级与诊断"
+            }
+        }
         var icon: String {
             switch self {
             case .general: "gearshape"
@@ -2539,7 +2558,7 @@ struct DesktopSettings: View {
         }
 
         var title: LocalizedStringKey {
-            self == .connectionMethod ? "连接方式" : LocalizedStringKey(page.rawValue)
+            self == .connectionMethod ? "连接方式" : page.title
         }
     }
 
@@ -2568,9 +2587,9 @@ struct DesktopSettings: View {
                 ForEach(PageGroup.allCases) { group in
                     let groupPages = group.pages.filter { matched.contains($0) }
                     if !groupPages.isEmpty {
-                        Section(LocalizedStringKey(group.rawValue)) {
+                        Section(group.title) {
                             ForEach(groupPages) { destination in
-                                Label(LocalizedStringKey(destination.rawValue), systemImage: destination.icon)
+                                Label(destination.title, systemImage: destination.icon)
                                     .symbolVariant(.none)
                                     .symbolRenderingMode(.monochrome)
                                     .tag(destination)
@@ -3048,11 +3067,11 @@ struct DesktopSettings: View {
         }
     }
 
-    private func settingsAction(_ title: String, action label: String, id: String, disabled: Bool = false, perform: @escaping () -> Void) -> some View {
+    private func settingsAction(_ title: LocalizedStringKey, action label: LocalizedStringKey, id: String, disabled: Bool = false, perform: @escaping () -> Void) -> some View {
         HStack {
-            Text(LocalizedStringKey(title)).font(.system(size: 14))
+            Text(title).font(.system(size: 14))
             Spacer()
-            Button(LocalizedStringKey(label), action: perform)
+            Button(label, action: perform)
                 .buttonStyle(.bordered)
                 .disabled(disabled).accessibilityIdentifier(id)
         }

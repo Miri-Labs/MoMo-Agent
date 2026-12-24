@@ -53,7 +53,7 @@ private enum WelcomeStep: Int, CaseIterable {
 }
 
 struct WelcomeExperienceView: View {
-    var finishTitle = "开始设置"
+    var finishTitle: LocalizedStringKey = "开始设置"
     let finish: () -> Void
     var greet: () -> Void = {}
     var closePreview: (() -> Void)? = nil
@@ -289,7 +289,7 @@ struct WelcomeExperienceView: View {
         VStack(spacing: 8) {
             if step == .ready {
                 Button(action: finish) {
-                    Text(LocalizedStringKey(finishTitle)).phoneText(.body)
+                    Text(finishTitle).phoneText(.body)
                         .frame(maxWidth: .infinity, minHeight: 52)
                         .foregroundStyle(MoMoPalette.canvas)
                         .background(MoMoPalette.ink, in: Capsule())

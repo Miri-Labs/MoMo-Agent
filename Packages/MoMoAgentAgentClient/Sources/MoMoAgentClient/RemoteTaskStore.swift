@@ -122,9 +122,9 @@ public final class RemoteTaskStore {
     public var connectionMessage: String? {
         switch connectionState {
         case .ready: nil
-        case .retrying: "正在连接 Mac"
-        case .authenticationRequired: "配对已失效"
-        case .unavailable: "暂时无法同步"
+        case .retrying: String(localized: "正在连接 Mac")
+        case .authenticationRequired: String(localized: "配对已失效")
+        case .unavailable: String(localized: "暂时无法同步")
         }
     }
 
@@ -209,7 +209,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var adoptingLegacy = false
     public func isControlInFlight(_ key: String) -> Bool { controlsInFlight.contains(key) }
     public func title(for run: AgentRun) -> String {
-        run.title ?? messages.first(where: { $0.runID == run.runID && $0.role == "user" })?.content ?? "任务"
+        run.title ?? messages.first(where: { $0.runID == run.runID && $0.role == "user" })?.content ?? String(localized: "任务")
     }
     public func canSteer(_ run: AgentRun) -> Bool {
         run.status == "running" && run.pendingControls?.isEmpty != false && run.waitReason == nil &&
@@ -295,7 +295,7 @@ public final class RemoteTaskStore {
         var lastMessage: [String: String] = [:]
         for row in ordered { if let run = row.runID { lastMessage[run] = row.id } }
         func notice(_ run: AgentRun, after row: ConversationMessage?) -> ConversationMessage {
-            let text = run.status == "failed" ? "这次请求未完成。" + (run.error.map { "\n" + $0 } ?? "") : "已停止。"
+            let text = run.status == "failed" ? String(localized: "这次请求未完成。") + (run.error.map { "\n" + $0 } ?? "") : String(localized: "已停止。")
             return ConversationMessage(id: "run-status-" + run.runID, seq: row?.seq ?? 0, role: "system", content: text,
                 createdAt: row?.createdAt ?? 0, operationID: nil, runID: run.runID, sourceSession: row?.sourceSession)
         }
@@ -304,7 +304,7 @@ public final class RemoteTaskStore {
         for row in ordered {
             result.append(row)
             if row.deliveryState == "not_applied" {
-                result.append(ConversationMessage(id: "delivery-" + row.id, seq: row.seq, role: "system", content: "这条补充未应用。", createdAt: row.createdAt, operationID: nil, runID: nil))
+                result.append(ConversationMessage(id: "delivery-" + row.id, seq: row.seq, role: "system", content: String(localized: "这条补充未应用。"), createdAt: row.createdAt, operationID: nil, runID: nil))
             }
             if let id = row.runID, lastMessage[id] == row.id, let run = byRun[id] { result.append(notice(run, after: row)) }
         }
@@ -1033,8 +1033,11 @@ public final class RemoteTaskStore {
             dirtySharedRunsOutboxRev = restoredDirtySharedRunsRev
             if needsConsolidation { journalDirty = true }
             // Journals from the first recording-reference release saved only this error text.
+            let legacyUnsupportedRefMsg = "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。"
+            let localizedUnsupportedRefMsg = StoreError.unsupportedRecordingReferences.localizedDescription
             for index in tasks.indices where tasks[index].deliveryFailure == nil && tasks[index].needsReview &&
-                tasks[index].firstAttemptAt == nil && tasks[index].lastError == "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。" {
+                tasks[index].firstAttemptAt == nil &&
+                (tasks[index].lastError == legacyUnsupportedRefMsg || tasks[index].lastError == localizedUnsupportedRefMsg) {
                 tasks[index].deliveryFailure = .macUpgradeRequired
             }
             // Heal stale `needsReview` flags left by older SSE paths where `applyLiveRun`
@@ -3167,7 +3170,7 @@ public final class RemoteTaskStore {
             try update(id) {
                 $0.run = snapshot; $0.lastConfirmedAt = now(); $0.lastError = nil
                 $0.needsReview = !["started", "queued", "running", "steering", "stopping", "waiting_for_approval", "waiting_for_input", "waiting_for_computer", "not_applied", "completed", "failed", "cancelled", "interrupted"].contains(snapshot.status)
-                if snapshot.status == "not_applied" { $0.needsReview = true; $0.lastError = "补充未送达，可改为新消息。" }
+                if snapshot.status == "not_applied" { $0.needsReview = true; $0.lastError = String(localized: "补充未送达，可改为新消息。") }
                 else if $0.needsReview { $0.lastError = StoreError.unknownOutcome.localizedDescription }
             }
             failures[.delivery] = nil
@@ -3390,7 +3393,7 @@ public final class RemoteTaskStore {
                 // A pushed state may beat the POST response. Never overwrite it with an older receipt.
                 if $0.lastConfirmedAt == nil { $0.run = receipt }
                 $0.lastError = nil; $0.admittedAt = $0.admittedAt ?? now()
-                if receipt.status == "not_applied" { $0.needsReview = true; $0.lastError = "补充未送达，可改为新消息。" }
+                if receipt.status == "not_applied" { $0.needsReview = true; $0.lastError = String(localized: "补充未送达，可改为新消息。") }
             }
             observeReplyIfNeeded(id, events: events)
             // A schema 1 outbox may create its original session only on this POST.
@@ -4095,7 +4098,7 @@ public final class RemoteTaskStore {
         }
         guard let before = olderMessagesBefore else { return .reachedBeginning }
         guard canContactServer, connectionState != .unavailable, !serverIsThrottling else {
-            olderMessagesError = serverIsThrottling ? "请求过于频繁，请稍后重试" : "当前离线，联网后可加载更早消息"
+            olderMessagesError = serverIsThrottling ? String(localized: "请求过于频繁，请稍后重试") : String(localized: "当前离线，联网后可加载更早消息")
             return .failed
         }
         let generation = lifetime
@@ -4638,7 +4641,7 @@ public final class RemoteTaskStore {
     }
 
     private func connectionErrorDescription(_ error: Error) -> String {
-        if AgentTransportFailure.isTransient(error) { return "暂时无法连接 Mac，正在重试。" }
+        if AgentTransportFailure.isTransient(error) { return String(localized: "暂时无法连接 Mac，正在重试。") }
         return error.localizedDescription
     }
 
@@ -4646,16 +4649,16 @@ public final class RemoteTaskStore {
         case invalidJournal, invalidSubmission, unsupportedServer, unsupportedRecordingReferences, unsupportedBinaryAttachmentUpload, recordingReferenceChanged, draftOccupied, invalidResponse, expiredReceipt, unknownOutcome
         public var errorDescription: String? {
             switch self {
-            case .invalidJournal: "任务记录无法读取或属于另一台 Mac，原文件已保留。"
-            case .invalidSubmission: "请输入不超过 16 KB 的文字。"
-            case .unsupportedServer: "Mac 尚不支持持久任务投递，请检查运行版本。"
-            case .unsupportedRecordingReferences: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。"
-            case .unsupportedBinaryAttachmentUpload: "Mac 端尚不支持高清原图独立上传，请更新 Mac 上的 MoMo Agent 后重试。"
-            case .recordingReferenceChanged: "引用的录音已变化或被删除"
-            case .draftOccupied: "请先处理当前聊天草稿，再重新选择录音。"
-            case .invalidResponse: "Mac 返回的任务身份不一致，需要核对原任务。"
-            case .expiredReceipt: "接收回执已超过安全重试时间，请在 Mac 核对原任务；不会自动重新执行。"
-            case .unknownOutcome: "Mac 尚不能确认任务结果；请核对原任务，不会自动重新执行。"
+            case .invalidJournal: String(localized: "任务记录无法读取或属于另一台 Mac，原文件已保留。")
+            case .invalidSubmission: String(localized: "请输入不超过 16 KB 的文字。")
+            case .unsupportedServer: String(localized: "Mac 尚不支持持久任务投递，请检查运行版本。")
+            case .unsupportedRecordingReferences: String(localized: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。")
+            case .unsupportedBinaryAttachmentUpload: String(localized: "Mac 端尚不支持高清原图独立上传，请更新 Mac 上的 MoMo Agent 后重试。")
+            case .recordingReferenceChanged: String(localized: "引用的录音已变化或被删除")
+            case .draftOccupied: String(localized: "请先处理当前聊天草稿，再重新选择录音。")
+            case .invalidResponse: String(localized: "Mac 返回的任务身份不一致，需要核对原任务。")
+            case .expiredReceipt: String(localized: "接收回执已超过安全重试时间，请在 Mac 核对原任务；不会自动重新执行。")
+            case .unknownOutcome: String(localized: "Mac 尚不能确认任务结果；请核对原任务，不会自动重新执行。")
             }
         }
     }

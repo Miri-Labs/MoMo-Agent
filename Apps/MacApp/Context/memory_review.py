@@ -719,14 +719,17 @@ DREAM_INSTRUCTION = f"""
 - **晨报职责分离**：`BRIEFING.md` 由独立的强思考晨报管线统一生成与更新，Dream 专注沉淀 `MIND.md`、`journal/`、`projects/`、`people/`、`MEMORY.md` 与 `USER.md`，**不要改写 `BRIEFING.md`**，也严禁输出旧版 `## 状态与节律`、`## 今日焦点与必办` 或 `## 卡片：`。若全部记忆已最新整洁且无需修改，返回 `no_change`。"""
 
 
-def prompt(job, dream_instruction=DREAM_INSTRUCTION):
+def prompt(job, dream_instruction=DREAM_INSTRUCTION, *, language: str | None = None):
+    from app_language import prompt_language_directive
+
     kind = job["kind"]
     instruction = (
         "整理这批真实聊天。用户本人明确表达可作为个人偏好、事实订正或说话人纠偏的最高优依据（例如用户指出某场会议/某段内容实际是某人说的，应回查 `search_recordings`/`read_recording`，订正理解，并通过 `relabel_speakers` 提出精确片段的标注建议，取得本次用户确认后才写回标签，并同步订正 `journal`、`project`、`person`、`topic` 与 `MEMORY.md` 中的旧记录）；不要把助手建议当成用户已经接受。按 offset 识别长消息片段，remaining 为真表示尚未读完。"
         if kind == "chat"
         else dream_instruction
     )
-    return "MOMO_MEMORY_REVIEW\n" + POLICY + instruction + "\n" + RECEIPT + "\nEVIDENCE_JSON=" + job["input"]
+    lang_directive = prompt_language_directive(language, scope="memory_review")
+    return "MOMO_MEMORY_REVIEW\n" + POLICY + instruction + lang_directive + "\n" + RECEIPT + "\nEVIDENCE_JSON=" + job["input"]
 
 
 def format_briefing_chat_message(markdown: str) -> str:
@@ -752,7 +755,7 @@ def format_briefing_chat_message(markdown: str) -> str:
         stripped = raw_line.strip()
         if stripped.startswith("## ") or stripped.startswith("### "):
             heading = re.sub(r"^#{2,3}\s*", "", stripped)
-            if re.match(r"^(卡片|建议)[：:]\s*", heading):
+            if re.match(r"^(卡片|建议|card|suggestion|カード|카드)[：:]\s*", heading, re.IGNORECASE):
                 in_card = True
                 continue
             in_card = False

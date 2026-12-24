@@ -189,9 +189,10 @@ def load_provider(data, connection, *, default_url=None):
 
 
 class PushOutbox:
-    def __init__(self, store, connection, pairing_path, provider=None, now=time.time):
+    def __init__(self, store, connection, pairing_path, provider=None, now=time.time, *, data_dir=None):
         self.store = store; self.db = store.db; self.connection = connection
         self.pairing_path = Path(pairing_path); self.provider = provider; self.now = now
+        self.data_dir = Path(data_dir) if data_dir is not None else None
         self.next_check = 0
         self._wake = None
         self._wake_loop = None
@@ -281,6 +282,14 @@ class PushOutbox:
             (message.get('content') or message.get('text')) if isinstance(message, dict) else None
         )
         clean_preview = build_push_preview(raw_preview)
+        if clean_preview is None:
+            try:
+                from app_language import localized_push_fallback, resolve_app_language
+                lang = resolve_app_language(data_dir=self.data_dir)
+                if lang != "zh-Hans":
+                    clean_preview = localized_push_fallback(kind, lang)
+            except Exception:
+                pass
         now = self.now()
         with self.db:
             created = self.db.execute(

@@ -200,7 +200,7 @@ struct DesktopMemory: View {
 
     static func dispatchInstruction(_ fullPrompt: String, model: DesktopModel) async throws {
         guard let store = model.taskStore else {
-            throw NSError(domain: "MoMoMemory", code: 1, userInfo: [NSLocalizedDescriptionKey: "MoMo 尚未连接，暂时无法发送修改指令"])
+            throw NSError(domain: "MoMoMemory", code: 1, userInfo: [NSLocalizedDescriptionKey: String(localized: "MoMo 尚未连接，暂时无法发送修改指令")])
         }
         try store.enqueueIndependentMessage(fullPrompt)
         Task {
@@ -1189,7 +1189,7 @@ private struct DesktopNoteTopBar: View {
                 try await handler(fullPrompt)
                 instructionDraft = ""
                 showingInstructionBar = false
-                instructionReceipt = "已交给 MoMo 修正记忆与说话人（可在对话页查看进度，完成后自动同步）"
+                instructionReceipt = String(localized: "已交给 MoMo 修正记忆与说话人（可在对话页查看进度，完成后自动同步）")
             } catch {
                 instructionError = error.localizedDescription
             }
@@ -1736,7 +1736,7 @@ private enum MacFullNoteComposer {
             // Evidence links
             if !memory.evidence.isEmpty {
                 result.append(NSAttributedString(
-                    string: "原音证据 · \(memory.evidence.count)\n",
+                    string: String(localized: "原音证据 · \(memory.evidence.count)") + "\n",
                     attributes: [
                         .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
                         .kern: 0.2,
@@ -1772,7 +1772,7 @@ private enum MacFullNoteComposer {
                         attrs[.link] = url
                         attrs[.cursor] = NSCursor.pointingHand
                     }
-                    line.append(NSAttributedString(string: "查看原音", attributes: attrs))
+                    line.append(NSAttributedString(string: String(localized: "查看原音"), attributes: attrs))
                     line.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 12), .paragraphStyle: evStyle]))
                     result.append(line)
                 }

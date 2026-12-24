@@ -1,0 +1,186 @@
+{
+  "sourceLanguage": "zh-Hans",
+  "strings": {
+    "NSAppleEventsUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许 MoMo 与「备忘录」「提醒事项」「日历」协作，帮你读取、记录和整理备忘与待办。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows MoMo to work with Notes, Reminders, and Calendar to read, record, and organize your notes and tasks."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo がメモ、リマインダー、カレンダーと連携し、メモやタスクの読み取り・記録・整理を行えるようにします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo가 메모, 미리 알림, 캘린더와 연동하여 메모와 할 일을 읽고 기록하며 정리할 수 있도록 허용합니다."
+          }
+        }
+      }
+    },
+    "NSCalendarsFullAccessUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许 MoMo 查看和管理你的日历日程，帮你核对安排、添加或调整日程。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows MoMo to view and manage your calendar events to check your schedule and add or update events."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo がカレンダーの予定を確認・管理し、スケジュールの確認や予定の追加・調整を行えるようにします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo가 캘린더 일정을 확인하고 관리하여 스케줄을 점검하고 일정을 추가하거나 조정할 수 있도록 허용합니다."
+          }
+        }
+      }
+    },
+    "NSCalendarsUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许 MoMo 查看和管理你的日历日程，帮你核对安排、添加或调整日程。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows MoMo to view and manage your calendar events to check your schedule and add or update events."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo がカレンダーの予定を確認・管理し、スケジュールの確認や予定の追加・調整を行えるようにします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo가 캘린더 일정을 확인하고 관리하여 스케줄을 점검하고 일정을 추가하거나 조정할 수 있도록 허용합니다."
+          }
+        }
+      }
+    },
+    "NSLocalNetworkUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许通过加密连接直接与附近的 iPhone 通信，减少连接延迟。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows direct encrypted communication with your nearby iPhone to reduce latency."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暗号化された接続で近くの iPhone と直接通信し、遅延を減らします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "암호화된 연결로 가까운 iPhone과 직접 통신하여 지연을 줄입니다."
+          }
+        }
+      }
+    },
+    "NSRemindersFullAccessUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许 MoMo 读取和整理你的提醒事项，帮你在对话与录音后创建、编辑、完成或删除待办。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows MoMo to read and organize your reminders to create, edit, complete, or delete tasks after chats and recordings."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo がリマインダーを読み取って整理し、チャットや録音の後にタスクの作成・編集・完了・削除を行えるようにします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo가 미리 알림을 읽고 정리하여 대화와 녹음 후에 할 일을 생성, 편집, 완료 또는 삭제할 수 있도록 허용합니다."
+          }
+        }
+      }
+    },
+    "NSRemindersUsageDescription": {
+      "extractionState": "manual",
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许 MoMo 读取和整理你的提醒事项，帮你在对话与录音后创建、编辑、完成或删除待办。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows MoMo to read and organize your reminders to create, edit, complete, or delete tasks after chats and recordings."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo がリマインダーを読み取って整理し、チャットや録音の後にタスクの作成・編集・完了・削除を行えるようにします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo가 미리 알림을 읽고 정리하여 대화와 녹음 후에 할 일을 생성, 편집, 완료 또는 삭제할 수 있도록 허용합니다."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

@@ -79,18 +79,18 @@ public struct ModelQuotaBucket: Codable, Sendable, Equatable, Identifiable {
     public func formattedResetCountdown(now: Date = Date()) -> String? {
         guard !resetTime.isEmpty, let resetDate = Self.parseISO8601(resetTime) else { return nil }
         let seconds = Int(resetDate.timeIntervalSince(now))
-        if seconds <= 0 { return "即将重置" }
+        if seconds <= 0 { return String(localized: "即将重置") }
         let totalMinutes = max(1, (seconds + 59) / 60)
         let days = totalMinutes / (24 * 60)
         let hours = (totalMinutes % (24 * 60)) / 60
         let minutes = totalMinutes % 60
         if days > 0 {
-            return hours > 0 ? "\(days) 天 \(hours) 小时后重置" : "\(days) 天后重置"
+            return hours > 0 ? String(localized: "\(days) 天 \(hours) 小时后重置") : String(localized: "\(days) 天后重置")
         }
         if hours > 0 {
-            return minutes > 0 ? "\(hours) 小时 \(minutes) 分钟后重置" : "\(hours) 小时后重置"
+            return minutes > 0 ? String(localized: "\(hours) 小时 \(minutes) 分钟后重置") : String(localized: "\(hours) 小时后重置")
         }
-        return "\(minutes) 分钟后重置"
+        return String(localized: "\(minutes) 分钟后重置")
     }
 
     private static func parseISO8601(_ raw: String) -> Date? {
@@ -172,7 +172,7 @@ public struct ModelQuotaSnapshot: Codable, Sendable, Equatable {
         case "openai-codex", "codex": return "Codex"
         case "anthropic", "claude": return "Claude"
         case "agy", "antigravity": return "Antigravity"
-        case "custom", "api": return "自定义 API"
+        case "custom", "api": return String(localized: "自定义 API")
         default: return provider
         }
     }
