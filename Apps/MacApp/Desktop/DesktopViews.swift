@@ -2666,7 +2666,7 @@ struct DesktopSettings: View {
             let terms: [String]
             switch destination {
             case .general:
-                terms = [String(localized: "通用"), String(localized: "时间线"), String(localized: "新的一天起始时间"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画"), String(localized: "天气数据来源 ·  Weather"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "版本"), "Weather", "Updates"]
+                terms = [String(localized: "通用"), String(localized: "时间线"), String(localized: "新的一天起始时间"), String(localized: "凌晨记录默认折叠至"), String(localized: "生活插画"), String(localized: "应用更新"), String(localized: "自动更新"), String(localized: "检查更新"), String(localized: "版本"), "Updates"]
             case .proactive:
                 terms = [String(localized: "主动守护"), String(localized: "主动检查间隔"), String(localized: "巡检频率"), String(localized: "触发频率"), String(localized: "勿扰时段"), String(localized: "守护偏好"), String(localized: "守护规则"), String(localized: "提示词"), String(localized: "录音自动整理"), String(localized: "录音初筛"), "Life Pulse", "Proactive", "Token"]
             case .model:
@@ -2801,22 +2801,6 @@ struct DesktopSettings: View {
             }
             .toggleStyle(.switch).controlSize(.small)
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            Link(destination: URL(string: "https://weatherkit.apple.com/legal-attribution.html")!) {
-                HStack(spacing: 8) {
-                    Label("天气数据来源 ·  Weather", systemImage: "cloud.sun")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("settings.weatherAttribution")
         }
         DesktopUpdateSettingsSection(updater: model.updater) {
             model.prepareForUpdateRestart()

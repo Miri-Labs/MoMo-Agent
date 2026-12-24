@@ -75158,35 +75158,6 @@
         }
       }
     },
-    "天气数据来源 ·  Weather": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Weather Data ·  Weather"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "天気データ提供 ·  Weather"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "날씨 데이터 ·  Weather"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "天气数据来源 ·  Weather"
-          }
-        }
-      }
-    },
     "寒": {
       "extractionState": "manual",
       "localizations": {
