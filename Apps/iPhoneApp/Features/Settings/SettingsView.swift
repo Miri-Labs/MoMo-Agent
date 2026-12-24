@@ -133,6 +133,9 @@ struct SettingsView: View {
             }
             Section {
                 externalSettingsLink("隐私政策", symbol: "hand.raised", url: privacyPolicyURL, id: "settings.privacyPolicy")
+                settingsLink("使用条款与内容安全", symbol: "checkmark.shield", id: "settings.contentSafety") {
+                    ContentSafetyPolicyView()
+                }
                 externalSettingsLink("帮助与支持", symbol: "questionmark.circle", url: supportURL, id: "settings.helpSupport")
             } header: {
                 Text("关于与隐私")

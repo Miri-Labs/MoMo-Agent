@@ -2362,6 +2362,7 @@ private struct DesktopComposerHost: View {
     let onSent: () -> Void
     let onPreviewAttachment: (AgentAttachment) -> Void
     let onError: (String) -> Void
+    @State private var safetyBlockAlert: String?
 
     var body: some View {
         ClientComposer(
@@ -2378,9 +2379,25 @@ private struct DesktopComposerHost: View {
                 try store.enqueue()
                 onSent()
                 Task { await store.refresh(userInitiated: true) }
+            } catch let error as RemoteTaskStore.StoreError {
+                if case .contentPolicyBlocked(let message) = error {
+                    safetyBlockAlert = message
+                }
+                onError(error.localizedDescription)
             } catch {
                 onError(error.localizedDescription)
             }
+        }
+        .alert(
+            "内容安全提示",
+            isPresented: Binding(
+                get: { safetyBlockAlert != nil },
+                set: { if !$0 { safetyBlockAlert = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { safetyBlockAlert = nil }
+        } message: {
+            Text(safetyBlockAlert ?? "")
         }
     }
 }
@@ -2824,6 +2841,7 @@ struct DesktopSettings: View {
         DesktopUpdateSettingsSection(updater: model.updater) {
             model.prepareForUpdateRestart()
         }
+        DesktopSafetyPolicyRow()
     }
 
     @ViewBuilder private var proactivePreferences: some View {
@@ -3315,5 +3333,34 @@ private struct DesktopSpeechModelBanner: View {
 
     private static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
+private struct DesktopSafetyPolicyRow: View {
+    @State private var showingSafetyPolicy = false
+
+    var body: some View {
+        Section("关于与隐私") {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("使用条款与内容安全")
+                        .font(.system(size: 14))
+                    Text("查看零容忍内容安全政策、隐私边界与举报渠道。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("查看详情") {
+                    showingSafetyPolicy = true
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("desktop.settings.contentSafety")
+            }
+        }
+        .sheet(isPresented: $showingSafetyPolicy) {
+            NavigationStack {
+                ContentSafetyPolicyView(dismissButtonTitle: "完成")
+            }
+        }
     }
 }

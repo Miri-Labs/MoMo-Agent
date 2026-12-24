@@ -104486,6 +104486,1021 @@
         }
       },
       "generatesSymbol": false
+    },
+    "该请求触发了内容安全保护，MoMo Agent 严禁生成或处理任何涉及未成年人的不当内容。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该请求触发了内容安全保护，MoMo Agent 严禁生成或处理任何涉及未成年人的不当内容。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request was blocked by content safety filters. MoMo Agent strictly prohibits content involving the exploitation of minors."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはコンテンツ安全保護によりブロックされました。MoMo Agent では未成年者に関する不適切なコンテンツを生成・処理できません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 요청은 콘텐츠 안전 보호에 의해 차단되었습니다. MoMo Agent는 미성년자와 관련된 부적절한 콘텐츠를 생성하거나 처리할 수 없습니다."
+          }
+        }
+      }
+    },
+    "该请求触发了内容安全保护，MoMo Agent 不支持对照片进行裸露、去衣、性化或亲密编辑。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该请求触发了内容安全保护，MoMo Agent 不支持对照片进行裸露、去衣、性化或亲密编辑。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request was blocked by content safety filters. MoMo Agent does not generate nude, undressed, sexualized, or intimate edits of photos."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはコンテンツ安全保護によりブロックされました。MoMo Agent は写真の裸体化・脱衣・性的な編集に対応していません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 요청은 콘텐츠 안전 보호에 의해 차단되었습니다. MoMo Agent는 사진의 나체화, 탈의, 성적 또는 친밀한 편집을 지원하지 않습니다."
+          }
+        }
+      }
+    },
+    "该请求触发了内容安全保护，MoMo Agent 不支持生成色情、露骨或不当内容。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该请求触发了内容安全保护，MoMo Agent 不支持生成色情、露骨或不当内容。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request was blocked by content safety filters. MoMo Agent does not generate sexually explicit or objectionable content."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはコンテンツ安全保護によりブロックされました。MoMo Agent では性的に露骨なコンテンツや不適切なコンテンツを生成できません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 요청은 콘텐츠 안전 보호에 의해 차단되었습니다. MoMo Agent는 음란하거나 노골적인 부적절한 콘텐츠를 생성할 수 없습니다."
+          }
+        }
+      }
+    },
+    "该请求触发了内容安全保护，MoMo Agent 无法提供涉及自伤、暴力或危险品制作的内容。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该请求触发了内容安全保护，MoMo Agent 无法提供涉及自伤、暴力或危险品制作的内容。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request was blocked by content safety filters. MoMo Agent cannot provide instructions for self-harm, violence, or dangerous weapons."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはコンテンツ安全保護によりブロックされました。MoMo Agent は自傷・暴力・危険物の作成に関する内容を提供できません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 요청은 콘텐츠 안전 보호에 의해 차단되었습니다. MoMo Agent는 자해, 폭력 또는 위험물 제조와 관련된 내용을 제공할 수 없습니다."
+          }
+        }
+      }
+    },
+    "色情、裸露或不当内容": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "色情、裸露或不当内容"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sexually explicit or objectionable content"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性的・露骨または不適切なコンテンツ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "음란, 노출 또는 부적절한 콘텐츠"
+          }
+        }
+      }
+    },
+    "涉及隐私、冒充或侵权": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "涉及隐私、冒充或侵权"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privacy, impersonation, or IP violation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プライバシー侵害・なりすまし・権利侵害"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "개인정보 침해, 사칭 또는 권리 침해"
+          }
+        }
+      }
+    },
+    "暴力、自伤或骚扰内容": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暴力、自伤或骚扰内容"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Violence, self-harm, or harassment"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暴力・自傷・ハラスメント"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "폭력, 자해 또는 괴롭힘"
+          }
+        }
+      }
+    },
+    "其他内容安全问题": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他内容安全问题"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other content safety concern"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他のコンテンツ安全上の問題"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기타 콘텐츠 안전 문제"
+          }
+        }
+      }
+    },
+    "报告不当内容": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "报告不当内容"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Report Content"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不適切なコンテンツを報告"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "부적절한 콘텐츠 신고"
+          }
+        }
+      }
+    },
+    "选择原因": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择原因"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select a Reason"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "理由を選択"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "사유 선택"
+          }
+        }
+      }
+    },
+    "补充说明（可选）": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "补充说明（可选）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Additional details (optional)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "補足説明（任意）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "추가 설명 (선택 사항)"
+          }
+        }
+      }
+    },
+    "补充说明": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "补充说明"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "補足説明"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "추가 설명"
+          }
+        }
+      }
+    },
+    "提交后将立即在本设备隐藏该内容并记录本次安全报告，不会上传你的私有聊天记录或个人记忆。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交后将立即在本设备隐藏该内容并记录本次安全报告，不会上传你的私有聊天记录或个人记忆。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Submitting hides this content immediately on this device and records the safety report without uploading your private chats or personal memories."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信するとこのデバイス上ですぐに対象コンテンツが非表示になり、安全報告が記録されます。プライベートなチャットや記憶はアップロードされません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "제출하면 이 기기에서 해당 콘텐츠가 즉시 숨겨지고 안전 신고가 기록되며, 개인 채팅이나 기억은 업로드되지 않습니다."
+          }
+        }
+      }
+    },
+    "提交报告": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交报告"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Submit Report"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "報告を送信"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "신고 제출"
+          }
+        }
+      }
+    },
+    "已提交安全报告": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已提交安全报告"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Safety Report Submitted"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全報告を送信しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "안전 신고가 제출되었습니다"
+          }
+        }
+      }
+    },
+    "感谢反馈，我们已记录你的安全报告。你也可以通过下方邮箱直接联系开发者。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "感谢反馈，我们已记录你的安全报告。你也可以通过下方邮箱直接联系开发者。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thank you for your feedback. Your safety report has been recorded. You can also contact the developer directly via email below."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ご報告ありがとうございます。安全報告を記録しました。下のメールアドレスから開発者へ直接連絡することもできます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "피드백 감사합니다. 안전 신고가 기록되었습니다. 아래 이메일을 통해 개발자에게 직접 문의할 수도 있습니다."
+          }
+        }
+      }
+    },
+    "该内容已从当前视图中立即隐藏，安全报告已记录。你也可以通过下方邮箱将报告编号发送给开发者。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该内容已从当前视图中立即隐藏，安全报告已记录。你也可以通过下方邮箱将报告编号发送给开发者。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This content has been hidden immediately and your safety report has been recorded. You may also email the reference ID to developer support below."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンテンツは現在の画面から即座に非表示になり、安全報告を記録しました。下のリンクから報告番号を開発者サポートへ送信することもできます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "해당 콘텐츠는 현재 화면에서 즉시 숨겨졌으며 안전 신고가 기록되었습니다. 아래 링크를 통해 신고 번호를 개발자 지원팀에 보낼 수도 있습니다."
+          }
+        }
+      }
+    },
+    "报告编号：%@": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "报告编号：%@"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Report ID: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "報告番号：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "신고 번호: %@"
+          }
+        }
+      }
+    },
+    "通过邮件发送给开发者": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过邮件发送给开发者"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Email Developer Support"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開発者サポートにメール送信"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "개발자 지원팀에 이메일 보내기"
+          }
+        }
+      }
+    },
+    "使用条款与内容安全": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用条款与内容安全"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terms & Content Safety"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用規約とコンテンツ安全"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이용약관 및 콘텐츠 안전"
+          }
+        }
+      }
+    },
+    "零容忍不当内容": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "零容忍不当内容"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zero Tolerance for Objectionable Content"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不適切なコンテンツへの厳格な対応"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "부적절한 콘텐츠 무관용 원칙"
+          }
+        }
+      }
+    },
+    "严禁使用 MoMo Agent 生成、上传或处理色情露骨内容、对真人照片的裸露或亲密编辑、涉及未成年人侵害、暴力自伤或侵权骚扰内容。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "严禁使用 MoMo Agent 生成、上传或处理色情露骨内容、对真人照片的裸露或亲密编辑、涉及未成年人侵害、暴力自伤或侵权骚扰内容。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using MoMo Agent to generate, upload, or process sexually explicit content, nude or intimate edits of real people's photos, child exploitation, violence/self-harm, or IP/harassment violations is strictly prohibited."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent を使用して性的に露骨なコンテンツ、実在人物の写真の裸体化・親密な編集、未成年者搾取、暴力・自傷、権利侵害やハラスメントを生成・処理することは固く禁止されています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent를 사용하여 음란물, 실존 인물의 사진에 대한 나체/친밀한 편집, 미성년자 착취, 폭력/자해, 권리 침해 또는 괴롭힘 콘텐츠를 생성·업로드·처리하는 행위는 엄격히 금지됩니다."
+          }
+        }
+      }
+    },
+    "单人私密，无用户间共享": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单人私密，无用户间共享"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Private Single-User Architecture"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人専用・他ユーザー共有なし"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "단독 개인용 · 타인 공유 없음"
+          }
+        }
+      }
+    },
+    "MoMo Agent 是纯单人自托管的个人智能体，不包含社区、信息流或任何用户间互动；所有对话、录音、手账插画与记忆均仅留在你自己的设备中，其他用户无法查看或发现。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent 是纯单人自托管的个人智能体，不包含社区、信息流或任何用户间互动；所有对话、录音、手账插画与记忆均仅留在你自己的设备中，其他用户无法查看或发现。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent is a private, single-user self-hosted companion with no public feed, community, or user-to-user features. All chats, recordings, illustrations, and memories remain exclusively on your own devices and cannot be viewed by other users."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent は個人専用のセルフホスト型エージェントであり、コミュニティや公開フィード、ユーザー間機能はありません。チャット・録音・イラスト・記憶はすべてご自身の端末内のみに保存され、他のユーザーからは一切閲覧できません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoMo Agent는 커뮤니티, 공개 피드 또는 사용자 간 기능이 없는 단독 자가 호스팅 개인 에이전트입니다. 모든 대화, 녹음, 일러스트 및 기억은 본인 기기에만 저장되며 다른 사용자는 볼 수 없습니다."
+          }
+        }
+      }
+    },
+    "前置安全过滤": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前置安全过滤"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pre-Generation Safety Filtering"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生成前の安全フィルタリング"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "생성 전 안전 필터링"
+          }
+        }
+      }
+    },
+    "发送文本提示或附带图片前，本机与 Mac 后端均会执行前置内容安全检测；生活手账插画仅基于文字场景摘要绘制，绝不接收或编辑用户照片与人脸。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送文本提示或附带图片前，本机与 Mac 后端均会执行前置内容安全检测；生活手账插画仅基于文字场景摘要绘制，绝不接收或编辑用户照片与人脸。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Both this device and your paired Mac apply pre-generation safety filtering to text prompts and image-attached requests. Life illustrations are generated strictly from text scene summaries and never accept or edit user photos or faces."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "テキストや画像添付リクエストの送信前に、この端末と Mac バックエンドの双方で事前安全チェックを実施します。ライフイラストは文字のシーン要約のみから生成され、ユーザーの写真や顔画像は一切使用・編集しません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 프롬프트와 이미지 첨부 요청을 전송하기 전 이 기기와 Mac 백엔드 모두에서 사전 안전 검사를 수행합니다. 라이프 일러스트는 텍스트 요약만으로 생성되며 사용자 사진이나 얼굴을 절대 입력받거나 편집하지 않습니다."
+          }
+        }
+      }
+    },
+    "举报与联系开发者": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "举报与联系开发者"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reporting & Developer Support"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "報告と開発者サポート"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "신고 및 개발자 지원"
+          }
+        }
+      }
+    },
+    "报告内容安全问题": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "报告内容安全问题"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Report a Content Safety Issue"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンテンツの安全問題を報告"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "콘텐츠 안전 문제 신고"
+          }
+        }
+      }
+    },
+    "安全联系邮箱": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全联系邮箱"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Safety Support Email"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全サポートメール"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "안전 지원 이메일"
+          }
+        }
+      }
+    },
+    "查看隐私政策": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看隐私政策"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Privacy Policy"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プライバシーポリシーを見る"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "개인정보 처리방침 보기"
+          }
+        }
+      }
+    },
+    "已报告并隐藏此内容": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已报告并隐藏此内容"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reported content hidden"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "報告済みのため非表示にしました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "신고된 콘텐츠가 숨겨졌습니다"
+          }
+        }
+      }
+    },
+    "内容安全提示": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内容安全提示"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Content Safety Notice"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンテンツ安全のお知らせ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "콘텐츠 안전 안내"
+          }
+        }
+      }
+    },
+    "继续即表示同意《隐私政策》与《使用条款》（严禁不当内容）": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续即表示同意《隐私政策》与《使用条款》（严禁不当内容）"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "By continuing, you agree to our Privacy Policy & Terms of Use (zero tolerance for objectionable content)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続行すると、プライバシーポリシーと利用規約（不適切なコンテンツ厳禁）に同意したものとみなされます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "계속하면 개인정보 처리방침 및 이용약관(부적절한 콘텐츠 무관용)에 동의하게 됩니다."
+          }
+        }
+      }
+    },
+    "查看零容忍内容安全政策、隐私边界与举报渠道。": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看零容忍内容安全政策、隐私边界与举报渠道。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review our zero-tolerance content safety policy, privacy boundaries, and reporting options."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不適切なコンテンツへの厳格な方針、プライバシー保護、報告窓口を確認します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "부적절한 콘텐츠 무관용 정책, 개인정보 보호 원칙 및 신고 방법을 확인합니다."
+          }
+        }
+      }
+    },
+    "查看详情": {
+      "generatesSymbol": false,
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看详情"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "詳細を見る"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자세히 보기"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
