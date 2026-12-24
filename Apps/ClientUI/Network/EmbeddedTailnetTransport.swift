@@ -143,10 +143,14 @@ struct EmbeddedTailnetTransport: AgentTransport {
         let method = (request.httpMethod ?? "GET").uppercased()
         let idempotent = ["GET", "HEAD"].contains(method) || request.value(forHTTPHeaderField: "Idempotency-Key") != nil
         guard idempotent else { return false }
+        let isLargeBody = (request.httpBody?.count ?? 0) > 32 * 1024
         if nsError.domain == NSURLErrorDomain {
             let code = URLError.Code(rawValue: nsError.code)
-            if (code == .timedOut || code == .networkConnectionLost), (request.httpBody?.count ?? 0) > 32 * 1024 {
-                // The peer may already have received the body. Let the upload queue own the next attempt.
+            if isLargeBody, code != .badURL {
+                // Large (>32 KB) uploads may already have transmitted bytes before failing with
+                // timeout, connection loss, or Go h2c stream/connection reset (`.cannotConnectToHost`).
+                // Never blindly duplicate a multi-MB body in a hidden 200ms transport retry; let the
+                // owning upload coordinator (AudioUploadCoordinator / resumable attachment uploader) handle it.
                 return false
             }
             if code == .timedOut, elapsed >= .seconds(2) {
@@ -155,6 +159,7 @@ struct EmbeddedTailnetTransport: AgentTransport {
             }
             return [.badURL, .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(code)
         }
+        if isLargeBody { return false }
         return AgentTransportFailure.isSocketOrLinkFailure(error)
     }
 }

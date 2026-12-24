@@ -128,7 +128,6 @@ struct PhoneRootView: View {
                     PhoneTranscriptsTabHost(
                         runtime: runtime,
                         isTabSelected: selectedTab == .transcripts,
-                        openSettings: { showingSettings = true },
                         discuss: { discuss([$0]) },
                         discussSources: { sources, window in discuss(sources, window: window) }
                     )
@@ -243,7 +242,6 @@ private struct PhoneProviderNoticeHost: View {
 private struct PhoneTranscriptsTabHost: View {
     let runtime: PhoneRuntime
     let isTabSelected: Bool
-    let openSettings: () -> Void
     let discuss: (SourceReference) -> Void
     let discussSources: ([SourceReference], TimelineWindow) -> Void
 
@@ -260,7 +258,6 @@ private struct PhoneTranscriptsTabHost: View {
             discuss: discuss,
             illustrations: runtime.lifeIllustrations,
             dayContext: runtime.dayContext,
-            openSettings: openSettings,
             discussSources: discussSources,
             requestWatchStatus: runtime.requestWatchStatus(viewing:),
             onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },

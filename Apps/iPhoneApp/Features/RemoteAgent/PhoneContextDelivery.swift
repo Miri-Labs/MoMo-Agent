@@ -116,6 +116,26 @@ import UIKit
         finish(owner: generation, success: false)
     }
 
+    /// Releases an in-flight background execution grant when the app returns to the foreground,
+    /// cancelling the 25s background deadline without cancelling an in-flight upload chunk or
+    /// suspending the shared Tailscale/Relay transport. Rotating `generation` ensures that when
+    /// any detached background `deliver()` task finishes winding down, it cannot call `suspend()`.
+    func handOffToForeground() {
+        guard isActive else { return }
+        generation = UUID()
+        isActive = false
+        requested = false
+        currentPassDeadline = nil
+        task = nil
+        timeout?.cancel(); timeout = nil
+        let id = identifier; identifier = .invalid
+        if id != .invalid { end(id) }
+        let completions = Array(systemCompletions.values)
+        systemCompletions = [:]
+        schedule(needsDelivery())
+        for completion in completions { completion(true) }
+    }
+
     private func finish(owner: UUID, success: Bool) {
         guard isActive, generation == owner else { return }
         isActive = false

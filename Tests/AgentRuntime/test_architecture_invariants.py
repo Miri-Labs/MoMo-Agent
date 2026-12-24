@@ -2158,6 +2158,65 @@ class ProductStore:
             any("owner_participated" in v for v in INV._find_todo_learning_provenance_violations(tl_src, cf_src, m4))
         )
 
+    def test_resumable_attachment_and_fg_delivery_guard_is_falsifiable(self) -> None:
+        gw_src = (ROOT / "Apps/MacApp/Runtime/superagent_gateway.py").read_text(encoding="utf-8")
+        access_src = (ROOT / "Apps/MacApp/Access/access_server.py").read_text(encoding="utf-8")
+        relay_py_src = (ROOT / "Apps/MacApp/Access/relay_access.py").read_text(encoding="utf-8")
+        native_relay_src = (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift").read_text(encoding="utf-8")
+        phone_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8")
+        pcd_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneContextDelivery.swift").read_text(encoding="utf-8")
+        tt_src = (ROOT / "Apps/ClientUI/Network/EmbeddedTailnetTransport.swift").read_text(encoding="utf-8")
+
+        self.assertEqual(
+            INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, phone_src, pcd_src, tt_src
+            ),
+            [],
+        )
+
+        # Mutation 1: foreground startAncillaryConnectedServicesNow calls contextDelivery.request() again.
+        m1 = phone_src.replace("lifeIllustrations.startPolling()\n            requestForegroundContextSync()",
+                               "lifeIllustrations.startPolling()\n            contextDelivery.request()", 1)
+        self.assertTrue(
+            any("startAncillaryConnectedServicesNow" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, m1, pcd_src, tt_src
+            ))
+        )
+
+        # Mutation 2: removing `guard !self.active else { return }` in PhoneContextDelivery cancel closure.
+        m2 = phone_src.replace(
+            "guard !self.active else { return }\n                self.onAudioRelayCancel?()",
+            "self.onAudioRelayCancel?()",
+            1,
+        )
+        self.assertTrue(
+            any("cancel closure" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, m2, pcd_src, tt_src
+            ))
+        )
+
+        # Mutation 3: dropping X-MoMo-Upload-Offset from access_server.py and relay_access.py.
+        m3 = access_src.replace("'X-MoMo-Upload-Offset'", "'X-MoMo-Dropped'")
+        self.assertTrue(
+            any("X-MoMo-Upload-Offset" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, m3, relay_py_src, native_relay_src, phone_src, pcd_src, tt_src
+            ))
+        )
+        m3b = relay_py_src.replace("'x-momo-upload-sha256'", "'x-momo-dropped'")
+        self.assertTrue(
+            any("relay_access.py" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, m3b, native_relay_src, phone_src, pcd_src, tt_src
+            ))
+        )
+
+        # Mutation 4: reverting >32 KiB retry block in EmbeddedTailnetTransport.swift.
+        m4 = tt_src.replace("if isLargeBody, code != .badURL {", "if (code == .timedOut || code == .networkConnectionLost), isLargeBody {", 1)
+        self.assertTrue(
+            any("canRetryBeforeResponse" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, phone_src, pcd_src, m4
+            ))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1596,6 +1596,33 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.setWakeDelay(nil)
         await fgNet.close()
         print("PASS: Long-foreground breakDERP coalescing (immediate + in-flight before .attachments upload) verified")
+
+        // 19. Large (>32 KiB) idempotent upload must NOT be silently retried locally on `.cannotConnectToHost`
+        //     (which Go's h2c layer previously emitted for "http2: client connection lost" mid-body).
+        let largeDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: largeDir) }
+        try FileManager.default.createDirectory(at: largeDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"])
+        Probe.resetDirectStats(failNext: 5, error: URLError(.cannotConnectToHost))
+        let largeUploadNet = EmbeddedTailnet(directory: largeDir, device: "phone")
+        let largeUploadTransport = EmbeddedTailnetTransport(
+            network: largeUploadNet,
+            endpoint: URL(string: "http://100.118.16.18:8767")!
+        )
+        var largePost = URLRequest(url: URL(string: "http://100.118.16.18:8767/context/v1/audio/chunks/batch")!)
+        largePost.httpMethod = "POST"
+        largePost.httpBody = Data(repeating: 0xAB, count: 64 * 1024)
+        largePost.setValue("batch-no-blind-retry", forHTTPHeaderField: "Idempotency-Key")
+        do {
+            _ = try await largeUploadTransport.open(largePost)
+            preconditionFailure("Expected .cannotConnectToHost failure")
+        } catch let error as URLError where error.code == .cannotConnectToHost {}
+        precondition(
+            Probe.directOpens.count == 1,
+            "Large (>32 KiB) POST failing with .cannotConnectToHost must NOT silently retry in transport; opens=\(Probe.directOpens.count)"
+        )
+        await largeUploadNet.close()
+        print("PASS: Large (>32 KiB) idempotent POST does not blindly retry on .cannotConnectToHost")
     }
 }
 

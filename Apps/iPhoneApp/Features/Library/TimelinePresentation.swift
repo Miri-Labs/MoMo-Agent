@@ -155,7 +155,7 @@ enum HistoricalBackfillDisplay: Equatable {
 enum TimelineSpineEntry: Identifiable {
     case window(TimelineWindow)
     case backfillGroup(id: String, timeLabel: String, count: Int, totalDuration: TimeInterval, timestamp: Date)
-    case sunset(timeLabel: String, timestamp: Date)
+    case sun(kind: DaySunSummary.EventKind, timeLabel: String, timestamp: Date)
     case workout(id: String, timeLabel: String, timestamp: Date, symbolName: String, title: String, durationMinutes: Int)
     case exercise(minutes: Int, workoutCount: Int)
 
@@ -163,7 +163,7 @@ enum TimelineSpineEntry: Identifiable {
         switch self {
         case .window(let w): return "window:\(w.id.key)"
         case .backfillGroup(let id, _, _, _, _): return id
-        case .sunset(_, let date): return "sunset:\(Int(date.timeIntervalSince1970))"
+        case .sun(let kind, _, let date): return "\(kind.rawValue):\(Int(date.timeIntervalSince1970))"
         case .workout(let id, _, _, _, _, _): return id
         case .exercise(let minutes, _): return "exercise:\(minutes)"
         }
@@ -224,8 +224,8 @@ enum TimelinePresentation {
         return names.joined(separator: "、")
     }
 
-    /// Merges chronological transcript windows with timed workouts and the day's sunset anchor
-    /// (positioned at their real wall-clock timestamps; sunset is only shown once `sunset <= now`).
+    /// Merges chronological transcript windows with timed workouts and the day's solar anchors
+    /// (sunrise & sunset positioned at their real wall-clock timestamps once `timestamp <= now`).
     /// Falls back to an all-day exercise row at the bottom only when the day has Exercise ring
     /// minutes without explicit HKWorkout entries.
     static func isHistoricalPendingBackfill(_ window: TimelineWindow, latestTranscribedStart: Date?) -> Bool {
@@ -239,14 +239,14 @@ enum TimelinePresentation {
         windows: [TimelineWindow],
         dayContext: TimelineDayContext?,
         historicalBackfillDisplay: HistoricalBackfillDisplay = .flat,
+        hasAnyWindows: Bool? = nil,
         now: Date = Date(),
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
         let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
         let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
-        let sunsetDate = dayContext?.sun?.sunset
-        let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
-        let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+        let hasTimelineContent = (hasAnyWindows ?? !windows.isEmpty) || hasExercise || dayContext?.weather != nil
+        let sunEvents = hasTimelineContent ? (dayContext?.sun?.occurredEvents(by: now) ?? []) : []
 
         let latestTranscribedStart: Date? = historicalBackfillDisplay != .flat
             ? windows.filter { $0.paragraphs.contains(where: \.hasReadableText) }.map(\.id.start).max()
@@ -271,20 +271,21 @@ enum TimelinePresentation {
         timed.reserveCapacity(
             primaryWindows.count
                 + workouts.count
-                + (showSunset ? 1 : 0)
+                + sunEvents.count
                 + (historicalBackfill.isEmpty ? 0 : 1 + (showExpandedBackfill ? historicalBackfill.count : 0))
         )
 
-        if showSunset, let sunset = sunsetDate {
-            let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
-                ?? fallbackTimeZone.secondsFromGMT(for: sunset)
+        for (idx, event) in sunEvents.enumerated() {
+            let offset = dayContext?.sun?.timezoneOffsetSeconds
+                ?? fallbackTimeZone.secondsFromGMT(for: event.timestamp)
             timed.append((
-                timestamp: sunset.timeIntervalSince1970,
+                timestamp: event.timestamp.timeIntervalSince1970,
                 priority: 0,
-                order: 0,
-                entry: .sunset(
-                    timeLabel: TimelineDate.time(sunset, offset: sunsetOffset),
-                    timestamp: sunset
+                order: idx,
+                entry: .sun(
+                    kind: event.kind,
+                    timeLabel: TimelineDate.time(event.timestamp, offset: offset),
+                    timestamp: event.timestamp
                 )
             ))
         }
@@ -414,6 +415,28 @@ enum TimelinePresentation {
         }
     }
 
+    static func recordedDuration(_ window: TimelineWindow) -> TimeInterval {
+        window.sources.reduce(0.0) { total, source in
+            guard source.timebaseHz > 0 else { return total }
+            return total + max(0, Double(source.frames.count) / source.timebaseHz)
+        }
+    }
+
+    static func trailingLabel(for window: TimelineWindow, status: String?, isStatusOnly: Bool) -> String? {
+        if isStatusOnly {
+            let recordedSeconds = recordedDuration(window)
+            let spanSeconds = max(0, window.end.timeIntervalSince(window.id.start))
+            let durationSeconds = recordedSeconds > 0 ? recordedSeconds : spanSeconds
+            let compact = TimelineDate.compactDuration(durationSeconds)
+            return compact.isEmpty ? nil : compact
+        }
+        if let status {
+            return status
+        }
+        guard window.state == .complete, window.speechDuration > 0 else { return nil }
+        return TimelineDate.compactDuration(window.speechDuration)
+    }
+
     static func explanation(_ window: TimelineWindow) -> String? {
         switch statusKind(window) {
         case .waitingForSync: String(localized: "还有原音尚未传到手机，已收到的文字和原音可以先查看。")
@@ -435,25 +458,6 @@ struct TimelineRow: View {
     var body: some View {
         let digest = TimelinePresentation.digest(window, summary: summary)
         let startClock = TimelineDate.time(window.id.start, offset: window.id.timezoneOffset)
-        let endClock = TimelineDate.time(window.end, offset: window.id.timezoneOffset)
-        let spanSeconds = window.end.timeIntervalSince(window.id.start)
-        let showEndSpan = spanSeconds >= 15 * 60 && endClock != startClock
-        let trailing: String? = {
-            if let status {
-                return showEndSpan ? String(localized: "\(status) · 至 \(endClock)") : status
-            }
-            guard window.state == .complete else { return nil }
-            if showEndSpan {
-                let dur = window.speechDuration > 0
-                    ? TimelineDate.compactDuration(window.speechDuration)
-                    : TimelineDate.compactDuration(spanSeconds)
-                return dur.isEmpty ? String(localized: "至 \(endClock)") : String(localized: "至 \(endClock) · \(dur)")
-            }
-            if window.speechDuration > 0 {
-                return TimelineDate.compactDuration(window.speechDuration)
-            }
-            return nil
-        }()
         let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
             title
         } else if includeUTCOffset {
@@ -461,12 +465,15 @@ struct TimelineRow: View {
         } else {
             nil
         }
+        let isStatusOnly = status != nil && resolvedTitle == nil && digest.lead.isEmpty
+        let trailing = TimelinePresentation.trailingLabel(for: window, status: status, isStatusOnly: isStatusOnly)
         return TimelineTranscriptSpineRow(
             timeLabel: startClock,
             title: resolvedTitle,
             lead: digest.lead,
+            statusLabel: isStatusOnly ? status : nil,
             trailingLabel: trailing,
-            isStatusTrailing: status != nil,
+            isStatusTrailing: !isStatusOnly && status != nil,
             speakersText: TimelinePresentation.speakerSummary(window),
             markCount: window.marks.count,
             connected: connected,

@@ -81,7 +81,7 @@ class ConversationEvents:
         for listener in list(self.listeners):
             listener.set()
 
-    async def subscribe(self, request, authorized, heartbeat=10):
+    async def subscribe(self, request, authorized, heartbeat=10, write_timeout=15.0):
         keys = set(request.query)
         if 'after' not in keys or not keys <= {'after', 'domains'}:
             raise web.HTTPBadRequest(reason='Invalid event cursor')
@@ -102,10 +102,14 @@ class ConversationEvents:
         if include_domains:
             self.ephemeral_listeners[wake] = ephemeral_queue
 
+        chunk_size = 64 * 1024
+
         async def send(value):
             if not authorized(): raise ConnectionError('Subscription revoked')
-            async with asyncio.timeout(5):
-                await response.write(('data: ' + json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n\n').encode())
+            encoded = ('data: ' + json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n\n').encode()
+            for offset in range(0, len(encoded), chunk_size):
+                async with asyncio.timeout(write_timeout):
+                    await response.write(encoded[offset:offset + chunk_size])
 
         try:
             await response.prepare(request)

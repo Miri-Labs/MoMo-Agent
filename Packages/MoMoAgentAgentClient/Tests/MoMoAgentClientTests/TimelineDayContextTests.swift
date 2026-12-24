@@ -67,7 +67,7 @@ final class TimelineDayContextTests: XCTestCase {
         XCTAssertNil(arctic.sunset)
 
         // DST spring-forward transition day in America/Los_Angeles (2026-03-08):
-        // sunset must be ~19:10 PDT (1150m), NOT shifted +60m to 20:10 PDT.
+        // sunrise must be ~07:31 PDT (451m) and sunset must be ~19:10 PDT (1150m), NOT shifted ±60m.
         let laTZ = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
         var laCalendar = Calendar(identifier: .gregorian)
         laCalendar.timeZone = laTZ
@@ -77,7 +77,9 @@ final class TimelineDayContextTests: XCTestCase {
             longitude: -122.42,
             timeZone: laTZ
         ))
+        let dstSunrise = try XCTUnwrap(dstDay.sunrise)
         let dstSunset = try XCTUnwrap(dstDay.sunset)
+        XCTAssertEqual(Double(minutesSinceMidnight(dstSunrise, in: laCalendar)), 451, accuracy: 6)
         XCTAssertEqual(Double(minutesSinceMidnight(dstSunset, in: laCalendar)), 1150, accuracy: 6)
 
         // Invalid coordinates and non-existent calendar dates return nil safely.
@@ -271,6 +273,60 @@ final class TimelineDayContextTests: XCTestCase {
         XCTAssertNil(legacyPage.eventWindows)
         XCTAssertNil(legacyPage.eventsHash)
         XCTAssertNil(legacyPage.earlyHour)
+    }
+
+    func testDaySunSummaryOccurredEventsAndMetadata() {
+        let sunrise = Date(timeIntervalSince1970: 1_797_893_280) // 06:48
+        let sunset = Date(timeIntervalSince1970: 1_797_929_760)  // 16:56
+        let fullSun = DaySunSummary(
+            sunrise: sunrise,
+            sunset: sunset,
+            timezoneOffsetSeconds: 28_800,
+            source: "weatherkit"
+        )
+
+        XCTAssertEqual(DaySunSummary.EventKind.sunrise.symbolName, "sunrise.fill")
+        XCTAssertEqual(DaySunSummary.EventKind.sunset.symbolName, "sunset.fill")
+        XCTAssertEqual(DaySunSummary.EventKind.sunrise.accessibilityID, "timeline.ambient.sunrise")
+        XCTAssertEqual(DaySunSummary.EventKind.sunset.accessibilityID, "timeline.ambient.sunset")
+        XCTAssertFalse(DaySunSummary.EventKind.sunrise.displayTitle.isEmpty)
+        XCTAssertFalse(DaySunSummary.EventKind.sunset.displayTitle.isEmpty)
+        XCTAssertNotEqual(DaySunSummary.EventKind.sunrise.displayTitle, DaySunSummary.EventKind.sunset.displayTitle)
+        XCTAssertEqual(fullSun.orderedTimestamps, [sunrise, sunset])
+
+        // Before sunrise: nothing occurred yet.
+        let beforeSunrise = sunrise.addingTimeInterval(-60)
+        XCTAssertTrue(fullSun.occurredEvents(by: beforeSunrise).isEmpty)
+
+        // At exact sunrise and midday: only sunrise occurred.
+        XCTAssertEqual(fullSun.occurredEvents(by: sunrise).map(\.kind), [.sunrise])
+        let midday = sunrise.addingTimeInterval(4 * 3600)
+        XCTAssertEqual(fullSun.occurredEvents(by: midday).map(\.kind), [.sunrise])
+
+        // At and after sunset: both sunrise and sunset in chronological order.
+        XCTAssertEqual(fullSun.occurredEvents(by: sunset).map(\.kind), [.sunrise, .sunset])
+        XCTAssertEqual(fullSun.occurredEvents(by: sunset.addingTimeInterval(3600)).map(\.timestamp), [sunrise, sunset])
+
+        // Partial (sunrise-only, sunset-only), high-latitude inverted (sunset < sunrise), identical timestamp tie-breaker, and polar nil/nil.
+        let sunriseOnly = DaySunSummary(sunrise: sunrise, sunset: nil, timezoneOffsetSeconds: 28_800, source: "local_noaa")
+        XCTAssertEqual(sunriseOnly.occurredEvents(by: sunset).map(\.kind), [.sunrise])
+        XCTAssertEqual(sunriseOnly.orderedTimestamps, [sunrise])
+
+        let sunsetOnly = DaySunSummary(sunrise: nil, sunset: sunset, timezoneOffsetSeconds: 28_800, source: "weatherkit")
+        XCTAssertEqual(sunsetOnly.occurredEvents(by: sunset).map(\.kind), [.sunset])
+        XCTAssertEqual(sunsetOnly.orderedTimestamps, [sunset])
+
+        let earlyMidnightSunset = sunrise.addingTimeInterval(-3 * 3600)
+        let invertedSun = DaySunSummary(sunrise: sunrise, sunset: earlyMidnightSunset, timezoneOffsetSeconds: 0, source: "weatherkit")
+        XCTAssertEqual(invertedSun.occurredEvents(by: sunset).map(\.kind), [.sunset, .sunrise])
+        XCTAssertEqual(invertedSun.orderedTimestamps, [earlyMidnightSunset, sunrise])
+
+        let sameMoment = DaySunSummary(sunrise: sunrise, sunset: sunrise, timezoneOffsetSeconds: 0, source: "local_noaa")
+        XCTAssertEqual(sameMoment.occurredEvents(by: sunrise).map(\.kind), [.sunrise, .sunset])
+
+        let polarSun = DaySunSummary(sunrise: nil, sunset: nil, timezoneOffsetSeconds: 0, source: "local_noaa")
+        XCTAssertTrue(polarSun.occurredEvents(by: sunset).isEmpty)
+        XCTAssertTrue(polarSun.orderedTimestamps.isEmpty)
     }
 
     private func minutesSinceMidnight(_ date: Date, in calendar: Calendar) -> Int {

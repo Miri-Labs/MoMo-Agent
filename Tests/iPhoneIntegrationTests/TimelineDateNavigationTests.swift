@@ -630,6 +630,259 @@ final class TimelineDateNavigationTests: XCTestCase {
         XCTAssertTrue(visible, "Expected \(expected), excluding \(excludes); rendered: \(text)")
     }
 
+    private func makeParagraph(at date: Date, text: String, speaker: String? = nil) -> TimelineParagraph {
+        TimelineParagraph(
+            source: SourceReference(sessionID: UUID(), spanID: UUID(), transcriptVersion: 1, generation: 1),
+            text: text,
+            recordedAt: date,
+            audioAvailable: true,
+            speaker: speaker
+        )
+    }
+
+    private func makeWindow(
+        start: Date,
+        offset: Int = 8 * 3_600,
+        span: TimeInterval,
+        state: TimelineProcessingState = .complete,
+        sources: [TimelineAudioSource] = [],
+        paragraphs: [TimelineParagraph] = [],
+        speech: TimeInterval = 0
+    ) -> TimelineWindow {
+        TimelineWindow(
+            id: TimelineWindowID(start: start, timezoneOffset: offset),
+            end: start.addingTimeInterval(span),
+            sources: sources,
+            paragraphs: paragraphs,
+            state: state,
+            isFinal: state == .complete || state == .failed,
+            isMarked: false,
+            unavailableAudio: false,
+            revision: UUID().uuidString,
+            configurationFingerprint: nil,
+            speechIntervals: speech > 0 ? [DateInterval(start: start, duration: speech)] : []
+        )
+    }
+
+    func testTimelineRowTrailingLabelOmitsEndClock() throws {
+        let start = Date(timeIntervalSince1970: 1_798_032_840) // 21:34 +08:00
+        let shortSource = TimelineAudioSource(
+            sessionID: UUID(), generation: 1, epochID: UUID(),
+            frames: try FrameRange(start: 0, count: 1_440_000), // 90s @ 16kHz -> "2m"
+            timebaseHz: 16_000, wallClockAnchor: start
+        )
+        let partialLong = makeWindow(
+            start: start, span: 30 * 60, state: .failed,
+            paragraphs: [makeParagraph(at: start, text: "已转出的一段可读文本")]
+        )
+        let cases: [(TimelineWindow, Bool, String?)] = [
+            (makeWindow(start: start, span: 30 * 60, speech: 7 * 60), false, "7m"),
+            (makeWindow(start: start, span: 31, speech: 31), false, "31s"),
+            (makeWindow(start: start, span: 30 * 60), false, nil),
+            (partialLong, false, String(localized: "部分未完成")),
+            (makeWindow(start: start, span: 30 * 60, state: .waitingForTranscription, sources: [shortSource]), true, "2m"),
+            (makeWindow(start: start, span: 128 * 60, state: .waitingForTranscription), true, "2h08m"),
+            (makeWindow(start: start, span: 0, state: .waitingForTranscription), true, nil),
+        ]
+        for (window, isStatusOnly, expected) in cases {
+            let status = TimelinePresentation.status(window)
+            let label = TimelinePresentation.trailingLabel(for: window, status: status, isStatusOnly: isStatusOnly)
+            XCTAssertEqual(label, expected)
+            XCTAssertFalse(label?.contains("至") == true)
+        }
+    }
+
+    func testPendingTranscriptionRowAlignsStatusOnLeadingColumnAndTrailingMetaOnRightEdge() async throws {
+        let baseStart = Date(timeIntervalSince1970: 1_798_032_840) // 21:34 +08:00
+        let shortSource = TimelineAudioSource(
+            sessionID: UUID(),
+            generation: 1,
+            epochID: UUID(),
+            frames: try FrameRange(start: 0, count: 1_440_000), // 90s @ 16kHz -> "2m"
+            timebaseHz: 16_000,
+            wallClockAnchor: baseStart
+        )
+        let zeroHzSource = TimelineAudioSource(
+            sessionID: UUID(),
+            generation: 1,
+            epochID: UUID(),
+            frames: try FrameRange(start: 0, count: 16_000),
+            timebaseHz: 0,
+            wallClockAnchor: baseStart
+        )
+        let completedStart = baseStart.addingTimeInterval(-2 * 60) // 21:32 +08:00
+        let completedLong = makeWindow(
+            start: completedStart,
+            span: 20 * 60, // 21:52 +08:00 (>= 15m span)
+            paragraphs: [
+                makeParagraph(at: completedStart, text: "录音夹杂了家庭起居对话、电影的剧情伏笔与镜头解说，以及试穿穿搭讨论。", speaker: "说话人 1"),
+                makeParagraph(at: completedStart.addingTimeInterval(60), text: "顺便聊了几个镜头调度细节。", speaker: "说话人 2"),
+            ],
+            speech: 6 * 60
+        )
+        let completedSummary = "# 居家试衣闲聊与电影影评解说\n\n录音夹杂了家庭起居对话、电影的剧情伏笔与镜头解说，以及试穿穿搭讨论。"
+
+        let shortPending = makeWindow(
+            start: baseStart,
+            span: 90,
+            state: .waitingForTranscription,
+            sources: [shortSource, zeroHzSource]
+        )
+        XCTAssertEqual(TimelinePresentation.recordedDuration(shortPending), 90, accuracy: 0.01)
+
+        let longStart = baseStart.addingTimeInterval(18 * 60) // 21:52 +08:00
+        let longPending = makeWindow(
+            start: longStart,
+            span: 128 * 60, // 00:00 +08:00
+            state: .waitingForTranscription
+        )
+        XCTAssertEqual(TimelinePresentation.recordedDuration(longPending), 0)
+
+        // Compact row height must satisfy 44pt minimum tap target without bloated empty-body spacing.
+        let singleRowHost = UIHostingController(rootView: TimelineRow(
+            window: shortPending,
+            summary: nil,
+            status: TimelinePresentation.status(shortPending),
+            connected: true,
+            continuesFromPrevious: true
+        ))
+        let fitted = singleRowHost.sizeThatFits(in: CGSize(width: 345, height: CGFloat.greatestFiniteMagnitude))
+        XCTAssertGreaterThanOrEqual(fitted.height, 44, "Status-only pending row must keep a 44pt tap target.")
+        XCTAssertLessThanOrEqual(fitted.height, 52, "Status-only pending row should remain compact.")
+
+        let timelineStack = ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                TimelineBackfillSpineRow(
+                    timeLabel: "09:51",
+                    count: 9,
+                    durationLabel: "1h04m",
+                    isExpanded: false,
+                    connected: true,
+                    continuesFromPrevious: false
+                ) {}
+                TimelineRow(
+                    window: completedLong,
+                    summary: completedSummary,
+                    status: TimelinePresentation.status(completedLong),
+                    connected: true,
+                    continuesFromPrevious: true
+                )
+                TimelineRow(
+                    window: shortPending,
+                    summary: nil,
+                    status: TimelinePresentation.status(shortPending),
+                    connected: true,
+                    continuesFromPrevious: true
+                )
+                TimelineRow(
+                    window: longPending,
+                    summary: nil,
+                    status: TimelinePresentation.status(longPending),
+                    connected: true,
+                    continuesFromPrevious: true
+                )
+                TimelineTranscriptSpineRow(
+                    timeLabel: "21:59",
+                    title: nil,
+                    lead: "",
+                    trailingLabel: "42s",
+                    isStatusTrailing: false,
+                    speakersText: nil,
+                    markCount: 0,
+                    connected: true,
+                    continuesFromPrevious: true
+                )
+                TimelineAmbientSpineRow(
+                    timeLabel: String(localized: "全天"),
+                    symbolName: "figure.run",
+                    symbolColor: TimelineAccentColors.green,
+                    title: String(localized: "锻炼"),
+                    trailingLabel: "7m",
+                    connected: false,
+                    continuesFromPrevious: true
+                )
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
+        }
+        .background(MoMoPalette.canvas)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKeyAndVisible() }
+
+        for (style, scheme, label) in [(UIUserInterfaceStyle.light, ColorScheme.light, "pending-row-light"),
+                                       (UIUserInterfaceStyle.dark, ColorScheme.dark, "pending-row-dark")] {
+            window.rootViewController = UIHostingController(rootView: timelineStack.environment(\.colorScheme, scheme))
+            window.overrideUserInterfaceStyle = style
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .milliseconds(150))
+            window.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = label
+            attachment.lifetime = .keepAlways
+            add(attachment)
+
+            if scheme == .light {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.recognitionLanguages = ["zh-Hans", "en-US"]
+                try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([request])
+                let observations = request.results ?? []
+                func find(_ needle: String) -> [VNRecognizedTextObservation] {
+                    observations.filter {
+                        ($0.topCandidates(1).first?.string ?? "").replacingOccurrences(of: " ", with: "").contains(needle)
+                    }
+                }
+                let pendingObs = find("等待转录")
+                let titleObs = try XCTUnwrap(find("居家试衣闲聊").first)
+                let completedDurObs = try XCTUnwrap(find("6m").first)
+                let shortDurObs = try XCTUnwrap(find("2m").first)
+                let longDurObs = try XCTUnwrap(find("2h08m").first)
+                let fallbackTrailingObs = try XCTUnwrap(find("42s").first)
+
+                XCTAssertTrue(find("至").isEmpty,
+                              "Timeline rows must not render '至 HH:mm' end-time spans.")
+                XCTAssertGreaterThan(completedDurObs.boundingBox.minX, 0.70,
+                                     "Completed long row duration must stay pinned to the trailing edge.")
+                XCTAssertEqual(titleObs.boundingBox.midY, completedDurObs.boundingBox.midY, accuracy: 0.025,
+                               "Completed long row title and duration must align on the first baseline.")
+                XCTAssertEqual(pendingObs.count, 2, "Both pending rows must render their status label.")
+                for obs in pendingObs {
+                    let text = (obs.topCandidates(1).first?.string ?? "").replacingOccurrences(of: " ", with: "")
+                    XCTAssertFalse(text.contains("2h08m"),
+                                   "Trailing duration must be separated on the right edge instead of concatenated with status.")
+                    XCTAssertGreaterThanOrEqual(obs.boundingBox.minX, titleObs.boundingBox.minX - 0.02,
+                                                "Pending status row must stay within the timeline content column.")
+                    XCTAssertLessThan(obs.boundingBox.minX, 0.35,
+                                      "Pending status label must stay anchored on the leading content column.")
+                }
+                XCTAssertGreaterThan(shortDurObs.boundingBox.minX, 0.70,
+                                     "Short pending duration must stay pinned to the trailing edge.")
+                let matchingShort = try XCTUnwrap(pendingObs.min {
+                    abs($0.boundingBox.midY - shortDurObs.boundingBox.midY) < abs($1.boundingBox.midY - shortDurObs.boundingBox.midY)
+                })
+                XCTAssertEqual(matchingShort.boundingBox.midY, shortDurObs.boundingBox.midY, accuracy: 0.025,
+                               "Short pending status and duration must sit on the same horizontal baseline.")
+
+                XCTAssertGreaterThan(longDurObs.boundingBox.minX, 0.65,
+                                     "Long pending duration label must stay pinned to the trailing edge.")
+                let matchingLong = try XCTUnwrap(pendingObs.min {
+                    abs($0.boundingBox.midY - longDurObs.boundingBox.midY) < abs($1.boundingBox.midY - longDurObs.boundingBox.midY)
+                })
+                XCTAssertEqual(matchingLong.boundingBox.midY, longDurObs.boundingBox.midY, accuracy: 0.025,
+                               "Pending status and trailing duration must sit on the same horizontal baseline.")
+                XCTAssertGreaterThan(fallbackTrailingObs.boundingBox.minX, 0.65,
+                                     "Fallback empty-body trailing metadata must stay pinned to the right edge.")
+            }
+        }
+    }
+
     private func temporaryRoot() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("MoMoTimelineDates-\(UUID())")
     }

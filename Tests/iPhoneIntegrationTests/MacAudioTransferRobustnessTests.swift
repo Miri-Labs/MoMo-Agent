@@ -2083,4 +2083,49 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(tracker.snapshot.count, 4)
         XCTAssertEqual(tracker.snapshot.limits, [40, 40, 40, 120])
     }
+
+    func testAudioUploadYieldsWhilePriorityChatOutboxTransferIsActive() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoPriorityYield-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID(), session = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        _ = try await stagePCMChunk(in: archive, root: root, sessionID: session, seconds: 1, wallClock: Date())
+
+        var chatUploading = true
+        let uploadStarted = expectation(description: "Audio upload started only after chat outbox finished")
+        final class HitCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func inc() -> Int { lock.withLock { count += 1; return count } }
+            var value: Int { lock.withLock { count } }
+        }
+        let hits = HitCounter()
+        let client = try makeStubClient { req, body in
+            if req.url?.path.hasSuffix("/v1/audio/chunks") == true {
+                if hits.inc() == 1 { uploadStarted.fulfill() }
+                let meta = Self.decodeMeta(from: req) ?? [:]
+                let cid = (meta["chunk_id"] as? String ?? "").lowercased()
+                let r: [String: Any] = ["accepted": true, "deduplicated": false, "chunk_id": cid, "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")", "sha256": Self.sha256Hex(body), "transcription_status": "pending"]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: r))
+            }
+            return (200, [:], Data("{\"items\":[]}".utf8))
+        }
+        let probe = MacSpeechStatusProbe(client: client)
+        let uploader = AudioUploadCoordinator(
+            archive: archive,
+            deviceID: device,
+            speechStatusProvider: { probe },
+            shouldYieldForPriorityTransfer: { chatUploading }
+        )
+
+        let drainTask = Task { await uploader.drainUploadQueue() }
+        // Give the upload loop multiple yield ticks (250ms each) while chatUploading == true.
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(hits.value, 0, "Background audio bulk upload must yield while a chat attachment upload is active")
+
+        chatUploading = false
+        await fulfillment(of: [uploadStarted], timeout: 3)
+        await drainTask.value
+        XCTAssertEqual(hits.value, 1, "Audio upload must resume promptly once chat outbox upload finishes")
+    }
 }
