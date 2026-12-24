@@ -3053,7 +3053,7 @@ class SuperAgentGateway:
                 return None
             generated_ok = False
             markdown = heading + "\n\n" + fallback
-            if bundle["evidence_json"]:
+            if bundle["evidence_json"] or bundle.get("todo_ledger"):
                 prompt = morning_briefing.build_morning_briefing_prompt(
                     day,
                     bundle,
@@ -3062,10 +3062,17 @@ class SuperAgentGateway:
                 )
                 try:
                     usage_token = _ONESHOT_USAGE_SOURCE.set("today_briefing")
+                    is_rich = bool(bundle.get("has_rich_context"))
+                    oneshot_timeout = 200.0 if is_rich else 105.0
                     try:
                         generated = await asyncio.wait_for(
-                            asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
-                            timeout=110 if bundle.get("has_rich_context") else 105,
+                            asyncio.to_thread(
+                                self._call_configured_llm_oneshot,
+                                prompt,
+                                timeout=oneshot_timeout,
+                                reasoning_effort="high",
+                            ),
+                            timeout=oneshot_timeout + 15.0,
                         )
                     finally:
                         _ONESHOT_USAGE_SOURCE.reset(usage_token)
@@ -3103,14 +3110,19 @@ class SuperAgentGateway:
                 saved_edition = True
             if saved_edition:
                 self._notify_today_changed()
-            if silent:
-                log.info("Silently refreshed Today edition for %s at %s", day, now_dt.strftime("%H:%M"))
+            if silent or not morning_briefing.has_briefing_items(markdown):
+                log.info(
+                    "Stored Today briefing without chat bubble (day=%s silent=%s has_items=%s)",
+                    day,
+                    silent,
+                    morning_briefing.has_briefing_items(markdown),
+                )
                 return {
                     "day": day,
                     "message_id": None,
                     "briefing_markdown": markdown,
                     "chat_content": None,
-                    "silent": True,
+                    "silent": silent,
                 }
             key = f"dream-briefing:{day}:r{int(now_ts * 1000)}" if force else "dream-briefing:" + day
             chat_body = memory_review.format_briefing_chat_message(markdown)

@@ -335,6 +335,54 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         XCTAssertEqual(doc.cards[1].motif, .voiceWave)
     }
 
+    func testTodayBriefingExtractNoticeCalmEmptyAndLegacyPulse() {
+        let noticeMarkdown = """
+        # 晨间简报 · 2026-12-24
+
+        ## 留意
+        - **去首尔休假前只剩 3 个工作日，手头还有 3 件事要收口**
+          12 月 30 日就出发，回来紧接着就是 1 月 8 日汇报。
+          > 依据：life/seoul.md × 12-23 日记
+        - **和何旭同步过“下周三推进”，但那天已经在首尔**
+          12 月 22 日沟通里提过的下周三刚好撞上跨年休假第一天。
+        """
+        let notice = DreamBriefingDocument.extractTodaySections(from: noticeMarkdown, stripTodoSection: true)
+        XCTAssertTrue(notice.isNoticeStyle)
+        XCTAssertNil(notice.rhythmSummary)
+        XCTAssertEqual(notice.pulseItems.count, 2)
+        XCTAssertEqual(notice.pulseItems[0].lead, "去首尔休假前只剩 3 个工作日，手头还有 3 件事要收口")
+        XCTAssertEqual(notice.pulseItems[0].body, "12 月 30 日就出发，回来紧接着就是 1 月 8 日汇报。")
+        XCTAssertEqual(notice.pulseItems[0].evidence, "life/seoul.md × 12-23 日记")
+        XCTAssertEqual(notice.pulseItems[1].lead, "和何旭同步过“下周三推进”，但那天已经在首尔")
+        XCTAssertNil(notice.pulseItems[1].evidence)
+
+        // Calm 0-item editions (header-only or empty ## 留意) collapse cleanly with zero raw H1 fallback.
+        for calmRaw in ["# 晨间简报 · 2026-12-24", "# 晨间简报 · 2026-12-24\n\n## 留意\n"] {
+            let calm = DreamBriefingDocument.extractTodaySections(from: calmRaw, stripTodoSection: true)
+            XCTAssertNil(calm.rhythmSummary)
+            XCTAssertTrue(calm.pulseItems.isEmpty)
+            XCTAssertNil(calm.extraNarrativeMarkdown)
+            XCTAssertNil(calm.narrativeMarkdown)
+        }
+
+        // Legacy historical editions preserve ## 状态与节律 and ## 今日脉络 layout.
+        let legacyMarkdown = """
+        # 晨间简报 · 2026-11-17
+
+        ## 状态与节律
+        昨晚睡满 6.8 小时，今早精力平稳。
+
+        ## 今日脉络与最新进展
+        - **灰度白名单**：今天上午需要定下来。
+        """
+        let legacy = DreamBriefingDocument.extractTodaySections(from: legacyMarkdown, stripTodoSection: true)
+        XCTAssertFalse(legacy.isNoticeStyle)
+        XCTAssertEqual(legacy.rhythmSummary, "昨晚睡满 6.8 小时，今早精力平稳。")
+        XCTAssertEqual(legacy.pulseItems.count, 1)
+        XCTAssertEqual(legacy.pulseItems[0].lead, "灰度白名单")
+        XCTAssertEqual(legacy.pulseItems[0].body, "今天上午需要定下来。")
+    }
+
     private func item(index: Int, points: [LifeIllustrationRoutePoint] = []) -> LifeIllustration {
         LifeIllustration(id: "stop-\(index)", windowStart: Double(index * 200 + 100),
             windowEnd: Double(index * 200 + 200), logicalDay: "2026-11-05", timezone: "Asia/Shanghai",

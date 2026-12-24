@@ -967,6 +967,7 @@ private struct TodayEditionPageView: View {
         let todos = pageTodos
         let readingItems = pageReadingItems
         let hasContent = hasNarrativeContent(in: sections)
+            || activeRawMarkdown != nil
             || !todos.isEmpty
             || !readingItems.isEmpty
             || (isActivePage && (store.isTodosGenerating || store.isGenerating))
@@ -1008,12 +1009,13 @@ private struct TodayEditionPageView: View {
                         .padding(.bottom, rhythmBottomGap)
                 }
 
-                // 3. Today's Pulse ("今日脉络" — 96pt Swiss rail on Mac, inline bold lead on iPhone)
+                // 3. Today's Notice ("留意" stacked 2-line editorial layout) or Legacy Pulse ("今日脉络")
                 if let sections,
                    (!sections.pulseItems.isEmpty || sections.extraNarrativeMarkdown != nil || (sections.pulseItems.isEmpty && sections.narrativeMarkdown != nil)) {
                     TodayPulseSectionView(
                         pulseItems: sections.pulseItems,
-                        fallbackMarkdown: sections.pulseItems.isEmpty ? sections.narrativeMarkdown : sections.extraNarrativeMarkdown
+                        fallbackMarkdown: sections.pulseItems.isEmpty ? sections.narrativeMarkdown : sections.extraNarrativeMarkdown,
+                        isNoticeStyle: sections.isNoticeStyle
                     )
                     .equatable()
                     .padding(.bottom, sectionGap)
@@ -1198,14 +1200,73 @@ private struct TodayRhythmLeadView: View, Equatable {
     }
 }
 
+private struct TodayNoticeRowView: View {
+    let item: DreamBriefingDocument.TodayPulseItem
+    @State private var showEvidence = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let lead = item.lead, !lead.isEmpty {
+                Text(lead)
+                    #if os(iOS)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .lineSpacing(3.5)
+                    #else
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineSpacing(3)
+                    #endif
+                    .foregroundStyle(MoMoPalette.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !item.body.isEmpty {
+                Text(item.body)
+                    #if os(iOS)
+                    .font(.system(size: 14.5, weight: .regular))
+                    .lineSpacing(5.5)
+                    #else
+                    .font(.system(size: 14, weight: .regular))
+                    .lineSpacing(5)
+                    #endif
+                    .foregroundStyle(MoMoPalette.ink.opacity(0.76))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if showEvidence, let evidence = item.evidence, !evidence.isEmpty {
+                Text(evidence)
+                    #if os(iOS)
+                    .font(.system(size: 12.5, weight: .regular))
+                    #else
+                    .font(.system(size: 12, weight: .regular))
+                    #endif
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.78))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
+                    .transition(.opacity)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard item.evidence != nil else { return }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                showEvidence.toggle()
+            }
+        }
+    }
+}
+
 private struct TodayPulseSectionView: View, Equatable {
     let pulseItems: [DreamBriefingDocument.TodayPulseItem]
     let fallbackMarkdown: String?
+    let isNoticeStyle: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Plain Chinese Section Header (Zero AI "01 / 02" numbers)
-            Text("今日脉络")
+            Text(isNoticeStyle ? LocalizedStringKey("留意") : LocalizedStringKey("今日脉络"))
                 #if os(iOS)
                 .font(.system(size: 14, weight: .medium))
                 #else
@@ -1221,17 +1282,33 @@ private struct TodayPulseSectionView: View, Equatable {
                 .accessibilityHidden(true)
 
             if !pulseItems.isEmpty {
-                #if os(macOS)
-                VStack(alignment: .leading, spacing: 18) {
-                    ForEach(pulseItems) { item in
-                        if let lead = item.lead {
-                            HStack(alignment: .firstTextBaseline, spacing: 20) {
-                                Text(lead)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(MoMoPalette.ink)
-                                    .frame(width: 96, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
+                if isNoticeStyle {
+                    VStack(alignment: .leading, spacing: 20) {
+                        ForEach(pulseItems) { item in
+                            TodayNoticeRowView(item: item)
+                        }
+                    }
+                    .accessibilityIdentifier("today.briefingMarkdown")
+                } else {
+                    #if os(macOS)
+                    VStack(alignment: .leading, spacing: 18) {
+                        ForEach(pulseItems) { item in
+                            if let lead = item.lead {
+                                HStack(alignment: .firstTextBaseline, spacing: 20) {
+                                    Text(lead)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(MoMoPalette.ink)
+                                        .frame(width: 96, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
 
+                                    Text(item.body)
+                                        .font(.system(size: 14.5, weight: .regular))
+                                        .lineSpacing(5.5)
+                                        .foregroundStyle(MoMoPalette.ink.opacity(0.84))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            } else {
                                 Text(item.body)
                                     .font(.system(size: 14.5, weight: .regular))
                                     .lineSpacing(5.5)
@@ -1239,28 +1316,21 @@ private struct TodayPulseSectionView: View, Equatable {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                        } else {
-                            Text(item.body)
-                                .font(.system(size: 14.5, weight: .regular))
-                                .lineSpacing(5.5)
-                                .foregroundStyle(MoMoPalette.ink.opacity(0.84))
+                        }
+                    }
+                    .accessibilityIdentifier("today.briefingMarkdown")
+                    #else
+                    VStack(alignment: .leading, spacing: 18) {
+                        ForEach(pulseItems) { item in
+                            mobilePulseText(item)
+                                .lineSpacing(6.5)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    .accessibilityIdentifier("today.briefingMarkdown")
+                    #endif
                 }
-                .accessibilityIdentifier("today.briefingMarkdown")
-                #else
-                VStack(alignment: .leading, spacing: 18) {
-                    ForEach(pulseItems) { item in
-                        mobilePulseText(item)
-                            .lineSpacing(6.5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .accessibilityIdentifier("today.briefingMarkdown")
-                #endif
             }
 
             if let md = fallbackMarkdown, !md.isEmpty {

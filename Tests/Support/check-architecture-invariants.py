@@ -4832,18 +4832,22 @@ def main() -> int:
     for violation in _find_agent_runtime_test_runner_violations(ROOT):
         FAILURES.append(f"AgentRuntime CI runner hygiene: {violation}")
 
-    # 20. Cross-source Today visible pulse contract & general Action Disclosure contract
+    # 20. Cross-source first-principles Today blindspot ('留意') contract & general Action Disclosure contract
     mb_py = read("Apps/MacApp/Context/morning_briefing.py")
     mr_py = read("Apps/MacApp/Context/memory_review.py")
     sa_rt = read("Apps/MacApp/Runtime/superagent_runtime.py")
-    check("2–5 条" in mb_py
-          and "不再输出 `## 今日焦点与必办` 或 `## 卡片：`" in mb_py
+    check("0–5 条" in mb_py
+          and "## 留意" in mb_py
+          and "不再输出 `## 状态与节律`、`## 今日焦点与必办` 或 `## 卡片：`" in mb_py
           and "## 今日焦点与必办\\n" not in mb_py
           and "## 卡片：<简短行动标题" not in mb_py
           and "无论来自哪一个外部渠道" in mb_py
-          and "2–5 条" in mr_py
-          and "不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`" in mr_py,
-          "morning_briefing.py & memory_review.py: Today briefing prompt must stay source-agnostic (2-5 visible pulse items) and omit UI-stripped ## 今日焦点与必办 / ## 卡片： sections")
+          and '"mind_state": mind_state or None' in mb_py
+          and "def has_briefing_items(" in mb_py
+          and "不要改写 `BRIEFING.md`" in mr_py
+          and 'reasoning_effort="high"' in gateway_py
+          and "has_briefing_items(markdown)" in gateway_py,
+          "morning_briefing.py, memory_review.py & superagent_gateway.py: Today briefing must use strong-thinking first-principles 0-5 item ## 留意 synthesis (with mind_state, calm-day quiet delivery, Dream ownership separation, and zero legacy ## 状态与节律 / ## 今日焦点与必办 / ## 卡片： blocks)")
     check("行动知会原则" in sa_rt
           and "仅当未对任何用户可见状态或外部对象做变更" in sa_rt
           and "行动知会硬规则（通用，不限工具类型）" in sa_rt,

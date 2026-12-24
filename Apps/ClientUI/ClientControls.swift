@@ -3010,7 +3010,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
                 if heading.hasPrefix("卡片：") || heading.hasPrefix("卡片:") || heading.hasPrefix("建议：") || heading.hasPrefix("建议:") {
                     let cardTitle = heading.replacingOccurrences(of: #"^(卡片|建议)[：:]\s*"#, with: "", options: .regularExpression)
                     mode = .card(title: cardTitle, motif: nil, context: nil, body: [])
-                } else if heading.contains("今日焦点") || heading.contains("今日脉络") || heading.contains("概览") {
+                } else if heading.contains("留意") || heading.contains("今日焦点") || heading.contains("今日脉络") || heading.contains("概览") {
                     mode = .overview
                 } else if heading.contains("今日必办") || heading.contains("今日行动") || heading.contains("预热") || heading.contains("未闭环") || heading.contains("重点") {
                     mode = .preheat
@@ -3022,7 +3022,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
 
             switch mode {
             case .intro, .overview:
-                if !trimmed.isEmpty && !trimmed.hasPrefix("```") {
+                if !trimmed.isEmpty && !trimmed.hasPrefix("```") && !trimmed.hasPrefix("> 依据") {
                     overviewLines.append(trimmed.replacingOccurrences(of: #"^[-*]\s*"#, with: "", options: .regularExpression))
                 }
             case .preheat:
@@ -3073,25 +3073,49 @@ struct DreamBriefingDocument: Equatable, Sendable {
         )
     }
 
-    /// A structured editorial pulse entry (`概念测试` -> `重构仍在 Preview 阶段…`) parsed from
-    /// `## 今日脉络与最新进展` / `## 昨日原音与推进脉络` so Mac & iPhone render fast native `Text` rows
+    /// A structured editorial entry parsed from `## 留意` (headline + detail + optional evidence)
+    /// or legacy `## 今日脉络与最新进展` / `## 昨日原音与推进脉络` so Mac & iPhone render fast native `Text` rows
     /// without mounting heavy `MarkdownReadingView` trees.
     struct TodayPulseItem: Identifiable, Equatable, Hashable, Sendable {
         let id: String
         let lead: String?
         let body: String
+        let evidence: String?
+
+        init(id: String, lead: String?, body: String, evidence: String? = nil) {
+            self.id = id
+            self.lead = lead
+            self.body = body
+            self.evidence = evidence
+        }
     }
 
     /// Structured sections for the Today editorial view:
-    /// - `rhythmSummary`: `## 状态与节律` standfirst paragraph
-    /// - `pulseItems`: structured items from `## 今日脉络...` / `## 昨日原音...`
+    /// - `rhythmSummary`: legacy `## 状态与节律` standfirst paragraph
+    /// - `pulseItems`: structured items from `## 留意` or legacy `## 今日脉络...` / `## 昨日原音...`
     /// - `extraNarrativeMarkdown`: any additional non-pulse narrative sections
     /// - `narrativeMarkdown`: legacy combined narrative fallback
+    /// - `isNoticeStyle`: `true` when items come from the `## 留意` blindspot section
     struct TodaySections: Equatable, Sendable {
         let rhythmSummary: String?
         let pulseItems: [TodayPulseItem]
         let extraNarrativeMarkdown: String?
         let narrativeMarkdown: String?
+        let isNoticeStyle: Bool
+
+        init(
+            rhythmSummary: String?,
+            pulseItems: [TodayPulseItem],
+            extraNarrativeMarkdown: String?,
+            narrativeMarkdown: String?,
+            isNoticeStyle: Bool = false
+        ) {
+            self.rhythmSummary = rhythmSummary
+            self.pulseItems = pulseItems
+            self.extraNarrativeMarkdown = extraNarrativeMarkdown
+            self.narrativeMarkdown = narrativeMarkdown
+            self.isNoticeStyle = isNoticeStyle
+        }
     }
 
     private final class CachedTodaySectionsBox: NSObject {
@@ -3113,11 +3137,12 @@ struct DreamBriefingDocument: Equatable, Sendable {
 
     private static let pulseHeadingStripRegex = try? NSRegularExpression(pattern: #"^#{2,3}\s*"#)
     private static let pulseBulletPrefixRegex = try? NSRegularExpression(pattern: #"^(?:[-*•]|\d+\.)\s+"#)
+    private static let pulseStandaloneBoldRegex = try? NSRegularExpression(pattern: #"^\*\*([^*\n]+)\*\*$"#)
     private static let pulseBoldLeadRegex = try? NSRegularExpression(
-        pattern: #"^\*\*【?([^】*\n]{1,28})】?\*\*\s*(?:[：:·•—–-]\s*|\s+)(.+)$"#
+        pattern: #"^\*\*【?([^】*\n]{1,80})】?\*\*\s*(?:[：:·•—–-]\s*|\s+)(.+)$"#
     )
     private static let pulseBoldInnerColonRegex = try? NSRegularExpression(
-        pattern: #"^\*\*【?([^】*\n:：]{1,28})(?:[：:]】?|】?[：:])\*\*\s*(.+)$"#
+        pattern: #"^\*\*【?([^】*\n:：]{1,80})(?:[：:]】?|】?[：:])\*\*\s*(.+)$"#
     )
     private static let pulsePlainColonLeadRegex = try? NSRegularExpression(
         pattern: #"^([^\s：:]{2,14})[：:]\s*(.+)$"#
@@ -3142,21 +3167,32 @@ struct DreamBriefingDocument: Equatable, Sendable {
         cleanPulseProse(raw).trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":：·•—–-")))
     }
 
+    private static func stripBulletPrefix(_ trimmed: String) -> (hadBullet: Bool, content: String) {
+        if let regex = pulseBulletPrefixRegex {
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if regex.firstMatch(in: trimmed, range: range) != nil {
+                let stripped = regex.stringByReplacingMatches(in: trimmed, range: range, withTemplate: "")
+                    .trimmingCharacters(in: .whitespaces)
+                return (true, stripped)
+            }
+        }
+        return (false, trimmed)
+    }
+
     private static func parsePulseLine(_ trimmed: String, index: Int) -> TodayPulseItem? {
         guard !trimmed.isEmpty, !trimmed.hasPrefix("```") else { return nil }
-        let withoutBullet: String
-        if let regex = pulseBulletPrefixRegex {
-            withoutBullet = regex.stringByReplacingMatches(
-                in: trimmed,
-                range: NSRange(trimmed.startIndex..., in: trimmed),
-                withTemplate: ""
-            ).trimmingCharacters(in: .whitespaces)
-        } else {
-            withoutBullet = trimmed
-        }
+        let (_, withoutBullet) = stripBulletPrefix(trimmed)
         guard !withoutBullet.isEmpty else { return nil }
 
         let nsRange = NSRange(withoutBullet.startIndex..., in: withoutBullet)
+        if let regex = pulseStandaloneBoldRegex,
+           let match = regex.firstMatch(in: withoutBullet, range: nsRange),
+           let leadRange = Range(match.range(at: 1), in: withoutBullet) {
+            let lead = cleanPulseLead(String(withoutBullet[leadRange]))
+            if !lead.isEmpty {
+                return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead, body: "")
+            }
+        }
         for regex in [pulseBoldLeadRegex, pulseBoldInnerColonRegex].compactMap({ $0 }) {
             if let match = regex.firstMatch(in: withoutBullet, range: nsRange),
                let leadRange = Range(match.range(at: 1), in: withoutBullet),
@@ -3197,6 +3233,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
         var pulseItems: [TodayPulseItem] = []
         var extraNarrativeLines: [String] = []
         var keptNarrative: [String] = []
+        var isNoticeStyle = false
 
         enum SectionTarget {
             case narrative
@@ -3208,7 +3245,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
 
         for (idx, rawLine) in lines.enumerated() {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if idx == 0 && trimmed.hasPrefix("# ") && lines.count > 1 {
+            if idx == 0 && trimmed.hasPrefix("# ") {
                 continue
             }
             if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
@@ -3239,6 +3276,12 @@ struct DreamBriefingDocument: Equatable, Sendable {
                     target = .skip
                     continue
                 }
+                if heading == "留意" || heading.contains("留意") {
+                    target = .pulse
+                    isNoticeStyle = true
+                    keptNarrative.append(rawLine)
+                    continue
+                }
                 if heading.contains("脉络") || heading.contains("最新进展") || heading.contains("昨日原音") {
                     target = .pulse
                     keptNarrative.append(rawLine)
@@ -3256,6 +3299,31 @@ struct DreamBriefingDocument: Equatable, Sendable {
                 extraNarrativeLines.append(rawLine)
             case .pulse:
                 keptNarrative.append(rawLine)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("```") else { continue }
+                if trimmed.hasPrefix(">") {
+                    var ev = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    if ev.hasPrefix("依据：") || ev.hasPrefix("依据:") {
+                        ev = String(ev.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    }
+                    let cleanEv = cleanPulseProse(ev)
+                    if !cleanEv.isEmpty, let last = pulseItems.indices.last {
+                        let prev = pulseItems[last]
+                        let merged = prev.evidence.map { "\($0) · \(cleanEv)" } ?? cleanEv
+                        pulseItems[last] = TodayPulseItem(id: prev.id, lead: prev.lead, body: prev.body, evidence: merged)
+                    }
+                    continue
+                }
+                let (hadBullet, _) = stripBulletPrefix(trimmed)
+                if !hadBullet, let last = pulseItems.indices.last,
+                   (isNoticeStyle || (pulseItems[last].lead != nil && pulseItems[last].body.isEmpty)) {
+                    let cleanDetail = cleanPulseProse(trimmed)
+                    if !cleanDetail.isEmpty {
+                        let prev = pulseItems[last]
+                        let mergedBody = prev.body.isEmpty ? cleanDetail : "\(prev.body) \(cleanDetail)"
+                        pulseItems[last] = TodayPulseItem(id: prev.id, lead: prev.lead, body: mergedBody, evidence: prev.evidence)
+                    }
+                    continue
+                }
                 if let item = parsePulseLine(trimmed, index: pulseItems.count) {
                     pulseItems.append(item)
                 }
@@ -3282,24 +3350,25 @@ struct DreamBriefingDocument: Equatable, Sendable {
         let rhythmClean = rhythmJoined.isEmpty ? nil : cleanPulseProse(rhythmJoined)
 
         let extraJoined = extraNarrativeLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        let extraClean = extraJoined.isEmpty ? nil : MemoryCardDigest.cleanNotebookMarkdownForDetail(extraJoined)
-
-        let narrativeJoined = keptNarrative.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        let narrativeClean: String?
-        if !narrativeJoined.isEmpty {
-            narrativeClean = MemoryCardDigest.cleanNotebookMarkdownForDetail(narrativeJoined)
-        } else if rhythmClean == nil {
-            let fallback = MemoryCardDigest.cleanNotebookMarkdownForDetail(markdown)
-            narrativeClean = fallback.isEmpty ? nil : fallback
-        } else {
-            narrativeClean = nil
+        let extraHasBody = extraNarrativeLines.contains {
+            let t = $0.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("```")
         }
+        let extraClean = extraHasBody ? MemoryCardDigest.cleanNotebookMarkdownForDetail(extraJoined) : nil
+
+        let narrativeHasBody = keptNarrative.contains {
+            let t = $0.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("```")
+        }
+        let narrativeJoined = keptNarrative.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let narrativeClean = narrativeHasBody ? MemoryCardDigest.cleanNotebookMarkdownForDetail(narrativeJoined) : nil
 
         let built = TodaySections(
             rhythmSummary: rhythmClean,
             pulseItems: pulseItems,
             extraNarrativeMarkdown: extraClean,
-            narrativeMarkdown: narrativeClean
+            narrativeMarkdown: narrativeClean,
+            isNoticeStyle: isNoticeStyle
         )
         todaySectionsCache.setObject(
             CachedTodaySectionsBox(markdown: markdown, stripTodoSection: stripTodoSection, sections: built),
