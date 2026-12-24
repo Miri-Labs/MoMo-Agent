@@ -204,17 +204,32 @@ class AppLanguageTests(unittest.TestCase):
             "pack": {"user_and_core_memory": {}},
         }
         zh_prompt = morning_briefing.build_morning_briefing_prompt("2026-12-24", bundle, language="zh-Hans")
-        self.assertIn("# 晨间简报 · 2026-12-24", zh_prompt)
+        self.assertIn("## 留意", zh_prompt)
         self.assertNotIn("[Output Language Requirement]", zh_prompt)
 
         en_prompt = morning_briefing.build_morning_briefing_prompt("2026-12-24", bundle, language="en")
-        self.assertIn("# Morning Briefing · 2026-12-24", en_prompt)
-        self.assertIn("## Rhythm & Energy", en_prompt)
         self.assertIn("[Output Language Requirement]", en_prompt)
         self.assertIn("English", en_prompt)
 
-        ja_norm = morning_briefing.normalize_generated_briefing("2026-12-24", "```markdown\n## 体調とリズム\n元気\n```", language="ja")
-        self.assertTrue(ja_norm.startswith("# 朝のブリーフィング · 2026-12-24\n\n## 体調とリズム"))
+        sample_json = json.dumps(
+            {
+                "candidates": [],
+                "items": [
+                    {
+                        "headline": "Design review overlaps with flight check-in",
+                        "detail": "Check-in closes 45 minutes before the meeting ends.",
+                        "evidence": "Calendar + flight email",
+                    }
+                ],
+            }
+        )
+        en_json_norm = morning_briefing.normalize_generated_briefing("2026-12-24", sample_json, language="en")
+        self.assertIn("# Morning Briefing · 2026-12-24", en_json_norm)
+        self.assertIn("## Worth Noting", en_json_norm)
+        self.assertIn("> Evidence: Calendar + flight email", en_json_norm)
+
+        ja_norm = morning_briefing.normalize_generated_briefing("2026-12-24", "```markdown\n## 留意点\n元気\n```", language="ja")
+        self.assertTrue(ja_norm.startswith("# 朝のブリーフィング · 2026-12-24\n\n## 留意点"))
 
         ko_norm = morning_briefing.normalize_generated_briefing("2026-12-24", "# 아침 브리핑 · 2026-12-24\n\n내용", language="ko")
         self.assertTrue(ko_norm.startswith("# 아침 브리핑 · 2026-12-24\n\n내용"))

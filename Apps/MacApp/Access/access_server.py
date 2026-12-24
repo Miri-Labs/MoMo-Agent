@@ -198,12 +198,13 @@ class AccessService:
         long_speech_op = context and path.startswith(('/v1/audio/', '/v1/speech/', '/v1/voiceprints/', '/v1/transcription/'))
         long_connector_op = context and path.startswith('/v1/connectors')
         long_diagnostics_op = (not context) and path.startswith('/momo/v1/diagnostics/')
+        long_briefing_op = (not context) and path == '/momo/v1/briefing/regenerate'
         long_attachment_op = (not context) and (
             path == ATTACHMENT_UPLOAD_PATH or path.startswith('/momo/v1/conversation/attachments/')
         )
         total_timeout = (
             300 if ((context and path == '/v1/connectors/sync') or long_attachment_op)
-            else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60)
+            else (240 if long_briefing_op else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60))
         )
         timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=total_timeout, sock_connect=10)
         return await self.session.request(method, url, data=body, headers=h, allow_redirects=False, timeout=timeout)

@@ -975,7 +975,7 @@ def _cmd_briefing(data: Path, args: argparse.Namespace) -> dict:
             "/momo/v1/briefing/regenerate",
             service="gateway",
             body={},
-            timeout=110.0,
+            timeout=240.0,
         )
     if getattr(args, "editions", False):
         limit = max(1, min(int(getattr(args, "limit", 30) or 30), 90))

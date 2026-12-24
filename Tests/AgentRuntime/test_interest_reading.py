@@ -731,13 +731,13 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
             local_time="15:20",
         )
         self.assertIn("2026-12-02 15:20", prompt)
-        self.assertIn("今日脉络与最新进展", prompt)
+        self.assertIn("## 留意", prompt)
 
         # Silent regeneration updates BRIEFING.md + briefing_editions WITHOUT appending duplicate chat bubbles
         before_msgs = self.gateway.store.db.execute(
             "SELECT COUNT(*) FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'"
         ).fetchone()[0]
-        self.gateway._call_configured_llm_oneshot = lambda _p: "# 晨间简报 · 2026-12-02\n\n## 状态与节律\n下午专注度不错。\n\n## 今日脉络与最新进展\n- **客户对齐会**：已确认周五发版。\n"
+        self.gateway._call_configured_llm_oneshot = lambda _p, **_kw: "# 晨间简报 · 2026-12-02\n\n## 留意\n- **客户对齐会刚确认周五发版**\n  相关待办里还挂着下周排期。\n"
         self.gateway._schedule_interest_reading = lambda *a, **k: None
         self.gateway._schedule_today_todos = lambda *a, **k: None
         regen_resp = await self.client.post("/momo/v1/briefing/regenerate", headers=headers, json={"silent": True})

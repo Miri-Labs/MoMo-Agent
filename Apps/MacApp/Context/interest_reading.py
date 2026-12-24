@@ -775,6 +775,9 @@ class InterestReadingStore:
             if int(r["cnt"] or 0) > 0
         }
 
+        import morning_briefing
+
+        today_day = logical_today_day(self.data_dir)
         all_days = sorted(
             set(resolved_briefings.keys()) | set(reading_days.keys()) | set(todo_days.keys()),
             reverse=True,
@@ -786,15 +789,16 @@ class InterestReadingStore:
             td = todo_days.get(d)
             reading_count = rc[0] if rc else 0
             todo_count = td[0] if td else 0
-            if b is None and reading_count == 0 and todo_count == 0:
+            has_briefing_body = bool(b and morning_briefing.has_briefing_items(b[0]))
+            if not has_briefing_body and reading_count == 0 and todo_count == 0 and d != today_day:
                 continue
             primary_gen_at = max(b[1] if b else 0.0, rc[1] if rc else 0.0)
             gen_at = primary_gen_at if primary_gen_at > 0 else (td[1] if td else 0.0)
             out.append({
                 "day": d,
-                "has_briefing": b is not None,
+                "has_briefing": has_briefing_body,
                 "reading_count": reading_count,
-                "preview": self._briefing_preview(b[0]) if b else "",
+                "preview": self._briefing_preview(b[0]) if has_briefing_body and b else "",
                 "generated_at": gen_at if gen_at > 0 else None,
             })
         return out
@@ -885,6 +889,17 @@ class InterestReadingStore:
             if row is None or not row["evidence_sha256"]:
                 return ""
             return str(row["evidence_sha256"])
+
+    def get_delivered_briefing_at(self, day: str) -> float | None:
+        """Return generated_at strictly from the `briefing_editions` table (ignoring un-delivered BRIEFING.md)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT generated_at FROM briefing_editions WHERE day=?",
+                (str(day or "").strip(),),
+            ).fetchone()
+        if row and row["generated_at"] and float(row["generated_at"]) > 0:
+            return float(row["generated_at"])
+        return None
 
     def get_briefing_generated_at(self, day: str) -> float | None:
         briefings = self._collect_briefing_archive()
@@ -3946,7 +3961,7 @@ def latest_context_activity_ts(
     for vault in vault_dirs:
         if not vault.is_dir():
             continue
-        for subdir in ("journal", "projects"):
+        for subdir in ("journal", "projects", "life"):
             target = vault / subdir
             if not target.is_dir():
                 continue
@@ -3956,10 +3971,11 @@ def latest_context_activity_ts(
                         continue
                     with contextlib.suppress(OSError):
                         latest = max(latest, float(md_path.stat().st_mtime))
-        prefs_md = vault / "PROACTIVE_PREFERENCES.md"
-        if prefs_md.is_file() and not prefs_md.is_symlink():
-            with contextlib.suppress(OSError):
-                latest = max(latest, float(prefs_md.stat().st_mtime))
+        for hot_name in ("PROACTIVE_PREFERENCES.md", "MIND.md"):
+            hot_md = vault / hot_name
+            if hot_md.is_file() and not hot_md.is_symlink():
+                with contextlib.suppress(OSError):
+                    latest = max(latest, float(hot_md.stat().st_mtime))
         break
 
     # 3. Substantive user chat messages

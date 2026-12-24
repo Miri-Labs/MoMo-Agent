@@ -37,6 +37,13 @@ _BRIEFING_SECTIONS = {
     "ko": ("## 컨디션과 리듬", "## 어제의 기록과 흐름", "## 오늘의 흐름과 최신 진행"),
 }
 
+_BRIEFING_NOTICE_LABELS = {
+    "zh-Hans": ("## 留意", "依据："),
+    "en": ("## Worth Noting", "Evidence: "),
+    "ja": ("## 留意点", "根拠："),
+    "ko": ("## 살펴볼 점", "근거: "),
+}
+
 _PUSH_FALLBACK_COPY = {
     "zh-Hans": {
         "final": "MoMo 有新回复",
@@ -204,6 +211,12 @@ def briefing_section_headings(lang: str | None = None, *, data_dir: str | Path |
     return _BRIEFING_SECTIONS[resolved]
 
 
+def briefing_notice_labels(lang: str | None = None, *, data_dir: str | Path | None = None) -> tuple[str, str]:
+    """Return `(notice_heading, evidence_prefix)` for `lang`."""
+    resolved = resolve_app_language(lang, data_dir=data_dir)
+    return _BRIEFING_NOTICE_LABELS[resolved]
+
+
 def localized_push_fallback(kind: str, lang: str | None = None, *, data_dir: str | Path | None = None) -> str | None:
     resolved = resolve_app_language(lang, data_dir=data_dir)
     return _PUSH_FALLBACK_COPY.get(resolved, _PUSH_FALLBACK_COPY[DEFAULT_LANGUAGE]).get(kind)
@@ -231,9 +244,10 @@ def prompt_language_directive(lang: str | None = None, *, data_dir: str | Path |
     if scope == "briefing":
         return (
             f"\n\n[Output Language Requirement]\n"
-            f"The user's interface language is {name}. Write the entire briefing prose, bullet leads, "
-            f"and summaries in natural, idiomatic {name} (overriding any Chinese examples above). "
-            f"Keep proper nouns, verbatim quotes, and markdown file paths unchanged."
+            f"The user's interface language is {name}. Write every `items[].headline`, `items[].detail`, "
+            f"`items[].evidence`, and any fallback prose in natural, idiomatic {name} (overriding any Chinese "
+            f"examples above). Keep JSON keys (`candidates`, `items`, `fact_a`, `fact_b`, `connection`, "
+            f"`kill_reason`, `headline`, `detail`, `evidence`), proper nouns, and verbatim quotes intact."
         )
     if scope == "weekly_wrapped":
         return (
