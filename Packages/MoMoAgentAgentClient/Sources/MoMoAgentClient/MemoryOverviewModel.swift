@@ -88,7 +88,8 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         referenceDate: Date = Date(),
         calendar: Calendar = .autoupdatingCurrent,
         maxOverviewCategories: Int = 4,
-        maxChipsPerCategory: Int = 4
+        maxChipsPerCategory: Int = 4,
+        pathTitles: [String: String]? = nil
     ) -> MemoryOverviewSnapshot {
         let active = memories.filter { $0.status != "forgotten" && $0.kind != "briefing" }
         guard !active.isEmpty else {
@@ -239,7 +240,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             let primaryBuckets = sortedBuckets.filter { $0.kind != .journal && $0.kind != .core }
             let chosenBuckets = Array((primaryBuckets.isEmpty ? sortedBuckets : primaryBuckets).prefix(maxOverviewCategories))
 
-            let pathTitles = buildPathTitleMap(from: active)
+            let pathTitles = pathTitles ?? buildPathTitleMap(from: active)
             categories = chosenBuckets.map { bucket in
                 let bucketItems = bucket.ids.compactMap { analyzedByID[$0] }
                 let hasNonIndex = bucketItems.contains { !$0.isIndexDocument }
