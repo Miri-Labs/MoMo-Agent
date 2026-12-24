@@ -27,4 +27,7 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable {
     public var instructionName: String {
         switch self { case .chinese: "Simplified Chinese"; case .english: "English"; case .japanese: "Japanese"; case .korean: "Korean" }
     }
+    public var listSeparator: String {
+        switch self { case .chinese, .japanese: "、"; case .english, .korean: ", " }
+    }
 }

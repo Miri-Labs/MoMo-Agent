@@ -710,11 +710,25 @@ public struct AgentClient: Sendable {
         request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("momo:\(assistantID.uuidString.lowercased())", forHTTPHeaderField: "X-MoMo-Session-Key")
+        request.setValue(Self.preferredAppLanguageHeader, forHTTPHeaderField: "X-MoMo-Language")
         if let operationID {
             request.setValue(operationID.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
         }
         return request
     }
+
+    private static let preferredAppLanguageHeader: String = {
+        for identifier in Bundle.main.preferredLocalizations + Locale.preferredLanguages {
+            switch identifier.replacingOccurrences(of: "_", with: "-").lowercased().split(separator: "-").first {
+            case "zh": return "zh-Hans"
+            case "en": return "en"
+            case "ja": return "ja"
+            case "ko": return "ko"
+            default: continue
+            }
+        }
+        return "en"
+    }()
 }
 
 private struct Submission: Encodable {

@@ -80,12 +80,12 @@ public enum AgentRTCError: Error, LocalizedError, TransientTransportError {
     }
     public var errorDescription: String? {
         switch self {
-        case .unavailable: "WebRTC 暂不可用，继续使用 HTTPS。"
-        case .identityChanged: "WebRTC 的 Mac 身份不匹配，已关闭该连接。"
-        case .disconnected: "WebRTC 已断开，请按原任务核对结果。"
-        case .timeout: "WebRTC 连接超时，继续使用 HTTPS 核对原任务。"
-        case .invalidFrame: "WebRTC 响应无效，已关闭该连接。"
-        case .bufferFull: "WebRTC 接收缓冲区已满，请恢复原事件游标。"
+        case .unavailable: String(localized: "WebRTC 暂不可用，继续使用 HTTPS。")
+        case .identityChanged: String(localized: "WebRTC 的 Mac 身份不匹配，已关闭该连接。")
+        case .disconnected: String(localized: "WebRTC 已断开，请按原任务核对结果。")
+        case .timeout: String(localized: "WebRTC 连接超时，继续使用 HTTPS 核对原任务。")
+        case .invalidFrame: String(localized: "WebRTC 响应无效，已关闭该连接。")
+        case .bufferFull: String(localized: "WebRTC 接收缓冲区已满，请恢复原事件游标。")
         }
     }
 }

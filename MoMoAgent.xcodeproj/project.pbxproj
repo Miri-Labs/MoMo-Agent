@@ -255,6 +255,7 @@
 		B9916841762AC6D8C1CB8F4A /* MemoryOrbitGraphSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17B0D0030A366BE545F875BA /* MemoryOrbitGraphSurface.swift */; };
 		BB3B7B010386D2816F3943A8 /* PhoneConnectionOnboardingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD47AD83F58AE3494D08F171 /* PhoneConnectionOnboardingTests.swift */; };
 		BD6D951554F6F1351E60F255 /* PhoneHealthReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC12A67C17710BBB8FEBB125 /* PhoneHealthReader.swift */; };
+		BE7AB5D448EC966C29B6C377 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = D746741306718213AF5BBA57 /* InfoPlist.xcstrings */; };
 		C176A19A813C730829DBA12E /* TailnetDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ECB088E088AB48305371C6C /* TailnetDiagnostics.swift */; };
 		C5269E94456AC8DE8C85C391 /* DesktopRelayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB6E34CC13E88A424A26D1BE /* DesktopRelayCoordinator.swift */; };
 		C7B98389A76E02412671E7E6 /* DesktopPIMDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 102DEAFD55CA9F2F76DE47CC /* DesktopPIMDriver.swift */; };
@@ -691,6 +692,7 @@
 		D3D262D72EA8298DD0F1173C /* EmbeddedTailnetTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedTailnetTransport.swift; sourceTree = "<group>"; };
 		D690DBDCCA3A4D583759786B /* EventKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = EventKit.framework; path = System/Library/Frameworks/EventKit.framework; sourceTree = SDKROOT; };
 		D6AB35B4F98BA77FC8465F2C /* PhoneUpdaterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneUpdaterTests.swift; sourceTree = "<group>"; };
+		D746741306718213AF5BBA57 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
 		D80A77B93EA9CE66242D7F74 /* ChatInteractionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatInteractionTests.swift; sourceTree = "<group>"; };
 		D82D89EB3BA63CEE634EC59C /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
 		D8D906A30A80D92F5C737ABF /* AudioPlaybackController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlaybackController.swift; sourceTree = "<group>"; };
@@ -879,6 +881,7 @@
 				55C8F00C7670E16B91C8B7C0 /* DesktopWindowChrome.swift */,
 				5197C5C89197D1D6A84856C5 /* EmbeddedAccessHealth.swift */,
 				2138CF40BC1562055724C2B2 /* Info.plist */,
+				D746741306718213AF5BBA57 /* InfoPlist.xcstrings */,
 				B9AE3666B077EC5391711021 /* MacAppIcon.icon */,
 				89D15C7BAF1781307C0150E1 /* MacSpeechHost.swift */,
 				5E2F4FAF9041458D88F383C9 /* MoMoAgentMacApp.swift */,
@@ -1866,6 +1869,7 @@
 			files = (
 				F6DDB19D418F21B09595EC88 /* Assets.xcassets in Resources */,
 				775716CC3EEDBD291A30F2DB /* Assets.xcassets in Resources */,
+				BE7AB5D448EC966C29B6C377 /* InfoPlist.xcstrings in Resources */,
 				FE955783F8DD46312CDC3541 /* Localizable.xcstrings in Resources */,
 				276E8A2A35EF6C1582E09FB4 /* MacAppIcon.icon in Resources */,
 				56084C4D76C0BFA22109EAF2 /* Web in Resources */,

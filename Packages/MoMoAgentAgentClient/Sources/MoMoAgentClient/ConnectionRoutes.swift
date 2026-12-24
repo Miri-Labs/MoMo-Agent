@@ -20,11 +20,11 @@ public enum ConnectionRouteKind: Int, Codable, Comparable, Sendable, CaseIterabl
 
     public var displayName: String {
         switch self {
-        case .loopback: return "本机回环"
-        case .lan: return "局域网直连"
-        case .tailnet: return "Tailscale 专网"
-        case .directHTTPS: return "HTTPS 直连"
-        case .relay: return "加密中继"
+        case .loopback: return String(localized: "本机回环")
+        case .lan: return String(localized: "局域网直连")
+        case .tailnet: return String(localized: "Tailscale 专网")
+        case .directHTTPS: return String(localized: "HTTPS 直连")
+        case .relay: return String(localized: "加密中继")
         }
     }
 

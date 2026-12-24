@@ -1825,7 +1825,7 @@ struct MacTranscriptTimelineListView: NSViewRepresentable {
 private struct TranscriptStepButton: View {
     let symbol: String
     let enabled: Bool
-    let label: String
+    let label: LocalizedStringKey
     let action: () -> Void
     @State private var hovered = false
 
@@ -1844,7 +1844,7 @@ private struct TranscriptStepButton: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .onHover { hovered = $0 }
-        .accessibilityLabel(LocalizedStringKey(label))
+        .accessibilityLabel(label)
     }
 }
 

@@ -179,11 +179,11 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func externalSettingsLink(_ title: String, symbol: String, url: URL, id: String) -> some View {
+    private func externalSettingsLink(_ title: LocalizedStringKey, symbol: String, url: URL, id: String) -> some View {
         Link(destination: url) {
             HStack {
                 Label {
-                    Text(LocalizedStringKey(title))
+                    Text(title)
                         .foregroundStyle(.primary)
                 } icon: {
                     Image(systemName: symbol).symbolVariant(.none).foregroundStyle(.secondary)
@@ -199,7 +199,7 @@ struct SettingsView: View {
     }
 
     private func settingsLink<Destination: View>(
-        _ title: String, symbol: String, value: String? = nil, id: String,
+        _ title: LocalizedStringKey, symbol: String, value: String? = nil, id: String,
         @ViewBuilder destination: () -> Destination
     ) -> some View {
         NavigationLink(destination: destination()) {
@@ -207,7 +207,7 @@ struct SettingsView: View {
                 if let value { Text(LocalizedStringKey(value)).multilineTextAlignment(.trailing) }
             } label: {
                 Label {
-                    Text(LocalizedStringKey(title))
+                    Text(title)
                 } icon: {
                     Image(systemName: symbol).symbolVariant(.none).foregroundStyle(.secondary)
                 }

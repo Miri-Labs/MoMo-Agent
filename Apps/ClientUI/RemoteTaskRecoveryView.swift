@@ -1,5 +1,6 @@
 import SwiftUI
 import MoMoAgentClient
+import MoMoContracts
 #if canImport(UIKit)
 import UIKit
 #elseif canImport(AppKit)
@@ -225,9 +226,9 @@ private struct ConnectionDiagnosisSheet: View {
 
     private func statusText(for result: ConnectionHopResult) -> String {
         switch result {
-        case .ok: "正常"
-        case .failed: "异常"
-        case .unchecked: "未到达"
+        case .ok: String(localized: "正常")
+        case .failed: String(localized: "异常")
+        case .unchecked: String(localized: "未到达")
         }
     }
 }
@@ -543,7 +544,7 @@ struct AgentActiveTasksSnapshot: Equatable {
             let recDate = Date(timeIntervalSince1970: recTs)
             isCrossDay = !cal.isDate(recDate, inSameDayAs: refDate)
             if isCrossDay {
-                dateBadge = "源录音 " + AgentTaskDateFormatter.monthDay(recDate)
+                dateBadge = String(localized: "源录音 \(AgentTaskDateFormatter.monthDay(recDate))")
             } else {
                 dateBadge = AgentTaskDateFormatter.shortTimestamp(refDate)
             }
@@ -596,28 +597,28 @@ struct AgentActiveTasksSnapshot: Equatable {
 private enum AgentTaskDateFormatter {
     private static let fullFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return f
     }()
 
     private static let monthDayFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "MM-dd HH:mm"
         return f
     }()
 
     private static let timeOnlyFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm:ss"
         return f
     }()
 
     private static let dayShortFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "MM-dd"
         return f
     }()
@@ -1598,7 +1599,7 @@ private struct AgentTaskDetailView: View {
                 )
 
                 if let rules = detail?.matchedRules, !rules.isEmpty {
-                    metaRow(label: "命中规则", value: rules.joined(separator: "、"))
+                    metaRow(label: "命中规则", value: rules.joined(separator: AppLanguage.current.listSeparator))
                 }
 
                 if let recTs = detail?.sourceRecordedAt ?? initialWork.sourceRecordedAt, recTs > 0 {
@@ -1640,7 +1641,7 @@ private struct AgentTaskDetailView: View {
                 }
 
                 if let detail, detail.turnCount > 0 || detail.stepCount > 0 {
-                    metaRow(label: "执行进度", value: "第 \(max(1, detail.turnCount)) 轮 · 已执行 \(detail.stepCount) 步")
+                    metaRow(label: "执行进度", value: String(localized: "第 \(max(1, detail.turnCount)) 轮 · 已执行 \(detail.stepCount) 步"))
                 }
             }
         }
@@ -1648,7 +1649,7 @@ private struct AgentTaskDetailView: View {
         .momoElevatedCard(cornerRadius: 12, shadowStrength: 0.6)
     }
 
-    private func metaRow(label: String, value: String) -> some View {
+    private func metaRow(label: LocalizedStringKey, value: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Text(label)
                 .font(.system(size: 12))
@@ -1889,7 +1890,7 @@ private struct AgentTaskDetailView: View {
     }
 
     private func detailSectionCard<Content: View>(
-        title: String,
+        title: LocalizedStringKey,
         icon: String,
         tint: Color,
         @ViewBuilder content: () -> Content
@@ -2324,7 +2325,7 @@ private struct ScheduledTaskDetailView: View {
         }
     }
 
-    private func metaRow(label: String, value: String) -> some View {
+    private func metaRow(label: LocalizedStringKey, value: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Text(label)
                 .font(.system(size: 12))
@@ -2339,7 +2340,7 @@ private struct ScheduledTaskDetailView: View {
     }
 
     private func detailCard<Content: View>(
-        title: String,
+        title: LocalizedStringKey,
         icon: String,
         tint: Color,
         @ViewBuilder content: () -> Content

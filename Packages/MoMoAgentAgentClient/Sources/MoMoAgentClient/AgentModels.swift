@@ -114,7 +114,7 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidEndpoint: "连接地址无效，请重新扫码配对。自建服务器需使用 HTTPS。"
+        case .invalidEndpoint: String(localized: "连接地址无效，请重新扫码配对。自建服务器需使用 HTTPS。")
         case .invalidCredential: "An API credential is required."
         case .invalidInput: "A nonempty input and session identity are required."
         case .invalidResponse: "The Agent did not return an HTTP response."

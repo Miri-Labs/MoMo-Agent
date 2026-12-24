@@ -2961,7 +2961,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
 
     static func parse(markdown: String) -> DreamBriefingDocument {
         let lines = markdown.components(separatedBy: .newlines)
-        var headline = "晨间简报"
+        var headline = String(localized: "晨间简报")
         var overviewLines: [String] = []
         var cards: [DreamBriefingCard] = []
 
@@ -2982,9 +2982,9 @@ struct DreamBriefingDocument: Equatable, Sendable {
                 let idx = cards.count
                 let motif = DreamDotMatrixKind.parse(rawMotif ?? "", fallbackIndex: idx)
                 let subtitle = (rawContext?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                    ?? "结合近期上下文继续推进"
+                    ?? String(localized: "结合近期上下文继续推进")
                 let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                let prompt = body.isEmpty ? "请帮我围绕「\(title)」继续梳理并推进。" : body
+                let prompt = body.isEmpty ? String(localized: "请帮我围绕「\(title)」继续梳理并推进。") : body
                 cards.append(
                     DreamBriefingCard(
                         id: "dream-card-\(idx)-\(title)",
@@ -3007,12 +3007,11 @@ struct DreamBriefingDocument: Equatable, Sendable {
             if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
                 flushCard()
                 let heading = trimmed.replacingOccurrences(of: #"^#{2,3}\s*"#, with: "", options: .regularExpression)
-                if heading.hasPrefix("卡片：") || heading.hasPrefix("卡片:") || heading.hasPrefix("建议：") || heading.hasPrefix("建议:") {
-                    let cardTitle = heading.replacingOccurrences(of: #"^(卡片|建议)[：:]\s*"#, with: "", options: .regularExpression)
+                if let cardTitle = stripCardHeadingPrefix(heading) {
                     mode = .card(title: cardTitle, motif: nil, context: nil, body: [])
-                } else if heading.contains("今日焦点") || heading.contains("今日脉络") || heading.contains("概览") {
+                } else if isOverviewHeading(heading) {
                     mode = .overview
-                } else if heading.contains("今日必办") || heading.contains("今日行动") || heading.contains("预热") || heading.contains("未闭环") || heading.contains("重点") {
+                } else if isPreheatHeading(heading) {
                     mode = .preheat
                 } else {
                     mode = .other
@@ -3053,8 +3052,8 @@ struct DreamBriefingDocument: Equatable, Sendable {
                     DreamBriefingCard(
                         id: "dream-preheat-\(idx)",
                         title: shortTitle,
-                        subtitle: "晨间简报待跟进线索",
-                        prompt: "围绕晨间简报里的这条线索帮我继续梳理和推进：\(bullet)",
+                        subtitle: String(localized: "晨间简报待跟进线索"),
+                        prompt: String(localized: "围绕晨间简报里的这条线索帮我继续梳理和推进：\(bullet)"),
                         motif: idx == 0 ? .memoryLoop : .voiceWave,
                         slotIndex: idx
                     )
@@ -3067,7 +3066,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
         )
         return DreamBriefingDocument(
             headline: MemoryCardDigest.cleanInlineNoise(headline),
-            overview: overview.isEmpty ? "Dream 已在闲时为你整理好近期生活脉络与重点。" : overview,
+            overview: overview.isEmpty ? String(localized: "Dream 已在闲时为你整理好近期生活脉络与重点。") : overview,
             rawMarkdown: MemoryCardDigest.cleanNotebookMarkdownForDetail(markdown),
             cards: Array(cards.prefix(2))
         )
@@ -3222,24 +3221,19 @@ struct DreamBriefingDocument: Equatable, Sendable {
                 } else {
                     heading = trimmed.replacingOccurrences(of: #"^#{2,3}\s*"#, with: "", options: .regularExpression)
                 }
-                if heading.hasPrefix("卡片：") || heading.hasPrefix("卡片:")
-                    || heading.hasPrefix("建议：") || heading.hasPrefix("建议:") {
+                if isCardHeading(heading) {
                     target = .skip
                     continue
                 }
-                if heading.contains("状态与节律") || heading.contains("精力与节律") || heading == "节律" {
+                if isRhythmHeading(heading) {
                     target = .rhythm
                     continue
                 }
-                if stripTodoSection && (
-                    heading.contains("今日焦点与必办")
-                    || heading.contains("今日必办")
-                    || heading.contains("今日待办")
-                ) {
+                if stripTodoSection && isTodoHeading(heading) {
                     target = .skip
                     continue
                 }
-                if heading.contains("脉络") || heading.contains("最新进展") || heading.contains("昨日原音") {
+                if isPulseHeading(heading) {
                     target = .pulse
                     keptNarrative.append(rawLine)
                     continue
@@ -3318,6 +3312,58 @@ struct DreamBriefingDocument: Equatable, Sendable {
         return parsed
     }
 
+    private static func stripCardHeadingPrefix(_ heading: String) -> String? {
+        let lower = heading.lowercased()
+        let prefixes = ["卡片：", "卡片:", "建议：", "建议:", "card:", "card：", "suggestion:", "suggestion：", "カード：", "カード:", "카드:", "카드："]
+        for prefix in prefixes {
+            if lower.hasPrefix(prefix) {
+                return String(heading.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    private static func isCardHeading(_ heading: String) -> Bool {
+        stripCardHeadingPrefix(heading) != nil
+    }
+
+    private static func isRhythmHeading(_ heading: String) -> Bool {
+        let lower = heading.lowercased()
+        return heading.contains("状态与节律") || heading.contains("精力与节律") || heading == "节律"
+            || lower.contains("rhythm") || lower.contains("energy")
+            || heading.contains("リズム") || heading.contains("体調")
+            || heading.contains("리듬") || heading.contains("컨디션")
+    }
+
+    private static func isTodoHeading(_ heading: String) -> Bool {
+        let lower = heading.lowercased()
+        return heading.contains("今日焦点与必办") || heading.contains("今日必办") || heading.contains("今日待办")
+            || lower.contains("today's focus") || lower.contains("to-do")
+            || heading.contains("今日のタスク") || heading.contains("오늘 할 일")
+    }
+
+    private static func isPulseHeading(_ heading: String) -> Bool {
+        let lower = heading.lowercased()
+        return heading.contains("脉络") || heading.contains("最新进展") || heading.contains("昨日原音")
+            || lower.contains("pulse") || lower.contains("highlights") || lower.contains("latest updates")
+            || heading.contains("ハイライト") || heading.contains("最新動向") || heading.contains("流れ")
+            || heading.contains("흐름") || heading.contains("주요 동향") || heading.contains("최신 진행")
+    }
+
+    private static func isOverviewHeading(_ heading: String) -> Bool {
+        let lower = heading.lowercased()
+        return heading.contains("今日焦点") || heading.contains("今日脉络") || heading.contains("概览")
+            || isPulseHeading(heading) || lower.contains("overview") || heading.contains("概要") || heading.contains("요약")
+    }
+
+    private static func isPreheatHeading(_ heading: String) -> Bool {
+        let lower = heading.lowercased()
+        return isTodoHeading(heading) || heading.contains("今日行动") || heading.contains("预热")
+            || heading.contains("未闭环") || heading.contains("重点")
+            || lower.contains("action") || lower.contains("follow-up")
+            || heading.contains("アクション") || heading.contains("할 일")
+    }
+
     /// Strips `# 晨间简报` H1 and `## 卡片：` action sections so the Today magazine view
     /// renders crisp narrative prose above interactive action cards without duplicating them.
     static func narrativeMarkdownWithoutCards(from markdown: String) -> String {
@@ -3331,8 +3377,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
             }
             if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
                 let heading = trimmed.replacingOccurrences(of: #"^#{2,3}\s*"#, with: "", options: .regularExpression)
-                if heading.hasPrefix("卡片：") || heading.hasPrefix("卡片:")
-                    || heading.hasPrefix("建议：") || heading.hasPrefix("建议:") {
+                if isCardHeading(heading) {
                     skippingCard = true
                     continue
                 }

@@ -1089,6 +1089,7 @@ final class DesktopModel {
         if let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, !appBuild.isEmpty {
             process.environment?["MOMO_APP_BUILD"] = appBuild
         }
+        process.environment?["MOMO_APP_LANGUAGE"] = AppLanguage.current.rawValue
         process.environment?["PATH"] = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path
             + ":" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/pnpm").path
             + ":" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/pnpm").path
@@ -1950,7 +1951,7 @@ final class DesktopModel {
         let req = try requireDataClient().voiceprintSampleAudioRequest(profileID: profileID, sampleID: sampleID)
         let (data, resp) = try await controlSession.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw DesktopError.message("无法读取声纹音频片段")
+            throw DesktopError.message(String(localized: "无法读取声纹音频片段"))
         }
         return data
     }
@@ -2277,6 +2278,7 @@ final class DesktopModel {
         var request = URLRequest(url: connection.baseURL.appendingPathComponent("momo/v1/proactive"))
         request.timeoutInterval = 5
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        request.setValue(AppLanguage.current.rawValue, forHTTPHeaderField: "X-MoMo-Language")
         guard let (data, response) = try? await controlSession.data(for: request, delegate: ControlNoRedirects.shared),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return }
         guard let next = await Task.detached(priority: .utility, operation: {
@@ -2302,6 +2304,7 @@ final class DesktopModel {
             request.timeoutInterval = path.hasPrefix("/v1/connectors/email/") ? 90 : 30
         }
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue(AppLanguage.current.rawValue, forHTTPHeaderField: "X-MoMo-Language")
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2319,7 +2322,7 @@ final class DesktopModel {
                 }
                 throw DesktopError.message(msg)
             }
-            throw DesktopError.message("请求失败 (HTTP \(http.statusCode))")
+            throw DesktopError.message(String(localized: "请求失败 (HTTP \(http.statusCode))"))
         }
         return data
     }

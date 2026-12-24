@@ -272,7 +272,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         guard isHTMLDocument else { return nil }
         guard let text else {
             return HTMLStageMeta(
-                badge: isImmersiveStory ? (name.contains("周记") ? "周记" : "STORY") : nil,
+                badge: isImmersiveStory ? (name.contains("周记") ? String(localized: "周记") : "STORY") : nil,
                 heading: displayTitleWithoutExtension,
                 summary: nil,
                 actions: []
@@ -311,7 +311,7 @@ public struct AgentAttachment: Codable, Equatable, Sendable, Identifiable {
         let summary = firstMatch(#"<p\b[^>]*>(.*?)</p>"#).map { String($0.prefix(120)) }
         let actions = allMatches(#"<button\b[^>]*>(.*?)</button>"#, limit: 2)
         return HTMLStageMeta(
-            badge: isImmersiveStory ? (name.contains("周记") ? "周记" : "STORY") : nil,
+            badge: isImmersiveStory ? (name.contains("周记") ? String(localized: "周记") : "STORY") : nil,
             heading: heading.isEmpty ? nil : String(heading.prefix(64)),
             summary: summary,
             actions: actions
