@@ -127,7 +127,7 @@ enum TimelineDate {
 
 struct TimelineDayAlertBanner: Equatable {
     let title: String
-    let subtitle: String
+    let durationLabel: String?
     let isDisconnected: Bool
 }
 
@@ -222,8 +222,6 @@ enum TimelinePresentation {
 
     /// Minimum elapsed span required before showing a V2 vertical micro-tick end clock on the left rail.
     static let spanDisplayThreshold: TimeInterval = TimelineSpineFormatting.spanDisplayThreshold
-    /// Freshly spoken pure-pending tail segments within this age render in L1 calm breathing state.
-    static let liveTailThreshold: TimeInterval = 2 * 60
     /// Online pending tail segments stalled beyond this age escalate from L1 to L2 warm-orange alert.
     static let pendingStallThreshold: TimeInterval = 5 * 60
 
@@ -303,8 +301,9 @@ enum TimelinePresentation {
             }
             if isPurePending(window) {
                 let isStalled = now.timeIntervalSince(window.end) > pendingStallThreshold
-                if isMacDisconnected || isStalled {
-                    // L2: real disconnect or >5m stall — aggregate into a single calm alert row.
+                let isBlockedByMacDisconnect = isMacDisconnected && window.state != .waitingForSync
+                if isBlockedByMacDisconnect || isStalled {
+                    // L2: real disconnect blocking Mac upload or >5m stall — aggregate into a single calm alert row.
                     alertPending.append(window)
                 } else {
                     // L1: freshly spoken live tail — calm neutral-gray breathing row.
@@ -327,16 +326,16 @@ enum TimelinePresentation {
         let hasWaitingForSync = alertPending.contains { $0.state == .waitingForSync }
         let allWaitingForSync = !alertPending.isEmpty && alertPending.allSatisfy { $0.state == .waitingForSync }
         if allWaitingForSync {
-            return String(localized: "等待手表同步原音")
+            return String(localized: "待手表同步")
         }
         if hasWaitingForSync {
             return isMacDisconnected
-                ? String(localized: "待同步与转录 · 等 Mac 连接")
-                : String(localized: "等待同步与转录 · 处理较慢")
+                ? String(localized: "Mac 未连接 · 待同步与转录")
+                : String(localized: "待同步与转录")
         }
         return isMacDisconnected
-            ? String(localized: "已暂存手机 · 等 Mac 连接后转录")
-            : String(localized: "等待转录 · 处理较慢")
+            ? String(localized: "Mac 未连接 · 待转录")
+            : String(localized: "转录较慢")
     }
 
     private static func makeAlertBanner(
@@ -346,41 +345,11 @@ enum TimelinePresentation {
         guard !alertPending.isEmpty else { return nil }
         let totalDuration = alertPending.reduce(0.0) { $0 + effectiveDuration(for: $1) }
         let compact = TimelineDate.compactDuration(totalDuration)
-        let durationPrefix = compact.isEmpty ? "" : "\(compact) "
-        let hasWaitingForSync = alertPending.contains { $0.state == .waitingForSync }
         let allWaitingForSync = alertPending.allSatisfy { $0.state == .waitingForSync }
-        if allWaitingForSync {
-            return TimelineDayAlertBanner(
-                title: String(localized: "\(durationPrefix)手表原音待同步"),
-                subtitle: String(localized: "靠近手表后会自动传到手机并继续转录"),
-                isDisconnected: false
-            )
-        }
-        if hasWaitingForSync {
-            if isMacDisconnected {
-                return TimelineDayAlertBanner(
-                    title: String(localized: "Mac 暂未连接 · \(durationPrefix)原音待同步与转录"),
-                    subtitle: String(localized: "已同步到手机的片段可先回听，恢复连接后自动按有声优先转录"),
-                    isDisconnected: true
-                )
-            }
-            return TimelineDayAlertBanner(
-                title: String(localized: "\(durationPrefix)原音待同步与转录"),
-                subtitle: String(localized: "已同步到手机的片段可先回听，完成后自动补全文字"),
-                isDisconnected: false
-            )
-        }
-        if isMacDisconnected {
-            return TimelineDayAlertBanner(
-                title: String(localized: "Mac 暂未连接 · \(durationPrefix)原音已安全暂存手机"),
-                subtitle: String(localized: "恢复连接后自动按有声优先转录，现在也可回听原音"),
-                isDisconnected: true
-            )
-        }
         return TimelineDayAlertBanner(
-            title: String(localized: "\(durationPrefix)原音暂未完成转录"),
-            subtitle: String(localized: "原音已安全保存在本机，完成后自动补全文字，现在也可回听原音"),
-            isDisconnected: false
+            title: alertStatusLabel(for: alertPending, isMacDisconnected: isMacDisconnected),
+            durationLabel: compact.isEmpty ? nil : compact,
+            isDisconnected: isMacDisconnected && !allWaitingForSync
         )
     }
 
@@ -407,17 +376,14 @@ enum TimelinePresentation {
             now: now
         )
         var nextDeadline: Date?
-        if !isMacDisconnected {
-            for window in visible where isUnreadablePending(window) {
-                for threshold in [liveTailThreshold, pendingStallThreshold] {
-                    let candidate = window.end.addingTimeInterval(threshold)
-                    guard candidate > now else { continue }
-                    if let current = nextDeadline {
-                        if candidate < current { nextDeadline = candidate }
-                    } else {
-                        nextDeadline = candidate
-                    }
-                }
+        for window in visible where isUnreadablePending(window) {
+            if isMacDisconnected && window.state != .waitingForSync { continue }
+            let candidate = window.end.addingTimeInterval(pendingStallThreshold)
+            guard candidate > now else { continue }
+            if let current = nextDeadline {
+                if candidate < current { nextDeadline = candidate }
+            } else {
+                nextDeadline = candidate
             }
         }
         return TimelineDayProjection(
@@ -635,12 +601,10 @@ enum TimelinePresentation {
         return TimelineDate.compactDuration(window.speechDuration)
     }
 
-    static func liveTailStatusLabel(for window: TimelineWindow, now: Date = Date()) -> String {
-        let isFresh = now.timeIntervalSince(window.end) <= liveTailThreshold
-        if window.state == .waitingForSync {
-            return isFresh ? String(localized: "刚说完 · 同步中") : String(localized: "等待同步")
-        }
-        return isFresh ? String(localized: "刚说完 · 整理中") : String(localized: "正在整理文字")
+    static func liveTailStatusLabel(for window: TimelineWindow) -> String {
+        window.state == .waitingForSync
+            ? String(localized: "同步中")
+            : String(localized: "整理中")
     }
 
     static func explanation(_ window: TimelineWindow) -> String? {
@@ -649,7 +613,7 @@ enum TimelinePresentation {
         case .waitingForSync:
             return hasReadable ? nil : String(localized: "还有原音尚未传到手机，已收到的文字和原音可以先查看。")
         case .pending:
-            return hasReadable ? nil : String(localized: "原音已收到，将自动上传到 Mac 完成 Core ML 转录与声纹识别。")
+            return hasReadable ? nil : String(localized: "原音已收到，将由 Mac 自动转录。")
         case .partialFailure, .failed:
             return String(localized: "部分文字未能生成，已有文字和原音会保留。")
         default:
@@ -683,11 +647,11 @@ struct TimelineRow: View {
         }
         let isStatusOnly = status != nil && resolvedTitle == nil && digest.lead.isEmpty
         let isPendingStatus = isStatusOnly && isUnreadablePending
-        let isPendingAlert = isPendingStatus && (isMacDisconnected || now.timeIntervalSince(window.end) > TimelinePresentation.pendingStallThreshold)
+        let isPendingAlert = isPendingStatus && ((isMacDisconnected && window.state != .waitingForSync) || now.timeIntervalSince(window.end) > TimelinePresentation.pendingStallThreshold)
         let rowStatusLabel: String? = if isPendingStatus {
             isPendingAlert
                 ? TimelinePresentation.alertStatusLabel(for: [window], isMacDisconnected: isMacDisconnected)
-                : TimelinePresentation.liveTailStatusLabel(for: window, now: now)
+                : TimelinePresentation.liveTailStatusLabel(for: window)
         } else if isStatusOnly {
             status
         } else {

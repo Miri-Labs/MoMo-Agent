@@ -76780,209 +76780,6 @@
         }
       }
     },
-    "刚说完 · 整理中": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Just finished · Transcribing"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "話したばかり · 文字起こし中"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "방금 말함 · 정리 중"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "刚说完 · 整理中"
-          }
-        }
-      }
-    },
-    "已暂存手机 · 等 Mac 连接后转录": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Saved on iPhone · Waiting for Mac"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone に保存済み · Mac 接続待ち"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone에 저장됨 · Mac 연결 대기"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已暂存手机 · 等 Mac 连接后转录"
-          }
-        }
-      }
-    },
-    "等待转录 · 处理较慢": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting to transcribe · Slower than usual"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "文字起こし待ち · 処理遅延"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "전사 대기 · 처리 지연"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等待转录 · 处理较慢"
-          }
-        }
-      }
-    },
-    "Mac 暂未连接 · %@原音已安全暂存手机": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mac disconnected · %@audio saved safely on iPhone"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mac 未接続 · %@音声は iPhone に安全保存中"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mac 연결 끊김 · %@오디오가 iPhone에 안전 저장됨"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mac 暂未连接 · %@原音已安全暂存手机"
-          }
-        }
-      }
-    },
-    "恢复连接后自动按有声优先转录，现在也可回听原音": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Speech will transcribe first once reconnected. Audio playback is available now."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "再接続後に音声優先で自動文字起こしします。録音再生も今すぐ可能です。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "다시 연결되면 음성을 우선 전사합니다. 지금 바로 원본 재생도 가능합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "恢复连接后自动按有声优先转录，现在也可回听原音"
-          }
-        }
-      }
-    },
-    "%@原音暂未完成转录": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@audio still waiting to transcribe"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@音声の文字起こしが完了していません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@오디오 전사가 지연되고 있습니다"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@原音暂未完成转录"
-          }
-        }
-      }
-    },
-    "原音已安全保存在本机，完成后自动补全文字，现在也可回听原音": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Audio is saved safely on this device and will fill in automatically. Playback is available now."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "音声はこの端末に安全に保存されており、完了後に自動で文字が反映されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "오디오가 기기에 안전하게 저장되어 있으며 완료되면 자동으로 텍스트가 채워집니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原音已安全保存在本机，完成后自动补全文字，现在也可回听原音"
-          }
-        }
-      }
-    },
     "正在整理文字": {
       "localizations": {
         "en": {
@@ -77039,282 +76836,226 @@
         }
       }
     },
-    "刚说完 · 同步中": {
+    "同步中": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Just spoken · Syncing"
+            "value": "Syncing"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "たった今 · 同期中"
+            "value": "同期中"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "방금 말함 · 동기화 중"
+            "value": "동기화 중"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "刚说完 · 同步中"
+            "value": "同步中"
           }
         }
       }
     },
-    "等待手表同步原音": {
+    "整理中": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Waiting for audio from Apple Watch"
+            "value": "Transcribing"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Watch からの音声同期待ち"
+            "value": "文字起こし中"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Apple Watch 원본 오디오 동기화 대기 중"
+            "value": "정리 중"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "等待手表同步原音"
+            "value": "整理中"
           }
         }
       }
     },
-    "待同步与转录 · 等 Mac 连接": {
+    "待手表同步": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sync & transcription pending · Waiting for Mac"
+            "value": "Waiting for Watch sync"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "同期・文字起こし待ち · Mac 接続待ち"
+            "value": "Watch 同期待ち"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "동기화 및 전사 대기 · Mac 연결 대기 중"
+            "value": "Watch 동기화 대기"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "待同步与转录 · 等 Mac 连接"
+            "value": "待手表同步"
           }
         }
       }
     },
-    "等待同步与转录 · 处理较慢": {
+    "待同步与转录": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Waiting to sync & transcribe · Taking longer"
+            "value": "Pending sync & transcript"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "同期・文字起こし待ち · 処理に時間がかかっています"
+            "value": "同期・文字起こし待ち"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "동기화 및 전사 대기 · 처리가 지연되고 있습니다"
+            "value": "동기화 및 전사 대기"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "等待同步与转录 · 处理较慢"
+            "value": "待同步与转录"
           }
         }
       }
     },
-    "%@手表原音待同步": {
+    "Mac 未连接 · 待同步与转录": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@Watch audio waiting to sync"
+            "value": "Mac disconnected · Pending sync & transcript"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@Watch の音声が同期待ち"
+            "value": "Mac 未接続 · 同期・文字起こし待ち"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@Watch 원본 오디오 동기화 대기 중"
+            "value": "Mac 연결 끊김 · 동기화 및 전사 대기"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@手表原音待同步"
+            "value": "Mac 未连接 · 待同步与转录"
           }
         }
       }
     },
-    "靠近手表后会自动传到手机并继续转录": {
+    "Mac 未连接 · 待转录": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Audio transfers automatically when your Watch is nearby, then transcribes."
+            "value": "Mac disconnected · Pending transcript"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Watch が近くにあると自動で iPhone に転送され、文字起こしが続行されます。"
+            "value": "Mac 未接続 · 文字起こし待ち"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Watch가 가까이 있으면 iPhone으로 자동 전송된 뒤 전사가 이어집니다."
+            "value": "Mac 연결 끊김 · 전사 대기"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "靠近手表后会自动传到手机并继续转录"
+            "value": "Mac 未连接 · 待转录"
           }
         }
       }
     },
-    "Mac 暂未连接 · %@原音待同步与转录": {
+    "转录较慢": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac disconnected · %@audio waiting to sync & transcribe"
+            "value": "Transcribing slowly"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac 未接続 · %@音声が同期・文字起こし待ち"
+            "value": "文字起こし遅延中"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac 연결 끊김 · %@오디오 동기화 및 전사 대기 중"
+            "value": "전사 지연 중"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac 暂未连接 · %@原音待同步与转录"
+            "value": "转录较慢"
           }
         }
       }
     },
-    "已同步到手机的片段可先回听，恢复连接后自动按有声优先转录": {
+    "原音已收到，将由 Mac 自动转录。": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Clips already on iPhone are playable now; speech transcribes first once Mac reconnects."
+            "value": "Audio received. Mac will transcribe it automatically."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "iPhone に同期済みの区間は今すぐ再生できます。再接続後、発話優先で自動文字起こしされます。"
+            "value": "音声を受信しました。Mac で自動的に文字起こしされます。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "iPhone에 동기화된 구간은 지금 바로 들을 수 있으며, 다시 연결되면 발화 우선으로 자동 전사됩니다."
+            "value": "오디오를 받았습니다. Mac에서 자동으로 전사됩니다."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已同步到手机的片段可先回听，恢复连接后自动按有声优先转录"
-          }
-        }
-      }
-    },
-    "%@原音待同步与转录": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@audio waiting to sync & transcribe"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@音声が同期・文字起こし待ち"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@오디오 동기화 및 전사 대기 중"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@原音待同步与转录"
-          }
-        }
-      }
-    },
-    "已同步到手机的片段可先回听，完成后自动补全文字": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clips already on iPhone are playable now; text fills in automatically when ready."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone に同期済みの区間は今すぐ再生できます。完了次第テキストが自動補完されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "iPhone에 동기화된 구간은 지금 바로 들을 수 있으며, 완료되면 텍스트가 자동으로 채워집니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已同步到手机的片段可先回听，完成后自动补全文字"
+            "value": "原音已收到，将由 Mac 自动转录。"
           }
         }
       }

@@ -55,6 +55,7 @@ struct LibraryView: View {
     @State private var pendingClockTick = 0
     @AppStorage(TranscriptReadingBoundary.defaultsKey) private var earlyHour = TranscriptReadingBoundary.defaultHour
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var timeline: TimelineModel { model.timeline }
     private var dateRange: TimelineDateRange {
@@ -279,27 +280,31 @@ struct LibraryView: View {
     }
 
     private func timelineAlertBanner(_ banner: TimelineDayAlertBanner) -> some View {
-        HStack(alignment: .top, spacing: 9) {
+        HStack(alignment: .center, spacing: 8) {
             Image(systemName: banner.isDisconnected ? "wifi.slash" : "exclamationmark.circle")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(TimelineAccentColors.orange)
-                .padding(.top, 2)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(banner.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(MoMoPalette.ink)
-                Text(banner.subtitle)
-                    .font(.system(size: 12, weight: .regular))
+            Text(banner.title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(MoMoPalette.ink)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                .minimumScaleFactor(0.85)
+            Spacer(minLength: 8)
+            if let duration = banner.durationLabel, !duration.isEmpty {
+                Text(duration)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .monospacedDigit()
                     .foregroundStyle(MoMoPalette.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(TimelineAccentColors.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 13))
+        .padding(.vertical, 8)
+        .background(TimelineAccentColors.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
-            RoundedRectangle(cornerRadius: 13)
+            RoundedRectangle(cornerRadius: 12)
                 .stroke(TimelineAccentColors.orange.opacity(0.26), lineWidth: 0.75)
         )
         .accessibilityElement(children: .combine)
