@@ -633,6 +633,7 @@ extension ArchiveStore {
                         builder.unavailable = builder.unavailable || !available
                         if isMissingUnexpected[cIdx] { builder.failed = true }
                         if configurationFingerprint == nil {
+                            // Mac-first mode only; on-device Whisper (configurationFingerprint != nil) does not use chunk-level silent-pending suppression.
                             let jState = cRow.string(5)
                             builder.failed = builder.failed || jState == "failed"
                             let chunkPending = available && jState != "complete" && jState != "failed"
@@ -772,18 +773,20 @@ extension ArchiveStore {
                         && pGroup.start <= cg.end.addingTimeInterval(TimelineWindow.inactivityGap)
                         && pGroup.end.timeIntervalSince(cg.end) <= TimelineWindow.inactivityGap
                 }
-                let nextContentIdx = contentGroups.firstIndex { cg in
-                    cg.offset == pGroup.offset
-                        && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
-                        && cg.start >= pGroup.end.addingTimeInterval(-1)
-                        && cg.start.timeIntervalSince(pGroup.end) <= TimelineWindow.inactivityGap
-                }
                 if let prevIdx = prevContentIdx {
-                    if let nextIdx = nextContentIdx, nextIdx != prevIdx {
-                        // Never bridge two distinct content groups or blur a Mac event split.
+                    let nextContentIdx = contentGroups.indices.first { idx in
+                        guard idx > prevIdx else { return false }
+                        let cg = contentGroups[idx]
+                        return cg.offset == pGroup.offset
+                            && TranscriptReadingBoundary.isEarly(cg.start, offset: cg.offset, hour: earlyHour) == pEarly
+                            && cg.start.timeIntervalSince(pGroup.end) <= TimelineWindow.inactivityGap
+                    }
+                    if let nextIdx = nextContentIdx {
+                        // Never bridge two distinct content groups, overlap a later group, or blur a Mac event split.
                         let interContentGap = contentGroups[nextIdx].start.timeIntervalSince(contentGroups[prevIdx].end)
                         let hasMacSplit = contentGroups[prevIdx].hasMacSplitConflict(with: contentGroups[nextIdx])
-                        if !hasMacSplit && interContentGap <= TimelineWindow.inactivityGap {
+                        let overlapsNext = pGroup.end > contentGroups[nextIdx].start
+                        if !hasMacSplit && !overlapsNext && interContentGap <= TimelineWindow.inactivityGap {
                             contentGroups[prevIdx].merge(pGroup)
                         } else {
                             standalonePending.append(pGroup)

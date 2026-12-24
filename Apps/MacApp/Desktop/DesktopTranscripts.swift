@@ -145,14 +145,9 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
                 let rText = sText == eText ? sText : "\(sText)–\(eText)"
                 startLabel = sText
                 let spanSec = max(0, (endTimestamp ?? ts) - ts)
-                endLabel = (spanSec >= 5 * 60 && eText != sText) ? eText : nil
+                endLabel = TimelineSpineFormatting.spanEndClock(startClock: sText, endClock: eText, elapsed: spanSec)
                 rangeLabel = rText
-                if spanSec >= 60 {
-                    let mins = Int((spanSec / 60.0).rounded())
-                    durationLabel = mins < 60 ? "\(mins)m" : (mins % 60 == 0 ? "\(mins / 60)h" : String(format: "%dh%02dm", mins / 60, mins % 60))
-                } else {
-                    durationLabel = ""
-                }
+                durationLabel = spanSec >= 60 ? TimelineSpineFormatting.compactDuration(spanSec) : ""
                 let dayPrefix = logicalStart.formatted(.dateTime.locale(locale).month().day())
                 datedLabel = "\(dayPrefix) \(sText)"
             } else {
@@ -1336,7 +1331,7 @@ final class MacTranscriptRowCellView: NSTableCellView {
             chevronView.isHidden = false
             let hasSpanEnd = (endTimeLabel?.isEmpty == false) && endTimeLabel != timeLabel
             timeBadgeLabel.stringValue = timeLabel
-            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: hasSpanEnd ? 12.5 : 12.5, weight: hasSpanEnd ? .medium : .regular)
+            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: hasSpanEnd ? .medium : .regular)
             microTickView.isHidden = !hasSpanEnd
             endTimeBadgeLabel.stringValue = hasSpanEnd ? (endTimeLabel ?? "") : ""
             endTimeBadgeLabel.isHidden = !hasSpanEnd
@@ -1408,7 +1403,7 @@ final class MacTranscriptRowCellView: NSTableCellView {
             durationLabel.textColor = muted.withAlphaComponent(0.75)
             chevronView.contentTintColor = muted.withAlphaComponent(0.75)
 
-        case let .window(_, _, endTimeLabel, headline, _, isSelected, _):
+        case let .window(_, _, _, headline, _, isSelected, _):
             selectionBarView.isHidden = !isSelected
             selectionBarView.layer?.backgroundColor = ink.withAlphaComponent(dark ? 0.90 : 0.85).cgColor
             let bgColor: NSColor = if isSelected {
@@ -1421,7 +1416,7 @@ final class MacTranscriptRowCellView: NSTableCellView {
             cardLayerView.layer?.backgroundColor = bgColor.cgColor
             cardLayerView.layer?.borderWidth = isSelected ? 0.65 : 0
             cardLayerView.layer?.borderColor = ink.withAlphaComponent(dark ? 0.18 : 0.13).cgColor
-            let hasSpanEnd = (endTimeLabel?.isEmpty == false)
+            let hasSpanEnd = !endTimeBadgeLabel.isHidden
             timeBadgeLabel.textColor = isSelected
                 ? ink
                 : (isHoveredState ? ink.withAlphaComponent(0.85) : (hasSpanEnd ? ink.withAlphaComponent(0.72) : muted))
@@ -1570,36 +1565,37 @@ final class MacTranscriptRowCellView: NSTableCellView {
             }
 
             let showV2Span = !isWideSearchLabel && !endTimeBadgeLabel.isHidden
+            let spineTopAnchorY: CGFloat
+            let spineBottomAnchorY: CGFloat
             if showV2Span {
                 endTimeBadgeLabel.sizeToFit()
                 let endH = ceil(endTimeBadgeLabel.frame.height)
                 let tickH: CGFloat = 6
                 let tickGap: CGFloat = 2.5
-                let stackH = timeH + tickGap + tickH + tickGap + endH
                 let topClockY = min(h - timeH - 6, max(endH + tickH + tickGap * 2 + 6, anchorY))
                 let tickY = topClockY - tickGap - tickH
                 let endClockY = tickY - tickGap - endH
-                _ = stackH
                 timeBadgeLabel.frame = NSRect(x: railX, y: topClockY, width: timeW, height: timeH)
                 microTickView.isHidden = false
                 microTickView.frame = NSRect(x: spineX, y: tickY, width: 1, height: tickH)
                 endTimeBadgeLabel.frame = NSRect(x: railX, y: endClockY, width: timeW, height: endH)
-                spineTopView.isHidden = !continuesFromPrevious
-                spineBottomView.isHidden = !connectsToNext
-                spineTopView.frame = NSRect(x: spineX, y: topClockY + timeH + 4, width: 1, height: max(0, h - (topClockY + timeH + 4)))
-                spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, endClockY - 4))
+                spineTopAnchorY = topClockY
+                spineBottomAnchorY = endClockY
             } else {
                 microTickView.isHidden = true
                 timeBadgeLabel.frame = NSRect(x: railX, y: anchorY, width: timeW, height: timeH)
-                if isWideSearchLabel {
-                    spineTopView.isHidden = true
-                    spineBottomView.isHidden = true
-                } else {
-                    spineTopView.isHidden = !continuesFromPrevious
-                    spineBottomView.isHidden = !connectsToNext
-                    spineTopView.frame = NSRect(x: spineX, y: anchorY + timeH + 4, width: 1, height: max(0, h - (anchorY + timeH + 4)))
-                    spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, anchorY - 4))
-                }
+                spineTopAnchorY = anchorY
+                spineBottomAnchorY = anchorY
+            }
+
+            if isWideSearchLabel {
+                spineTopView.isHidden = true
+                spineBottomView.isHidden = true
+            } else {
+                spineTopView.isHidden = !continuesFromPrevious
+                spineBottomView.isHidden = !connectsToNext
+                spineTopView.frame = NSRect(x: spineX, y: spineTopAnchorY + timeH + 4, width: 1, height: max(0, h - (spineTopAnchorY + timeH + 4)))
+                spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, spineBottomAnchorY - 4))
             }
 
             let compactRow = h <= 58

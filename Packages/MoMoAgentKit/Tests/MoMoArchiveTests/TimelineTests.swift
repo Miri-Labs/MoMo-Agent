@@ -846,6 +846,87 @@ struct TimelineTests {
         #expect(speechWin.isLikelySilentPending == nil)
     }
 
+    @Test func mixedSilentAndSpeechPendingStaysVisibleAndOverlappingPendingDoesNotCrossMacSplit() async throws {
+        let fixture = try Fixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let rate: Double = 16_000
+        let audio60 = makeWAV(frames: 60 * 16_000)
+
+        // 1. Two adjacent pending chunks (1m apart): one silent, one non-silent -> merged pending window must NOT be marked likelySilent.
+        let mixedStart = anchor.addingTimeInterval(40 * 60)
+        let silentPart = try ChunkManifest(
+            sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 60 * 16_000),
+            timebaseHz: rate, wallClockAnchor: mixedStart, timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 60 * 16_000,
+            byteCount: Int64(audio60.count), audioSHA256: ContentHash.sha256(audio60), sourceKind: .fixture,
+            audioActivity: ChunkAudioActivity(peakFrameDbfs: -80, activeMs: 0, likelySilent: true)
+        )
+        let speechPart = try ChunkManifest(
+            sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 60 * 16_000),
+            timebaseHz: rate, wallClockAnchor: mixedStart.addingTimeInterval(70), timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 60 * 16_000,
+            byteCount: Int64(audio60.count), audioSHA256: ContentHash.sha256(audio60), sourceKind: .fixture,
+            audioActivity: ChunkAudioActivity(peakFrameDbfs: -20, activeMs: 5_000, likelySilent: false)
+        )
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: silentPart), to: store, audio: audio60))
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: speechPart), to: store, audio: audio60))
+
+        // 2. Two transcribed Mac-split events separated by 30s, plus an out-of-epoch pending chunk that starts near event 1's end
+        //    and extends past event 2's start (+100s -> +200s while event 2 starts at +130s).
+        let splitSession = UUID()
+        let audio300 = makeWAV(frames: 300 * 16_000)
+        let mainManifest = try ChunkManifest(
+            sessionID: splitSession, epochID: UUID(), sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 300 * 16_000),
+            timebaseHz: rate, wallClockAnchor: anchor, timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 300 * 16_000,
+            byteCount: Int64(audio300.count), audioSHA256: ContentHash.sha256(audio300), sourceKind: .fixture
+        )
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: mainManifest), to: store, audio: audio300))
+        _ = try await store.markMacAudioChunksStatus([mainManifest.chunkID: "done"])
+
+        let s1 = UUID()
+        let s2 = UUID()
+        try await store.cacheMacRemoteTranscript(
+            sessionID: splitSession,
+            spans: [
+                MacRemoteTranscriptSpanInput(id: s1, text: "第一场会议总结。", recordedAt: anchor.addingTimeInterval(10), endAt: anchor.addingTimeInterval(90), timezoneOffset: 28_800),
+                MacRemoteTranscriptSpanInput(id: s2, text: "第二场咖啡馆闲聊。", recordedAt: anchor.addingTimeInterval(130), endAt: anchor.addingTimeInterval(220), timezoneOffset: 28_800),
+            ],
+            macGeneration: 1,
+            macVersion: 1
+        )
+        try await store.replaceMacEventWindows(
+            sessionID: splitSession,
+            earlyHour: 8,
+            windows: [
+                MacEventWindowInput(startAt: anchor.addingTimeInterval(10), endAt: anchor.addingTimeInterval(90), firstSpanID: s1, lastSpanID: s1, timezoneOffset: 28_800, scene: "office"),
+                MacEventWindowInput(startAt: anchor.addingTimeInterval(130), endAt: anchor.addingTimeInterval(220), firstSpanID: s2, lastSpanID: s2, timezoneOffset: 28_800, scene: "cafe"),
+            ]
+        )
+
+        let audio100 = makeWAV(frames: 100 * 16_000)
+        let overlappingPending = try ChunkManifest(
+            sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,
+            sourceBuild: "timeline-test", sequence: 0, frames: FrameRange(start: 0, count: 100 * 16_000),
+            timebaseHz: rate, wallClockAnchor: anchor.addingTimeInterval(100), timezoneOffset: 28_800,
+            codec: .pcmInt16, sampleRate: 16_000, channels: 1, decodedFrameCount: 100 * 16_000,
+            byteCount: Int64(audio100.count), audioSHA256: ContentHash.sha256(audio100), sourceKind: .fixture
+        )
+        _ = try await store.commitReceivedChunk(fixture.deliver(ManifestEnvelope(manifest: overlappingPending), to: store, audio: audio100))
+
+        let day = TimelineDay(anchor.addingTimeInterval(28_800), calendar: TimelineDay.calendar)
+        let windows = try await store.timelineDay(day, earlyHour: 8)
+        let mixedWin = try #require(windows.first { $0.id.start == mixedStart })
+        #expect(mixedWin.isLikelySilentPending == nil, "Mixed silent+speech pending window must never be tagged likelySilent.")
+
+        let officeWin = try #require(windows.first { $0.paragraphs.map(\.id) == [s1] })
+        let cafeWin = try #require(windows.first { $0.paragraphs.map(\.id) == [s2] })
+        #expect(officeWin.end <= cafeWin.id.start, "Overlapping pending chunk must not extend event 1 across a Mac event split into event 2.")
+    }
+
     @discardableResult
     private func add(_ fixture: Fixture, store: ArchiveStore, at date: Date, text: String, finish: Bool = true) async throws -> ChunkManifest {
         let manifest = try ChunkManifest(sessionID: UUID(), epochID: UUID(), sourceDeviceID: fixture.deviceID,

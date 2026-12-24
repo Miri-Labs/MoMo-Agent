@@ -117,32 +117,11 @@ enum TimelineDate {
     }
 
     static func compactDuration(_ seconds: TimeInterval) -> String {
-        guard seconds > 0 else { return "" }
-        if seconds < 60 { return "\(max(1, Int(seconds.rounded())))s" }
-        let totalMinutes = Int((seconds / 60).rounded())
-        return compactMinutes(totalMinutes)
+        TimelineSpineFormatting.compactDuration(seconds)
     }
 
     static func compactMinutes(_ minutes: Int) -> String {
-        guard minutes > 0 else { return "" }
-        if minutes < 60 { return "\(minutes)m" }
-        let hours = minutes / 60
-        let mins = minutes % 60
-        return mins == 0 ? "\(hours)h" : String(format: "%dh%02dm", hours, mins)
-    }
-
-    static func liveDuration(_ seconds: TimeInterval) -> String {
-        let totalSeconds = max(1, Int(seconds.rounded(.up)))
-        if totalSeconds < 60 {
-            return String(localized: "\(totalSeconds) 秒")
-        }
-        let hours = totalSeconds / 3_600
-        let minutes = (totalSeconds % 3_600) / 60
-        let secs = totalSeconds % 60
-        if hours > 0 {
-            return String(localized: "\(hours) 小时 \(minutes) 分 \(String(format: "%02d", secs)) 秒")
-        }
-        return String(localized: "\(minutes) 分 \(String(format: "%02d", secs)) 秒")
+        TimelineSpineFormatting.compactMinutes(minutes)
     }
 }
 
@@ -152,11 +131,20 @@ struct TimelineDayAlertBanner: Equatable {
     let isDisconnected: Bool
 }
 
+struct TimelineDayProjection {
+    let anchorEnd: Date?
+    let visibleWindows: [TimelineWindow]
+    let earlyWindows: [TimelineWindow]
+    let daytimeWindows: [TimelineWindow]
+    let alertBanner: TimelineDayAlertBanner?
+    let nextPendingDeadline: Date?
+}
+
 enum TimelineSpineEntry: Identifiable {
     case window(TimelineWindow)
     case alertPendingGroup(
         id: String,
-        primaryWindow: TimelineWindow,
+        windows: [TimelineWindow],
         timeLabel: String,
         endTimeLabel: String?,
         statusLabel: String,
@@ -233,7 +221,7 @@ enum TimelinePresentation {
     }
 
     /// Minimum elapsed span required before showing a V2 vertical micro-tick end clock on the left rail.
-    static let spanDisplayThreshold: TimeInterval = 5 * 60
+    static let spanDisplayThreshold: TimeInterval = TimelineSpineFormatting.spanDisplayThreshold
     /// Freshly spoken pure-pending tail segments within this age render in L1 calm breathing state.
     static let liveTailThreshold: TimeInterval = 2 * 60
     /// Online pending tail segments stalled beyond this age escalate from L1 to L2 warm-orange alert.
@@ -255,10 +243,11 @@ enum TimelinePresentation {
 
     /// Formats a V2 end-clock string when `end - start >= 5m` and start/end fall on different wall minutes.
     static func spanEndClock(start: Date, end: Date, offset: Int) -> String? {
-        guard end.timeIntervalSince(start) >= spanDisplayThreshold else { return nil }
-        let startClock = TimelineDate.time(start, offset: offset)
-        let endClock = TimelineDate.time(end, offset: offset)
-        return endClock != startClock ? endClock : nil
+        TimelineSpineFormatting.spanEndClock(
+            startClock: TimelineDate.time(start, offset: offset),
+            endClock: TimelineDate.time(end, offset: offset),
+            elapsed: end.timeIntervalSince(start)
+        )
     }
 
     /// V2 vertical micro-tick end clock for a transcript window: uses the latest readable utterance's
@@ -275,10 +264,13 @@ enum TimelinePresentation {
         }.max()
     }
 
-    static func isPurePending(_ window: TimelineWindow) -> Bool {
+    static func isUnreadablePending(_ window: TimelineWindow) -> Bool {
         (window.state == .waitingForSync || window.state == .waitingForTranscription)
-            && window.marks.isEmpty
             && !window.paragraphs.contains(where: \.hasReadableText)
+    }
+
+    static func isPurePending(_ window: TimelineWindow) -> Bool {
+        isUnreadablePending(window) && window.marks.isEmpty
     }
 
     /// Pure pending backfill windows ending at or before the latest transcribed end time belong to
@@ -297,10 +289,10 @@ enum TimelinePresentation {
 
     private static func classifyWindows(
         _ windows: [TimelineWindow],
+        anchorEnd: Date?,
         isMacDisconnected: Bool,
         now: Date
     ) -> (primary: [TimelineWindow], alertPending: [TimelineWindow]) {
-        let anchorEnd = latestTranscribedEnd(in: windows)
         var primary: [TimelineWindow] = []
         var alertPending: [TimelineWindow] = []
         primary.reserveCapacity(windows.count)
@@ -331,18 +323,53 @@ enum TimelinePresentation {
         return recorded > 0 ? recorded : span
     }
 
-    /// Top L2 warm-orange banner shown ONLY when Mac is truly disconnected or non-historical speech
-    /// has been stalled >5m. Zero banners during normal live tail or silent historical backfill.
-    static func alertBanner(
-        windows: [TimelineWindow],
-        isMacDisconnected: Bool,
-        now: Date = Date()
+    static func alertStatusLabel(for alertPending: [TimelineWindow], isMacDisconnected: Bool) -> String {
+        let hasWaitingForSync = alertPending.contains { $0.state == .waitingForSync }
+        let allWaitingForSync = !alertPending.isEmpty && alertPending.allSatisfy { $0.state == .waitingForSync }
+        if allWaitingForSync {
+            return String(localized: "等待手表同步原音")
+        }
+        if hasWaitingForSync {
+            return isMacDisconnected
+                ? String(localized: "待同步与转录 · 等 Mac 连接")
+                : String(localized: "等待同步与转录 · 处理较慢")
+        }
+        return isMacDisconnected
+            ? String(localized: "已暂存手机 · 等 Mac 连接后转录")
+            : String(localized: "等待转录 · 处理较慢")
+    }
+
+    private static func makeAlertBanner(
+        for alertPending: [TimelineWindow],
+        isMacDisconnected: Bool
     ) -> TimelineDayAlertBanner? {
-        let (_, alertPending) = classifyWindows(windows, isMacDisconnected: isMacDisconnected, now: now)
         guard !alertPending.isEmpty else { return nil }
         let totalDuration = alertPending.reduce(0.0) { $0 + effectiveDuration(for: $1) }
         let compact = TimelineDate.compactDuration(totalDuration)
         let durationPrefix = compact.isEmpty ? "" : "\(compact) "
+        let hasWaitingForSync = alertPending.contains { $0.state == .waitingForSync }
+        let allWaitingForSync = alertPending.allSatisfy { $0.state == .waitingForSync }
+        if allWaitingForSync {
+            return TimelineDayAlertBanner(
+                title: String(localized: "\(durationPrefix)手表原音待同步"),
+                subtitle: String(localized: "靠近手表后会自动传到手机并继续转录"),
+                isDisconnected: false
+            )
+        }
+        if hasWaitingForSync {
+            if isMacDisconnected {
+                return TimelineDayAlertBanner(
+                    title: String(localized: "Mac 暂未连接 · \(durationPrefix)原音待同步与转录"),
+                    subtitle: String(localized: "已同步到手机的片段可先回听，恢复连接后自动按有声优先转录"),
+                    isDisconnected: true
+                )
+            }
+            return TimelineDayAlertBanner(
+                title: String(localized: "\(durationPrefix)原音待同步与转录"),
+                subtitle: String(localized: "已同步到手机的片段可先回听，完成后自动补全文字"),
+                isDisconnected: false
+            )
+        }
         if isMacDisconnected {
             return TimelineDayAlertBanner(
                 title: String(localized: "Mac 暂未连接 · \(durationPrefix)原音已安全暂存手机"),
@@ -357,6 +384,64 @@ enum TimelinePresentation {
         )
     }
 
+    /// Computes a single day's non-silent projection BEFORE early/daytime splitting so early folds,
+    /// empty-day states, top L2 banners, and timeline spine rows stay 100% consistent.
+    static func projectDay(
+        windows: [TimelineWindow],
+        earlyHour: Int,
+        isMacDisconnected: Bool,
+        now: Date = Date()
+    ) -> TimelineDayProjection {
+        let anchorEnd = latestTranscribedEnd(in: windows)
+        let visible = windows.filter { !isSilentPending($0, latestTranscribedEnd: anchorEnd) }
+        let early = visible.filter {
+            TranscriptReadingBoundary.isEarly($0.id.start, offset: $0.id.timezoneOffset, hour: earlyHour)
+        }
+        let daytime = visible.filter {
+            !TranscriptReadingBoundary.isEarly($0.id.start, offset: $0.id.timezoneOffset, hour: earlyHour)
+        }
+        let (_, alertPending) = classifyWindows(
+            visible,
+            anchorEnd: anchorEnd,
+            isMacDisconnected: isMacDisconnected,
+            now: now
+        )
+        var nextDeadline: Date?
+        if !isMacDisconnected {
+            for window in visible where isUnreadablePending(window) {
+                for threshold in [liveTailThreshold, pendingStallThreshold] {
+                    let candidate = window.end.addingTimeInterval(threshold)
+                    guard candidate > now else { continue }
+                    if let current = nextDeadline {
+                        if candidate < current { nextDeadline = candidate }
+                    } else {
+                        nextDeadline = candidate
+                    }
+                }
+            }
+        }
+        return TimelineDayProjection(
+            anchorEnd: anchorEnd,
+            visibleWindows: visible,
+            earlyWindows: early,
+            daytimeWindows: daytime,
+            alertBanner: makeAlertBanner(for: alertPending, isMacDisconnected: isMacDisconnected),
+            nextPendingDeadline: nextDeadline
+        )
+    }
+
+    /// Top L2 warm-orange banner shown ONLY when Mac is truly disconnected or non-historical speech
+    /// has been stalled >5m. Zero banners during normal live tail or silent historical backfill.
+    static func alertBanner(
+        windows: [TimelineWindow],
+        isMacDisconnected: Bool,
+        now: Date = Date()
+    ) -> TimelineDayAlertBanner? {
+        let anchorEnd = latestTranscribedEnd(in: windows)
+        let (_, alertPending) = classifyWindows(windows, anchorEnd: anchorEnd, isMacDisconnected: isMacDisconnected, now: now)
+        return makeAlertBanner(for: alertPending, isMacDisconnected: isMacDisconnected)
+    }
+
     /// Merges chronological transcript windows with timed workouts and the day's solar anchors
     /// (sunrise & sunset positioned at their real wall-clock timestamps once `timestamp <= now`).
     /// Falls back to an all-day exercise row at the bottom only when the day has Exercise ring
@@ -366,19 +451,21 @@ enum TimelinePresentation {
         dayContext: TimelineDayContext?,
         isMacDisconnected: Bool = false,
         hasAnyWindows: Bool? = nil,
+        anchorEnd: Date? = nil,
         now: Date = Date(),
         fallbackTimeZone: TimeZone = .current
     ) -> [TimelineSpineEntry] {
-        let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
-        let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
-        let hasTimelineContent = (hasAnyWindows ?? !windows.isEmpty) || hasExercise || dayContext?.weather != nil
-        let sunEvents = hasTimelineContent ? (dayContext?.sun?.occurredEvents(by: now) ?? []) : []
-
+        let resolvedAnchorEnd = anchorEnd ?? latestTranscribedEnd(in: windows)
         let (primaryWindows, alertPending) = classifyWindows(
             windows,
+            anchorEnd: resolvedAnchorEnd,
             isMacDisconnected: isMacDisconnected,
             now: now
         )
+        let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
+        let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
+        let hasTimelineContent = (hasAnyWindows ?? (!primaryWindows.isEmpty || !alertPending.isEmpty)) || hasExercise || dayContext?.weather != nil
+        let sunEvents = hasTimelineContent ? (dayContext?.sun?.occurredEvents(by: now) ?? []) : []
 
         var timed: [(timestamp: TimeInterval, priority: Int, order: Int, entry: TimelineSpineEntry)] = []
         timed.reserveCapacity(primaryWindows.count + workouts.count + sunEvents.count + (alertPending.isEmpty ? 0 : 1))
@@ -425,9 +512,10 @@ enum TimelinePresentation {
             ))
         }
 
-        if let earliestAlert = alertPending.min(by: { $0.id.start < $1.id.start }),
-           let latestAlert = alertPending.max(by: { $0.end < $1.end }) {
-            let totalDuration = alertPending.reduce(0.0) { $0 + effectiveDuration(for: $1) }
+        let sortedAlerts = alertPending.sorted { $0.id.start < $1.id.start }
+        if let earliestAlert = sortedAlerts.first,
+           let latestAlert = sortedAlerts.max(by: { $0.end < $1.end }) {
+            let totalDuration = sortedAlerts.reduce(0.0) { $0 + effectiveDuration(for: $1) }
             let compact = TimelineDate.compactDuration(totalDuration)
             let timeLabel = TimelineDate.time(earliestAlert.id.start, offset: earliestAlert.id.timezoneOffset)
             let endTimeLabel = spanEndClock(
@@ -435,16 +523,14 @@ enum TimelinePresentation {
                 end: latestAlert.end,
                 offset: earliestAlert.id.timezoneOffset
             )
-            let label = isMacDisconnected
-                ? String(localized: "已暂存手机 · 等 Mac 连接后转录")
-                : String(localized: "等待转录 · 处理较慢")
+            let label = alertStatusLabel(for: sortedAlerts, isMacDisconnected: isMacDisconnected)
             timed.append((
                 timestamp: earliestAlert.id.start.timeIntervalSince1970,
                 priority: 2,
                 order: primaryWindows.count,
                 entry: .alertPendingGroup(
-                    id: "alert-pending:\(earliestAlert.id.key):\(alertPending.count)",
-                    primaryWindow: earliestAlert,
+                    id: "alert-pending:\(earliestAlert.id.key):\(sortedAlerts.count)",
+                    windows: sortedAlerts,
                     timeLabel: timeLabel,
                     endTimeLabel: endTimeLabel,
                     statusLabel: label,
@@ -491,8 +577,7 @@ enum TimelinePresentation {
             }
         }
         switch window.state {
-        case .waitingForTranscription: return ""
-        case .waitingForSync: return String(localized: "原音同步后会自动转录。")
+        case .waitingForTranscription, .waitingForSync: return ""
         case .failed: return String(localized: "暂未生成文字，原音仍保留。")
         case .complete:
             return window.speechDuration > 0 ? String(localized: "这段有语音，可回听原音。") : String(localized: "未识别到语音")
@@ -551,10 +636,11 @@ enum TimelinePresentation {
     }
 
     static func liveTailStatusLabel(for window: TimelineWindow, now: Date = Date()) -> String {
-        if now.timeIntervalSince(window.end) <= liveTailThreshold {
-            return String(localized: "刚说完 · 整理中")
+        let isFresh = now.timeIntervalSince(window.end) <= liveTailThreshold
+        if window.state == .waitingForSync {
+            return isFresh ? String(localized: "刚说完 · 同步中") : String(localized: "等待同步")
         }
-        return String(localized: "正在整理文字")
+        return isFresh ? String(localized: "刚说完 · 整理中") : String(localized: "正在整理文字")
     }
 
     static func explanation(_ window: TimelineWindow) -> String? {
@@ -579,30 +665,35 @@ struct TimelineRow: View {
     let connected: Bool
     var continuesFromPrevious = false
     var includeUTCOffset = false
+    var isMacDisconnected = false
     var now: Date = Date()
 
     var body: some View {
         let digest = TimelinePresentation.digest(window, summary: summary)
         let startClock = TimelineDate.time(window.id.start, offset: window.id.timezoneOffset)
         let endClock = TimelinePresentation.spanEndClock(for: window)
+        let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
+        let isUnreadablePending = TimelinePresentation.isUnreadablePending(window)
         let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
             title
-        } else if includeUTCOffset {
+        } else if includeUTCOffset && !isUnreadablePending {
             TimelineDate.range(window.id, end: window.end, includeUTCOffset: true)
         } else {
             nil
         }
         let isStatusOnly = status != nil && resolvedTitle == nil && digest.lead.isEmpty
-        let isLivePending = isStatusOnly && (window.state == .waitingForTranscription || window.state == .waitingForSync)
-        let rowStatusLabel: String? = if isLivePending {
-            TimelinePresentation.liveTailStatusLabel(for: window, now: now)
+        let isPendingStatus = isStatusOnly && isUnreadablePending
+        let isPendingAlert = isPendingStatus && (isMacDisconnected || now.timeIntervalSince(window.end) > TimelinePresentation.pendingStallThreshold)
+        let rowStatusLabel: String? = if isPendingStatus {
+            isPendingAlert
+                ? TimelinePresentation.alertStatusLabel(for: [window], isMacDisconnected: isMacDisconnected)
+                : TimelinePresentation.liveTailStatusLabel(for: window, now: now)
         } else if isStatusOnly {
             status
         } else {
             nil
         }
         let trailing = TimelinePresentation.trailingLabel(for: window, status: status, isStatusOnly: isStatusOnly)
-        let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
         let showsStatusTrailing = !isStatusOnly && status != nil && (!hasReadable || window.state == .failed)
         return TimelineTranscriptSpineRow(
             timeLabel: startClock,
@@ -610,7 +701,7 @@ struct TimelineRow: View {
             title: resolvedTitle,
             lead: digest.lead,
             statusLabel: rowStatusLabel,
-            statusTone: isLivePending ? .live : .alert,
+            statusTone: (isPendingStatus && !isPendingAlert) ? .live : .alert,
             trailingLabel: trailing,
             isStatusTrailing: showsStatusTrailing,
             speakersText: TimelinePresentation.speakerSummary(window),

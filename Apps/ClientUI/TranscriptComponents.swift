@@ -27,6 +27,30 @@ enum TimelineSpineLayout {
     static let spineLineWidth: CGFloat = 0.75
 }
 
+enum TimelineSpineFormatting {
+    /// Minimum elapsed span required before showing a V2 vertical micro-tick end clock on the left rail.
+    static let spanDisplayThreshold: TimeInterval = 5 * 60
+
+    static func spanEndClock(startClock: String, endClock: String, elapsed: TimeInterval) -> String? {
+        guard elapsed >= spanDisplayThreshold, !endClock.isEmpty, endClock != startClock else { return nil }
+        return endClock
+    }
+
+    static func compactMinutes(_ minutes: Int) -> String {
+        guard minutes > 0 else { return "" }
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        let mins = minutes % 60
+        return mins == 0 ? "\(hours)h" : String(format: "%dh%02dm", hours, mins)
+    }
+
+    static func compactDuration(_ seconds: TimeInterval) -> String {
+        guard seconds > 0 else { return "" }
+        if seconds < 60 { return "\(max(1, Int(seconds.rounded())))s" }
+        return compactMinutes(Int((seconds / 60).rounded()))
+    }
+}
+
 /// Editorial daily masthead: bold day numeral + month/weekday on the left, calm non-interactive weather on the right.
 struct TimelineEditorialMastheadView: View {
     let dayNumber: Int
@@ -166,7 +190,7 @@ struct TimelineSpineRail: View {
                             .minimumScaleFactor(0.85)
                     }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(timeLabel) 至 \(endLabel)")
+                    .accessibilityLabel(String(localized: "\(timeLabel) 至 \(endLabel)"))
                 } else {
                     Text(timeLabel)
                         .font(.system(size: 13, weight: .regular))
@@ -231,6 +255,23 @@ struct TimelineTranscriptSpineRow: View {
         return !hasTitle && lead.isEmpty && hasStatus
     }
 
+    private var hasValidEndLabel: Bool {
+        guard let endTimeLabel, !endTimeLabel.isEmpty, endTimeLabel != timeLabel else { return false }
+        return true
+    }
+
+    private func updateLivePulse() {
+        if statusTone == .live, !reduceMotion {
+            withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+                livePulse = true
+            }
+        } else {
+            withAnimation(nil) {
+                livePulse = false
+            }
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
             TimelineSpineRail(
@@ -247,7 +288,7 @@ struct TimelineTranscriptSpineRow: View {
                 standardContent
             }
         }
-        .frame(maxWidth: .infinity, minHeight: isStatusOnlyRow ? (endTimeLabel != nil ? 52 : 44) : 54, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: isStatusOnlyRow ? (hasValidEndLabel ? 52 : 44) : 54, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .contentShape(Rectangle())
     }
@@ -268,18 +309,11 @@ struct TimelineTranscriptSpineRow: View {
                 }
                 .frame(width: 20, height: 20)
                 .accessibilityHidden(true)
-                .onAppear {
-                    guard isLive, !reduceMotion else { return }
-                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-                        livePulse = true
-                    }
-                }
-                .onChange(of: statusTone) { _, tone in
-                    if tone == .live, !reduceMotion {
-                        withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-                            livePulse = true
-                        }
-                    } else {
+                .onAppear { updateLivePulse() }
+                .onChange(of: statusTone) { _, _ in updateLivePulse() }
+                .onChange(of: reduceMotion) { _, _ in updateLivePulse() }
+                .onDisappear {
+                    withAnimation(nil) {
                         livePulse = false
                     }
                 }
