@@ -135,8 +135,12 @@ final class LifeIllustrationJourneyTests: XCTestCase {
         attach(app, name: "03_iphone_detail_zoom")
         attach(app, name: "02_iphone_fullscreen_viewer")
         assertViewerInteractions(app, picture: firstStamp)
-        app.buttons["library.more"].tap()
-        app.buttons["设置"].tap()
+        let chatTab = app.tabBars.buttons["聊天"]
+        XCTAssertTrue(chatTab.waitForExistence(timeout: 5))
+        chatTab.tap()
+        let settings = app.buttons["remote.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
         let generalRow = app.buttons["settings.general"]
         if generalRow.waitForExistence(timeout: 3) {
             generalRow.tap()
@@ -330,6 +334,7 @@ final class LifeIllustrationJourneyTests: XCTestCase {
     private func assertJournalStrip(_ app: XCUIApplication) throws {
         XCTAssertFalse(app.buttons["library.watchStatus"].exists)
         XCTAssertFalse(app.buttons["library.earphoneStatus"].exists)
+        XCTAssertFalse(app.buttons["library.more"].exists)
         let datePicker = app.buttons["timeline.datePicker"]
         XCTAssertTrue(datePicker.waitForExistence(timeout: 10))
         let strip = app.descendants(matching: .any)["lifeIllustration.strip"].firstMatch
