@@ -68,6 +68,7 @@
 		29858745C039D0DDA737BEA1 /* ArchiveExportLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90382E0437EB2A4A5676884B /* ArchiveExportLifecycleTests.swift */; };
 		2B651DDF76915DDEB0C3872A /* README.md in Resources */ = {isa = PBXBuildFile; fileRef = BEAD203425C79A9F1AB78096 /* README.md */; };
 		2B653EB6162141CE1C4AA3EF /* RemoteMemoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D051E9487F264E5C1CACC813 /* RemoteMemoryView.swift */; };
+		2CD6E0665239E8EACA5364FE /* MoMoPeekGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F6C30F7969BF5907C69C530 /* MoMoPeekGeometry.swift */; };
 		2DE206C003146B999989E723 /* PhonePlayerReducedMotionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E9E8225F3F964C66826D42F /* PhonePlayerReducedMotionTests.swift */; };
 		2F0FDAF5AB4B17190FFB41B8 /* WebRTC-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = FBF62052F630ECE3983EC58E /* WebRTC-LICENSE.txt */; };
 		313E0C0F7849FF331E77A672 /* README.md in Resources */ = {isa = PBXBuildFile; fileRef = 8AC4FF337952EBAC49A2F9E3 /* README.md */; };
@@ -154,6 +155,7 @@
 		716EA654363555038B0837B9 /* PhoneRecordingJourneyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BBBE3012DC3697CACA35C40 /* PhoneRecordingJourneyTests.swift */; };
 		730FC60E01EAFF3E27CEA9E4 /* NativeChatSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = B450D6A2EFAA7B11B476F4A1 /* NativeChatSurface.swift */; };
 		7382184E1B0FCAA5BFD0A742 /* DesktopControlHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AE9B3734DB878DA0141DB9D /* DesktopControlHost.swift */; };
+		76244F14A6B1073716200FA8 /* MoMoPeekStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51D095E09DF166F218435CC7 /* MoMoPeekStageView.swift */; };
 		76977FB733F8D5189813C5A9 /* DesktopUpdateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21D9C6673E4C1AC9A207D448 /* DesktopUpdateViews.swift */; };
 		76CB49B79C6B785D6B6BF426 /* ClientControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25B080517DDE332D35230346 /* ClientControls.swift */; };
 		775716CC3EEDBD291A30F2DB /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E31DACA083B9C5985F608CF8 /* Assets.xcassets */; };
@@ -552,6 +554,7 @@
 		513D8E755734D80C5815200D /* AttachmentPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentPresentation.swift; sourceTree = "<group>"; };
 		518E51262BE3E52EA0DA9C1C /* PhoneRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRootView.swift; sourceTree = "<group>"; };
 		5197C5C89197D1D6A84856C5 /* EmbeddedAccessHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedAccessHealth.swift; sourceTree = "<group>"; };
+		51D095E09DF166F218435CC7 /* MoMoPeekStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoMoPeekStageView.swift; sourceTree = "<group>"; };
 		546B97FE38233ECA361D0FEF /* MoMoAgentUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MoMoAgentUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		55C8F00C7670E16B91C8B7C0 /* DesktopWindowChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWindowChrome.swift; sourceTree = "<group>"; };
 		5651A1AC2E453E3E1C5939F9 /* AudioPlayerTransportIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayerTransportIntegrationTests.swift; sourceTree = "<group>"; };
@@ -630,6 +633,7 @@
 		9BB43E74E5348DF5339AFA00 /* DesktopCompanionController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCompanionController.swift; sourceTree = "<group>"; };
 		9DE7184AF74701BC6CF9D64F /* NetworkSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkSettingsTests.swift; sourceTree = "<group>"; };
 		9E278D8A24AEF374FEF628A8 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		9F6C30F7969BF5907C69C530 /* MoMoPeekGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoMoPeekGeometry.swift; sourceTree = "<group>"; };
 		9F75D5463AB120F61A835C25 /* PhoneLocalizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLocalizationTests.swift; sourceTree = "<group>"; };
 		A00F1BA86A6D86E48FB8D003 /* ChatRenderSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatRenderSnapshot.swift; sourceTree = "<group>"; };
 		A079AE69F8B994090BDDFE31 /* ContinuousReplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinuousReplay.swift; sourceTree = "<group>"; };
@@ -1286,6 +1290,8 @@
 			isa = PBXGroup;
 			children = (
 				6939B27AD0C7DC123856DBFE /* CaptureView.swift */,
+				9F6C30F7969BF5907C69C530 /* MoMoPeekGeometry.swift */,
+				51D095E09DF166F218435CC7 /* MoMoPeekStageView.swift */,
 				C4DF38885A8189E67965756C /* WatchFaceView.swift */,
 			);
 			path = Capture;
@@ -1487,7 +1493,7 @@
 			path = SharedUI;
 			sourceTree = "<group>";
 		};
-		"TEMP_B2F6EFEC-BAE8-4AFC-BEFC-998F38498ACE" /* Rendering */ = {
+		"TEMP_E2C71CEC-A8D4-4C2F-AA1D-490889239997" /* Rendering */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -2169,6 +2175,8 @@
 				DE44C39F2B2A813E2354C879 /* CaptureView.swift in Sources */,
 				942C5A6FC4B5FD8B47CB9BB7 /* ControlInbox.swift in Sources */,
 				097342180C996B6EEADE5D8A /* MoMoAgentWatchApp.swift in Sources */,
+				2CD6E0665239E8EACA5364FE /* MoMoPeekGeometry.swift in Sources */,
+				76244F14A6B1073716200FA8 /* MoMoPeekStageView.swift in Sources */,
 				CF1D2105FFD6905181AE746E /* WatchApplicationDelegate.swift in Sources */,
 				26F79964C84F3DCC60CAA22D /* WatchAudioSession.swift in Sources */,
 				AAD6B05332753D37413A9E14 /* WatchComposition.swift in Sources */,

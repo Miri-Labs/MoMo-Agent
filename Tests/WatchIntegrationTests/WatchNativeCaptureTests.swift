@@ -1067,9 +1067,18 @@ final class WatchNativeCaptureTests: XCTestCase {
         let captured = meter.history
         var images: [Data] = []
         for (index, time) in [100.0, 100.05, 100.1, 100.15].enumerated() {
-            let renderer = ImageRenderer(content: CaptureDotsFrame(history: meter.displayHistory(at: time))
+            let renderer = ImageRenderer(
+                content: MoMoCompactWaveformCanvas(
+                    history: meter.displayHistory(at: time),
+                    mode: .voice,
+                    isRecording: true,
+                    now: time,
+                    animated: true
+                )
                 .environment(\.colorScheme, .dark)
-                .frame(width: 184, height: 70).background(.black))
+                .frame(width: 92, height: 18)
+                .background(.white)
+            )
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.uiImage)
             images.append(try XCTUnwrap(image.pngData()))
@@ -1084,12 +1093,12 @@ final class WatchNativeCaptureTests: XCTestCase {
     func testRenderedMeterSpansTheWidthInShortRecordingLayouts() throws {
         let meter = CaptureMeter()
         for index in 0..<40 { meter.record(rms: 0.1, at: 100 + Double(index) / 10) }
-        for size in [CGSize(width: 200, height: 60), CGSize(width: 184, height: 70), CGSize(width: 162, height: 54)] {
-            let view = CaptureDots(meter: meter, isRecording: true)
+        for size in [CGSize(width: 104, height: 18), CGSize(width: 88, height: 18), CGSize(width: 72, height: 18)] {
+            let view = MoMoCompactWaveform(meter: meter, mode: .voice, isRecording: true)
                 .environment(\.scenePhase, .inactive)
                 .environment(\.colorScheme, .dark)
                 .frame(width: size.width, height: size.height)
-                .background(.black)
+                .background(.white)
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.cgImage)
@@ -1105,17 +1114,18 @@ final class WatchNativeCaptureTests: XCTestCase {
                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
                 context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
             }
+            // Dark charcoal bars on bright chin surface have lower RGB luminance than white background.
             let visible = (0..<image.width).filter { x in
                 (0..<image.height).contains { y in
                     let offset = (y * image.width + x) * 4
-                    return Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2]) > 90
+                    return Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2]) < 650
                 }
             }
             let left = try XCTUnwrap(visible.first)
             let right = try XCTUnwrap(visible.last)
-            XCTAssertLessThan(Double(left) / 2, 8, "The dot field must reach the leading edge of its canvas.")
-            XCTAssertLessThan(Double(image.width - 1 - right) / 2, 8,
-                              "A short canvas must not squeeze the waveform into its center.")
+            XCTAssertLessThan(Double(left) / 2, 16, "The 11-bar compact waveform must span close to the leading edge.")
+            XCTAssertLessThan(Double(image.width - 1 - right) / 2, 16,
+                              "A short chin layout must not collapse the 11-bar waveform into a single center dot.")
         }
     }
 

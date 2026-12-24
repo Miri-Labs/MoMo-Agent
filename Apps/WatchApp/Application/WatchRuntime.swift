@@ -437,7 +437,8 @@ final class WatchRuntime {
             guard requiresStartTap, captureState.activity != .starting, captureState.activity != .recording else { return false }
             try await start()
         case .pause:
-            return false
+            guard captureState.intent == .recording else { return false }
+            try await pause()
         case .resume:
             guard captureState.intent != .stopped,
                   captureState.activity != .recording, captureState.activity != .starting else { return false }
@@ -959,6 +960,27 @@ final class WatchRuntime {
            (captureState.activity == .recording || captureState.activity == .starting) {
             await continuitySession.ensureActive()
         }
+    }
+
+    func pause() async throws {
+        guard let sessionID else { throw WatchRuntimeError.noActiveSession }
+        guard !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
+        let event = makeDiagnostic(.paused, trigger: .user)
+        captureState.pause()
+        captureRecovery.cancel()
+        interruptionHoldExpired = false
+        cancelInterruptionHoldTimeout()
+        requiresStartTap = true
+        deferredInterruptionResume = nil
+        inputLevel = 0
+        captureMeter.reset()
+        var firstError: (any Error)?
+        do { try await saveDiagnostic(event) } catch { firstError = error }
+        do { try await store.saveIntent(.paused, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
+        do { if !finalizing { try await finishEpoch(reason: .paused) } } catch { if firstError == nil { firstError = error } }
+        await continuitySession.stop()
+        publishWidgetStatus()
+        if let firstError { throw firstError }
     }
 
     func stop() async throws {
