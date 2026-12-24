@@ -414,6 +414,13 @@ enum TimelinePresentation {
         }
     }
 
+    static func recordedDuration(_ window: TimelineWindow) -> TimeInterval {
+        window.sources.reduce(0.0) { total, source in
+            guard source.timebaseHz > 0 else { return total }
+            return total + max(0, Double(source.frames.count) / source.timebaseHz)
+        }
+    }
+
     static func explanation(_ window: TimelineWindow) -> String? {
         switch statusKind(window) {
         case .waitingForSync: String(localized: "还有原音尚未传到手机，已收到的文字和原音可以先查看。")
@@ -438,7 +445,24 @@ struct TimelineRow: View {
         let endClock = TimelineDate.time(window.end, offset: window.id.timezoneOffset)
         let spanSeconds = window.end.timeIntervalSince(window.id.start)
         let showEndSpan = spanSeconds >= 15 * 60 && endClock != startClock
+        let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
+            title
+        } else if includeUTCOffset {
+            TimelineDate.range(window.id, end: window.end, includeUTCOffset: true)
+        } else {
+            nil
+        }
+        let isStatusOnly = status != nil && resolvedTitle == nil && digest.lead.isEmpty
         let trailing: String? = {
+            if isStatusOnly {
+                if showEndSpan {
+                    return String(localized: "至 \(endClock)")
+                }
+                let recordedSeconds = TimelinePresentation.recordedDuration(window)
+                let durationSeconds = recordedSeconds > 0 ? recordedSeconds : max(0, spanSeconds)
+                let compact = TimelineDate.compactDuration(durationSeconds)
+                return compact.isEmpty ? nil : compact
+            }
             if let status {
                 return showEndSpan ? String(localized: "\(status) · 至 \(endClock)") : status
             }
@@ -454,19 +478,13 @@ struct TimelineRow: View {
             }
             return nil
         }()
-        let resolvedTitle: String? = if let title = digest.title, !title.isEmpty {
-            title
-        } else if includeUTCOffset {
-            TimelineDate.range(window.id, end: window.end, includeUTCOffset: true)
-        } else {
-            nil
-        }
         return TimelineTranscriptSpineRow(
             timeLabel: startClock,
             title: resolvedTitle,
             lead: digest.lead,
+            statusLabel: isStatusOnly ? status : nil,
             trailingLabel: trailing,
-            isStatusTrailing: status != nil,
+            isStatusTrailing: !isStatusOnly && status != nil,
             speakersText: TimelinePresentation.speakerSummary(window),
             markCount: window.marks.count,
             connected: connected,

@@ -150,6 +150,7 @@ struct TimelineTranscriptSpineRow: View {
     let timeLabel: String
     let title: String?
     let lead: String
+    var statusLabel: String? = nil
     let trailingLabel: String?
     let isStatusTrailing: Bool
     let speakersText: String?
@@ -161,6 +162,16 @@ struct TimelineTranscriptSpineRow: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    private var hasCaption: Bool {
+        (speakersText.map { !$0.isEmpty } ?? false) || markCount > 0
+    }
+
+    private var isStatusOnlyRow: Bool {
+        let hasTitle = title.map { !$0.isEmpty } ?? false
+        let hasStatus = statusLabel.map { !$0.isEmpty } ?? false
+        return !hasTitle && lead.isEmpty && hasStatus
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: TimelineSpineLayout.railGap) {
             TimelineSpineRail(
@@ -170,73 +181,125 @@ struct TimelineTranscriptSpineRow: View {
                 canvasColor: canvasColor
             )
 
-            VStack(alignment: .leading, spacing: 5) {
-                if let title, !title.isEmpty {
-                    let hasBodyDetail = !lead.isEmpty || (speakersText != nil && !speakersText!.isEmpty) || markCount > 0
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(title)
-                            .font(.system(size: 16, weight: .semibold))
-                            .tracking(-0.15)
-                            .foregroundStyle(MoMoPalette.ink)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        trailingMetaView
-                        if !hasBodyDetail {
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
-                                .accessibilityHidden(true)
-                        }
-                    }
+            if isStatusOnlyRow, let statusLabel {
+                statusOnlyContent(statusLabel)
+            } else {
+                standardContent
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: isStatusOnlyRow ? 44 : 54, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .contentShape(Rectangle())
+    }
 
-                    if hasBodyDetail {
-                        HStack(alignment: .center, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if !lead.isEmpty {
-                                    Text(lead)
-                                        .font(.system(size: 14.5, weight: .regular))
-                                        .lineSpacing(3.5)
-                                        .foregroundStyle(MoMoPalette.ink.opacity(0.76))
-                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                captionRow
-                            }
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
-                                .accessibilityHidden(true)
-                        }
+    private func statusOnlyContent(_ statusText: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(TimelineAccentColors.orange.opacity(0.18))
+                        .frame(width: 12, height: 12)
+                    Circle()
+                        .fill(TimelineAccentColors.orange.opacity(0.9))
+                        .frame(width: 6, height: 6)
+                }
+                .frame(width: 20, height: 20)
+                .accessibilityHidden(true)
+
+                Text(statusText)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(MoMoPalette.muted)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    if let trailingLabel, !trailingLabel.isEmpty {
+                        Text(trailingLabel)
+                            .font(.system(size: 12.5, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(MoMoPalette.muted.opacity(0.75))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                     }
-                } else {
-                    HStack(alignment: .top, spacing: 10) {
+                    disclosureArrow
+                }
+            }
+
+            if hasCaption {
+                captionRow
+                    .padding(.leading, 28)
+            }
+        }
+        .padding(.top, 3)
+        .padding(.bottom, min(bottomSpacing, 18))
+    }
+
+    private var standardContent: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let title, !title.isEmpty {
+                let hasBodyDetail = !lead.isEmpty || hasCaption
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .tracking(-0.15)
+                        .foregroundStyle(MoMoPalette.ink)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    trailingMetaView
+                    if !hasBodyDetail {
+                        disclosureArrow
+                    }
+                }
+
+                if hasBodyDetail {
+                    HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 6) {
                             if !lead.isEmpty {
                                 Text(lead)
-                                    .font(.system(size: 15, weight: .regular))
+                                    .font(.system(size: 14.5, weight: .regular))
                                     .lineSpacing(3.5)
-                                    .foregroundStyle(MoMoPalette.ink.opacity(0.88))
+                                    .foregroundStyle(MoMoPalette.ink.opacity(0.76))
                                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             captionRow
                         }
-                        VStack(alignment: .trailing, spacing: 6) {
-                            trailingMetaView
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(MoMoPalette.muted.opacity(0.6))
-                                .accessibilityHidden(true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        disclosureArrow
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !lead.isEmpty {
+                            Text(lead)
+                                .font(.system(size: 15, weight: .regular))
+                                .lineSpacing(3.5)
+                                .foregroundStyle(MoMoPalette.ink.opacity(0.88))
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        captionRow
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        trailingMetaView
+                        disclosureArrow
                     }
                 }
             }
-            .padding(.top, 2)
-            .padding(.bottom, bottomSpacing)
         }
-        .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .contentShape(Rectangle())
+        .padding(.top, 2)
+        .padding(.bottom, bottomSpacing)
+    }
+
+    private var disclosureArrow: some View {
+        Image(systemName: "arrow.up.right")
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(MoMoPalette.muted.opacity(0.6))
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder
@@ -255,8 +318,7 @@ struct TimelineTranscriptSpineRow: View {
 
     @ViewBuilder
     private var captionRow: some View {
-        let hasSpeakers = speakersText.map { !$0.isEmpty } ?? false
-        if hasSpeakers || markCount > 0 {
+        if hasCaption {
             HStack(spacing: 8) {
                 if let speakersText, !speakersText.isEmpty {
                     Text(speakersText)
