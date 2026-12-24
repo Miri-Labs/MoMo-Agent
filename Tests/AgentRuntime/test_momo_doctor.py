@@ -230,6 +230,144 @@ class MoMoDoctorTests(unittest.TestCase):
             "SKIP",
         )
 
+    def test_audio_transfer_health_checks_408_rate_derp_and_summary_storms(self) -> None:
+        # 1. Healthy direct upload path -> PASS
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "access" / "phone-link.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            t0 = 1_798_000_000.0
+            lines = []
+            for i in range(10):
+                ts = t0 + i * 20.0
+                aid = f"00000000-0000-0000-0000-{i:012d}"
+                lines.append(f"{ts:.3f} {aid} received /context/v1/audio/chunks")
+                lines.append(f"{ts + 0.45:.3f} {aid} response 200")
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            nt = root / "tailscale" / "network-timing.json"
+            nt.parent.mkdir(parents=True, exist_ok=True)
+            nt.write_text(
+                json.dumps({
+                    "routes": [
+                        {"at": t0 + i, "peers": [{"online": "yes", "route": "direct", "mapped": "198.51.100.9"}]}
+                        for i in range(6)
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            res = momo_doctor.check_audio_transfer_health(root, window_minutes=30)
+            self.assertEqual(res.status, "PASS")
+            self.assertEqual(res.details["audio_upload"]["drops_408"], 0)
+            self.assertEqual(res.details["tailscale_route"]["direct_pct"], 100.0)
+            self.assertNotIn("198.51.100.9", json.dumps({"summary": res.summary, "details": res.details}))
+
+        # 2. High 408 drop rate + 100% DERP + summary backfill storm -> WARN
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "access" / "phone-link.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            t0 = 1_798_010_000.0
+            lines = []
+            for i in range(10):
+                ts = t0 + i * 15.0
+                aid = f"10000000-0000-0000-0000-{i:012d}"
+                lines.append(f"{ts:.3f} {aid} received /context/v1/audio/chunks")
+                if i < 2:
+                    lines.append(f"{ts + 8.0:.3f} {aid} upload-failure receive-body ConnectionResetError")
+                    lines.append(f"{ts + 8.01:.3f} {aid} response 408")
+                else:
+                    lines.append(f"{ts + 6.5:.3f} {aid} response 200")
+            for i in range(25):
+                ts = t0 + i * 5.0
+                aid = f"20000000-0000-0000-0000-{i:012d}"
+                lines.append(f"{ts:.3f} {aid} received /context/v1/summaries/completed")
+                lines.append(f"{ts + 0.3:.3f} {aid} response 200")
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            nt = root / "tailscale" / "network-timing.json"
+            nt.parent.mkdir(parents=True, exist_ok=True)
+            nt.write_text(
+                json.dumps({
+                    "routes": [
+                        {"at": t0 + i, "peers": [{"online": "yes", "route": "derp"}]}
+                        for i in range(6)
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            res = momo_doctor.check_audio_transfer_health(root, window_minutes=30)
+            self.assertEqual(res.status, "WARN")
+            self.assertEqual(res.details["audio_upload"]["drop_rate_pct"], 20.0)
+            self.assertEqual(res.details["tailscale_route"]["direct_pct"], 0.0)
+            self.assertIn("DERP", res.summary)
+            self.assertIn("summary backfill storm", res.summary)
+
+        # 3. Empty data dir -> SKIP
+        with tempfile.TemporaryDirectory() as tmp:
+            res = momo_doctor.check_audio_transfer_health(Path(tmp), window_minutes=30)
+            self.assertEqual(res.status, "SKIP")
+
+        # 4. Severe >=50% drop rate (including unresponded mid-body disconnect) -> FAIL
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "access" / "phone-link.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            t0 = 1_798_020_000.0
+            lines = []
+            for i in range(10):
+                ts = t0 + i * 10.0
+                aid = f"30000000-0000-0000-0000-{i:012d}"
+                lines.append(f"{ts:.3f} {aid} received /context/v1/audio/chunks")
+                if i < 4:
+                    lines.append(f"{ts + 5.0:.3f} {aid} upload-failure receive-body ConnectionResetError")
+                    lines.append(f"{ts + 5.01:.3f} {aid} response 408")
+                elif i == 4:
+                    # Aborted before response line was logged -> must still be counted as drop!
+                    lines.append(f"{ts + 5.0:.3f} {aid} upload-failure receive-body ConnectionResetError")
+                else:
+                    lines.append(f"{ts + 0.5:.3f} {aid} response 200")
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            res = momo_doctor.check_audio_transfer_health(root, window_minutes=30)
+            self.assertEqual(res.status, "FAIL")
+            self.assertEqual(res.details["audio_upload"]["drops_408"], 5)
+            self.assertEqual(res.details["audio_upload"]["drop_rate_pct"], 50.0)
+
+        # 5. Mac audio_chunks backlog + recent 24h failures + lag metrics -> WARN
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "context" / "context.sqlite"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """CREATE TABLE audio_chunks(
+                    chunk_id TEXT PRIMARY KEY,
+                    recorded_at REAL,
+                    created_at REAL,
+                    updated_at REAL,
+                    transcription_status TEXT
+                )"""
+            )
+            now = time.time()
+            for i in range(35):
+                conn.execute(
+                    "INSERT INTO audio_chunks VALUES(?,?,?,?,?)",
+                    (f"p-{i}", now - 180.0, now - 60.0, now - 60.0, "pending"),
+                )
+            for i in range(12):
+                conn.execute(
+                    "INSERT INTO audio_chunks VALUES(?,?,?,?,?)",
+                    (f"f-{i}", now - 300.0, now - 100.0, now - 50.0, "failed"),
+                )
+            conn.commit()
+            conn.close()
+            res = momo_doctor.check_audio_transfer_health(root, window_minutes=30)
+            self.assertEqual(res.status, "WARN")
+            self.assertEqual(res.details["mac_audio_queue"]["recent_24h_failed"], 12)
+            self.assertEqual(res.details["mac_audio_queue"]["recent_24h_upload_lag_p50_s"], 120.0)
+            self.assertIn("Mac audio backlog", res.summary)
+            self.assertIn("12 Mac speech chunk failures", res.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

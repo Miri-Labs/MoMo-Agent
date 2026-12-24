@@ -328,6 +328,113 @@ public struct FileBatchScanOutcome: Sendable, Equatable {
     public let deferred: Bool
 }
 
+public struct PrioritizedFileBatchScanOutcome: Sendable, Equatable {
+    public let scanned: Int
+    public let submittedAny: Bool
+    public let deferred: Bool
+    public let submissionsSinceOldest: Int
+}
+
+private struct PrioritizedDirectionCursor<Entry> {
+    var buffer: [Entry] = []
+    var index = 0
+    var boundary: Int64?
+    var noMorePages = false
+    var exhausted = false
+}
+
+/// Scans speech chunks (`priority == 0`) strictly before likely-silent chunks (`priority == 1`),
+/// interleaving 2 newest : 1 oldest within each tier so live recordings never sit behind FIFO
+/// overnight silence while older backlog holes still drain steadily.
+public func scanPrioritizedFileBatch<Entry>(
+    isolation: isolated (any Actor)? = #isolation,
+    maximumScanned: Int,
+    pageSize: Int = 16,
+    initialSubmissionsSinceOldest: Int = 0,
+    sequenceOf: (Entry) -> Int64,
+    loadPage: (_ priority: Int, _ newestFirst: Bool, _ cursor: Int64?) async throws -> [Entry]?,
+    submit: (Entry) async throws -> FileSubmissionResult?
+) async throws -> PrioritizedFileBatchScanOutcome? {
+    var scanned = 0
+    var submittedAny = false
+    var deferred = false
+    var submissionsSinceOldest = max(0, initialSubmissionsSinceOldest)
+    var seenSequences = Set<Int64>()
+
+    priorityLoop: for priority in [0, 1] {
+        var newest = PrioritizedDirectionCursor<Entry>()
+        var oldest = PrioritizedDirectionCursor<Entry>()
+
+        func takeNext(newestFirst: Bool) async throws -> (entry: Entry?, cancelled: Bool) {
+            var cursor = newestFirst ? newest : oldest
+            let oppositeBoundary = newestFirst ? oldest.boundary : newest.boundary
+            defer {
+                if newestFirst { newest = cursor } else { oldest = cursor }
+            }
+            while true {
+                while cursor.index < cursor.buffer.count {
+                    let candidate = cursor.buffer[cursor.index]
+                    cursor.index += 1
+                    if seenSequences.insert(sequenceOf(candidate)).inserted {
+                        return (candidate, false)
+                    }
+                }
+                if cursor.noMorePages {
+                    cursor.exhausted = true
+                    return (nil, false)
+                }
+                if let current = cursor.boundary, let other = oppositeBoundary,
+                   (newestFirst ? current <= other + 1 : current + 1 >= other) {
+                    cursor.exhausted = true
+                    return (nil, false)
+                }
+                guard let page = try await loadPage(priority, newestFirst, cursor.boundary) else {
+                    return (nil, true)
+                }
+                guard !page.isEmpty else {
+                    cursor.exhausted = true
+                    return (nil, false)
+                }
+                cursor.buffer = page
+                cursor.index = 0
+                cursor.boundary = sequenceOf(page[page.count - 1])
+                if page.count < pageSize {
+                    cursor.noMorePages = true
+                }
+            }
+        }
+
+        while scanned < maximumScanned && !deferred && !(newest.exhausted && oldest.exhausted) {
+            let useOldest = (submissionsSinceOldest >= 2 && !oldest.exhausted) || newest.exhausted
+            let next = try await takeNext(newestFirst: !useOldest)
+            if next.cancelled { return nil }
+            guard let entry = next.entry else { continue }
+            guard let result = try await submit(entry) else { return nil }
+            switch result {
+            case .submitted:
+                scanned += 1
+                submittedAny = true
+                submissionsSinceOldest = useOldest ? 0 : (submissionsSinceOldest + 1)
+            case .alreadySubmitted, .retryLater:
+                scanned += 1
+            case .deferred:
+                deferred = true
+                break priorityLoop
+            }
+        }
+        if scanned >= maximumScanned || deferred {
+            break priorityLoop
+        }
+    }
+
+    return PrioritizedFileBatchScanOutcome(
+        scanned: scanned,
+        submittedAny: submittedAny,
+        deferred: deferred,
+        submissionsSinceOldest: submissionsSinceOldest
+    )
+}
+
 /// Scans forward from `initialCursor` before wrapping once to `0` for due retries, preventing head-of-line starvation.
 public func scanFileBatch<Entry>(
     isolation: isolated (any Actor)? = #isolation,

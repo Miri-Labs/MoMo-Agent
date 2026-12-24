@@ -430,3 +430,117 @@ private func linkEnvelope() throws -> ManifestEnvelope {
         #expect(try state.reserve(backlog[index], now: 42) == .submitted)
     }
 }
+
+@Test func scanPrioritizedFileBatchPrefersSpeechAndInterleavesTwoNewestOneOldest() async throws {
+    struct Entry { let sequence: Int64; let priority: Int }
+    // 40 overnight silent chunks (1..40) + 6 fresh morning speech chunks (41..46).
+    let silentEntries = (1...40).map { Entry(sequence: Int64($0), priority: 1) }
+    let speechEntries = (41...46).map { Entry(sequence: Int64($0), priority: 0) }
+
+    func loader(priority: Int, newestFirst: Bool, boundary: Int64?, pageSize: Int) -> [Entry] {
+        let source = priority == 0 ? speechEntries : silentEntries
+        if newestFirst {
+            let filtered = source.filter { boundary == nil || $0.sequence < boundary! }.reversed()
+            return Array(filtered.prefix(pageSize))
+        } else {
+            let filtered = source.filter { $0.sequence > (boundary ?? 0) }
+            return Array(filtered.prefix(pageSize))
+        }
+    }
+
+    // 1. With a 4-slot transport cap, only speech chunks are submitted (in 2-newest : 1-oldest order)
+    //    and silent chunks are NEVER scanned or submitted!
+    var submittedBounded: [Int64] = []
+    var loadedPriorities: [Int] = []
+    let bounded = try #require(await scanPrioritizedFileBatch(
+        maximumScanned: 64,
+        pageSize: 4,
+        sequenceOf: \.sequence,
+        loadPage: { priority, newestFirst, boundary in
+            loadedPriorities.append(priority)
+            return loader(priority: priority, newestFirst: newestFirst, boundary: boundary, pageSize: 4)
+        },
+        submit: { entry in
+            if submittedBounded.count >= 4 { return .deferred }
+            submittedBounded.append(entry.sequence)
+            return .submitted
+        }
+    ))
+    #expect(bounded.deferred)
+    #expect(submittedBounded == [46, 45, 41, 44], "Must send 2 newest speech : 1 oldest speech first")
+    #expect(!loadedPriorities.contains(1), "Must not touch silent tier while speech fills transport slots")
+
+    // 2. With ample capacity, all 6 speech chunks drain in exact 2:1 order BEFORE any silent chunk,
+    //    and no sequence is ever submitted twice.
+    var submittedAll: [Int64] = []
+    let full = try #require(await scanPrioritizedFileBatch(
+        maximumScanned: 128,
+        pageSize: 4,
+        sequenceOf: \.sequence,
+        loadPage: { priority, newestFirst, boundary in
+            loader(priority: priority, newestFirst: newestFirst, boundary: boundary, pageSize: 4)
+        },
+        submit: { entry in
+            submittedAll.append(entry.sequence)
+            return .submitted
+        }
+    ))
+    #expect(!full.deferred)
+    #expect(submittedAll.count == 46)
+    #expect(Set(submittedAll).count == 46)
+    #expect(Array(submittedAll.prefix(6)) == [46, 45, 41, 44, 43, 42])
+    #expect(Array(submittedAll.dropFirst(6).prefix(6)) == [40, 39, 1, 38, 37, 2])
+
+    // 3. Mixed alreadySubmitted/retryLater + initialSubmissionsSinceOldest == 2 picks oldest first,
+    //    skips in-flight chunks without duplicating sequences, and does not count skipped chunks toward 2:1.
+    var mixedSubmitted: [Int64] = []
+    let skippedSet: Set<Int64> = [41, 46]
+    let mixed = try #require(await scanPrioritizedFileBatch(
+        maximumScanned: 16,
+        pageSize: 4,
+        initialSubmissionsSinceOldest: 2,
+        sequenceOf: \.sequence,
+        loadPage: { priority, newestFirst, boundary in
+            loader(priority: priority, newestFirst: newestFirst, boundary: boundary, pageSize: 4)
+        },
+        submit: { entry in
+            if entry.priority == 1 { return .deferred }
+            if skippedSet.contains(entry.sequence) { return .alreadySubmitted }
+            mixedSubmitted.append(entry.sequence)
+            return .submitted
+        }
+    ))
+    #expect(mixed.deferred)
+    #expect(mixedSubmitted == [42, 45, 44, 43], "Initial counter 2 must pull oldest available (42), then newest (45, 44), then 43")
+
+    // 4. All scanned entries alreadySubmitted/retryLater hits maximumScanned with submittedAny == false
+    //    (guarding WatchRuntime against livelocking on >= 512 awaiting-receipt chunks).
+    let noProgress = try #require(await scanPrioritizedFileBatch(
+        maximumScanned: 10,
+        pageSize: 4,
+        sequenceOf: \.sequence,
+        loadPage: { priority, newestFirst, boundary in
+            loader(priority: priority, newestFirst: newestFirst, boundary: boundary, pageSize: 4)
+        },
+        submit: { _ in .alreadySubmitted }
+    ))
+    #expect(noProgress.scanned == 10)
+    #expect(!noProgress.submittedAny)
+    #expect(!noProgress.deferred)
+
+    // 5. Grant cancellation (`loadPage` or `submit` returning nil) aborts immediately with nil.
+    let cancelledOnLoad = try await scanPrioritizedFileBatch(
+        maximumScanned: 16, pageSize: 4, sequenceOf: \.sequence,
+        loadPage: { _, _, _ -> [Entry]? in nil },
+        submit: { _ in .submitted }
+    )
+    #expect(cancelledOnLoad == nil)
+    let cancelledOnSubmit = try await scanPrioritizedFileBatch(
+        maximumScanned: 16, pageSize: 4, sequenceOf: \.sequence,
+        loadPage: { priority, newestFirst, boundary in
+            loader(priority: priority, newestFirst: newestFirst, boundary: boundary, pageSize: 4)
+        },
+        submit: { _ -> FileSubmissionResult? in nil }
+    )
+    #expect(cancelledOnSubmit == nil)
+}

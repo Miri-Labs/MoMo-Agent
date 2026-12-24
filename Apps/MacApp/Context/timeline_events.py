@@ -1078,6 +1078,17 @@ def _parse_json_object(output: str) -> dict[str, Any]:
     raise ValueError("Refinement output did not contain a valid JSON object")
 
 
+def next_running_refinement_job(store: Any) -> sqlite3.Row | None:
+    """Return the oldest active running refinement job with a durable `run_id`."""
+    return store.db.execute(
+        """SELECT b.* FROM source_event_boundaries b
+           JOIN sources s ON s.id = b.source_id AND s.deleted = 0
+           LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
+           WHERE b.state='running' AND b.run_id IS NOT NULL AND e.source_id IS NULL
+           ORDER BY b.updated_at ASC LIMIT 1"""
+    ).fetchone()
+
+
 def next_refinement_job(
     store: Any,
     now: float | None = None,
@@ -1110,13 +1121,7 @@ def next_refinement_job(
                 )
 
     # Always reconcile an already-running admission first (even while provider is blocked).
-    running = store.db.execute(
-        """SELECT b.* FROM source_event_boundaries b
-           JOIN sources s ON s.id = b.source_id AND s.deleted = 0
-           LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
-           WHERE b.state='running' AND e.source_id IS NULL
-           ORDER BY b.updated_at ASC LIMIT 1"""
-    ).fetchone()
+    running = next_running_refinement_job(store)
     if running is not None:
         return running
 

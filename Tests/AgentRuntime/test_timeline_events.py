@@ -469,6 +469,149 @@ class TimelineEventsTests(unittest.TestCase):
             service.server.server_close()
             thread.join()
 
+    def test_dispatch_summaries_collects_running_event_boundary_before_pending_summaries(self):
+        (Path(self.tmp.name) / "api-key").write_text("test-key")
+        session_id = str(uuid.uuid4())
+        spans = [
+            self._span("上午核对研发排期、接口联调与季度核心交付里程碑的详细安排。", self._ts(10, 0, 0), self._ts(10, 0, 12)),
+            self._span("紧接着切换讨论客户合同续费条款、报价方案与下周拜访计划。", self._ts(10, 2, 0), self._ts(10, 2, 12)),
+        ]
+        service = ContextService(
+            self.tmp.name,
+            {
+                "data_url": "http://127.0.0.1:0",
+                "base_url": "http://127.0.0.1:1",
+                "workspace_id": str(uuid.uuid4()),
+                "assistant_id": str(uuid.uuid4()),
+            },
+        )
+        svc_store = ContextStore(service.directory)
+        try:
+            payload = {
+                "library_id": self.lib_id,
+                "session_id": session_id,
+                "device_id": self.device_id,
+                "generation": 1,
+                "version": 1,
+                "deleted": False,
+                "recorded_at": spans[0]["recorded_at"],
+                "spans": spans,
+                "text_sha256": digest("\n".join(s["text"] for s in spans)),
+            }
+            receipt = svc_store.sync_source(payload)
+            source_id = receipt["source_id"]
+            now_ts = self._ts(11, 0, 0)
+            # Queue a pending summary job AND an already-running event boundary run at the same time.
+            svc_store.list_sources(summarize=True)
+            self.assertIsNotNone(recording_summary.next_job(svc_store, now=now_ts))
+            with svc_store.write():
+                svc_store.db.execute(
+                    """INSERT INTO source_event_boundaries(
+                           source_id, early_hour, fingerprint, state, run_id,
+                           first_attempt, replay_before, input_json,
+                           decisions_json, chapters_json,
+                           updated_at, committed_at, defer_until
+                       ) VALUES(?, 8, 'fp-run', 'running', 'ev-run-1', ?, ?, ?, '{}', '{}', ?, 0, 0)""",
+                    (
+                        source_id,
+                        now_ts - 60,
+                        now_ts + 600,
+                        json.dumps({
+                            "split_candidates": [{"span_id": spans[1]["id"]}],
+                            "chapter_events": [],
+                        }),
+                        now_ts - 60,
+                    ),
+                )
+            ev_row_before = svc_store.db.execute(
+                "SELECT * FROM source_event_boundaries WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            ev_session = "momo-summary-events-" + te._refinement_operation(ev_row_before)
+
+            notified: list[str] = []
+            service.notify_domain_changed = notified.append
+
+            def fake_request(path, body=None, *_args, **_kwargs):
+                if path == "/v1/runs/ev-run-1":
+                    return {
+                        "run_id": "ev-run-1",
+                        "session_id": ev_session,
+                        "status": "completed",
+                        "output": json.dumps({"decisions": {spans[1]["id"]: "split"}, "chapters": {}}),
+                    }
+                if path == "/v1/capabilities":
+                    return {"features": {"runs_idempotency": {"durable": True, "supported": True, "retention_seconds": 3600}}}
+                if path == "/v1/runs":
+                    return {"run_id": "sum-run-1", "session_id": (body or {}).get("session_id", ""), "status": "running"}
+                return {"run_id": "sum-run-1", "session_id": "", "status": "running"}
+
+            service.request = fake_request
+            service.background_provider_paused = lambda _now: False
+
+            service._dispatch_summaries_step(svc_store, now_ts, 0.0)
+
+            ev_row = svc_store.db.execute(
+                "SELECT state, decisions_json FROM source_event_boundaries WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            self.assertEqual("done", ev_row["state"], "Completed running event boundary must be collected even while summaries are queued")
+            self.assertIn("transcripts", notified)
+
+            # 2. Still-running event boundary + idle summary queue MUST poll `/v1/runs/{id}` only ONCE per tick (never double-poll).
+            with svc_store.write():
+                svc_store.db.execute("UPDATE recording_summaries SET state='done'")
+                svc_store.db.execute(
+                    """UPDATE source_event_boundaries
+                       SET state='running', run_id='ev-run-still', updated_at=?
+                       WHERE source_id=?""",
+                    (now_ts, source_id),
+                )
+            ev_row_still = svc_store.db.execute(
+                "SELECT * FROM source_event_boundaries WHERE source_id=?", (source_id,)
+            ).fetchone()
+            ev_still_session = "momo-summary-events-" + te._refinement_operation(ev_row_still)
+            poll_calls: list[str] = []
+
+            def still_running_request(path, body=None, *_args, **_kwargs):
+                poll_calls.append(path)
+                return {"run_id": "ev-run-still", "session_id": ev_still_session, "status": "running"}
+
+            service.request = still_running_request
+            service.background_provider_paused = lambda _now: True  # Also verify collection still runs while provider_blocked=True!
+            service._dispatch_summaries_step(svc_store, now_ts, 0.0)
+            self.assertEqual(["/v1/runs/ev-run-still"], poll_calls, "Still-running event boundary must be polled exactly once per tick")
+
+            # 3. Error isolation: an unexpected exception while collecting running_ev MUST NOT starve recording_summaries!
+            # Reset decisions so the merged 2-span window is eligible for auto-summary again.
+            with svc_store.write():
+                svc_store.db.execute(
+                    "UPDATE source_event_boundaries SET decisions_json='{}' WHERE source_id=?",
+                    (source_id,),
+                )
+                svc_store.db.execute("DELETE FROM recording_summaries")
+            svc_store.list_sources(summarize=True)
+            self.assertIsNotNone(recording_summary.next_job(svc_store, now=now_ts))
+            summary_admitted: list[str] = []
+
+            def failing_ev_request(path, body=None, *_args, **_kwargs):
+                if path == "/v1/runs/ev-run-still":
+                    raise RuntimeError("boom")
+                if path == "/v1/capabilities":
+                    return {"features": {"runs_idempotency": {"durable": True, "supported": True, "retention_seconds": 3600}}}
+                if path == "/v1/runs":
+                    summary_admitted.append("admitted")
+                    return {"run_id": "sum-run-2", "session_id": (body or {}).get("session_id", ""), "status": "running"}
+                return {"run_id": "sum-run-2", "session_id": "", "status": "running"}
+
+            service.request = failing_ev_request
+            service.background_provider_paused = lambda _now: False
+            service._dispatch_summaries_step(svc_store, now_ts, 0.0)
+            self.assertEqual(["admitted"], summary_admitted, "Exception in event collection must not starve recording_summaries")
+        finally:
+            svc_store.close()
+            service.server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,6 +61,7 @@ public final class AACSegmentWriter {
     private var pcmScratch = [Int16](repeating: 0, count: 8_192)
     private var chunkID: UUID?
     private var chunkFrames: AVAudioFrameCount = 0
+    private var energyTracker = ChunkEnergyTracker()
     private var sequence: Int64 = 0
     private var finished = false
     private var draft: CaptureDraft?
@@ -177,6 +178,7 @@ public final class AACSegmentWriter {
         guard pcmDescriptor >= 0, count <= pcmScratch.count else { throw AACWriterError.invalidFormat }
         for index in 0..<count {
             let sample = source[index]
+            energyTracker.accumulate(sample)
             let quantized: Int16
             if !sample.isFinite {
                 quantized = 0
@@ -243,12 +245,13 @@ public final class AACSegmentWriter {
             throw error
         }
         RecordingFileProtection.apply(to: url)
-        fileURL = url; chunkID = id
+        fileURL = url; chunkID = id; energyTracker = ChunkEnergyTracker()
     }
 
     private func closeChunk() throws -> EncodedChunk {
         guard let url = fileURL, chunkID != nil, var draft, chunkFrames > 0 else { throw AACWriterError.invalidFormat }
         draft.closingFrameCount = Int64(chunkFrames)
+        draft.audioActivity = energyTracker.finalize()
         try SealedCaptureSpool.preserveDraft(draft, audio: url)
         if pcmDescriptor >= 0 {
             _ = Darwin.fsync(pcmDescriptor)

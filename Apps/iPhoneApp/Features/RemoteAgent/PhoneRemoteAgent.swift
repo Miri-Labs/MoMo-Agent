@@ -102,6 +102,7 @@ final class PhoneRemoteAgent {
         }
     }
     @ObservationIgnored var hasPendingAudioUpload: (@MainActor () -> Bool)?
+    @ObservationIgnored var shouldDeferBulkBackgroundSync: (@MainActor () -> Bool)?
     @ObservationIgnored var onAudioRelayCycle: (@MainActor (ContinuousClock.Instant?) async throws -> Void)?
     @ObservationIgnored var onAudioRelayCancel: (@MainActor () -> Void)?
     @ObservationIgnored var onConnectionConfirmed: (@MainActor () -> Void)?
@@ -1860,6 +1861,9 @@ final class PhoneRemoteAgent {
                 self.connectionManager.requestFailed(error)
             }
             sync.recordingSummaries?.onChanged = { [weak self] in self?.onSummariesChanged?() }
+            sync.recordingSummaries?.shouldDeferBulkBackfill = { [weak self] in
+                self?.shouldDeferBulkBackgroundSync?() == true
+            }
             telemetry?.onAuthenticationRequired = { [weak tasks] error in tasks?.recordConnectionFailure(error) }
             telemetry?.onLinkFailure = { [weak self, weak tasks] error in
                 guard let self, let tasks, self.store === tasks else { return }

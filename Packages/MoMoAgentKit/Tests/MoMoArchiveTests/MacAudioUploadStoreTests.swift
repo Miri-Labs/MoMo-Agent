@@ -960,4 +960,66 @@ struct MacAudioUploadStoreTests {
         #expect(anchorPlan.contains("USING INDEX chunks_session"), "loadSessionChunkAnchors must use chunks_session index: \(anchorPlan)")
         #expect(!anchorPlan.contains("TEMP B-TREE"), "loadSessionChunkAnchors must avoid SQL TEMP B-TREE: \(anchorPlan)")
     }
+
+    @Test func speechPriorityStrictlyPrecedesLikelySilentAndSupportsSpeechOnlyFilter() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try fixture.store()
+        let t0 = Date(timeIntervalSince1970: 1_798_000_000)
+
+        let speechOld = UUID()
+        let silentMid = UUID()
+        let speechNew = UUID()
+        let silentNewest = UUID()
+        let legacyUnknown = UUID()
+
+        let silentActivity = ChunkAudioActivity(peakFrameDbfs: -62.0, activeMs: 0, likelySilent: true)
+        let speechActivity = ChunkAudioActivity(peakFrameDbfs: -20.0, activeMs: 8_000, likelySilent: false)
+
+        let envelopes = [
+            try fixture.envelope(chunkID: speechOld, startFrame: 0, frameCount: 1600, sequence: 0, sealedAt: t0, audioActivity: speechActivity),
+            try fixture.envelope(chunkID: silentMid, startFrame: 1600, frameCount: 1600, sequence: 1, sealedAt: t0.addingTimeInterval(60), audioActivity: silentActivity),
+            try fixture.envelope(chunkID: legacyUnknown, startFrame: 3200, frameCount: 1600, sequence: 2, sealedAt: t0.addingTimeInterval(120), audioActivity: nil),
+            try fixture.envelope(chunkID: speechNew, startFrame: 4800, frameCount: 1600, sequence: 3, sealedAt: t0.addingTimeInterval(180), audioActivity: speechActivity),
+            try fixture.envelope(chunkID: silentNewest, startFrame: 6400, frameCount: 1600, sequence: 4, sealedAt: t0.addingTimeInterval(240), audioActivity: silentActivity),
+        ]
+        for env in envelopes {
+            _ = try await store.commitReceivedChunk(try fixture.deliver(env, to: store))
+        }
+
+        // Default (includeSilent: true): ALL speech + legacy-unknown chunks come strictly before likely-silent chunks.
+        let allNewest = try await store.pendingMacAudioUploads(limit: 16, now: t0.addingTimeInterval(300), oldestFirst: false, includeSilent: true)
+        #expect(allNewest.map(\.chunkID) == [speechNew, legacyUnknown, speechOld, silentNewest, silentMid])
+        #expect(allNewest.prefix(3).allSatisfy { !$0.isLikelySilent })
+        #expect(allNewest.suffix(2).allSatisfy { $0.isLikelySilent })
+
+        let allOldest = try await store.pendingMacAudioUploads(limit: 16, now: t0.addingTimeInterval(300), oldestFirst: true, includeSilent: true)
+        #expect(allOldest.map(\.chunkID) == [speechOld, legacyUnknown, speechNew, silentMid, silentNewest])
+
+        // Speech-only filter excludes likely-silent chunks cleanly while keeping legacy nil-activity chunks.
+        let speechOnly = try await store.pendingMacAudioUploads(limit: 16, now: t0.addingTimeInterval(300), oldestFirst: false, includeSilent: false)
+        #expect(speechOnly.map(\.chunkID) == [speechNew, legacyUnknown, speechOld])
+
+        // EXPLAIN QUERY PLAN for speech-only query stays index-driven (zero SCAN chunks).
+        let plan = try await store.database.rows("""
+            EXPLAIN QUERY PLAN
+            WITH candidates(chunk_id) AS MATERIALIZED (
+                SELECT chunk_id FROM mac_audio_uploads
+                WHERE upload_state IN ('pending', 'failed')
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                UNION
+                SELECT chunk_id FROM transcription_jobs
+                WHERE state != 'complete'
+            )
+            SELECT c.id FROM candidates cand
+            CROSS JOIN chunks c ON c.id = cand.chunk_id
+            CROSS JOIN sessions s ON s.id = c.session_id
+            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+            WHERE s.deleted = 0 AND c.retention = 'present' AND c.speech_priority = 0
+            ORDER BY c.speech_priority ASC, c.sealed_at DESC
+            LIMIT 16
+            """, [.double(t0.addingTimeInterval(300).timeIntervalSince1970)]).compactMap { $0.string(3) }
+        #expect(!plan.contains(where: { $0 == "SCAN c" || $0.hasPrefix("SCAN chunks") }), "Speech-only upload query must stay index-driven: \(plan)")
+    }
 }
