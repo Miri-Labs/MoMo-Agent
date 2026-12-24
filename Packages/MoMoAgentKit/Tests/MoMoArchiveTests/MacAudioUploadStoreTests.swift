@@ -1000,7 +1000,8 @@ struct MacAudioUploadStoreTests {
         let speechOnly = try await store.pendingMacAudioUploads(limit: 16, now: t0.addingTimeInterval(300), oldestFirst: false, includeSilent: false)
         #expect(speechOnly.map(\.chunkID) == [speechNew, legacyUnknown, speechOld])
 
-        // EXPLAIN QUERY PLAN for speech-only query stays index-driven (zero SCAN chunks).
+        // EXPLAIN QUERY PLAN matching exact production `pendingMacAudioUploads(includeSilent: false)` SQL.
+        let queryNow = t0.addingTimeInterval(300).timeIntervalSince1970
         let plan = try await store.database.rows("""
             EXPLAIN QUERY PLAN
             WITH candidates(chunk_id) AS MATERIALIZED (
@@ -1011,15 +1012,28 @@ struct MacAudioUploadStoreTests {
                 SELECT chunk_id FROM transcription_jobs
                 WHERE state != 'complete'
             )
-            SELECT c.id FROM candidates cand
+            SELECT c.id, c.session_id, c.manifest, c.relative_path, COALESCE(u.retry_count, 0), c.speech_priority
+            FROM candidates cand
             CROSS JOIN chunks c ON c.id = cand.chunk_id
             CROSS JOIN sessions s ON s.id = c.session_id
             LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
             LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
-            WHERE s.deleted = 0 AND c.retention = 'present' AND c.speech_priority = 0
-            ORDER BY c.speech_priority ASC, c.sealed_at DESC
+            WHERE s.deleted = 0
+              AND c.retention = 'present'
+              AND c.speech_priority = 0
+              AND (
+                u.upload_state IN ('pending', 'failed')
+                OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+              )
+              AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
+            ORDER BY c.speech_priority ASC,
+                     CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
+                     c.sealed_at DESC,
+                     c.storage_sequence DESC
             LIMIT 16
-            """, [.double(t0.addingTimeInterval(300).timeIntervalSince1970)]).compactMap { $0.string(3) }
+            """, [.double(queryNow), .double(queryNow)]).compactMap { $0.string(3) }
         #expect(!plan.contains(where: { $0 == "SCAN c" || $0.hasPrefix("SCAN chunks") }), "Speech-only upload query must stay index-driven: \(plan)")
+        #expect(plan.contains(where: { $0.contains("mac_audio_uploads_actionable") }), "Must use mac_audio_uploads_actionable: \(plan)")
+        #expect(plan.contains(where: { $0.contains("transcription_jobs_incomplete") }), "Must use transcription_jobs_incomplete: \(plan)")
     }
 }

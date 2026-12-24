@@ -201,7 +201,16 @@ def _parse_phone_link_window(data_dir: Path, window_minutes: int = 30) -> tuple[
     if not log_path.exists():
         return None, "missing"
     try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Cap tail read to 512 KiB so even unrotated multi-MB logs stay well under the <300ms doctor budget.
+        with log_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size > 524_288:
+                fh.seek(size - 524_288)
+                fh.readline()  # discard partial leading line
+            else:
+                fh.seek(0)
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
     except OSError as exc:
         return None, f"error:{type(exc).__name__}"
 
@@ -346,14 +355,27 @@ def check_phone_link_log(
     )
 
 
-def check_desktop_webrtc(data_dir: Path, daemon_started_at: float | None) -> CheckResult:
+def _load_network_timing(data_dir: Path) -> tuple[dict | None, str | None]:
     nt_path = data_dir / "tailscale/network-timing.json"
     if not nt_path.exists():
-        return CheckResult("desktop_webrtc_quality", "SKIP", "network-timing.json not found", {})
+        return None, "missing"
     try:
         doc = json.loads(nt_path.read_text(encoding="utf-8"))
+        return (doc if isinstance(doc, dict) else {}), None
     except Exception as exc:
-        return CheckResult("desktop_webrtc_quality", "WARN", f"Cannot parse network-timing.json: {type(exc).__name__}", {})
+        return None, f"error:{type(exc).__name__}"
+
+
+def check_desktop_webrtc(
+    data_dir: Path,
+    daemon_started_at: float | None,
+    network_timing: tuple[dict | None, str | None] | None = None,
+) -> CheckResult:
+    doc, err = _load_network_timing(data_dir) if network_timing is None else network_timing
+    if doc is None:
+        if err == "missing":
+            return CheckResult("desktop_webrtc_quality", "SKIP", "network-timing.json not found", {})
+        return CheckResult("desktop_webrtc_quality", "WARN", f"Cannot parse network-timing.json: {(err or '').removeprefix('error:')}", {})
 
     sending = [
         e for e in doc.get("requests", [])
@@ -620,6 +642,7 @@ def check_audio_transfer_health(
     data_dir: Path,
     window_minutes: int = 30,
     parsed: tuple[dict | None, str | None] | None = None,
+    network_timing: tuple[dict | None, str | None] | None = None,
 ) -> CheckResult:
     """Audit end-to-end audio upload stability, Tailscale DERP vs direct routing,
     summary backfill storms, and Mac audio_chunks backlog/lag (strictly privacy-safe).
@@ -666,43 +689,28 @@ def check_audio_transfer_health(
             issues_warn.append(f"summary backfill storm ({summary_completed_count} reqs, {summary_rpm}/min)")
 
     # 2. Tailscale route ratio (strict allowlist: peer `online` and `route` only; never read IPs)
-    nt_path = data_dir / "tailscale/network-timing.json"
-    if nt_path.exists():
-        try:
-            doc = json.loads(nt_path.read_text(encoding="utf-8"))
-        except Exception:
-            doc = {}
-        routes_list = doc.get("routes") if isinstance(doc, dict) else None
-        if isinstance(routes_list, list) and routes_list:
-            direct_samples = 0
-            derp_samples = 0
-            for entry in routes_list[-20:]:
-                if not isinstance(entry, dict):
-                    continue
-                peers = entry.get("peers")
-                if not isinstance(peers, list):
-                    continue
-                for peer in peers:
-                    if not isinstance(peer, dict):
-                        continue
-                    if str(peer.get("online", "")).lower() not in ("yes", "true", "1"):
-                        continue
-                    route_val = str(peer.get("route", "")).lower()
-                    if route_val == "direct":
-                        direct_samples += 1
-                    elif route_val == "derp":
-                        derp_samples += 1
-            total_route_samples = direct_samples + derp_samples
-            if total_route_samples > 0:
-                observed_any_source = True
-                direct_pct = round((direct_samples / total_route_samples) * 100.0, 1)
-                details["tailscale_route"] = {
-                    "direct_samples": direct_samples,
-                    "derp_samples": derp_samples,
-                    "direct_pct": direct_pct,
-                }
-                if derp_samples >= 5 and direct_samples == 0:
-                    issues_warn.append(f"Tailscale 100% DERP relay (0/{total_route_samples} direct)")
+    doc, _ = _load_network_timing(data_dir) if network_timing is None else network_timing
+    routes_list = doc.get("routes") if isinstance(doc, dict) else None
+    if isinstance(routes_list, list):
+        online_routes = [
+            str(p.get("route", "")).lower()
+            for entry in routes_list[-20:] if isinstance(entry, dict)
+            for p in (entry.get("peers") if isinstance(entry.get("peers"), list) else ()) if isinstance(p, dict)
+            and str(p.get("online", "")).lower() in ("yes", "true", "1")
+        ]
+        direct_samples = online_routes.count("direct")
+        derp_samples = online_routes.count("derp")
+        total_route_samples = direct_samples + derp_samples
+        if total_route_samples > 0:
+            observed_any_source = True
+            direct_pct = round((direct_samples / total_route_samples) * 100.0, 1)
+            details["tailscale_route"] = {
+                "direct_samples": direct_samples,
+                "derp_samples": derp_samples,
+                "direct_pct": direct_pct,
+            }
+            if derp_samples >= 5 and direct_samples == 0:
+                issues_warn.append(f"Tailscale 100% DERP relay (0/{total_route_samples} direct)")
 
     # 3. Mac audio_chunks queue & recent 24h upload lag / failure stats
     db_path = data_dir / "context/context.sqlite"
@@ -785,12 +793,13 @@ def check_audio_transfer_health(
 def run_doctor(data_dir: Path, window_minutes: int = 30, probe: bool = True) -> dict:
     pid, started_at, alive = _daemon_info(data_dir)
     parsed_link = _parse_phone_link_window(data_dir, window_minutes=window_minutes)
+    network_timing = _load_network_timing(data_dir)
     results = [
         check_sqlite_jobs(data_dir),
         check_runtime_log(data_dir),
         check_phone_link_log(data_dir, window_minutes=window_minutes, parsed=parsed_link),
-        check_audio_transfer_health(data_dir, window_minutes=window_minutes, parsed=parsed_link),
-        check_desktop_webrtc(data_dir, daemon_started_at=started_at if alive else None),
+        check_audio_transfer_health(data_dir, window_minutes=window_minutes, parsed=parsed_link, network_timing=network_timing),
+        check_desktop_webrtc(data_dir, daemon_started_at=started_at if alive else None, network_timing=network_timing),
     ]
     if probe:
         results.append(check_mac_app_process_health())

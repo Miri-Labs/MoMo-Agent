@@ -80,9 +80,9 @@ final class AudioUploadCoordinator {
     }
 
     /// True when the link is currently slow (e.g. Tailscale DERP) and audio uploads are
-    /// actively running or queued, so low-priority bulk historical backfills should yield bandwidth.
+    /// actively running or have fresh pending work (excluding idle backed-off `failedCount`).
     var shouldDeferBulkBackgroundSync: Bool {
-        slowLinkBreatherRequired && (isUploading || pendingUploadHint || pendingCount > 0 || failedCount > 0)
+        slowLinkBreatherRequired && (isUploading || pendingUploadHint || pendingCount > 0)
     }
 
     @ObservationIgnored private let archive: ArchiveStore
@@ -925,8 +925,13 @@ final class AudioUploadCoordinator {
                                 let recovered = await recoverReceipts(for: groupItems, client: client, supported: &supportsVerifiedReceipts)
                                 if !recovered.isEmpty {
                                     uploadedAny = true
+                                    uploadedInIteration += recovered.count
                                     if groupItems.contains(where: { recovered.contains($0.chunk.chunkID) && !$0.chunk.isLikelySilent }) {
                                         uploadedSpeechInPass = true
+                                    }
+                                    if recovered.count == groupItems.count {
+                                        inPassConsecutiveTimeouts = 0
+                                        if firstBlockingError == nil { lastError = nil }
                                     }
                                 }
                                 fallbackSingles.append(contentsOf: groupItems.filter { !recovered.contains($0.chunk.chunkID) })
@@ -1168,7 +1173,7 @@ final class AudioUploadCoordinator {
             }
             await refreshCounts()
             if hitTransportOutage || hitBackgroundDeadline { break }
-            if slowLinkBreatherRequired && !Task.isCancelled {
+            if slowLinkBreatherRequired && (pendingCount > 0 || failedCount > 0) && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
             }
         }
@@ -1314,15 +1319,7 @@ final class AudioUploadCoordinator {
     }
 
     private static func isTimeoutError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain,
-           URLError.Code(rawValue: nsError.code) == .timedOut {
-            return true
-        }
-        if case AgentClientError.http(let status, _, _, _) = error, status == 408 || status == 504 {
-            return true
-        }
-        return false
+        AgentTransportFailure.isTimeout(error)
     }
 
     private static func shouldFallbackFromBatchEndpoint(_ error: Error) -> Bool {

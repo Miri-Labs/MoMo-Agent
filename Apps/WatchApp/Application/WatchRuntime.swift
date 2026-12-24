@@ -190,7 +190,10 @@ final class WatchRuntime {
     @ObservationIgnored private var resetEngineAfterFinalization = false
     @ObservationIgnored private var controlCursors: [RecordingControlKind: Int64] = [:]
     @ObservationIgnored private var controlReceivers: [UUID: (deviceID: UUID, libraryInstanceID: UUID)] = [:]
-    @ObservationIgnored private var fileSubmissionsSinceOldestBackfill = 0
+    @ObservationIgnored private var fileScanCursor = PrioritizedFileScanCursor()
+    @ObservationIgnored private var lastScannedAdmittedBatch: Int64 = 0
+    @ObservationIgnored private var audioBlockCursors: [Int: Int64] = [:]
+    @ObservationIgnored private var lastAudioBlockAdmittedBatch: Int64 = 0
     @ObservationIgnored private var interruptedEpochsRecovered = false
     @ObservationIgnored private var flushAudioBatch = false
     @ObservationIgnored private var waitingForAudioBatch = false
@@ -997,7 +1000,10 @@ final class WatchRuntime {
         statusDirty = true
         transport.allowFileReplay()
         controlCursors.removeAll()
-        fileSubmissionsSinceOldestBackfill = 0
+        fileScanCursor.reset()
+        lastScannedAdmittedBatch = 0
+        audioBlockCursors.removeAll()
+        lastAudioBlockAdmittedBatch = 0
         lastAdmittedAudioBatchPosition = nil
         pendingAudioSubmissionTimes.removeAll()
         reconciliationRequested = true
@@ -1013,6 +1019,8 @@ final class WatchRuntime {
             linkActivated = activation == .activated
             if linkActivated {
                 controlCursors.removeAll()
+                fileScanCursor.clearPositions()
+                audioBlockCursors.removeAll()
                 reconciliationRequested = true
                 statusDirty = true
                 requestStatusPublication(force: true)
@@ -1797,6 +1805,8 @@ final class WatchRuntime {
                                 let outcome = try await store.applyReconciliationResponse(response, pruneHistory: !connectivityGrant)
                                 if !outcome.retryChunkIDs.isEmpty {
                                     transport.allowFileReplay(chunkIDs: outcome.retryChunkIDs)
+                                    fileScanCursor.clearPositions()
+                                    audioBlockCursors.removeAll()
                                 }
                                 for deletion in outcome.deletions { try await applyDeletion(deletion) }
                                 for applied in outcome.receiptApplications {
@@ -1895,7 +1905,10 @@ final class WatchRuntime {
                        compactionUptime - lastStorageCompactionAt >= Self.storageCompactionInterval {
                         lastStorageCompactionAt = compactionUptime
                         if (try? await store.compactStorageIfNeeded()) == true {
-                            fileSubmissionsSinceOldestBackfill = 0
+                            fileScanCursor.reset()
+                            lastScannedAdmittedBatch = 0
+                            audioBlockCursors.removeAll()
+                            lastAudioBlockAdmittedBatch = 0
                             controlCursors.removeAll()
                             lastAdmittedAudioBatchPosition = nil
                         }
@@ -2268,13 +2281,19 @@ final class WatchRuntime {
     private func submitFileBatch(maximumScanned: Int = 512) async throws {
         let startingGrant = grantID
         let admittedThrough = try await admitAudioBatch()
+        if admittedThrough > lastScannedAdmittedBatch {
+            // New chunks sealed at the high tip; reset newest cursors so live speech preempts immediately.
+            fileScanCursor.noteNewAdmission()
+            lastScannedAdmittedBatch = admittedThrough
+        }
         try transport.refreshFileQueue()
         guard !transport.isFileChannelCoolingDown, transport.canAdmitMoreFiles else { return }
         let pageSize = connectivityGrant ? 16 : 32
         guard let outcome = try await scanPrioritizedFileBatch(
+            cursor: fileScanCursor,
             maximumScanned: maximumScanned,
             pageSize: pageSize,
-            initialSubmissionsSinceOldest: fileSubmissionsSinceOldestBackfill,
+            hasDueRetries: { transport.hasDueFileRetries },
             sequenceOf: \.sequence,
             loadPage: { priority, newestFirst, cursor in
                 let entries = try await store.prioritizedPendingChunkPage(
@@ -2302,7 +2321,7 @@ final class WatchRuntime {
                 return result
             }
         ) else { return }
-        fileSubmissionsSinceOldestBackfill = outcome.submissionsSinceOldest
+        fileScanCursor = outcome.cursor
         // Only schedule another scan pass when forward progress was actually made; rescanning
         // `>= maximumScanned` already-submitted/backed-off chunks without submitting would livelock.
         if outcome.scanned == maximumScanned, !outcome.deferred, outcome.submittedAny {
@@ -2334,10 +2353,16 @@ final class WatchRuntime {
         }
         if orderedCandidates.count < LinkSubmissionState.maximumOutstandingFiles {
             let admittedThrough = try await admitAudioBatch()
+            if admittedThrough > lastAudioBlockAdmittedBatch {
+                audioBlockCursors.removeAll()
+                lastAudioBlockAdmittedBatch = admittedThrough
+            }
             let pageSize = 32
+            var exhaustedAll = true
             for priority in [0, 1] where orderedCandidates.count < LinkSubmissionState.maximumOutstandingFiles {
-                var cursor: Int64?
+                var cursor = audioBlockCursors[priority]
                 var pages = 0
+                var priorityExhausted = false
                 while pages < 4, orderedCandidates.count < LinkSubmissionState.maximumOutstandingFiles {
                     pages += 1
                     let batch = try await store.prioritizedPendingChunkPage(
@@ -2346,7 +2371,10 @@ final class WatchRuntime {
                         cursor: cursor,
                         newestFirst: true,
                         limit: pageSize)
-                    if batch.isEmpty { break }
+                    if batch.isEmpty {
+                        priorityExhausted = true
+                        break
+                    }
                     for entry in batch {
                         cursor = entry.sequence
                         let id = entry.chunk.envelope.manifest.chunkID
@@ -2357,8 +2385,16 @@ final class WatchRuntime {
                         }
                         if orderedCandidates.count >= LinkSubmissionState.maximumOutstandingFiles { break }
                     }
-                    if batch.count < pageSize { break }
+                    if batch.count < pageSize {
+                        priorityExhausted = true
+                        break
+                    }
                 }
+                if let cursor { audioBlockCursors[priority] = cursor }
+                if !priorityExhausted { exhaustedAll = false }
+            }
+            if exhaustedAll && orderedCandidates.isEmpty {
+                audioBlockCursors.removeAll()
             }
         }
         for candidate in orderedCandidates {
@@ -2477,63 +2513,21 @@ final class WatchRuntime {
         await reconcileLocalBulk(route: route, receiver: bound, networkFailed: &encounteredNetworkError)
 
         var attemptedSequences = Set<Int64>()
-        var newestCursorByPriority: [Int: Int64] = [:]
-        var oldestCursorByPriority: [Int: Int64] = [:]
+        var bulkCursor = PrioritizedFileScanCursor()
         var lastAdmittedThrough: Int64 = 0
-        var bulkPagesSinceOldest = 0
         while !encounteredNetworkError, !Task.isCancelled, !connectivityGrant, pendingReceiver == nil {
-            let admittedThrough: Int64
-            do {
-                admittedThrough = try await store.audioTransferBatchEnd(force: true)
-            } catch {
-                break
-            }
-            // If fresh speech chunks sealed while bulk sync was draining, re-check the newest tip first.
+            guard let admittedThrough = try? await store.audioTransferBatchEnd(force: true) else { break }
             if admittedThrough > lastAdmittedThrough {
-                newestCursorByPriority.removeValue(forKey: 0)
+                bulkCursor.newestByPriority.removeValue(forKey: 0)
                 lastAdmittedThrough = admittedThrough
             }
-            let preferOldest = bulkPagesSinceOldest >= 2
-            var page: [RecordingChunkEntry] = []
-            var usedOldest = preferOldest
-            var storeFailed = false
-            // Drain speech (`priority == 0`) strictly before likely-silent (`priority == 1`).
-            priorityLoop: for priority in [0, 1] {
-                for oldestDirection in [preferOldest, !preferOldest] {
-                    while true {
-                        let cursor = oldestDirection ? oldestCursorByPriority[priority] : newestCursorByPriority[priority]
-                        let fetched: [RecordingChunkEntry]
-                        do {
-                            fetched = try await store.prioritizedPendingChunkPage(
-                                priority: priority,
-                                through: admittedThrough,
-                                cursor: cursor,
-                                newestFirst: !oldestDirection,
-                                limit: 16
-                            )
-                        } catch {
-                            storeFailed = true
-                            break priorityLoop
-                        }
-                        guard let lastSeq = fetched.last?.sequence else { break }
-                        if oldestDirection {
-                            oldestCursorByPriority[priority] = lastSeq
-                        } else {
-                            newestCursorByPriority[priority] = lastSeq
-                        }
-                        let unseen = fetched.filter { !attemptedSequences.contains($0.sequence) }
-                        if !unseen.isEmpty {
-                            page = unseen
-                            usedOldest = oldestDirection
-                            break priorityLoop
-                        }
-                        if fetched.count < 16 { break }
-                    }
-                }
-            }
-            guard !storeFailed, !page.isEmpty else { break }
+            guard let (page, usedOldest) = try? await nextLocalBulkPage(
+                through: admittedThrough,
+                cursor: &bulkCursor,
+                attempted: attemptedSequences
+            ), !page.isEmpty else { break }
             for entry in page { attemptedSequences.insert(entry.sequence) }
-            bulkPagesSinceOldest = usedOldest ? 0 : (bulkPagesSinceOldest + 1)
+            bulkCursor.submissionsSinceOldest = usedOldest ? 0 : (bulkCursor.submissionsSinceOldest + 1)
             await uploadLocalBulkPage(page, route: route, receiver: bound, networkFailed: &encounteredNetworkError)
             if encounteredNetworkError { break }
         }
@@ -2545,6 +2539,34 @@ final class WatchRuntime {
             localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
         }
         return true
+    }
+
+    private func nextLocalBulkPage(
+        through admittedThrough: Int64,
+        cursor: inout PrioritizedFileScanCursor,
+        attempted: Set<Int64>
+    ) async throws -> (page: [RecordingChunkEntry], usedOldest: Bool)? {
+        let preferOldest = cursor.submissionsSinceOldest >= 2
+        for priority in [0, 1] {
+            for oldestDir in [preferOldest, !preferOldest] {
+                while true {
+                    let pos = oldestDir ? cursor.oldestByPriority[priority] : cursor.newestByPriority[priority]
+                    let fetched = try await store.prioritizedPendingChunkPage(
+                        priority: priority,
+                        through: admittedThrough,
+                        cursor: pos,
+                        newestFirst: !oldestDir,
+                        limit: 16
+                    )
+                    guard let lastSeq = fetched.last?.sequence else { break }
+                    if oldestDir { cursor.oldestByPriority[priority] = lastSeq } else { cursor.newestByPriority[priority] = lastSeq }
+                    let unseen = fetched.filter { !attempted.contains($0.sequence) }
+                    if !unseen.isEmpty { return (unseen, oldestDir) }
+                    if fetched.count < 16 { break }
+                }
+            }
+        }
+        return nil
     }
 
     private func reconcileLocalBulk(
@@ -2584,6 +2606,8 @@ final class WatchRuntime {
                 let outcome = try await store.applyReconciliationResponse(response)
                 if !outcome.retryChunkIDs.isEmpty {
                     transport.allowFileReplay(chunkIDs: outcome.retryChunkIDs)
+                    fileScanCursor.clearPositions()
+                    audioBlockCursors.removeAll()
                 }
                 for deletion in outcome.deletions { try? await applyDeletion(deletion) }
                 for applied in outcome.receiptApplications {

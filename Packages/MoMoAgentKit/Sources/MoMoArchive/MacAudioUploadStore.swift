@@ -191,6 +191,23 @@ extension ArchiveStore {
         let nowTimestamp = now.timeIntervalSince1970
         let orderDir = oldestFirst ? "ASC" : "DESC"
         let silentFilter = includeSilent ? "" : "AND c.speech_priority = 0"
+        let sharedTail = """
+            LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
+            LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
+            WHERE s.deleted = 0
+              AND c.retention = 'present'
+              \(silentFilter)
+              AND (
+                u.upload_state IN ('pending', 'failed')
+                OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
+              )
+              AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
+            ORDER BY c.speech_priority ASC,
+                     CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
+                     c.sealed_at \(orderDir),
+                     c.storage_sequence \(orderDir)
+            LIMIT ?
+            """
         let rows: [SQLRow]
         if try !hasOrphanChunksWithoutJob(version: version) {
             rows = try database.rows("""
@@ -206,42 +223,14 @@ extension ArchiveStore {
                 FROM candidates cand
                 CROSS JOIN chunks c ON c.id = cand.chunk_id
                 CROSS JOIN sessions s ON s.id = c.session_id
-                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
-                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
-                WHERE s.deleted = 0
-                  AND c.retention = 'present'
-                  \(silentFilter)
-                  AND (
-                    u.upload_state IN ('pending', 'failed')
-                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
-                  )
-                  AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
-                ORDER BY c.speech_priority ASC,
-                         CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
-                         c.sealed_at \(orderDir),
-                         c.storage_sequence \(orderDir)
-                LIMIT ?
+                \(sharedTail)
                 """, [.double(nowTimestamp), .double(nowTimestamp), .integer(Int64(limit))])
         } else {
             rows = try database.rows("""
                 SELECT c.id, c.session_id, c.manifest, c.relative_path, COALESCE(u.retry_count, 0), c.speech_priority
                 FROM chunks c
                 JOIN sessions s ON s.id = c.session_id
-                LEFT JOIN mac_audio_uploads u ON u.chunk_id = c.id
-                LEFT JOIN transcription_jobs j ON j.chunk_id = c.id
-                WHERE s.deleted = 0
-                  AND c.retention = 'present'
-                  \(silentFilter)
-                  AND (
-                    u.upload_state IN ('pending', 'failed')
-                    OR (u.upload_state IS NULL AND (j.state IS NULL OR j.state != 'complete'))
-                  )
-                  AND (u.next_retry_at IS NULL OR u.next_retry_at <= ?)
-                ORDER BY c.speech_priority ASC,
-                         CASE WHEN j.state IS NULL OR j.state != 'complete' THEN 0 ELSE 1 END ASC,
-                         c.sealed_at \(orderDir),
-                         c.storage_sequence \(orderDir)
-                LIMIT ?
+                \(sharedTail)
                 """, [.double(nowTimestamp), .integer(Int64(limit))])
         }
 

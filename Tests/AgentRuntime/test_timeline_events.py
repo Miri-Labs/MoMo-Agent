@@ -582,11 +582,32 @@ class TimelineEventsTests(unittest.TestCase):
             service._dispatch_summaries_step(svc_store, now_ts, 0.0)
             self.assertEqual(["/v1/runs/ev-run-still"], poll_calls, "Still-running event boundary must be polled exactly once per tick")
 
-            # 3. Error isolation: an unexpected exception while collecting running_ev MUST NOT starve recording_summaries!
-            # Reset decisions so the merged 2-span window is eligible for auto-summary again.
+            # 3. `defer_until` backoff on a running event MUST be respected (zero 2s storm during gateway outage).
             with svc_store.write():
                 svc_store.db.execute(
-                    "UPDATE source_event_boundaries SET decisions_json='{}' WHERE source_id=?",
+                    "UPDATE source_event_boundaries SET defer_until=? WHERE source_id=?",
+                    (now_ts + 60.0, source_id),
+                )
+            poll_calls.clear()
+            service._dispatch_summaries_step(svc_store, now_ts, 0.0)
+            self.assertEqual([], poll_calls, "Deferred running event must wait until defer_until expires")
+
+            # 4. Corrupt `state='running' AND run_id IS NULL` is skipped by pre-collection (no LLM slot allocation)
+            #    yet still returned by `next_refinement_job(require_run_id=False)` so it self-heals!
+            with svc_store.write():
+                svc_store.db.execute(
+                    "UPDATE source_event_boundaries SET run_id=NULL, defer_until=0 WHERE source_id=?",
+                    (source_id,),
+                )
+            self.assertIsNone(te.next_running_refinement_job(svc_store, now=now_ts, require_run_id=True))
+            healed_candidate = te.next_refinement_job(svc_store, now=now_ts, provider_blocked=True)
+            self.assertIsNotNone(healed_candidate)
+            self.assertEqual(source_id, healed_candidate["source_id"])
+
+            # 5. Error isolation: an uncaught exception from `advance_refinement` itself MUST NOT starve recording_summaries!
+            with svc_store.write():
+                svc_store.db.execute(
+                    "UPDATE source_event_boundaries SET run_id='ev-run-still', decisions_json='{}' WHERE source_id=?",
                     (source_id,),
                 )
                 svc_store.db.execute("DELETE FROM recording_summaries")
@@ -594,9 +615,7 @@ class TimelineEventsTests(unittest.TestCase):
             self.assertIsNotNone(recording_summary.next_job(svc_store, now=now_ts))
             summary_admitted: list[str] = []
 
-            def failing_ev_request(path, body=None, *_args, **_kwargs):
-                if path == "/v1/runs/ev-run-still":
-                    raise RuntimeError("boom")
+            def summary_only_request(path, body=None, *_args, **_kwargs):
                 if path == "/v1/capabilities":
                     return {"features": {"runs_idempotency": {"durable": True, "supported": True, "retention_seconds": 3600}}}
                 if path == "/v1/runs":
@@ -604,10 +623,17 @@ class TimelineEventsTests(unittest.TestCase):
                     return {"run_id": "sum-run-2", "session_id": (body or {}).get("session_id", ""), "status": "running"}
                 return {"run_id": "sum-run-2", "session_id": "", "status": "running"}
 
-            service.request = failing_ev_request
-            service.background_provider_paused = lambda _now: False
-            service._dispatch_summaries_step(svc_store, now_ts, 0.0)
-            self.assertEqual(["admitted"], summary_admitted, "Exception in event collection must not starve recording_summaries")
+            orig_advance = te.advance_refinement
+            def exploding_advance(*_args, **_kwargs):
+                raise RuntimeError("boom")
+            te.advance_refinement = exploding_advance
+            try:
+                service.request = summary_only_request
+                service.background_provider_paused = lambda _now: False
+                service._dispatch_summaries_step(svc_store, now_ts, 0.0)
+            finally:
+                te.advance_refinement = orig_advance
+            self.assertEqual(["admitted"], summary_admitted, "Uncaught exception in event collection must not starve recording_summaries")
         finally:
             svc_store.close()
             service.server.server_close()

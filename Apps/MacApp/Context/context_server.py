@@ -1120,7 +1120,7 @@ class ContextService:
         # are never starved behind a deep recording_summaries queue.
         polled_running_ev_still_active = False
         try:
-            running_ev = timeline_events.next_running_refinement_job(store)
+            running_ev = timeline_events.next_running_refinement_job(store, now=now_ts, require_run_id=True)
             if running_ev is not None:
                 if timeline_events.advance_refinement(store, running_ev, self.request):
                     self.notify_domain_changed("transcripts")
@@ -1148,13 +1148,14 @@ class ContextService:
             now_mono = time.monotonic()
             if blocked:
                 has_active_ev = store.db.execute(
-                    "SELECT 1 FROM source_event_boundaries WHERE state='running' LIMIT 1"
+                    "SELECT 1 FROM source_event_boundaries WHERE state='running' AND COALESCE(defer_until, 0) <= ? LIMIT 1",
+                    (now_ts,),
                 ).fetchone()
             else:
                 has_active_ev = store.db.execute(
                     """SELECT 1 FROM source_event_boundaries
-                       WHERE state='running'
-                          OR (state IN ('pending','waiting_provider') AND COALESCE(defer_until, 0) <= ?)
+                       WHERE state IN ('running','pending','waiting_provider')
+                         AND COALESCE(defer_until, 0) <= ?
                        LIMIT 1""",
                     (now_ts,),
                 ).fetchone()

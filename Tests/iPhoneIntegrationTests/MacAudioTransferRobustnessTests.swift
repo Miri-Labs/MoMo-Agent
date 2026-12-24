@@ -1894,6 +1894,18 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         let countsAfter1 = try await archive.macAudioUploadCounts()
         XCTAssertEqual(countsAfter1.uploaded, 3)
         XCTAssertEqual(countsAfter1.failed, 1)
+        // Idle backed-off failedCount alone (pendingCount == 0) must NOT starve opportunistic summary syncs!
+        XCTAssertFalse(uploader.shouldDeferBulkBackgroundSync, "Idle backed-off failed chunk alone must not keep bulk sync deferred")
+
+        // Pass 1b: Isolated 408 on the ONLY pending chunk in `deliverInBackgroundPass` must throw so
+        // `PhoneContextDelivery` keeps BGProcessingTask scheduled, while still NOT invoking `onLinkFailure`.
+        try await archive.resetTransientMacAudioUploadBackoff()
+        state.setFailAll(true)
+        do {
+            try await uploader.deliverInBackgroundPass(deadline: ContinuousClock.now.advanced(by: .seconds(15)))
+            XCTFail("Expected isolated 408 on the only chunk to throw transient failure to PhoneContextDelivery")
+        } catch {}
+        XCTAssertEqual(linkFailures, 0, "Single isolated 408 in background pass must not tear down tunnel via onLinkFailure")
 
         // Pass 2: 2 consecutive 408s escalate to onLinkFailure and stop cleanly.
         _ = try await stagePCMChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(-10))
@@ -2051,14 +2063,24 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         XCTAssertEqual(tracker.snapshot.limits, [40])
         XCTAssertEqual(deferFlag.linkFailures, 0, "Deferred summary timeout must not trigger tunnel reconnect churn")
 
-        // 3. Immediate follow-up after Page-1 timeout stays cooled down while slow link audio upload is active.
+        // 3. Automated watermark follow-up after Page-1 timeout stays cooled down while slow link audio upload is active,
+        //    whereas an explicit foreground pull-to-refresh (`minimumInterval: 0, remoteWatermark: nil`) still fetches 1 compact page!
         await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "wm-2")
-        XCTAssertEqual(tracker.snapshot.count, 1, "Page-1 timeout must arm cooldown while slow link audio upload is active")
+        XCTAssertEqual(tracker.snapshot.count, 1, "Automated watermark follow-up must stay cooled down during active slow upload")
+        await summaries.syncCompletedSummaries(minimumInterval: 0)
+        XCTAssertEqual(tracker.snapshot.count, 2, "Explicit foreground pull-to-refresh must not be dropped by 60s mid-backfill cooldown")
+        XCTAssertEqual(tracker.snapshot.limits, [40, 40])
 
-        // 4. Once slow audio upload completes, normal multi-page backfill finishes the remaining pages.
+        // 3b. Reconnect resets cooldown state cleanly.
+        summaries.resetCompletedFeedAvailability()
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "wm-2")
+        XCTAssertEqual(tracker.snapshot.count, 3)
+        XCTAssertEqual(tracker.snapshot.limits, [40, 40, 40])
+
+        // 4. Once slow audio upload completes, normal multi-page backfill finishes the remaining page.
         deferFlag.active = false
         await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "wm-2")
         XCTAssertEqual(tracker.snapshot.count, 4)
-        XCTAssertEqual(tracker.snapshot.limits, [40, 120, 120, 120])
+        XCTAssertEqual(tracker.snapshot.limits, [40, 40, 40, 120])
     }
 }

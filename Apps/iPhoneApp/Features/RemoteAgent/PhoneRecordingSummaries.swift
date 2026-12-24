@@ -44,6 +44,8 @@ final class PhoneRecordingSummaries {
 
     func resetCompletedFeedAvailability() {
         completedFeedUnsupported = false
+        lastBulkBackfillAttemptAt = nil
+        lastBulkBackfillHadMore = false
     }
 
     nonisolated private static func isTerminal(_ state: String?) -> Bool {
@@ -396,13 +398,16 @@ final class PhoneRecordingSummaries {
         let now = Date()
         let deferBulk = shouldDeferBulkBackfill?() == true
         if deferBulk {
-            // While slow DERP audio uploads are active, pause opportunistic historical summary
-            // backfill completely and throttle even watermark-triggered catch-up to at most 1
-            // compact page per 60s when mid-backfill, preventing 16-page DERP bandwidth storms.
+            // While slow DERP audio uploads are active:
+            // - Opportunistic periodic calls (`minimumInterval > 0`) yield completely.
+            // - Automated watermark / quickBackground catch-ups honor a 60s mid-backfill cooldown.
+            // - Explicit foreground pull-to-refresh (`minimumInterval == 0 && remoteWatermark == nil && !quickBackground`)
+            //   still fetches 1 compact page immediately so manual refresh is never silently dropped.
             if minimumInterval > 0 {
                 return
             }
-            if lastBulkBackfillHadMore,
+            if (remoteWatermark != nil || quickBackground),
+               lastBulkBackfillHadMore,
                let lastAttempt = lastBulkBackfillAttemptAt,
                now.timeIntervalSince(lastAttempt) < 60 {
                 return
@@ -467,13 +472,7 @@ final class PhoneRecordingSummaries {
                 // every 15s, and avoid triggering tunnel reconnect churn on a deferred summary timeout.
                 lastBulkBackfillAttemptAt = Date()
                 lastBulkBackfillHadMore = true
-                let isTimeout: Bool = {
-                    let ns = error as NSError
-                    if ns.domain == NSURLErrorDomain, URLError.Code(rawValue: ns.code) == .timedOut { return true }
-                    if case AgentClientError.http(let status, _, _, _) = error, status == 408 || status == 504 { return true }
-                    return false
-                }()
-                if !(deferBulk && isTimeout) {
+                if !(deferBulk && AgentTransportFailure.isTimeout(error)) {
                     onLinkFailure?(error)
                 }
                 guard fetchedAnyPage && (!fetchedItems.isEmpty || cursor != initialCursor) else { return }
