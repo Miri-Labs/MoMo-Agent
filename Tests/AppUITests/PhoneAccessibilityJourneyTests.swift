@@ -51,10 +51,12 @@ final class PhoneAccessibilityJourneyTests: XCTestCase {
         let later = app.buttons["稍后配对"]
         XCTAssertTrue(later.waitForExistence(timeout: 5))
         later.tap()
-        let more = app.buttons["library.more"]
-        XCTAssertTrue(more.waitForExistence(timeout: 10))
-        more.tap()
-        app.buttons["设置"].tap()
+        let chat = app.tabBars.buttons["聊天"]
+        XCTAssertTrue(chat.waitForExistence(timeout: 10))
+        chat.tap()
+        let settings = app.buttons["remote.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 15))
+        settings.tap()
         let speech = app.buttons["settings.speech.mac"]
         XCTAssertTrue(speech.waitForExistence(timeout: 5))
         speech.tap()
