@@ -1627,6 +1627,12 @@ public final class RemoteTaskStore {
         let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard (hasText || !attachments.isEmpty), text.utf8.count <= 16_384 else { throw StoreError.invalidSubmission }
         if !attachments.isEmpty { try AgentAttachment.validate(attachments) }
+        let hasImageAttachments = attachments.contains {
+            $0.kind == .image || $0.mediaType.lowercased().hasPrefix("image/")
+        }
+        if case .blocked(_, let message) = ContentSafetyGuard.evaluate(text: text, hasImageAttachments: hasImageAttachments) {
+            throw StoreError.contentPolicyBlocked(message)
+        }
         let maxSharedSeq = messages.lazy.filter { $0.sourceSession == nil }.map(\.seq).max()
         let anchorSeq: Int? = if let maxSharedSeq {
             max(messageCursor, maxSharedSeq)
@@ -4646,11 +4652,12 @@ public final class RemoteTaskStore {
     }
 
     public enum StoreError: Error, LocalizedError {
-        case invalidJournal, invalidSubmission, unsupportedServer, unsupportedRecordingReferences, unsupportedBinaryAttachmentUpload, recordingReferenceChanged, draftOccupied, invalidResponse, expiredReceipt, unknownOutcome
+        case invalidJournal, invalidSubmission, contentPolicyBlocked(String), unsupportedServer, unsupportedRecordingReferences, unsupportedBinaryAttachmentUpload, recordingReferenceChanged, draftOccupied, invalidResponse, expiredReceipt, unknownOutcome
         public var errorDescription: String? {
             switch self {
             case .invalidJournal: String(localized: "任务记录无法读取或属于另一台 Mac，原文件已保留。")
             case .invalidSubmission: String(localized: "请输入不超过 16 KB 的文字。")
+            case .contentPolicyBlocked(let message): message
             case .unsupportedServer: String(localized: "Mac 尚不支持持久任务投递，请检查运行版本。")
             case .unsupportedRecordingReferences: String(localized: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。")
             case .unsupportedBinaryAttachmentUpload: String(localized: "Mac 端尚不支持高清原图独立上传，请更新 Mac 上的 MoMo Agent 后重试。")
