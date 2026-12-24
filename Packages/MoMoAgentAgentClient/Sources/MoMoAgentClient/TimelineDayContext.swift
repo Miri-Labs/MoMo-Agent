@@ -111,6 +111,34 @@ public struct DayWeatherSummary: Codable, Equatable, Sendable {
 }
 
 public struct DaySunSummary: Codable, Equatable, Sendable {
+    public enum EventKind: String, Equatable, Sendable {
+        case sunrise
+        case sunset
+
+        public var symbolName: String {
+            switch self {
+            case .sunrise: return "sunrise.fill"
+            case .sunset: return "sunset.fill"
+            }
+        }
+
+        public var displayTitle: String {
+            switch self {
+            case .sunrise: return String(localized: "日出")
+            case .sunset: return String(localized: "日落")
+            }
+        }
+
+        public var accessibilityID: String {
+            "timeline.ambient.\(rawValue)"
+        }
+    }
+
+    public struct Event: Equatable, Sendable {
+        public let kind: EventKind
+        public let timestamp: Date
+    }
+
     public let sunrise: Date?
     public let sunset: Date?
     public let timezoneOffsetSeconds: Int?
@@ -126,6 +154,26 @@ public struct DaySunSummary: Codable, Equatable, Sendable {
         self.sunset = sunset
         self.timezoneOffsetSeconds = timezoneOffsetSeconds
         self.source = source
+    }
+
+    /// Chronological solar events (sunrise, sunset) that have already occurred by `now`.
+    public func occurredEvents(by now: Date) -> [Event] {
+        var events: [Event] = []
+        if let sunrise, sunrise <= now {
+            events.append(Event(kind: .sunrise, timestamp: sunrise))
+        }
+        if let sunset, sunset <= now {
+            events.append(Event(kind: .sunset, timestamp: sunset))
+        }
+        return events.sorted {
+            if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+            return $0.kind == .sunrise && $1.kind == .sunset
+        }
+    }
+
+    /// Chronological solar timestamps on this day, used to schedule lightweight UI transition wakeups.
+    public var orderedTimestamps: [Date] {
+        [sunrise, sunset].compactMap { $0 }.sorted()
     }
 }
 

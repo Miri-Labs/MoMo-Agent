@@ -204,7 +204,7 @@ final class TimelineDayContextStore {
         guard !Task.isCancelled else { return }
 
         // Offline / Personal-Team / quota-exhausted fallback: compute local NOAA sunrise & sunset from coordinates.
-        if nextSun?.sunset == nil, let coarse,
+        if nextSun == nil, let coarse,
            let solar = SolarCalculator.solarTimes(
             year: day.year,
             month: day.month,
