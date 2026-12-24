@@ -142,6 +142,9 @@ final class PhoneRuntime {
         remoteAgent.hasPendingAudioUpload = { [weak uploader] in
             uploader?.hasPendingWork == true
         }
+        remoteAgent.shouldDeferBulkBackgroundSync = { [weak uploader] in
+            uploader?.shouldDeferBulkBackgroundSync == true
+        }
         remoteAgent.onAudioRelayCycle = { [weak uploader] deadline in
             try await uploader?.deliverInBackgroundPass(deadline: deadline)
         }

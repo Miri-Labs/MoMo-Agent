@@ -195,14 +195,24 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
-def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResult:
+def _parse_phone_link_window(data_dir: Path, window_minutes: int = 30) -> tuple[dict | None, str | None]:
+    """Read and aggregate recent `access/phone-link.log` metrics once for traffic & transfer checks."""
     log_path = data_dir / "access/phone-link.log"
     if not log_path.exists():
-        return CheckResult("phone_link_traffic", "SKIP", "phone-link.log not found", {})
+        return None, "missing"
     try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # Cap tail read to 512 KiB so even unrotated multi-MB logs stay well under the <300ms doctor budget.
+        with log_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size > 524_288:
+                fh.seek(size - 524_288)
+                fh.readline()  # discard partial leading line
+            else:
+                fh.seek(0)
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
     except OSError as exc:
-        return CheckResult("phone_link_traffic", "WARN", f"Cannot read phone-link.log: {type(exc).__name__}", {})
+        return None, f"error:{type(exc).__name__}"
 
     events: list[tuple[float, str, str, str]] = []
     for line in lines:
@@ -210,7 +220,7 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
         if m:
             events.append((float(m.group("ts")), m.group("attempt"), m.group("kind"), m.group("val")))
     if not events:
-        return CheckResult("phone_link_traffic", "SKIP", "No structured events in phone-link.log", {})
+        return None, "empty"
 
     newest_ts = events[-1][0]
     cutoff = newest_ts - max(60, window_minutes * 60)
@@ -221,6 +231,7 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
     started: dict[str, tuple[float, str]] = {}
     receive_body_attempts: set[str] = set()
     route_counts: dict[str, int] = defaultdict(int)
+    route_2xx: dict[str, int] = defaultdict(int)
     route_latencies_ms: dict[str, list[float]] = defaultdict(list)
     status_5xx: dict[str, int] = defaultdict(int)
     client_body_drops: dict[str, int] = defaultdict(int)
@@ -244,8 +255,45 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
                     code = int(val)
                     if dropped_body or code == 408:
                         client_body_drops[route] += 1
+                    elif 200 <= code < 300:
+                        route_2xx[route] += 1
                     elif code >= 500:
                         status_5xx[route] += 1
+
+    # Also count uploads aborted mid-body before a response line was logged.
+    for attempt in receive_body_attempts:
+        info = started.get(attempt)
+        if info:
+            client_body_drops[info[1]] += 1
+
+    return {
+        "span_minutes": span_minutes,
+        "route_counts": route_counts,
+        "route_2xx": route_2xx,
+        "route_latencies_ms": route_latencies_ms,
+        "status_5xx": status_5xx,
+        "client_body_drops": client_body_drops,
+    }, None
+
+
+def check_phone_link_log(
+    data_dir: Path,
+    window_minutes: int = 30,
+    parsed: tuple[dict | None, str | None] | None = None,
+) -> CheckResult:
+    agg, err = _parse_phone_link_window(data_dir, window_minutes=window_minutes) if parsed is None else parsed
+    if agg is None:
+        if err == "missing":
+            return CheckResult("phone_link_traffic", "SKIP", "phone-link.log not found", {})
+        if err == "empty":
+            return CheckResult("phone_link_traffic", "SKIP", "No structured events in phone-link.log", {})
+        return CheckResult("phone_link_traffic", "WARN", f"Cannot read phone-link.log: {(err or '').removeprefix('error:')}", {})
+
+    span_minutes = agg["span_minutes"]
+    route_counts = agg["route_counts"]
+    route_latencies_ms = agg["route_latencies_ms"]
+    status_5xx = agg["status_5xx"]
+    client_body_drops = agg["client_body_drops"]
 
     route_stats = {}
     storm_routes: list[str] = []
@@ -307,14 +355,27 @@ def check_phone_link_log(data_dir: Path, window_minutes: int = 30) -> CheckResul
     )
 
 
-def check_desktop_webrtc(data_dir: Path, daemon_started_at: float | None) -> CheckResult:
+def _load_network_timing(data_dir: Path) -> tuple[dict | None, str | None]:
     nt_path = data_dir / "tailscale/network-timing.json"
     if not nt_path.exists():
-        return CheckResult("desktop_webrtc_quality", "SKIP", "network-timing.json not found", {})
+        return None, "missing"
     try:
         doc = json.loads(nt_path.read_text(encoding="utf-8"))
+        return (doc if isinstance(doc, dict) else {}), None
     except Exception as exc:
-        return CheckResult("desktop_webrtc_quality", "WARN", f"Cannot parse network-timing.json: {type(exc).__name__}", {})
+        return None, f"error:{type(exc).__name__}"
+
+
+def check_desktop_webrtc(
+    data_dir: Path,
+    daemon_started_at: float | None,
+    network_timing: tuple[dict | None, str | None] | None = None,
+) -> CheckResult:
+    doc, err = _load_network_timing(data_dir) if network_timing is None else network_timing
+    if doc is None:
+        if err == "missing":
+            return CheckResult("desktop_webrtc_quality", "SKIP", "network-timing.json not found", {})
+        return CheckResult("desktop_webrtc_quality", "WARN", f"Cannot parse network-timing.json: {(err or '').removeprefix('error:')}", {})
 
     sending = [
         e for e in doc.get("requests", [])
@@ -577,13 +638,168 @@ def check_mac_app_process_health(
     )
 
 
+def check_audio_transfer_health(
+    data_dir: Path,
+    window_minutes: int = 30,
+    parsed: tuple[dict | None, str | None] | None = None,
+    network_timing: tuple[dict | None, str | None] | None = None,
+) -> CheckResult:
+    """Audit end-to-end audio upload stability, Tailscale DERP vs direct routing,
+    summary backfill storms, and Mac audio_chunks backlog/lag (strictly privacy-safe).
+    """
+    issues_warn: list[str] = []
+    issues_fail: list[str] = []
+    details: dict[str, object] = {}
+    observed_any_source = False
+
+    # 1. Recent audio upload drop rate & latency (reuses parsed access/phone-link.log)
+    agg, _ = _parse_phone_link_window(data_dir, window_minutes=window_minutes) if parsed is None else parsed
+    if agg is not None:
+        observed_any_source = True
+        span_minutes = max(1.0, agg["span_minutes"])
+        audio_routes = ("/context/v1/audio/chunks", "/context/v1/audio/chunks/batch")
+        audio_attempts = sum(agg["route_counts"].get(r, 0) for r in audio_routes)
+        audio_ok = sum(agg["route_2xx"].get(r, 0) for r in audio_routes)
+        audio_drops = sum(agg["client_body_drops"].get(r, 0) for r in audio_routes)
+        audio_latencies_ms = [ms for r in audio_routes for ms in agg["route_latencies_ms"].get(r, [])]
+        summary_completed_count = agg["route_counts"].get("/context/v1/summaries/completed", 0)
+
+        drop_rate_pct = round((audio_drops / audio_attempts) * 100.0, 1) if audio_attempts > 0 else 0.0
+        p50_ms = round(_percentile(audio_latencies_ms, 0.50), 1) if audio_latencies_ms else None
+        p95_ms = round(_percentile(audio_latencies_ms, 0.95), 1) if audio_latencies_ms else None
+        summary_rpm = round(summary_completed_count / span_minutes, 2)
+        details["audio_upload"] = {
+            "window_span_minutes": round(span_minutes, 1),
+            "attempts": audio_attempts,
+            "succeeded": audio_ok,
+            "drops_408": audio_drops,
+            "drop_rate_pct": drop_rate_pct,
+            "p50_ms": p50_ms,
+            "p95_ms": p95_ms,
+            "summaries_completed_requests": summary_completed_count,
+            "summaries_completed_rpm": summary_rpm,
+        }
+        if audio_attempts >= 10 and drop_rate_pct >= 50.0:
+            issues_fail.append(f"audio upload drop rate {drop_rate_pct}% ({audio_drops}/{audio_attempts})")
+        elif (audio_attempts >= 5 and drop_rate_pct >= 10.0) or audio_drops >= 3:
+            issues_warn.append(f"elevated audio 408 drops {drop_rate_pct}% ({audio_drops}/{audio_attempts})")
+        if p50_ms is not None and p50_ms > 5000.0 and audio_attempts >= 3:
+            issues_warn.append(f"slow audio uploads (p50={p50_ms}ms)")
+        if summary_completed_count >= 20 and summary_rpm > 4.0:
+            issues_warn.append(f"summary backfill storm ({summary_completed_count} reqs, {summary_rpm}/min)")
+
+    # 2. Tailscale route ratio (strict allowlist: peer `online` and `route` only; never read IPs)
+    doc, _ = _load_network_timing(data_dir) if network_timing is None else network_timing
+    routes_list = doc.get("routes") if isinstance(doc, dict) else None
+    if isinstance(routes_list, list):
+        online_routes = [
+            str(p.get("route", "")).lower()
+            for entry in routes_list[-20:] if isinstance(entry, dict)
+            for p in (entry.get("peers") if isinstance(entry.get("peers"), list) else ()) if isinstance(p, dict)
+            and str(p.get("online", "")).lower() in ("yes", "true", "1")
+        ]
+        direct_samples = online_routes.count("direct")
+        derp_samples = online_routes.count("derp")
+        total_route_samples = direct_samples + derp_samples
+        if total_route_samples > 0:
+            observed_any_source = True
+            direct_pct = round((direct_samples / total_route_samples) * 100.0, 1)
+            details["tailscale_route"] = {
+                "direct_samples": direct_samples,
+                "derp_samples": derp_samples,
+                "direct_pct": direct_pct,
+            }
+            if derp_samples >= 5 and direct_samples == 0:
+                issues_warn.append(f"Tailscale 100% DERP relay (0/{total_route_samples} direct)")
+
+    # 3. Mac audio_chunks queue & recent 24h upload lag / failure stats
+    db_path = data_dir / "context/context.sqlite"
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            try:
+                has_audio_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_chunks'"
+                ).fetchone() is not None
+                if has_audio_table:
+                    observed_any_source = True
+                    status_rows = conn.execute(
+                        "SELECT transcription_status, COUNT(*) FROM audio_chunks GROUP BY transcription_status"
+                    ).fetchall()
+                    statuses = {str(st): int(cnt) for st, cnt in status_rows}
+                    since_24h = time.time() - 86400.0
+                    recent_failed = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM audio_chunks WHERE transcription_status='failed' AND updated_at >= ?",
+                            (since_24h,),
+                        ).fetchone()[0]
+                    )
+                    lag_rows = conn.execute(
+                        """SELECT created_at - recorded_at FROM audio_chunks
+                           WHERE created_at >= ? AND recorded_at > 0
+                             AND created_at >= recorded_at AND (created_at - recorded_at) <= 86400""",
+                        (since_24h,),
+                    ).fetchall()
+                    lags = [float(r[0]) for r in lag_rows]
+                    lag_p50_s = round(_percentile(lags, 0.50), 1) if lags else None
+                    lag_p90_s = round(_percentile(lags, 0.90), 1) if lags else None
+                    details["mac_audio_queue"] = {
+                        "states": statuses,
+                        "recent_24h_failed": recent_failed,
+                        "recent_24h_upload_lag_p50_s": lag_p50_s,
+                        "recent_24h_upload_lag_p90_s": lag_p90_s,
+                    }
+                    pending_audio = statuses.get("pending", 0)
+                    if pending_audio > 30:
+                        issues_warn.append(f"Mac audio backlog ({pending_audio} pending chunks)")
+                    if recent_failed >= 10:
+                        issues_warn.append(f"{recent_failed} Mac speech chunk failures in last 24h")
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    if not observed_any_source:
+        return CheckResult("audio_transfer_health", "SKIP", "No audio transfer telemetry found", {})
+    if issues_fail:
+        return CheckResult("audio_transfer_health", "FAIL", "; ".join(issues_fail + issues_warn), details)
+    if issues_warn:
+        return CheckResult("audio_transfer_health", "WARN", "; ".join(issues_warn), details)
+
+    summary_parts: list[str] = []
+    au = details.get("audio_upload")
+    if isinstance(au, dict) and au.get("attempts", 0):
+        summary_parts.append(
+            f"{au['succeeded']}/{au['attempts']} uploads ok (408={au['drops_408']}, p50={au['p50_ms']}ms)"
+        )
+    tr = details.get("tailscale_route")
+    if isinstance(tr, dict):
+        summary_parts.append(f"direct={tr['direct_pct']}%")
+    mq = details.get("mac_audio_queue")
+    if isinstance(mq, dict):
+        st = mq.get("states", {})
+        summary_parts.append(
+            f"queue pending={st.get('pending', 0)}, failed_24h={mq.get('recent_24h_failed', 0)}"
+            + (f", lag_p50={mq['recent_24h_upload_lag_p50_s']}s" if mq.get("recent_24h_upload_lag_p50_s") is not None else "")
+        )
+    return CheckResult(
+        "audio_transfer_health",
+        "PASS",
+        "; ".join(summary_parts) if summary_parts else "Transfer telemetry healthy",
+        details,
+    )
+
+
 def run_doctor(data_dir: Path, window_minutes: int = 30, probe: bool = True) -> dict:
     pid, started_at, alive = _daemon_info(data_dir)
+    parsed_link = _parse_phone_link_window(data_dir, window_minutes=window_minutes)
+    network_timing = _load_network_timing(data_dir)
     results = [
         check_sqlite_jobs(data_dir),
         check_runtime_log(data_dir),
-        check_phone_link_log(data_dir, window_minutes=window_minutes),
-        check_desktop_webrtc(data_dir, daemon_started_at=started_at if alive else None),
+        check_phone_link_log(data_dir, window_minutes=window_minutes, parsed=parsed_link),
+        check_audio_transfer_health(data_dir, window_minutes=window_minutes, parsed=parsed_link, network_timing=network_timing),
+        check_desktop_webrtc(data_dir, daemon_started_at=started_at if alive else None, network_timing=network_timing),
     ]
     if probe:
         results.append(check_mac_app_process_health())

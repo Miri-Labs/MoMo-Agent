@@ -79,6 +79,12 @@ final class AudioUploadCoordinator {
         pendingUploadHint || pendingCount > 0 || failedCount > 0
     }
 
+    /// True when the link is currently slow (e.g. Tailscale DERP) and audio uploads are
+    /// actively running or have fresh pending work (excluding idle backed-off `failedCount`).
+    var shouldDeferBulkBackgroundSync: Bool {
+        slowLinkBreatherRequired && (isUploading || pendingUploadHint || pendingCount > 0)
+    }
+
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let speechStatusProvider: @MainActor () -> MacSpeechStatusProbe?
     @ObservationIgnored private let deviceID: UUID
@@ -456,6 +462,15 @@ final class AudioUploadCoordinator {
         uploadedAny: Bool
     ) -> Bool {
         if !uploadedAny {
+            if let bps = measuredBytesPerSec, bps.isFinite, bps > 0 {
+                let rawSeconds = Double(max(1, chunkBytes)) / bps
+                // Never launch even the first chunk when recent measured throughput proves the
+                // remaining background grant cannot plausibly finish the body (avoids guaranteed
+                // mid-body kill into HTTP 408 on PhoneContextDelivery.expire()). Cap at 10s so a
+                // fresh 23s pass can still probe whether a previously slow link has recovered.
+                let firstChunkNeeded = min(10.0, max(3.0, rawSeconds * 0.9 + 1.0))
+                return remainingSeconds >= firstChunkNeeded
+            }
             return remainingSeconds >= 3.0
         }
         let estimatedNeeded: Double
@@ -658,10 +673,16 @@ final class AudioUploadCoordinator {
         }
 
         var uploadedAny = false
+        var uploadedSpeechInPass = false
         var supportsVerifiedReceipts = true
         var firstBlockingError: Error?
+        var lastIsolatedTimeoutError: Error?
+        var inPassConsecutiveTimeouts = 0
         var reportedAuthError = false
-        var attemptedInPass = Set<UUID>()
+        // Only tracks chunks that failed/were skipped in this pass; uploaded chunks already
+        // leave `pendingMacAudioUploads`, and over-fetching by `failedInPass.count` prevents
+        // an expired 3s retry backoff from prematurely ending the pass on slow DERP (`fetchLimit = 1`).
+        var failedInPass = Set<UUID>()
         let allowMultiChunkBatches = ownsBackgroundGrant
         let effectiveTimeout: TimeInterval = ownsBackgroundGrant ? max(requestTimeout, 60) : requestTimeout
 
@@ -669,7 +690,7 @@ final class AudioUploadCoordinator {
             if await waitForPriorityTransferYieldIfNeeded(deadline: backgroundDeadline) {
                 break
             }
-            if let deadline = backgroundDeadline, uploadedAny, Self.secondsRemaining(until: deadline) < 2.5 {
+            if let deadline = backgroundDeadline, Self.secondsRemaining(until: deadline) < (uploadedAny ? 2.5 : 3.0) {
                 // Stop before disk read/transcode once remaining grant cannot fit even a fast chunk.
                 break
             }
@@ -684,20 +705,29 @@ final class AudioUploadCoordinator {
                     max(effectiveMaxChunks, effectiveMaxChunks * effectiveConcurrentBatches)
                 )
             }
-            // Interleave 2 newest : 1 oldest so live chunks stay responsive while backlog/failed holes never starve.
+            // 3-lane priority: `pendingMacAudioUploads` orders speech/unknown (`speech_priority = 0`)
+            // strictly ahead of likely-silent (`speech_priority = 1`), interleaving 2 newest : 1 oldest.
+            // On slow background passes where speech already uploaded, exclude silent chunks so
+            // remaining short OS seconds go straight to syncing those fresh transcripts.
+            let includeSilent = !(backgroundDeadline != nil && slowLinkBreatherRequired && uploadedSpeechInPass)
             let preferOldest = (pendingCount + failedCount) > 1 && uploadsSinceOldestBackfill >= 2
-            guard var pending = try? await archive.pendingMacAudioUploads(limit: fetchLimit, oldestFirst: preferOldest) else { break }
-            var batch = pending.filter { !attemptedInPass.contains($0.chunkID) }
+            let queryLimit = min(128, fetchLimit + failedInPass.count)
             var usedOldestOrder = preferOldest
+            guard var pending = try? await archive.pendingMacAudioUploads(
+                limit: queryLimit, oldestFirst: preferOldest, includeSilent: includeSilent
+            ) else { break }
+            var batch = Array(pending.filter { !failedInPass.contains($0.chunkID) }.prefix(fetchLimit))
             if batch.isEmpty && preferOldest {
                 usedOldestOrder = false
-                pending = (try? await archive.pendingMacAudioUploads(limit: fetchLimit, oldestFirst: false)) ?? []
-                batch = pending.filter { !attemptedInPass.contains($0.chunkID) }
+                pending = (try? await archive.pendingMacAudioUploads(
+                    limit: queryLimit, oldestFirst: false, includeSilent: includeSilent
+                )) ?? []
+                batch = Array(pending.filter { !failedInPass.contains($0.chunkID) }.prefix(fetchLimit))
+            }
+            if batch.contains(where: { !$0.isLikelySilent }) {
+                batch.removeAll(where: \.isLikelySilent)
             }
             if batch.isEmpty { break }
-            for chunk in batch {
-                attemptedInPass.insert(chunk.chunkID)
-            }
             var uploadedInIteration = 0
 
             // Prepare payloads (disk read + SHA-256 + >460 KB AAC transcode) off-MainActor in parallel.
@@ -725,6 +755,7 @@ final class AudioUploadCoordinator {
                     )
                     readyItems.append(ReadyUploadItem(chunk: chunk, payload: payload, meta: meta))
                 case .failed(let chunk, let error):
+                    failedInPass.insert(chunk.chunkID)
                     let kind = Self.classifyUploadError(error)
                     let displayMsg = Self.userFacingErrorMessage(for: error)
                     logger.warning("Failed preparing chunk \(chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
@@ -751,6 +782,9 @@ final class AudioUploadCoordinator {
             let retryReceipts = await recoverReceipts(for: readyItems.filter { $0.chunk.isRetry }, client: client,
                                                    supported: &supportsVerifiedReceipts)
             if !retryReceipts.isEmpty {
+                if readyItems.contains(where: { retryReceipts.contains($0.chunk.chunkID) && !$0.chunk.isLikelySilent }) {
+                    uploadedSpeechInPass = true
+                }
                 readyItems.removeAll { retryReceipts.contains($0.chunk.chunkID) }
                 uploadedAny = true
             }
@@ -760,7 +794,8 @@ final class AudioUploadCoordinator {
                 continue
             }
             if let newestRecordedAt = readyItems.map(\.chunk.recordedAt).max() {
-                isBackfillingOlderAudio = Date().timeIntervalSince(newestRecordedAt) > 10 * 60
+                isBackfillingOlderAudio = readyItems.allSatisfy(\.chunk.isLikelySilent)
+                    || Date().timeIntervalSince(newestRecordedAt) > 10 * 60
             }
 
             var hitTransportOutage = false
@@ -779,14 +814,6 @@ final class AudioUploadCoordinator {
                 )
                 let maxInFlight = max(1, effectiveConcurrentBatches)
                 let activeBatches = Array(allBatches.prefix(maxInFlight))
-                if allBatches.count > maxInFlight {
-                    // Defer overflow batches to the next iteration so throughput measurement adapts batch size first.
-                    for deferredBatch in allBatches.dropFirst(maxInFlight) {
-                        for item in deferredBatch {
-                            attemptedInPass.remove(item.chunk.chunkID)
-                        }
-                    }
-                }
                 let batchStart = Date()
                 let batchResults = await Self.uploadHTTPBatchesConcurrently(
                     batches: activeBatches,
@@ -814,6 +841,7 @@ final class AudioUploadCoordinator {
                         for item in groupItems {
                             let expectedID = item.chunk.chunkID.uuidString.lowercased()
                             guard let r = byID[expectedID] else {
+                                failedInPass.insert(item.chunk.chunkID)
                                 let mismatch = UploadError.receiptIntegrityMismatch(
                                     expectedChunkID: expectedID,
                                     expectedSHA: item.payload.sha256
@@ -832,6 +860,7 @@ final class AudioUploadCoordinator {
                                       let rSHA = r.sha256,
                                       rSHA.lowercased() == item.payload.sha256.lowercased(),
                                       let sourceID = r.sourceId, sourceID.lowercased() == item.expectedSourceID else {
+                                    failedInPass.insert(item.chunk.chunkID)
                                     let mismatch = UploadError.receiptIntegrityMismatch(
                                         expectedChunkID: expectedID,
                                         expectedSHA: item.payload.sha256
@@ -848,6 +877,7 @@ final class AudioUploadCoordinator {
                                 verifiedReceipts.append((chunkID: item.chunk.chunkID, remoteSHA256: rSHA, remoteSourceID: sourceID))
                                 transcodeCleanupChunks.append(item.chunk)
                             } else {
+                                failedInPass.insert(item.chunk.chunkID)
                                 let itemErr = AgentClientError.http(
                                     status: r.status ?? 400,
                                     code: nil,
@@ -908,21 +938,37 @@ final class AudioUploadCoordinator {
                             firstBlockingError = firstBlockingError ?? error
                             hitTransportOutage = true
                         case .transportOutage:
-                            onLinkFailure(error)
                             let timedOut = Self.isTimeoutError(error)
                             if timedOut {
                                 recentTimeout408Count += 1
+                                inPassConsecutiveTimeouts += 1
+                                lastIsolatedTimeoutError = error
                             }
                             downshiftAfterTransportFailure(batchTimedOut: timedOut)
                             // If a multi-chunk batch timed out (common on slow DERP links), immediately fall back
-                            // to serial single-chunk upload instead of parking the whole batch in backoff.
+                            // to serial single-chunk upload WITHOUT prematurely calling onLinkFailure/tearing down
+                            // the tunnel; `inPassConsecutiveTimeouts` is now >= 1 so one subsequent serial timeout escalates.
                             if timedOut && groupItems.count > 1 && ownsBackgroundGrant {
                                 let recovered = await recoverReceipts(for: groupItems, client: client, supported: &supportsVerifiedReceipts)
-                                if !recovered.isEmpty { uploadedAny = true }
+                                if !recovered.isEmpty {
+                                    uploadedAny = true
+                                    uploadedInIteration += recovered.count
+                                    if groupItems.contains(where: { recovered.contains($0.chunk.chunkID) && !$0.chunk.isLikelySilent }) {
+                                        uploadedSpeechInPass = true
+                                    }
+                                    if recovered.count == groupItems.count {
+                                        inPassConsecutiveTimeouts = 0
+                                        if firstBlockingError == nil { lastError = nil }
+                                    }
+                                }
                                 fallbackSingles.append(contentsOf: groupItems.filter { !recovered.contains($0.chunk.chunkID) })
                             } else {
+                                if !hitTransportOutage {
+                                    onLinkFailure(error)
+                                }
                                 let delay = nextTransportRetryDelay()
                                 for item in groupItems {
+                                    failedInPass.insert(item.chunk.chunkID)
                                     try? await archive.markMacAudioChunkFailed(
                                         chunkID: item.chunk.chunkID,
                                         error: displayMsg,
@@ -954,10 +1000,14 @@ final class AudioUploadCoordinator {
                                 batchChunkCount: verifiedReceipts.count
                             )
                             consecutiveTransportOutages = 0
+                            inPassConsecutiveTimeouts = 0
                             lastError = nil
                         }
                         lastUploadedAt = Date()
                         uploadedAny = true
+                        if transcodeCleanupChunks.contains(where: { !$0.isLikelySilent }) {
+                            uploadedSpeechInPass = true
+                        }
                         uploadedInIteration += verifiedReceipts.count
                     } catch {
                         firstBlockingError = firstBlockingError ?? error
@@ -1013,6 +1063,7 @@ final class AudioUploadCoordinator {
                                     expectedChunkID: expectedChunkID,
                                     expectedSHA: item.payload.sha256
                                 )
+                                failedInPass.insert(item.chunk.chunkID)
                                 lastError = mismatch.localizedDescription
                                 try? await archive.markMacAudioChunkFailed(
                                     chunkID: item.chunk.chunkID,
@@ -1030,11 +1081,15 @@ final class AudioUploadCoordinator {
                             Self.removeCachedTranscodeIfPresent(for: item.chunk)
                             recordSuccessfulTransfer(bytes: item.payload.data.count, elapsedSeconds: singleElapsed)
                             consecutiveTransportOutages = 0
+                            inPassConsecutiveTimeouts = 0
                             lastUploadedAt = Date()
                             if firstBlockingError == nil {
                                 lastError = nil
                             }
                             uploadedAny = true
+                            if !item.chunk.isLikelySilent {
+                                uploadedSpeechInPass = true
+                            }
                             uploadedInIteration += 1
                             await refreshCounts()
                             if slowLinkBreatherRequired && idx + 1 < fallbackSingles.count && !Task.isCancelled {
@@ -1042,54 +1097,18 @@ final class AudioUploadCoordinator {
                             }
                         } catch {
                             if Task.isCancelled { break }
-                            let kind = Self.classifyUploadError(error)
-                            let displayMsg = Self.userFacingErrorMessage(for: error)
-                            logger.warning("Failed uploading chunk \(item.chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
-                            lastError = displayMsg
-                            switch kind {
-                            case .unauthorized:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false,
-                                    retryDelay: 60
-                                )
-                                if !reportedAuthError {
-                                    reportedAuthError = true
-                                    onAuthenticationRequired(error)
-                                }
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            case .permanentChunkError:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: true
-                                )
-                                Self.removeCachedTranscodeIfPresent(for: item.chunk)
-                            case .transientChunkError:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                            case .transportOutage:
-                                onLinkFailure(error)
-                                if Self.isTimeoutError(error) {
-                                    recentTimeout408Count += 1
-                                }
-                                downshiftAfterTransportFailure()
-                                let delay = nextTransportRetryDelay()
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: displayMsg,
-                                    permanent: false,
-                                    retryDelay: delay
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            }
+                            failedInPass.insert(item.chunk.chunkID)
+                            _ = await handleSingleChunkFailure(
+                                item: item,
+                                error: error,
+                                reportedAuthError: &reportedAuthError,
+                                firstBlockingError: &firstBlockingError,
+                                lastIsolatedTimeoutError: &lastIsolatedTimeoutError,
+                                inPassConsecutiveTimeouts: &inPassConsecutiveTimeouts,
+                                hitTransportOutage: &hitTransportOutage,
+                                allowBreatherSleep: true,
+                                backgroundDeadline: backgroundDeadline
+                            )
                             if hitTransportOutage { break }
                         }
                     }
@@ -1107,6 +1126,7 @@ final class AudioUploadCoordinator {
                     var verifiedReceipts: [(chunkID: UUID, remoteSHA256: String, remoteSourceID: String)] = []
                     var transcodeCleanupChunks: [PendingMacAudioChunk] = []
                     var succeededBytes = 0
+                    var sawTimeoutInWave = false
 
                     for (item, result) in singleResults {
                         switch result {
@@ -1116,6 +1136,7 @@ final class AudioUploadCoordinator {
                                   receipt.chunkId.lowercased() == expectedChunkID,
                                   receipt.sourceId.lowercased() == item.expectedSourceID,
                                   receipt.sha256.lowercased() == item.payload.sha256.lowercased() else {
+                                failedInPass.insert(item.chunk.chunkID)
                                 let mismatch = UploadError.receiptIntegrityMismatch(
                                     expectedChunkID: expectedChunkID,
                                     expectedSHA: item.payload.sha256
@@ -1135,56 +1156,19 @@ final class AudioUploadCoordinator {
 
                         case .failure(let error):
                             if Task.isCancelled { break }
-                            let kind = Self.classifyUploadError(error)
-                            let displayMsg = Self.userFacingErrorMessage(for: error)
-                            logger.warning("Failed uploading chunk \(item.chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
-                            lastError = displayMsg
-                            switch kind {
-                            case .unauthorized:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false,
-                                    retryDelay: 60
-                                )
-                                if !reportedAuthError {
-                                    reportedAuthError = true
-                                    onAuthenticationRequired(error)
-                                }
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            case .permanentChunkError:
-                                // Isolate poison/missing/corrupt chunk permanently so older healthy chunks are NEVER head-of-line blocked.
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: true
-                                )
-                                Self.removeCachedTranscodeIfPresent(for: item.chunk)
-                            case .transientChunkError:
-                                // Back off just this chunk (e.g. receipt/in-transit SHA mismatch) and keep advancing healthy chunks.
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                            case .transportOutage:
-                                onLinkFailure(error)
-                                if Self.isTimeoutError(error) {
-                                    recentTimeout408Count += 1
-                                }
-                                downshiftAfterTransportFailure()
-                                let delay = nextTransportRetryDelay()
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: displayMsg,
-                                    permanent: false,
-                                    retryDelay: delay
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            }
+                            failedInPass.insert(item.chunk.chunkID)
+                            let timedOut = await handleSingleChunkFailure(
+                                item: item,
+                                error: error,
+                                reportedAuthError: &reportedAuthError,
+                                firstBlockingError: &firstBlockingError,
+                                lastIsolatedTimeoutError: &lastIsolatedTimeoutError,
+                                inPassConsecutiveTimeouts: &inPassConsecutiveTimeouts,
+                                hitTransportOutage: &hitTransportOutage,
+                                allowBreatherSleep: false,
+                                backgroundDeadline: backgroundDeadline
+                            )
+                            if timedOut { sawTimeoutInWave = true }
                         }
                     }
 
@@ -1194,13 +1178,18 @@ final class AudioUploadCoordinator {
                             for chunk in transcodeCleanupChunks {
                                 Self.removeCachedTranscodeIfPresent(for: chunk)
                             }
-                            if !hitTransportOutage && firstBlockingError == nil {
+                            // Never undo a partial-wave timeout downshift or clear timeout streak if any chunk in this wave timed out.
+                            if !hitTransportOutage && firstBlockingError == nil && !sawTimeoutInWave {
                                 recordSuccessfulTransfer(bytes: succeededBytes, elapsedSeconds: singlesElapsed)
                                 consecutiveTransportOutages = 0
+                                inPassConsecutiveTimeouts = 0
                                 lastError = nil
                             }
                             lastUploadedAt = Date()
                             uploadedAny = true
+                            if transcodeCleanupChunks.contains(where: { !$0.isLikelySilent }) {
+                                uploadedSpeechInPass = true
+                            }
                             uploadedInIteration += verifiedReceipts.count
                         } catch {
                             firstBlockingError = firstBlockingError ?? error
@@ -1215,7 +1204,7 @@ final class AudioUploadCoordinator {
             }
             await refreshCounts()
             if hitTransportOutage || hitBackgroundDeadline { break }
-            if slowLinkBreatherRequired && !Task.isCancelled {
+            if slowLinkBreatherRequired && (pendingCount > 0 || failedCount > 0) && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
             }
         }
@@ -1229,7 +1218,99 @@ final class AudioUploadCoordinator {
                 await syncRemoteTranscriptsFromMac()
             }
         }
+        if firstBlockingError == nil && !uploadedAny, let isolated = lastIsolatedTimeoutError {
+            return isolated
+        }
         return firstBlockingError
+    }
+
+    /// Unified single-chunk upload failure handler for both serial and concurrent modes.
+    /// Returns `true` when the failure was a timeout/408 (used by concurrent waves to avoid
+    /// undoing downshift on partial success).
+    private func handleSingleChunkFailure(
+        item: ReadyUploadItem,
+        error: Error,
+        reportedAuthError: inout Bool,
+        firstBlockingError: inout Error?,
+        lastIsolatedTimeoutError: inout Error?,
+        inPassConsecutiveTimeouts: inout Int,
+        hitTransportOutage: inout Bool,
+        allowBreatherSleep: Bool,
+        backgroundDeadline: ContinuousClock.Instant?
+    ) async -> Bool {
+        let kind = Self.classifyUploadError(error)
+        let displayMsg = Self.userFacingErrorMessage(for: error)
+        logger.warning("Failed uploading chunk \(item.chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
+        lastError = displayMsg
+        switch kind {
+        case .unauthorized:
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: error.localizedDescription,
+                permanent: false,
+                retryDelay: 60
+            )
+            if !reportedAuthError {
+                reportedAuthError = true
+                onAuthenticationRequired(error)
+            }
+            firstBlockingError = firstBlockingError ?? error
+            hitTransportOutage = true
+            return false
+        case .permanentChunkError:
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: error.localizedDescription,
+                permanent: true
+            )
+            Self.removeCachedTranscodeIfPresent(for: item.chunk)
+            return false
+        case .transientChunkError:
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: error.localizedDescription,
+                permanent: false
+            )
+            firstBlockingError = firstBlockingError ?? error
+            return false
+        case .transportOutage:
+            let timedOut = Self.isTimeoutError(error)
+            downshiftAfterTransportFailure()
+            let delay = nextTransportRetryDelay()
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: displayMsg,
+                permanent: false,
+                retryDelay: delay
+            )
+            if timedOut {
+                recentTimeout408Count += 1
+                inPassConsecutiveTimeouts += 1
+                lastIsolatedTimeoutError = error
+                if inPassConsecutiveTimeouts >= 2 {
+                    if !hitTransportOutage {
+                        onLinkFailure(error)
+                    }
+                    firstBlockingError = firstBlockingError ?? error
+                    hitTransportOutage = true
+                } else if allowBreatherSleep && !Task.isCancelled {
+                    // Isolated single 408/timeout on a slow DERP link: downshift to serial,
+                    // park just this chunk briefly, take a short breather, and keep draining
+                    // the remaining queue without spooking PhoneMacConnectionManager into a reconnect.
+                    let canSleep = backgroundDeadline.map { Self.secondsRemaining(until: $0) >= 4.0 } ?? true
+                    if canSleep {
+                        try? await Task.sleep(for: .milliseconds(800))
+                    }
+                }
+                return true
+            }
+            if !hitTransportOutage {
+                onLinkFailure(error)
+            }
+            firstBlockingError = firstBlockingError ?? error
+            hitTransportOutage = true
+            return false
+        }
     }
 
     /// Only disk-verified receipts can replace an upload. Older peers return ordinary status entries.
@@ -1269,15 +1350,7 @@ final class AudioUploadCoordinator {
     }
 
     private static func isTimeoutError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain,
-           URLError.Code(rawValue: nsError.code) == .timedOut {
-            return true
-        }
-        if case AgentClientError.http(let status, _, _, _) = error, status == 408 || status == 504 {
-            return true
-        }
-        return false
+        AgentTransportFailure.isTimeout(error)
     }
 
     private static func shouldFallbackFromBatchEndpoint(_ error: Error) -> Bool {

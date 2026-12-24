@@ -391,6 +391,11 @@ final class ArchiveDatabase: @unchecked Sendable {
                 }
             }
         }
+        // O(1) metadata-only schema migration for capture-time silence priority (0 = speech/unknown, 1 = likely_silent).
+        // Kept outside `neededChunkCols` so upgrading 40k+ legacy chunks never runs a full-table manifest rewrite.
+        if !chunkCols.contains("speech_priority") {
+            try execute("ALTER TABLE chunks ADD COLUMN speech_priority INTEGER NOT NULL DEFAULT 0")
+        }
 
         // Prune legacy unbounded reconcile_requests rows via the existing `reconcile_pending(pending, source_device)`
         // covering index BEFORE creating `reconcile_requests_response_id`, so upgrading a multi-GB database
