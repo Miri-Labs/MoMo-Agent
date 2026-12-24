@@ -454,25 +454,82 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pack["recent_journals"][0]["note"], "journal/2026-11/2026-11-17.md")
         self.assertIn("晚间关键拍板", pack["recent_journals"][0]["excerpt"])
         self.assertIn("必须提前锁稿", pack["recent_journals"][0]["excerpt"])
-        # Todo ledger stays out of shared `pack` (avoiding circular todo-fingerprint invalidation)
-        # while being attached on `bundle["todo_ledger"]` and injected into the briefing prompt.
+        # Todo ledger & recent_chat_for_dedupe stay out of shared `pack` (avoiding circular
+        # todo-fingerprint invalidation / assistant-reply cache busting) while being attached
+        # on `bundle` and injected into the briefing prompt.
         self.assertNotIn("todo_ledger", pack)
+        self.assertNotIn("recent_chat_for_dedupe", pack)
         ledger = bundle["todo_ledger"]
         self.assertEqual(ledger["open_todos"][0]["title"], carried["title"])
         self.assertEqual(ledger["open_todos"][0]["days_carried"], 3)
         self.assertIn("发送周报", ledger["completed_already"])
         self.assertTrue(any(d["title"] == "办签证材料" for d in ledger["recently_dismissed_5d"]))
-        # Recent chat dedupe includes both user & assistant chronologically.
-        dedupe = pack["recent_chat_for_dedupe"]
+        dedupe = bundle["recent_chat_for_dedupe"]
         self.assertEqual([t["role"] for t in dedupe], ["user", "assistant"])
-        # Pack retains physiology for Dream/callers, while briefing prompt strips it and injects todo_ledger.
+
+        # Assistant-only reply does NOT bust generate_today_todos evidence fingerprint.
+        sha_before = interest_reading._compute_today_todos_evidence_sha256(
+            "2026-11-17", pack, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+        )
+        chat_store2 = ProductStore(self.data / "runtime/conversation.sqlite", {"assistant_id": "test"})
+        try:
+            chat_store2.db.execute(
+                "INSERT INTO messages(id, role, content, run_id, source_key, created_at) VALUES (?,?,?,?,?,?)",
+                ("m3", "assistant", "好的，没问题。", "r2", "a:2", self.now_ts - 60),
+            )
+            chat_store2.db.commit()
+            bundle2 = morning_briefing.build_holistic_briefing_pack(self.data, chat_store2.db, now=self.now_ts)
+        finally:
+            chat_store2.db.close()
+        sha_after = interest_reading._compute_today_todos_evidence_sha256(
+            "2026-11-17", bundle2["pack"], dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+        )
+        self.assertEqual(sha_before, sha_after)
+
+        # Pack retains physiology for Dream/callers, while briefing prompt strips it and injects todo_ledger + dedupe.
         self.assertIsNotNone(pack["physiology_and_recovery"])
         prompt = morning_briefing.build_morning_briefing_prompt("2026-11-17", bundle)
         self.assertNotIn("physiology_and_recovery", prompt)
         self.assertIn("todo_ledger", prompt)
+        self.assertIn("recent_chat_for_dedupe", prompt)
         self.assertIn("回复书雅排期", prompt)
         self.assertIn("等欧莱雅确认 1/8 汇报顺序", prompt)
         self.assertIn("12月30日出发", prompt)
+
+    def test_condense_sections_and_todo_ledger_cross_day_edge_cases(self) -> None:
+        import interest_reading
+
+        # Single-line note > max_chars never returns empty; blockquotes are preserved.
+        single = "A" * 4000
+        self.assertEqual(len(morning_briefing._condense_markdown_sections(single, max_chars=3200)), 3200)
+        quoted = "# 会议\n\n## 上午\n> 客户原话：必须周五前封板。\n" + ("细节。" * 1500) + "\n\n## 晚上\n晚间拍板结论。"
+        condensed_q = morning_briefing._condense_markdown_sections(quoted, max_chars=1200)
+        self.assertIn("必须周五前封板", condensed_q)
+        self.assertIn("晚间拍板结论", condensed_q)
+
+        # 13-section hourly journal retains both 09:00 and 21:00 sections + body.
+        hourly = "# 2026-11-17\n\n" + "\n\n".join(
+            f"## {h:02d}:00 会议\n第 {h} 点关键决定：" + ("记录。" * 120)
+            for h in range(9, 22)
+        )
+        condensed_h = morning_briefing._condense_markdown_sections(hourly, max_chars=3200, per_section_chars=380)
+        self.assertIn("## 21:00 会议", condensed_h)
+        self.assertIn("第 21 点关键决定", condensed_h)
+
+        # Todo ledger handles `#` in data path, post-rollover yesterday completions, and unrolled prior open todos.
+        special_data = Path(self.tmp.name) / "Agent#2?test"
+        special_data.mkdir(parents=True, exist_ok=True)
+        ir_store = interest_reading.InterestReadingStore(special_data)
+        ir_store.add_manual_todo("2026-11-15", "work", "未滚转的旧待办", now=self.now_ts - 2 * 86400)
+        yest_done = ir_store.add_manual_todo("2026-11-16", "work", "昨晚刚发完合同", now=self.now_ts - 86400)
+        ir_store.toggle_todo("2026-11-16", yest_done["id"], True, now=self.now_ts - 12 * 3600)
+        ir_store.add_manual_todo("2026-11-17", "life", "今天买牛奶", now=self.now_ts - 3600)
+        ledger = morning_briefing._read_todo_ledger(special_data, day="2026-11-17", now=self.now_ts)
+        self.assertIsNotNone(ledger)
+        open_titles = [it["title"] for it in ledger["open_todos"]]
+        self.assertIn("未滚转的旧待办", open_titles)
+        self.assertIn("今天买牛奶", open_titles)
+        self.assertIn("昨晚刚发完合同", ledger["completed_already"])
 
     def test_normalize_two_stage_json_calm_day_and_truncated_json_safety(self) -> None:
         import memory_review
@@ -485,9 +542,9 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
           ],
           "items": [
             {
-              "headline": "**去首尔前只剩 3 个工作日**",
+              "headline": "**首尔** 与 **欧莱雅** 之间只剩 3 个工作日",
               "detail": "12 月 30 日出发，1 月 8 日要交付复盘。",
-              "evidence": "life/seoul.md × 11-16 日记"
+              "evidence": "> 依据：life/seoul.md × 11-16 日记"
             },
             {"headline": "第二条", "detail": "详情 2", "evidence": ""},
             {"headline": "第三条", "detail": "详情 3"},
@@ -499,28 +556,40 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         ```"""
         md = morning_briefing.normalize_generated_briefing("2026-11-17", raw_json)
         self.assertTrue(md.startswith("# 晨间简报 · 2026-11-17\n\n## 留意\n"))
-        self.assertIn("- **去首尔前只剩 3 个工作日**\n  12 月 30 日出发，1 月 8 日要交付复盘。\n  > 依据：life/seoul.md × 11-16 日记", md)
+        self.assertIn("- **首尔 与 欧莱雅 之间只剩 3 个工作日**\n  12 月 30 日出发，1 月 8 日要交付复盘。\n  > 依据：life/seoul.md × 11-16 日记", md)
         self.assertNotIn("****", md)
+        self.assertNotIn("> 依据：> 依据：", md)
         self.assertNotIn("第六条应被截断", md)
         self.assertTrue(morning_briefing.has_briefing_items(md))
 
-        # Chat formatter strips `> 依据：` metadata lines while preserving headline & detail.
-        chat_msg = memory_review.format_briefing_chat_message(md)
-        self.assertIn("去首尔前只剩 3 个工作日", chat_msg)
+        # Chat formatter strips `> 依据：` / `>依据：` metadata lines while preserving headline & detail.
+        chat_msg = memory_review.format_briefing_chat_message(md + "\n  >依据：额外来源")
+        self.assertIn("首尔 与 欧莱雅 之间只剩 3 个工作日", chat_msg)
         self.assertNotIn("依据：", chat_msg)
+
+        # Wrapper dict unwraps cleanly.
+        wrapped = morning_briefing.normalize_generated_briefing(
+            "2026-11-17",
+            '{"result": {"candidates": [], "items": [{"headline": "包裹项", "detail": "补充"}]}}',
+        )
+        self.assertIn("- **包裹项**\n  补充", wrapped)
 
         # Valid calm-day JSON returns header-only and has_briefing_items == False.
         calm_md = morning_briefing.normalize_generated_briefing("2026-11-17", '{"candidates": [], "items": []}')
         self.assertEqual(calm_md, "# 晨间简报 · 2026-11-17")
         self.assertFalse(morning_briefing.has_briefing_items(calm_md))
 
-        # Truncated/broken JSON never leaks raw JSON into BRIEFING.md.
-        self.assertEqual(
-            morning_briefing.normalize_generated_briefing("2026-11-17", '{"candidates": [{"fact_a": "unterminated'),
-            "",
-        )
+        # Truncated/broken JSON (raw, prose-prefixed, or broken outer containing nested candidate items) never leaks.
+        for bad in (
+            '{"candidates": [{"fact_a": "unterminated',
+            '以下是两阶段筛选结果：\n```json\n{"candidates": [{"fact_a": "unterminated',
+            '{"candidates": [{"fact_a": "x", "items": [{"headline": "STOLEN"}]}], "items": [{"headline": "cut',
+        ):
+            self.assertEqual(morning_briefing.normalize_generated_briefing("2026-11-17", bad), "")
 
-    async def test_calm_day_zero_item_briefing_persists_edition_without_chat_bubble(self) -> None:
+    async def test_calm_day_zero_item_briefing_is_idempotent_across_ticks_and_preserves_dynamic_refresh(self) -> None:
+        import interest_reading
+
         self._seed_rich_context()
         gateway = SuperAgentGateway.__new__(SuperAgentGateway)
         gateway.data = self.data
@@ -528,22 +597,92 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(gateway.store.db.close)
         gateway.push = Mock()
         gateway.push.briefing_alerts_enabled.return_value = False
+        gateway._notify_today_changed = Mock()
         gateway._call_configured_llm_oneshot = Mock(return_value='{"candidates": [], "items": []}')
 
+        # First automatic morning tick at 08:05 persists calm edition once without Chat bubble.
         with patch("superagent_gateway.datetime", wraps=datetime) as mock_dt, patch("morning_briefing.time.time", return_value=self.now_ts):
             mock_dt.now.return_value = self.now_dt
-            delivered = await gateway._deliver_morning_briefing(force=True)
+            delivered = await gateway._deliver_morning_briefing(force=False, silent=False)
 
         self.assertIsNotNone(delivered)
         self.assertEqual(delivered["briefing_markdown"], "# 晨间简报 · 2026-11-17")
         self.assertIsNone(delivered["message_id"])
         self.assertIsNone(delivered["chat_content"])
-        saved = (self.data / "memories/BRIEFING.md").read_text(encoding="utf-8").strip()
-        self.assertEqual(saved, "# 晨间简报 · 2026-11-17")
-        chat_count = gateway.store.db.execute(
-            "SELECT COUNT(*) FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'"
-        ).fetchone()[0]
-        self.assertEqual(chat_count, 0)
+        self.assertEqual(gateway._notify_today_changed.call_count, 1)
+        ir_store = interest_reading.InterestReadingStore(self.data)
+        gen_ts_1 = ir_store.get_delivered_briefing_at("2026-11-17")
+        self.assertIsNotNone(gen_ts_1)
+
+        # Second automatic 60s tick at 08:06 MUST be a pure no-op (no LLM, no notify, no generated_at clobber).
+        tick2_dt = datetime(2026, 11, 17, 8, 6, 0)
+        with patch("superagent_gateway.datetime", wraps=datetime) as mock_dt, patch("morning_briefing.time.time", return_value=tick2_dt.timestamp()):
+            mock_dt.now.return_value = tick2_dt
+            delivered2 = await gateway._deliver_morning_briefing(force=False, silent=False)
+
+        self.assertIsNone(delivered2)
+        self.assertEqual(gateway._call_configured_llm_oneshot.call_count, 1)
+        self.assertEqual(gateway._notify_today_changed.call_count, 1)
+        self.assertEqual(ir_store.get_delivered_briefing_at("2026-11-17"), gen_ts_1)
+
+        # Past empty calm day (no items, no todos, no reading) is omitted from historical edition archive.
+        ir_store.save_briefing_edition("2026-11-10", "# 晨间简报 · 2026-11-10", now=self.now_ts - 7 * 86400)
+        editions = ir_store.list_today_editions(limit=30)
+        self.assertNotIn("2026-11-10", [e["day"] for e in editions])
+
+    async def test_non_rich_calm_day_briefing_persists_and_does_not_loop(self) -> None:
+        gateway = SuperAgentGateway.__new__(SuperAgentGateway)
+        gateway.data = self.data
+        gateway.store = ProductStore(self.data / "runtime/conversation.sqlite", {"assistant_id": "test"})
+        self.addCleanup(gateway.store.db.close)
+        gateway.store.db.execute(
+            "INSERT INTO messages(id, role, content, run_id, source_key, created_at) VALUES (?,?,?,?,?,?)",
+            ("u1", "user", "帮我记一下明天要寄合同", "r1", "u:1", self.now_ts - 1800),
+        )
+        gateway.store.db.commit()
+        gateway.push = Mock()
+        gateway.push.briefing_alerts_enabled.return_value = False
+        gateway._notify_today_changed = Mock()
+        gateway._call_configured_llm_oneshot = Mock(return_value='{"items": []}')
+
+        with patch("superagent_gateway.datetime", wraps=datetime) as mock_dt, patch("morning_briefing.time.time", return_value=self.now_ts):
+            mock_dt.now.return_value = self.now_dt
+            first = await gateway._deliver_morning_briefing(force=False, silent=False)
+            mock_dt.now.return_value = datetime(2026, 11, 17, 8, 6, 0)
+            second = await gateway._deliver_morning_briefing(force=False, silent=False)
+
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        self.assertEqual(gateway._call_configured_llm_oneshot.call_count, 1)
+        self.assertIsNone(gateway._call_configured_llm_oneshot.call_args.kwargs.get("reasoning_effort"))
+
+    def test_anthropic_claude_honors_explicit_high_reasoning_effort(self) -> None:
+        from anthropic_transport import build_anthropic_kwargs_for_llm
+
+        for model in ("claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7"):
+            kw_high = build_anthropic_kwargs_for_llm(
+                {"provider": "anthropic"},
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                tools=None,
+                max_tokens=8192,
+                reasoning_effort="high",
+            )
+            self.assertEqual(kw_high.get("thinking"), {"type": "adaptive"}, model)
+            self.assertEqual(kw_high.get("output_config"), {"effort": "high"}, model)
+            self.assertGreater(kw_high["max_tokens"], 8192, model)
+
+            # Default oneshot (reasoning_effort=None) stays disabled as before.
+            kw_default = build_anthropic_kwargs_for_llm(
+                {"provider": "anthropic"},
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                tools=None,
+                max_tokens=4096,
+                reasoning_effort=None,
+            )
+            self.assertEqual(kw_default.get("thinking"), {"type": "disabled"}, model)
+            self.assertIsNone(kw_default.get("output_config"), model)
 
 
 if __name__ == "__main__":

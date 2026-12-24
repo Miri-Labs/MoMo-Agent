@@ -104,7 +104,7 @@ public extension AgentClient {
             path: ["momo", "v1", "briefing", "regenerate"],
             method: "POST",
             body: body,
-            timeout: 120
+            timeout: 240
         )
     }
 

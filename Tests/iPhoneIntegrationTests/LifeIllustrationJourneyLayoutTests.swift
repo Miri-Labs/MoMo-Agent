@@ -340,21 +340,26 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         # 晨间简报 · 2026-12-24
 
         ## 留意
-        - **去首尔休假前只剩 3 个工作日，手头还有 3 件事要收口**
+        - **去首尔休假前只剩 2 * 1.5 个工作日，手头还有 3 件事要收口**
           12 月 30 日就出发，回来紧接着就是 1 月 8 日汇报。
-          > 依据：life/seoul.md × 12-23 日记
+          > 依据：`life/seoul.md` × `journal/2026-12/2026-12-23.md`
         - **和何旭同步过“下周三推进”，但那天已经在首尔**
           12 月 22 日沟通里提过的下周三刚好撞上跨年休假第一天。
+          >依据：12-22 录音 × 首尔行程（life/seoul.md）
         """
         let notice = DreamBriefingDocument.extractTodaySections(from: noticeMarkdown, stripTodoSection: true)
         XCTAssertTrue(notice.isNoticeStyle)
         XCTAssertNil(notice.rhythmSummary)
         XCTAssertEqual(notice.pulseItems.count, 2)
-        XCTAssertEqual(notice.pulseItems[0].lead, "去首尔休假前只剩 3 个工作日，手头还有 3 件事要收口")
+        XCTAssertEqual(notice.pulseItems[0].lead, "去首尔休假前只剩 2 * 1.5 个工作日，手头还有 3 件事要收口")
         XCTAssertEqual(notice.pulseItems[0].body, "12 月 30 日就出发，回来紧接着就是 1 月 8 日汇报。")
-        XCTAssertEqual(notice.pulseItems[0].evidence, "life/seoul.md × 12-23 日记")
+        XCTAssertEqual(notice.pulseItems[0].evidence, "life/seoul.md × journal/2026-12/2026-12-23.md")
         XCTAssertEqual(notice.pulseItems[1].lead, "和何旭同步过“下周三推进”，但那天已经在首尔")
-        XCTAssertNil(notice.pulseItems[1].evidence)
+        XCTAssertEqual(notice.pulseItems[1].evidence, "12-22 录音 × 首尔行程（life/seoul.md）")
+
+        let parsedNotice = DreamBriefingDocument.parse(markdown: noticeMarkdown)
+        XCTAssertTrue(parsedNotice.overview.contains("手头还有 3 件事要收口"))
+        XCTAssertFalse(parsedNotice.overview.contains("依据"))
 
         // Calm 0-item editions (header-only or empty ## 留意) collapse cleanly with zero raw H1 fallback.
         for calmRaw in ["# 晨间简报 · 2026-12-24", "# 晨间简报 · 2026-12-24\n\n## 留意\n"] {

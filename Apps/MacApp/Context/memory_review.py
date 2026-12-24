@@ -758,7 +758,7 @@ def format_briefing_chat_message(markdown: str) -> str:
             in_card = False
         if in_card:
             continue
-        if stripped.startswith("> 依据：") or stripped.startswith("> 依据:"):
+        if re.match(r"^>\s*依据[：:]", stripped):
             continue
         cleaned = re.sub(r"\[([^\]]+)\]\(momoagent://source/[^)]+\)", r"[\1]", raw_line)
         cleaned = _linkify_notebook_refs(cleaned)

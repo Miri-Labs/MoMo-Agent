@@ -967,7 +967,7 @@ private struct TodayEditionPageView: View {
         let todos = pageTodos
         let readingItems = pageReadingItems
         let hasContent = hasNarrativeContent(in: sections)
-            || activeRawMarkdown != nil
+            || (isTodayEdition && activeRawMarkdown != nil)
             || !todos.isEmpty
             || !readingItems.isEmpty
             || (isActivePage && (store.isTodosGenerating || store.isGenerating))
@@ -1204,6 +1204,11 @@ private struct TodayNoticeRowView: View {
     let item: DreamBriefingDocument.TodayPulseItem
     @State private var showEvidence = false
 
+    private var hasEvidence: Bool {
+        if let ev = item.evidence, !ev.isEmpty { return true }
+        return false
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             if let lead = item.lead, !lead.isEmpty {
@@ -1216,8 +1221,6 @@ private struct TodayNoticeRowView: View {
                     .lineSpacing(3)
                     #endif
                     .foregroundStyle(MoMoPalette.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if !item.body.isEmpty {
@@ -1230,8 +1233,6 @@ private struct TodayNoticeRowView: View {
                     .lineSpacing(5)
                     #endif
                     .foregroundStyle(MoMoPalette.ink.opacity(0.76))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if showEvidence, let evidence = item.evidence, !evidence.isEmpty {
@@ -1242,19 +1243,20 @@ private struct TodayNoticeRowView: View {
                     .font(.system(size: 12, weight: .regular))
                     #endif
                     .foregroundStyle(MoMoPalette.muted.opacity(0.78))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 2)
                     .transition(.opacity)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .contentShape(Rectangle())
         .onTapGesture {
-            guard item.evidence != nil else { return }
+            guard hasEvidence else { return }
             withAnimation(.easeInOut(duration: 0.16)) {
                 showEvidence.toggle()
             }
         }
+        .accessibilityHint(hasEvidence ? Text("查看依据") : Text(""))
     }
 }
 
@@ -1293,22 +1295,15 @@ private struct TodayPulseSectionView: View, Equatable {
                     #if os(macOS)
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(pulseItems) { item in
-                            if let lead = item.lead {
-                                HStack(alignment: .firstTextBaseline, spacing: 20) {
+                            HStack(alignment: .firstTextBaseline, spacing: 20) {
+                                if let lead = item.lead {
                                     Text(lead)
                                         .font(.system(size: 13.5, weight: .semibold))
                                         .foregroundStyle(MoMoPalette.ink)
                                         .frame(width: 96, alignment: .leading)
                                         .fixedSize(horizontal: false, vertical: true)
-
-                                    Text(item.body)
-                                        .font(.system(size: 14.5, weight: .regular))
-                                        .lineSpacing(5.5)
-                                        .foregroundStyle(MoMoPalette.ink.opacity(0.84))
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                            } else {
+
                                 Text(item.body)
                                     .font(.system(size: 14.5, weight: .regular))
                                     .lineSpacing(5.5)

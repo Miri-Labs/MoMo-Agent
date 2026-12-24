@@ -3022,7 +3022,8 @@ struct DreamBriefingDocument: Equatable, Sendable {
 
             switch mode {
             case .intro, .overview:
-                if !trimmed.isEmpty && !trimmed.hasPrefix("```") && !trimmed.hasPrefix("> 依据") {
+                if !trimmed.isEmpty && !trimmed.hasPrefix("```")
+                    && trimmed.range(of: #"^>\s*依据[：:]"#, options: .regularExpression) == nil {
                     overviewLines.append(trimmed.replacingOccurrences(of: #"^[-*]\s*"#, with: "", options: .regularExpression))
                 }
             case .preheat:
@@ -3081,13 +3082,6 @@ struct DreamBriefingDocument: Equatable, Sendable {
         let lead: String?
         let body: String
         let evidence: String?
-
-        init(id: String, lead: String?, body: String, evidence: String? = nil) {
-            self.id = id
-            self.lead = lead
-            self.body = body
-            self.evidence = evidence
-        }
     }
 
     /// Structured sections for the Today editorial view:
@@ -3102,20 +3096,6 @@ struct DreamBriefingDocument: Equatable, Sendable {
         let extraNarrativeMarkdown: String?
         let narrativeMarkdown: String?
         let isNoticeStyle: Bool
-
-        init(
-            rhythmSummary: String?,
-            pulseItems: [TodayPulseItem],
-            extraNarrativeMarkdown: String?,
-            narrativeMarkdown: String?,
-            isNoticeStyle: Bool = false
-        ) {
-            self.rhythmSummary = rhythmSummary
-            self.pulseItems = pulseItems
-            self.extraNarrativeMarkdown = extraNarrativeMarkdown
-            self.narrativeMarkdown = narrativeMarkdown
-            self.isNoticeStyle = isNoticeStyle
-        }
     }
 
     private final class CachedTodaySectionsBox: NSObject {
@@ -3137,7 +3117,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
 
     private static let pulseHeadingStripRegex = try? NSRegularExpression(pattern: #"^#{2,3}\s*"#)
     private static let pulseBulletPrefixRegex = try? NSRegularExpression(pattern: #"^(?:[-*•]|\d+\.)\s+"#)
-    private static let pulseStandaloneBoldRegex = try? NSRegularExpression(pattern: #"^\*\*([^*\n]+)\*\*$"#)
+    private static let pulseStandaloneBoldRegex = try? NSRegularExpression(pattern: #"^\*\*(.+?)\*\*$"#)
     private static let pulseBoldLeadRegex = try? NSRegularExpression(
         pattern: #"^\*\*【?([^】*\n]{1,80})】?\*\*\s*(?:[：:·•—–-]\s*|\s+)(.+)$"#
     )
@@ -3179,6 +3159,13 @@ struct DreamBriefingDocument: Equatable, Sendable {
         return (false, trimmed)
     }
 
+    private static func hasSubstantiveBody(_ lines: [String]) -> Bool {
+        lines.contains {
+            let t = $0.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("```")
+        }
+    }
+
     private static func parsePulseLine(_ trimmed: String, index: Int) -> TodayPulseItem? {
         guard !trimmed.isEmpty, !trimmed.hasPrefix("```") else { return nil }
         let (_, withoutBullet) = stripBulletPrefix(trimmed)
@@ -3190,7 +3177,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
            let leadRange = Range(match.range(at: 1), in: withoutBullet) {
             let lead = cleanPulseLead(String(withoutBullet[leadRange]))
             if !lead.isEmpty {
-                return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead, body: "")
+                return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead, body: "", evidence: nil)
             }
         }
         for regex in [pulseBoldLeadRegex, pulseBoldInnerColonRegex].compactMap({ $0 }) {
@@ -3200,7 +3187,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
                 let lead = cleanPulseLead(String(withoutBullet[leadRange]))
                 let body = cleanPulseProse(String(withoutBullet[bodyRange]))
                 if !body.isEmpty {
-                    return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead.isEmpty ? nil : lead, body: body)
+                    return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead.isEmpty ? nil : lead, body: body, evidence: nil)
                 }
             }
         }
@@ -3211,13 +3198,13 @@ struct DreamBriefingDocument: Equatable, Sendable {
             let lead = cleanPulseLead(String(withoutBullet[leadRange]))
             let body = cleanPulseProse(String(withoutBullet[bodyRange]))
             if !lead.isEmpty && !body.isEmpty {
-                return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead, body: body)
+                return TodayPulseItem(id: "pulse-\(index)-\(lead.hashValue)", lead: lead, body: body, evidence: nil)
             }
         }
 
         let cleanBody = cleanPulseProse(withoutBullet)
         guard !cleanBody.isEmpty else { return nil }
-        return TodayPulseItem(id: "pulse-\(index)-\(cleanBody.prefix(16).hashValue)", lead: nil, body: cleanBody)
+        return TodayPulseItem(id: "pulse-\(index)-\(cleanBody.prefix(16).hashValue)", lead: nil, body: cleanBody, evidence: nil)
     }
 
     static func extractTodaySections(from markdown: String, stripTodoSection: Bool) -> TodaySections {
@@ -3276,7 +3263,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
                     target = .skip
                     continue
                 }
-                if heading == "留意" || heading.contains("留意") {
+                if heading.contains("留意") {
                     target = .pulse
                     isNoticeStyle = true
                     keptNarrative.append(rawLine)
@@ -3305,7 +3292,8 @@ struct DreamBriefingDocument: Equatable, Sendable {
                     if ev.hasPrefix("依据：") || ev.hasPrefix("依据:") {
                         ev = String(ev.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                     }
-                    let cleanEv = cleanPulseProse(ev)
+                    // Preserve vault paths inside evidence lines instead of running pulseInlinePathCiteRegex.
+                    let cleanEv = MemoryCardDigest.cleanInlineNoise(ev).replacingOccurrences(of: "`", with: "")
                     if !cleanEv.isEmpty, let last = pulseItems.indices.last {
                         let prev = pulseItems[last]
                         let merged = prev.evidence.map { "\($0) · \(cleanEv)" } ?? cleanEv
@@ -3329,17 +3317,7 @@ struct DreamBriefingDocument: Equatable, Sendable {
                 }
             case .rhythm:
                 if !trimmed.isEmpty && !trimmed.hasPrefix("```") {
-                    let lineText: String
-                    if let regex = pulseBulletPrefixRegex {
-                        lineText = regex.stringByReplacingMatches(
-                            in: trimmed,
-                            range: NSRange(trimmed.startIndex..., in: trimmed),
-                            withTemplate: ""
-                        )
-                    } else {
-                        lineText = trimmed
-                    }
-                    rhythmLines.append(lineText)
+                    rhythmLines.append(stripBulletPrefix(trimmed).content)
                 }
             case .skip:
                 break
@@ -3350,18 +3328,14 @@ struct DreamBriefingDocument: Equatable, Sendable {
         let rhythmClean = rhythmJoined.isEmpty ? nil : cleanPulseProse(rhythmJoined)
 
         let extraJoined = extraNarrativeLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        let extraHasBody = extraNarrativeLines.contains {
-            let t = $0.trimmingCharacters(in: .whitespaces)
-            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("```")
-        }
-        let extraClean = extraHasBody ? MemoryCardDigest.cleanNotebookMarkdownForDetail(extraJoined) : nil
+        let extraClean = hasSubstantiveBody(extraNarrativeLines)
+            ? MemoryCardDigest.cleanNotebookMarkdownForDetail(extraJoined)
+            : nil
 
-        let narrativeHasBody = keptNarrative.contains {
-            let t = $0.trimmingCharacters(in: .whitespaces)
-            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("```")
-        }
         let narrativeJoined = keptNarrative.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        let narrativeClean = narrativeHasBody ? MemoryCardDigest.cleanNotebookMarkdownForDetail(narrativeJoined) : nil
+        let narrativeClean = hasSubstantiveBody(keptNarrative)
+            ? MemoryCardDigest.cleanNotebookMarkdownForDetail(narrativeJoined)
+            : nil
 
         let built = TodaySections(
             rhythmSummary: rhythmClean,

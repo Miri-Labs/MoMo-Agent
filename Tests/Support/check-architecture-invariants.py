@@ -4836,6 +4836,9 @@ def main() -> int:
     mb_py = read("Apps/MacApp/Context/morning_briefing.py")
     mr_py = read("Apps/MacApp/Context/memory_review.py")
     sa_rt = read("Apps/MacApp/Runtime/superagent_runtime.py")
+    deliver_briefing_fn = _extract_python_function(
+        gateway_py, "_deliver_morning_briefing", class_name="SuperAgentGateway"
+    ) or ""
     check("0–5 条" in mb_py
           and "## 留意" in mb_py
           and "不再输出 `## 状态与节律`、`## 今日焦点与必办` 或 `## 卡片：`" in mb_py
@@ -4845,9 +4848,10 @@ def main() -> int:
           and '"mind_state": mind_state or None' in mb_py
           and "def has_briefing_items(" in mb_py
           and "不要改写 `BRIEFING.md`" in mr_py
-          and 'reasoning_effort="high"' in gateway_py
-          and "has_briefing_items(markdown)" in gateway_py,
-          "morning_briefing.py, memory_review.py & superagent_gateway.py: Today briefing must use strong-thinking first-principles 0-5 item ## 留意 synthesis (with mind_state, calm-day quiet delivery, Dream ownership separation, and zero legacy ## 状态与节律 / ## 今日焦点与必办 / ## 卡片： blocks)")
+          and '"reasoning_effort": "high"' in deliver_briefing_fn
+          and "has_briefing_items(markdown)" in deliver_briefing_fn
+          and "get_delivered_briefing_at(day)" in deliver_briefing_fn,
+          "morning_briefing.py, memory_review.py & superagent_gateway.py: Today briefing must use strong-thinking first-principles 0-5 item ## 留意 synthesis (with mind_state, calm-day quiet idempotent delivery, Dream ownership separation, and zero legacy ## 状态与节律 / ## 今日焦点与必办 / ## 卡片： blocks)")
     check("行动知会原则" in sa_rt
           and "仅当未对任何用户可见状态或外部对象做变更" in sa_rt
           and "行动知会硬规则（通用，不限工具类型）" in sa_rt,
