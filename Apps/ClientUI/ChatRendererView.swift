@@ -74,6 +74,8 @@ struct ChatRendererView: View {
     var onChoiceDecision: (ChatChoiceDecisionRequest) -> Void = { _ in }
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
     var onRequestComposerFocus: (() -> Void)? = nil
+    var hiddenMessageIDs: Set<String> = []
+    var onReportMessage: ((String) -> Void)? = nil
     var onLoadOlder: (() -> Void)? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -113,6 +115,8 @@ struct ChatRendererView: View {
             choiceDecision: onChoiceDecision,
             onReplyToMessage: onReplyToMessage,
             onRequestComposerFocus: onRequestComposerFocus,
+            hiddenMessageIDs: hiddenMessageIDs,
+            onReportMessage: onReportMessage,
             loadOlder: onLoadOlder,
             dismissKeyboard: onDismissKeyboard,
             onJumpStateChange: onJumpStateChange
@@ -201,7 +205,14 @@ struct ChatRendererView: View {
                             .buttonStyle(.plain)
                         }
                         ForEach(Array(displayMessages.enumerated()), id: \.element.id) { index, message in
-                            let body = message.blocks.filter { $0.type == "text" }.compactMap(\.text).joined()
+                            let canonicalID = message.resolvedCanonicalMessageID
+                            let isReportedHidden = message.role != "user" && (
+                                hiddenMessageIDs.contains(message.id)
+                                || (!canonicalID.isEmpty && hiddenMessageIDs.contains(canonicalID))
+                            )
+                            let body = isReportedHidden
+                                ? String(localized: "已报告并隐藏此内容")
+                                : message.blocks.filter { $0.type == "text" }.compactMap(\.text).joined()
                             let text = body.isEmpty ? message.blocks.filter { $0.type == "attachment" }.compactMap(\.name).joined(separator: "\n") : body
                             if !text.isEmpty {
                                 VStack(alignment: .leading, spacing: 0) {

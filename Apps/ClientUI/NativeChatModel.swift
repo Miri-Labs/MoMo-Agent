@@ -297,7 +297,7 @@ enum NativeChatModel {
         return name
     }
 
-    static func buildItems(from snapshot: ChatRenderSnapshot) -> [NativeChatItem] {
+    static func buildItems(from snapshot: ChatRenderSnapshot, hiddenMessageIDs: Set<String> = []) -> [NativeChatItem] {
         var items: [NativeChatItem] = []
         if snapshot.hasOlderMessages || snapshot.loadingOlderMessages || snapshot.olderMessagesError != nil {
             items.append(.historyLoader(loading: snapshot.loadingOlderMessages, error: snapshot.olderMessagesError))
@@ -363,6 +363,12 @@ enum NativeChatModel {
 
             var seenAttachmentIDs: Set<String> = []
             for m in turnSlice {
+                let canonicalID = m.resolvedCanonicalMessageID
+                if hiddenMessageIDs.contains(m.id) || (!canonicalID.isEmpty && hiddenMessageIDs.contains(canonicalID)) {
+                    flushProcess()
+                    items.append(.systemNotice(id: "hidden:\(m.id)", messageID: m.id, text: L("已报告并隐藏此内容")))
+                    continue
+                }
                 var textParts: [(id: String, text: String, streaming: Bool)] = []
                 for (bi, blk) in m.blocks.enumerated() {
                     if blk.type == "text", let t = blk.text, !t.isEmpty {

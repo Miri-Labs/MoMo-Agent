@@ -268,6 +268,12 @@ final class MuseBubbleView: UIView, UIContextMenuInteractionDelegate {
                 self?.coordinator?.regenerate(messageID: mid)
             })
         }
+        if !isUser && !mid.isEmpty {
+            items.append(UIAction(title: VL("报告不当内容"), image: UIImage(systemName: "flag"), attributes: .destructive) { [weak self] _ in
+                let reportID = !canonID.isEmpty ? canonID : mid
+                self?.coordinator?.reportMessage(messageID: reportID)
+            })
+        }
         return UIMenu(title: "", children: items)
     }
 

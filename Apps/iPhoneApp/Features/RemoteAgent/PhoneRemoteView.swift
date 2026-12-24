@@ -221,6 +221,8 @@ private struct RemoteConversationView: View {
     @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
+    @State private var reportingTarget: ContentReportTarget?
+    @State private var safetyBlockAlert: String?
 
     private var identityActive: Bool {
         chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil
@@ -278,6 +280,11 @@ private struct RemoteConversationView: View {
                     try store.enqueue()
                     composerBridge.onSent()
                     Task { await store.refresh(userInitiated: true) }
+                } catch let error as RemoteTaskStore.StoreError {
+                    if case .contentPolicyBlocked(let message) = error {
+                        safetyBlockAlert = message
+                    }
+                    composerBridge.onError(error.localizedDescription)
                 } catch {
                     composerBridge.onError(error.localizedDescription)
                 }
@@ -308,6 +315,13 @@ private struct RemoteConversationView: View {
                                 sendFailure = nil
                                 agent.connectionManager.wakeIfBackedOff()
                             },
+                            onReportMessage: { mid in
+                                reportingTarget = ContentReportTarget(id: mid, kind: .chatMessage)
+                            },
+                            onSafetyBlocked: { message in
+                                safetyBlockAlert = message
+                                sendFailure = message
+                            },
                             onError: { sendFailure = $0 }
                         )
                     }
@@ -325,6 +339,10 @@ private struct RemoteConversationView: View {
                     },
                     onOpenToday: openToday,
                     onOpenNotebook: { openNotebook(nil) },
+                    onSafetyBlocked: { message in
+                        safetyBlockAlert = message
+                        sendFailure = message
+                    },
                     onError: { sendFailure = $0 }
                 )
                 PhoneTaskControlsHost(
@@ -403,6 +421,20 @@ private struct RemoteConversationView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $reportingTarget) { target in
+            ContentReportSheet(target: target)
+        }
+        .alert(
+            "内容安全提示",
+            isPresented: Binding(
+                get: { safetyBlockAlert != nil },
+                set: { if !$0 { safetyBlockAlert = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { safetyBlockAlert = nil }
+        } message: {
+            Text(safetyBlockAlert ?? "")
         }
         .environment(\.openURL, OpenURLAction { url in
             guard DreamMemoryLinkResolver.isMemoryURL(url) else {
@@ -527,9 +559,12 @@ private struct PhoneTranscriptHost: View {
     let onDismissKeyboard: () -> Void
     let onJumpStateChange: (ChatJumpButtonState) -> Void
     let onSentQuickReply: () -> Void
+    let onReportMessage: (String) -> Void
+    let onSafetyBlocked: (String) -> Void
     let onError: (String?) -> Void
 
     var body: some View {
+        let reportStore = ContentSafetyReportStore.shared
         let snapshot = ChatRenderSnapshot(
             store: store,
             readingPosition: agent.readingPosition,
@@ -563,6 +598,12 @@ private struct PhoneTranscriptHost: View {
                 do {
                     try store.enqueueIndependentMessage(text)
                     onSentQuickReply()
+                } catch let error as RemoteTaskStore.StoreError {
+                    if case .contentPolicyBlocked(let message) = error {
+                        onSafetyBlocked(message)
+                    } else {
+                        onError(error.localizedDescription)
+                    }
                 } catch {
                     onError(error.localizedDescription)
                 }
@@ -582,6 +623,8 @@ private struct PhoneTranscriptHost: View {
             onRequestComposerFocus: {
                 store.requestComposerFocus()
             },
+            hiddenMessageIDs: reportStore.hiddenItemIDs,
+            onReportMessage: onReportMessage,
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             },
@@ -598,6 +641,7 @@ private struct PhoneHomeSuggestionsHost: View {
     let onSent: () -> Void
     let onOpenToday: () -> Void
     let onOpenNotebook: () -> Void
+    let onSafetyBlocked: (String) -> Void
     let onError: (String) -> Void
 
     private var briefingDocument: DreamBriefingDocument? {
@@ -618,6 +662,12 @@ private struct PhoneHomeSuggestionsHost: View {
                         try store.enqueueIndependentMessage(card.prompt)
                         onSent()
                         Task { await store.refresh(userInitiated: true) }
+                    } catch let error as RemoteTaskStore.StoreError {
+                        if case .contentPolicyBlocked(let message) = error {
+                            onSafetyBlocked(message)
+                        } else {
+                            onError(error.localizedDescription)
+                        }
                     } catch {
                         onError(error.localizedDescription)
                     }

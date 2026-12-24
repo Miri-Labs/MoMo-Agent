@@ -64,6 +64,7 @@ struct WelcomeExperienceView: View {
     @State private var scenarioIndex = 0
     @State private var step = WelcomeStep.firstMoment
     @State private var playbackStartedAt = Date.now
+    @State private var showingSafetyPolicy = false
 
     private var scenario: WelcomeScenario { WelcomeScenario.examples[scenarioIndex] }
     private var playbackID: String { "\(scenarioIndex)-\(step.rawValue)-\(scenePhase == .active)-\(voiceOver)" }
@@ -295,6 +296,22 @@ struct WelcomeExperienceView: View {
                         .background(MoMoPalette.ink, in: Capsule())
                 }
                 .accessibilityIdentifier("welcome.start")
+                Button {
+                    showingSafetyPolicy = true
+                } label: {
+                    Text("继续即表示同意《隐私政策》与《使用条款》（严禁不当内容）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+                .accessibilityIdentifier("welcome.terms")
+                .sheet(isPresented: $showingSafetyPolicy) {
+                    NavigationStack {
+                        ContentSafetyPolicyView(dismissButtonTitle: "完成")
+                    }
+                }
             } else {
                 Group {
                     if scenePhase == .active && !voiceOver {

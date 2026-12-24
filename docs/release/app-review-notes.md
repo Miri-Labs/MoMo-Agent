@@ -51,6 +51,12 @@ All sensitive permissions are strictly optional, off by default, and requested o
 - Background Processing / Fetch / Remote Notifications: Used to deliver queued audio/context sync to the paired Mac and receive APNs notifications for completed agent replies and reminders via `push.momoagent.im`.
 - Optional Diagnostics Upload: Users can manually tap "Upload Diagnostics" in Settings to upload a redacted technical diagnostics ZIP (zero chat text, transcripts, memories, or secrets) to `diag.momoagent.im` (auto-deleted after 14 days). Nothing is uploaded automatically.
 
+CONTENT SAFETY & MODERATION (GUIDELINE 1.2)
+MoMo Agent is a strictly private, single-user self-hosted companion with NO public feed, NO community, NO user-to-user features, and NO photo/face-editing templates. Generated content stays strictly on the user's own devices and cannot be viewed by other users.
+- Pre-generation Filtering: Deterministic multilingual safety rules run on-device (`ContentSafetyGuard`) and on the local Mac runtime (`content_safety.py`) before generation, blocking explicit sexual content, nonconsensual intimate/nude edits of uploaded photos, CSAM, and actionable self-harm/violence prompts with a clear on-screen Content Safety Notice.
+- Reporting & Instant Hide: Users can long-press any AI chat message or life illustration and tap "Report Content" (or use Settings -> Terms & Content Safety -> Report a Content Safety Issue) to submit a report, immediately hide the content on-device, receive confirmation with a reference ID, and optionally email developer support (2995571554@qq.com).
+- Editorial Art Boundary: Automated life illustrations and reading covers use strictly text-only summaries and never accept or process user photos or human faces.
+
 EXPORT COMPLIANCE
 MoMo Agent is publicly available open-source software using standard OS HTTPS/TLS and open-source private-network encryption (Tailscale/WireGuard/NaCl) exclusively for private device-to-device synchronization. ITSAppUsesNonExemptEncryption is set to false.
 ```

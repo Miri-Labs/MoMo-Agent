@@ -3589,6 +3589,12 @@ class SuperAgentGateway:
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
+            from content_safety import ContentPolicyBlockedError, enforce_content_safety
+            enforce_content_safety(
+                f"{body.get('title', '')}\n{body.get('prompt', '')}",
+                has_image_attachments=False,
+                data_dir=self.data,
+            )
             created = await asyncio.to_thread(
                 self.scheduled_tasks.create_task,
                 title=body.get("title", ""),
@@ -3598,6 +3604,11 @@ class SuperAgentGateway:
                 weekdays=body.get("weekdays"),
                 once_date=body.get("once_date"),
                 enabled=bool(body.get("enabled", True)),
+            )
+        except ContentPolicyBlockedError as exc:
+            return web.json_response(
+                {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                status=400,
             )
         except (ValueError, TypeError) as exc:
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
@@ -3629,9 +3640,20 @@ class SuperAgentGateway:
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
+            from content_safety import ContentPolicyBlockedError, enforce_content_safety
+            enforce_content_safety(
+                f"{body.get('title', '')}\n{body.get('prompt', '')}",
+                has_image_attachments=False,
+                data_dir=self.data,
+            )
             updated = await asyncio.to_thread(self.scheduled_tasks.update_task, task_id, body)
         except scheduled_tasks_mod.TaskNotFoundError:
             return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        except ContentPolicyBlockedError as exc:
+            return web.json_response(
+                {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                status=400,
+            )
         except (ValueError, TypeError) as exc:
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
         self._notify_scheduled_tasks_changed()
@@ -5037,6 +5059,15 @@ class SuperAgentGateway:
         session_id = str(payload.get("session_id") or f"momo-run-{uuid.uuid4().hex[:12]}").strip()
         if not prompt:
             return web.json_response({"error": {"code": "invalid_request", "message": "input is required"}}, status=400)
+        if not session_id.startswith("momo-summary-") and not self._is_memory_review_run(session_id, prompt):
+            from content_safety import ContentPolicyBlockedError, enforce_content_safety
+            try:
+                enforce_content_safety(prompt, has_image_attachments=False, data_dir=self.data)
+            except ContentPolicyBlockedError as exc:
+                return web.json_response(
+                    {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                    status=400,
+                )
         idem = request.headers.get("Idempotency-Key", "").strip() or None
         now = time.time()
         blocked = self._provider_wait_response()
@@ -7942,6 +7973,13 @@ class SuperAgentGateway:
         except LookupError as exc:
             return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
+            from content_safety import ContentPolicyBlockedError
+            if isinstance(exc, ContentPolicyBlockedError):
+                return web.json_response(
+                    {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                    status=400,
+                    dumps=self.store.wire_json,
+                )
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
 
     @staticmethod
@@ -8061,6 +8099,9 @@ class SuperAgentGateway:
             reply_op = None
             reply_msg_id = None
 
+        if send_reply and reply_text:
+            from content_safety import enforce_content_safety
+            enforce_content_safety(reply_text, has_image_attachments=False, data_dir=self.data)
         result = self.store.record_choice_decision(
             operation_id=operation_id,
             message_id=body.get("message_id"),
@@ -8239,6 +8280,14 @@ class SuperAgentGateway:
             raise ValueError("Attachments require a new message")
         if not isinstance(content, str) or len(content.encode()) > 16384 or (not content.strip() and not attachments):
             raise ValueError("Invalid message")
+        from content_safety import enforce_content_safety
+        has_image_attachments = any(
+            str(item.get("kind") or "").lower() == "image"
+            or str(item.get("media_type") or "").lower().startswith("image/")
+            for item in (attachments or ())
+            if isinstance(item, dict)
+        )
+        enforce_content_safety(content, has_image_attachments=has_image_attachments, data_dir=self.data)
 
         recording = next((item["recording"] for item in attachments or () if "recording" in item), None)
         previous = self.store.db.execute("SELECT run_id, content, attachments_json, reply_to_json FROM inputs WHERE operation_id=?", (operation,)).fetchone()

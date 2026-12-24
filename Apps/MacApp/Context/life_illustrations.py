@@ -1002,6 +1002,13 @@ class LifeIllustrations:
             current = self.db.execute('SELECT state,attempt FROM slots WHERE id=?', (row['id'],)).fetchone()
             if current['state'] not in ('preparing', 'submitting'):
                 return False
+            from content_safety import ContentPolicyBlockedError
+            if isinstance(error, ContentPolicyBlockedError):
+                self.db.execute(
+                    "UPDATE slots SET state='skipped',brief=NULL,summary=NULL,error='content_policy_blocked',updated_at=? WHERE id=? AND state=?",
+                    (now, row['id'], current['state']),
+                )
+                return False
             from provider_notice import BackgroundProviderPaused
             if (isinstance(error, BackgroundProviderPaused) and
                     (current['state'] == 'preparing' or error.__cause__ is None or error.hold['kind'] != 'unavailable')):

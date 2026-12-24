@@ -65,6 +65,7 @@ struct LifeIllustrationStripView: View {
     var openMap: ((LifeIllustration) -> Void)? = nil
     let showSource: (LifeIllustration) -> Void
     let failure: (String) -> Void
+    @State private var reportingIllustration: ContentReportTarget?
 
     private var margin: CGFloat {
         if let horizontalMargin { return horizontalMargin }
@@ -76,8 +77,10 @@ struct LifeIllustrationStripView: View {
     }
 
     var body: some View {
+        let reportStore = ContentSafetyReportStore.shared
         let ready = items.compactMap { item -> (LifeIllustration, URL)? in
-            guard let url = store.imageURL(for: item) else { return nil }
+            guard !reportStore.isHidden("illustration:\(item.id)"),
+                  let url = store.imageURL(for: item) else { return nil }
             return (item, url)
         }
         HStack(alignment: .center, spacing: 12) {
@@ -91,6 +94,12 @@ struct LifeIllustrationStripView: View {
                             index: index,
                             open: { open(item) },
                             showSource: { showSource(item) },
+                            report: {
+                                reportingIllustration = ContentReportTarget(
+                                    id: "illustration:\(item.id)",
+                                    kind: .illustration
+                                )
+                            },
                             delete: {
                                 Task {
                                     do { try await store.delete(item) }
@@ -126,6 +135,9 @@ struct LifeIllustrationStripView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lifeIllustration.strip")
+        .sheet(item: $reportingIllustration) { target in
+            ContentReportSheet(target: target)
+        }
     }
 }
 
@@ -138,6 +150,7 @@ struct LifeIllustrationStickerShelfItem: View {
     let index: Int
     let open: () -> Void
     let showSource: () -> Void
+    var report: (() -> Void)? = nil
     let delete: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
@@ -168,6 +181,9 @@ struct LifeIllustrationStickerShelfItem: View {
         .accessibilityIdentifier("lifeIllustration.stamp.\(illustration.id)")
         .contextMenu {
             Button("查看依据", systemImage: "text.alignleft", action: showSource)
+            if let report {
+                Button("报告不当内容", systemImage: "flag", action: report)
+            }
             Button("删除", systemImage: "trash", role: .destructive, action: delete)
         }
     }
