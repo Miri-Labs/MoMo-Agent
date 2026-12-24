@@ -139,7 +139,7 @@ public actor RecordingStore {
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state ON chunks(state)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session ON chunks(session_id)")
         let chunkColumns = Set(try db.rows("PRAGMA table_info(chunks)") { RecordingDatabase.text($0, 1) })
-        if !chunkColumns.contains("epoch_id") || !chunkColumns.contains("frame_end") || !chunkColumns.contains("byte_count") {
+        if !chunkColumns.contains("epoch_id") || !chunkColumns.contains("frame_end") || !chunkColumns.contains("byte_count") || !chunkColumns.contains("speech_priority") {
             try db.transaction {
                 if !chunkColumns.contains("epoch_id") {
                     try db.execute("ALTER TABLE chunks ADD COLUMN epoch_id TEXT")
@@ -150,10 +150,14 @@ public actor RecordingStore {
                 if !chunkColumns.contains("byte_count") {
                     try db.execute("ALTER TABLE chunks ADD COLUMN byte_count INTEGER")
                 }
+                if !chunkColumns.contains("speech_priority") {
+                    try db.execute("ALTER TABLE chunks ADD COLUMN speech_priority INTEGER NOT NULL DEFAULT 0")
+                }
             }
         }
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_session_epoch_frame ON chunks(session_id, epoch_id, frame_end)")
         try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state_bytes ON chunks(state, byte_count)")
+        try db.execute("CREATE INDEX IF NOT EXISTS idx_chunks_state_priority ON chunks(state, speech_priority)")
         let hasLegacyReconciliationState = (try db.rows("""
             SELECT EXISTS(SELECT 1 FROM reconciliation_receipt_holds)
                 OR EXISTS(SELECT 1 FROM reconciliation_file_actions WHERE action='retry')
@@ -847,8 +851,9 @@ public actor RecordingStore {
         }
         guard try !isDeleted(envelope.manifest.sessionID) else { throw RecordingError.deletedSession(envelope.manifest.sessionID) }
         let manifest = envelope.manifest
+        let speechPriority: Int64 = manifest.isLikelySilent ? 1 : 0
         try database.execute(
-            "INSERT INTO chunks(id,session_id,envelope,manifest_hash,state,epoch_id,frame_end,byte_count) VALUES(?,?,?,?,'ready',?,?,?)",
+            "INSERT INTO chunks(id,session_id,envelope,manifest_hash,state,epoch_id,frame_end,byte_count,speech_priority) VALUES(?,?,?,?,'ready',?,?,?,?)",
             [
                 .text(manifest.chunkID.uuidString),
                 .text(manifest.sessionID.uuidString),
@@ -856,7 +861,8 @@ public actor RecordingStore {
                 .text(envelope.manifestSHA256),
                 .text(manifest.epochID.uuidString),
                 .integer(manifest.frames.end),
-                .integer(manifest.byteCount)
+                .integer(manifest.byteCount),
+                .integer(speechPriority)
             ]
         )
     }

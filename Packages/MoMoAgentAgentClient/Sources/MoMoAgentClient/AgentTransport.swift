@@ -32,6 +32,17 @@ public enum AgentTransportFailure {
         error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
+    public static func isTimeout(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain, URLError.Code(rawValue: nsError.code) == .timedOut {
+            return true
+        }
+        if case AgentClientError.http(let status, _, _, _) = error, status == 408 || status == 504 {
+            return true
+        }
+        return false
+    }
+
     public static func isSocketOrLinkFailure(_ error: Error) -> Bool {
         if let urlError = error as? URLError { return linkURLCodes.contains(urlError.code) }
         if let transient = error as? any TransientTransportError { return transient.isTransientTransportFailure }

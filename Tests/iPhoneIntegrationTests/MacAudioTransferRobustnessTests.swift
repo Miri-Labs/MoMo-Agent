@@ -1374,18 +1374,26 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
     }
 
     func testBackgroundUploadRespectsPassDeadlineAndAvoidsMidFlight408Cutoff() async throws {
-        // 1. Unit check on throughput-aware budget helper (e.g. 39 KB/s slow DERP with 205 KB chunk needs ~8.1s).
+        // 1. Unit check on throughput-aware budget helper (e.g. 39 KB/s slow DERP with 205 KB chunk needs ~5.7s first / ~8.1s subsequent).
         XCTAssertTrue(AudioUploadCoordinator.canFitNextBackgroundUpload(
             chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 9.0, uploadedAny: true
         ))
         XCTAssertFalse(AudioUploadCoordinator.canFitNextBackgroundUpload(
             chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 6.0, uploadedAny: true
         ))
-        XCTAssertTrue(AudioUploadCoordinator.canFitNextBackgroundUpload(
+        // Known slow throughput must block a doomed 1st chunk when remaining time cannot finish the body (prevents mid-body 408).
+        XCTAssertFalse(AudioUploadCoordinator.canFitNextBackgroundUpload(
             chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 4.0, uploadedAny: false
         ))
+        XCTAssertTrue(AudioUploadCoordinator.canFitNextBackgroundUpload(
+            chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 6.5, uploadedAny: false
+        ))
+        // Cold start (unknown throughput) still probes when >= 3.0s remains.
+        XCTAssertTrue(AudioUploadCoordinator.canFitNextBackgroundUpload(
+            chunkBytes: 205_000, measuredBytesPerSec: nil, remainingSeconds: 4.0, uploadedAny: false
+        ))
         XCTAssertFalse(AudioUploadCoordinator.canFitNextBackgroundUpload(
-            chunkBytes: 205_000, measuredBytesPerSec: 39_000, remainingSeconds: 2.0, uploadedAny: false
+            chunkBytes: 205_000, measuredBytesPerSec: nil, remainingSeconds: 2.0, uploadedAny: false
         ))
 
         // 2. Integration check: when pass deadline only leaves room for 1 slow chunk, deliverInBackgroundPass(deadline:)
@@ -1764,6 +1772,316 @@ final class MacAudioTransferRobustnessTests: XCTestCase {
         await failUploader.drainUploadQueue()
         // Expected: newest pending (ids[3]), newest failed (ids[2]), then oldest failed (ids[0]) before ids[1]!
         XCTAssertEqual(seqCap.value, [ids[3], ids[2], ids[0], ids[1]].map { $0.uuidString.lowercased() })
+    }
+
+    private func stageAACChunk(
+        in archive: ArchiveStore,
+        root: URL,
+        sessionID: UUID,
+        seconds: Int,
+        wallClock: Date,
+        amplitude: Float
+    ) async throws -> (chunkID: UUID, sha256: String, isLikelySilent: Bool) {
+        let writer = try AACSegmentWriter(
+            directory: root.appendingPathComponent("aac-\(UUID().uuidString)"),
+            sessionID: sessionID,
+            epochID: UUID(),
+            sourceDeviceID: UUID(),
+            sourceBuild: "robustness-aac",
+            sourceKind: .watch,
+            inputSampleRate: 16_000,
+            targetSeconds: Double(seconds),
+            wallClockAnchor: wallClock,
+            timezoneOffset: 28_800
+        )
+        var samples = [Float](repeating: 0, count: 4_000)
+        if amplitude > 0 {
+            for i in 0..<4_000 {
+                samples[i] = sin(Float(i) * 2 * .pi * 440 / 16_000) * amplitude
+            }
+        }
+        var chunks: [EncodedChunk] = []
+        let totalBatches = max(1, (seconds * 16_000) / 4_000)
+        for _ in 0..<totalBatches {
+            chunks.append(contentsOf: try writer.append(samples))
+        }
+        chunks.append(contentsOf: try writer.finish())
+        let produced = try XCTUnwrap(chunks.first)
+        let res = try await archive.commitReceivedChunk(
+            archive.inbox.preserve(fileURL: produced.audioURL, envelope: produced.envelope)
+        )
+        switch res {
+        case .accepted(let receipt), .restored(let receipt), .duplicate(let receipt):
+            _ = try await archive.applyReceipts([ReceiptApplied(receipt: receipt)])
+        default:
+            XCTFail("Expected accepted AAC chunk, got \(res)")
+        }
+        return (
+            produced.envelope.manifest.chunkID,
+            produced.envelope.manifest.audioSHA256,
+            produced.envelope.manifest.isLikelySilent
+        )
+    }
+
+    /// Slow-link 408 bleed-stop: an isolated single HTTP 408 MUST NOT trigger `onLinkFailure` or abort
+    /// the upload pass; two consecutive HTTP 408s MUST escalate to `onLinkFailure` and stop cleanly.
+    func testIsolatedSingle408ContinuesWithoutLinkFailureAndTwoConsecutive408sEscalate() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMo408Resilience-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        let now = Date()
+
+        var ids: [UUID] = []
+        for i in 0..<4 {
+            let c = try await stagePCMChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(Double(-300 + i * 60)))
+            ids.append(c.chunkID)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        final class ModeState: @unchecked Sendable {
+            private let lock = NSLock()
+            var failFirstOnly = true
+            var failAll408 = false
+            var slowSecondChunkSec: TimeInterval = 3.2 // > 3.0s initial backoff so chunk #1 becomes due again mid-pass!
+            var attempts = 0
+            var succeededIDs: [String] = []
+            func nextDecision(cid: String) -> (ok: Bool, sleepSec: TimeInterval) {
+                lock.withLock {
+                    attempts += 1
+                    if failAll408 { return (false, 0) }
+                    if failFirstOnly && attempts == 1 { return (false, 0) }
+                    let sleep = (failFirstOnly && attempts == 2) ? slowSecondChunkSec : 0
+                    succeededIDs.append(cid)
+                    return (true, sleep)
+                }
+            }
+            func setFailAll(_ value: Bool) { lock.withLock { failAll408 = value; failFirstOnly = false; attempts = 0 } }
+            var snapshotSucceeded: [String] { lock.withLock { succeededIDs } }
+        }
+        let state = ModeState()
+        let client = try makeStubClient { req, body in
+            if req.url?.path.hasSuffix("/v1/audio/chunks") == true {
+                let meta = Self.decodeMeta(from: req) ?? [:]
+                let cid = (meta["chunk_id"] as? String ?? "").lowercased()
+                let decision = state.nextDecision(cid: cid)
+                if decision.sleepSec > 0 { Thread.sleep(forTimeInterval: decision.sleepSec) }
+                if !decision.ok {
+                    return (408, [:], Data("Request Timeout".utf8))
+                }
+                let r: [String: Any] = [
+                    "accepted": true, "deduplicated": false, "chunk_id": cid,
+                    "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                    "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: r))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"items\":[]}".utf8))
+        }
+
+        var linkFailures = 0
+        let uploader = AudioUploadCoordinator(
+            archive: archive, deviceID: device,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe },
+            onLinkFailure: { _ in linkFailures += 1 }
+        )
+
+        // Pass 1: chunk #1 returns 408 (3s backoff); chunk #2 takes 3.2s over slow DERP so chunk #1's
+        // backoff expires mid-pass. Chunks #3 and #4 MUST still upload in the same pass without premature abort!
+        await uploader.drainUploadQueue()
+        XCTAssertEqual(linkFailures, 0, "Isolated single 408 must NOT invoke onLinkFailure / reconnect churn")
+        XCTAssertEqual(state.snapshotSucceeded.count, 3, "Remaining 3 healthy chunks must finish in the same pass even after chunk #1's 3s backoff expires")
+        let countsAfter1 = try await archive.macAudioUploadCounts()
+        XCTAssertEqual(countsAfter1.uploaded, 3)
+        XCTAssertEqual(countsAfter1.failed, 1)
+        // Idle backed-off failedCount alone (pendingCount == 0) must NOT starve opportunistic summary syncs!
+        XCTAssertFalse(uploader.shouldDeferBulkBackgroundSync, "Idle backed-off failed chunk alone must not keep bulk sync deferred")
+
+        // Pass 1b: Isolated 408 on the ONLY pending chunk in `deliverInBackgroundPass` must throw so
+        // `PhoneContextDelivery` keeps BGProcessingTask scheduled, while still NOT invoking `onLinkFailure`.
+        try await archive.resetTransientMacAudioUploadBackoff()
+        state.setFailAll(true)
+        do {
+            try await uploader.deliverInBackgroundPass(deadline: ContinuousClock.now.advanced(by: .seconds(15)))
+            XCTFail("Expected isolated 408 on the only chunk to throw transient failure to PhoneContextDelivery")
+        } catch {}
+        XCTAssertEqual(linkFailures, 0, "Single isolated 408 in background pass must not tear down tunnel via onLinkFailure")
+
+        // Pass 2: 2 consecutive 408s escalate to onLinkFailure and stop cleanly.
+        _ = try await stagePCMChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(-10))
+        try await archive.resetTransientMacAudioUploadBackoff()
+        state.setFailAll(true)
+        await uploader.drainUploadQueue()
+        XCTAssertEqual(linkFailures, 1, "Two consecutive 408s must escalate to onLinkFailure once and abort")
+    }
+
+    /// 3-Lane speech priority:
+    /// 1) Speech chunks upload strictly ahead of newer likely-silent chunks; silent chunks still backfill cleanly (never dropped).
+    /// 2) On a slow background pass, once speech uploads succeed, the coordinator yields remaining OS budget instead of backfilling silence.
+    func testSpeechChunksUploadBeforeLikelySilentAndSlowBackgroundYieldsAfterSpeech() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMo3Lane-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let device = UUID()
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: device)
+        let now = Date()
+
+        let speechOld = try await stageAACChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(-300), amplitude: 0.15)
+        try await Task.sleep(for: .milliseconds(15))
+        let silentMid = try await stageAACChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(-240), amplitude: 0.0)
+        try await Task.sleep(for: .milliseconds(15))
+        let speechNew = try await stageAACChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(-180), amplitude: 0.15)
+        try await Task.sleep(for: .milliseconds(15))
+        let silentNewest = try await stageAACChunk(in: archive, root: root, sessionID: UUID(), seconds: 1, wallClock: now.addingTimeInterval(-120), amplitude: 0.0)
+
+        XCTAssertFalse(speechOld.isLikelySilent)
+        XCTAssertFalse(speechNew.isLikelySilent)
+        XCTAssertTrue(silentMid.isLikelySilent)
+        XCTAssertTrue(silentNewest.isLikelySilent)
+
+        final class OrderBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var uploaded: [String] = []
+            var delaySec: TimeInterval = 0.0
+            func record(_ cid: String) { lock.withLock { uploaded.append(cid) } }
+            func setDelay(_ d: TimeInterval) { lock.withLock { delaySec = d } }
+            var currentDelay: TimeInterval { lock.withLock { delaySec } }
+            var snapshot: [String] { lock.withLock { uploaded } }
+        }
+        let box = OrderBox()
+        // Sleep 0.55s per chunk so even a ~30 KB 1s m4a container stays well below 120 KB/s (slow DERP).
+        box.setDelay(0.55)
+        let client = try makeStubClient { req, body in
+            if req.url?.path.hasSuffix("/v1/audio/chunks") == true {
+                let d = box.currentDelay
+                if d > 0 { Thread.sleep(forTimeInterval: d) }
+                let meta = Self.decodeMeta(from: req) ?? [:]
+                let cid = (meta["chunk_id"] as? String ?? "").lowercased()
+                box.record(cid)
+                let r: [String: Any] = [
+                    "accepted": true, "deduplicated": false, "chunk_id": cid,
+                    "source_id": "\(meta["library_id"] ?? "")/\(meta["session_id"] ?? "")",
+                    "sha256": Self.sha256Hex(body), "transcription_status": "pending",
+                ]
+                return (200, [:], try! JSONSerialization.data(withJSONObject: r))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{\"items\":[]}".utf8))
+        }
+
+        let uploader = AudioUploadCoordinator(
+            archive: archive, deviceID: device,
+            speechStatusProvider: { [probe = MacSpeechStatusProbe(client: client)] in probe }
+        )
+
+        // 1. Slow background pass: uploads BOTH speech chunks (newest first) and then yields BEFORE silent chunks!
+        try await uploader.deliverInBackgroundPass(deadline: ContinuousClock.now.advanced(by: .seconds(20)))
+        XCTAssertEqual(
+            box.snapshot,
+            [speechNew.chunkID, speechOld.chunkID].map { $0.uuidString.lowercased() },
+            "Slow background pass must upload speech chunks strictly ahead of silent chunks and stop to sync transcripts"
+        )
+        XCTAssertTrue(uploader.shouldDeferBulkBackgroundSync, "Active slow link with remaining silent queue must signal bulk deferral")
+
+        // 2. Subsequent slow background pass with ONLY silent chunks left must backfill ALL silent chunks
+        //    (not stop after 1 silent chunk, because `uploadedSpeechInPass == false`).
+        try await uploader.deliverInBackgroundPass(deadline: ContinuousClock.now.advanced(by: .seconds(20)))
+        let counts = try await archive.macAudioUploadCounts()
+        XCTAssertEqual(counts.uploaded, 4, "Silent-only slow background pass must backfill remaining silent chunks cleanly")
+        XCTAssertEqual(counts.pending, 0)
+    }
+
+    /// Slow-link summary storm guard: while `shouldDeferBulkBackfill` is true, opportunistic
+    /// `syncCompletedSummaries(minimumInterval: >0)` yields completely and watermark-triggered syncs
+    /// cap to 1 compact page (`limit=40`) with a 60s mid-backfill cooldown.
+    func testSummaryBackfillYieldsDuringActiveSlowLinkAudioUpload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MoMoSumDefer-\(UUID())", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let archive = try ArchiveStore(rootURL: root, receiverDeviceID: UUID())
+
+        final class FeedTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var limits: [Int] = []
+            var callCount = 0
+            var failNextWith408 = false
+            func setFail408(_ value: Bool) { lock.withLock { failNextWith408 = value } }
+            func record(limit: Int) -> (call: Int, fail408: Bool) {
+                lock.withLock {
+                    callCount += 1
+                    limits.append(limit)
+                    let fail = failNextWith408
+                    failNextWith408 = false
+                    return (callCount, fail)
+                }
+            }
+            var snapshot: (count: Int, limits: [Int]) { lock.withLock { (callCount, limits) } }
+        }
+        let tracker = FeedTracker()
+        let client = try makeStubClient { req, _ in
+            if req.url?.path.hasSuffix("/v1/summaries/completed") == true {
+                let comps = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
+                let limit = Int(comps?.queryItems?.first(where: { $0.name == "limit" })?.value ?? "0") ?? 0
+                let step = tracker.record(limit: limit)
+                if step.fail408 {
+                    return (408, [:], Data("Timeout".utf8))
+                }
+                let n = step.call
+                let body: [String: Any] = [
+                    "items": [[
+                        "id": "sum-\(n)", "fingerprint": "fp-\(n)", "text": "摘要 \(n)", "finished": 1798000000.0 + Double(n)
+                    ]],
+                    "cursor": "cur-\(n)",
+                    "has_more": n < 4,
+                ]
+                return (200, ["Content-Type": "application/json"], try! JSONSerialization.data(withJSONObject: body))
+            }
+            return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+        }
+
+        let conn = AgentConnection(
+            workspaceID: UUID(), assistantID: UUID(), instanceID: UUID(),
+            baseURL: URL(string: "http://127.0.0.1:19876/momo")!,
+            dataURL: URL(string: "http://127.0.0.1:19876/context")!,
+            network: "tailscale"
+        )
+        let summaries = try PhoneRecordingSummaries(directory: root, archive: archive, connection: conn, client: client)
+        final class DeferFlag {
+            var active = true
+            var linkFailures = 0
+        }
+        let deferFlag = DeferFlag()
+        summaries.shouldDeferBulkBackfill = { deferFlag.active }
+        summaries.onLinkFailure = { _ in deferFlag.linkFailures += 1 }
+
+        // 1. Opportunistic periodic syncs (minimumInterval > 0) skip completely while slow audio upload is active.
+        await summaries.syncCompletedSummaries(minimumInterval: 15)
+        await summaries.syncCompletedSummaries(minimumInterval: 30)
+        XCTAssertEqual(tracker.snapshot.count, 0, "Periodic summary backfill must yield completely during active slow-link audio upload")
+
+        // 2. Page-1 408 timeout while deferred must NOT invoke onLinkFailure and MUST arm the 60s cooldown!
+        tracker.setFail408(true)
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "wm-1")
+        XCTAssertEqual(tracker.snapshot.count, 1)
+        XCTAssertEqual(tracker.snapshot.limits, [40])
+        XCTAssertEqual(deferFlag.linkFailures, 0, "Deferred summary timeout must not trigger tunnel reconnect churn")
+
+        // 3. Automated watermark follow-up after Page-1 timeout stays cooled down while slow link audio upload is active,
+        //    whereas an explicit foreground pull-to-refresh (`minimumInterval: 0, remoteWatermark: nil`) still fetches 1 compact page!
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "wm-2")
+        XCTAssertEqual(tracker.snapshot.count, 1, "Automated watermark follow-up must stay cooled down during active slow upload")
+        await summaries.syncCompletedSummaries(minimumInterval: 0)
+        XCTAssertEqual(tracker.snapshot.count, 2, "Explicit foreground pull-to-refresh must not be dropped by 60s mid-backfill cooldown")
+        XCTAssertEqual(tracker.snapshot.limits, [40, 40])
+
+        // 3b. Reconnect resets cooldown state cleanly.
+        summaries.resetCompletedFeedAvailability()
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "wm-2")
+        XCTAssertEqual(tracker.snapshot.count, 3)
+        XCTAssertEqual(tracker.snapshot.limits, [40, 40, 40])
+
+        // 4. Once slow audio upload completes, normal multi-page backfill finishes the remaining page.
+        deferFlag.active = false
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "wm-2")
+        XCTAssertEqual(tracker.snapshot.count, 4)
+        XCTAssertEqual(tracker.snapshot.limits, [40, 40, 40, 120])
     }
 
     func testAudioUploadYieldsWhilePriorityChatOutboxTransferIsActive() async throws {

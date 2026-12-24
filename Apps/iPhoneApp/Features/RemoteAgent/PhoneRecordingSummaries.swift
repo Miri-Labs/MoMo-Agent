@@ -11,6 +11,7 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored var onChanged: (() -> Void)?
     @ObservationIgnored var onAuthenticationRequired: ((Error) -> Void)?
     @ObservationIgnored var onLinkFailure: ((Error) -> Void)?
+    @ObservationIgnored var shouldDeferBulkBackfill: (@MainActor () -> Bool)?
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let client: AgentClient
     @ObservationIgnored private let file: URL
@@ -27,6 +28,8 @@ final class PhoneRecordingSummaries {
     @ObservationIgnored private var completedSyncTask: Task<Void, Never>?
     @ObservationIgnored private var completedSyncFollowUp: (quickBackground: Bool, remoteWatermark: String?)?
     @ObservationIgnored private var lastCompletedSyncAt: Date?
+    @ObservationIgnored private var lastBulkBackfillAttemptAt: Date?
+    @ObservationIgnored private var lastBulkBackfillHadMore = false
     @ObservationIgnored private var completedFeedUnsupported = false
     @ObservationIgnored private var active = false
     @ObservationIgnored private var lastValidatedToken: ArchiveStore.TimelineRevisionToken?
@@ -41,6 +44,8 @@ final class PhoneRecordingSummaries {
 
     func resetCompletedFeedAvailability() {
         completedFeedUnsupported = false
+        lastBulkBackfillAttemptAt = nil
+        lastBulkBackfillHadMore = false
     }
 
     nonisolated private static func isTerminal(_ state: String?) -> Bool {
@@ -390,15 +395,38 @@ final class PhoneRecordingSummaries {
         if let wm = remoteWatermark, !wm.isEmpty, saved.completedWatermark == wm {
             return
         }
-        if minimumInterval > 0, remoteWatermark == nil,
-           let last = lastCompletedSyncAt,
-           Date().timeIntervalSince(last) < minimumInterval {
-            return
+        let now = Date()
+        let deferBulk = shouldDeferBulkBackfill?() == true
+        if deferBulk {
+            // While slow DERP audio uploads are active:
+            // - Opportunistic periodic calls (`minimumInterval > 0`) yield completely.
+            // - Automated watermark / quickBackground catch-ups honor a 60s mid-backfill cooldown.
+            // - Explicit foreground pull-to-refresh (`minimumInterval == 0 && remoteWatermark == nil && !quickBackground`)
+            //   still fetches 1 compact page immediately so manual refresh is never silently dropped.
+            if minimumInterval > 0 {
+                return
+            }
+            if (remoteWatermark != nil || quickBackground),
+               lastBulkBackfillHadMore,
+               let lastAttempt = lastBulkBackfillAttemptAt,
+               now.timeIntervalSince(lastAttempt) < 60 {
+                return
+            }
+        }
+        if minimumInterval > 0, remoteWatermark == nil {
+            if let last = lastCompletedSyncAt, now.timeIntervalSince(last) < minimumInterval {
+                return
+            }
+            if lastBulkBackfillHadMore,
+               let lastAttempt = lastBulkBackfillAttemptAt,
+               now.timeIntervalSince(lastAttempt) < minimumInterval {
+                return
+            }
         }
 
-        let pageLimit = client.supportsLargePayloads ? 120 : 60
-        let maxPages = quickBackground ? 2 : 16
-        let timeout: TimeInterval = quickBackground ? 8 : 15
+        let pageLimit = deferBulk ? 40 : (client.supportsLargePayloads ? 120 : 60)
+        let maxPages = deferBulk ? 1 : (quickBackground ? 2 : 16)
+        let timeout: TimeInterval = quickBackground ? 8 : (deferBulk ? 12 : 15)
         let initialCursor = saved.completedCursor
         var cursor = initialCursor
         var fetchedItems: [CompletedRecordingSummaryFeedItem] = []
@@ -440,7 +468,13 @@ final class PhoneRecordingSummaries {
                 completedFeedUnsupported = true
                 return
             } else {
-                onLinkFailure?(error)
+                // Record cooldown even on Page-1 failure so a slow DERP timeout does not re-fire
+                // every 15s, and avoid triggering tunnel reconnect churn on a deferred summary timeout.
+                lastBulkBackfillAttemptAt = Date()
+                lastBulkBackfillHadMore = true
+                if !(deferBulk && AgentTransportFailure.isTimeout(error)) {
+                    onLinkFailure?(error)
+                }
                 guard fetchedAnyPage && (!fetchedItems.isEmpty || cursor != initialCursor) else { return }
                 failedWithTransientError = true
                 sawMore = true
@@ -505,6 +539,8 @@ final class PhoneRecordingSummaries {
             dirty = true
         }
 
+        lastBulkBackfillAttemptAt = Date()
+        lastBulkBackfillHadMore = sawMore || failedWithTransientError
         if !failedWithTransientError && !sawMore {
             lastCompletedSyncAt = Date()
         }

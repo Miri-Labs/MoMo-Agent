@@ -1078,6 +1078,27 @@ def _parse_json_object(output: str) -> dict[str, Any]:
     raise ValueError("Refinement output did not contain a valid JSON object")
 
 
+def next_running_refinement_job(
+    store: Any,
+    now: float | None = None,
+    *,
+    require_run_id: bool = True,
+) -> sqlite3.Row | None:
+    """Return the oldest due running refinement job (respecting `defer_until` backoff)."""
+    ts_now = time.time() if now is None else float(now)
+    run_id_clause = "AND COALESCE(b.run_id, '') != ''" if require_run_id else ""
+    return store.db.execute(
+        f"""SELECT b.* FROM source_event_boundaries b
+            JOIN sources s ON s.id = b.source_id AND s.deleted = 0
+            LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
+            WHERE b.state='running' {run_id_clause}
+              AND e.source_id IS NULL
+              AND COALESCE(b.defer_until, 0) <= ?
+            ORDER BY b.updated_at ASC LIMIT 1""",
+        (ts_now,),
+    ).fetchone()
+
+
 def next_refinement_job(
     store: Any,
     now: float | None = None,
@@ -1109,14 +1130,8 @@ def next_refinement_job(
                     (orow["source_id"], orow["early_hour"]),
                 )
 
-    # Always reconcile an already-running admission first (even while provider is blocked).
-    running = store.db.execute(
-        """SELECT b.* FROM source_event_boundaries b
-           JOIN sources s ON s.id = b.source_id AND s.deleted = 0
-           LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
-           WHERE b.state='running' AND e.source_id IS NULL
-           ORDER BY b.updated_at ASC LIMIT 1"""
-    ).fetchone()
+    # Always reconcile an already-running admission first (including corrupt run_id IS NULL rows so they self-heal).
+    running = next_running_refinement_job(store, now=ts_now, require_run_id=False)
     if running is not None:
         return running
 
