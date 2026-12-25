@@ -920,6 +920,10 @@ class SuperAgentGateway:
             self._today_todos_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await self._today_todos_task
+        if self._today_lazy_probe_task is not None and not self._today_lazy_probe_task.done():
+            self._today_lazy_probe_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._today_lazy_probe_task
         if self._today_dynamic_refresh_task is not None and not self._today_dynamic_refresh_task.done():
             self._today_dynamic_refresh_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
