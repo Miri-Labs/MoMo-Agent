@@ -86,7 +86,13 @@ struct MoMoAgentMacApp: App {
         try? await Task.sleep(for: .seconds(5))
         guard let window = NSApp.windows.first(where: { $0.frame.width > 400 }),
               let content = window.contentView else { return }
-        let targetSize = NSSize(width: 1060, height: 752)
+        var targetSize = NSSize(width: 1060, height: 752)
+        if let raw = ProcessInfo.processInfo.environment["MOMO_PREVIEW_SIZE"] {
+            let parts = raw.split(separator: "x").compactMap { Double($0) }
+            if parts.count == 2, parts[0] >= 400, parts[1] >= 400 {
+                targetSize = NSSize(width: parts[0], height: parts[1])
+            }
+        }
         window.setContentSize(targetSize)
         window.appearance = NSAppearance(named: .aqua)
         NSApp.activate(ignoringOtherApps: true)

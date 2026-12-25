@@ -1,8 +1,8 @@
 #!/bin/zsh
 # Stage every picture the README hero film uses into a Cinetic film project's public/ folder.
 #   docs/design/readme-hero/capture.sh <film-project> "<path>/MoMo Agent Beta.app/Contents/MacOS/MoMoAgentMac" <bezels-dir>
-# Mac: the real app in isolated MOMO_UI_PREVIEW mode against the fictional loopback demo server (no real data).
-# Watch: the README showcase screenshot with its meter area cleared; the film redraws the meter from code.
+# Mac: the real app in isolated MOMO_UI_PREVIEW mode (820x620) against the fictional loopback demo server.
+# Watch: the README showcase screenshot with its clock and meter areas cleared; the film draws 12:18 and the meter.
 set -eu
 FILM=${1:?film project}; APP=${2:?MoMoAgentMac binary}; BEZELS=${3:?folder with watch-s11-slate.png}
 REPO=${0:A:h:h:h:h}
@@ -12,10 +12,10 @@ trap '[[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$
 mkdir -p $FILM/public/mac $FILM/public/watch
 port=19470
 for lang in en zh; do
-  for state in empty card decided; do
+  for state in card decided; do
     port=$((port + 10)); dir=$(mktemp -d)
-    args=(--lang $lang --port $port --dir $dir)
-    case $state in empty) args+=(--chat empty) ;; card) args+=(--chat lunch-pr) ;; decided) args+=(--chat lunch-pr --decided) ;; esac
+    args=(--lang $lang --port $port --dir $dir --chat lunch-pr)
+    [ $state = decided ] && args+=(--decided)
     uv run --quiet --with aiohttp python3 $DEMO/server.py "${args[@]}" >/dev/null 2>&1 &
     srv=$!
     for _ in {1..50}; do [ -f $dir/mac/connection.json ] && break; sleep 0.2; done
@@ -23,7 +23,7 @@ for lang in en zh; do
     sleep 1
     [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
     rm -f $FILM/public/mac/mac-$lang-$state.png
-    MOMO_UI_PREVIEW=1 "$APP" --data-dir $dir/mac --selection chat --snapshot $FILM/public/mac/mac-$lang-$state.png \
+    MOMO_UI_PREVIEW=1 MOMO_PREVIEW_SIZE=820x620 "$APP" --data-dir $dir/mac --selection chat --snapshot $FILM/public/mac/mac-$lang-$state.png \
       -AppleLanguages "($applang)" -AppleLocale $locale >/dev/null 2>&1 || true
     kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
     rm -rf "$dir"; dir=""
@@ -38,7 +38,9 @@ from PIL import Image, ImageDraw
 src, out = sys.argv[1:]
 for lang in ("en", "zh"):
     im = Image.open(f"{src}/watch-recording-{lang}.png").convert("RGB")
-    ImageDraw.Draw(im).rectangle((0, 157, 416, 425), fill=(22, 21, 18))  # CaptureDotsFrame and the mark
+    d = ImageDraw.Draw(im)
+    d.rectangle((140, 28, 276, 76), fill=(22, 21, 18))   # clock replaced with 12:18 in Film.tsx
+    d.rectangle((0, 157, 416, 425), fill=(22, 21, 18))  # CaptureDotsFrame and the mark
     im.save(f"{out}/screen-{lang}.png")
 EOF
 echo "staged into $FILM/public"

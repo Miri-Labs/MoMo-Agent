@@ -22,7 +22,7 @@ MoMo 是一款运行在 Mac 上的开源个人助手。用 Apple Watch 或蓝牙
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-zh.png" />
-  <img src="docs/assets/lunch-pr-zh.webp" width="100%" alt="场景演示。Apple Watch 记录午饭讨论，Mac 上的 MoMo 主动送来 PR 草稿：注册缩到两步，模板保留到首次新建项目时选择。点「开草稿 PR」后卡片显示「已推进」。" />
+  <img src="docs/assets/lunch-pr-zh.webp" width="100%" alt="场景演示。12:18 午饭时两人聊到把注册缩到邮箱和验证码、并把模板保留到首次新建项目，Apple Watch 在旁静静录音；14:48 回到 Mac，MoMo 已主动备好 PR 草稿。点「开草稿 PR」后卡片显示「已推进」。" />
 </picture>
 
 MoMo 把注册改成了两步，也记住了最后那句「等等」。点「新建项目」，模板还在。**你只需检查改动，决定是否发布 PR。**

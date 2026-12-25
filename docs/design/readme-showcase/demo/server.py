@@ -37,8 +37,8 @@ def main():
     ap.add_argument("--port", type=int, default=19400)
     ap.add_argument("--dir", type=pathlib.Path, default=pathlib.Path("/tmp/momo-readme-demo"))
     ap.add_argument("--tz", default="Asia/Shanghai")
-    ap.add_argument("--chat", choices=("showcase", "lunch-pr", "empty"), default="showcase",
-                    help="lunch-pr: the README hero's proactive PR message; empty: a fresh chat")
+    ap.add_argument("--chat", choices=("showcase", "lunch-pr"), default="showcase",
+                    help="lunch-pr: the README hero's proactive PR message")
     ap.add_argument("--decided", action="store_true", help="with --chat lunch-pr: the PR card is already confirmed")
     a = ap.parse_args()
     if a.decided and a.chat != "lunch-pr":
@@ -74,7 +74,7 @@ def main():
     # Chat
     messages, runs = [], []
     run = None
-    chat = {"showcase": c["chat"], "lunch-pr": c["lunch_pr"], "empty": []}[a.chat]
+    chat = c["lunch_pr"] if a.chat == "lunch-pr" else c["chat"]
     for seq, (hour, role, text) in enumerate(chat, start=1):
         if role == "user":
             run = f"run-{seq}"
