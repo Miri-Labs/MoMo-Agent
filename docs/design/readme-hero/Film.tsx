@@ -5,7 +5,7 @@
 // screenshot, the Watch meter redrawn from CaptureDotsFrame / CaptureMeter.
 import React from 'react';
 import { AbsoluteFill, Img, staticFile, useCurrentFrame } from 'remotion';
-import { approach, at, clamp, ease, logScale, mix, Pointer, rand } from '../../kit';
+import { at, clamp, ease, logScale, mix, Pointer, rand } from '../../kit';
 
 type Lang = 'en' | 'zh';
 export const FPS = 30;
@@ -155,7 +155,7 @@ const MESSAGE: Box = { x: 436, y: 295, w: 1244, h: 595 }; // timestamp + bubble
 const AVATAR_CLEAR: Box = { x: 1020, y: 555, w: 212, h: 350 };
 // Mascot (size 136 -> 54, k=0.4055) and wordmark (size 22 -> 12, k=0.579) scale at different ratios in DesktopChat,
 // so morph them independently to land pixel-exact on the header with zero snap.
-const MASCOT: Box = { x: 1030, y: 560, w: 192, h: 202 };
+const MASCOT: Box = { x: 1030, y: 560, w: 200, h: 212 };
 const WORDMARK: Box = { x: 1055, y: 848, w: 142, h: 48 };
 const M_MORPH = { from: { cx: 1126, cy: 660.5 }, to: { cx: 1128, cy: 174 }, k: 0.4055 };
 const W_MORPH = { from: { cx: 1126, cy: 871.5 }, to: { cx: 1125.5, cy: 258.5 }, k: 0.579 };
@@ -175,7 +175,7 @@ const MacWindow: React.FC<{ lang: Lang }> = ({ lang }) => {
   const hasMessage = f >= T.rise && fold < 1;
   const moving = m > 0 && m < 1;
   const press = at(f, T.click - 3, 3, ease.out) - at(f, T.click, 6, ease.out); // the app's :active scale(.96)
-  const rise = approach(f, T.rise, 5);
+  const rise = at(f, T.rise, 20, ease.expoOut); // finishes at T.push so the close-up hold is bit-exact static
   const b = BUTTON[lang];
   return (
     <div
@@ -206,7 +206,7 @@ const MacWindow: React.FC<{ lang: Lang }> = ({ lang }) => {
           }}
         />
       )}
-      {hasMessage && f >= T.click - 3 && f < T.swap && (
+      {f >= T.click - 3 && f < T.swap && (
         <>
           <Blank box={b} />
           <Crop src={img('card')} box={b} style={{ transform: `scale(${mix(press, 1, 0.96)})` }} />
@@ -219,19 +219,17 @@ const MacWindow: React.FC<{ lang: Lang }> = ({ lang }) => {
           <Crop src={img('empty')} box={WORDMARK} style={morphStyle(WORDMARK, W_MORPH, m)} />
         </>
       )}
-      {hasMessage && (
-        <Pointer
-          keys={[
-            { f: T.ptrIn, x: 1180, y: 1140 },
-            { f: T.ptrAt, x: b.x + b.w * 0.46, y: b.y + b.h * 0.56 },
-          ]}
-          clicks={[T.click]}
-          size={38}
-          ring="rgba(17,18,22,0.28)"
-          exitAt={T.ptrOut}
-          exitDur={14}
-        />
-      )}
+      <Pointer
+        keys={[
+          { f: T.ptrIn, x: 1180, y: 1140 },
+          { f: T.ptrAt, x: b.x + b.w * 0.46, y: b.y + b.h * 0.56 },
+        ]}
+        clicks={[T.click]}
+        size={38}
+        ring="rgba(17,18,22,0.28)"
+        exitAt={T.ptrOut}
+        exitDur={14}
+      />
     </div>
   );
 };

@@ -7,6 +7,8 @@ set -eu
 FILM=${1:?film project}; APP=${2:?MoMoAgentMac binary}; BEZELS=${3:?folder with watch-s11-slate.png}
 REPO=${0:A:h:h:h:h}
 DEMO=$REPO/docs/design/readme-showcase/demo
+srv=""; dir=""
+trap '[[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$dir"' EXIT
 mkdir -p $FILM/public/mac $FILM/public/watch
 port=19470
 for lang in en zh; do
@@ -17,14 +19,14 @@ for lang in en zh; do
     uv run --quiet --with aiohttp python3 $DEMO/server.py "${args[@]}" >/dev/null 2>&1 &
     srv=$!
     for _ in {1..50}; do [ -f $dir/mac/connection.json ] && break; sleep 0.2; done
-    [ -f $dir/mac/connection.json ] || { echo "demo server failed to start on port $port" >&2; kill $srv; exit 1; }
+    [ -f $dir/mac/connection.json ] || { echo "demo server failed to start on port $port" >&2; exit 1; }
     sleep 1
     [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
     rm -f $FILM/public/mac/mac-$lang-$state.png
     MOMO_UI_PREVIEW=1 "$APP" --data-dir $dir/mac --selection chat --snapshot $FILM/public/mac/mac-$lang-$state.png \
       -AppleLanguages "($applang)" -AppleLocale $locale >/dev/null 2>&1 || true
-    kill $srv 2>/dev/null; wait $srv 2>/dev/null || true
-    rm -rf $dir
+    kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
+    rm -rf "$dir"; dir=""
     [ -s $FILM/public/mac/mac-$lang-$state.png ] || { echo "capture failed: $lang $state" >&2; exit 1; }
   done
 done

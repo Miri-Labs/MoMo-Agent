@@ -1843,10 +1843,9 @@ struct DesktopChat: View {
                     .frame(maxWidth: .infinity)
                     .frame(maxHeight: isEmpty ? .infinity : nil)
                     .padding(.top, isEmpty ? 0 : 18)
-                    // The transcript's web view draws above SwiftUI whatever the zIndex, and its top fade starts
-                    // opaque: keep the wordmark clear of the overlap so its lower half is never painted over.
-                    .padding(.bottom, isEmpty ? 0 : headerOverlap + 4)
-                    .zIndex(5)
+                    // Keep the header above the WKWebView transcript (never negative-padded underneath it) so the
+                    // transcript's opaque top fade never paints over the bottom of the MoMo wordmark.
+                    .padding(.bottom, isEmpty ? 0 : 4)
 
                     if !isEmpty {
                         // Isolated transcript host: never re-evaluates or rebuilds 400+ message snapshot when typing in draft!
@@ -1868,7 +1867,6 @@ struct DesktopChat: View {
                             },
                             onError: { model.failure = $0 }
                         )
-                        .padding(.top, -headerOverlap)
                     }
 
                     DesktopHomeSuggestionsHost(

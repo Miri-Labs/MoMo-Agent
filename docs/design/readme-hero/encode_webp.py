@@ -12,9 +12,9 @@ Every non-camera-motion frame (holds, Watch meter ticks, morphs, and pointer mot
 readable UI state is bit-exact; fast full-canvas camera moves use high-quality lossy VP8.
 
 Every output is decoded and compared with its sources: no 16x16 block of any frame may differ from its source by
-more than GATE, no frame may fall under MIN_PSNR, and every held frame must be bit-exact (0.0 luma error).
+more than GATE, no frame may fall under MIN_PSNR, and every lossless frame must match its source bit-for-bit (0).
 
-  python3 encode_webp.py out/frames-en docs/assets/lunch-pr-en.webp
+  uv run --with pillow --with numpy python3 encode_webp.py out/frames-en docs/assets/lunch-pr-en.webp
 """
 import argparse
 import concurrent.futures
@@ -28,8 +28,7 @@ from PIL import Image, ImageSequence
 
 FPS = 30
 MOVING_Q = 78
-GATE = 10.0      # max mean error (0-255) of any 16x16 block of any frame
-HOLD_GATE = 0.0  # non-camera-motion frames are lossless, so every held pixel must match its source exactly
+GATE = 10.0  # max mean error (0-255) of any 16x16 block of any frame
 MIN_PSNR = 42.0
 
 
@@ -41,10 +40,9 @@ def plan(frames: list[pathlib.Path]):
     """[(index, box (x0, y0, x1, y1), lossless, repeat)]: box is the region to replace (WebP offsets must be even).
 
     First collapse identical consecutive frames into runs, then assign quality:
-    - Frame 0 and any static hold (repeat >= 2): full canvas, lossless (bit-exact while reading).
-    - First small-patch frame right after a full-canvas camera move: full canvas, lossless (locks the settled stage).
-    - Small local updates during a hold (Watch meter, morph, pointer): tight changed box, lossless.
-    - Large camera-motion frames (>40% of canvas changed): changed box, lossy MOVING_Q.
+    - Large single-frame camera moves (>40% of canvas changed): changed box, lossy MOVING_Q.
+    - Everything else (frame 0, static holds, Watch meter, morph, pointer): lossless; if it follows a lossy moving
+      frame, redraw the full canvas once so the entire settled stage becomes bit-exact by induction.
     """
     first = load(frames[0])
     h, w = first.shape[:2]
@@ -65,10 +63,7 @@ def plan(frames: list[pathlib.Path]):
     moving = False
     for idx, (i, box, repeat) in enumerate(runs):
         big = (box[2] - box[0]) * (box[3] - box[1]) > 0.4 * w * h
-        if idx == 0 or repeat >= 2:
-            out.append((i, (0, 0, w, h), True, repeat))
-            moving = False
-        elif big:
+        if idx > 0 and repeat == 1 and big:
             out.append((i, box, False, repeat))
             moving = True
         else:
@@ -85,21 +80,19 @@ def decoded_frames(webp: pathlib.Path, repeats: list[int]):
             yield rgb
 
 
-def blocks(d: np.ndarray, n: int) -> np.ndarray:
-    h, w = (d.shape[0] // n) * n, (d.shape[1] // n) * n
-    return d[:h, :w].reshape(h // n, n, w // n, n).mean(axis=(1, 3))
+def blocks16(d: np.ndarray) -> np.ndarray:
+    h, w = (d.shape[0] // 16) * 16, (d.shape[1] // 16) * 16
+    return d[:h, :w].reshape(h // 16, 16, w // 16, 16).mean(axis=(1, 3))
 
 
 def verify(webp: pathlib.Path, frames: list[pathlib.Path], repeats: list[int]):
-    """Per frame: standard RGB PSNR, worst 16x16-block mean RGB error, and worst 2x2-block luma error (0-255)."""
-    luma_w = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    """Per frame: standard RGB PSNR, worst 16x16-block mean RGB error, and max per-channel RGB error (0-255)."""
     out = []
     for a, src in zip(decoded_frames(webp, repeats), frames, strict=True):
         d = a - load(src).astype(np.float32)
         mse = float((d ** 2).mean())
-        e = np.abs(d).mean(axis=2)
-        luma = np.abs(d @ luma_w)
-        out.append((99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse), float(blocks(e, 16).max()), float(blocks(luma, 2).max())))
+        abs_d = np.abs(d)
+        out.append((99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse), float(blocks16(abs_d.mean(axis=2)).max()), float(abs_d.max())))
     return out
 
 
@@ -136,16 +129,17 @@ def main():
         subprocess.run(cmd + ["-loop", "0", "-bgcolor", "255,255,255,255", "-o", str(a.out)], check=True, capture_output=True)
 
     errs = verify(a.out, frames, [repeat for *_, repeat in steps])
-    is_hold = [lossless for _, _, lossless, repeat in steps for _ in range(repeat)]
+    is_lossless = [lossless for _, _, lossless, repeat in steps for _ in range(repeat)]
     psnr = min(e[0] for e in errs)
     worst = max(range(len(errs)), key=lambda i: errs[i][1])
-    held = max((i for i in range(len(errs)) if is_hold[i]), key=lambda i: errs[i][2])
+    worst_ll = max((i for i in range(len(errs)) if is_lossless[i]), key=lambda i: errs[i][2])
     lossless_n = sum(1 for _, _, lossless, _ in steps if lossless)
-    print(f"{a.out}: {len(frames)} frames in {len(steps)} WebP frames ({lossless_n} lossless), "
+    lossy_n = len(steps) - lossless_n
+    print(f"{a.out}: {len(frames)} frames in {len(steps)} WebP frames ({lossless_n} lossless, {lossy_n} lossy), "
           f"{a.out.stat().st_size / 1e6:.2f} MB, min PSNR {psnr:.1f} dB, "
           f"worst block {errs[worst][1]:.2f} at frame {worst}, "
-          f"worst held 2x2 luma {errs[held][2]:.1f} at frame {held}")
-    if errs[worst][1] > GATE or psnr < MIN_PSNR or errs[held][2] > HOLD_GATE:
+          f"max lossless RGB err {errs[worst_ll][2]:.0f}")
+    if errs[worst][1] > GATE or psnr < MIN_PSNR or errs[worst_ll][2] > 0:
         sys.exit("verification failed")
 
 

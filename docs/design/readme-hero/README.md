@@ -8,7 +8,7 @@
 
 ## Why a custom encoder
 
-The previous animation smeared old shadows, bands, and faded cards because libwebp's lossy animation encoder blends partial frames and marks slightly-changed pixels as unchanged. [encode_webp.py](encode_webp.py) never blends across frames: each frame replaces the bounding box of every pixel that changed since the previous source frame (`dispose=none, blend=no`), so pixels outside that box remain exact by induction. Every non-camera-motion frame (static holds, Watch meter updates, morphs, and pointer frames) is encoded **lossless** (`-lossless -z 9`) so every readable UI state is bit-exact; fast camera-zoom frames use high-quality lossy VP8 (`q=78`). After encoding, it decodes every frame back and fails if any 16 × 16 block strays by more than `10/255`, any frame drops under `42 dB` PSNR, or any held frame has non-zero luma error (`0.0`).
+The previous animation smeared old shadows, bands, and faded cards because libwebp's lossy animation encoder blends partial frames and marks slightly-changed pixels as unchanged. [encode_webp.py](encode_webp.py) never blends across frames: each frame replaces the bounding box of every pixel that changed since the previous source frame (`dispose=none, blend=no`), so pixels outside that box remain exact by induction. Every non-camera-motion frame (static holds, Watch meter updates, morphs, and pointer frames) is encoded **lossless** (`-lossless -z 9`) so every readable UI state is bit-exact; fast camera-zoom frames use high-quality lossy VP8 (`q=78`). After encoding, it decodes every frame back and fails if any 16 × 16 block strays by more than `10/255`, any frame drops under `42 dB` PSNR, or any lossless frame has non-zero RGB error (`0`).
 
 ## Rebuild
 
@@ -30,7 +30,7 @@ docs/design/readme-hero/capture.sh /tmp/momo-hero \
 cd /tmp/momo-hero
 for c in main:en main-zh:zh; do
   npx remotion render src/index.ts ${c%%:*} out/frames-${c##*:} --sequence --image-format=png --scale=0.6666667
-  python3 <repo>/docs/design/readme-hero/encode_webp.py out/frames-${c##*:} <repo>/docs/assets/lunch-pr-${c##*:}.webp
+  uv run --with pillow --with numpy python3 <repo>/docs/design/readme-hero/encode_webp.py out/frames-${c##*:} <repo>/docs/assets/lunch-pr-${c##*:}.webp
 done
 #    reduced-motion stills: frame 100 of each sequence, saved as docs/assets/lunch-pr-{en,zh}.png
 ```
