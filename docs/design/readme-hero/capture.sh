@@ -9,7 +9,7 @@ REPO=${0:A:h:h:h:h}
 DEMO=$REPO/docs/design/readme-showcase/demo
 srv=""; dir=""
 trap '[[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$dir"' EXIT
-mkdir -p $FILM/public/mac $FILM/public/watch
+mkdir -p $FILM/public/mac $FILM/public/watch $FILM/public/scenes
 port=19470
 for lang in en zh; do
   for state in card decided; do
@@ -33,6 +33,8 @@ for lang in en zh; do
 done
 cp $BEZELS/watch-s11-slate.png $FILM/public/watch/bezel.png
 cp $REPO/Apps/WatchApp/Resources/Assets.xcassets/MoMoWatchMark.imageset/MoMoWatchMark.svg $FILM/public/watch/mark.svg
+cp $REPO/docs/design/readme-hero/scenes/lunch-table.jpg $FILM/public/scenes/lunch-table.jpg
+cp $REPO/docs/design/readme-hero/scenes/mac-wallpaper.jpg $FILM/public/scenes/mac-wallpaper.jpg
 uv run --quiet --with pillow python3 - $REPO/docs/design/readme-showcase/screens $FILM/public/watch <<'EOF'
 import sys
 from PIL import Image, ImageDraw

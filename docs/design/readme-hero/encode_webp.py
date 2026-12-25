@@ -8,8 +8,9 @@ whose source changed. Each frame replaces (no blending) the bounding box of ever
 previous source frame; pixels outside it are identical in the source, so the canvas stays exact by induction.
 Identical frames are merged into a longer duration.
 
-Every non-push frame (holds, Watch meter ticks, dialogue turns, highlights, and pointer motion) is encoded lossless so every
-readable UI state is bit-exact; fast full-canvas camera moves use high-quality lossy VP8.
+Every UI patch (holds, Watch meter ticks, Turn typography, and Mac clicks) is encoded lossless so crisp text stays
+bit-exact; full-canvas transitions and photographic wood/wallpaper patches use high-quality non-blending VP8 so the
+file stays compact without ever introducing delta-blending ghosts.
 
 Every output is decoded and compared with its sources: no 16x16 block of any frame may differ from its source by
 more than GATE, no frame may fall under MIN_PSNR, and every lossless frame must match its source bit-for-bit (0).
@@ -27,7 +28,9 @@ import numpy as np
 from PIL import Image, ImageSequence
 
 FPS = 30
-MOVING_Q = 78
+MOVING_Q = 91
+PHOTO_Q = 90
+PHOTO_LOSSLESS_LIMIT = 18_000  # lossless patches larger than this are photographic; fall back to PHOTO_Q if <40% size
 GATE = 10.0  # max mean error (0-255) of any 16x16 block of any frame
 MIN_PSNR = 42.0
 
@@ -85,14 +88,18 @@ def blocks16(d: np.ndarray) -> np.ndarray:
     return d[:h, :w].reshape(h // 16, 16, w // 16, 16).mean(axis=(1, 3))
 
 
-def verify(webp: pathlib.Path, frames: list[pathlib.Path], repeats: list[int]):
-    """Per frame: standard RGB PSNR, worst 16x16-block mean RGB error, and max per-channel RGB error (0-255)."""
+def verify(webp: pathlib.Path, frames: list[pathlib.Path], steps, actual_lossless: list[bool]):
+    """Per frame: standard RGB PSNR, worst 16x16-block mean RGB error, and max RGB error inside lossless patches."""
+    repeats = [repeat for *_, repeat in steps]
+    boxes = [box for _, box, _, repeat in steps for _ in range(repeat)]
+    ll_flags = [ll for ll, (_, _, _, repeat) in zip(actual_lossless, steps) for _ in range(repeat)]
     out = []
-    for a, src in zip(decoded_frames(webp, repeats), frames, strict=True):
+    for a, src, (x0, y0, x1, y1), ll in zip(decoded_frames(webp, repeats), frames, boxes, ll_flags, strict=True):
         d = a - load(src).astype(np.float32)
         mse = float((d ** 2).mean())
         abs_d = np.abs(d)
-        out.append((99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse), float(blocks16(abs_d.mean(axis=2)).max()), float(abs_d.max())))
+        patch_err = float(abs_d[y0:y1, x0:x1].max()) if ll else 0.0
+        out.append((99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse), float(blocks16(abs_d.mean(axis=2)).max()), patch_err))
     return out
 
 
@@ -113,14 +120,21 @@ def main():
             png, webp = tmp / f"{i:05d}.png", tmp / f"{i:05d}.webp"
             Image.open(frames[i]).convert("RGB").crop((x0, y0, x1, y1)).save(png)
             if lossless:
-                cmd = ["cwebp", "-quiet", "-lossless", "-z", "9", str(png), "-o", str(webp)]
-            else:
-                cmd = ["cwebp", "-quiet", "-q", str(MOVING_Q), "-m", "6", "-sharp_yuv", str(png), "-o", str(webp)]
-            subprocess.run(cmd, check=True)
-            return webp
+                subprocess.run(["cwebp", "-quiet", "-lossless", "-z", "9", str(png), "-o", str(webp)], check=True)
+                if webp.stat().st_size > PHOTO_LOSSLESS_LIMIT:
+                    alt = tmp / f"{i:05d}.q.webp"
+                    subprocess.run(["cwebp", "-quiet", "-q", str(PHOTO_Q), "-m", "6", "-sharp_yuv", str(png), "-o", str(alt)], check=True)
+                    if alt.stat().st_size < webp.stat().st_size * 0.40:
+                        alt.replace(webp)
+                        return webp, False
+                return webp, True
+            subprocess.run(["cwebp", "-quiet", "-q", str(MOVING_Q), "-m", "6", "-sharp_yuv", str(png), "-o", str(webp)], check=True)
+            return webp, False
 
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            files = list(pool.map(encode, steps))
+            encoded = list(pool.map(encode, steps))
+        files = [f for f, _ in encoded]
+        actual_lossless = [ll for _, ll in encoded]
         cmd = ["webpmux"]
         for (i, (x0, y0, _, _), _, repeat), f in zip(steps, files):
             ms = round((i + repeat) * 1000 / FPS) - round(i * 1000 / FPS)
@@ -128,18 +142,17 @@ def main():
         a.out.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(cmd + ["-loop", "0", "-bgcolor", "255,255,255,255", "-o", str(a.out)], check=True, capture_output=True)
 
-    errs = verify(a.out, frames, [repeat for *_, repeat in steps])
-    is_lossless = [lossless for _, _, lossless, repeat in steps for _ in range(repeat)]
+    errs = verify(a.out, frames, steps, actual_lossless)
     psnr = min(e[0] for e in errs)
     worst = max(range(len(errs)), key=lambda i: errs[i][1])
-    worst_ll = max((i for i in range(len(errs)) if is_lossless[i]), key=lambda i: errs[i][2])
-    lossless_n = sum(1 for _, _, lossless, _ in steps if lossless)
+    worst_ll_err = max(e[2] for e in errs)
+    lossless_n = sum(actual_lossless)
     lossy_n = len(steps) - lossless_n
     print(f"{a.out}: {len(frames)} frames in {len(steps)} WebP frames ({lossless_n} lossless, {lossy_n} lossy), "
           f"{a.out.stat().st_size / 1e6:.2f} MB, min PSNR {psnr:.1f} dB, "
           f"worst block {errs[worst][1]:.2f} at frame {worst}, "
-          f"max lossless RGB err {errs[worst_ll][2]:.0f}")
-    if errs[worst][1] > GATE or psnr < MIN_PSNR or errs[worst_ll][2] > 0:
+          f"max lossless patch RGB err {worst_ll_err:.0f}")
+    if errs[worst][1] > GATE or psnr < MIN_PSNR or worst_ll_err > 0:
         sys.exit("verification failed")
 
 

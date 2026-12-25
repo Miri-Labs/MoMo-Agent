@@ -99,8 +99,8 @@ ZH = {
         "围巾": "妈妈想要一条灰色羊绒围巾；生日午饭定在梅园靠窗位。",
     },
     "lunch_pr": [(14.8, "assistant",
-        "**午饭聊的注册改版，我把 PR 准备好了。**\n\n"
-        "注册从五步减到两步，只留邮箱和验证码。你最后提的模板选择也保留了，第一次新建项目时才会出现。\n\n"
+        "**听见你中午答应阿哲回来改注册流程，我顺手先把草稿 PR 写好了。**\n\n"
+        "按你说的缩到了邮箱和验证码两步，也记住了最后那句「模板得留着」，挪到首次建项目时再弹。你只需看一眼，决定要不要发出去。\n\n"
         "```momo-choices\n"
         '{"id": "open-pr", "kind": "decision", "title": "要在 GitHub 上开这个草稿 PR 吗？", '
         '"detail": "studio/web · signup/two-steps → main", "reply": "开草稿 PR", '
@@ -215,9 +215,8 @@ EN = {
         "scarf": "Mom wants a gray cashmere scarf; birthday lunch at Plum Garden by the window.",
     },
     "lunch_pr": [(14.8, "assistant",
-        "**Your signup PR is ready for review.**\n\n"
-        "I cut signup from five steps to two. Just email and a code. As you agreed at lunch, "
-        "the template picker now appears when you create your first project.\n\n"
+        "**Heard you promise Sam the signup fix at lunch — I drafted the PR.**\n\n"
+        "Cut it to two steps (email + code), and caught your last note to keep the template picker for a user’s first project. All that’s left is your call.\n\n"
         "```momo-choices\n"
         '{"id": "open-pr", "kind": "decision", "title": "Open this draft PR on GitHub?", '
         '"detail": "studio/web · signup/two-steps → main", "reply": "Open draft PR", '

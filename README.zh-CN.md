@@ -14,15 +14,17 @@ MoMo 是一款运行在 Mac 上的开源个人助手。用 Apple Watch 或蓝牙
 
 ## 午饭时聊的需求，回到工位就有了 PR 草稿
 
-> 「注册要走五步，太长了。只留邮箱和验证码吧。」
+> 「注册那五步太劝退了，新用户一半卡在半路。」
 >
-> 「那选模板也去掉？」
+> 「行，下午回去我改成只留邮箱和验证码。」
 >
-> 「等等，模板得留。挪到第一次建项目的时候。」
+> 「那选模板也一起砍了？」
+>
+> 「别，模板得留着，挪到第一次建项目再弹。」
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-zh.png" />
-  <img src="docs/assets/lunch-pr-zh.webp" width="100%" alt="场景演示。12:18 午饭时两人聊到把注册缩到邮箱和验证码、并把模板保留到首次新建项目，Apple Watch 在旁静静录音；14:48 回到 Mac，MoMo 已主动备好 PR 草稿。点「开草稿 PR」后卡片显示「已推进」。" />
+  <img src="docs/assets/lunch-pr-zh.webp" width="100%" alt="场景演示。12:18 午饭时你答应阿哲下午回去把注册改成只留邮箱和验证码，并把选模板留到首次建项目，Apple Watch 在旁静静录音；14:48 回到 Mac，MoMo 主动弹出通知并已在聊天中备好 PR 草稿。点「开草稿 PR」后卡片显示「已推进」。" />
 </picture>
 
 MoMo 把注册改成了两步，也记住了最后那句「等等」。点「新建项目」，模板还在。**你只需检查改动，决定是否发布 PR。**

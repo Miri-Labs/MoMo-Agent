@@ -14,15 +14,17 @@ MoMo is an open-source personal agent that runs on your Mac. Record a conversati
 
 ## From lunch conversation to PR draft
 
-> “Five steps to sign up? Let’s keep just the email address and verification code.”
+> “Five steps to sign up is brutal. Half of new users drop off.”
 >
-> “So we drop the template picker too?”
+> “Got it — I’ll cut it to email and a code when I’m back.”
 >
-> “Wait, keep it. Show it when someone creates their first project.”
+> “Dropping the template picker too?”
+>
+> “No, keep it — move it to their first project.”
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-en.png" />
-  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. At 12:18, two people discuss cutting signup to email and a code while keeping the template picker for the first project, as Apple Watch records. Later at 2:48 PM on Mac, MoMo already has the signup PR ready for review. You press Open draft PR and the card shows Proceeded." />
+  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. At 12:18 over lunch, you promise Sam you will cut signup to email and a code when you are back while keeping the template picker for the first project, as Apple Watch records. Back at your Mac at 2:48 PM, MoMo notifies you and proactively has the draft PR waiting in Chat. You press Open draft PR and the card shows Proceeded." />
 </picture>
 
 You return to a PR draft from MoMo. It caught that last detail. Signup takes two steps. The template picker appears when you click **New project**. All that’s left is to review the changes and decide whether to open the PR.
