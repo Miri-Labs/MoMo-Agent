@@ -4476,6 +4476,44 @@ def _find_watch_capture_observation_isolation_violations(
     return violations
 
 
+def _find_mac_composer_attachment_violations(
+    client_controls_src: str,
+    composer_surface_src: str,
+    chat_renderer_src: str,
+    desktop_views_src: str,
+    mac_app_src: str,
+) -> list[str]:
+    """Ensure macOS composer drag-and-drop & paste use AppKit overlay ahead of NSTextField/WKWebView."""
+    controls = _strip_swift_comments_and_strings(client_controls_src)
+    surface = _strip_swift_comments_and_strings(composer_surface_src)
+    renderer = _strip_swift_comments_and_strings(chat_renderer_src)
+    desktop = _strip_swift_comments_and_strings(desktop_views_src)
+    mac_app = _strip_swift_comments_and_strings(mac_app_src)
+    violations: list[str] = []
+    if re.search(r"\.\s*onDrop\s*\(\s*of\s*:\s*\[\s*\.fileURL\s*\]", controls):
+        violations.append(
+            "ClientControls.swift must not regress to SwiftUI .onDrop(of: [.fileURL]) "
+            "(swallowed by _SystemTextFieldFieldEditor and drops non-file images)"
+        )
+    if not re.search(r"\bMacComposerDropOverlay\s*\(", controls):
+        violations.append("ClientControls.swift must mount MacComposerDropOverlay for standalone composer drops")
+    if not re.search(r"\bonPaste\s*:", controls):
+        violations.append("ClientControls.swift must wire onPaste: on ComposerReturnKeyHandler")
+    if not re.search(r"\baddAttachmentsAsync\s*\(", controls):
+        violations.append("ClientControls.swift must persist attachments off-MainActor via addAttachmentsAsync")
+    if not re.search(r"\bMacComposerDropOverlay\s*\(", desktop):
+        violations.append("DesktopViews.swift must mount MacComposerDropOverlay on the DesktopChat pane")
+    if not re.search(r"\bNSFilePromiseReceiver\s*\.\s*readableDraggedTypes\b", surface):
+        violations.append("ComposerSurface.swift must register NSFilePromiseReceiver.readableDraggedTypes")
+    if not re.search(r"\boverride\s+func\s+hitTest\s*\(", surface):
+        violations.append("ComposerSurface.swift drop overlay must override hitTest(_:) to pass clicks through")
+    if not re.search(r"\bunregisterDraggedTypes\s*\(\s*\)", renderer):
+        violations.append("ChatRendererView.swift must call unregisterDraggedTypes() on ChatWKWebView")
+    if not re.search(r"\bperformPasteInKeyWindow\s*\(\s*\)", mac_app):
+        violations.append("MoMoAgentMacApp.swift must route Edit -> Paste through MacComposerPasteRegistry.performPasteInKeyWindow()")
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -6893,18 +6931,14 @@ def main() -> int:
     chat_renderer_swift = read("Apps/ClientUI/ChatRendererView.swift")
     desktop_views_swift = read("Apps/MacApp/Desktop/DesktopViews.swift")
     mac_app_swift = read("Apps/MacApp/Desktop/MoMoAgentMacApp.swift")
-    check(
-        ".onDrop(of: [.fileURL]" not in client_controls
-        and "MacComposerDropOverlay(" in client_controls
-        and "MacComposerDropOverlay(" in desktop_views_swift
-        and "onPaste:" in client_controls
-        and "addAttachmentsAsync(" in client_controls
-        and "NSFilePromiseReceiver.readableDraggedTypes" in composer_surface
-        and "override func hitTest(" in composer_surface
-        and "unregisterDraggedTypes()" in chat_renderer_swift
-        and "performPasteInKeyWindow()" in mac_app_swift,
-        "macOS composer attachments: must use AppKit MacComposerDropOverlay (ahead of NSTextField field editor & WKWebView) with NSFilePromiseReceiver + raw image support, Cmd+V / Edit->Paste interception, WKWebView unregisterDraggedTypes, and off-MainActor addAttachmentsAsync",
-    )
+    for violation in _find_mac_composer_attachment_violations(
+        client_controls,
+        composer_surface,
+        chat_renderer_swift,
+        desktop_views_swift,
+        mac_app_swift,
+    ):
+        FAILURES.append(f"macOS composer attachments: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

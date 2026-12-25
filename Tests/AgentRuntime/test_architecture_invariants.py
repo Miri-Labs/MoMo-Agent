@@ -2590,6 +2590,60 @@ def main() -> int:
         )
         self.assertEqual(INV._find_watch_capture_observation_isolation_violations(m2_benign), [])
 
+    def test_mac_composer_attachment_guard_is_falsifiable(self) -> None:
+        controls = (ROOT / "Apps/ClientUI/ClientControls.swift").read_text(encoding="utf-8")
+        surface = (ROOT / "Apps/ClientUI/ComposerSurface.swift").read_text(encoding="utf-8")
+        renderer = (ROOT / "Apps/ClientUI/ChatRendererView.swift").read_text(encoding="utf-8")
+        desktop = (ROOT / "Apps/MacApp/Desktop/DesktopViews.swift").read_text(encoding="utf-8")
+        mac_app = (ROOT / "Apps/MacApp/Desktop/MoMoAgentMacApp.swift").read_text(encoding="utf-8")
+
+        # Positive control: current implementation passes cleanly.
+        self.assertEqual(
+            INV._find_mac_composer_attachment_violations(controls, surface, renderer, desktop, mac_app),
+            [],
+        )
+
+        # Mutation 1: regressing to SwiftUI .onDrop(of: [.fileURL]) fails, while a comment mentioning it does not.
+        self.assertTrue(
+            INV._find_mac_composer_attachment_violations(
+                controls + "\n.onDrop(of: [.fileURL], isTargeted: $isDragOver) { _ in true }\n",
+                surface,
+                renderer,
+                desktop,
+                mac_app,
+            )
+        )
+        self.assertEqual(
+            INV._find_mac_composer_attachment_violations(
+                controls + "\n// Never use .onDrop(of: [.fileURL]) here.\n",
+                surface,
+                renderer,
+                desktop,
+                mac_app,
+            ),
+            [],
+        )
+
+        # Mutation 2: dropping WKWebView unregisterDraggedTypes or Edit -> Paste hook fails.
+        self.assertTrue(
+            INV._find_mac_composer_attachment_violations(
+                controls,
+                surface,
+                renderer.replace("unregisterDraggedTypes()", "noop()"),
+                desktop,
+                mac_app,
+            )
+        )
+        self.assertTrue(
+            INV._find_mac_composer_attachment_violations(
+                controls,
+                surface,
+                renderer,
+                desktop,
+                mac_app.replace("performPasteInKeyWindow()", "false"),
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
