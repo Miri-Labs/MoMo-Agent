@@ -1843,7 +1843,9 @@ struct DesktopChat: View {
                     .frame(maxWidth: .infinity)
                     .frame(maxHeight: isEmpty ? .infinity : nil)
                     .padding(.top, isEmpty ? 0 : 18)
-                    .padding(.bottom, isEmpty ? 0 : 8)
+                    // The transcript's web view draws above SwiftUI whatever the zIndex, and its top fade starts
+                    // opaque: keep the wordmark clear of the overlap so its lower half is never painted over.
+                    .padding(.bottom, isEmpty ? 0 : headerOverlap + 4)
                     .zIndex(5)
 
                     if !isEmpty {
