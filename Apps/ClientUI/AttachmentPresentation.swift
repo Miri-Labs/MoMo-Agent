@@ -115,19 +115,80 @@ enum ClientAttachmentImporter {
         return types
     }()
 
+    nonisolated static func sanitizedAttachmentName(
+        _ raw: String?,
+        fallbackStem: String,
+        fallbackExtension: String?,
+        replaceExtension: Bool = false,
+        requireImageExtension: Bool = false
+    ) -> String {
+        let collapsed = String((raw ?? "").map { ch -> Character in
+            if ch == "/" { return "-" }
+            if ch.isNewline { return " " }
+            return ch
+        })
+        .replacingOccurrences(of: "\0", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let safeBase = (collapsed == "." || collapsed == "..") ? "" : collapsed
+        let rawExt = safeBase.isEmpty ? "" : (safeBase as NSString).pathExtension
+        let extValid = !rawExt.isEmpty
+            && rawExt.utf8.count <= 16
+            && (!requireImageExtension || UTType(filenameExtension: rawExt.lowercased())?.conforms(to: .image) == true)
+
+        let stem: String
+        let finalExt: String
+        if safeBase.isEmpty {
+            stem = fallbackStem
+            finalExt = fallbackExtension ?? ""
+        } else if !extValid || replaceExtension {
+            let strippedStem = rawExt.isEmpty ? safeBase : (safeBase as NSString).deletingPathExtension
+            let cleanStem = strippedStem.trimmingCharacters(in: .whitespacesAndNewlines)
+            stem = (cleanStem.isEmpty || cleanStem == "." || cleanStem == "..") ? fallbackStem : cleanStem
+            finalExt = fallbackExtension ?? ""
+        } else {
+            let strippedStem = (safeBase as NSString).deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            stem = (strippedStem.isEmpty || strippedStem == "." || strippedStem == "..") ? fallbackStem : strippedStem
+            finalExt = rawExt
+        }
+
+        let suffix = finalExt.isEmpty ? "" : ".\(finalExt)"
+        let candidate = stem + suffix
+        guard candidate.utf8.count > 256 else { return candidate }
+        let maxStemBytes = max(1, 256 - suffix.utf8.count)
+        func trimToUTF8Bytes(_ source: String, limit: Int) -> String {
+            var out = ""
+            var used = 0
+            for ch in source {
+                let bytes = String(ch).utf8.count
+                if used + bytes > limit { break }
+                out.append(ch)
+                used += bytes
+            }
+            return out.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let truncatedStem = trimToUTF8Bytes(stem, limit: maxStemBytes)
+        if !truncatedStem.isEmpty { return truncatedStem + suffix }
+        let truncatedFallback = trimToUTF8Bytes(fallbackStem, limit: maxStemBytes)
+        return (truncatedFallback.isEmpty ? "f" : truncatedFallback) + suffix
+    }
+
     nonisolated static func file(_ url: URL) throws -> AgentAttachment {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let properties = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
+        let pathURL = (url as NSURL).filePathURL ?? url
+        let targetURL = pathURL.resolvingSymlinksInPath()
+        let properties = try targetURL.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
         guard properties.isRegularFile == true, let size = properties.fileSize, size > 0 else { throw ClientAttachmentImportError.unreadable }
         guard size <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
-        let ext = url.pathExtension.lowercased()
+        let rawName = pathURL.lastPathComponent.isEmpty ? targetURL.lastPathComponent : pathURL.lastPathComponent
+        let ext = targetURL.pathExtension.lowercased()
         let type = properties.contentType ?? UTType(filenameExtension: ext)
-        if type?.conforms(to: .image) == true { return try image(at: url, name: url.lastPathComponent) }
+        if type?.conforms(to: .image) == true { return try image(at: targetURL, name: rawName) }
         if type?.conforms(to: .movie) == true || ["mp4", "mov", "m4v"].contains(ext) {
-            return try video(at: url, name: url.lastPathComponent, ext: ext, type: type)
+            return try video(at: targetURL, name: sanitizedAttachmentName(rawName, fallbackStem: "video", fallbackExtension: ext.isEmpty ? "mp4" : ext), ext: ext, type: type)
         }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let data = try Data(contentsOf: targetURL, options: .mappedIfSafe)
         guard data.count <= AgentAttachment.maxAttachmentBytes else { throw ClientAttachmentImportError.tooLarge }
         let text: String
         if type?.conforms(to: .pdf) == true {
@@ -146,6 +207,11 @@ enum ClientAttachmentImporter {
         } else {
             let isKnownTextExt = ["md", "markdown", "html", "htm", "txt", "csv", "json"].contains(ext)
             let isSupportedType = type?.conforms(to: .text) == true || type?.conforms(to: .json) == true || type?.conforms(to: .html) == true || isKnownTextExt
+            if !isSupportedType, ext.isEmpty || type == nil || type == .data || type?.isDynamic == true,
+               let probe = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+               CGImageSourceGetCount(probe) > 0 {
+                return try image(data, name: rawName)
+            }
             guard isSupportedType,
                   let decoded = String(data: data, encoding: .utf8), !decoded.contains("\0") else { throw ClientAttachmentImportError.unsupported }
             text = decoded
@@ -160,7 +226,8 @@ enum ClientAttachmentImporter {
         } else {
             mediaType = type?.preferredMIMEType ?? "text/plain"
         }
-        return AgentAttachment(name: url.lastPathComponent, kind: .document, mediaType: mediaType, byteCount: data.count, text: text)
+        let safeName = sanitizedAttachmentName(rawName, fallbackStem: "attachment", fallbackExtension: ext.isEmpty ? "txt" : ext)
+        return AgentAttachment(name: safeName, kind: .document, mediaType: mediaType, byteCount: data.count, text: text)
     }
 
     nonisolated static func video(at url: URL, name: String? = nil, ext: String? = nil, type: UTType? = nil) throws -> AgentAttachment {
@@ -251,20 +318,13 @@ enum ClientAttachmentImporter {
             defaultExt = converted.ext
             transcoded = true
         }
-        let finalName: String
-        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if (trimmed as NSString).pathExtension.isEmpty {
-                finalName = "\(trimmed).\(defaultExt)"
-            } else if transcoded {
-                let stem = (trimmed as NSString).deletingPathExtension
-                finalName = stem.isEmpty ? "\(String(localized: "照片")).\(defaultExt)" : "\(stem).\(defaultExt)"
-            } else {
-                finalName = trimmed
-            }
-        } else {
-            finalName = String(localized: "照片") + ".\(defaultExt)"
-        }
+        let finalName = sanitizedAttachmentName(
+            name,
+            fallbackStem: String(localized: "照片"),
+            fallbackExtension: defaultExt,
+            replaceExtension: transcoded,
+            requireImageExtension: true
+        )
         let preview = try makePreviewThumbnail(from: source)
         return AgentAttachment(
             name: finalName,

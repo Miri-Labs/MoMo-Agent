@@ -79,6 +79,18 @@ STANDALONE_CHECKS: tuple[DesktopCheck, ...] = (
         needs_agent_client=True,
         frameworks=("AppKit", "SwiftUI"),
     ),
+    DesktopCheck(
+        name="DesktopComposerAttachmentChecks",
+        sources=(
+            "Apps/Shared/BrandPalette.swift",
+            "Apps/ClientUI/ClientTypography.swift",
+            "Apps/ClientUI/AttachmentPresentation.swift",
+            "Apps/ClientUI/ComposerSurface.swift",
+            "Tests/MacDesktop/DesktopComposerAttachmentChecks.swift",
+        ),
+        needs_agent_client=True,
+        frameworks=("AppKit", "AVFoundation", "AVKit", "ImageIO", "PDFKit", "SwiftUI", "UniformTypeIdentifiers", "WebKit"),
+    ),
 )
 
 

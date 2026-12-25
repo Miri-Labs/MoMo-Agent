@@ -1801,6 +1801,7 @@ struct DesktopChat: View {
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
     @State private var composerScroll = ComposerScroll()
+    @State private var composerDropBridge = MacComposerDropBridge()
     @State private var previewAttachment: AgentAttachment?
     @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
@@ -1900,6 +1901,7 @@ struct DesktopChat: View {
                     DesktopComposerHost(
                         store: store,
                         focusRequestToken: composerFocusToken,
+                        dropBridge: composerDropBridge,
                         onSent: { composerScroll.requestLatest() },
                         onPreviewAttachment: {
                             previewAttachmentAction = .preview
@@ -1945,6 +1947,18 @@ struct DesktopChat: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(MoMoPalette.pane)
+            .overlay {
+                if model.taskStore != nil {
+                    MacComposerDropOverlay(
+                        isTargeted: Binding(
+                            get: { composerDropBridge.isExternalDragTargeted },
+                            set: { composerDropBridge.isExternalDragTargeted = $0 }
+                        )
+                    ) { payload in
+                        composerDropBridge.deliver(payload)
+                    }
+                }
+            }
 
             DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
                 if let noteID, let note = model.vaultSnapshot.byID[noteID] {
@@ -2359,6 +2373,7 @@ private struct DesktopChatModeCapsule: View {
 private struct DesktopComposerHost: View {
     let store: RemoteTaskStore
     var focusRequestToken: UInt64 = 0
+    var dropBridge: MacComposerDropBridge? = nil
     let onSent: () -> Void
     let onPreviewAttachment: (AgentAttachment) -> Void
     let onError: (String) -> Void
@@ -2373,7 +2388,8 @@ private struct DesktopComposerHost: View {
             prompt: String(localized: "发消息给 MoMo"),
             focusRequestToken: focusRequestToken &+ store.composerFocusRevision,
             onPreviewAttachment: onPreviewAttachment,
-            onError: onError
+            onError: onError,
+            dropBridge: dropBridge
         ) {
             do {
                 try store.enqueue()
