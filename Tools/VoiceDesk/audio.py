@@ -216,7 +216,9 @@ class Speaker:
             self._buffer.clear()
             self._played_samples, self._paused, self._volume = 0, False, 1.0
 
-    def write(self, pcm: bytes) -> None:
+    def write(self, pcm: bytes, gain: float = 1.0) -> None:
+        if gain != 1.0:
+            pcm = np.clip(np.frombuffer(pcm, "<i2") * gain, -32768, 32767).astype("<i2").tobytes()
         with self._lock:
             self._buffer.extend(pcm)
 

@@ -51,6 +51,7 @@ import voice_tts as vt
 LOGGER = logging.getLogger("voice_desk")
 FRAME_S = audio.FRAME_S
 DUCKED_VOLUME = 0.3
+MIN_TRIAL_SPEECH_S = 0.3
 WAKE_GAP_FRAMES = 110        # a trial opens no sooner than 2.2 s after the last wake
 SKIP_AFTER_WAKE_FRAMES = 8   # the tail of "MoMo" is not part of the request
 
@@ -97,6 +98,7 @@ class Desk:
         self.level_frames: list[np.ndarray] = []
         self.last_score: dict | None = None
         self.trial: dict | None = None
+        self.unheard: dict | None = None  # the last trial in which no speech was detected
         self.free: dict | None = None
         self.conv: dict | None = None
         self.conv_state = "off"
@@ -138,7 +140,7 @@ class Desk:
             "wake_thresholds": [self.wake.stage1_threshold, self.wake.stage2_threshold] if self.wake else None,
             "voice": self.voice, "voice_ready": self.engine_voice, "dialogue_model": self.args.model,
             "endpoint": asdict(self.endpoint), "barge": asdict(self.barge), "barge_enabled": self.barge_enabled,
-            "done_trials": [r["index"] for r in self.results if r.get("type") == "trial"],
+            "done_trials": [r for r in self.results if r.get("type") == "trial"],
         }
 
     # ---- speech engine and speaker -------------------------------------------------------
@@ -164,6 +166,11 @@ class Desk:
                 self.speaker = audio.Speaker(engine.sample_rate, self.args.output_device)
         self.emit("voice_ready", voice=speaker_name, seconds=round(time.monotonic() - started, 2))
 
+    def voice_gain(self) -> float:
+        """Brings the built-in voices to about the same loudness, so they can be compared fairly."""
+        voice = next((v for v in self.plan["voices"] if v["id"] == self.engine_voice), {})
+        return 10 ** (voice.get("gain_db", 0) / 20)
+
     def chime(self, kind: str) -> None:
         if self.speaker is None:
             return
@@ -179,7 +186,7 @@ class Desk:
             self.emit("voice_playing", voice=speaker_name)
             for sentence in self.plan["voice_sentences"]:
                 for pcm in self.engine.speak(sentence):
-                    self.speaker.write(pcm)
+                    self.speaker.write(pcm, self.voice_gain())
             while self.speaker.pending_s() > 0.02:
                 time.sleep(0.05)
             self.emit("voice_done", voice=speaker_name)
@@ -260,8 +267,11 @@ class Desk:
             index = int(body["index"])
             self.trial = {"index": index, **self.trials[index], "frames": list(self.ring)[-frames_of(0.5):],
                           "open": None, "woke": False, "wake_frame": None, "s1": 0.0, "s2": None,
-                          "first_speech": None, "last_speech": None}
+                          "speech_frames": 0, "last_speech": None}
             self.mode = "trial"
+        elif name == "trial_unheard" and self.unheard is not None and self.unheard["index"] == int(body["index"]):
+            self.leave_mode()
+            self.save_trial(self.unheard)
         elif name == "free_start":
             self.leave_mode()
             self.free = {"frames": [], "wakes": [], "seconds": float(body.get("seconds", 300))}
@@ -323,19 +333,22 @@ class Desk:
             self.emit("trial_open", index=trial["index"])
         trial["frames"].append(frame)
         if speech:
-            trial["first_speech"] = trial["first_speech"] or self.frame_index
+            trial["speech_frames"] += 1
             trial["last_speech"] = self.frame_index
         if score:
             trial["s1"] = max(trial["s1"], score["s1"])
             if score["s2"] is not None:
                 trial["s2"] = max(trial["s2"] or 0.0, score["s2"])
             if score["wake"] and not trial["woke"]:
-                trial["woke"], trial["wake_frame"] = True, self.frame_index
+                trial["woke"], trial["wake_frame"], trial["wake_at"] = True, self.frame_index, len(trial["frames"])
                 self.chime("wake")
-        quiet = trial["last_speech"] is not None and not speech and self.frame_index - trial["last_speech"] >= frames_of(1.2)
+        # A cough or a click before the phrase must not end the trial.
+        quiet = (trial["speech_frames"] >= frames_of(MIN_TRIAL_SPEECH_S) and not speech
+                 and self.frame_index - trial["last_speech"] >= frames_of(1.2))
         if trial["woke"]:
-            finished = self.frame_index - trial["wake_frame"] >= frames_of(trial["tail_s"]) and (
-                trial["tail_s"] <= 1.0 or quiet or self.frame_index - trial["wake_frame"] >= frames_of(8.0))
+            since = self.frame_index - trial["wake_frame"]
+            finished = since >= frames_of(trial["tail_s"]) and (
+                trial["tail_s"] <= 1.0 or quiet or since >= frames_of(8.0))
         else:
             finished = quiet or self.frame_index - trial["open"] >= frames_of(trial["window_s"])
         if finished:
@@ -344,15 +357,22 @@ class Desk:
     def finish_trial(self) -> None:
         trial, self.trial, self.mode = self.trial, None, "idle"
         assert trial is not None
-        if trial["first_speech"] is None and not trial["woke"]:
+        if not trial["speech_frames"] and not trial["woke"]:
+            self.unheard = trial  # the user may still say this was a real attempt
             self.emit("trial_result", index=trial["index"], no_speech=True)
             return
+        self.save_trial(trial)
+
+    def save_trial(self, trial: dict) -> None:
+        self.unheard = None
         name = f"audio/trial-{trial['index']:03d}-{trial['group']}.wav"
         audio.write_wav(self.dir / name, trial["frames"])
         delay = None
-        if trial["woke"] and trial["last_speech"] is not None and trial["tail_s"] <= 1.0:
-            voice_end = trial["last_speech"] - frames_of(self.endpoint.vad_lag_s)
-            delay = round((trial["wake_frame"] - voice_end) * FRAME_S, 2)
+        if trial["woke"] and trial["tail_s"] <= 1.0:
+            # The speech flag falls too late and too unevenly to time this; the level does not.
+            levels = np.asarray([float(np.sqrt(np.mean(f * f))) for f in trial["frames"]])
+            voice_end = int(np.flatnonzero(levels >= levels.max() * 0.1)[-1]) + 1
+            delay = round((trial["wake_at"] - voice_end) * FRAME_S, 2)
         result = {"type": "trial", "index": trial["index"], "group": trial["group"], "phrase": trial["phrase"],
                   "expect_wake": trial["expect_wake"], "woke": trial["woke"], "s1": round(trial["s1"], 4),
                   "s2": None if trial["s2"] is None else round(trial["s2"], 4), "wake_after_voice_s": delay,
@@ -455,7 +475,9 @@ class Desk:
         if event.kind == "done" and event.reason.startswith("hold"):
             self.end_conversation("hold_timeout")
             return
-        self.emit("turn", event=event.kind, text=event.text, reason=event.reason,
+        assert self.conv is not None
+        self.emit("turn", event=event.kind, conversation=self.conv["id"], index=self.conv["turn"],
+                  text=event.text, reason=event.reason,
                   required_s=event.required_s, silence_s=round(event.silence_s, 2), asr_ms=round(self.asr.last_ms))
         if event.kind == "done":
             self.start_reply(event)
@@ -475,7 +497,7 @@ class Desk:
         self.monitor = rules.BargeInMonitor(self.asr.transcribe, lambda: state["text"], self.barge)
         self.speaker.begin()
         heard, self.heard = self.heard, None
-        session_ready, speaker, text = self.session_ready, self.speaker, event.text
+        session_ready, speaker, text, gain = self.session_ready, self.speaker, event.text, self.voice_gain()
 
         def speak() -> None:
             session_ready.wait(timeout=90)
@@ -491,7 +513,7 @@ class Desk:
                 elif isinstance(item, vd.ToolStarted):
                     self.emit("tool", name=item.name, at_s=since)
                 elif isinstance(item, vt.AudioChunk):
-                    speaker.write(item.pcm)
+                    speaker.write(item.pcm, gain)
                     if state["first_audio"] is None:
                         state["first_audio"] = since
                         self.emit("first_audio", at_s=since)
@@ -595,7 +617,8 @@ class Desk:
             group["woke"] += trial["woke"]
         turns = [r for r in self.results if r.get("type") == "turn"]
         marks: dict[str, int] = {}
-        for mark in (r for r in self.results if r.get("type") == "mark"):
+        # Every change to a turn's tags or note is recorded; the last one counts.
+        for mark in {r["ref"]: r for r in self.results if r.get("type") == "mark"}.values():
             for tag in mark["tags"]:
                 marks[tag] = marks.get(tag, 0) + 1
 

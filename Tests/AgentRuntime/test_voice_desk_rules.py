@@ -71,6 +71,8 @@ class TurnListenerTests(unittest.TestCase):
             seen.append(len(piece))
             return next(script)
 
+        # The timings below assume these two; their defaults are tuned to the real detector.
+        config = {"vad_lag_s": 0.1, "pre_roll_s": 0.3, **config}
         listener = rules.TurnListener(transcribe, rules.EndpointConfig(**config))
         return listener, Feeder(listener), seen
 
@@ -163,6 +165,23 @@ class BargeInTests(unittest.TestCase):
         feed.run(1.5, True)
         interrupt = feed.events[-1]
         self.assertEqual((interrupt.kind, interrupt.frames[0]), ("interrupt", frames(1.0) - frames(0.3) + 1))
+
+    def test_a_short_first_word_is_handed_over_with_what_follows(self) -> None:
+        feed = self.monitor("等等换个问题怎么煮")
+        feed.run(1.0, False)
+        feed.run(0.4, True)
+        feed.run(0.5, False)
+        self.assertEqual(feed.kinds(), ["duck", "unduck"])
+        feed.run(1.5, True)
+        self.assertEqual(feed.kinds()[2:], ["duck", "pause", "interrupt"])
+        self.assertEqual(feed.events[-1].frames[0], frames(1.0) - frames(0.3) + 1)
+
+    def test_a_cough_long_before_the_words_is_not_handed_over(self) -> None:
+        feed = self.monitor("等等换个问题怎么煮")
+        feed.run(0.2, True)
+        feed.run(2.0, False)
+        feed.run(1.5, True)
+        self.assertEqual(feed.events[-1].frames[0], frames(2.2) - frames(0.3) + 1)
 
     def test_someone_who_keeps_talking_interrupts_at_the_deadline(self) -> None:
         feed = self.monitor("等等换个问题怎么煮")

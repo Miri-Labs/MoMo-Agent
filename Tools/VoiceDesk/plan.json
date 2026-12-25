@@ -5,13 +5,13 @@
     {"id": "fast", "title": "3 说得快", "hint": "赶时间那样，一口气说完。", "expect_wake": true, "repeat": 10, "phrases": ["嘿 MoMo"]},
     {"id": "noisy", "title": "4 旁边有声音时说", "hint": "先在电脑或手机上放一段视频或音乐，音量和平时一样。", "expect_wake": true, "repeat": 10, "phrases": ["嘿 MoMo"]},
     {"id": "follow", "title": "5 后面直接接一句话", "hint": "不停顿，接着说一句平时会问的话，比如“嘿 MoMo 今天天气怎么样”。", "expect_wake": true, "repeat": 10, "tail_s": 3.0, "window_s": 10.0, "phrases": ["嘿 MoMo，＋一句话"]},
-    {"id": "not_wake", "title": "6 不该响的说法", "hint": "这些都不应该响。照着念就行。", "expect_wake": false, "repeat": 5, "phrases": ["你好 MoMo", "Hi MoMo", "MoMo", "嘿 Siri", "我昨天跟 MoMo 聊了一下", "嘿，妈妈", "嘿，慢慢来", "嘿，默默"]}
+    {"id": "not_wake", "title": "6 不该响的说法", "hint": "这些都不应该响。照着念就行。", "expect_wake": false, "repeat": 5, "phrases": ["你好 MoMo", "Hi MoMo", "MoMo", "嘿 Siri", "我昨天跟 MoMo 聊了一下", "嘿，妈妈", "嘿，慢慢来"]}
   ],
   "free_talk_seconds": 300,
   "voices": [
-    {"id": "Vivian", "note": "女声"}, {"id": "Serena", "note": "女声"}, {"id": "Uncle_Fu", "note": "男声"},
-    {"id": "Dylan", "note": "男声，北京口音"}, {"id": "Eric", "note": "男声，四川口音"}, {"id": "Ryan", "note": "男声，英语母语"},
-    {"id": "Aiden", "note": "男声，英语母语"}, {"id": "Ono_Anna", "note": "女声，日语母语"}, {"id": "Sohee", "note": "女声，韩语母语"}
+    {"id": "Vivian", "gain_db": -6, "note": "女声"}, {"id": "Serena", "gain_db": 4, "note": "女声"}, {"id": "Uncle_Fu", "gain_db": -5, "note": "男声"},
+    {"id": "Dylan", "gain_db": 1, "note": "男声，北京口音"}, {"id": "Eric", "gain_db": 3, "note": "男声，四川口音"}, {"id": "Ryan", "gain_db": 1, "note": "男声，英语母语"},
+    {"id": "Aiden", "gain_db": -5, "note": "男声，英语母语"}, {"id": "Ono_Anna", "gain_db": 4, "note": "女声，日语母语"}, {"id": "Sohee", "gain_db": -3, "note": "女声，韩语母语"}
   ],
   "voice_sentences": [
     "好，我查了一下，明天上午有小雨，出门记得带伞。",

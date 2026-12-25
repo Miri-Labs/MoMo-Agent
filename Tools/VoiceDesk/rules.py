@@ -64,9 +64,9 @@ class EndpointConfig:
     hold_wait_s: float = 60.0
     short_tokens: int = 2          # fewer tokens than this counts as "not finished"
     probe_after_s: float = 0.3     # silence before the pause is transcribed
-    vad_lag_s: float = 0.1         # the speech flag falls this long after the voice stops
+    vad_lag_s: float = 0.2         # the speech flag falls this long after the voice stops (more in noise)
     no_speech_s: float = 10.0      # nobody spoke: the conversation is over
-    pre_roll_s: float = 0.3        # audio kept from before the speech flag rose
+    pre_roll_s: float = 0.5        # audio kept from before the speech flag rose; 0.3 lost first syllables
     restart_after_s: float = 1.5   # a longer pause starts a new piece of audio
 
 
@@ -220,6 +220,7 @@ class BargeInConfig:
     decide_after_s: float = 1.5    # voice still going: decide on what was said so far
     settle_s: float = 0.3          # silence that ends the sound being judged
     pre_roll_s: float = 0.3        # audio kept from before the speech flag rose
+    lead_in_s: float = 1.0         # a short sound this long before more speech belongs to it ("等等，…")
     echo_share: float = 0.6
     min_words: int = 2
 
@@ -250,6 +251,8 @@ class BargeInMonitor:
     config: BargeInConfig = field(default_factory=BargeInConfig)
     _frames: list[Any] = field(default_factory=list)
     _recent: list[Any] = field(default_factory=list)
+    _lead_in: list[Any] = field(default_factory=list)
+    _lead_in_quiet: int = 0
     _voice_frames: int = 0
     _gap_frames: int = 0
     _state: str = "idle"           # idle, ducked, paused, ignoring
@@ -266,9 +269,15 @@ class BargeInMonitor:
         if self._state == "idle":
             if not is_speech:
                 self._recent = [*self._recent, frame][-max(1, round(self.config.pre_roll_s / FRAME_S)):]
+                if self._lead_in:
+                    self._lead_in.append(frame)
+                    self._lead_in_quiet += 1
+                    if self._lead_in_quiet * FRAME_S >= self.config.lead_in_s:
+                        self._lead_in = []
                 return []
-            self._state, self._frames, self._voice_frames, self._gap_frames = "ducked", [*self._recent, frame], 1, 0
-            self._recent = []
+            before = self._lead_in or self._recent
+            self._state, self._frames, self._voice_frames, self._gap_frames = "ducked", [*before, frame], 1, 0
+            self._recent, self._lead_in = [], []
             return [BargeInEvent("duck")]
         self._frames.append(frame)
         if is_speech:
@@ -281,7 +290,10 @@ class BargeInMonitor:
         events: list[BargeInEvent] = []
         if self._state == "ducked":
             if gap_s > self.config.gap_s and voice_s < self.config.pause_after_s:
+                lead_in = self._frames[-round(3 * self.config.lead_in_s / FRAME_S):]
+                quiet = self._gap_frames
                 self._clear()
+                self._lead_in, self._lead_in_quiet = lead_in, quiet
                 return [BargeInEvent("unduck", reason="short", voice_s=voice_s)]
             if voice_s < self.config.pause_after_s:
                 return []
