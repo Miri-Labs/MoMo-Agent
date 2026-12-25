@@ -37,7 +37,12 @@ def main():
     ap.add_argument("--port", type=int, default=19400)
     ap.add_argument("--dir", type=pathlib.Path, default=pathlib.Path("/tmp/momo-readme-demo"))
     ap.add_argument("--tz", default="Asia/Shanghai")
+    ap.add_argument("--chat", choices=("showcase", "lunch-pr", "lunch-followup"), default="showcase",
+                    help="lunch-pr / lunch-followup: the README hero's proactive message scenarios")
+    ap.add_argument("--decided", action="store_true", help="with --chat lunch-pr or lunch-followup: the card is already confirmed")
     a = ap.parse_args()
+    if a.decided and a.chat == "showcase":
+        ap.error("--decided needs --chat lunch-pr or lunch-followup")
     c = CONTENT[a.lang]
     from zoneinfo import ZoneInfo
     zone = ZoneInfo(a.tz)
@@ -57,7 +62,6 @@ def main():
     (a.dir / "showcase-timeline.json").write_text(json.dumps([dict(hour=h, turns=t) for h, t in c["timeline"]], ensure_ascii=False))
     mac = a.dir / "mac"
     mac.mkdir(exist_ok=True)
-    (mac / "connection.json").write_text(json.dumps(connection))
     (mac / "api-key").write_text(CREDENTIAL)
     profile = mac / "profile"
     profile.mkdir(exist_ok=True)
@@ -67,14 +71,22 @@ def main():
     session_id = "momo-main-" + assistant_lower
 
     # Chat
+    CHATS = {"showcase": ("chat", None), "lunch-pr": ("lunch_pr", "open-pr"), "lunch-followup": ("lunch_followup", "send-followup")}
     messages, runs = [], []
     run = None
-    for seq, (hour, role, text) in enumerate(c["chat"], start=1):
+    chat_key, card_id = CHATS[a.chat]
+    chat = list(c[chat_key])
+    if a.decided and card_id:
+        chat.append(c[f"{chat_key}_opened"])
+    for seq, (hour, role, text) in enumerate(chat, start=1):
         if role == "user":
             run = f"run-{seq}"
             runs.append(dict(run_id=run, session_id=session_id, status="completed", output=None, error=None, created_at=at(hour)))
         messages.append(dict(id=f"m{seq}", seq=seq, role=role, content=text, created_at=at(hour), run_id=run, operation_id=None))
     last_seq = messages[-1]["seq"] if messages else 0
+    choice_states = {f"m1:{card_id}": dict(message_id="m1", card_key=card_id, card_id=card_id, card_kind="decision",
+                                           disposition="proceed", status="submitted", updated_at=at(14.9))
+                     } if a.decided and card_id else {}
 
     # Today
     images = HERE / "images"
@@ -119,7 +131,7 @@ def main():
 
     def page(after=0, before=None):
         rows = [m for m in messages if m["seq"] > after and (before is None or m["seq"] < before)]
-        return dict(data=rows, next_cursor=rows[-1]["seq"] if rows else after, has_more=False)
+        return dict(data=rows, next_cursor=rows[-1]["seq"] if rows else after, has_more=False, choice_states=choice_states)
 
     async def handle(r: web.Request):
         p = r.path
@@ -239,6 +251,10 @@ def main():
             runner = web.AppRunner(application)
             await runner.setup()
             await web.TCPSite(runner, "127.0.0.1", port).start()
+        # Publish connection.json atomically only after both loopback ports are bound and ready.
+        conn_tmp = mac / "connection.json.tmp"
+        conn_tmp.write_text(json.dumps(connection))
+        conn_tmp.replace(mac / "connection.json")
         print(f"README demo ({a.lang}) on {base}; files in {a.dir}", flush=True)
         await asyncio.Event().wait()
 

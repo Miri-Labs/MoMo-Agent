@@ -1791,7 +1791,7 @@ struct PairingQRCode: View {
 }
 
 struct DesktopChat: View {
-    private let headerOverlap: CGFloat = 12
+    private let headerInset: CGFloat = 12
     @Bindable var model: DesktopModel
     var isActive: Bool = true
     var composerFocusToken: UInt64 = 0
@@ -1844,8 +1844,9 @@ struct DesktopChat: View {
                     .frame(maxWidth: .infinity)
                     .frame(maxHeight: isEmpty ? .infinity : nil)
                     .padding(.top, isEmpty ? 0 : 18)
-                    .padding(.bottom, isEmpty ? 0 : 8)
-                    .zIndex(5)
+                    // Keep the header above the WKWebView transcript (never negative-padded underneath it) so the
+                    // transcript's opaque top fade never paints over the bottom of the MoMo wordmark.
+                    .padding(.bottom, isEmpty ? 0 : 4)
 
                     if !isEmpty {
                         // Isolated transcript host: never re-evaluates or rebuilds 400+ message snapshot when typing in draft!
@@ -1853,7 +1854,7 @@ struct DesktopChat: View {
                             store: store,
                             readingPosition: model.readingPosition,
                             composerScroll: composerScroll,
-                            headerOverlap: headerOverlap,
+                            headerInset: headerInset,
                             isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
@@ -1867,7 +1868,6 @@ struct DesktopChat: View {
                             },
                             onError: { model.failure = $0 }
                         )
-                        .padding(.top, -headerOverlap)
                     }
 
                     DesktopHomeSuggestionsHost(
@@ -2183,7 +2183,7 @@ private struct DesktopChatTranscriptStage: View {
     let store: RemoteTaskStore
     let readingPosition: ChatReadingPosition?
     let composerScroll: ComposerScroll
-    let headerOverlap: CGFloat
+    let headerInset: CGFloat
     let isChatVisible: Bool
     let isChatSelected: Bool
     let onReadingPosition: (ChatReadingPosition) -> Void
@@ -2201,7 +2201,7 @@ private struct DesktopChatTranscriptStage: View {
             composerScroll: composerScroll,
             isChatVisible: isChatVisible,
             isChatSelected: isChatSelected,
-            headerInset: headerOverlap,
+            headerInset: headerInset,
             onReadingPosition: onReadingPosition,
             onAttachment: { id in
                 if let att = store.attachment(id: id) {
