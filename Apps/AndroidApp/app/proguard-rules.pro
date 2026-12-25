@@ -1,6 +1,7 @@
-# Keep kotlinx.serialization serializers & companions across all packages.
+# Keep kotlinx.serialization serializers & companions on @Serializable types.
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
--keepclassmembers class com.momoagent.android.** {
+-if @kotlinx.serialization.Serializable class com.momoagent.android.**
+-keepclassmembers class <1> {
     *** Companion;
 }
 -keepclasseswithmembers class com.momoagent.android.** {
@@ -8,8 +9,8 @@
 }
 -keep,includedescriptorclasses class com.momoagent.android.**$$serializer { *; }
 
-# Keep WebView JavaScript bridges.
--keepclassmembers class * {
+# Keep WebView JavaScript bridges and their public host classes.
+-keep,includedescriptorclasses public class com.momoagent.android.** {
     @android.webkit.JavascriptInterface <methods>;
 }
 

@@ -269,7 +269,11 @@ class AudioChunkLedger(context: Context) :
         var reclaimed = 0
         for (chunk in toReclaim) {
             val file = File(chunk.filePath)
+            val parent = file.parentFile
             if (!file.exists() || file.delete()) {
+                if (parent != null && parent.name != "recordings" && parent.list()?.isEmpty() == true) {
+                    runCatching { parent.delete() }
+                }
                 val values = ContentValues().apply { put("upload_state", LocalAudioChunk.STATE_RECLAIMED) }
                 writableDatabase.update("audio_chunks", values, "chunk_id = ?", arrayOf(chunk.chunkID))
                 reclaimed += 1

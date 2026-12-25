@@ -264,7 +264,15 @@
     const result = [];
     for (const message of messages) {
       let turn = result.at(-1);
-      if (message.role !== 'assistant' || !turn || turn.role !== 'assistant' || turn.turnID !== message.turnID) {
+      // Do not fold a subsequent segmented bubble into a turn that already owns attachments;
+      // otherwise the earlier bubble's attachment card gets hoisted below later bubbles / choice cards.
+      if (
+        message.role !== 'assistant'
+        || !turn
+        || turn.role !== 'assistant'
+        || turn.turnID !== message.turnID
+        || turn.attachments.length > 0
+      ) {
         // A task may speak again after other tasks. Its run ID is not a unique UI row.
         turn = { id: message.role !== 'assistant' ? message.id : `${message.id}:reply`,
           turnID: message.turnID, role: message.role, state: message.state, sentAtMs: null,
@@ -275,7 +283,12 @@
         turn.sentAtMs = message.sentAtMs;
       }
       turn.messageIDs.push(message.id);
+      if (message.canonicalMessageID && message.canonicalMessageID !== message.id) {
+        turn.messageIDs.push(message.canonicalMessageID);
+      }
       turn.state = message.state; turn.messageID = message.id;
+      turn.canonicalMessageID = message.canonicalMessageID || message.id;
+      turn.replyTo = message.replyTo || null;
       turn.reaction = message.reaction || null;
       turn.delivery = message.delivery; turn.deliveryError = message.deliveryError; turn.deliveryAction = message.deliveryAction;
       let messageText = '';
@@ -358,7 +371,7 @@
   }
 
   const MEMORY_ROOT_NOTES = new Set([
-    'BRIEFING.MD', 'MEMORY.MD', 'USER.MD', 'PROACTIVE_PREFERENCES.MD', 'LEARNINGS.MD'
+    'BRIEFING.MD', 'MEMORY.MD', 'USER.MD', 'MIND.MD', 'PROACTIVE_PREFERENCES.MD', 'LEARNINGS.MD'
   ]);
   function isMemoryNotePath(raw) {
     if (typeof raw !== 'string') return false;
@@ -514,6 +527,106 @@
     };
   }
 
+  function computeBubblePositions(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    const results = new Array(entries.length).fill(null);
+    let runStart = -1;
+    let runRole = null;
+    const flushRun = (endExclusive) => {
+      if (runStart < 0) return;
+      const count = endExclusive - runStart;
+      for (let i = runStart; i < endExclusive; i++) {
+        const offset = i - runStart;
+        const pos = count === 1 ? 'single'
+          : offset === 0 ? 'first'
+          : offset === count - 1 ? 'last'
+          : 'middle';
+        const hasNextInRun = i + 1 < endExclusive;
+        const continuesToNextTurn = hasNextInRun
+          && entries[i].turnKey != null
+          && entries[i + 1].turnKey != null
+          && entries[i].turnKey !== entries[i + 1].turnKey;
+        results[i] = { pos, continuesToNextTurn };
+      }
+      runStart = -1;
+      runRole = null;
+    };
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || entry.kind !== 'bubble' || (entry.role !== 'user' && entry.role !== 'assistant')) {
+        flushRun(i);
+        continue;
+      }
+      if (runStart < 0) {
+        runStart = i;
+        runRole = entry.role;
+      } else if (entry.role !== runRole) {
+        flushRun(i);
+        runStart = i;
+        runRole = entry.role;
+      }
+    }
+    flushRun(entries.length);
+    return results;
+  }
+
+  function stripFileExtension(name) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return '';
+    const dot = trimmed.lastIndexOf('.');
+    if (dot <= 0 || dot === trimmed.length - 1) return trimmed;
+    const ext = trimmed.slice(dot + 1).toLowerCase();
+    const known = new Set([
+      'html', 'htm', 'md', 'markdown', 'pdf', 'txt', 'csv', 'tsv', 'json',
+      'docx', 'xlsx', 'pptx', 'zip', 'mp4', 'mov', 'm4v', 'webm', 'mp3', 'm4a', 'wav',
+      'png', 'jpg', 'jpeg', 'webp', 'heic', 'heif', 'gif'
+    ]);
+    if (!known.has(ext)) return trimmed;
+    const stem = trimmed.slice(0, dot).trim();
+    return stem || trimmed;
+  }
+
+  function classifyAttachmentCard(item) {
+    if (!item || typeof item !== 'object') return 'document';
+    if (item.isGenerating) return 'generating';
+    const explicit = String(item.cardKind || '').toLowerCase();
+    if (['image', 'video', 'html', 'story', 'markdown', 'document', 'recording'].includes(explicit)) {
+      return explicit;
+    }
+    const kind = String(item.kind || '').toLowerCase();
+    const mime = String(item.mediaType || '').toLowerCase();
+    const fmt = String(item.format || '').toLowerCase();
+    const name = String(item.name || '').toLowerCase();
+    if (kind === 'image' || mime.startsWith('image/')) return 'image';
+    if (mime.startsWith('video/') || ['mp4', 'mov', 'm4v', 'webm'].includes(fmt) || /\.(mp4|mov|m4v|webm)$/.test(name)) {
+      return 'video';
+    }
+    if (mime.includes('html') || fmt === 'html' || fmt === 'htm' || fmt === 'story' || /\.(html|htm)$/.test(name)) {
+      return item.htmlPreview?.isStory ? 'story' : 'html';
+    }
+    if (mime.includes('markdown') || fmt === 'md' || fmt === 'markdown' || /\.(md|markdown)$/.test(name)) {
+      return 'markdown';
+    }
+    return 'document';
+  }
+
+  function sanitizeHtmlPreviewSrcdoc(rawHtml) {
+    if (typeof rawHtml !== 'string' || !rawHtml.trim() || rawHtml.length > 40000) return '';
+    // Strip scripts, meta refreshes, and external resource URLs for an inert zero-network thumbnail.
+    let cleaned = rawHtml
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, '')
+      .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '');
+    const csp = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;"><style>html,body{overflow:hidden !important;pointer-events:none !important;user-select:none !important;}</style>`;
+    if (/<head\b[^>]*>/i.test(cleaned)) {
+      return cleaned.replace(/<head\b[^>]*>/i, match => `${match}${csp}`);
+    }
+    if (/<html\b[^>]*>/i.test(cleaned)) {
+      return cleaned.replace(/<html\b[^>]*>/i, match => `${match}<head>${csp}</head>`);
+    }
+    return `<!doctype html><html><head>${csp}</head><body>${cleaned}</body></html>`;
+  }
+
   function setLocale(locale) {
     globalThis.MoMoChatLocalization?.setLocale(locale);
     const language = String(locale || 'en').toLowerCase().split(/[-_]/)[0];
@@ -521,5 +634,5 @@
       (language === 'zh' ? 'zh-Hans' : ['en', 'ja', 'ko'].includes(language) ? language : 'en');
     segmenter = makeSegmenter(locale || 'en');
   }
-  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks, isMemoryNotePath, parseChoiceSpec, resolveChoiceCardKey, choiceStateKey, formatChoiceReply, buildChoiceDecisionPayload, choiceCardId };
+  globalThis.MoMoChatCore = { setLocale, advance, stablePrefix, graphemes, PinState, turns, computeBubblePositions, shouldShowTimestampMarker, formatTimestampMarker, toolLabel, toolPreview, toolOutcome, responseActivity, contextActivityLabel, actionReceipt, actionCard, toolDisplayState, processSummary, replyFinished, MarkdownStream, isRecordingSourceURL, installRecordingSourceLinks, isMemoryNotePath, parseChoiceSpec, resolveChoiceCardKey, choiceStateKey, formatChoiceReply, buildChoiceDecisionPayload, choiceCardId, stripFileExtension, classifyAttachmentCard, sanitizeHtmlPreviewSrcdoc };
 })();

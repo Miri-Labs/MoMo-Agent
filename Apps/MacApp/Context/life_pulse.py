@@ -31,7 +31,7 @@ from momo_choices_parser import (
     strip_momo_choices_blocks,
     value_contains_action_confirm,
 )
-from momo_memory import memory_home
+from momo_memory import MIND_HOT_MAX_CHARS, memory_home
 from situational_context import read_situational_context
 from transcript_speakers import classify_transcript_span
 
@@ -884,6 +884,22 @@ def _read_proactive_preferences(data_dir) -> str:
     return ""
 
 
+def _read_mind_state(data_dir) -> str:
+    """Read live first-person mental state (`MIND.md`) under the high defensive safety belt."""
+    if data_dir is None:
+        return ""
+    base = Path(data_dir)
+    for candidate in (base / "memories/MIND.md", memory_home(base) / "memories/MIND.md"):
+        if candidate.is_file():
+            try:
+                text = candidate.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if text:
+                return text[:MIND_HOT_MAX_CHARS]
+    return ""
+
+
 def _pulse_tz(clock: dict, now_ts: float) -> _dt.tzinfo:
     zone_name = str(clock.get("timezone") or "").strip()
     if zone_name:
@@ -1338,6 +1354,13 @@ def format_pulse_brief(
         lines.append("[近期对话脉络]")
         lines.extend(chat_lines)
 
+    mind_md = _read_mind_state(data_dir)
+    if mind_md:
+        lines.append("")
+        lines.append("[用户当前第一人称心智与挂念（MIND.md）]")
+        lines.append("（用户当下仍在等的事项、待决取舍与隐性顾虑——优先用此判断新信号是否真正改变决策；无关噪音静默或沉淀即可）")
+        lines.append(mind_md)
+
     prefs = _read_proactive_preferences(data_dir)
     if prefs:
         lines.append("")
@@ -1376,14 +1399,25 @@ def format_pulse_brief(
                 is_awaiting = bool(ci.get("awaiting_reply"))
                 prev_cap = 380 if is_awaiting else 160
                 ci_prev = " ".join(str(ci.get("preview") or "").split())[:prev_cap]
-                pending_tag = ""
+                tags: list[str] = []
                 if is_awaiting:
                     hrs = ci.get("pending_hours")
-                    pending_tag = (
-                        f" [待回复 · 已等待{hrs}h]"
+                    tags.append(
+                        f"待回复 · 已等待{hrs}h"
                         if isinstance(hrs, (int, float)) and hrs >= 0.5
-                        else " [待回复]"
+                        else "待回复"
                     )
+                if ci.get("mentions_self"):
+                    tags.append("群内@本人")
+                elif ci.get("mentions_others_only"):
+                    tags.append("群内仅@他人")
+                if ci.get("bot_replied_after"):
+                    tags.append("机器人已回复")
+                elif ci.get("mentioned_replied_after"):
+                    tags.append("被@对象已回复")
+                if ci.get("addressed_to_self") is False:
+                    tags.append("仅抄送")
+                pending_tag = f" [{' · '.join(tags)}]" if tags else ""
                 lines.append(
                     f"- [{ci.get('connector')}/{ci_ch}]{pending_tag} {ci_title} | id=`{ci.get('id')}` | {ci_prev}"
                 )
@@ -1437,7 +1471,9 @@ def maybe_emit_pulse(
     situation = read_situational_context(store, data_dir=data_dir, now=now_ts)
     try:
         from connectors import recent_connector_digest
-        situation["recent_connectors"] = recent_connector_digest(store, hours=24.0, limit=10, now=now_ts)
+        situation["recent_connectors"] = recent_connector_digest(
+            store, hours=24.0, limit=10, now=now_ts, purpose="action"
+        )
     except Exception:
         situation["recent_connectors"] = []
     cfg = read_pulse_config(data_dir)

@@ -239,6 +239,122 @@ class RelayCipherAndTransportTest {
         }
     }
 
+    @Test
+    fun attachmentUploadAndDownloadWorkOverEncryptedRelayAndEnforcePerRouteBodyCaps() = runBlocking {
+        assertEquals(50 * 1024 * 1024, RelayTransport.maxRequestBodyBytes("POST", "/momo/v1/conversation/attachments"))
+        assertEquals(50 * 1024 * 1024, RelayTransport.maxRequestBodyBytes("post", "/momo/v1/conversation/attachments?foo=1"))
+        assertEquals(8 * 1024 * 1024, RelayTransport.maxRequestBodyBytes("POST", "/momo/v1/conversation/messages"))
+        assertEquals(8 * 1024 * 1024, RelayTransport.maxRequestBodyBytes("GET", "/momo/v1/conversation/attachments/abc"))
+
+        val responder = TestRelayResponder(testCode)
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = false; explicitNulls = false }
+        // Exceed SINGLE_FRAME_BODY_LIMIT (256 KiB) to exercise multi-frame hreq_start -> hreq_chunk -> hreq_end path.
+        val rawBytes = ByteArray(320 * 1024) { idx -> ((idx * 31 + 7) and 0xff).toByte() }
+        val digest = MessageDigest.getInstance("SHA-256").digest(rawBytes)
+            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+        val chunkedUploads = java.util.concurrent.ConcurrentHashMap<String, java.io.ByteArrayOutputStream>()
+        val uploadHeaders = java.util.concurrent.atomic.AtomicReference<Map<String, String>>()
+        val chunkFramesSeen = java.util.concurrent.atomic.AtomicInteger(0)
+
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (!responder.ready) {
+                        responder.handleHandshakeText(text)?.let(webSocket::send)
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    val frame = json.decodeFromString(
+                        RelayFrame.serializer(),
+                        responder.openFromClient(bytes.toByteArray()).toString(Charsets.UTF_8),
+                    )
+                    when (frame.t) {
+                        "hreq_start" -> {
+                            val id = frame.id!!
+                            if (frame.method == "POST" && frame.path == "/momo/v1/conversation/attachments") {
+                                uploadHeaders.set(frame.headers.orEmpty())
+                                chunkedUploads[id] = java.io.ByteArrayOutputStream()
+                            }
+                        }
+                        "hreq_chunk" -> {
+                            val buf = chunkedUploads[frame.id!!]
+                            if (buf != null && frame.b != null) {
+                                chunkFramesSeen.incrementAndGet()
+                                buf.write(Base64.getDecoder().decode(frame.b))
+                            }
+                        }
+                        "hreq_end" -> {
+                            val id = frame.id!!
+                            val buf = chunkedUploads.remove(id)
+                            if (buf != null) {
+                                val received = buf.toByteArray()
+                                val gotSha = MessageDigest.getInstance("SHA-256").digest(received)
+                                    .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+                                sendRelayResponse(
+                                    webSocket,
+                                    responder,
+                                    json,
+                                    id,
+                                    200,
+                                    mapOf("content-type" to "application/json"),
+                                    listOf("""{"asset_sha256":"$gotSha","byte_count":${received.size},"media_type":"image/png"}""".toByteArray()),
+                                )
+                            }
+                        }
+                        "hreq" -> {
+                            val id = frame.id!!
+                            if (frame.method == "GET" && frame.path == "/momo/v1/conversation/attachments/$digest") {
+                                val mid = rawBytes.size / 2
+                                sendRelayResponse(
+                                    webSocket,
+                                    responder,
+                                    json,
+                                    id,
+                                    200,
+                                    mapOf("content-type" to "image/png"),
+                                    listOf(rawBytes.copyOfRange(0, mid), rawBytes.copyOfRange(mid, rawBytes.size)),
+                                )
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+
+        val api = AgentApi()
+        val base = server.url("/").toString().trimEnd('/')
+        val conn = AgentConnection(
+            workspaceID = "w",
+            assistantID = "a",
+            instanceID = "i",
+            baseURL = base,
+            dataURL = "$base/context",
+            eventTransport = "sse",
+            network = "relay",
+            relayCode = testCode,
+        )
+        try {
+            val receipt = api.uploadConversationAttachment(conn, "secret-token", rawBytes, "image/png", "photo.png", "idem-up-1")
+            assertEquals(digest, receipt.assetSha256)
+            assertEquals(rawBytes.size, receipt.byteCount)
+            assertTrue("Expected multi-frame chunked upload (>= 7 chunks), got ${chunkFramesSeen.get()}", chunkFramesSeen.get() >= 7)
+            val headers = uploadHeaders.get()!!
+            assertEquals("image/png", headers["Content-Type"])
+            assertEquals("photo.png", headers["X-MoMo-Filename"])
+            assertEquals("idem-up-1", headers["Idempotency-Key"])
+
+            val downloaded = api.downloadConversationAttachment(conn, "secret-token", digest)
+            assertTrue(downloaded.contentEquals(rawBytes))
+        } finally {
+            api.closeTransports()
+        }
+    }
+
     private fun sendRelayResponse(
         ws: WebSocket,
         responder: TestRelayResponder,

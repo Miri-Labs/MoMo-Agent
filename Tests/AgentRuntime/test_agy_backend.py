@@ -1606,7 +1606,12 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         [message] = gw.store.page()["data"]
         self.assertEqual(message["run_id"], "current")
-        self.assertEqual([item["text"] for item in message["attachments"]], ["new"])
+        self.assertEqual(len(message["attachments"]), 1)
+        self.assertNotIn("text", message["attachments"][0])
+        self.assertEqual(
+            (gw.attachment_assets / message["attachments"][0]["asset_sha256"]).read_text(encoding="utf-8"),
+            "new",
+        )
         self.assertEqual(gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='first'").fetchone()[0], "started")
 
     async def test_agy_direct_chat_delivers_only_workspace_references(self) -> None:
@@ -1648,7 +1653,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             [pdf] = message.get("attachments", [])
             self.assertEqual(pdf["name"], "报告 终稿.pdf")
             self.assertEqual(pdf["media_type"], "application/pdf")
-            self.assertEqual(base64.b64decode(pdf["data"]), b"%PDF-1.7\nAGY chat result")
+            self.assertNotIn("data", pdf)
+            self.assertEqual(
+                (gw.attachment_assets / pdf["asset_sha256"]).read_bytes(),
+                b"%PDF-1.7\nAGY chat result",
+            )
             self.assertIn("未发送", message["content"])
             self.assertNotIn(str(other_worktree), message["content"])
             stored = gw.store.db.execute("SELECT * FROM messages WHERE id=?", (message["id"],)).fetchone()
@@ -1662,7 +1671,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 previous = await send("MENTION_PREVIOUS_CHAT_FILE")
             [notes] = legacy.get("attachments", [])
             self.assertEqual(notes["name"], "legacy.md")
-            self.assertEqual(notes["text"], "# AGY updated notes")
+            self.assertNotIn("text", notes)
+            self.assertEqual(
+                (gw.attachment_assets / notes["asset_sha256"]).read_text(encoding="utf-8"),
+                "# AGY updated notes",
+            )
             self.assertNotIn(str(workspace), legacy["content"])
 
             self.assertFalse(previous.get("attachments"))
@@ -4581,6 +4594,266 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(gw._active_work_turns, {})
             finally:
                 await client.close()
+
+    def test_bridge_triggers_unpolled_queries_use_partial_index(self):
+        from superagent_gateway import BridgeStore
+
+        db_path = self.data / "superagent" / "bridge_index_check.sqlite"
+        bridge = BridgeStore(db_path)
+        try:
+            now = time.time()
+            for i in range(200):
+                bridge.db.execute(
+                    """INSERT INTO triggers(id,kind,thread_id,message_id,source_id,title,actor_id,actor_name,
+                                            addressed,human,observed,text,at_iso,run_id,polled_at)
+                       VALUES(?,?,?,?,?,?,?,?,1,1,0,?,?,?,?)""",
+                    (
+                        f"momo:polled-{i}",
+                        "transcripts" if i % 2 == 0 else "chat",
+                        f"thread-{i % 5}",
+                        f"msg-{i}",
+                        f"src-{i % 3}",
+                        "title",
+                        "user",
+                        "User",
+                        "x" * 2048,
+                        "2026-12-19T00:00:00Z",
+                        None,
+                        now - 60,
+                    ),
+                )
+            bridge.db.execute(
+                """INSERT INTO triggers(id,kind,thread_id,message_id,source_id,title,actor_id,actor_name,
+                                        addressed,human,observed,text,at_iso,run_id,polled_at)
+                   VALUES('momo:live-chat','chat','t1','m1',NULL,NULL,'user','User',1,1,0,'hi','2026-12-19T00:01:00Z','run-1',NULL)"""
+            )
+            bridge.db.commit()
+
+            queries = [
+                (
+                    "coalesce_unpolled_transcripts",
+                    "SELECT seq, thread_id, source_id, actor_id, title, text FROM triggers "
+                    "WHERE polled_at IS NULL AND kind='transcripts' AND source_id IS NOT NULL ORDER BY seq ASC",
+                ),
+                (
+                    "poll_chat",
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind='chat' ORDER BY seq ASC LIMIT 20",
+                ),
+                (
+                    "poll_proactive",
+                    "SELECT * FROM triggers WHERE polled_at IS NULL AND kind != 'chat' ORDER BY seq ASC LIMIT 20",
+                ),
+                (
+                    "min_unpolled_seq",
+                    "SELECT MIN(seq) FROM triggers WHERE polled_at IS NULL",
+                ),
+            ]
+            for label, sql in queries:
+                plan_rows = bridge.db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+                plan_text = " | ".join(str(r[3]) for r in plan_rows)
+                self.assertRegex(
+                    plan_text,
+                    r"USING (?:COVERING )?INDEX triggers_unpolled_seq",
+                    f"{label} did not use partial index triggers_unpolled_seq: {plan_text}",
+                )
+                self.assertNotIn(
+                    "USE TEMP B-TREE",
+                    plan_text,
+                    f"{label} unexpectedly created a temp B-tree: {plan_text}",
+                )
+        finally:
+            bridge.db.close()
+
+    def test_agy_acp_pool_evicts_idle_client_after_timeout(self):
+        spawned = []
+
+        class _FakeClient:
+            def __init__(self, cwd: Path):
+                self.cwd = cwd
+                self.alive = False
+                self.closed = False
+                self.sessions = 0
+                spawned.append(self)
+
+            def start(self):
+                self.alive = True
+
+            def new_session(self, **_kwargs):
+                self.sessions += 1
+                return f"sid-{self.sessions}"
+
+            def close_session(self, _sid, timeout=3.0):
+                pass
+
+            def close(self):
+                self.alive = False
+                self.closed = True
+
+        pool = AgyAcpPool(client_factory=_FakeClient, max_clients=1, idle_timeout=0.12)
+        try:
+            r1 = pool.run_ephemeral(lambda _c, sid: sid)
+            r2 = pool.run_ephemeral(lambda _c, sid: sid)
+            self.assertEqual((r1, r2), ("sid-1", "sid-2"))
+            self.assertEqual(len(spawned), 1)
+            self.assertTrue(spawned[0].alive)
+
+            deadline = time.monotonic() + 1.5
+            while spawned[0].alive and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertFalse(spawned[0].alive, "Idle pooled ACP client was not evicted after idle_timeout")
+            self.assertTrue(spawned[0].closed)
+
+            r3 = pool.run_ephemeral(lambda _c, sid: sid)
+            self.assertEqual(r3, "sid-1")
+            self.assertEqual(len(spawned), 2)
+            self.assertTrue(spawned[1].alive)
+        finally:
+            pool.close()
+
+    async def test_agy_gateway_reaps_idle_warm_clients_preserving_sessions_and_skipping_active(self):
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+        try:
+            chat_cli = Mock()
+            chat_cli.alive = True
+            pro_cli = Mock()
+            pro_cli.alive = True
+
+            gw._chat_client = chat_cli
+            gw._main_chat_session_id = "sess-chat-keep"
+            gw._chat_client_last_used_at = time.monotonic() - 100.0
+            gw._warm_chat_idle_timeout = 0.05
+
+            gw._proactive_client = pro_cli
+            gw._proactive_session_id = "sess-pro-keep"
+            gw._proactive_client_last_used_at = time.monotonic() - 100.0
+            gw._warm_proactive_idle_timeout = 0.05
+
+            # Positive control: while chat turn lock is held, chat client must NOT be evicted; idle proactive client IS evicted.
+            async with gw._main_session_lock:
+                reaped = await gw._reap_idle_warm_clients()
+                self.assertEqual(reaped, 1)
+                self.assertIs(gw._chat_client, chat_cli)
+                chat_cli.close.assert_not_called()
+                self.assertIsNone(gw._proactive_client)
+                pro_cli.close.assert_called_once()
+                self.assertEqual(gw._proactive_session_id, "sess-pro-keep")
+
+            # Once idle and unlocked, chat client IS evicted while preserving its persisted session ID for resume_session.
+            reaped2 = await gw._reap_idle_warm_clients()
+            self.assertEqual(reaped2, 1)
+            self.assertIsNone(gw._chat_client)
+            chat_cli.close.assert_called_once()
+            self.assertEqual(gw._main_chat_session_id, "sess-chat-keep")
+        finally:
+            gw._close_acp_resources()
+
+    def test_worker_run_task_injects_ego_subgraph_in_user_prompt_and_fails_open(self):
+        import queue
+        from backends.agy.triage import AcpTurnResult
+        import memory_graph
+        from momo_memory import memory_home
+
+        mem_root = memory_home(self.data) / "memories"
+        (mem_root / "projects").mkdir(parents=True, exist_ok=True)
+        (mem_root / "people").mkdir(parents=True, exist_ok=True)
+        (mem_root / "projects" / "spark.md").write_text(
+            "# 星火引擎 · 核心重构\n2026-12-22：与 [[people/林青.md|林青]] 对齐压测基线。\n",
+            encoding="utf-8",
+        )
+        (mem_root / "people" / "林青.md").write_text(
+            "# 林青 · 统筹负责人\n## 人物与相处要点\n统筹星火引擎交付。\n## 当前交集\n- [[projects/spark.md]]：2026-12-22 推进交付。\n",
+            encoding="utf-8",
+        )
+        (mem_root / "people" / "周明.md").write_text(
+            "# 周明 · 稳定性工程师\n## 人物与相处要点\n负责线上稳定性。\n## 当前交集\n- [[projects/spark.md]]：2026-12-22 联调压测。\n",
+            encoding="utf-8",
+        )
+        memory_graph._MEM_GRAPH_CACHE.clear()
+
+        captured: list[dict] = []
+
+        class _RecordingWorkerClient:
+            def __init__(self, _cwd):
+                self.sys_prompts: list[str] = []
+                self.user_prompts: list[str] = []
+                captured.append({"sys": self.sys_prompts, "user": self.user_prompts})
+
+            def start(self):
+                pass
+
+            def new_session(self, **kwargs):
+                self.sys_prompts.append(str(kwargs.get("system_prompt_append") or ""))
+                return "sid-worker"
+
+            def prompt(self, _sid, prompt_text, **_kwargs):
+                self.user_prompts.append(str(prompt_text))
+                return AcpTurnResult(text="已完成核查", stop_reason="end_turn")
+
+            def close_session(self, _sid, timeout=3.0):
+                pass
+
+            def close(self):
+                pass
+
+        runner = AgyWorkerRunner(self.data, client_factory=_RecordingWorkerClient, timeout=30.0)
+
+        # 1. Entity hit + follow-up incremental recall: ego subgraph lives ONLY in user turns (never system_prompt_append).
+        fq: queue.Queue = queue.Queue()
+        fq.put((1, "顺便让林青拉上周明一起看线上稳定性"))
+        res1 = runner.run_task(
+            ticket_id="tk-ego-1",
+            title="核查星火引擎进展",
+            scope="汇总林青同步的星火引擎最新基线",
+            context_text="[主人本轮原始消息（完整原件）]\n帮我看下林青和星火引擎的最新进展",
+            followup_queue=fq,
+            is_explicit_chat=True,
+        )
+        self.assertEqual(res1.status, "completed")
+        self.assertEqual(len(captured[-1]["sys"]), 1)
+        self.assertNotIn("相关实体局部图谱", captured[-1]["sys"][0])
+        self.assertEqual(len(captured[-1]["user"]), 2)
+        self.assertIn("相关实体局部图谱", captured[-1]["user"][0])
+        self.assertIn("星火引擎", captured[-1]["user"][0])
+        self.assertIn("林青", captured[-1]["user"][0])
+        # Follow-up recalls newly introduced 周明 while deduplicating already-recalled 林青.
+        self.assertIn("周明", captured[-1]["user"][1])
+        self.assertNotIn("**林青**", captured[-1]["user"][1])
+
+        # 2. Generic turn after entity-heavy chat history: isolated to current turn (0 ego tokens injected).
+        res2 = runner.run_task(
+            ticket_id="tk-ego-2",
+            title="写快速排序",
+            scope="实现 Python 快速排序",
+            context_text=(
+                "[近期对话脉络]\n主人：刚和林青聊完星火引擎\n\n"
+                "[主人本轮原始消息（完整原件）]\n帮我写一个快速排序函数"
+            ),
+            is_explicit_chat=True,
+        )
+        self.assertEqual(res2.status, "completed")
+        self.assertNotIn("相关实体局部图谱", captured[-1]["user"][0])
+
+        # 3. Fail-open when memory_graph raises an unexpected error.
+        with patch.object(memory_graph, "format_entity_ego_context_with_ids", side_effect=RuntimeError("boom")):
+            res3 = runner.run_task(
+                ticket_id="tk-ego-3",
+                title="核查星火引擎",
+                scope="继续核查",
+                context_text="[主人本轮原始消息（完整原件）]\n林青那边怎么样了",
+                is_explicit_chat=True,
+            )
+        self.assertEqual(res3.status, "completed")
+        self.assertNotIn("相关实体局部图谱", captured[-1]["user"][0])
 
 
 if __name__ == "__main__":

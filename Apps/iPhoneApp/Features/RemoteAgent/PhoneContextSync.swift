@@ -10,6 +10,10 @@ final class PhoneContextSync {
     let recordingSummaries: PhoneRecordingSummaries?
     private(set) var summaryStorageFailure: String?
     private(set) var memories: [ContextMemory] = []
+    private(set) var memoryGraph: MemoryGraphSnapshot?
+    private(set) var isRefreshingMemoryGraph = false
+    private(set) var memoryGraphFailure: String?
+    private(set) var memoryGraphUnsupported = false
     private(set) var cachedFallbackBriefing: DreamBriefingDocument?
     @ObservationIgnored private var notebookRevision: Int64?
     private(set) var lastSynced: Date?
@@ -46,8 +50,12 @@ final class PhoneContextSync {
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let metaFile: URL
     @ObservationIgnored private let memoryFile: URL
+    @ObservationIgnored private let memoryGraphFile: URL
     @ObservationIgnored private let diskWriter = ContextDiskWriter()
     @ObservationIgnored private let memoryWriter = MemoryCacheWriter()
+    @ObservationIgnored private let memoryGraphWriter = MemoryGraphCacheWriter()
+    @ObservationIgnored private var memoryGraphHydrateTask: Task<Void, Never>?
+    @ObservationIgnored private var memoryGraphTask: Task<Void, Never>?
     @ObservationIgnored private var hasPersistedStateFile = false
     @ObservationIgnored private var statePersistGeneration: UInt64 = 0
     @ObservationIgnored private var state: State
@@ -128,6 +136,18 @@ final class PhoneContextSync {
         let revision: Int64?
         let lastSynced: Date?
     }
+    private struct MemoryGraphCache: Codable, Sendable {
+        let libraryID: UUID
+        let instanceID: UUID
+        let workspaceID: UUID
+        let snapshot: MemoryGraphSnapshot
+    }
+    private actor MemoryGraphCacheWriter {
+        func write(_ cache: MemoryGraphCache, to url: URL) throws {
+            let data = try JSONEncoder().encode(cache)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
     private actor ContextDiskWriter {
         private var latestGeneration: UInt64 = 0
         func write(_ state: State, generation: UInt64 = 0, to url: URL) throws {
@@ -155,6 +175,7 @@ final class PhoneContextSync {
         self.archive = archive; self.deviceID = deviceID; file = directory.appendingPathComponent("context.json")
         metaFile = directory.appendingPathComponent("context-meta.json")
         memoryFile = directory.appendingPathComponent("memories-cache.json")
+        memoryGraphFile = directory.appendingPathComponent("memory-graph-cache.json")
         var loadedMeta: Meta?
         if FileManager.default.fileExists(atPath: metaFile.path) {
             let meta = try JSONDecoder().decode(Meta.self, from: Data(contentsOf: metaFile))
@@ -186,6 +207,17 @@ final class PhoneContextSync {
             }
             if shouldHydrateMemories {
                 startDeferredMemoriesHydration()
+            }
+            if FileManager.default.fileExists(atPath: memoryGraphFile.path) {
+                let targetFile = memoryGraphFile, libID = state.libraryID, instID = connection.instanceID, wsID = connection.workspaceID
+                memoryGraphHydrateTask = Task { [weak self] in
+                    let loaded = await Task.detached(priority: .utility) {
+                        Self.readMemoryGraphCache(from: targetFile, libraryID: libID, instanceID: instID, workspaceID: wsID)
+                    }.value
+                    guard let self else { return }
+                    if self.memoryGraph == nil, let loaded { self.memoryGraph = loaded }
+                    self.memoryGraphHydrateTask = nil
+                }
             }
             return
         }
@@ -225,6 +257,29 @@ final class PhoneContextSync {
             summaryStorageFailure = String(localized: "录音总结缓存暂时无法读取，原数据已保留。")
         }
         setMemories(resolvedMemories)
+        memoryGraph = Self.readMemoryGraphCache(
+            from: memoryGraphFile,
+            libraryID: state.libraryID,
+            instanceID: connection.instanceID,
+            workspaceID: connection.workspaceID
+        )
+    }
+
+    nonisolated private static func readMemoryGraphCache(
+        from url: URL,
+        libraryID: UUID,
+        instanceID: UUID,
+        workspaceID: UUID
+    ) -> MemoryGraphSnapshot? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(MemoryGraphCache.self, from: data),
+              cache.libraryID == libraryID,
+              cache.instanceID == instanceID,
+              cache.workspaceID == workspaceID else {
+            return nil
+        }
+        return cache.snapshot
     }
 
     private static func applyMeta(_ meta: Meta, into target: inout State) {
@@ -288,6 +343,10 @@ final class PhoneContextSync {
                 }
             }
         }
+    }
+
+    func ensureMemoryGraphHydrated() async {
+        await memoryGraphHydrateTask?.value
     }
 
     func ensureMemoriesHydrated() async {
@@ -472,15 +531,64 @@ final class PhoneContextSync {
     }
     func cancelSynchronization() {
         sourceGeneration = UUID(); inFlight?.cancel(); inFlight = nil; isUploadingSources = false
+        recordingSummaries?.cancelCompletedSync()
     }
 
     private func cancelMemoryRefresh() {
         memoryGeneration = UUID(); memoryTask?.cancel(); memoryTask = nil; isSyncing = false
         reviewGeneration = UUID(); reviewTask?.cancel(); reviewTask = nil
+        memoryGraphTask?.cancel(); memoryGraphTask = nil; isRefreshingMemoryGraph = false
     }
 
     func refreshMemories(minimumInterval: TimeInterval = 0) async {
         do { try await synchronizeMemories(minimumInterval: minimumInterval) } catch { }
+    }
+
+    func refreshMemoryGraph(force: Bool = false) async {
+        await ensureMemoryGraphHydrated()
+        guard !authenticationRequired else { return }
+        if let existing = memoryGraphTask, !existing.isCancelled {
+            await existing.value
+            if !force { return }
+        }
+        let sinceWatermark = (force || (memoryGraph?.version ?? 0) < 2) ? nil : memoryGraph?.watermark
+        let expectedWorkspace = state.connection.workspaceID
+        let expectedLibraryID = state.libraryID
+        let expectedInstanceID = state.connection.instanceID
+        let targetFile = memoryGraphFile
+        let writer = memoryGraphWriter
+        let activeClient = client
+
+        isRefreshingMemoryGraph = true
+        let task = Task { @MainActor [weak self] in
+            defer { self?.isRefreshingMemoryGraph = false }
+            do {
+                let response = try await activeClient.memoryGraph(sinceWatermark: sinceWatermark, forceRefresh: force)
+                guard let self, !Task.isCancelled else { return }
+                if let ws = response.workspaceId, ws != expectedWorkspace { return }
+                self.memoryGraphUnsupported = false
+                self.memoryGraphFailure = nil
+                if !response.unchanged, let snap = response.snapshot {
+                    self.memoryGraph = snap
+                    let cache = MemoryGraphCache(libraryID: expectedLibraryID, instanceID: expectedInstanceID, workspaceID: expectedWorkspace, snapshot: snap)
+                    Task.detached(priority: .utility) { try? await writer.write(cache, to: targetFile) }
+                }
+            } catch {
+                guard let self, !AgentTransportFailure.isCancelled(error) else { return }
+                if case AgentClientError.http(404, _, _, _) = error {
+                    self.memoryGraphUnsupported = true
+                    self.memoryGraphFailure = nil
+                } else {
+                    self.recordAuthenticationFailure(error)
+                    if self.memoryGraph == nil {
+                        self.memoryGraphFailure = String(localized: "暂时无法连接 Mac 读取记忆图谱。")
+                    }
+                }
+            }
+        }
+        memoryGraphTask = task
+        await task.value
+        if memoryGraphTask == task { memoryGraphTask = nil }
     }
 
     func resumeAfterCredentialVerification() { authenticationRequired = false }
@@ -555,6 +663,29 @@ final class PhoneContextSync {
             memoryReview = status.memoryReview
             lastReviewStatusAt = Date()
             reviewRetry = nil
+            if let remoteWM = status.memoryGraphWatermark?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !remoteWM.isEmpty {
+                Task { @MainActor [weak self] in
+                    guard let self, self.reviewGeneration == owner, !self.authenticationRequired else { return }
+                    await self.ensureMemoryGraphHydrated()
+                    guard self.reviewGeneration == owner, !self.authenticationRequired else { return }
+                    if self.memoryGraph?.watermark != remoteWM || (self.memoryGraph?.version ?? 0) < 2 {
+                        await self.refreshMemoryGraph(force: false)
+                    }
+                }
+            }
+            if let remoteSummaryWM = status.summariesWatermark?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !remoteSummaryWM.isEmpty,
+               let summaries = recordingSummaries {
+                Task { @MainActor [weak self, weak summaries] in
+                    guard let self, let summaries, self.reviewGeneration == owner, !self.authenticationRequired else { return }
+                    try? await summaries.ensureHydrated()
+                    guard self.reviewGeneration == owner, !self.authenticationRequired else { return }
+                    if summaries.lastSyncedWatermark != remoteSummaryWM {
+                        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: remoteSummaryWM)
+                    }
+                }
+            }
         } catch {
             if reviewGeneration == owner, !AgentTransportFailure.isCancelled(error) {
                 reviewRetry = Self.retryWindow(error)

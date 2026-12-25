@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct SpeechBundleStatus: Codable, Sendable {
@@ -57,12 +58,15 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     private var redimnetGeneration: UInt64 = 0
     private var audioSetGeneration: UInt64 = 0
     private var lastUsedDate: Date?
+    private var lastPressureReliefDate: Date?
     private var idleTimer: DispatchSourceTimer?
 
+    private let pressureReliefIdleSeconds: TimeInterval
     private let vadLoader: @Sendable (URL?) -> SileroVADRunner
     private let mossLoader: @Sendable (URL) throws -> MOSSTranscriber
     private let redimnetLoader: @Sendable (URL) throws -> ReDimNetVoiceEncoder
     private let audioSetLoader: @Sendable (URL) throws -> AudioSetASTRunner
+    private let memoryPressureReleaser: @Sendable () -> Void
 
     public static var defaultModelsRoot: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -91,17 +95,21 @@ public final class CoreMLBundleManager: @unchecked Sendable {
     internal init(
         modelsRoot: URL,
         idleEvictionSeconds: TimeInterval,
+        pressureReliefIdleSeconds: TimeInterval = 60,
         vadLoader: @escaping @Sendable (URL?) -> SileroVADRunner = { SileroVADRunner(modelURL: $0) },
         mossLoader: @escaping @Sendable (URL) throws -> MOSSTranscriber = { try MOSSTranscriber(bundleDirectory: $0) },
         redimnetLoader: @escaping @Sendable (URL) throws -> ReDimNetVoiceEncoder = { try ReDimNetVoiceEncoder(bundleDirectory: $0) },
-        audioSetLoader: @escaping @Sendable (URL) throws -> AudioSetASTRunner = { try AudioSetASTRunner(bundleDirectory: $0) }
+        audioSetLoader: @escaping @Sendable (URL) throws -> AudioSetASTRunner = { try AudioSetASTRunner(bundleDirectory: $0) },
+        memoryPressureReleaser: @escaping @Sendable () -> Void = { _ = malloc_zone_pressure_relief(nil, 0) }
     ) {
         self.modelsRoot = modelsRoot
         self.idleEvictionSeconds = idleEvictionSeconds
+        self.pressureReliefIdleSeconds = pressureReliefIdleSeconds
         self.vadLoader = vadLoader
         self.mossLoader = mossLoader
         self.redimnetLoader = redimnetLoader
         self.audioSetLoader = audioSetLoader
+        self.memoryPressureReleaser = memoryPressureReleaser
         startIdleWatchdog()
     }
 
@@ -226,7 +234,10 @@ public final class CoreMLBundleManager: @unchecked Sendable {
             vad = runner
         }
         stateLock.unlock()
-        withExtendedLifetime(evicted) {}
+        releaseEvictedModels(shouldRelievePressure: evicted != nil) {
+            withExtendedLifetime(evicted) {}
+            evicted = nil
+        }
         return runner
     }
 
@@ -269,12 +280,19 @@ public final class CoreMLBundleManager: @unchecked Sendable {
 
     /// Evicts the cached MOSS CoreML handle so the next call reloads fresh CoreML/ANE state.
     public func invalidateMOSS() {
+        var oldMoss: MOSSTranscriber?
         stateLock.lock()
         mossGeneration &+= 1
-        let oldMoss = moss
+        oldMoss = moss
         moss = nil
+        if oldMoss != nil {
+            lastPressureReliefDate = lastUsedDate
+        }
         stateLock.unlock()
-        withExtendedLifetime(oldMoss) {}
+        releaseEvictedModels(shouldRelievePressure: oldMoss != nil) {
+            withExtendedLifetime(oldMoss) {}
+            oldMoss = nil
+        }
     }
 
     /// Creates a one-shot fallback MOSS transcriber (e.g. CPU+GPU or CPU-only) without replacing
@@ -385,36 +403,117 @@ public final class CoreMLBundleManager: @unchecked Sendable {
 
     /// Unloads heavy CoreML handles (MOSS + ReDimNet2+ + AudioSetAST) to release unified memory.
     public func unloadHeavyModels() {
+        var oldMoss: MOSSTranscriber?
+        var oldReDimNet: ReDimNetVoiceEncoder?
+        var oldAudioSet: AudioSetASTRunner?
         stateLock.lock()
         mossGeneration &+= 1
         redimnetGeneration &+= 1
         audioSetGeneration &+= 1
-        let oldMoss = moss
-        let oldReDimNet = redimnet
-        let oldAudioSet = audioSet
+        oldMoss = moss
+        oldReDimNet = redimnet
+        oldAudioSet = audioSet
         moss = nil
         redimnet = nil
         audioSet = nil
+        let didEvict = oldMoss != nil || oldReDimNet != nil || oldAudioSet != nil
+        if didEvict {
+            lastPressureReliefDate = lastUsedDate
+        }
         stateLock.unlock()
-        withExtendedLifetime((oldMoss, oldReDimNet, oldAudioSet)) {}
+        releaseEvictedModels(shouldRelievePressure: didEvict) {
+            withExtendedLifetime((oldMoss, oldReDimNet, oldAudioSet)) {}
+            oldMoss = nil
+            oldReDimNet = nil
+            oldAudioSet = nil
+        }
     }
 
     public func unloadAll() {
+        var oldVad: SileroVADRunner?
+        var oldMoss: MOSSTranscriber?
+        var oldReDimNet: ReDimNetVoiceEncoder?
+        var oldAudioSet: AudioSetASTRunner?
         stateLock.lock()
         vadGeneration &+= 1
         mossGeneration &+= 1
         redimnetGeneration &+= 1
         audioSetGeneration &+= 1
-        let oldVad = vad
-        let oldMoss = moss
-        let oldReDimNet = redimnet
-        let oldAudioSet = audioSet
+        oldVad = vad
+        oldMoss = moss
+        oldReDimNet = redimnet
+        oldAudioSet = audioSet
         vad = nil
         moss = nil
         redimnet = nil
         audioSet = nil
+        let didEvict = oldVad != nil || oldMoss != nil || oldReDimNet != nil || oldAudioSet != nil
+        if didEvict {
+            lastPressureReliefDate = lastUsedDate
+        }
         stateLock.unlock()
-        withExtendedLifetime((oldVad, oldMoss, oldReDimNet, oldAudioSet)) {}
+        releaseEvictedModels(shouldRelievePressure: didEvict) {
+            withExtendedLifetime((oldVad, oldMoss, oldReDimNet, oldAudioSet)) {}
+            oldVad = nil
+            oldMoss = nil
+            oldReDimNet = nil
+            oldAudioSet = nil
+        }
+    }
+
+    /// Drops evicted CoreML handles inside an autorelease pool outside `stateLock`, then asks
+    /// libmalloc to return empty magazines and large-cache pages to the kernel so repeated
+    /// CoreML load/inference/unload cycles do not leave hundreds of MB pinned in empty slabs.
+    private func releaseEvictedModels(shouldRelievePressure: Bool, dropHandles: () -> Void) {
+        autoreleasepool {
+            dropHandles()
+        }
+        if shouldRelievePressure {
+            memoryPressureReleaser()
+        }
+    }
+
+    internal func evictIfIdle(now: Date = Date()) {
+        var oldMoss: MOSSTranscriber?
+        var oldReDimNet: ReDimNetVoiceEncoder?
+        var oldAudioSet: AudioSetASTRunner?
+        var shouldRelievePressure = false
+
+        stateLock.lock()
+        if let last = lastUsedDate {
+            let idleFor = now.timeIntervalSince(last)
+            if idleEvictionSeconds > 0,
+               (moss != nil || redimnet != nil || audioSet != nil),
+               idleFor >= idleEvictionSeconds
+            {
+                mossGeneration &+= 1
+                redimnetGeneration &+= 1
+                audioSetGeneration &+= 1
+                oldMoss = moss
+                oldReDimNet = redimnet
+                oldAudioSet = audioSet
+                moss = nil
+                redimnet = nil
+                audioSet = nil
+                lastPressureReliefDate = last
+                shouldRelievePressure = true
+            } else if pressureReliefIdleSeconds > 0,
+                      idleFor >= pressureReliefIdleSeconds,
+                      lastPressureReliefDate != last
+            {
+                lastPressureReliefDate = last
+                shouldRelievePressure = true
+            }
+        }
+        stateLock.unlock()
+
+        let didEvict = oldMoss != nil || oldReDimNet != nil || oldAudioSet != nil
+        releaseEvictedModels(shouldRelievePressure: didEvict || shouldRelievePressure) {
+            withExtendedLifetime((oldMoss, oldReDimNet, oldAudioSet)) {}
+            oldMoss = nil
+            oldReDimNet = nil
+            oldAudioSet = nil
+        }
     }
 
     private func startIdleWatchdog() {
@@ -422,30 +521,7 @@ public final class CoreMLBundleManager: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 30, repeating: 30)
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let shouldEvict: Bool
-            if let last = self.lastUsedDate, (self.moss != nil || self.redimnet != nil || self.audioSet != nil) {
-                shouldEvict = Date().timeIntervalSince(last) >= self.idleEvictionSeconds
-            } else {
-                shouldEvict = false
-            }
-            var oldMoss: MOSSTranscriber?
-            var oldReDimNet: ReDimNetVoiceEncoder?
-            var oldAudioSet: AudioSetASTRunner?
-            if shouldEvict {
-                self.mossGeneration &+= 1
-                self.redimnetGeneration &+= 1
-                self.audioSetGeneration &+= 1
-                oldMoss = self.moss
-                oldReDimNet = self.redimnet
-                oldAudioSet = self.audioSet
-                self.moss = nil
-                self.redimnet = nil
-                self.audioSet = nil
-            }
-            self.stateLock.unlock()
-            withExtendedLifetime((oldMoss, oldReDimNet, oldAudioSet)) {}
+            self?.evictIfIdle()
         }
         timer.resume()
         self.idleTimer = timer

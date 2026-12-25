@@ -232,7 +232,7 @@ class ContextTests(unittest.TestCase):
                     listed = reopened.list_sources()['items'][0]['windows']
                     detail = reopened.read_source(receipt['source_id'], receipt['source_revision'])
                     built = reopened.build_windows(receipt['source_id'], receipt['source_revision'],
-                                                   payload, False, {}, {}, set())
+                                                   payload, False, {}, set())
                 finally:
                     reopened.close()
                 self.assertEqual(days, [w['natural_day'] for w in listed])
@@ -297,7 +297,7 @@ class ContextTests(unittest.TestCase):
                                    ('America/New_York', ['2026-11-15'], [-18000])]:
             with local_timezone(zone):
                 listed = self.store.list_sources()['items'][0]['windows']
-                built = self.store.build_windows(receipt['source_id'], receipt['source_revision'], payload, False, {}, {}, set())
+                built = self.store.build_windows(receipt['source_id'], receipt['source_revision'], payload, False, {}, set())
                 self.assertEqual(listed, built)
                 self.assertEqual(days, [w['natural_day'] for w in listed])
                 self.assertEqual(offsets, [w['timezone_offset'] for w in listed])
@@ -358,5 +358,379 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(full['spans'][0]['id'], compact['spans'][0]['id'])
         self.assertIn('citation_url', full['spans'][0])
         self.assertNotIn('citation_url', compact['spans'][0])
+
+    def test_list_sources_replaces_stale_skeleton_cache_and_handles_summary_extract(self):
+        import context_store
+
+        lib_id = str(uuid.uuid4())
+        sess_id = str(uuid.uuid4())
+        base_payload = dict(
+            library_id=lib_id,
+            session_id=sess_id,
+            device_id=str(uuid.uuid4()),
+            generation=0,
+            version=1,
+            deleted=False,
+            recorded_at=1796000000,
+            spans=[dict(id=str(uuid.uuid4()), recorded_at=1796000000, text='初始录音文本' * 20, timezone_offset=28800)],
+        )
+        base_payload['text_sha256'] = digest(base_payload['spans'][0]['text'])
+        self.store.sync_source(base_payload)
+
+        # Insert one valid done summary and one malformed-JSON done summary to verify SQLite extraction safety.
+        good_id = str(uuid.uuid4())
+        bad_id = str(uuid.uuid4())
+        good_fp = digest('summary-good')
+        bad_fp = digest('summary-bad')
+        self.store.db.execute(
+            "INSERT INTO recording_summaries(id,fingerprint,input,state,parts,result,finished) VALUES(?,?,?,'done','[]',?,?)",
+            (good_id, good_fp, json.dumps({'library_id': lib_id, 'window_id': '1796000000-28800', 'text': 'X' * 4000}), '整理好的摘要', 1796000100.0),
+        )
+        self.store.db.execute(
+            "INSERT INTO recording_summaries(id,fingerprint,input,state,parts,result,finished) VALUES(?,?,?,'done','[]',?,?)",
+            (bad_id, bad_fp, '{not-valid-json', '损坏输入摘要', 1796000101.0),
+        )
+        self.store.db.commit()
+
+        self.store.list_sources(limit=50)
+        db_id = self.store._db_id
+        self.assertIsNotNone(db_id)
+
+        def _count_db_skeletons():
+            return sum(1 for k in context_store._SOURCE_SKELETON_CACHE if k[:3] == db_id)
+
+        initial_count = _count_db_skeletons()
+        self.assertEqual(2, initial_count)
+
+        # Repeatedly update the same live recording source; cache must replace in-place rather than grow unboundedly.
+        for version in range(2, 12):
+            updated = copy.deepcopy(base_payload)
+            updated['version'] = version
+            updated['spans'].append(
+                dict(id=str(uuid.uuid4()), recorded_at=1796000000 + version * 10, text=f'第{version}句新增转写', timezone_offset=28800)
+            )
+            updated['text_sha256'] = digest('\n'.join(s['text'] for s in updated['spans']))
+            self.store.sync_source(updated)
+            listing = self.store.list_sources(limit=50)
+            self.assertEqual(2, len(listing['items']))
+
+        self.assertEqual(
+            initial_count,
+            _count_db_skeletons(),
+            "Expected _SOURCE_SKELETON_CACHE to overwrite stale revisions per source instead of leaking old keys",
+        )
+
+        done_by_fp, _ = self.store._load_summary_index()
+        self.assertEqual('整理好的摘要', done_by_fp.get(good_fp))
+        self.assertEqual('损坏输入摘要', done_by_fp.get(bad_fp))
+
+    def test_compact_source_snapshot_pinning_and_higher_limit(self):
+        # 1. compact=True allows limit up to 120_000 while compact=False stays capped at 24_000.
+        big_spans = [
+            dict(id=str(uuid.uuid4()), recorded_at=1796001000 + i * 10, text=f'第{i:03d}段：' + ('甲' * 150), timezone_offset=28800)
+            for i in range(200)
+        ]
+        p1 = copy.deepcopy(self.payload)
+        p1.update(
+            version=2,
+            transcribed_on_mac=True,
+            spans=big_spans,
+            text_sha256=digest('\n'.join(s['text'] for s in big_spans)),
+        )
+        r1 = self.store.sync_source(p1)
+        sid = r1['source_id']
+        rev1 = r1['source_revision']
+
+        with self.assertRaises(ValueError):
+            self.store.read_source(sid, rev1, offset=0, limit=25_000, compact=False)
+        full_compact = self.store.read_source(sid, rev1, offset=0, limit=96_000, compact=True)
+        self.assertFalse(full_compact['truncated'])
+        self.assertEqual(len(big_spans), len(full_compact['spans']))
+
+        # 2. Mid-pagination snapshot pinning survives sync_source across distinct ContextStore instances
+        #    (matching context_server.py's per-request ContextStore instantiation).
+        reader1 = ContextStore(self.store.directory)
+        try:
+            page1 = reader1.read_source(sid, rev1, offset=0, limit=16_000, compact=True)
+        finally:
+            reader1.close()
+        self.assertTrue(page1['truncated'])
+        next_off = page1['next_offset']
+
+        p2 = copy.deepcopy(p1)
+        p2['version'] = 3
+        p2['spans'] = list(p1['spans']) + [
+            dict(id=str(uuid.uuid4()), recorded_at=1796005000, text='最新追加转写内容', timezone_offset=28800)
+        ]
+        p2['text_sha256'] = digest('\n'.join(s['text'] for s in p2['spans']))
+        writer2 = ContextStore(self.store.directory)
+        try:
+            r2 = writer2.sync_source(p2)
+        finally:
+            writer2.close()
+        rev2 = r2['source_revision']
+        self.assertNotEqual(rev1, rev2)
+
+        # Compact reader continuing rev1 gets pinned snapshot cleanly (no 409 livelock),
+        # while non-compact reader STILL strictly receives Conflict.
+        reader2 = ContextStore(self.store.directory)
+        try:
+            page2 = reader2.read_source(sid, rev1, offset=next_off, limit=96_000, compact=True)
+            self.assertEqual(rev1, page2['source_revision'])
+            self.assertFalse(page2['truncated'])
+            all_ids = {sp['id'] for sp in page1['spans']} | {sp['id'] for sp in page2['spans']}
+            self.assertEqual({sp['id'] for sp in big_spans}, all_ids)
+            with self.assertRaises(Conflict):
+                reader2.read_source(sid, rev1, offset=0, limit=12_000, compact=False)
+        finally:
+            reader2.close()
+
+        # 3. exclude_speaker AND subsequent refresh_mac_source_speakers MUST purge pinned snapshots
+        #    so mutated speaker prefixes never cause shifted offsets or HTTP 400 on stale revisions.
+        p3 = copy.deepcopy(p2)
+        p3['version'] = 4
+        p3['spans'][0] = dict(p3['spans'][0], speaker='张三', text='[张三] ' + p3['spans'][0]['text'])
+        p3['text_sha256'] = digest('\n'.join(s['text'] for s in p3['spans']))
+        r3 = self.store.sync_source(p3)
+        self.assertEqual(rev2, self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=True)['source_revision'])
+        self.store.exclude_speaker('张三', source_id=sid, span_ids=[p3['spans'][0]['id']])
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, rev2, offset=0, limit=16_000, compact=True)
+        # Materializing speaker exclusions via refresh_mac_source_speakers must NOT re-pin r3.
+        refreshed_n = self.store.refresh_mac_source_speakers([sid])
+        self.assertEqual(1, refreshed_n)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, r3['source_revision'], offset=0, limit=16_000, compact=True)
+        # Current materialized revision is still cleanly readable.
+        live_after_refresh = self.store.source(sid)['revision']
+        self.assertEqual(live_after_refresh, self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)['source_revision'])
+
+        # 4. Generation replacement or deletion rejects stale pinned snapshots.
+        p4 = copy.deepcopy(p3)
+        p4['generation'] = 2
+        p4['version'] = 1
+        p4['spans'] = [dict(id=str(uuid.uuid4()), recorded_at=1796009000, text='新世代录音', timezone_offset=28800)]
+        p4['text_sha256'] = digest(p4['spans'][0]['text'])
+        r4 = self.store.sync_source(p4)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, live_after_refresh, offset=0, limit=16_000, compact=True)
+        tombstone = copy.deepcopy(p4)
+        tombstone.update(generation=3, version=0, deleted=True, spans=[], text_sha256=digest(''))
+        self.store.sync_source(tombstone)
+        with self.assertRaises(Conflict):
+            self.store.read_source(sid, r4['source_revision'], offset=0, limit=16_000, compact=True)
+
+    def test_source_delta_incremental_relabel_delete_generation_and_index_plan(self):
+        s1 = dict(id=str(uuid.uuid4()), recorded_at=1796001000, end_at=1796001004, text='第一句', timezone_offset=28800)
+        s2 = dict(id=str(uuid.uuid4()), recorded_at=1796001010, end_at=1796001014, text='第二句', timezone_offset=28800)
+        p1 = copy.deepcopy(self.payload)
+        p1.update(version=2, transcribed_on_mac=True, spans=[s1, s2], text_sha256=digest('\n'.join(s['text'] for s in (s1, s2))))
+        r1 = self.store.sync_source(p1)
+        sid = r1['source_id']
+
+        # 1. Bootstrap from after_seq=0 returns all live spans.
+        d1 = self.store.read_source_delta(sid, after_seq=0, expected_generation=None, limit=200)
+        self.assertEqual([sp['id'] for sp in d1['spans']], [s1['id'], s2['id']])
+        self.assertEqual(d1['deleted_span_ids'], [])
+        self.assertFalse(d1['has_more'])
+        self.assertFalse(d1['reset_required'])
+        self.assertEqual(d1['generation'], 0)
+        self.assertEqual(d1['version'], 2)
+        seq = d1['next_seq']
+        # setUp created v1 with 1 span (seq 1); p1 replaced it with s1 (2), s2 (3) and deleted v1 span (4).
+        self.assertEqual(seq, 4)
+
+        # 2. Append 2 spans -> delta returns ONLY the 2 newly appended spans.
+        s3 = dict(id=str(uuid.uuid4()), recorded_at=1796001020, end_at=1796001024, text='第三句', timezone_offset=28800)
+        s4 = dict(id=str(uuid.uuid4()), recorded_at=1796001030, end_at=1796001034, text='第四句', timezone_offset=28800)
+        p2 = copy.deepcopy(p1)
+        p2.update(version=3, spans=[s1, s2, s3, s4], text_sha256=digest('\n'.join(s['text'] for s in (s1, s2, s3, s4))))
+        self.store.sync_source(p2)
+        d2 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d2['spans']], [s3['id'], s4['id']])
+        self.assertEqual(d2['deleted_span_ids'], [])
+        self.assertFalse(d2['has_more'])
+        self.assertFalse(d2['reset_required'])
+        seq = d2['next_seq']
+
+        # 3. Out-of-order earlier backfill span -> returns ONLY that 1 span.
+        s0 = dict(id=str(uuid.uuid4()), recorded_at=1796000990, end_at=1796000994, text='补传的更早一句', timezone_offset=28800)
+        p3 = copy.deepcopy(p2)
+        p3.update(version=4, spans=[s0, s1, s2, s3, s4], text_sha256=digest('\n'.join(s['text'] for s in (s0, s1, s2, s3, s4))))
+        self.store.sync_source(p3)
+        d3 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d3['spans']], [s0['id']])
+        seq = d3['next_seq']
+
+        # 4. Speaker relabel on s2 + deletion of s1 + replacement s1b -> ONLY changed/deleted spans returned.
+        s2_labeled = dict(s2, speaker='张三', text='[张三] 第二句')
+        s1b = dict(id=str(uuid.uuid4()), recorded_at=1796001001, end_at=1796001005, text='重转的第一句', timezone_offset=28800)
+        p4 = copy.deepcopy(p3)
+        p4.update(version=5, spans=[s0, s1b, s2_labeled, s3, s4],
+                  text_sha256=digest('\n'.join(s['text'] for s in (s0, s1b, s2_labeled, s3, s4))))
+        self.store.sync_source(p4)
+        d4 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual({sp['id'] for sp in d4['spans']}, {s1b['id'], s2['id']})
+        self.assertEqual(d4['deleted_span_ids'], [s1['id']])
+        seq = d4['next_seq']
+
+        # 5. exclude_speaker triggers override_sig re-sync lazily AND refresh_mac_source_speakers stays in sync.
+        self.store.exclude_speaker('张三', source_id=sid, span_ids=[s2['id']])
+        d5 = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d5['spans']], [s2['id']])
+        self.assertNotIn('speaker', d5['spans'][0])
+        seq = d5['next_seq']
+        self.store.refresh_mac_source_speakers([sid])
+        d5_after = self.store.read_source_delta(sid, after_seq=seq, expected_generation=0, limit=200)
+        self.assertEqual(d5_after['spans'], [])
+        self.assertEqual(d5_after['deleted_span_ids'], [])
+
+        # 6. Paginated catch-up with concurrent append mid-pagination (zero 409, zero skips/duplicates)
+        #    and after_seq=0 skips historical tombstones while advancing next_seq >= max_seq.
+        pg1 = self.store.read_source_delta(sid, after_seq=0, expected_generation=0, limit=2)
+        self.assertTrue(pg1['has_more'])
+        self.assertEqual(pg1['deleted_span_ids'], [])
+        s5 = dict(id=str(uuid.uuid4()), recorded_at=1796001040, end_at=1796001044, text='分页中途追加', timezone_offset=28800)
+        p5 = copy.deepcopy(p4)
+        p5['spans'] = list(p4['spans']) + [s5]
+        p5['version'] = 7
+        p5['text_sha256'] = digest('\n'.join(s['text'] for s in p5['spans']))
+        self.store.sync_source(p5)
+        collected = {sp['id']: sp for sp in pg1['spans']}
+        cur = pg1['next_seq']
+        while True:
+            pg = self.store.read_source_delta(sid, after_seq=cur, expected_generation=0, limit=2)
+            for sp in pg['spans']:
+                collected[sp['id']] = sp
+            for rem in pg['deleted_span_ids']:
+                collected.pop(rem, None)
+            cur = pg['next_seq']
+            if not pg['has_more']:
+                break
+        self.assertEqual(set(collected.keys()), {s0['id'], s1b['id'], s2['id'], s3['id'], s4['id'], s5['id']})
+        # Fresh bootstrap after trailing tombstone still advances next_seq >= max_seq.
+        p6 = copy.deepcopy(p5)
+        p6['version'] = 8
+        p6['spans'] = [sp for sp in p5['spans'] if sp['id'] != s5['id']]
+        p6['text_sha256'] = digest('\n'.join(s['text'] for s in p6['spans']))
+        self.store.sync_source(p6)
+        fresh = self.store.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+        self.assertEqual(fresh['deleted_span_ids'], [])
+        self.assertNotIn(s5['id'], {sp['id'] for sp in fresh['spans']})
+        followup = self.store.read_source_delta(sid, after_seq=fresh['next_seq'], expected_generation=0, limit=200)
+        self.assertEqual(followup['spans'], [])
+        self.assertEqual(followup['deleted_span_ids'], [])
+
+        # 7. Generation bump & after_seq > max_seq both force reset_required=True.
+        over = self.store.read_source_delta(sid, after_seq=fresh['next_seq'] + 99, expected_generation=0, limit=200)
+        self.assertTrue(over['reset_required'])
+        self.assertEqual(over['after_seq'], 0)
+        s_new = dict(id=str(uuid.uuid4()), recorded_at=1796002000, end_at=1796002004, text='新世代', timezone_offset=28800)
+        p_gen = copy.deepcopy(p6)
+        p_gen.update(generation=2, version=1, spans=[s_new], text_sha256=digest(s_new['text']))
+        self.store.sync_source(p_gen)
+        d_gen = self.store.read_source_delta(sid, after_seq=fresh['next_seq'], expected_generation=0, limit=200)
+        self.assertTrue(d_gen['reset_required'])
+        self.assertEqual(d_gen['generation'], 2)
+        self.assertEqual([sp['id'] for sp in d_gen['spans']], [s_new['id']])
+
+        # 8. EXPLAIN QUERY PLAN verifies source_spans_delta index is used with no TEMP B-TREE / full scan.
+        plan = '\n'.join(
+            str(r[3]) for r in self.store.db.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT span_id, sync_seq, deleted, payload
+                   FROM source_spans
+                   WHERE source_id=? AND generation=? AND sync_seq>?
+                   ORDER BY sync_seq ASC LIMIT ?""",
+                (sid, 2, 0, 201),
+            ).fetchall()
+        )
+        self.assertIn('USING INDEX source_spans_delta', plan)
+        self.assertNotIn('TEMP B-TREE', plan)
+        self.assertNotIn('SCAN source_spans', plan)
+
+        # 9. Access/RTC route allowlist permits /context/v1/source/delta.
+        sys.path.insert(0, str(ROOT / 'Apps/MacApp/Access'))
+        import rtc_transport
+        self.assertIsNotNone(rtc_transport.permitted_route('GET', f'/context/v1/source/delta?source_id={sid}&after_seq=0&limit=200'))
+
+    def test_source_delta_atomic_wal_snapshot_override_sig_and_speaker_refresh_parity(self):
+        s1 = dict(id=str(uuid.uuid4()), recorded_at=1796011000, end_at=1796011004, text='第一句', timezone_offset=28800)
+        s2 = dict(id=str(uuid.uuid4()), recorded_at=1796011010, end_at=1796011014, text='第二句', timezone_offset=28800)
+        p1 = copy.deepcopy(self.payload)
+        p1.update(version=2, transcribed_on_mac=True, spans=[s1, s2], text_sha256=digest('\n'.join(s['text'] for s in (s1, s2))))
+        r1 = self.store.sync_source(p1)
+        sid = r1['source_id']
+
+        # 1. Mixed-case duplicate span_id is rejected cleanly in sync_source.
+        dup = copy.deepcopy(p1)
+        dup['version'] = 3
+        dup['spans'] = [s1, dict(s2, id=s1['id'].upper())]
+        dup['text_sha256'] = digest('\n'.join(s['text'] for s in dup['spans']))
+        with self.assertRaises(ValueError):
+            self.store.sync_source(dup)
+
+        # 2. span_speaker_overrides + refresh_mac_source_speakers + exclude_speaker + in-place exclusion UPDATE
+        #    MUST match read_source(compact=True) on all client-visible fields with zero spurious delta churn.
+        self.store.db.execute(
+            "INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at) VALUES(?,?,?,?,?,?)",
+            (sid, s1['id'], '张三', 0, 'test', 100.0),
+        )
+        self.store.db.execute(
+            "INSERT INTO span_speaker_overrides(source_id, span_id, speaker, is_owner, reason, updated_at) VALUES(?,?,?,?,?,?)",
+            (sid, s2['id'], '张三', 0, 'test', 100.0),
+        )
+        self.store.refresh_mac_source_speakers([sid])
+        d_after_refresh = self.store.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+        c_after_refresh = self.store.read_source(sid, offset=0, limit=24_000, compact=True)
+        strip_internal = lambda sp: {k: v for k, v in sp.items() if k not in ('speaker_inferred_by_dream', 'speaker_attribution_excluded')}
+        self.assertEqual(d_after_refresh['spans'], [strip_internal(sp) for sp in c_after_refresh['spans']])
+
+        # Exclude both spans, then narrow speaker_exclusions.span_ids in-place (same row id, same updated_at).
+        excl = self.store.exclude_speaker('张三', source_id=sid, span_ids=[s1['id'], s2['id']])
+        d_excl = self.store.read_source_delta(sid, after_seq=d_after_refresh['next_seq'], expected_generation=0, limit=200)
+        self.assertEqual({sp['id'] for sp in d_excl['spans']}, {s1['id'], s2['id']})
+        self.store.db.execute(
+            "UPDATE speaker_exclusions SET span_ids=? WHERE id=?",
+            (json.dumps([s2['id']]), excl['exclusion_id']),
+        )
+        d_narrow = self.store.read_source_delta(sid, after_seq=d_excl['next_seq'], expected_generation=0, limit=200)
+        self.assertEqual([sp['id'] for sp in d_narrow['spans']], [s1['id']])
+        self.assertEqual(d_narrow['spans'][0].get('speaker'), '张三')
+
+        # 3. Deterministic WAL race test: concurrent writer bumps generation between state check and span query.
+        #    Because read_source_delta uses a single BEGIN read snapshot, reader MUST see consistent gen=0 spans
+        #    (never a torn empty response claiming stale revision complete).
+        reader = ContextStore(self.store.directory)
+        writer = ContextStore(self.store.directory)
+        try:
+            # Ensure ledger is warm at gen=0.
+            warm = reader.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+            self.assertEqual(len(warm['spans']), 2)
+            injected = {'fired': False}
+
+            def trace_cb(sql):
+                if not injected['fired'] and 'FROM source_span_state' in sql:
+                    injected['fired'] = True
+                    s_new = dict(id=str(uuid.uuid4()), recorded_at=1796012000, end_at=1796012004, text='新世代', timezone_offset=28800)
+                    pg = copy.deepcopy(p1)
+                    pg.update(generation=2, version=1, spans=[s_new], text_sha256=digest(s_new['text']))
+                    writer.sync_source(pg)
+
+            reader.db.set_trace_callback(trace_cb)
+            snap = reader.read_source_delta(sid, after_seq=0, expected_generation=0, limit=200)
+            reader.db.set_trace_callback(None)
+            self.assertTrue(injected['fired'])
+            # Reader stayed on its atomic gen=0 snapshot and returned BOTH gen=0 spans (no silent drop!).
+            self.assertEqual(snap['generation'], 0)
+            self.assertEqual(len(snap['spans']), 2)
+            # Subsequent read sees gen=2 with reset_required=True.
+            after_gen = reader.read_source_delta(sid, after_seq=snap['next_seq'], expected_generation=0, limit=200)
+            self.assertTrue(after_gen['reset_required'])
+            self.assertEqual(after_gen['generation'], 2)
+            self.assertEqual(len(after_gen['spans']), 1)
+        finally:
+            reader.close()
+            writer.close()
 
 if __name__=='__main__': unittest.main()

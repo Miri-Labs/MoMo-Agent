@@ -13,8 +13,8 @@ public final class AgentRTCTransport: NSObject, AgentTransport {
         switch route {
         case .https, .negotiating: "HTTPS"
         case .webrtc: "WebRTC"
-        case .direct: "WebRTC 直连"
-        case .relay: "WebRTC 中继"
+        case .direct: String(localized: "WebRTC 直连")
+        case .relay: String(localized: "WebRTC 中继")
         }
     }
     @ObservationIgnored private let connection: AgentConnection
@@ -97,8 +97,13 @@ public final class AgentRTCTransport: NSObject, AgentTransport {
 
     public func open(_ request: URLRequest) async throws -> AgentByteStream? {
         try Task.checkCancellation()
-        // Video must not queue ahead of input/heartbeats on the ordered control channel.
-        if request.url?.path == "/desktop/v1/frames" { return nil }
+        // Video and binary attachments must not queue ahead of input/heartbeats or overflow the bounded control DataChannel.
+        if let path = request.url?.path,
+           path == "/desktop/v1/frames"
+           || path == "/momo/v1/conversation/attachments"
+           || path.hasPrefix("/momo/v1/conversation/attachments/") {
+            return nil
+        }
         guard !suspended else { return nil }
         guard authenticated, let channel, channel.readyState == .open else {
             beginNegotiation()

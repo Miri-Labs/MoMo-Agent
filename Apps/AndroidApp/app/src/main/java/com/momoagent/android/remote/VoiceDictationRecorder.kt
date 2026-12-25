@@ -43,11 +43,12 @@ internal class VoiceDictationRecorder(private val context: Context) {
                     .setOnAudioFocusChangeListener { change ->
                         if (change < 0) finish.completeExceptionally(IOException("Recording lost audio focus"))
                     }.build()
+                val granted = manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                if (!granted) throw IOException("Audio focus busy")
                 try {
-                    check(manager.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
                     recordClip(finish, onStarted)
                 } finally {
-                    manager.abandonAudioFocusRequest(focus)
+                    runCatching { manager.abandonAudioFocusRequest(focus) }
                 }
             }
         }

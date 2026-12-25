@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -369,6 +370,185 @@ class RecordingTriageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.triage.status()["pending"], 0)
         self.assertIn("先到的承诺", self.gateway.bridge.list_triggers(0)[0][-1]["text"])
 
+    async def test_truncated_screen_backs_off_instead_of_failing_open(self):
+        self.ingest("会议继续讨论方案细节")
+        self.ingest("另一段讨论预算")
+        with patch("recording_triage._prior_evidence") as lookup, patch(
+            "recording_triage._screen",
+            side_effect=[
+                Mock(text="", finish_reason="length", usage={"total_tokens": 1024}),
+                Mock(text="<think>正在反复思考这段录音是否重要但还没想完", finish_reason="", usage=None),
+            ],
+        ):
+            self.assertEqual(await self.triage.step(), 0)
+            self.assertGreater(await self.triage.step(), 0)
+            lookup.assert_not_called()
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        status = self.triage.status()
+        self.assertEqual(status["handoffs"], 0)
+        self.assertEqual(status["failures"], 2)
+        self.assertEqual(status["pending"], 2)
+        self.assertGreater(status["tokens"], 1024)
+        self.assertEqual(status["estimated_calls"], 1)
+
+    async def test_triage_run_wakes_immediately_for_now_while_defer_buffered_and_handles_422_and_multipart_defer(self):
+        from recording_triage import DEFER_FLUSH_CHARS, READ_HISTORY, _merge_deferred_events
+
+        # 1. _merge_deferred_events preserves old + new metadata notes cleanly.
+        m1 = {"trigger_id": "t1", "text": "[MoMo 同步录音转写 | source_id=s1 | 标题=会议]\n第一句\n[日期参考：2026-12-21]"}
+        m2 = {"trigger_id": "t2", "text": "[MoMo 同步录音转写 | source_id=s1 | 标题=会议]\n第二句\n[近期相关工单：tk-1]"}
+        merged = _merge_deferred_events(m1, m2)
+        self.assertIn("第一句", merged["text"])
+        self.assertIn("第二句", merged["text"])
+        self.assertIn("[日期参考：2026-12-21]", merged["text"])
+        self.assertIn("[近期相关工单：tk-1]", merged["text"])
+
+        # 2. run() does NOT blind-sleep 30s when a DEFER item is buffered and an urgent NOW arrives.
+        self.ingest("先聊聊长期想法")
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage=None)):
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+
+        loop = asyncio.get_running_loop()
+        woke = asyncio.Event()
+        def fast_screen(_data, _prompt):
+            loop.call_soon_threadsafe(woke.set)
+            return Mock(text="NOW", usage=None)
+
+        with patch("recording_triage._screen", side_effect=fast_screen):
+            task = asyncio.create_task(self.triage.run(lambda: False))
+            try:
+                await asyncio.sleep(0.05)  # enter deferred timer wait
+                self.ingest("紧急通知：会议提前到十分钟后！")
+                await asyncio.wait_for(woke.wait(), timeout=2.0)
+                for _ in range(40):
+                    if self.triage.status()["pending"] == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(self.triage.status()["pending"], 0)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        # 3. Deterministic 422 content rejection drops poisoned item without retrying or blocking.
+        self.ingest("触发内容安全审核的敏感片段")
+        with patch(
+            "recording_triage._screen",
+            side_effect=RuntimeError("Error code: 422 - {'error': {'type': 'unprocessable_entity_error', 'message': 'input new_sensitive (1026)'}}"),
+        ):
+            self.assertEqual(await self.triage.step(), 0)
+        self.assertEqual(self.triage.status()["pending"], 0)
+        self.assertEqual(self.triage.status()["failures"], 0)
+
+        # 4. Backpressure overflow does NOT bypass active inferred ticket; stays bounded <= DEFER_FLUSH_CHARS.
+        bp_payload = make_source_payload("长会背压", [])
+        bp_sid = f"{bp_payload['library_id']}/{bp_payload['session_id']}"
+        self.gateway._cached_tickets = [
+            {"id": "tk-bp", "state": "running", "strength": "inferred", "threads": [f"momo:transcript:{bp_sid}:s0"]}
+        ]
+        base_ts = time.time() - 4000
+        self.append_window(bp_payload, base_ts, "背景讨论" * 350)
+        self.append_window(bp_payload, base_ts + 1200, "第二段很长的补充内容" * 200)
+        before_trigs = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage=None)):
+            await self.triage.step()
+            await self.triage.step()
+        self.assertEqual(len(self.gateway.bridge.list_triggers(0)[0]), before_trigs)
+        buf_row = self.triage.db.execute("SELECT payload FROM recording_deferred WHERE source_id=?", (bp_sid,)).fetchone()
+        self.assertIsNotNone(buf_row)
+        self.assertLessEqual(len(json.loads(buf_row["payload"])["text"]), DEFER_FLUSH_CHARS)
+
+        # 5. Multi-part long recording with DEFER on chunk 0 still screens chunk 1 and promotes NOW.
+        self.gateway._cached_tickets = []
+        long_speech = ("平淡讨论" * 1800) + "\n紧接着线上告警，马上回滚！"
+        self.ingest(long_speech)
+        seen_parts: list[str] = []
+
+        def screen_parts(_data, prompt):
+            part = json.loads(prompt)["recording"]
+            seen_parts.append(part)
+            return Mock(text="NOW" if "线上告警" in part else "DEFER", usage=None)
+
+        before_now = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage.load_config", return_value={"model": {"context_length": 8192}}), patch(
+            "recording_triage._screen", side_effect=screen_parts
+        ):
+            while self.triage.status()["pending"]:
+                await self.triage.step()
+        self.assertGreaterEqual(len(seen_parts), 2)
+        new_triggers = self.gateway.bridge.list_triggers(0)[0][before_now:]
+        self.assertGreater(len(new_triggers), 0)
+        self.assertTrue(any("线上告警" in ev["text"] for ev in new_triggers))
+        _ = READ_HISTORY
+
+    async def test_fast_slow_defer_coalesces_piggybacks_and_applies_same_source_backpressure(self):
+        from recording_triage import DEFER_SILENCE_FLUSH_SECONDS
+
+        payload = make_source_payload("产品讨论", [])
+        start = time.time() - 600
+        self.append_window(payload, start, "大家先聊聊 Q3 的几个备选方向。")
+        self.append_window(payload, start + 60, "方向 A 偏向稳定性，方向 B 偏向速度。")
+
+        # 1. DEFER chunks buffer & coalesce into recording_deferred without waking Master immediately.
+        with patch("recording_triage._screen", return_value=Mock(text="DEFER", usage={"total_tokens": 200})):
+            await self.triage.step()
+            await self.triage.step()
+        self.assertEqual(self.gateway.bridge.list_triggers(0)[0], [])
+        self.assertEqual(self.triage.status()["deferred"], 2)
+        self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+
+        # 2. Silence >= DEFER_SILENCE_FLUSH_SECONDS flushes ONE merged card.
+        flushed = self.triage.flush_deferred(now=time.time() + DEFER_SILENCE_FLUSH_SECONDS + 1.0)
+        self.assertEqual(flushed, 1)
+        triggers = self.gateway.bridge.list_triggers(0)[0]
+        self.assertEqual(len(triggers), 1)
+        self.assertIn("方向 A 偏向稳定性", triggers[0]["text"])
+        self.assertIn("Q3 的几个备选方向", triggers[0]["text"])
+
+        # 3. NOW breaks through immediately and piggybacks another deferred recording onto the warm Master wake.
+        sid_other = self.ingest("长远规划的零散想法")
+        sid_urgent = self.ingest("等下三点会改到四点了，赶紧改日历")
+        with patch(
+            "recording_triage._screen",
+            side_effect=[Mock(text="DEFER", usage=None), Mock(text="NOW", usage=None)],
+        ):
+            await self.triage.step()
+            self.assertEqual(self.triage.status()["deferred_buffered"], 1)
+            await self.triage.step()
+        self.assertEqual(self.triage.status()["deferred_buffered"], 0)
+        texts = "\n".join(ev["text"] for ev in self.gateway.bridge.list_triggers(0)[0])
+        self.assertIn("三点会改到四点", texts)
+        self.assertIn("长远规划的零散想法", texts)
+        self.assertTrue(sid_other and sid_urgent)
+
+        # 4. Same-source backpressure: an active inferred ticket on source_id defers KEEP, while NOW still passes.
+        bp_payload = make_source_payload("同场评审", [])
+        self.append_window(bp_payload, start + 120, "补充一条背景说明。")
+        bp_sid = f"{bp_payload['library_id']}/{bp_payload['session_id']}"
+        self.gateway._cached_tickets = [
+            {
+                "id": "tk-active",
+                "state": "running",
+                "strength": "inferred",
+                "threads": [f"momo:transcript:{bp_sid}:s0"],
+            }
+        ]
+        # New session segment (different thread, same source_id) triggers triage while tk-active is open.
+        self.append_window(bp_payload, start + 2200, "这里有个非紧急的顺带补充。")
+        with patch("recording_triage._screen", return_value=Mock(text="KEEP", usage=None)):
+            await self.triage.step()  # earlier segment
+            await self.triage.step()  # second segment under active inferred ticket -> backpressured
+        self.assertGreaterEqual(self.triage.status()["deferred_buffered"], 1)
+
+        self.append_window(bp_payload, start + 3500, "等等，线上刚刚报警了，立刻回滚！")
+        before_count = len(self.gateway.bridge.list_triggers(0)[0])
+        with patch("recording_triage._screen", return_value=Mock(text="NOW", usage=None)):
+            await self.triage.step()
+        after_triggers = self.gateway.bridge.list_triggers(0)[0]
+        self.assertEqual(len(after_triggers), before_count + 1)
+        self.assertIn("线上刚刚报警了", after_triggers[-1]["text"])
+
 
 class RuntimeEngineConfigTests(unittest.TestCase):
     def test_upgrades_stock_prompt_parts_without_overwriting_custom_parts(self) -> None:
@@ -599,8 +779,10 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
         from backends.protocols import OneshotRequest
         from model_catalog import resolve_custom_model_profile
 
-        # 1. Legacy DesktopModel stamp `context_length: 128000` on MiniMax-M3.1-Flash auto-upgrades to 1,000,000.
+        # 1. Direct MiniMax `/v1` auto-upgrades to native `anthropic-messages` (`/anthropic`) with 1M context and 65,536 maxTokens cap.
         with tempfile.TemporaryDirectory() as tmp:
+            from provider_notice import provider_scope
+
             data = self._init_profile(
                 tmp,
                 {
@@ -612,12 +794,68 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             )
             llm = resolve_superagent_llm(data)
             self.assertEqual(llm["dsh_provider"], "momo-custom")
-            self.assertEqual(llm["wire_api"], "openai-completions")
+            self.assertEqual(llm["wire_api"], "anthropic-messages")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/anthropic")
             self.assertEqual(llm["context_window"], 1_000_000)
             provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["api"], "anthropic-messages")
+            self.assertEqual(provider_cfg["baseURL"], "https://api.minimaxi.com/anthropic")
             self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
+            self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
+            self.assertEqual(provider_cfg["defaultMaxTokens"], 65_536)
+
+            # Provider scope hashes `/v1`, `/anthropic`, and `/anthropic/v1` identically (no split-brain holds).
+            scope_cfg = provider_scope(data)
+            scope_v1 = provider_scope(data, "custom", base_url="https://api.minimaxi.com/v1")
+            scope_ant = provider_scope(data, "custom", base_url="https://api.minimaxi.com/anthropic")
+            scope_ant_v1 = provider_scope(data, "custom", base_url="https://api.minimaxi.com/anthropic/v1")
+            self.assertEqual(scope_cfg, scope_v1)
+            self.assertEqual(scope_v1, scope_ant)
+            self.assertEqual(scope_ant, scope_ant_v1)
+
+            # Overseas `api.minimax.io/v1` also upgrades to `https://api.minimax.io/anthropic`.
+            io_profile = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimax.io/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+            )
+            self.assertEqual(io_profile.wire_api, "anthropic-messages")
+            self.assertEqual(io_profile.dsh_base_url, "https://api.minimax.io/anthropic")
+            self.assertEqual(io_profile.default_max_tokens, 65_536)
+
+        # 1b. Explicit `api: "openai-completions"` opt-out stays on OpenAI Chat Completions and honors maxTokens cap.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                    "api": "openai-completions",
+                    "context_length": 128000,
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            self.assertEqual(llm["wire_api"], "openai-completions")
+            self.assertEqual(llm["base_url"], "https://api.minimaxi.com/v1")
+            provider_cfg = llm["providers_config"]["momo-custom"]
             self.assertEqual(provider_cfg["compat"], {"supportsStore": False})
-            self.assertGreaterEqual(provider_cfg["defaultMaxTokens"], 131_072)
+            self.assertEqual(provider_cfg["defaultMaxTokens"], 65_536)
+
+            # OpenAI Chat Completions oneshot always forwards max_tokens (even >= 4096) and captures finish_reason.
+            fake_openai_resp = Mock(
+                choices=[Mock(message=Mock(content="DONE"), finish_reason="length")],
+                usage=Mock(prompt_tokens=100, completion_tokens=4096, total_tokens=4196, prompt_tokens_details=None),
+            )
+            fake_openai_client = Mock()
+            fake_openai_client.__enter__ = Mock(return_value=fake_openai_client)
+            fake_openai_client.__exit__ = Mock(return_value=False)
+            fake_openai_client.chat.completions.create.return_value = fake_openai_resp
+            with patch("openai.OpenAI", return_value=fake_openai_client):
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="summarize", max_tokens=4096, usage_source="summary"))
+            self.assertEqual(res.text, "DONE")
+            self.assertEqual(res.finish_reason, "length")
+            self.assertEqual(fake_openai_client.chat.completions.create.call_args.kwargs["max_tokens"], 4096)
 
         # 2. Explicit `context_length_explicit: True` honors 128000 without upgrading.
         with tempfile.TemporaryDirectory() as tmp:
@@ -634,7 +872,7 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             llm = resolve_superagent_llm(data)
             self.assertEqual(llm["providers_config"]["momo-custom"]["models"][0]["contextWindow"], 128_000)
 
-        # 3. Custom `/anthropic` endpoints detect `anthropic-messages`, strip trailing `/v1`, and route direct_http via Anthropic SDK.
+        # 3. Custom `/anthropic` endpoints detect `anthropic-messages`, strip trailing `/v1`, skip thinking blocks, and capture stop_reason.
         with tempfile.TemporaryDirectory() as tmp:
             data = self._init_profile(
                 tmp,
@@ -655,15 +893,20 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             self.assertEqual(provider_cfg["models"][0]["contextWindow"], 1_000_000)
             self.assertNotIn("supportsStore", provider_cfg.get("compat", {}))
 
-            fake_resp = Mock(content=[Mock(text="OK")], usage=Mock(input_tokens=10, output_tokens=2, cache_read_input_tokens=0, cache_creation_input_tokens=0))
+            fake_resp = Mock(
+                content=[Mock(type="thinking", thinking="internal chain"), Mock(type="text", text="OK")],
+                stop_reason="end_turn",
+                usage=Mock(input_tokens=10, output_tokens=2, cache_read_input_tokens=80, cache_creation_input_tokens=0),
+            )
             fake_client = Mock()
             fake_client.__enter__ = Mock(return_value=fake_client)
             fake_client.__exit__ = Mock(return_value=False)
             fake_client.messages.create.return_value = fake_resp
             with patch("anthropic_transport.build_anthropic_client", return_value=fake_client) as mock_client, \
                  patch("anthropic_transport.build_anthropic_kwargs", return_value={"model": "MiniMax-M3.1-Flash", "messages": [], "max_tokens": 256}):
-                res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256))
+                res = run_direct_http_oneshot(data, OneshotRequest(prompt="ping", max_tokens=256, usage_source="triage"))
             self.assertEqual(res.text, "OK")
+            self.assertEqual(res.finish_reason, "end_turn")
             mock_client.assert_called_once()
             self.assertEqual(mock_client.call_args.args[1], "https://api.minimaxi.com/anthropic")
             self.assertEqual(mock_client.call_args.kwargs["timeout"], 90.0)
@@ -699,7 +942,7 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
                 catalog_dirs=[cat_dir],
             )
             self.assertEqual(resolved.context_window, 1_000_000)
-            self.assertEqual(resolved.default_max_tokens, 131_072)
+            self.assertEqual(resolved.default_max_tokens, 65_536)
             self.assertEqual(resolved.compat, {
                 "supportsStore": False,
                 "maxTokensField": "max_tokens",
@@ -715,6 +958,464 @@ class ResolveSuperAgentLLMTests(unittest.TestCase):
             )
             self.assertEqual(relayed.context_window, 1_000_000)
             self.assertEqual(relayed.compat, {"supportsStore": False})
+
+    def test_mandatory_adaptive_thinking_effort_propagation_across_dsh_and_direct_http(self) -> None:
+        from backends.direct_http.oneshot import run_direct_http_curator_loop, run_direct_http_oneshot
+        from backends.protocols import OneshotRequest
+        from model_catalog import build_dsh_reasoning_efforts, resolve_custom_model_profile
+        from superagent_runtime import DEFAULT_PROACTIVE_RULES, seed_superagent_orchestrator
+
+        # 1. `build_dsh_reasoning_efforts` matches dsh-llm-pi-ai contract (omit unsupported levels; only `off` may be None).
+        self.assertEqual(
+            build_dsh_reasoning_efforts(
+                True,
+                {"off": None, "minimal": None, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            ),
+            {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+        )
+        self.assertEqual(
+            build_dsh_reasoning_efforts(
+                True,
+                {"off": None, "minimal": None, "low": "low", "medium": None, "high": "high", "xhigh": None, "max": "max"},
+            ),
+            {"low": "low", "high": "high", "max": "max"},
+        )
+        self.assertEqual(
+            build_dsh_reasoning_efforts(True, {"max": "max"}),
+            {"off": None, "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "max": "max"},
+        )
+        self.assertIsNone(build_dsh_reasoning_efforts(False, {"low": "low"}))
+
+        # 2. MiniMax-M3.1-Flash (offline builtin AND catalog-backed) + DeepSeek-Flash + custom Anthropic proxy + opt-out.
+        with tempfile.TemporaryDirectory() as tmp:
+            cat_dir = Path(tmp) / "providers_data"
+            cat_dir.mkdir()
+            (cat_dir / "minimax-cn.json").write_text(json.dumps({
+                "anthropic-messages": {
+                    "chat:MiniMax-M3.1-Flash": {
+                        "id": "MiniMax-M3.1-Flash",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.minimaxi.com/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 524_288,
+                        "thinkingLevelMap": {
+                            "off": None, "minimal": None, "low": "low", "medium": "medium",
+                            "high": "high", "xhigh": "xhigh", "max": "max",
+                        },
+                        "compat": {"forceAdaptiveThinking": True},
+                        "type": "chat",
+                    },
+                    "chat:DeepSeek-Flash": {
+                        "id": "DeepSeek-Flash",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.minimaxi.com/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 393_216,
+                        "thinkingLevelMap": {
+                            "off": None, "minimal": None, "low": "low", "medium": None,
+                            "high": "high", "xhigh": None, "max": "max",
+                        },
+                        "compat": {"forceAdaptiveThinking": True},
+                        "type": "chat",
+                    },
+                    "chat:MiniMax-M2.7": {
+                        "id": "MiniMax-M2.7",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.minimaxi.com/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 204_800,
+                        "maxTokens": 131_072,
+                        "type": "chat",
+                    },
+                }
+            }), encoding="utf-8")
+            # Aggregator entry with the same model id under openai-completions must not clobber anthropic-messages lookup.
+            (cat_dir / "opencode-go.json").write_text(json.dumps({
+                "openai-completions": {
+                    "chat:MiniMax-M3.1-Flash": {
+                        "id": "MiniMax-M3.1-Flash",
+                        "api": "openai-completions",
+                        "baseUrl": "https://opencode.ai/zen/go/v1",
+                        "reasoning": True,
+                        "contextWindow": 200_000,
+                        "maxTokens": 65_536,
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+
+            m31 = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(m31.reasoning)
+            self.assertTrue(m31.reasoning.adaptive)
+            self.assertTrue(m31.reasoning.mandatory)
+            self.assertEqual(m31.compat, {"forceAdaptiveThinking": True})
+            self.assertEqual(
+                m31.reasoning.efforts,
+                {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            )
+            self.assertEqual(m31.reasoning.default_effort, "medium")
+            self.assertEqual(m31.reasoning.min_effort, "low")
+            self.assertFalse(m31.reasoning.explicit_override)
+
+            # Custom Anthropic proxy still inherits mandatory adaptive thinking without being overwritten by aggregator.
+            proxied = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://my-proxy.example/anthropic",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(proxied.reasoning)
+            self.assertTrue(proxied.reasoning.adaptive)
+            self.assertTrue(proxied.reasoning.mandatory)
+            self.assertEqual(proxied.context_window, 1_000_000)
+            self.assertEqual(proxied.reasoning.default_effort, "medium")
+            self.assertEqual(proxied.reasoning.min_effort, "low")
+
+            # Generic OpenAI-compat relay must NOT hit aggregator's 200K `opencode-go` entry in `by_api_id`;
+            # it must retain the direct vendor's 1,000,000 context window while staying on openai-completions.
+            relayed_openai = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://my-proxy.example/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(relayed_openai.wire_api, "openai-completions")
+            self.assertEqual(relayed_openai.context_window, 1_000_000)
+            self.assertEqual(relayed_openai.compat, {"supportsStore": False})
+            self.assertIsNone(relayed_openai.reasoning)
+
+            # Direct aggregator host match still honors aggregator's own context window.
+            direct_agg = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://opencode.ai/zen/go/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(direct_agg.context_window, 200_000)
+
+            # DeepSeek-Flash omits `medium` in pi-ai catalog, so default must safely pick `low` (never unsupported `medium`).
+            ds_flash = resolve_custom_model_profile(
+                "DeepSeek-Flash",
+                base_url="https://api.minimaxi.com/anthropic",
+                model_cfg={"default": "DeepSeek-Flash"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(ds_flash.reasoning)
+            self.assertTrue(ds_flash.reasoning.adaptive)
+            self.assertTrue(ds_flash.reasoning.mandatory)
+            self.assertEqual(ds_flash.reasoning.efforts, {"low": "low", "high": "high", "max": "max"})
+            self.assertEqual(ds_flash.reasoning.default_effort, "low")
+            self.assertEqual(ds_flash.reasoning.min_effort, "low")
+
+            # Explicit user `model.reasoning_effort` override wins across roles; unsupported value falls back safely.
+            override = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash", "reasoning_effort": "high"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(override.reasoning)
+            self.assertEqual(override.reasoning.default_effort, "high")
+            self.assertTrue(override.reasoning.explicit_override)
+
+            invalid_override = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash", "reasoning_effort": "off"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNotNone(invalid_override.reasoning)
+            self.assertEqual(invalid_override.reasoning.default_effort, "medium")
+            self.assertFalse(invalid_override.reasoning.explicit_override)
+
+            # Non-adaptive MiniMax-M2.7 and explicit openai-completions opt-out stay untouched.
+            m27 = resolve_custom_model_profile(
+                "MiniMax-M2.7",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M2.7"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertIsNone(m27.reasoning)
+
+            optout = resolve_custom_model_profile(
+                "MiniMax-M3.1-Flash",
+                base_url="https://api.minimaxi.com/v1",
+                model_cfg={"default": "MiniMax-M3.1-Flash", "api": "openai-completions"},
+                catalog_dirs=[cat_dir],
+            )
+            self.assertEqual(optout.compat, {"supportsStore": False})
+            self.assertIsNone(optout.reasoning)
+
+            # Cross-protocol pi-ai mandatory reasoning: openai-completions model with supportsReasoningEffort + off:null (e.g. glm-5.3).
+            (cat_dir / "zai-coding-cn.json").write_text(json.dumps({
+                "openai-completions": {
+                    "chat:glm-5.3": {
+                        "id": "glm-5.3",
+                        "api": "openai-completions",
+                        "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 131_072,
+                        "thinkingLevelMap": {
+                            "off": None, "minimal": None, "low": "low", "medium": None,
+                            "high": "high", "xhigh": None, "max": "max",
+                        },
+                        "compat": {
+                            "supportsStore": False,
+                            "supportsReasoningEffort": True,
+                            "thinkingFormat": "zai",
+                        },
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+            # Direct-vendor tie-breaker prefers mandatory-adaptive entry regardless of filename alphabetical order.
+            order_dir = Path(tmp) / "order_tiebreak"
+            order_dir.mkdir()
+            (order_dir / "a-plain.json").write_text(json.dumps({
+                "anthropic-messages": {
+                    "chat:Test-Adaptive": {
+                        "id": "Test-Adaptive",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://a.example/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 500_000,
+                        "maxTokens": 65_536,
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+            (order_dir / "z-adaptive.json").write_text(json.dumps({
+                "anthropic-messages": {
+                    "chat:Test-Adaptive": {
+                        "id": "Test-Adaptive",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://z.example/anthropic",
+                        "reasoning": True,
+                        "contextWindow": 1_000_000,
+                        "maxTokens": 65_536,
+                        "thinkingLevelMap": {"off": None, "low": "low", "high": "high"},
+                        "compat": {"forceAdaptiveThinking": True},
+                        "type": "chat",
+                    }
+                }
+            }), encoding="utf-8")
+            tied = resolve_custom_model_profile(
+                "Test-Adaptive",
+                base_url="https://relay.example/anthropic",
+                model_cfg={"default": "Test-Adaptive"},
+                catalog_dirs=[order_dir],
+            )
+            self.assertIsNotNone(tied.reasoning)
+            self.assertTrue(tied.reasoning.adaptive)
+            self.assertEqual(tied.context_window, 1_000_000)
+
+            zai_dir = Path(tmp) / "zai_only"
+            zai_dir.mkdir()
+            (zai_dir / "zai-coding-cn.json").write_text((cat_dir / "zai-coding-cn.json").read_text(encoding="utf-8"), encoding="utf-8")
+            glm53 = resolve_custom_model_profile(
+                "glm-5.3",
+                base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+                model_cfg={"default": "glm-5.3"},
+                catalog_dirs=[zai_dir],
+            )
+            self.assertIsNotNone(glm53.reasoning)
+            self.assertTrue(glm53.reasoning.mandatory)
+            self.assertFalse(glm53.reasoning.adaptive)
+            self.assertEqual(glm53.reasoning.efforts, {"low": "low", "high": "high", "max": "max"})
+            self.assertEqual(glm53.reasoning.default_effort, "low")
+            self.assertEqual(glm53.reasoning.min_effort, "low")
+
+        # 3. `resolve_superagent_llm`, `prepare_dsh_instance`, direct-HTTP oneshot, and multi-turn curator replay.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._init_profile(
+                tmp,
+                {
+                    "provider": "custom",
+                    "default": "MiniMax-M3.1-Flash",
+                    "base_url": "https://api.minimaxi.com/v1",
+                },
+            )
+            llm = resolve_superagent_llm(data)
+            provider_cfg = llm["providers_config"]["momo-custom"]
+            self.assertEqual(provider_cfg["compat"], {"forceAdaptiveThinking": True})
+            self.assertEqual(provider_cfg["reasoning"], "medium")
+            self.assertEqual(
+                provider_cfg["models"][0]["reasoningEfforts"],
+                {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            )
+            self.assertEqual(llm["reasoning"]["default_effort"], "medium")
+            self.assertEqual(llm["reasoning"]["min_effort"], "low")
+            self.assertTrue(llm["reasoning"]["adaptive"])
+            self.assertTrue(llm["reasoning"]["mandatory"])
+
+            instance = prepare_dsh_instance(data, python_executable=Path(sys.executable), dsh_port=19843)
+            self.assertEqual(instance["default_reasoning"], "medium")
+            self.assertEqual(instance["eval_reasoning_effort"], "low")
+
+            # Direct HTTP oneshot emits thinking:adaptive + output_config.effort and adds headroom for >= 1024 requests.
+            captured_kwargs: list[dict] = []
+            fake_resp = Mock(
+                content=[Mock(type="thinking", thinking="brief"), Mock(type="text", text='{"work": [], "life": []}')],
+                stop_reason="end_turn",
+                usage=Mock(input_tokens=10, output_tokens=20, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+            )
+            fake_client = Mock()
+            fake_client.__enter__ = Mock(return_value=fake_client)
+            fake_client.__exit__ = Mock(return_value=False)
+
+            def fake_create(**kwargs):
+                captured_kwargs.append(kwargs)
+                return fake_resp
+
+            fake_client.messages.create.side_effect = fake_create
+            with patch("anthropic_transport.build_anthropic_client", return_value=fake_client):
+                run_direct_http_oneshot(data, OneshotRequest(prompt="todos", max_tokens=2048, usage_source="today_todos"))
+                run_direct_http_oneshot(
+                    data,
+                    OneshotRequest(prompt="brief", max_tokens=4096, reasoning_effort="medium", usage_source="today_briefing"),
+                )
+                run_direct_http_oneshot(data, OneshotRequest(prompt="probe", max_tokens=256, usage_source="triage"))
+            self.assertEqual(captured_kwargs[0]["thinking"], {"type": "adaptive"})
+            self.assertEqual(captured_kwargs[0]["output_config"], {"effort": "low"})
+            self.assertEqual(captured_kwargs[0]["max_tokens"], 4096)
+            self.assertEqual(captured_kwargs[1]["thinking"], {"type": "adaptive"})
+            self.assertEqual(captured_kwargs[1]["output_config"], {"effort": "medium"})
+            self.assertEqual(captured_kwargs[1]["max_tokens"], 8192)
+            self.assertEqual(captured_kwargs[2]["output_config"], {"effort": "low"})
+            self.assertEqual(captured_kwargs[2]["max_tokens"], 256)
+
+            # Direct HTTP multi-turn curator loop preserves `thinking` (with signature) and `redacted_thinking`
+            # blocks BEFORE `tool_use` on round 2+ when adaptive thinking is active.
+            from types import SimpleNamespace
+
+            curator_kwargs: list[dict] = []
+            round1_resp = SimpleNamespace(
+                content=[
+                    SimpleNamespace(type="thinking", thinking="plan search", signature="sig_c1"),
+                    SimpleNamespace(type="redacted_thinking", data="redacted_blob_1"),
+                    SimpleNamespace(type="text", text="Checking web."),
+                    SimpleNamespace(type="tool_use", id="toolu_1", name="web_search", input={"query": "momo"}),
+                ],
+                stop_reason="tool_use",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=30, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+            )
+            round2_resp = SimpleNamespace(
+                content=[
+                    SimpleNamespace(type="thinking", thinking="done", signature="sig_c2"),
+                    SimpleNamespace(type="text", text='{"items": []}'),
+                ],
+                stop_reason="end_turn",
+                usage=SimpleNamespace(input_tokens=40, output_tokens=15, cache_read_input_tokens=0, cache_creation_input_tokens=0),
+            )
+
+            def fake_stream_create(_client, kwargs):
+                curator_kwargs.append(json.loads(json.dumps(kwargs)))
+                return round1_resp if len(curator_kwargs) == 1 else round2_resp
+
+            with patch("anthropic_transport.build_anthropic_client", return_value=fake_client), \
+                 patch("anthropic_transport.create_anthropic_message", side_effect=fake_stream_create):
+                curated = run_direct_http_curator_loop(
+                    data,
+                    "sys",
+                    "curate",
+                    tools=[{"type": "function", "function": {"name": "web_search", "description": "s", "parameters": {"type": "object"}}}],
+                    search_fn=lambda q, n: {"data": {"web": [{"title": "T", "url": "https://example.com", "snippet": "S"}]}},
+                    extract_fn=lambda u, n: {},
+                    discovered_urls=set(),
+                    url_validator=lambda u: True,
+                    max_rounds=3,
+                )
+            self.assertEqual(curated, '{"items": []}')
+            self.assertEqual(len(curator_kwargs), 2)
+            self.assertEqual(curator_kwargs[0]["thinking"], {"type": "adaptive"})
+            self.assertEqual(curator_kwargs[0]["output_config"], {"effort": "low"})
+            self.assertEqual(curator_kwargs[0]["max_tokens"], 8192)
+            replayed_assistant = next(m for m in curator_kwargs[1]["messages"] if m["role"] == "assistant")
+            self.assertEqual(
+                [b["type"] for b in replayed_assistant["content"]],
+                ["thinking", "redacted_thinking", "text", "tool_use"],
+            )
+            self.assertEqual(replayed_assistant["content"][0], {"type": "thinking", "thinking": "plan search", "signature": "sig_c1"})
+            self.assertEqual(replayed_assistant["content"][1], {"type": "redacted_thinking", "data": "redacted_blob_1"})
+
+        # 4. `seed_superagent_orchestrator` applies `eval.model.reasoningEffort` while keeping executor on provider default,
+        # and strips stale `reasoningEffort` when switching back to a non-adaptive model.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            (work.parent / "state").mkdir()
+            settings = {
+                "sources": [
+                    {"id": "momo", "revision": 1, "value": {"enabled": True, "config": {"bridgeUrl": "http://127.0.0.1:5678"}}},
+                ],
+                "blocks": {
+                    "policy": {"revision": 1, "value": {"rules": DEFAULT_PROACTIVE_RULES, "sources": {"momo": {
+                        "allowed": [{"id": "owner"}], "bots": [{"id": "recorder"}], "admission": {}}}}},
+                    "eval": {"revision": 1, "value": {"mode": "observe", "timeoutSeconds": 180}},
+                    "executor": {"revision": 1, "value": {"directory": str(work)}},
+                },
+            }
+            writes: list[tuple[str, dict]] = []
+
+            def request(port, method, path, payload=None, **kwargs):
+                if method == "PUT":
+                    writes.append((path, payload))
+                    if path == "/orchestrator/api/settings/eval":
+                        settings["blocks"]["eval"]["value"] = payload["value"]
+                    elif path == "/orchestrator/api/settings/executor":
+                        settings["blocks"]["executor"]["value"] = payload["value"]
+                    return {}
+                return {
+                    "/orchestrator/api/settings": settings,
+                    "/orchestrator/api/prompts": {"current": {"revision": 4}},
+                    "/orchestrator/api/state": {"health": {"runtime": {"state": "ready"}}},
+                }[path]
+
+            with patch("superagent_runtime.dsh_api_request", side_effect=request):
+                seed_superagent_orchestrator(
+                    dsh_port=1235,
+                    gateway_port=5678,
+                    work_dir=work,
+                    proactive_mode="observe",
+                    dsh_provider="momo-custom",
+                    model_id="MiniMax-M3.1-Flash",
+                    eval_reasoning_effort="low",
+                )
+            eval_put = next(p for path, p in writes if path == "/orchestrator/api/settings/eval")
+            exec_put = next(p for path, p in writes if path == "/orchestrator/api/settings/executor")
+            self.assertEqual(
+                eval_put["value"]["model"],
+                {"provider": "momo-custom", "model": "MiniMax-M3.1-Flash", "reasoningEffort": "low"},
+            )
+            self.assertEqual(
+                exec_put["value"]["model"],
+                {"provider": "momo-custom", "model": "MiniMax-M3.1-Flash"},
+            )
+
+            writes.clear()
+            with patch("superagent_runtime.dsh_api_request", side_effect=request):
+                seed_superagent_orchestrator(
+                    dsh_port=1235,
+                    gateway_port=5678,
+                    work_dir=work,
+                    proactive_mode="observe",
+                    dsh_provider="momo-custom",
+                    model_id="deepseek-chat",
+                    eval_reasoning_effort=None,
+                )
+            eval_put2 = next(p for path, p in writes if path == "/orchestrator/api/settings/eval")
+            self.assertEqual(
+                eval_put2["value"]["model"],
+                {"provider": "momo-custom", "model": "deepseek-chat"},
+            )
+            self.assertNotIn("reasoningEffort", eval_put2["value"]["model"])
 
     def test_superagent_runtime_loads_standalone_via_spec_from_file_location(self) -> None:
         # Mirrors Scripts/bundle-mac-runtime.py loading superagent_runtime.py in an isolated
@@ -1605,10 +2306,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 plan = gateway.bridge.db.execute("EXPLAIN QUERY PLAN SELECT * FROM chat_runs WHERE status IN ('queued','started','waiting_for_input') ORDER BY seq DESC")
                 self.assertIn('USING INDEX chat_runs_active_seq', ' '.join(row[3] for row in plan))
 
-            archive = base64.b64encode(b'x' * (3 * 1024**2)).decode()
+            archive_bytes = b'x' * (3 * 1024**2)
+            archive = base64.b64encode(archive_bytes).decode()
             attachment = {'kind': 'file', 'id': 'archive', 'name': 'report.zip', 'data': archive}
             image = {'kind': 'image', 'id': 'image', 'name': 'chart.png', 'data': base64.b64encode(b'x' * 1024**2).decode()}
-            ids = [gateway.store.append_assistant(str(n), 'delivery', n, attachments=attachments)
+            large_body = 'd' * (4 * 1024**2)
+            ids = [gateway.store.append_assistant(str(n), large_body, n, attachments=attachments)
                    for n, attachments in enumerate(([attachment], [attachment, image]))]
             path = '/momo/v1/conversation'
             auth = {'Authorization': f'Bearer {gateway.api_key}'}
@@ -1624,14 +2327,23 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 initial = await get('/snapshot')
                 self.assertEqual(initial['cursor'], anchor)
                 self.assertEqual(gateway.store.events.cursor, anchor, 'Reading a snapshot must not publish historic runs')
-                self.assertEqual(initial['runs'][0]['run_id'], 'run-0', 'Legacy cold clients still see older active work')
-                self.assertEqual(initial['runs'][-1]['run_id'], 'run-6999')
+                self.assertNotIn('runs_before', initial, 'Initial snapshot must bound historic runs instead of paging all 7000')
+                initial_ids = {r['run_id'] for r in initial['runs']}
+                self.assertIn('run-0', initial_ids, 'Legacy cold clients still see older active work')
+                self.assertIn('run-6999', initial_ids)
+                self.assertLessEqual(len(initial['runs']), 40)
                 message_page = initial['messages']
                 self.assertTrue(message_page['has_more'])
                 self.assertEqual([r['id'] for r in message_page['data']], ids[-1:])
-                self.assertEqual(message_page['data'][0]['attachments'][0]['data'], archive)
-                continuation = initial['runs_before']
-                recovered = {r['run_id'] for r in initial['runs']}
+                self.assertEqual(message_page['data'][0]['content'], large_body)
+                self.assertNotIn('data', message_page['data'][0]['attachments'][0])
+                self.assertEqual(
+                    message_page['data'][0]['attachments'][0]['asset_sha256'],
+                    hashlib.sha256(archive_bytes).hexdigest(),
+                )
+                # Explicit ?runs_before= continuation still pages older history without advancing the anchor.
+                continuation = 7001
+                recovered = set(initial_ids)
                 # Mutations in between independent HTTP pages must replay after the first response's anchor.
                 appended = gateway.store.append_assistant('raced', 'written during pagination', 3)
                 states = dict(initial['message_states'])
@@ -1653,9 +2365,17 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 older = await get(f"/messages?before={message_page['next_cursor']}")
                 self.assertEqual([r['id'] for r in older['data']], ['user-' + old_operation, ids[0]])
                 self.assertEqual(older['data'][0]['delivery_state'], 'not_applied')
-                self.assertEqual(older['data'][1]['attachments'][0]['data'], archive)
+                self.assertEqual(older['data'][1]['content'], large_body)
+                self.assertNotIn('data', older['data'][1]['attachments'][0])
+                self.assertEqual(
+                    older['data'][1]['attachments'][0]['asset_sha256'],
+                    hashlib.sha256(archive_bytes).hexdigest(),
+                )
                 self.assertFalse(older['has_more'])
                 self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&runs_before=2'))
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&after_seq=1'))
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?after_seq=1&after_seq=2'))
+                self.assertIsNotNone(permitted_route('GET', path + '/snapshot?after_seq=0'))
                 # A legacy single message past the soft page limit is still readable
                 # losslessly when its actual UTF-8 representation fits the transport.
                 text = '归' * (2200 * 1024)
@@ -1665,6 +2385,67 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(message['content']), len(text))
                 self.assertEqual(message['content'], text)
                 self.assertTrue(legacy['messages']['has_more'])
+
+    async def test_snapshot_after_seq_returns_incremental_delta_and_falls_back_on_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            conn = momo_agent.initialize(data, 19830)
+            gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            session = gateway.store.identity['root']
+            with gateway.bridge.db:
+                gateway.bridge.db.executemany(
+                    '''INSERT INTO chat_runs(run_id,session_id,work_id,title,status,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?)''',
+                    [(f'run-{n}', session, f'work-{n}', f'Task {n}', 'started' if n == 0 else 'completed', n, n)
+                     for n in range(120)],
+                )
+            for i in range(60):
+                gateway.store.append_assistant(f'msg-{i}', f'body {i}', i + 1, run_id=f'run-{i}')
+            path = '/momo/v1/conversation'
+            auth = {'Authorization': f'Bearer {gateway.api_key}'}
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                conv = await (await client.get(path, headers=auth)).json()
+                self.assertTrue(conv['capabilities']['snapshot_delta'])
+
+                # 1. Already caught up (after_seq == 60): 0 messages, active + recent runs only.
+                resp = await client.get(path + '/snapshot?after_seq=60', headers=auth)
+                self.assertEqual(resp.status, 200)
+                up_to_date = await resp.json()
+                self.assertEqual(up_to_date['messages']['data'], [])
+                self.assertFalse(up_to_date['messages']['has_more'])
+                self.assertEqual(up_to_date['messages_after_seq'], 60)
+                self.assertNotIn('runs_before', up_to_date)
+                up_run_ids = {r['run_id'] for r in up_to_date['runs']}
+                self.assertIn('run-0', up_run_ids)
+                self.assertIn('run-119', up_run_ids)
+                self.assertLessEqual(len(up_to_date['runs']), 35)
+
+                # 2. Small delta (after_seq == 58): only seq 59 and 60 plus their referenced runs.
+                delta = await (await client.get(path + '/snapshot?after_seq=58', headers=auth)).json()
+                self.assertEqual([m['seq'] for m in delta['messages']['data']], [59, 60])
+                self.assertFalse(delta['messages']['has_more'])
+                self.assertEqual(delta['messages_after_seq'], 58)
+                delta_run_ids = {r['run_id'] for r in delta['runs']}
+                self.assertTrue({'run-0', 'run-58', 'run-59', 'run-119'} <= delta_run_ids)
+
+                # 3. Gap > 50 messages (after_seq == 5): falls back to 50-message tail without messages_after_seq.
+                gap = await (await client.get(path + '/snapshot?after_seq=5', headers=auth)).json()
+                self.assertEqual(len(gap['messages']['data']), 50)
+                self.assertEqual(gap['messages']['data'][0]['seq'], 11)
+                self.assertTrue(gap['messages']['has_more'])
+                self.assertNotIn('messages_after_seq', gap)
+
+                # 4. Cursor ahead of server (e.g. DB reset): falls back cleanly to tail.
+                ahead = await (await client.get(path + '/snapshot?after_seq=9999', headers=auth)).json()
+                self.assertEqual(len(ahead['messages']['data']), 50)
+                self.assertNotIn('messages_after_seq', ahead)
+
+                # 5. Invalid combinations rejected.
+                bad = await client.get(path + '/snapshot?runs_before=10&after_seq=5', headers=auth)
+                self.assertEqual(bad.status, 400)
+                bad_neg = await client.get(path + '/snapshot?after_seq=-1', headers=auth)
+                self.assertEqual(bad_neg.status, 400)
 
     async def test_long_recording_reference_preserves_exact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3284,10 +4065,20 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     ["startup-roadmap.html", "market-research.md"],
                 )
                 self.assertEqual(latest_assistant["attachments"][0]["media_type"], "text/html")
-                self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", latest_assistant["attachments"][0]["text"])
+                self.assertNotIn("text", latest_assistant["attachments"][0])
+                html_sha = latest_assistant["attachments"][0]["asset_sha256"]
+                async with client.get(f"/momo/v1/conversation/attachments/{html_sha}", headers=auth) as html_resp:
+                    self.assertEqual(html_resp.status, 200)
+                    self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", (await html_resp.read()).decode("utf-8"))
                 self.assertEqual(latest_assistant["attachments"][1]["media_type"], "text/markdown")
+                self.assertNotIn("text", latest_assistant["attachments"][1])
+                self.assertTrue(latest_assistant["attachments"][1].get("asset_sha256"))
 
-                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (3 * 1024 * 1024 + 1))
+                dream_png = b"\x89PNG\r\n\x1a\n" + (b"d" * (1_800_000 - 8))
+                poster_png = b"\x89PNG\r\n\x1a\n" + (b"p" * (5 * 1024 * 1024 - 8))
+                (deliverable_dir / "dream.png").write_bytes(dream_png)
+                (deliverable_dir / "poster.png").write_bytes(poster_png)
+                (deliverable_dir / "clip.mp4").write_bytes(b"x" * (50 * 1024 * 1024 + 1))
                 (deliverable_dir / "notes.pdf").write_bytes(b"%PDF-1.7")
                 async with client.post(
                     "/momo/internal/superagent/outbound",
@@ -3297,16 +4088,178 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                         "kind": "reply",
                         "channel": {"source": "momo", "id": seg_poll_1["events"][0]["thread_id"]},
                         "ticket_id": "tkt_startup123456",
-                        "text": "附件：[下载](notes.pdf)\n附件：[下载](clip.mp4)",
+                        "text": "附件：[下载](notes.pdf)\n附件：[下载](dream.png)\n附件：[下载](poster.png)\n附件：[下载](clip.mp4)",
                     },
                 ) as reply:
                     self.assertEqual(reply.status, 200)
                 messages = await (await client.get("/momo/v1/conversation/messages", headers=auth)).json()
                 delivery = messages['data'][-1]
-                self.assertIn('单文件超过 3 MiB', delivery['content'])
+                self.assertIn('单文件超过 50 MiB', delivery['content'])
                 self.assertIn('clip.mp4', delivery['content'])
                 self.assertNotIn('附件：[下载]', delivery['content'])
-                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf'])
+                self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf', 'dream.png', 'poster.png'])
+                dream_att = delivery['attachments'][1]
+                self.assertNotIn('data', dream_att)
+                dream_sha = dream_att['asset_sha256']
+                async with client.get(f"/momo/v1/conversation/attachments/{dream_sha}", headers=auth) as dream_resp:
+                    self.assertEqual(dream_resp.status, 200)
+                    self.assertEqual(await dream_resp.read(), dream_png)
+                poster_att = delivery['attachments'][2]
+                self.assertNotIn('data', poster_att)
+                poster_sha = poster_att['asset_sha256']
+                async with client.get(f"/momo/v1/conversation/attachments/{poster_sha}", headers=auth) as raw_resp:
+                    self.assertEqual(raw_resp.status, 200)
+                    self.assertEqual(raw_resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(await raw_resp.read(), poster_png)
+                async with client.get("/momo/v1/conversation/attachments/not-a-digest", headers=auth) as bad_resp:
+                    self.assertEqual(bad_resp.status, 400)
+                async with client.get(f"/momo/v1/conversation/attachments/{'0' * 64}", headers=auth) as miss_resp:
+                    self.assertEqual(miss_resp.status, 404)
+                from rtc_transport import permitted_route
+                self.assertIsNotNone(permitted_route("GET", f"/momo/v1/conversation/attachments/{poster_sha}"))
+                self.assertIsNotNone(permitted_route("POST", "/momo/v1/conversation/attachments"))
+                self.assertIsNone(permitted_route("POST", "/momo/v1/conversation/attachments?foo=1"))
+                self.assertIsNone(permitted_route("GET", "/momo/v1/conversation/attachments/../etc/passwd"))
+
+                # Independent binary upload endpoint: advertises capability, stores lossless original up to 50 MiB,
+                # enforces 100 MiB per-message total, and materializes original bytes on disk for the Agent.
+                conv_meta = await (await client.get("/momo/v1/conversation", headers=auth)).json()
+                self.assertTrue(conv_meta["capabilities"]["binary_attachment_upload"])
+                raw_screenshot = b"\x89PNG\r\n\x1a\n" + (b"S" * (6 * 1024 * 1024 - 8))
+                expected_sha = hashlib.sha256(raw_screenshot).hexdigest()
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**auth, "Content-Type": "image/png", "Idempotency-Key": "66666666-6666-6666-6666-666666666666", "X-MoMo-Filename": "retina.png"},
+                    data=raw_screenshot,
+                ) as up_resp:
+                    self.assertEqual(up_resp.status, 200)
+                    up_body = await up_resp.json()
+                    self.assertEqual(up_body["asset_sha256"], expected_sha)
+                    self.assertEqual(up_body["byte_count"], len(raw_screenshot))
+                    self.assertEqual(up_body["media_type"], "image/png")
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**auth, "Content-Type": "image/png"},
+                    data=b"",
+                ) as empty_resp:
+                    self.assertEqual(empty_resp.status, 400)
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**auth, "Content-Type": "image/png"},
+                    data=b"Z" * (50 * 1024 * 1024 + 1),
+                ) as huge_up_resp:
+                    self.assertEqual(huge_up_resp.status, 413)
+                async with client.get(f"/momo/v1/conversation/attachments/{expected_sha}", headers=auth) as dl_resp:
+                    self.assertEqual(dl_resp.status, 200)
+                    self.assertEqual(await dl_resp.read(), raw_screenshot)
+
+                import base64 as _b64
+                thumb_b64 = _b64.b64encode(b"\xff\xd8\xff\xe0thumb").decode("ascii")
+                msg_op = "77777777-7777-7777-7777-777777777777"
+                att_id = "88888888-8888-8888-8888-888888888888"
+                async with client.post(
+                    "/momo/v1/conversation/messages",
+                    headers={**auth, "Idempotency-Key": msg_op},
+                    json={
+                        "operation_id": msg_op,
+                        "content": "帮我看下这张高清截图",
+                        "intent": "new",
+                        "attachments": [
+                            {
+                                "id": att_id,
+                                "name": "retina.png",
+                                "kind": "image",
+                                "media_type": "image/png",
+                                "byte_count": len(raw_screenshot),
+                                "asset_sha256": expected_sha,
+                                "preview": thumb_b64,
+                            }
+                        ],
+                    },
+                ) as msg_resp:
+                    self.assertEqual(msg_resp.status, 200)
+                saved_original = gateway.data / "workspace/attachments" / f"{att_id[:8]}_retina.png"
+                self.assertTrue(saved_original.is_file())
+                self.assertEqual(saved_original.read_bytes(), raw_screenshot)
+
+                # Uploaded asset references enforce 100 MiB total per message (e.g. 3 x 40 MiB rejected).
+                forty_mib_sha = hashlib.sha256(b"forty").hexdigest()
+                forty_path = gateway.attachment_assets / forty_mib_sha
+                with forty_path.open("wb") as fh:
+                    fh.truncate(40 * 1024 * 1024)
+                try:
+                    two_ok = gateway._validate_attachments([
+                        {"id": "99999999-9999-9999-9999-999999999991", "name": "1.webp", "kind": "image",
+                         "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                        {"id": "99999999-9999-9999-9999-999999999992", "name": "2.heic", "kind": "image",
+                         "media_type": "image/heic", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                    ])
+                    self.assertEqual(len(two_ok), 2)
+                    with self.assertRaises(ValueError):
+                        gateway._validate_attachments([
+                            {"id": "99999999-9999-9999-9999-999999999993", "name": "1.webp", "kind": "image",
+                             "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                            {"id": "99999999-9999-9999-9999-999999999994", "name": "2.webp", "kind": "image",
+                             "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                            {"id": "99999999-9999-9999-9999-999999999995", "name": "3.webp", "kind": "image",
+                             "media_type": "image/webp", "byte_count": 40 * 1024 * 1024, "asset_sha256": forty_mib_sha},
+                        ])
+                finally:
+                    forty_path.unlink(missing_ok=True)
+
+                # Per-message attachment count limit allows up to 9 items and rejects 10.
+                tiny_sha = hashlib.sha256(b"tiny-png").hexdigest()
+                tiny_path = gateway.attachment_assets / tiny_sha
+                tiny_path.write_bytes(b"tiny-png")
+                try:
+                    nine_items = [
+                        {
+                            "id": f"88888888-8888-8888-8888-88888888880{idx}",
+                            "name": f"img-{idx}.png",
+                            "kind": "image",
+                            "media_type": "image/png",
+                            "byte_count": 8,
+                            "asset_sha256": tiny_sha,
+                        }
+                        for idx in range(1, 10)
+                    ]
+                    self.assertEqual(len(gateway._validate_attachments(nine_items)), 9)
+                    ten_items = nine_items + [
+                        {
+                            "id": "88888888-8888-8888-8888-888888888810",
+                            "name": "img-10.png",
+                            "kind": "image",
+                            "media_type": "image/png",
+                            "byte_count": 8,
+                            "asset_sha256": tiny_sha,
+                        }
+                    ]
+                    with self.assertRaises(ValueError):
+                        gateway._validate_attachments(ten_items)
+                finally:
+                    tiny_path.unlink(missing_ok=True)
+
+                # Legacy inline user-uploaded image validation still allows up to 4 MiB single and 5 MiB total.
+                ok_img = _b64.b64encode(b"i" * (2 * 1024 * 1024)).decode("ascii")
+                validated = gateway._validate_attachments([
+                    {"id": "11111111-1111-1111-1111-111111111111", "name": "photo.png", "kind": "image",
+                     "media_type": "image/png", "byte_count": 2 * 1024 * 1024, "data": ok_img}
+                ])
+                self.assertEqual(len(validated), 1)
+                too_large_img = _b64.b64encode(b"j" * (4 * 1024 * 1024 + 1)).decode("ascii")
+                with self.assertRaises(ValueError):
+                    gateway._validate_attachments([
+                        {"id": "22222222-2222-2222-2222-222222222222", "name": "huge.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 4 * 1024 * 1024 + 1, "data": too_large_img}
+                    ])
+                three_mib = _b64.b64encode(b"k" * (3 * 1024 * 1024)).decode("ascii")
+                with self.assertRaises(ValueError):
+                    gateway._validate_attachments([
+                        {"id": "33333333-3333-3333-3333-333333333333", "name": "a.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 3 * 1024 * 1024, "data": three_mib},
+                        {"id": "44444444-4444-4444-4444-444444444444", "name": "b.png", "kind": "image",
+                         "media_type": "image/png", "byte_count": 3 * 1024 * 1024, "data": three_mib},
+                    ])
 
                 (deliverable_dir / "notes.pdf").write_bytes(b'%PDF-1.7 replaced')
                 startup_detail = await (
@@ -5151,6 +6104,408 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             invalidate_quota.assert_called_once()
             self.assertIsNone(pn.read_provider_notice(data))
             self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
+
+
+class ResumableAttachmentUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resumable_chunked_upload_survives_interrupts_and_dedups(self) -> None:
+        import hashlib
+        import os
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            connection = runtime.initialize(data, 8794)
+            gateway = sg.SuperAgentGateway(
+                data,
+                connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=False,
+            )
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.close)
+
+            auth = {"Authorization": f"Bearer {gateway.api_key}"}
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                conv_meta = await (await client.get("/momo/v1/conversation", headers=auth)).json()
+                self.assertTrue(conv_meta["capabilities"].get("resumable_attachment_upload"))
+
+                payload = b"\x89PNG\r\n\x1a\n" + bytes(i % 251 for i in range(600 * 1024 - 8))
+                expected_sha = hashlib.sha256(payload).hexdigest()
+                total = len(payload)
+                chunk_size = 200 * 1024
+
+                base_headers = {
+                    **auth,
+                    "Content-Type": "image/png",
+                    "X-MoMo-Filename": "retina.png",
+                    "X-MoMo-Upload-SHA256": expected_sha,
+                    "X-MoMo-Upload-Total": str(total),
+                }
+
+                # 1. Chunk 0 -> 202 Accepted with received_bytes == 200 KiB.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=payload[:chunk_size],
+                ) as r0:
+                    self.assertEqual(r0.status, 202)
+                    b0 = await r0.json()
+                    self.assertEqual(b0["received_bytes"], chunk_size)
+                    self.assertEqual(b0["total_bytes"], total)
+                    self.assertFalse(b0["complete"])
+
+                # 2. Duplicate retry of chunk 0 -> 409 Conflict returning authoritative received_bytes.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=payload[:chunk_size],
+                ) as r_dup:
+                    self.assertEqual(r_dup.status, 409)
+                    b_dup = await r_dup.json()
+                    self.assertEqual(b_dup["received_bytes"], chunk_size)
+
+                # 3. Chunk 1 -> 202 Accepted with received_bytes == 400 KiB.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": str(chunk_size)},
+                    data=payload[chunk_size : 2 * chunk_size],
+                ) as r1:
+                    self.assertEqual(r1.status, 202)
+                    b1 = await r1.json()
+                    self.assertEqual(b1["received_bytes"], 2 * chunk_size)
+
+                # 4. 0-byte cold-restart probe -> 202 Accepted reporting exact server offset.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=b"",
+                ) as r_probe:
+                    self.assertEqual(r_probe.status, 202)
+                    b_probe = await r_probe.json()
+                    self.assertEqual(b_probe["received_bytes"], 2 * chunk_size)
+
+                # 5. Final chunk -> 200 OK, final asset matches bytes, partial file cleaned up.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": str(2 * chunk_size)},
+                    data=payload[2 * chunk_size :],
+                ) as r2:
+                    self.assertEqual(r2.status, 200)
+                    b2 = await r2.json()
+                    self.assertEqual(b2["asset_sha256"], expected_sha)
+                    self.assertEqual(b2["byte_count"], total)
+                    self.assertEqual(b2["media_type"], "image/png")
+
+                self.assertEqual((gateway.attachment_assets / expected_sha).read_bytes(), payload)
+                self.assertFalse((gateway.attachment_assets / ".partial" / f"{expected_sha}.part").exists())
+
+                # 6. Instant deduplication on 0-byte probe or chunk re-upload once finalized.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=b"",
+                ) as r_dedup:
+                    self.assertEqual(r_dedup.status, 200)
+                    b_dedup = await r_dedup.json()
+                    self.assertEqual(b_dedup["asset_sha256"], expected_sha)
+                    self.assertEqual(b_dedup["byte_count"], total)
+
+                # 7. Digest mismatch on final chunk -> 400 and .part deleted so retry starts clean.
+                bad_sha = "a" * 64
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={
+                        **auth,
+                        "Content-Type": "image/png",
+                        "X-MoMo-Upload-SHA256": bad_sha,
+                        "X-MoMo-Upload-Offset": "0",
+                        "X-MoMo-Upload-Total": "16",
+                    },
+                    data=b"0123456789abcdef",
+                ) as r_bad:
+                    self.assertEqual(r_bad.status, 400)
+                self.assertFalse((gateway.attachment_assets / ".partial" / f"{bad_sha}.part").exists())
+
+    async def test_access_server_proxies_resumable_upload_headers_and_mid_chunk_disconnect(self) -> None:
+        import asyncio
+        import hashlib
+        import os
+        from aiohttp import ClientSession, web
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import superagent_gateway as sg
+        sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Access"))
+        from access_server import AccessService, public_application
+
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        data = Path(tmp_dir.name) / "agent"
+        connection = runtime.initialize(data, 8795)
+        gateway = sg.SuperAgentGateway(
+            data,
+            connection,
+            python_executable=Path(sys.executable),
+            base_env=dict(os.environ),
+            manage_dsh=False,
+        )
+        self.addCleanup(gateway.store.db.close)
+        self.addCleanup(gateway.bridge.close)
+
+        gw_server = TestServer(gateway.create_app())
+        await gw_server.start_server()
+        self.addAsyncCleanup(gw_server.close)
+
+        connection["port"] = gw_server.port
+        connection["base_url"] = f"http://127.0.0.1:{gw_server.port}"
+        (data / "connection.json").write_text(json.dumps(connection), encoding="utf-8")
+
+        svc = AccessService(data)
+        svc.tunnel.enabled = True
+        svc.session = ClientSession()
+        self.addAsyncCleanup(svc.session.close)
+        self.addCleanup(svc.store.db.close)
+        self.addAsyncCleanup(svc.tunnel.stop)
+        token = "b" * 64
+        invite = svc.store.invite("https://example.test")
+        req = svc.store.request(invite["id"], "iPhone Test", token)
+        svc.store.decide(req["id"], True)
+        auth = {"Authorization": f"Bearer {token}"}
+
+        payload = b"\x89PNG\r\n\x1a\n" + bytes((i * 13) % 251 for i in range(420 * 1024 - 8))
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        total = len(payload)
+        base_headers = {
+            **auth,
+            "Content-Type": "image/png",
+            "X-MoMo-Filename": "screen.png",
+            "X-MoMo-Upload-SHA256": expected_sha,
+            "X-MoMo-Upload-Total": str(total),
+        }
+
+        async with TestClient(TestServer(public_application(svc))) as client:
+            # 1. Chunk 0 through AccessService streaming proxy (Transfer-Encoding: chunked to gateway).
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                data=payload[: 192 * 1024],
+            ) as r0:
+                self.assertEqual(r0.status, 202)
+                b0 = await r0.json()
+                self.assertEqual(b0["received_bytes"], 192 * 1024)
+
+            # 2. Simulated mid-chunk disconnect: write 64 KiB of chunk 1 directly into gateway stream,
+            #    wait until the gateway has deterministically flushed those 64 KiB into `.part`,
+            #    then abort — the exact 256 KiB prefix must be preserved!
+            part_file = gateway.attachment_assets / ".partial" / f"{expected_sha}.part"
+
+            async def _aborted_stream():
+                yield payload[192 * 1024 : 256 * 1024]
+                for _ in range(100):
+                    if part_file.is_file() and part_file.stat().st_size >= 256 * 1024:
+                        break
+                    await asyncio.sleep(0.02)
+                raise RuntimeError("simulated iOS 25s background expire")
+
+            with self.assertRaises(Exception):
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": str(192 * 1024)},
+                    data=_aborted_stream(),
+                ) as _:
+                    pass
+
+            # 3. 0-byte probe through AccessService streaming proxy reports exact persisted offset (256 KiB).
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                data=b"",
+            ) as r_probe:
+                self.assertEqual(r_probe.status, 202)
+                probe_body = await r_probe.json()
+                resume_offset = probe_body["received_bytes"]
+                self.assertEqual(resume_offset, 256 * 1024)
+
+            # 4. Upload remaining tail from probed offset -> 200 OK with exact lossless bytes on Mac!
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**base_headers, "X-MoMo-Upload-Offset": str(resume_offset)},
+                data=payload[resume_offset:],
+            ) as r_final:
+                self.assertEqual(r_final.status, 200)
+                final_body = await r_final.json()
+                self.assertEqual(final_body["asset_sha256"], expected_sha)
+                self.assertEqual(final_body["byte_count"], total)
+            self.assertEqual((gateway.attachment_assets / expected_sha).read_bytes(), payload)
+
+    async def test_resumable_upload_edge_cases_locks_cleanup_and_limits(self) -> None:
+        import asyncio
+        import hashlib
+        import os
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import superagent_gateway as sg
+
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        data = Path(tmp_dir.name) / "agent"
+        connection = runtime.initialize(data, 8796)
+        gateway = sg.SuperAgentGateway(
+            data,
+            connection,
+            python_executable=Path(sys.executable),
+            base_env=dict(os.environ),
+            manage_dsh=False,
+        )
+        gateway.ATTACHMENT_CHUNK_READ_IDLE_TIMEOUT_SECONDS = 0.08
+        self.addCleanup(gateway.store.db.close)
+        self.addCleanup(gateway.bridge.close)
+        auth = {"Authorization": f"Bearer {gateway.api_key}"}
+
+        async with TestClient(TestServer(gateway.create_app())) as client:
+            # 1. Malformed SHA / path traversal rejected with 400.
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={
+                    **auth,
+                    "Content-Type": "image/png",
+                    "X-MoMo-Upload-SHA256": "../etc/passwd",
+                    "X-MoMo-Upload-Offset": "0",
+                    "X-MoMo-Upload-Total": "16",
+                },
+                data=b"0" * 16,
+            ) as r_bad_sha:
+                self.assertEqual(r_bad_sha.status, 400)
+
+            # 2. Declared total > 50 MiB rejected with 413.
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={
+                    **auth,
+                    "Content-Type": "image/png",
+                    "X-MoMo-Upload-SHA256": "a" * 64,
+                    "X-MoMo-Upload-Offset": "0",
+                    "X-MoMo-Upload-Total": str(sg.MAX_ATTACHMENT_ASSET_BYTES + 1),
+                },
+                data=b"0" * 16,
+            ) as r_too_big:
+                self.assertEqual(r_too_big.status, 413)
+
+            # 3. Active lock protects an in-flight `.part` from TTL cleanup (P0-3).
+            partial_dir = gateway.attachment_assets / ".partial"
+            partial_dir.mkdir(parents=True, exist_ok=True)
+            locked_sha = "c" * 64
+            stale_sha = "d" * 64
+            locked_part = partial_dir / f"{locked_sha}.part"
+            stale_part = partial_dir / f"{stale_sha}.part"
+            locked_part.write_bytes(b"active")
+            stale_part.write_bytes(b"stale")
+            old_ts = 1000.0
+            os.utime(locked_part, (old_ts, old_ts))
+            os.utime(stale_part, (old_ts, old_ts))
+            gateway._attachment_upload_locks[locked_sha] = [asyncio.Lock(), 1]
+            gateway._last_partial_cleanup_at = 0.0
+            gateway._cleanup_partial_attachments(partial_dir, keep_name=None)
+            gateway._attachment_upload_locks.pop(locked_sha, None)
+            self.assertTrue(locked_part.exists(), "Active locked .part must never be unlinked by cleanup")
+            self.assertFalse(stale_part.exists(), "Unlocked expired .part must be evicted by cleanup")
+
+            # 4. Already-complete `.part` (e.g., lost 200 receipt) promotes atomically on 0-byte probe.
+            full_bytes = b"complete-part-payload-" + (b"x" * 1024)
+            full_sha = hashlib.sha256(full_bytes).hexdigest()
+            (partial_dir / f"{full_sha}.part").write_bytes(full_bytes)
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={
+                    **auth,
+                    "Content-Type": "application/octet-stream",
+                    "X-MoMo-Upload-SHA256": full_sha,
+                    "X-MoMo-Upload-Offset": "0",
+                    "X-MoMo-Upload-Total": str(len(full_bytes)),
+                },
+                data=b"",
+            ) as r_promote:
+                self.assertEqual(r_promote.status, 200)
+                body = await r_promote.json()
+                self.assertEqual(body["asset_sha256"], full_sha)
+            self.assertEqual((gateway.attachment_assets / full_sha).read_bytes(), full_bytes)
+            self.assertFalse((partial_dir / f"{full_sha}.part").exists())
+
+            # 5. Chunk overflow rolls back `.part` to existing_size (without leaving oversized garbage).
+            ov_bytes = b"0123456789abcdef" * 4
+            ov_sha = hashlib.sha256(ov_bytes).hexdigest()
+            ov_headers = {
+                **auth,
+                "Content-Type": "application/octet-stream",
+                "X-MoMo-Upload-SHA256": ov_sha,
+                "X-MoMo-Upload-Total": str(len(ov_bytes)),
+            }
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**ov_headers, "X-MoMo-Upload-Offset": "0"},
+                data=ov_bytes[:32],
+            ) as r_ok:
+                self.assertEqual(r_ok.status, 202)
+            async def _overflow_stream():
+                yield ov_bytes[32:48]
+                yield b"OVERFLOW" * 8
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**ov_headers, "X-MoMo-Upload-Offset": "32"},
+                data=_overflow_stream(),
+            ) as r_ov:
+                self.assertEqual(r_ov.status, 400)
+            self.assertEqual((partial_dir / f"{ov_sha}.part").stat().st_size, 32)
+
+            # 6. Idle stalled stream times out promptly (408), preserves prefix, and releases per-SHA lock (P1-1).
+            stall_bytes = b"S" * 4096
+            stall_sha = hashlib.sha256(stall_bytes).hexdigest()
+            stall_headers = {
+                **auth,
+                "Content-Type": "application/octet-stream",
+                "X-MoMo-Upload-SHA256": stall_sha,
+                "X-MoMo-Upload-Total": str(len(stall_bytes)),
+            }
+            async def _stalled_stream():
+                yield stall_bytes[:1024]
+                await asyncio.sleep(0.5)
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**stall_headers, "X-MoMo-Upload-Offset": "0"},
+                data=_stalled_stream(),
+            ) as r_stall:
+                self.assertEqual(r_stall.status, 408)
+                stall_body = await r_stall.json()
+                self.assertEqual(stall_body["received_bytes"], 1024)
+            # Lock must be released and 0-byte probe succeeds immediately with 1024 bytes.
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**stall_headers, "X-MoMo-Upload-Offset": "0"},
+                data=b"",
+            ) as r_after_stall:
+                self.assertEqual(r_after_stall.status, 202)
+                self.assertEqual((await r_after_stall.json())["received_bytes"], 1024)
+
+            # 7. Concurrent uploads of the same SHA serialize cleanly without corruption.
+            conc_bytes = b"CONCURRENT" * 500
+            conc_sha = hashlib.sha256(conc_bytes).hexdigest()
+            conc_headers = {
+                **auth,
+                "Content-Type": "application/octet-stream",
+                "X-MoMo-Upload-SHA256": conc_sha,
+                "X-MoMo-Upload-Offset": "0",
+                "X-MoMo-Upload-Total": str(len(conc_bytes)),
+            }
+            async def _send_full():
+                async with client.post("/momo/v1/conversation/attachments", headers=conc_headers, data=conc_bytes) as resp:
+                    return resp.status, await resp.json()
+            (s1, b1), (s2, b2) = await asyncio.gather(_send_full(), _send_full())
+            self.assertEqual((s1, s2), (200, 200))
+            self.assertEqual(b1["asset_sha256"], conc_sha)
+            self.assertEqual(b2["asset_sha256"], conc_sha)
+            self.assertEqual((gateway.attachment_assets / conc_sha).read_bytes(), conc_bytes)
 
 
 if __name__ == "__main__":

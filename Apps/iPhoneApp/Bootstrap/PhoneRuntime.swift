@@ -20,6 +20,7 @@ final class PhoneRuntime {
     let playback: AudioPlaybackController
     let speechSettings: PhoneSpeechSettings
     let library: LibraryModel
+    let dayContext: TimelineDayContextStore
     let earphone: EarphoneCaptureRuntime?
     let updater: PhoneUpdater
     private(set) var failure: String?
@@ -54,6 +55,7 @@ final class PhoneRuntime {
     @ObservationIgnored private var libraryPresentationDeferred = false
     @ObservationIgnored private var isChatTabActive = false
     @ObservationIgnored private var pendingSummariesRefresh = false
+    @ObservationIgnored private var pendingRemoteSummaryLookup = false
     @ObservationIgnored private var deferredLibraryTask: Task<Void, Never>?
     @ObservationIgnored private var deferredLibraryCompletionTask: Task<Void, Never>?
     @ObservationIgnored private var deferredUpdateCheckTask: Task<Void, Never>?
@@ -86,8 +88,22 @@ final class PhoneRuntime {
             cachedSummaries: { [weak remoteAgent] revisions in
                 remoteAgent?.cachedRecordingSummaries(revisions) ?? [:]
             },
+            cachedSummariesByFingerprint: { [weak remoteAgent] fingerprints in
+                remoteAgent?.cachedRecordingSummariesByFingerprint(fingerprints) ?? [:]
+            },
             summarize: { [weak remoteAgent] windows in
                 try await remoteAgent?.summarizeRecordings(windows) ?? [:]
+            }
+        )
+        dayContext = TimelineDayContextStore(
+            rootURL: archive.rootURL,
+            deviceID: deviceID,
+            healthProvider: { [weak remoteAgent] in remoteAgent?.health },
+            sourcesProvider: { [weak remoteAgent] in remoteAgent?.sources },
+            illustrationsProvider: { [weak remoteAgent] in remoteAgent?.lifeIllustrations },
+            clientProvider: { [weak remoteAgent] in
+                guard let remoteAgent, remoteAgent.store?.canContactServer != false else { return nil }
+                return remoteAgent.backendDataClient
             }
         )
         var refreshCallback: (@MainActor () async -> Void)?
@@ -109,10 +125,16 @@ final class PhoneRuntime {
             },
             onAuthenticationRequired: { [weak remoteAgent] error in
                 remoteAgent?.store?.recordConnectionFailure(error)
+            },
+            shouldYieldForPriorityTransfer: { [weak remoteAgent] in
+                remoteAgent?.store?.hasActiveOutboxUpload == true
             }
         )
         refreshCallback = { [weak self] in
             guard let self else { return }
+            Task { [weak remoteAgent = self.remoteAgent] in
+                await remoteAgent?.context?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 15)
+            }
             if !self.libraryPresentationDeferred {
                 await self.refresh(reconcileFiles: false)
             }
@@ -120,14 +142,25 @@ final class PhoneRuntime {
         remoteAgent.hasPendingAudioUpload = { [weak uploader] in
             uploader?.hasPendingWork == true
         }
-        remoteAgent.onAudioRelayCycle = { [weak uploader] in
-            try await uploader?.deliverInBackgroundPass()
+        remoteAgent.shouldDeferBulkBackgroundSync = { [weak uploader] in
+            uploader?.shouldDeferBulkBackgroundSync == true
+        }
+        remoteAgent.onAudioRelayCycle = { [weak uploader] deadline in
+            try await uploader?.deliverInBackgroundPass(deadline: deadline)
         }
         remoteAgent.onAudioRelayCancel = { [weak uploader] in
             uploader?.cancelActiveNetworkWork()
         }
-        remoteAgent.onConnectionConfirmed = { [weak uploader] in
+        remoteAgent.onConnectionConfirmed = { [weak uploader, weak dayContext] in
             uploader?.handleNetworkPathRecovered()
+            dayContext?.flushPendingSyncToMac()
+        }
+        remoteAgent.onOutboxUploadActivityChanged = { [weak self] uploadActive in
+            guard let self, !uploadActive, self.isForeground, self.uploader.hasPendingWork else { return }
+            self.uploader.requestUpload()
+        }
+        remoteAgent.onHealthDisabled = { [weak dayContext] in
+            dayContext?.handleHealthDisabled()
         }
         remoteAgent.onRemoteTranscriptsInvalidated = { [weak uploader] in
             Task { await uploader?.syncRemoteTranscriptsFromMac() }
@@ -148,8 +181,14 @@ final class PhoneRuntime {
         library.timeline.summaryWaitingMessage = { [weak remoteAgent] revision in
             remoteAgent?.context?.recordingSummaries?.waitingMessage(for: revision)
         }
+        library.timeline.isSummaryPending = { [weak remoteAgent] revision in
+            remoteAgent?.context?.recordingSummaries?.isPending(for: revision) ?? false
+        }
         library.timeline.loadCompletedSummaries = { [weak remoteAgent] windows in
             try await remoteAgent?.context?.recordingSummaries?.loadCompletedSummaries(for: windows)
+        }
+        library.timeline.prefetchCompletedSummaries = { [weak remoteAgent] windows in
+            try await remoteAgent?.context?.recordingSummaries?.loadCompletedSummaries(for: windows, prefetch: true)
         }
         remoteAgent.onSummariesChanged = { [weak self] in
             guard let self else { return }
@@ -158,6 +197,14 @@ final class PhoneRuntime {
                 return
             }
             self.library.timeline.refreshCachedSummaries()
+        }
+        remoteAgent.onRemoteSummariesInvalidated = { [weak self] in
+            guard let self else { return }
+            if self.isChatTabActive {
+                self.pendingRemoteSummaryLookup = true
+                return
+            }
+            self.library.timeline.refreshSummariesFromRemote()
         }
 
         receiver.onChanged = { [weak self] in await self?.archiveChanged() }
@@ -188,6 +235,13 @@ final class PhoneRuntime {
                case .watch(let status) = observation.snapshot.payload, status.audioBatchVersion == 1 {
                 self.pendingForegroundBatchFlush = false
                 self.transport?.requestPeerStatus(viewing: true)
+            }
+        }
+        remoteAgent.watchPeerStateLabel = { [weak receiver] in
+            switch receiver?.peerState ?? .notPaired {
+            case .available: "available"
+            case .notPaired: "not_paired"
+            case .companionNotInstalled: "companion_not_installed"
             }
         }
         library.timeline.preparePlayback = { [weak self] windows in
@@ -371,6 +425,7 @@ final class PhoneRuntime {
         scheduleDeferredUpdateCheck()
         // iOS only lets capture start in the foreground.
         await earphone?.foreground()
+        receiver.ensureLocalSyncListening()
         transport?.allowControlReplay()
         requestWatchStatus(viewing: false)
         if isChatTabActive, libraryPresentationDeferred {
@@ -541,9 +596,14 @@ final class PhoneRuntime {
     }
 
     private func flushPendingSummariesIfNeeded() {
-        guard pendingSummariesRefresh else { return }
-        pendingSummariesRefresh = false
-        library.timeline.refreshCachedSummaries()
+        if pendingSummariesRefresh {
+            pendingSummariesRefresh = false
+            library.timeline.refreshCachedSummaries()
+        }
+        if pendingRemoteSummaryLookup {
+            pendingRemoteSummaryLookup = false
+            library.timeline.refreshSummariesFromRemote()
+        }
     }
 
     func refreshLibraryOnAppear() async {
@@ -576,7 +636,9 @@ final class PhoneRuntime {
             remoteAgent.sourcesChanged()
             if awaitRemoteSync {
                 lifeIllustrations.requestRefresh()
+                async let summarySync: Void = remoteAgent.context?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 0) ?? ()
                 await uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
+                await summarySync
                 uploader.requestUpload()
             } else {
                 if remoteAgent.connectionManager.permitsForegroundTransfers {
@@ -584,6 +646,7 @@ final class PhoneRuntime {
                     Task { @MainActor [weak self] in
                         guard let self, self.remoteAgent.connectionManager.permitsForegroundTransfers else { return }
                         await self.uploader.syncRemoteTranscriptsFromMac(maxWait: .seconds(8))
+                        await self.remoteAgent.context?.recordingSummaries?.syncCompletedSummaries(minimumInterval: 15)
                         self.uploader.requestUpload()
                     }
                 }

@@ -750,13 +750,13 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
             local_time="15:20",
         )
         self.assertIn("2026-12-02 15:20", prompt)
-        self.assertIn("今日脉络与最新进展", prompt)
+        self.assertIn("## 留意", prompt)
 
         # Silent regeneration updates BRIEFING.md + briefing_editions WITHOUT appending duplicate chat bubbles
         before_msgs = self.gateway.store.db.execute(
             "SELECT COUNT(*) FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'"
         ).fetchone()[0]
-        self.gateway._call_configured_llm_oneshot = lambda _p: "# 晨间简报 · 2026-12-02\n\n## 状态与节律\n下午专注度不错。\n\n## 今日脉络与最新进展\n- **客户对齐会**：已确认周五发版。\n"
+        self.gateway._call_configured_llm_oneshot = lambda _p, **_kw: "# 晨间简报 · 2026-12-02\n\n## 留意\n- **客户对齐会刚确认周五发版**\n  相关待办里还挂着下周排期。\n"
         self.gateway._schedule_interest_reading = lambda *a, **k: None
         self.gateway._schedule_today_todos = lambda *a, **k: None
         regen_resp = await self.client.post("/momo/v1/briefing/regenerate", headers=headers, json={"silent": True})
@@ -769,6 +769,21 @@ class InterestReadingGatewayHTTPTests(AioHTTPTestCase):
             "SELECT COUNT(*) FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%'"
         ).fetchone()[0]
         self.assertEqual(before_msgs, after_msgs)
+
+        # Default background dynamic refresh interval is 90m (5400s), while GET /momo/v1/briefing/edition
+        # schedules a non-blocking background probe (>30m stale) without touching SQLite on the GET hot path.
+        import inspect
+        sig = inspect.signature(self.gateway._maybe_dynamic_refresh_today)
+        self.assertEqual(sig.parameters["min_interval_seconds"].default, 5400.0)
+        lazy_calls: list[float] = []
+        orig_lazy = self.gateway._schedule_lazy_today_refresh
+        self.gateway._schedule_lazy_today_refresh = lambda *, min_interval_seconds=1800.0: (lazy_calls.append(min_interval_seconds), None)[1]
+        try:
+            resp_today = await self.client.get("/momo/v1/briefing/edition", headers=headers)
+            self.assertEqual(resp_today.status, 200)
+        finally:
+            self.gateway._schedule_lazy_today_refresh = orig_lazy
+        self.assertEqual(lazy_calls, [1800.0])
 
     async def test_todo_tiered_rollover_cross_day_mutations_and_renew_route(self) -> None:
         headers = {"Authorization": f"Bearer {self.gateway.api_key}"}
@@ -2598,6 +2613,122 @@ class InterestReadingSubscribedCoverFallbackTests(unittest.TestCase):
         self.assertFalse(res.get("success"))
         self.assertIn("upstream 503", str(res.get("error") or ""))
         self.assertTrue(any("exhausted all providers" in line for line in captured.output))
+
+    def test_generate_today_todos_skips_llm_when_evidence_fingerprint_unchanged(self) -> None:
+        from conversation_store import ProductStore
+        import momo_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "Agent"
+            conn = momo_agent.initialize(base, 19899)
+            day = "2026-12-19"
+            journal = base / "memories/journal/2026-12-19.md"
+            journal.parent.mkdir(parents=True, exist_ok=True)
+            journal.write_text("# 2026-12-19\n上午对齐了测试计划，明天交稿。\n", encoding="utf-8")
+            conv = ProductStore(base / "runtime/conversation.sqlite", conn)
+            db = conv.db
+            calls: list[str] = []
+
+            def fake_llm(prompt: str) -> str:
+                calls.append(prompt)
+                return json.dumps({
+                    "work": [{"title": "提交测试计划稿件", "detail": "明天交稿", "due": "明天", "source": "今日日志"}],
+                    "life": [],
+                    "completion_hints": [],
+                }, ensure_ascii=False)
+
+            t0 = 1_797_650_000.0
+            first = ir.generate_today_todos(base, day=day, chat_db=db, now=t0, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(first), 1)
+
+            # Same evidence + force=False skips LLM call completely.
+            second = ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 600, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual([it["title"] for it in second], ["提交测试计划稿件"])
+
+            # Explicit force=True re-runs LLM even with identical evidence.
+            ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 900, llm_fn=fake_llm, force=True)
+            self.assertEqual(len(calls), 2)
+
+            # Updated evidence + force=False re-runs LLM.
+            journal.write_text("# 2026-12-19\n上午对齐了测试计划，下午新增预约牙医。\n", encoding="utf-8")
+            ir.generate_today_todos(base, day=day, chat_db=db, now=t0 + 1200, llm_fn=fake_llm, force=False)
+            self.assertEqual(len(calls), 3)
+
+            # Volatile wall-clock / countdown / pending_hours / telemetry fields must NOT bust evidence_sha256.
+            pack_a = {
+                "situation_and_schedule": {
+                    "clock": {"timestamp": 1797650000, "time": "10:00"},
+                    "concise_summary": "10:00 距离开会还有 45 分钟",
+                    "upcoming_events": [{"title": "需求评审", "starts_in_minutes": 45}],
+                    "due_reminders": [{"title": "寄合同", "due_in_hours": 3.5}],
+                    "device_status": {"mac_battery": 90},
+                    "age_seconds": 12,
+                },
+                "recent_connector_updates": [{"title": "客户私聊", "awaiting_reply": True, "pending_hours": 1.2}],
+            }
+            pack_b = {
+                "situation_and_schedule": {
+                    "clock": {"timestamp": 1797653600, "time": "11:00"},
+                    "concise_summary": "11:00 距离开会还有 15 分钟",
+                    "upcoming_events": [{"title": "需求评审", "starts_in_minutes": 15}],
+                    "due_reminders": [{"title": "寄合同", "due_in_hours": 2.5}],
+                    "device_status": {"mac_battery": 82},
+                    "age_seconds": 72,
+                },
+                "recent_connector_updates": [{"title": "客户私聊", "awaiting_reply": True, "pending_hours": 2.2}],
+            }
+            sha_a = ir._compute_today_todos_evidence_sha256(
+                day, pack_a, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            sha_b = ir._compute_today_todos_evidence_sha256(
+                day, pack_b, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            self.assertEqual(sha_a, sha_b)
+            pack_c = {**pack_b, "recent_connector_updates": [{"title": "新飞书需求", "awaiting_reply": True, "pending_hours": 0.1}]}
+            sha_c = ir._compute_today_todos_evidence_sha256(
+                day, pack_c, dismissed_or_done=[], active_carried_todos=[], prior_auto_candidates=[], feedback_block=""
+            )
+            self.assertNotEqual(sha_a, sha_c)
+            db.close()
+
+    def test_generate_today_todos_preserves_existing_items_on_empty_or_truncated_output(self) -> None:
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(tmp)
+            day = "2026-12-22"
+            store = ir.InterestReadingStore(base)
+            store.save_auto_todos(
+                day,
+                [{"category": "work", "title": "提交周报", "detail": "周五前", "source": "今日日志"}],
+                now=100.0,
+                evidence_sha256="prev-sha",
+            )
+            bundle = {"pack": {"recent_journals": [{"path": "journal/2026-12-22.md", "excerpt": "今天要提交周报并联系客户"}]}}
+
+            with patch("morning_briefing.build_holistic_briefing_pack", return_value=bundle):
+                # Empty output (e.g. thinking exhausted max_tokens) must preserve existing todos and evidence hash.
+                after_empty = ir.generate_today_todos(base, day=day, chat_db=db, now=200.0, llm_fn=lambda _p: "")
+                self.assertEqual([it["title"] for it in after_empty], ["提交周报"])
+                self.assertEqual(store.get_todos_evidence_sha256(day), "prev-sha")
+
+                # Truncated malformed JSON must likewise preserve existing todos.
+                after_trunc = ir.generate_today_todos(
+                    base, day=day, chat_db=db, now=210.0, llm_fn=lambda _p: '{"work": [{"title": "截断'
+                )
+                self.assertEqual([it["title"] for it in after_trunc], ["提交周报"])
+                self.assertEqual(store.get_todos_evidence_sha256(day), "prev-sha")
+
+                # Explicit valid empty JSON lists still clear auto todos as requested.
+                after_clear = ir.generate_today_todos(
+                    base, day=day, chat_db=db, now=220.0, llm_fn=lambda _p: '{"work": [], "life": []}'
+                )
+                self.assertEqual(after_clear, [])
+                self.assertNotEqual(store.get_todos_evidence_sha256(day), "prev-sha")
 
 
 if __name__ == "__main__":

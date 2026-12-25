@@ -1,5 +1,7 @@
+import ImageIO
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 import CoreMotion
 import Security
@@ -132,7 +134,8 @@ final class ChatVoiceInputTests: XCTestCase {
         XCTAssertNil(view.textLayoutManager, "ComposerUITextView must use synchronous TextKit 1 (NSLayoutManager) for CJK IME stability")
         XCTAssertTrue(view.textContainer.layoutManager === view.layoutManager)
 
-        let marked = String(repeating: "nihao", count: 30)
+        // Single trailing action slot widens the text area; use 45× to reliably exceed the 5-line cap.
+        let marked = String(repeating: "nihao", count: 45)
         view.setMarkedText(marked, selectedRange: NSRange(location: marked.utf16.count, length: 0))
         container.layoutIfNeeded()
         XCTAssertTrue(commits.isEmpty, "Uncommitted Chinese Pinyin must never be written to backing draft store")
@@ -1237,7 +1240,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(400))
 
             if !msgs.isEmpty {
-                XCTAssertNotNil(findSubview(ofType: WKWebView.self, in: host.view), "\(label): expected ChatRendererView WKWebView")
+                XCTAssertNotNil(findSubview(ofType: NativeChatCollectionView.self, in: host.view), "\(label): expected NativeChatCollectionView")
             }
 
             let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view), "\(label): missing ComposerUITextView")
@@ -1732,15 +1735,16 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(350))
 
         let composer = try XCTUnwrap(findSubview(ofType: ComposerUITextView.self, in: host.view))
-        let chatWeb = try XCTUnwrap(
-            collectSubviews(ofType: WKWebView.self, in: host.view).first(where: \.isUserInteractionEnabled),
-            "Expected interactive ChatWKWebView"
+        let chatList = try XCTUnwrap(
+            collectSubviews(ofType: NativeChatCollectionView.self, in: host.view).first(where: \.isUserInteractionEnabled),
+            "Expected interactive NativeChatCollectionView"
         )
-        // 1. WKWebView.scrollView must not use .interactive dismiss alongside custom downward pan dismissal.
-        XCTAssertEqual(chatWeb.scrollView.keyboardDismissMode, .none)
+        // 1. NativeChatCollectionView must not use .interactive dismiss alongside custom downward pan dismissal.
+        XCTAssertEqual(chatList.keyboardDismissMode, .none)
 
-        let pan = try XCTUnwrap(chatWeb.gestureRecognizers?.compactMap { $0 as? UIPanGestureRecognizer }.first)
-        let coordinator = try XCTUnwrap(pan.delegate as? ChatWebCoordinator)
+        let coordinator = try XCTUnwrap(
+            chatList.gestureRecognizers?.compactMap { ($0 as? UIPanGestureRecognizer)?.delegate as? NativeChatCoordinator }.first
+        )
 
         // 2. Single-shot downward drag dismissal: ignores small jitter, fires once on .changed, never fires on .ended.
         let syntheticPan = SyntheticPanGestureRecognizer()
@@ -2714,7 +2718,7 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
         XCTAssertEqual(reportedInsets.last ?? -1, 0, accuracy: 0.5)
         dockVC.composerBar.textView.resignFirstResponder()
 
-        // Verify zero-copy file URL image importer produces both 1536px JPEG and 160px preview.
+        // Verify lossless file URL image importer preserves original bytes and generates a 320px thumbnail preview.
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 640, height: 480))
         let imgData = renderer.jpegData(withCompressionQuality: 0.85) { ctx in
             UIColor.systemTeal.setFill()
@@ -2726,9 +2730,24 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
 
         let imported = try ClientAttachmentImporter.image(at: tempFile, name: "sample.jpg")
         XCTAssertEqual(imported.kind, .image)
-        XCTAssertNotNil(imported.data)
+        XCTAssertEqual(imported.mediaType, "image/jpeg")
+        XCTAssertEqual(imported.data, imgData)
         XCTAssertNotNil(imported.preview)
-        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, imported.data?.count ?? 0)
+        XCTAssertLessThanOrEqual(imported.preview?.count ?? .max, 64_000)
+
+        // Verify exotic image fallback transcoding updates the file extension to match the transcoded mediaType.
+        if let cgImage = UIImage(data: imgData)?.cgImage {
+            let tiffData = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(tiffData, UTType.tiff.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImage, nil)
+                XCTAssertTrue(CGImageDestinationFinalize(dest))
+                let transcoded = try ClientAttachmentImporter.image(tiffData as Data, name: "scan.tiff")
+                XCTAssertEqual(transcoded.kind, .image)
+                XCTAssertTrue(["image/jpeg", "image/png"].contains(transcoded.mediaType))
+                let expectedExt = transcoded.mediaType == "image/png" ? "png" : "jpg"
+                XCTAssertEqual(transcoded.name, "scan.\(expectedExt)")
+            }
+        }
     }
 
     func testPhoneSourcesSyncCoalescesPerKindChangesAndSkipsUnchangedDigestUploads() async throws {
@@ -2889,6 +2908,261 @@ final class ChatComposerAndTodayTabTests: XCTestCase {
             XCTAssertEqual(tv.inlinePredictionType, .no)
         }
         XCTAssertEqual(tv.fittedBoxHeight(forWidth: 260), tv.minBoxHeight)
+    }
+
+    func testLiquidGlassComposerMicSendMorphAndJumpButtonChrome() async throws {
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        var jumpTaps = 0
+        bridge.onJumpToBottom = { jumpTaps += 1 }
+
+        let dockVC = ChatKeyboardDockedViewController(
+            store: nil,
+            composerController: controller,
+            bridge: bridge,
+            content: Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        window.rootViewController = dockVC
+        window.makeKeyAndVisible()
+        dockVC.view.layoutIfNeeded()
+
+        let bar = dockVC.composerBar
+        let jumpButton = dockVC.jumpToBottomButton
+        let micButton = try XCTUnwrap(Self.findAllSubviews(ofType: UIButton.self, in: bar).first { $0.accessibilityIdentifier == "assistant.voice.start" })
+        let sendButton = try XCTUnwrap(Self.findAllSubviews(ofType: UIButton.self, in: bar).first { $0.accessibilityIdentifier == "remote.send" })
+
+        // 1. iOS 26+ Liquid Glass surfaces for both composer pill and jump-to-bottom button,
+        //    hosted inside a shared UIGlassContainerEffect.
+        if #available(iOS 26.0, *) {
+            let pillGlass = try XCTUnwrap(bar.pillGlassView.effect as? UIGlassEffect)
+            XCTAssertTrue(pillGlass.isInteractive, "Composer pill must use interactive Liquid Glass")
+            XCTAssertNotNil(jumpButton.configuration, "Jump-to-bottom button must use native UIButton.Configuration.glass()")
+            let container = try XCTUnwrap(bar.superview?.superview as? UIVisualEffectView)
+            XCTAssertTrue(container.effect is UIGlassContainerEffect, "Composer and jump button must share a UIGlassContainerEffect")
+            XCTAssertTrue(jumpButton.isDescendant(of: container))
+        }
+
+        // 2. Empty composer shows microphone and hides send; typing swaps in-place without changing textView width.
+        XCTAssertFalse(micButton.isHidden, "Empty composer must show microphone button")
+        XCTAssertTrue(sendButton.isHidden, "Empty composer must hide send button")
+        let emptyTextWidth = bar.textView.bounds.width
+
+        bar.textView.text = "你好 MoMo"
+        bar.textViewDidChange(bar.textView)
+        bar.layoutIfNeeded()
+        XCTAssertTrue(micButton.isHidden, "Typing text must hide microphone button")
+        XCTAssertFalse(sendButton.isHidden, "Typing text must reveal send button")
+        XCTAssertTrue(sendButton.isEnabled)
+        XCTAssertEqual(bar.textView.bounds.width, emptyTextWidth, accuracy: 0.5, "Swapping mic <-> send in one trailing slot must never reflow textView width")
+
+        bar.textView.text = ""
+        bar.textViewDidChange(bar.textView)
+        bar.layoutIfNeeded()
+        XCTAssertFalse(micButton.isHidden, "Clearing draft must restore microphone button")
+        XCTAssertTrue(sendButton.isHidden, "Clearing draft must hide send button again")
+
+        // 3. Native Liquid Glass jump-to-bottom button tracks state, morphs into capsule for new messages,
+        //    sits above composerBar, passes empty-space touches through, and dispatches jumpToBottom.
+        XCTAssertTrue(jumpButton.isHidden)
+
+        bridge.updateJumpState(.init(visible: true, hasNew: false, label: "", accessibilityLabel: "回到最新消息"))
+        dockVC.view.layoutIfNeeded()
+        XCTAssertFalse(jumpButton.isHidden)
+        XCTAssertEqual(jumpButton.bounds.width, 38, accuracy: 1.0)
+        XCTAssertEqual(jumpButton.bounds.height, 38, accuracy: 1.0)
+        XCTAssertLessThan(jumpButton.frame.maxY, bar.frame.minY)
+        XCTAssertEqual(bar.frame.minY - jumpButton.frame.maxY, 12, accuracy: 1.0)
+
+        // Empty transcript area above the jump button must never be swallowed by the glass container.
+        let transcriptPoint = CGPoint(x: dockVC.view.bounds.midX, y: dockVC.view.bounds.minY + 120)
+        let hitView = dockVC.view.hitTest(transcriptPoint, with: nil)
+        XCTAssertFalse(hitView?.isDescendant(of: bar) == true)
+        XCTAssertFalse(hitView?.isDescendant(of: jumpButton) == true)
+
+        // New-message state widens into a pill capsule.
+        bridge.updateJumpState(.init(visible: true, hasNew: true, label: "新消息", accessibilityLabel: "新消息"))
+        dockVC.view.layoutIfNeeded()
+        XCTAssertGreaterThan(jumpButton.bounds.width, 60, "New-message jump button must expand into a capsule")
+        XCTAssertEqual(jumpButton.bounds.height, 36, accuracy: 1.0)
+
+        // Tapping jump button triggers bridge callback.
+        jumpButton.sendActions(for: .touchUpInside)
+        XCTAssertEqual(jumpTaps, 1)
+
+        bridge.updateJumpState(.hidden)
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertTrue(jumpButton.isHidden)
+    }
+
+    func testLiquidGlassComposerMatchesFloatingTabBarWidth() async throws {
+        guard #available(iOS 26.0, *) else { return }
+        let (window, origRoot) = try activeWindow()
+        defer { window.rootViewController = origRoot }
+
+        let controller = NativeComposerController()
+        let bridge = ComposerHostBridge()
+        let tabVC = UITabBarController()
+        let dockVC = ChatKeyboardDockedViewController(
+            store: nil,
+            composerController: controller,
+            bridge: bridge,
+            content: Color(uiColor: .systemBackground).frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        dockVC.tabBarItem = UITabBarItem(title: "聊天", image: UIImage(systemName: "bubble.left.and.bubble.right"), tag: 0)
+        let vc2 = UIViewController()
+        vc2.tabBarItem = UITabBarItem(title: "今日", image: UIImage(systemName: "sun.horizon"), tag: 1)
+        let vc3 = UIViewController()
+        vc3.tabBarItem = UITabBarItem(title: "转录", image: UIImage(systemName: "doc.text"), tag: 2)
+        let vc4 = UIViewController()
+        vc4.tabBarItem = UITabBarItem(title: "记忆", image: UIImage(systemName: "book.closed"), tag: 3)
+        tabVC.viewControllers = [dockVC, vc2, vc3, vc4]
+
+        window.rootViewController = tabVC
+        window.makeKeyAndVisible()
+        tabVC.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(200))
+        tabVC.view.layoutIfNeeded()
+
+        let barFrame = dockVC.composerBar.convert(dockVC.composerBar.bounds, to: window)
+        let tabBar = tabVC.tabBar
+        var matchedPlatter: CGRect?
+        let windowWidth = window.bounds.width
+        for subview in tabBar.subviews where !subview.isHidden && subview.alpha > 0.01 {
+            let rect = subview.convert(subview.bounds, to: window)
+            if rect.width >= windowWidth * 0.55 && rect.width < windowWidth - 2 && rect.height >= 40 {
+                matchedPlatter = rect
+                break
+            }
+        }
+        let platterFrame = try XCTUnwrap(matchedPlatter, "Expected floating Liquid Glass UITabBar platter subview")
+
+        XCTAssertEqual(barFrame.minX, platterFrame.minX, accuracy: 0.5, "Composer leading edge must align with floating UITabBar capsule")
+        XCTAssertEqual(barFrame.maxX, platterFrame.maxX, accuracy: 0.5, "Composer trailing edge must align with floating UITabBar capsule")
+        XCTAssertEqual(barFrame.width, platterFrame.width, accuracy: 0.5, "Composer width must match floating UITabBar capsule width")
+
+        // Also verify dynamic tracking when the floating platter uses a different inset (e.g. wider Pro Max / Air geometry).
+        let customInset: CGFloat = 26
+        for subview in tabBar.subviews where !subview.isHidden && subview.alpha > 0.01 {
+            let rect = subview.convert(subview.bounds, to: window)
+            if rect.width >= windowWidth * 0.55 && rect.width < windowWidth - 2 && rect.height >= 40 {
+                subview.frame = CGRect(
+                    x: customInset,
+                    y: subview.frame.minY,
+                    width: tabBar.bounds.width - customInset * 2,
+                    height: subview.frame.height
+                )
+                break
+            }
+        }
+        dockVC.view.setNeedsLayout()
+        dockVC.view.layoutIfNeeded()
+        let updatedBarFrame = dockVC.composerBar.convert(dockVC.composerBar.bounds, to: window)
+        XCTAssertEqual(updatedBarFrame.minX, customInset, accuracy: 0.5, "Composer leading edge must dynamically track live floating UITabBar platter inset")
+        XCTAssertEqual(updatedBarFrame.maxX, windowWidth - customInset, accuracy: 0.5, "Composer trailing edge must dynamically track live floating UITabBar platter inset")
+    }
+
+    func testLiquidGlassFullChatScrollThroughAndJumpButtonGeometry() async throws {
+        var sampleMessages: [[String: Any]] = []
+        let now = Date().timeIntervalSince1970
+        for i in 1...24 {
+            sampleMessages.append([
+                "id": "lg-\(i)",
+                "seq": i,
+                "role": i.isMultiple(of: 2) ? "assistant" : "user",
+                "content": i.isMultiple(of: 2)
+                    ? "这是第 \(i) 条 MoMo 回复，用于验证聊天内容可以从 iOS 26 液态玻璃输入框与回底按钮下方自然滚动透出。"
+                    : "第 \(i) 条用户消息，测试底部液态玻璃视觉效果与回到底部交互。",
+                "created_at": now - Double(30 - i) * 60
+            ])
+        }
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: sampleMessages)
+        let (window, origRoot) = try activeWindow()
+        defer {
+            window.endEditing(true)
+            window.rootViewController = origRoot
+            cleanup(root: root, server: server, instanceID: instanceID)
+        }
+
+        await runtime.start()
+        let host = UIHostingController(rootView: PhoneRootView(runtime: runtime).environment(\.scenePhase, .active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+
+        // Wait for WebView transcript to render and settle at bottom.
+        var chatWeb: WKWebView?
+        for _ in 0..<60 {
+            let webs = Self.findAllSubviews(ofType: WKWebView.self, in: host.view)
+            for web in webs {
+                if (try? await web.evaluateJavaScript("document.querySelectorAll('.turn').length")) as? Int == 24 {
+                    chatWeb = web
+                    break
+                }
+            }
+            if chatWeb != nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let web = try XCTUnwrap(chatWeb, "Chat WKWebView did not render 24 fixture turns")
+        let composerBar = try XCTUnwrap(Self.findAllSubviews(ofType: NativeChatComposerBarView.self, in: host.view).first)
+        let jumpButton = try XCTUnwrap(Self.findAllSubviews(ofType: NativeChatJumpToBottomButton.self, in: host.view).first)
+
+        // 1. On iOS 26+, the transcript WKWebView extends edge-to-edge underneath the floating Liquid Glass
+        //    composer bar so scrolled messages visibly refract behind the glass pill.
+        let webFrame = web.convert(web.bounds, to: window)
+        let barFrame = composerBar.convert(composerBar.bounds, to: window)
+        if #available(iOS 26.0, *) {
+            XCTAssertGreaterThan(webFrame.maxY, barFrame.maxY, "Chat WKWebView must extend underneath the floating Liquid Glass composer pill (web=\(webFrame), bar=\(barFrame))")
+        }
+
+        // Wait for bottom inset to be applied so scrolled-to-bottom content sits above composer.
+        for _ in 0..<30 {
+            if let insetStr = try? await web.evaluateJavaScript("getComputedStyle(document.documentElement).getPropertyValue('--bottom-inset')") as? String,
+               let px = Double(insetStr.replacingOccurrences(of: "px", with: "").trimmingCharacters(in: .whitespaces)),
+               px > 80 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        // 2. Scrolling up in WebView must reveal the native Liquid Glass jump-to-bottom button above composerBar.
+        _ = try await web.evaluateJavaScript("window.scrollTo(0, 120); true")
+        for _ in 0..<40 {
+            if !jumpButton.isHidden && jumpButton.alpha > 0.9 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(jumpButton.isHidden, "Scrolling up must reveal native Liquid Glass jump-to-bottom button")
+        let jumpFrame = jumpButton.convert(jumpButton.bounds, to: window)
+        XCTAssertEqual(barFrame.minY - jumpFrame.maxY, 12, accuracy: 2.0)
+
+        // 3. Tapping the native Liquid Glass jump-to-bottom button scrolls WebView back to latest and hides it.
+        jumpButton.sendActions(for: .touchUpInside)
+        for _ in 0..<50 {
+            if jumpButton.isHidden { break }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        XCTAssertTrue(jumpButton.isHidden, "Tapping native Liquid Glass jump-to-bottom button must scroll to bottom and hide it")
+    }
+
+    func testChatHapticsClassifiesStreamsAndStoreFiresSendHook() async throws {
+        let base = ContinuousClock.now
+        XCTAssertEqual(ChatHaptics.classifyReceive(startedAt: nil, now: base), .messageReceived)
+        XCTAssertEqual(ChatHaptics.classifyReceive(startedAt: base, now: base.advanced(by: .milliseconds(300))), .none)
+        XCTAssertEqual(ChatHaptics.classifyReceive(startedAt: base, now: base.advanced(by: .milliseconds(800))), .replyCompleted)
+
+        let (root, runtime, server, instanceID) = try await makeFixtureRuntime(messages: [])
+        defer { cleanup(root: root, server: server, instanceID: instanceID) }
+        let store = try XCTUnwrap(runtime.remoteAgent.store)
+        var sentCount = 0
+        store.onUserMessageSent = { sentCount += 1 }
+
+        try store.enqueueIndependentMessage("测试发消息震动回调")
+        XCTAssertEqual(sentCount, 1)
+        store.setDraft("第二条")
+        try store.enqueue()
+        XCTAssertEqual(sentCount, 2)
     }
 
     private func switchTabs(

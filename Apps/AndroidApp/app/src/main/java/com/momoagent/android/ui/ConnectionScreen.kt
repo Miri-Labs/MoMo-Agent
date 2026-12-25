@@ -68,6 +68,17 @@ fun ConnectionScreen(viewModel: AppViewModel) {
         return
     }
 
+    val inFlightOrFailedPairing = pairing.stage == PairingStage.Contacting ||
+        pairing.stage == PairingStage.Waiting ||
+        pairing.failure != null
+    androidx.activity.compose.BackHandler(enabled = inFlightOrFailedPairing || viewModel.storedPairing != null) {
+        if (inFlightOrFailedPairing) {
+            viewModel.clearPairing()
+        } else if (viewModel.storedPairing != null) {
+            viewModel.deferPairing()
+        }
+    }
+
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
             modifier = Modifier.widthIn(max = 520.dp)

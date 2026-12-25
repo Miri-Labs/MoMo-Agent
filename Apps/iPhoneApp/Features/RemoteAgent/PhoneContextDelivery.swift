@@ -21,17 +21,32 @@ import UIKit
     private var requested = false
     private var systemCompletions: [UUID: (Bool) -> Void] = [:]
     private(set) var isActive = false
+    private(set) var currentPassDeadline: ContinuousClock.Instant?
+
+    convenience init(needsDelivery: @escaping @MainActor () -> Bool,
+                     deliver: @escaping @MainActor () async throws -> Void,
+                     prepare: @escaping @MainActor () -> Void, suspend: @escaping @MainActor () -> Void,
+                     cancel: @escaping @MainActor () -> Void, schedule: @escaping @MainActor (Bool) -> Void,
+                     budget: Duration = .seconds(25)) {
+        self.init(
+            needsDelivery: needsDelivery, deliver: deliver, prepare: prepare, suspend: suspend,
+            cancel: cancel, schedule: schedule,
+            begin: { UIApplication.shared.beginBackgroundTask(withName: "Deliver recordings to Mac", expirationHandler: $0) },
+            end: { UIApplication.shared.endBackgroundTask($0) },
+            budget: budget
+        )
+    }
 
     init(needsDelivery: @escaping @MainActor () -> Bool,
          deliver: @escaping @MainActor () async throws -> Void,
          prepare: @escaping @MainActor () -> Void, suspend: @escaping @MainActor () -> Void,
          cancel: @escaping @MainActor () -> Void, schedule: @escaping @MainActor (Bool) -> Void,
-         begin: @escaping Begin = { UIApplication.shared.beginBackgroundTask(withName: "Deliver recordings to Mac", expirationHandler: $0) },
-         end: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void = { UIApplication.shared.endBackgroundTask($0) },
+         begin: @escaping Begin,
+         end: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void,
          budget: Duration = .seconds(25)) {
         self.needsDelivery = needsDelivery; self.deliver = deliver
         self.prepare = prepare; self.suspend = suspend; self.cancel = cancel
-        self.schedule = schedule; self.begin = begin; self.end = end; self.budget = budget
+        self.begin = begin; self.end = end; self.schedule = schedule; self.budget = budget
     }
 
     func request() { request(systemID: nil, completion: nil) }
@@ -61,6 +76,7 @@ import UIKit
         requested = true
         guard !isActive else { return }
         let owner = UUID(); generation = owner; isActive = true
+        currentPassDeadline = ContinuousClock.now.advanced(by: budget)
         if systemID == nil {
             let id = begin { [weak self] in
                 guard let self, self.generation == owner else { return }
@@ -100,9 +116,30 @@ import UIKit
         finish(owner: generation, success: false)
     }
 
+    /// Releases an in-flight background execution grant when the app returns to the foreground,
+    /// cancelling the 25s background deadline without cancelling an in-flight upload chunk or
+    /// suspending the shared Tailscale/Relay transport. Rotating `generation` ensures that when
+    /// any detached background `deliver()` task finishes winding down, it cannot call `suspend()`.
+    func handOffToForeground() {
+        guard isActive else { return }
+        generation = UUID()
+        isActive = false
+        requested = false
+        currentPassDeadline = nil
+        task = nil
+        timeout?.cancel(); timeout = nil
+        let id = identifier; identifier = .invalid
+        if id != .invalid { end(id) }
+        let completions = Array(systemCompletions.values)
+        systemCompletions = [:]
+        schedule(needsDelivery())
+        for completion in completions { completion(true) }
+    }
+
     private func finish(owner: UUID, success: Bool) {
         guard isActive, generation == owner else { return }
         isActive = false
+        currentPassDeadline = nil
         task = nil; timeout?.cancel(); timeout = nil
         let id = identifier; identifier = .invalid
         if id != .invalid { end(id) }

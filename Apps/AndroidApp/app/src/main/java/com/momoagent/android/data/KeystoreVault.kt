@@ -9,8 +9,10 @@ import android.security.keystore.KeyProperties
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.io.File
 import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.UnrecoverableKeyException
 import java.util.Base64
 import javax.crypto.Cipher
@@ -81,26 +83,45 @@ class KeystoreVault(context: Context) : VaultStorage {
     override fun getString(key: String): String? = synchronized(lock) {
         val encoded = prefs.getString(key, null) ?: return null
         try {
-            val wire = Base64.getDecoder().decode(encoded)
+            val wire = if (encoded.startsWith(BLOB_MARKER)) {
+                val blob = File(blobDir(), encoded.removePrefix(BLOB_MARKER))
+                if (!blob.isFile) return null
+                blob.readBytes()
+            } else {
+                Base64.getDecoder().decode(encoded)
+            }
             if (wire.size < MIN_WIRE_BYTES) return null
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, wire, 0, IV_BYTES))
             cipher.updateAAD(key.toByteArray())
             cipher.doFinal(wire, IV_BYTES, wire.size - IV_BYTES).toString(Charsets.UTF_8)
+        } catch (error: InvalidKeyException) {
+            cachedKey = null
+            Log.w("KeystoreVault", "Vault key handle refreshed on read: ${error.javaClass.simpleName}")
+            null
         } catch (error: Exception) {
             Log.w("KeystoreVault", "Vault read failed: ${error.javaClass.simpleName}")
             null
         }
     }
 
-    private fun seal(key: String, value: String): String {
+    private fun sealBytes(key: String, plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         cipher.updateAAD(key.toByteArray())
         val iv = cipher.iv
         require(iv.size == IV_BYTES) { "Unexpected GCM IV length: ${iv.size}" }
-        return Base64.getEncoder().encodeToString(iv + cipher.doFinal(value.toByteArray()))
+        return iv + cipher.doFinal(plain)
     }
+
+    private fun seal(key: String, value: String): String =
+        Base64.getEncoder().encodeToString(sealBytes(key, value.toByteArray()))
+
+    private fun blobDir(): File = File(app.filesDir, BLOB_DIR)
+
+    private fun blobNameFor(key: String): String =
+        MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
+            .joinToString("") { "%02x".format(it) } + ".enc"
 
     override fun putString(key: String, value: String, commitSync: Boolean) =
         write(mapOf(key to value), commitSync)
@@ -112,10 +133,28 @@ class KeystoreVault(context: Context) : VaultStorage {
             retryInvalidatedKey(reset = {
                 cachedKey = null
                 keyStore().deleteEntry(ALIAS)
+                runCatching { blobDir().deleteRecursively() }
                 check(prefs.edit().clear().commit())
             }) {
                 val editor = prefs.edit()
-                for ((key, value) in values) editor.putString(key, seal(key, value))
+                for ((key, value) in values) {
+                    val blobName = blobNameFor(key)
+                    val blobFile = File(blobDir(), blobName)
+                    if (value.length > SPILL_THRESHOLD_CHARS) {
+                        val sealed = sealBytes(key, value.toByteArray())
+                        blobFile.parentFile?.mkdirs()
+                        val tmp = File(blobFile.parentFile, "$blobName.tmp")
+                        tmp.writeBytes(sealed)
+                        if (!tmp.renameTo(blobFile)) {
+                            blobFile.writeBytes(sealed)
+                            tmp.delete()
+                        }
+                        editor.putString(key, "$BLOB_MARKER$blobName")
+                    } else {
+                        runCatching { blobFile.delete() }
+                        editor.putString(key, seal(key, value))
+                    }
+                }
                 editor.finish(commitSync)
             }
         } catch (error: Exception) {
@@ -125,6 +164,7 @@ class KeystoreVault(context: Context) : VaultStorage {
     }
 
     override fun clear(): Boolean = synchronized(lock) {
+        runCatching { blobDir().deleteRecursively() }
         clearPairingPreferences(
             deleteLegacy = { app.deleteSharedPreferences(LEGACY_PREFS) },
             clearCurrent = { prefs.edit().clear().commit() },
@@ -132,6 +172,7 @@ class KeystoreVault(context: Context) : VaultStorage {
     }
 
     override fun remove(key: String, commitSync: Boolean): Boolean = synchronized(lock) {
+        runCatching { File(blobDir(), blobNameFor(key)).delete() }
         prefs.edit().remove(key).finish(commitSync)
     }
 
@@ -176,5 +217,8 @@ class KeystoreVault(context: Context) : VaultStorage {
         const val IV_BYTES = 12
         const val GCM_TAG_BITS = 128
         const val MIN_WIRE_BYTES = IV_BYTES + 16
+        const val BLOB_DIR = "vault-blobs"
+        const val BLOB_MARKER = "@blob:"
+        const val SPILL_THRESHOLD_CHARS = 262_144
     }
 }

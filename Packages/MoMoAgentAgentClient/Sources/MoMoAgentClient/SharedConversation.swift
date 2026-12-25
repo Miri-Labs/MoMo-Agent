@@ -29,7 +29,11 @@ public struct SharedConversation: Codable, Sendable, Equatable {
         public var conversationEvents: Bool? = nil
         public var domainEvents: Bool? = nil
         public var recordingReferences: Bool? = nil
+        public var binaryAttachmentUpload: Bool? = nil
+        public var resumableAttachmentUpload: Bool? = nil
         public var chatFeedback: Bool? = nil
+        public var snapshotDelta: Bool? = nil
+        public var messageReplies: Bool? = nil
         enum CodingKeys: String, CodingKey {
             case sharedConversation = "shared_conversation", serverOwnedCompletion = "server_owned_completion"
             case durableSteering = "durable_steering", independentChatWhileWaiting = "independent_chat_while_waiting"
@@ -39,12 +43,208 @@ public struct SharedConversation: Codable, Sendable, Equatable {
             case conversationEvents = "conversation_events"
             case domainEvents = "domain_events"
             case recordingReferences = "recording_references"
+            case binaryAttachmentUpload = "binary_attachment_upload"
+            case resumableAttachmentUpload = "resumable_attachment_upload"
             case chatFeedback = "chat_feedback"
+            case snapshotDelta = "snapshot_delta"
+            case messageReplies = "message_replies"
         }
     }
     enum CodingKeys: String, CodingKey {
         case conversationID = "conversation_id", sessionID = "session_id", assistantID = "assistant_id"
         case instanceID = "instance_id", readThrough = "read_through", capabilities
+    }
+}
+
+public struct ChatReplyReference: Codable, Sendable, Equatable {
+    public enum Role: String, Codable, Sendable, Equatable {
+        case user
+        case assistant
+
+        public init(rawRole: String) {
+            self = rawRole == "user" ? .user : .assistant
+        }
+    }
+
+    private static let markdownLinkRegex = try? NSRegularExpression(
+        pattern: #"\[([^\[\]\n]+)\]\((?:https?://|momoagent://)[^)\s]+\)"#
+    )
+    private static let sourceURLRegex = try? NSRegularExpression(
+        pattern: #"momoagent://source/[^\s<>"'`，。；！？、（）【】\[\]()]+"#,
+        options: .caseInsensitive
+    )
+
+    public let messageID: String
+    public let role: Role
+    public let excerpt: String
+
+    public init(messageID: String, role: Role, excerpt: String) {
+        self.messageID = Self.canonicalMessageID(messageID)
+        self.role = role
+        self.excerpt = Self.compactExcerpt(excerpt)
+    }
+
+    public init(messageID: String, role: String, excerpt: String) {
+        self.init(messageID: messageID, role: Role(rawRole: role), excerpt: excerpt)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawID = try container.decode(String.self, forKey: .messageID)
+        let rawRole = try container.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
+        let rawExcerpt = try container.decodeIfPresent(String.self, forKey: .excerpt) ?? ""
+        self.messageID = Self.canonicalMessageID(rawID)
+        self.role = Role(rawRole: rawRole)
+        // Fast path for already-normalized server excerpts during hot-tail decoding.
+        if !rawExcerpt.contains("momo-choices"),
+           !rawExcerpt.contains("momo\\-choices"),
+           !rawExcerpt.contains("]("),
+           !rawExcerpt.contains("momoagent://"),
+           !rawExcerpt.contains("\n"),
+           !rawExcerpt.contains("\r"),
+           rawExcerpt.count <= 200 {
+            self.excerpt = rawExcerpt.trimmingCharacters(in: .whitespaces)
+        } else {
+            self.excerpt = Self.compactExcerpt(rawExcerpt)
+        }
+    }
+
+    public var isValid: Bool {
+        !messageID.isEmpty
+            && messageID.utf8.count <= 256
+            && !messageID.contains(where: { $0.isNewline || $0 == "\0" })
+            && !excerpt.isEmpty
+    }
+
+    public static func hasReplyableExcerpt(_ raw: String) -> Bool {
+        !compactExcerpt(raw, maxCharacters: 32).isEmpty
+    }
+
+    /// Normalizes client snapshot user IDs (`<UUID>:user`) to canonical server IDs (`user-<uuid>`)
+    /// so jump-to-quoted-message and server lookup match consistently across devices.
+    public static func canonicalMessageID(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix(":user") {
+            let prefix = String(trimmed.dropLast(":user".count))
+            if let uuid = UUID(uuidString: prefix) {
+                return "user-" + uuid.uuidString.lowercased()
+            }
+        }
+        return trimmed
+    }
+
+    /// Returns whether two message identifiers refer to the same canonical message
+    /// (handling `<UUID>:user` snapshot IDs vs `user-<uuid>` server IDs).
+    public static func matchesMessageID(_ candidate: String, target: String) -> Bool {
+        guard !candidate.isEmpty, !target.isEmpty else { return false }
+        if candidate == target { return true }
+        return canonicalMessageID(candidate) == canonicalMessageID(target)
+    }
+
+    /// Strips leading CommonMark blockquote (`>`) / list (`-`, `*`, `+`, `1.`) container markers
+    /// so nested `momo-choices` fences are stripped consistently with `momo_choices_parser.py`.
+    private static func stripContainerPrefixes(_ line: String) -> String {
+        var rest = line[...]
+        while true {
+            rest = rest.drop(while: { $0 == " " || $0 == "\t" })
+            if rest.first == ">" {
+                rest = rest.dropFirst()
+                if rest.first == " " || rest.first == "\t" { rest = rest.dropFirst() }
+                continue
+            }
+            if let first = rest.first, first == "-" || first == "*" || first == "+" {
+                let after = rest.dropFirst()
+                if after.first == " " || after.first == "\t" {
+                    rest = after.dropFirst()
+                    continue
+                }
+            }
+            let digits = rest.prefix(while: { $0.isASCII && $0.isNumber })
+            if !digits.isEmpty && digits.count <= 9 {
+                let afterDigits = rest.dropFirst(digits.count)
+                if let sep = afterDigits.first, sep == "." || sep == ")" {
+                    let afterSep = afterDigits.dropFirst()
+                    if afterSep.first == " " || afterSep.first == "\t" {
+                        rest = afterSep.dropFirst()
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        return String(rest)
+    }
+
+    private static func decodeFenceLanguage(_ info: Substring) -> String {
+        let token = info.trimmingCharacters(in: .whitespaces).split(whereSeparator: \.isWhitespace).first ?? ""
+        guard !token.isEmpty else { return "" }
+        var out = ""
+        out.reserveCapacity(token.count)
+        var escaped = false
+        for ch in token {
+            if escaped {
+                out.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else {
+                out.append(ch)
+            }
+        }
+        if escaped { out.append("\\") }
+        return out.lowercased()
+    }
+
+    public static func compactExcerpt(_ raw: String, maxCharacters: Int = 200) -> String {
+        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        // Strip momo-choices fenced JSON blocks (including container-prefixed or backslash-escaped info strings).
+        if text.contains("momo") && text.contains("choices") {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            var kept: [String] = []
+            var idx = 0
+            while idx < lines.count {
+                let trimmed = stripContainerPrefixes(lines[idx]).trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                    let fenceChar = trimmed.first!
+                    let fenceLen = trimmed.prefix(while: { $0 == fenceChar }).count
+                    let lang = decodeFenceLanguage(trimmed.dropFirst(fenceLen))
+                    if lang == "momo-choices" || lang == "language-momo-choices" {
+                        idx += 1
+                        while idx < lines.count {
+                            let end = stripContainerPrefixes(lines[idx]).trimmingCharacters(in: .whitespaces)
+                            idx += 1
+                            if end.count >= fenceLen, end.allSatisfy({ $0 == fenceChar }) { break }
+                        }
+                        continue
+                    }
+                }
+                kept.append(lines[idx])
+                idx += 1
+            }
+            text = kept.joined(separator: "\n")
+        }
+        // Replace Markdown links `[label](url)` with their visible label.
+        if let linkRe = markdownLinkRegex, text.contains("](") {
+            let ns = text as NSString
+            text = linkRe.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
+        }
+        // Strip bare recording citation URLs.
+        if let srcRe = sourceURLRegex, text.range(of: "momoagent://source/", options: .caseInsensitive) != nil {
+            let ns = text as NSString
+            text = srcRe.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        }
+        let compact = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard compact.count > maxCharacters else { return compact }
+        return String(compact.prefix(max(1, maxCharacters - 1))).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case role
+        case excerpt
     }
 }
 
@@ -60,10 +260,12 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public var sourceSession: String? = nil
     public var deliveryState: String? = nil
     public var attachments: [AgentAttachment]? = nil
+    public var replyTo: ChatReplyReference? = nil
     enum CodingKeys: String, CodingKey {
         case id, seq, role, content
         case createdAt = "created_at", operationID = "operation_id", runID = "run_id", sourceSession = "source_session"
         case sourceKey = "source_key", deliveryState = "delivery_state", attachments
+        case replyTo = "reply_to"
     }
 }
 
@@ -806,8 +1008,8 @@ extension AgentClient {
         try JSONDecoder().decode(ConversationRuns.self, from: await request(path: ["momo", "v1", "conversation", "runs"],
             query: [.init(name: "after", value: String(cursor)), .init(name: "limit", value: "100")]))
     }
-    public func submitMessage(input: String, operationID: UUID, targetRunID: String? = nil, generation: Int? = nil, workID: String? = nil, attachments: [AgentAttachment]? = nil) async throws -> AgentRun {
-        let body = try messageBody(input: input, operationID: operationID, targetRunID: targetRunID, generation: generation, workID: workID, attachments: attachments)
+    public func submitMessage(input: String, operationID: UUID, targetRunID: String? = nil, generation: Int? = nil, workID: String? = nil, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil) async throws -> AgentRun {
+        let body = try messageBody(input: input, operationID: operationID, targetRunID: targetRunID, generation: generation, workID: workID, attachments: attachments, replyTo: replyTo)
         // Always include Idempotency-Key so EmbeddedTailnetTransport can absorb transient pre-header
         // link errors without duplicating runs; scale timeout for larger attachments over high-RTT DERP.
         let timeout: TimeInterval = body.count > 32 * 1024
@@ -821,9 +1023,16 @@ extension AgentClient {
             timeout: timeout
         ))
     }
-    func messageBody(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?, attachments: [AgentAttachment]? = nil) throws -> Data {
+    func messageBody(input: String, operationID: UUID, targetRunID: String?, generation: Int?, workID: String?, attachments: [AgentAttachment]? = nil, replyTo: ChatReplyReference? = nil) throws -> Data {
         var value: [String: Any] = ["operation_id": operationID.uuidString.lowercased(), "content": input, "intent": targetRunID == nil ? "new" : "steer"]
         if let targetRunID, let generation { value["target_run_id"] = targetRunID; value["execution_generation"] = generation; value["work_id"] = workID }
+        if let replyTo, replyTo.isValid {
+            value["reply_to"] = [
+                "message_id": replyTo.messageID,
+                "role": replyTo.role.rawValue,
+                "excerpt": replyTo.excerpt
+            ]
+        }
         if let attachments, !attachments.isEmpty {
             value["attachments"] = try attachments.map { item -> [String: Any] in
                 var dict: [String: Any] = [
@@ -833,8 +1042,13 @@ extension AgentClient {
                     "media_type": item.mediaType,
                     "byte_count": item.byteCount
                 ]
-                if let data = item.data { dict["data"] = data.base64EncodedString() }
+                if let sha = item.assetSHA256 {
+                    dict["asset_sha256"] = sha
+                } else if let data = item.data {
+                    dict["data"] = data.base64EncodedString()
+                }
                 if let text = item.text { dict["text"] = text }
+                if let presentation = item.presentation { dict["presentation"] = presentation }
                 if let preview = item.preview { dict["preview"] = preview.base64EncodedString() }
                 if let recording = item.recording {
                     dict["recording"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(recording))

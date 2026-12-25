@@ -1,6 +1,7 @@
 package com.momoagent.android.remote
 
 import com.momoagent.android.data.ChatChoiceState
+import com.momoagent.android.data.ChatReplyReference
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -52,11 +53,23 @@ data class RenderMessage(
     val role: String,
     val state: String,
     val blocks: List<RenderBlock>,
+    val canonicalMessageID: String? = null,
+    val replyTo: ChatReplyReference? = null,
     val sentAtMs: Double? = null,
     val delivery: String? = null,
     val deliveryError: String? = null,
     val deliveryAction: String? = null,
     val reaction: String? = null,
+)
+
+@Serializable
+data class RenderHtmlPreview(
+    val badge: String? = null,
+    val heading: String? = null,
+    val summary: String? = null,
+    val actions: List<String>? = null,
+    val isStory: Boolean? = null,
+    val inlineHTML: String? = null,
 )
 
 @Serializable
@@ -72,6 +85,14 @@ data class RenderBlock(
     val format: String? = null,
     val size: String? = null,
     @SerialName("attachmentID") val attachmentID: String? = null,
+    val mediaType: String? = null,
+    val cardKind: String? = null,
+    val title: String? = null,
+    val excerpt: String? = null,
+    val duration: String? = null,
+    val aspectRatio: Double? = null,
+    val htmlPreview: RenderHtmlPreview? = null,
+    val isGenerating: Boolean? = null,
 )
 
 @Serializable

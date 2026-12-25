@@ -16,6 +16,7 @@ import {
   momoMemoryPromptBlock,
   orchestratorContextCap,
   selectBalancedCompactionRange,
+  workerContextCap,
 } from '../src/app/sessions.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
@@ -2000,10 +2001,17 @@ it('keeps static MoMo policy in byte-stable node 0, injects dynamic memory via t
       `${longPrefsPrefix}\n## 近期学到的互动偏好\n<!-- momo-fb:start -->\n- ${tailLearnedRule} <!-- momo-fb:id=rule_tail_5k -->\n<!-- momo-fb:end -->\n`,
     )
     writeFileSync(
+      join(memDir, 'MIND.md'),
+      `# 第一人称心智快照\n\n## 正在等\n- 等测试伙伴确认下周演示时间（2026-12-01）[[people/测试伙伴.md]]\n\n${'长上下文指针验证条目。'.repeat(180)}\n- MIND_TAIL_SENTINEL_UNCLIPPED\n`,
+    )
+    writeFileSync(
       join(memDir, 'LEARNINGS.md'),
       `# MoMo 学习日志\n\n## 学到的偏好\n- 方案对比先给表格结论再展开细节\n\n## 历史归档\n- ARCHIVED_COLD_RULE_NEVER_HOT\n`,
     )
     const learningsBlock = momoMemoryPromptBlock({ includeBriefing: false })
+    expect(learningsBlock).toContain('### MIND.md')
+    expect(learningsBlock).toContain('MIND_TAIL_SENTINEL_UNCLIPPED')
+    expect(learningsBlock).not.toContain('- `MIND.md` —')
     expect(learningsBlock).toContain('### PROACTIVE_PREFERENCES.md')
     expect(learningsBlock).toContain(tailLearnedRule)
     expect(learningsBlock).toContain('### LEARNINGS.md')
@@ -2233,17 +2241,92 @@ it('enforces the orchestrator-only 120K context cap with strict env parsing, sma
   expect(compactRegion).toHaveBeenCalledTimes(6)
   master.session.requestContext = undefined
 
-  // Worker session with 500K tokens on the same 1M model must NOT trigger the orchestrator 120K cap.
+  // Worker working-set cap (200K) activates only on ultra-long (> ceil(200K / 0.7) ~ 286K) windows,
+  // avoiding any cliff on 204.8K/262K models (e.g. MiniMax-M2.5/2.7, Kimi K2) while capping 400K/1M cleanly at 200K.
+  expect(workerContextCap(1_000_000, {})).toEqual({ cap: 200_000, retainTokens: 24_000 })
+  expect(workerContextCap(400_000, {})).toEqual({ cap: 200_000, retainTokens: 24_000 })
+  expect(workerContextCap(262_144, {})).toBeNull()
+  expect(workerContextCap(204_800, {})).toBeNull()
+  expect(workerContextCap(200_000, {})).toBeNull()
+  expect(workerContextCap(128_000, {})).toBeNull()
+  expect(workerContextCap(undefined, {})).toBeNull()
+  expect(workerContextCap(0, {})).toBeNull()
+  expect(workerContextCap(1_000_000, { MOMO_WORKER_MAX_CONTEXT_TOKENS: '0' })).toBeNull()
+  expect(workerContextCap(1_000_000, { MOMO_WORKER_MAX_CONTEXT_TOKENS: 'off' })).toBeNull()
+  expect(workerContextCap(1_000_000, { MOMO_WORKER_MAX_CONTEXT_TOKENS: '300000' })).toEqual({ cap: 300_000, retainTokens: 24_000 })
+  for (const bad of ['200k', 'abc', '-5', '1000', '31999']) {
+    expect(workerContextCap(1_000_000, { MOMO_WORKER_MAX_CONTEXT_TOKENS: bad }), bad).toEqual({ cap: 200_000, retainTokens: 24_000 })
+  }
+
+  // Worker session with 150K tokens on a 1M model must NOT trigger the orchestrator 120K cap; at 220K it compacts at 200K.
   resolveModelInfo.mockResolvedValue({ context: { contextWindow: 1_000_000 } })
   compactRegion.mockClear()
-  measuredTokens = 500_000
   const { sessionId: workerSessionId } = await acceptedTicket()
   const worker = agents.get(workerSessionId)! as unknown as typeof master
   worker.session.requestHeader = () => ({ config: { provider: 'google', model: 'gemini-4-hydrogen' } })
   worker.session.surface = { nodes: [1, 2, 3] }
   worker.session.eventAt = (seq: number) => ({ type: seq === 1 ? 'system/message' : seq === 2 ? 'user/message' : 'assistant/message' })
+  measuredTokens = 150_000
   await firePreStep(worker, 1, 1)
   expect(compactRegion).not.toHaveBeenCalled()
+
+  measuredTokens = 220_000
+  compactRegion.mockImplementationOnce(async () => {
+    measuredTokens = 55_000
+    return { compactionId: 'cmp-worker-200k' }
+  })
+  await firePreStep(worker, 1, 2)
+  expect(compactRegion).toHaveBeenCalledTimes(1)
+  expect(compactRegion).toHaveBeenCalledWith(2, 2, worker, stepSignal)
+
+  // Worker on a standard 200K model defers to DSH built-in compaction (no custom cap trigger).
+  resolveModelInfo.mockResolvedValue({ context: { contextWindow: 200_000 } })
+  measuredTokens = 195_000
+  await firePreStep(worker, 2, 1)
+  expect(compactRegion).toHaveBeenCalledTimes(1)
+
+  // Session telemetry tracks DSH TokenUsage (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`) by role.
+  ctx.emit('session/event', master.session as never, {
+    seq: 901,
+    time: Date.now(),
+    type: 'assistant/message',
+    data: {
+      turn: 1,
+      step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+      stream: [],
+      usage: { inputTokens: 1200, outputTokens: 180, cacheReadTokens: 9000, cacheWriteTokens: 500 },
+    },
+  } as never)
+  ctx.emit('session/event', worker.session as never, {
+    seq: 902,
+    time: Date.now(),
+    type: 'assistant/message',
+    data: {
+      turn: 1,
+      step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+      stream: [],
+      usage: { inputTokens: 2500, outputTokens: 600, cacheReadTokens: 18000, cacheWriteTokens: 0 },
+    },
+  } as never)
+  const tel = runtime.sessionManager.masterTelemetry()
+  expect(tel?.sessionUsage?.master).toEqual({
+    calls: 1,
+    inputTokens: 1200,
+    outputTokens: 180,
+    cacheReadTokens: 9000,
+    cacheWriteTokens: 500,
+    totalTokens: 10880,
+  })
+  expect(tel?.sessionUsage?.worker).toEqual({
+    calls: 1,
+    inputTokens: 2500,
+    outputTokens: 600,
+    cacheReadTokens: 18000,
+    cacheWriteTokens: 0,
+    totalTokens: 21100,
+  })
 })
 
 it('calibrates compaction retention via usage density and cold-start UTF-8 density, and avoids mixed-unit false non-convergence on 128K CJK sessions', async () => {

@@ -196,6 +196,38 @@ final class ArchiveDatabase: @unchecked Sendable {
                     spans BLOB NOT NULL, PRIMARY KEY(source_id, offset))
                 """)
             try execute("CREATE TABLE IF NOT EXISTS mac_synced_source_revisions(source_id TEXT PRIMARY KEY,revision TEXT NOT NULL,updated_at REAL NOT NULL)")
+            let syncedRevColumns = try tableColumns("mac_synced_source_revisions")
+            if !syncedRevColumns.contains("generation") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN generation INTEGER")
+            }
+            if !syncedRevColumns.contains("sync_seq") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN sync_seq INTEGER")
+            }
+            if !syncedRevColumns.contains("bootstrap_active") {
+                try execute("ALTER TABLE mac_synced_source_revisions ADD COLUMN bootstrap_active INTEGER NOT NULL DEFAULT 0")
+            }
+            try execute("""
+                CREATE TABLE IF NOT EXISTS mac_delta_bootstrap_spans(
+                    source_id TEXT NOT NULL, span_id TEXT NOT NULL,
+                    PRIMARY KEY(source_id, span_id))
+                """)
+            try execute("""
+                CREATE TABLE IF NOT EXISTS mac_event_windows(
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    early_hour INTEGER NOT NULL,
+                    start_at REAL NOT NULL,
+                    end_at REAL NOT NULL,
+                    first_span_id TEXT NOT NULL,
+                    last_span_id TEXT NOT NULL,
+                    timezone_offset INTEGER NOT NULL,
+                    scene TEXT,
+                    chapters_json TEXT,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(session_id, early_hour, first_span_id))
+                """)
+            try execute("CREATE INDEX IF NOT EXISTS mac_event_windows_lookup ON mac_event_windows(session_id, early_hour, start_at)")
+            try execute("CREATE INDEX IF NOT EXISTS mac_event_windows_session_start ON mac_event_windows(session_id, start_at)")
+            try execute("CREATE TABLE IF NOT EXISTS mac_synced_event_hashes(source_id TEXT PRIMARY KEY,events_hash TEXT NOT NULL,updated_at REAL NOT NULL)")
             // Overlap joining reads one durable neighbor, not every completed window in a long recording.
             try execute("CREATE INDEX IF NOT EXISTS analysis_windows_core_ends ON analysis_windows(configuration_hash,epoch_id,json_extract(CAST(descriptor AS TEXT),'$.coreFrames.start')+json_extract(CAST(descriptor AS TEXT),'$.coreFrames.count')) WHERE state='complete'")
             try ensurePerformanceSchema()
@@ -226,7 +258,8 @@ final class ArchiveDatabase: @unchecked Sendable {
             macUploadRevision &+= 1
         }
         if ["sessions", "chunks", "epochs", "transcript_versions", "capture_events", "epoch_closures",
-            "analysis_windows", "analysis_coverage", "transcription_jobs", "processing_failures", "watch_status"].contains(table) {
+            "analysis_windows", "analysis_coverage", "transcription_jobs", "processing_failures", "watch_status",
+            "mac_event_windows"].contains(table) {
             timelineRevision &+= 1
         }
         guard ["sessions", "chunks", "transcript_versions", "capture_events", "epoch_closures", "analysis_windows", "analysis_coverage"].contains(table) else { return }
@@ -357,6 +390,11 @@ final class ArchiveDatabase: @unchecked Sendable {
                     try execute("ALTER TABLE plans ADD COLUMN files_cleaned INTEGER NOT NULL DEFAULT 0")
                 }
             }
+        }
+        // O(1) metadata-only schema migration for capture-time silence priority (0 = speech/unknown, 1 = likely_silent).
+        // Kept outside `neededChunkCols` so upgrading 40k+ legacy chunks never runs a full-table manifest rewrite.
+        if !chunkCols.contains("speech_priority") {
+            try execute("ALTER TABLE chunks ADD COLUMN speech_priority INTEGER NOT NULL DEFAULT 0")
         }
 
         // Prune legacy unbounded reconcile_requests rows via the existing `reconcile_pending(pending, source_device)`

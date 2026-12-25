@@ -1,6 +1,7 @@
 package com.momoagent.android.remote
 
 import com.momoagent.android.data.AgentApi
+import com.momoagent.android.data.AgentAttachment
 import com.momoagent.android.data.AgentConnection
 import com.momoagent.android.data.AgentRun
 import com.momoagent.android.data.ConversationMessage
@@ -87,5 +88,45 @@ class ConversationRenderTest {
         } finally {
             collector.cancel()
         }
+    }
+
+    @Test
+    fun externalizedStoryAttachmentResolvesStoryCardKindAndMultiBubbleStreamingSurvives() {
+        val storyAttachment = AgentAttachment(
+            id = "story-1",
+            name = "weekly-story.html",
+            kind = "document",
+            mediaType = "text/html",
+            byteCount = 4096,
+            text = null,
+            assetSha256 = "a".repeat(64),
+            presentation = "story",
+        )
+        assertTrue(storyAttachment.isImmersiveStory)
+        val firstBubble = ConversationMessage(
+            id = "a1",
+            seq = 2,
+            role = "assistant",
+            content = "Here is your weekly story.",
+            runID = "r",
+            attachments = listOf(storyAttachment),
+        )
+        val activeRun = AgentRun("r", status = "running", executionGeneration = 1)
+        val state = ConversationState(
+            messages = listOf(user, firstBubble),
+            runs = mapOf("r" to activeRun),
+            streaming = mapOf("r" to "Second bubble after message_break"),
+        )
+        val payload = render(state)
+        val renderedFirst = payload.messages.first { it.id == "a1" }
+        val renderedStory = renderedFirst.blocks.first { it.type == "attachment" }
+        assertEquals("story", renderedStory.cardKind)
+        assertEquals("STORY", renderedStory.format)
+        assertEquals(true, renderedStory.htmlPreview?.isStory)
+
+        val streamBubble = payload.messages.firstOrNull { it.state == "streaming" }
+        assertTrue("Active multi-bubble run must continue rendering streaming bubble", streamBubble != null)
+        assertEquals("streaming", streamBubble!!.state)
+        assertEquals("Second bubble after message_break", streamBubble.blocks.single().text)
     }
 }

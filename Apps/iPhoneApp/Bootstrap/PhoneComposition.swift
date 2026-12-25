@@ -134,9 +134,10 @@ enum PhoneComposition {
                     Task { @MainActor in
                         receiver?.holdBackgroundSyncWindow(seconds: 15)
                     }
+                    let endpoint = await localSync?.awaitCurrentEndpoint()
                     return try await archive.phoneStatus(
                         sourceBuild: phoneBuild,
-                        localSync: localSync?.currentEndpoint(),
+                        localSync: endpoint,
                         refreshObservation: true)
                 },
                 controlReplyProvider: { [weak receiver] message in

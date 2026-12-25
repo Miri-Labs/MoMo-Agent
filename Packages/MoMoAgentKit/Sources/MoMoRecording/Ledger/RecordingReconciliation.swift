@@ -188,14 +188,62 @@ extension RecordingStore {
     private static let transferableChunkCondition =
         "state='ready' AND id NOT IN (SELECT chunk_id FROM reconciliation_file_actions)"
 
+    private func decodeChunkEntry(_ row: OpaquePointer) throws -> RecordingChunkEntry {
+        let envelope = try WireJSON.decode(ManifestEnvelope.self, from: RecordingDatabase.data(row, 1))
+        let chunk = RecordedChunk(
+            envelope: envelope,
+            audioURL: rootURL.appendingPathComponent("CaptureReady/\(envelope.manifest.chunkID.uuidString)/audio"),
+            state: .ready
+        )
+        return RecordingChunkEntry(sequence: sqlite3_column_int64(row, 0), chunk: chunk)
+    }
+
     public func pendingChunkPage(after sequence: Int64, through: Int64 = .max, limit: Int = 32) throws -> [RecordingChunkEntry] {
         guard sequence >= 0, through >= 0, (1...64).contains(limit) else { throw RecordingReconciliationError.invalidCursor }
-        return try database.rows("SELECT rowid,envelope FROM chunks WHERE rowid>? AND rowid<=? AND \(Self.transferableChunkCondition) ORDER BY rowid LIMIT ?", [.integer(sequence), .integer(through), .integer(Int64(limit))]) { row in
-            let envelope = try WireJSON.decode(ManifestEnvelope.self, from: RecordingDatabase.data(row, 1))
-            let chunk = RecordedChunk(envelope: envelope,
-                audioURL: rootURL.appendingPathComponent("CaptureReady/\(envelope.manifest.chunkID.uuidString)/audio"), state: .ready)
-            return RecordingChunkEntry(sequence: sqlite3_column_int64(row, 0), chunk: chunk)
+        return try database.rows(
+            "SELECT rowid,envelope FROM chunks WHERE rowid>? AND rowid<=? AND \(Self.transferableChunkCondition) ORDER BY rowid LIMIT ?",
+            [.integer(sequence), .integer(through), .integer(Int64(limit))],
+            read: decodeChunkEntry
+        )
+    }
+
+    /// Priority-scoped page query backed by `idx_chunks_state_priority(state, speech_priority)` with zero
+    /// temp-B-tree sort: `priority == 0` selects speech/unknown chunks, `priority == 1` selects likely-silent chunks.
+    /// `cursor` is exclusive: when `newestFirst == true` returns `rowid < cursor`; when `false` returns `rowid > cursor`.
+    public func prioritizedPendingChunkPage(
+        priority: Int,
+        through: Int64 = .max,
+        cursor: Int64? = nil,
+        newestFirst: Bool,
+        limit: Int = 32
+    ) throws -> [RecordingChunkEntry] {
+        guard (0...1).contains(priority), through >= 0, (1...64).contains(limit) else {
+            throw RecordingReconciliationError.invalidCursor
         }
+        if let cursor, cursor < 0 { throw RecordingReconciliationError.invalidCursor }
+        let sql: String
+        let bindings: [SQLValue]
+        if newestFirst {
+            if cursor == 0 { return [] }
+            let upperBound = cursor.map { min(through, $0 - 1) } ?? through
+            guard upperBound > 0 else { return [] }
+            sql = """
+                SELECT rowid,envelope FROM chunks INDEXED BY idx_chunks_state_priority
+                WHERE speech_priority=? AND rowid<=? AND \(Self.transferableChunkCondition)
+                ORDER BY rowid DESC LIMIT ?
+                """
+            bindings = [.integer(Int64(priority)), .integer(upperBound), .integer(Int64(limit))]
+        } else {
+            let lowerBound = cursor ?? 0
+            guard lowerBound < through else { return [] }
+            sql = """
+                SELECT rowid,envelope FROM chunks INDEXED BY idx_chunks_state_priority
+                WHERE speech_priority=? AND rowid>? AND rowid<=? AND \(Self.transferableChunkCondition)
+                ORDER BY rowid ASC LIMIT ?
+                """
+            bindings = [.integer(Int64(priority)), .integer(lowerBound), .integer(through), .integer(Int64(limit))]
+        }
+        return try database.rows(sql, bindings, read: decodeChunkEntry)
     }
 
     /// LAN can upload ready audio or acknowledge receipts. A read here must not advance batch admission.

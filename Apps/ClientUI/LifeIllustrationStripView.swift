@@ -27,6 +27,20 @@ extension LifeIllustration {
         return place
     }
 
+    var compactPlaceLabel: String {
+        if let place = stampPlaceLabel {
+            if place.count > 5,
+               let range = place.range(of: "·", options: .backwards) {
+                let tail = place[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty {
+                    return tail
+                }
+            }
+            return place
+        }
+        return stampStartClock.replacingOccurrences(of: "\n", with: " ")
+    }
+
     var stampStartClock: String {
         let zone = TimeZone(identifier: timezone) ?? .current
         var clock = Date.FormatStyle().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)
@@ -41,14 +55,17 @@ extension LifeIllustration {
     }
 }
 
-/// Daily journal masthead rendered at the top of a day's scrollable timeline like commemorative stamps on a diary page.
+/// Standalone cardless die-cut sticker shelf placed between the Date Masthead and the chronological timeline spine.
+/// Tapping any sticker or the trailing arrow opens the day's full-screen Journey Map / Sticker Viewer.
 struct LifeIllustrationStripView: View {
     let items: [LifeIllustration]
     let store: LifeIllustrationStore
     var horizontalMargin: CGFloat? = nil
     let open: (LifeIllustration) -> Void
+    var openMap: ((LifeIllustration) -> Void)? = nil
     let showSource: (LifeIllustration) -> Void
     let failure: (String) -> Void
+    @State private var reportingIllustration: ContentReportTarget?
 
     private var margin: CGFloat {
         if let horizontalMargin { return horizontalMargin }
@@ -60,54 +77,80 @@ struct LifeIllustrationStripView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let reportStore = ContentSafetyReportStore.shared
+        let ready = items.compactMap { item -> (LifeIllustration, URL)? in
+            guard !reportStore.isHidden("illustration:\(item.id)"),
+                  let url = store.imageURL(for: item) else { return nil }
+            return (item, url)
+        }
+        HStack(alignment: .center, spacing: 12) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 9) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        if let url = store.imageURL(for: item) {
-                            LifeIllustrationStampCard(illustration: item, thumbnailURL: url, index: index,
-                                open: { open(item) }, showSource: { showSource(item) }, delete: {
-                                    Task {
-                                        do { try await store.delete(item) }
-                                        catch { failure(error.localizedDescription) }
-                                    }
-                                })
-                        }
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(ready.enumerated()), id: \.element.0.id) { index, pair in
+                        let (item, url) = pair
+                        LifeIllustrationStickerShelfItem(
+                            illustration: item,
+                            thumbnailURL: url,
+                            index: index,
+                            open: { open(item) },
+                            showSource: { showSource(item) },
+                            report: {
+                                reportingIllustration = ContentReportTarget(
+                                    id: "illustration:\(item.id)",
+                                    kind: .illustration
+                                )
+                            },
+                            delete: {
+                                Task {
+                                    do { try await store.delete(item) }
+                                    catch { failure(error.localizedDescription) }
+                                }
+                            }
+                        )
                     }
                 }
-                .padding(.horizontal, margin)
-                .padding(.top, 4)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 4)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            .frame(height: 106)
-            GeometryReader { geometry in
-                Path { path in
-                    path.move(to: .zero)
-                    path.addLine(to: CGPoint(x: geometry.size.width, y: 0))
+
+            if let first = ready.first?.0 {
+                Button {
+                    (openMap ?? open)(first)
+                } label: {
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MoMoPalette.muted.opacity(0.72))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
-                .stroke(MoMoPalette.line, style: StrokeStyle(lineWidth: 0.5, dash: [2.5, 3]))
+                .buttonStyle(.plain)
+                .padding(.bottom, 14)
+                .accessibilityLabel(String(localized: "打开全天足迹地图"))
+                .accessibilityIdentifier("lifeIllustration.strip.map")
             }
-            .frame(height: 0.5)
-            .padding(.horizontal, margin)
-            .accessibilityHidden(true)
         }
-        .frame(maxWidth: .infinity)
-        .background(MoMoPalette.canvas, ignoresSafeAreaEdges: [])
+        .padding(.horizontal, margin)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lifeIllustration.strip")
+        .sheet(item: $reportingIllustration) { target in
+            ContentReportSheet(target: target)
+        }
     }
 }
 
-struct LifeIllustrationStampCard: View {
-    static let cardWidth: CGFloat = 78
-    static let cardHeight: CGFloat = 92
+struct LifeIllustrationStickerShelfItem: View {
+    static let artworkSize: CGFloat = 52
+    static let itemWidth: CGFloat = 68
 
     let illustration: LifeIllustration
     let thumbnailURL: URL
     let index: Int
     let open: () -> Void
     let showSource: () -> Void
+    var report: (() -> Void)? = nil
     let delete: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
@@ -115,118 +158,33 @@ struct LifeIllustrationStampCard: View {
         "\(String(localized: "生活插画"))，\(illustration.stampStartClock)，\(illustration.stampExcerpt)"
     }
 
-    private var artworkFrame: some View {
-        let hasPlace = illustration.stampPlaceLabel != nil
-        let artSize: CGFloat = hasPlace ? 48 : 54
-        let frameHeight: CGFloat = hasPlace ? 54 : 62
-        let matOpacity: Double = colorScheme == .dark ? 0.24 : 0.45
-        return LifeIllustrationImageView(url: thumbnailURL)
-            .frame(width: artSize, height: artSize)
-            .rotationEffect(.degrees(illustration.stickerAngle))
-            .frame(width: 64, height: frameHeight)
-            .background(MoMoPalette.canvas.opacity(matOpacity), in: RoundedRectangle(cornerRadius: 2))
-            .overlay {
-                RoundedRectangle(cornerRadius: 2)
-                    .strokeBorder(MoMoPalette.line.opacity(0.5), lineWidth: 0.5)
-            }
-    }
-
-    @ViewBuilder
-    private var postmarkCaption: some View {
-        if let place = illustration.stampPlaceLabel {
-            VStack(spacing: 1) {
-                Text(place)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(MoMoPalette.ink.opacity(0.88))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                Text(illustration.stampStartClock)
-                    .font(.system(size: 8.5, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(MoMoPalette.muted)
-                    .lineLimit(illustration.crossesMidnight ? 2 : 1)
-            }
-            .frame(width: 64)
-        } else {
-            Text(illustration.stampStartClock)
-                .font(.system(size: 9.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(MoMoPalette.muted)
-                .lineLimit(illustration.crossesMidnight ? 2 : 1)
-                .frame(width: 64)
-                .frame(maxHeight: .infinity)
-        }
-    }
-
     var body: some View {
-        let shadowOpacity: Double = colorScheme == .dark ? 0.28 : 0.05
+        let shadowOpacity: Double = colorScheme == .dark ? 0.36 : 0.14
         Button(action: open) {
-            VStack(spacing: 4) {
-                artworkFrame
-                postmarkCaption
+            VStack(spacing: 5) {
+                LifeIllustrationImageView(url: thumbnailURL)
+                    .frame(width: Self.artworkSize, height: Self.artworkSize)
+                    .rotationEffect(.degrees(illustration.stickerAngle))
+                    .shadow(color: .black.opacity(shadowOpacity), radius: 5, x: 0, y: 2)
+                Text(illustration.compactPlaceLabel)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(MoMoPalette.muted.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: Self.itemWidth)
             }
-            .padding(.top, 6)
-            .padding(.bottom, 5)
-            .padding(.horizontal, 7)
-            .frame(width: Self.cardWidth, height: Self.cardHeight)
-            .background {
-                PostageStampTicketShape().fill(LifeIllustrationPaper.fill(for: colorScheme))
-                    .shadow(color: .black.opacity(shadowOpacity), radius: 2.5, x: 0, y: 1)
-            }
-            .overlay { PostageStampTicketShape().stroke(MoMoPalette.line, lineWidth: 0.6) }
+            .frame(minWidth: 54, minHeight: 72)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MoMoPressableButtonStyle(scale: 0.96))
         .accessibilityLabel(accessibilitySummary)
         .accessibilityIdentifier("lifeIllustration.stamp.\(illustration.id)")
         .contextMenu {
             Button("查看依据", systemImage: "text.alignleft", action: showSource)
+            if let report {
+                Button("报告不当内容", systemImage: "flag", action: report)
+            }
             Button("删除", systemImage: "trash", role: .destructive, action: delete)
-        }
-    }
-}
-
-struct PostageStampTicketShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let corner: CGFloat = 3.5
-        let radius: CGFloat = 1.75
-        let horizontalTeeth: [CGFloat] = [0.18, 0.34, 0.50, 0.66, 0.82]
-        let verticalTeeth: [CGFloat] = [0.16, 0.296, 0.432, 0.568, 0.704, 0.84]
-        return Path { path in
-            path.move(to: CGPoint(x: rect.minX + corner, y: rect.minY))
-            for tooth in horizontalTeeth {
-                let x = rect.minX + rect.width * tooth
-                path.addLine(to: CGPoint(x: x - radius, y: rect.minY))
-                path.addArc(center: CGPoint(x: x, y: rect.minY), radius: radius,
-                            startAngle: .degrees(180), endAngle: .degrees(0), clockwise: true)
-            }
-            path.addLine(to: CGPoint(x: rect.maxX - corner, y: rect.minY))
-            path.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + corner), control: CGPoint(x: rect.maxX, y: rect.minY))
-            for tooth in verticalTeeth {
-                let y = rect.minY + rect.height * tooth
-                path.addLine(to: CGPoint(x: rect.maxX, y: y - radius))
-                path.addArc(center: CGPoint(x: rect.maxX, y: y), radius: radius,
-                            startAngle: .degrees(-90), endAngle: .degrees(-270), clockwise: true)
-            }
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - corner))
-            path.addQuadCurve(to: CGPoint(x: rect.maxX - corner, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
-            for tooth in horizontalTeeth.reversed() {
-                let x = rect.minX + rect.width * tooth
-                path.addLine(to: CGPoint(x: x + radius, y: rect.maxY))
-                path.addArc(center: CGPoint(x: x, y: rect.maxY), radius: radius,
-                            startAngle: .degrees(0), endAngle: .degrees(-180), clockwise: true)
-            }
-            path.addLine(to: CGPoint(x: rect.minX + corner, y: rect.maxY))
-            path.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - corner), control: CGPoint(x: rect.minX, y: rect.maxY))
-            for tooth in verticalTeeth.reversed() {
-                let y = rect.minY + rect.height * tooth
-                path.addLine(to: CGPoint(x: rect.minX, y: y + radius))
-                path.addArc(center: CGPoint(x: rect.minX, y: y), radius: radius,
-                            startAngle: .degrees(90), endAngle: .degrees(-90), clockwise: true)
-            }
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + corner))
-            path.addQuadCurve(to: CGPoint(x: rect.minX + corner, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
-            path.closeSubpath()
         }
     }
 }

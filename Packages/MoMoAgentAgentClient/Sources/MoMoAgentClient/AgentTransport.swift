@@ -13,7 +13,9 @@ public enum AgentTransportFailure {
     // Validated SOCKS endpoints can report a cold proxy connection as badURL.
     private static let linkURLCodes: Set<URLError.Code> = [
         .badURL, .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
-        .networkConnectionLost, .notConnectedToInternet
+        .networkConnectionLost, .notConnectedToInternet,
+        .dataNotAllowed, .internationalRoamingOff, .callIsActive,
+        .cannotLoadFromNetwork, .resourceUnavailable, .zeroByteResource
     ]
     private static let configurationURLCodes: Set<URLError.Code> = [
         .unsupportedURL, .appTransportSecurityRequiresSecureConnection, .secureConnectionFailed,
@@ -28,6 +30,17 @@ public enum AgentTransportFailure {
 
     public static func isCancelled(_ error: Error) -> Bool {
         error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
+    public static func isTimeout(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain, URLError.Code(rawValue: nsError.code) == .timedOut {
+            return true
+        }
+        if case AgentClientError.http(let status, _, _, _) = error, status == 408 || status == 504 {
+            return true
+        }
+        return false
     }
 
     public static func isSocketOrLinkFailure(_ error: Error) -> Bool {
@@ -50,6 +63,7 @@ public enum AgentTransportFailure {
 
     public static func isTransient(_ error: Error) -> Bool {
         if isSocketOrLinkFailure(error) { return true }
+        if case AgentClientError.invalidResponse = error { return true }
         if case AgentClientError.http(let status, _, _, _) = error {
             return status == 408 || status == 429 || ((500...599).contains(status) && status != 501)
         }

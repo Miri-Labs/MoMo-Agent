@@ -15,6 +15,7 @@ PROTOCOL = 'momo-rpc-v1'
 MAX_FRAME = 32_768
 CHUNK_BYTES = 12_000
 MAX_RESPONSE = 8 * 1024 * 1024
+MAX_ATTACHMENT_RESPONSE = 50 * 1024 * 1024
 
 
 def rtc_backend():
@@ -118,6 +119,8 @@ def permitted_route(method, path):
         return None
     if not context and target.startswith('/momo/v1/conversation'):
         suffix = target[len('/momo/v1/conversation'):]
+        if method == 'GET' and re.fullmatch(r'/attachments/[a-f0-9]{64}', suffix) and not parts.query: return path, False, False
+        if method == 'POST' and suffix == '/attachments' and not parts.query: return path, False, False
         if method == 'POST' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+/(cancel|report-retry)', suffix) and '..' not in suffix and not parts.query: return path, False, False
         if method == 'GET' and re.fullmatch(r'/work/[A-Za-z0-9_%:-]+', suffix) and '..' not in suffix and not parts.query: return path, False, False
         query = parse_qs(parts.query, keep_blank_values=True)
@@ -130,7 +133,11 @@ def permitted_route(method, path):
             and ('limit' not in query or (len(query['limit']) == 1 and query['limit'][0].isascii() and query['limit'][0].isdigit() and 1 <= int(query['limit'][0]) <= 1000))
         ):
             return path, False, False
-        if method == 'GET' and suffix == '/snapshot' and (not parts.query or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())): return path, False, False
+        if method == 'GET' and suffix == '/snapshot' and (
+            not parts.query
+            or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())
+            or (set(query) == {'after_seq'} and len(query['after_seq']) == 1 and query['after_seq'][0].isascii() and query['after_seq'][0].isdigit())
+        ): return path, False, False
         if method == 'GET' and suffix == '/works' and set(query) <= {'limit'} and all(len(v) == 1 and v[0].isdigit() for v in query.values()): return path, False, False
         if (
             method == 'GET'
@@ -192,10 +199,26 @@ def permitted_route(method, path):
         if method == 'GET' and re.fullmatch(r'profiles/[A-Za-z0-9_-]+/samples/[A-Za-z0-9_-]+/audio', suffix):
             return target + ('?' + parts.query if parts.query else ''), True, False
         return None
+    if context and target == '/v1/timeline-day-context':
+        if method == 'POST' and not parts.query:
+            return target, True, False
+        if method == 'GET':
+            if not parts.query:
+                return target, True, False
+            query = parse_qs(parts.query, keep_blank_values=True)
+            if (
+                set(query) == {'limit'}
+                and len(query['limit']) == 1
+                and query['limit'][0].isascii()
+                and query['limit'][0].isdigit()
+                and 1 <= int(query['limit'][0]) <= 400
+            ):
+                return target + '?' + parts.query, True, False
+        return None
     stream = method == 'GET' and re.fullmatch(r'/v1/runs/[A-Za-z0-9_-]+/events', target) is not None and not context
     allowed = (method == 'GET' and re.fullmatch(r'/v1/(capabilities|runs/[A-Za-z0-9_-]+)', target) is not None or
                method == 'POST' and re.fullmatch(r'/v1/runs(?:/[A-Za-z0-9_-]+/(?:stop|approval|clarify|resolve-unknown))?', target) is not None) if not context else (
-               method == 'GET' and target in ('/v1/status', '/v1/sources', '/v1/source', '/v1/memories', '/v1/health', '/v1/phone-sources', '/v1/summaries', '/v1/device-telemetry', '/v1/situation') or
+               method == 'GET' and target in ('/v1/status', '/v1/sources', '/v1/source', '/v1/source/delta', '/v1/memories', '/v1/memories/graph', '/v1/health', '/v1/phone-sources', '/v1/summaries', '/v1/summaries/completed', '/v1/device-telemetry', '/v1/situation') or
                method == 'POST' and target in ('/v1/recordings/search', '/v1/summaries/lookup', '/v1/sources', '/v1/memories/forget', '/v1/memories/dream', '/v1/speakers/ack', '/v1/health', '/v1/phone-sources', '/v1/summaries', '/v1/device-telemetry', '/v1/keyboard-diag'))
     if not (allowed or stream): return None
     return target + ('?' + parts.query if parts.query else ''), context, stream
@@ -376,7 +399,7 @@ class Peer:
             if route is None: raise ValueError('Route not allowed')
             target, context, stream = route
             headers = value.get('headers', {})
-            if not isinstance(headers, dict) or set(headers) - {'Idempotency-Key', 'Last-Event-ID', 'Accept'}:
+            if not isinstance(headers, dict) or set(headers) - {'Idempotency-Key', 'Last-Event-ID', 'Accept', 'X-MoMo-Language', 'X-MoMo-Prefetch'}:
                 raise ValueError('Headers not allowed')
             if any(not isinstance(v, str) or len(v) > 4096 or any(ord(c) < 32 for c in v) for v in headers.values()):
                 raise ValueError('Invalid headers')
@@ -397,10 +420,15 @@ class Peer:
                                 and headers.get('Accept') == 'text/event-stream')
             async with await self.owner.service.upstream(method, target, body if method in ('POST', 'PATCH', 'PUT', 'DELETE') else None, context, headers, streaming=stream) as response:
                 await self.send(dict(kind='head', id=ident, status=response.status, content_type=response.content_type,retry_after=response.headers.get('Retry-After')))
+                response_limit = (
+                    MAX_ATTACHMENT_RESPONSE
+                    if target.startswith('/momo/v1/conversation/attachments/')
+                    else MAX_RESPONSE
+                )
                 total = 0
                 async for chunk in response.content.iter_chunked(CHUNK_BYTES):
                     total += len(chunk)
-                    if not stream and total > MAX_RESPONSE: raise ValueError('Response exceeds data channel limit; use pagination')
+                    if not stream and total > response_limit: raise ValueError('Response exceeds data channel limit; use pagination')
                     await self.send(dict(kind='chunk', id=ident, body=base64.b64encode(chunk).decode('ascii')))
                 await self.send(dict(kind='end', id=ident))
         except asyncio.CancelledError:

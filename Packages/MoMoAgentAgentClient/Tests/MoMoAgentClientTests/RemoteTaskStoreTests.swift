@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import MoMoAgentClient
@@ -325,10 +326,21 @@ final class RemoteTaskStoreTests: XCTestCase {
             kind: .document,
             mediaType: "text/markdown",
             byteCount: 120,
-            text: "<meta name=\"momo-presentation\" content=\"story\">"
+            text: "<meta name=\"momo-presentation\" content=\"story\">",
+            presentation: "story"
+        )
+        let offloadedStory = AgentAttachment(
+            name: "MoMo-周记-2026-12-14_2026-12-20.html",
+            kind: .document,
+            mediaType: "text/html",
+            byteCount: 98_000,
+            assetSHA256: String(repeating: "b", count: 64),
+            presentation: "story"
         )
         XCTAssertTrue(storyDoc.isImmersiveStory)
         XCTAssertTrue(storyDocReversed.isImmersiveStory)
+        XCTAssertTrue(offloadedStory.needsRemotePayload)
+        XCTAssertTrue(offloadedStory.isImmersiveStory)
         XCTAssertFalse(mdWithStoryMeta.isImmersiveStory)
 
         let oversized = AgentAttachment(
@@ -618,6 +630,183 @@ final class RemoteTaskStoreTests: XCTestCase {
         await reopened.checkAgain(id: id)
         XCTAssertEqual(state.submissions.count, 1, "Explicit checkAgain must submit the previously failed task")
     }
+
+    func testMultiImageBinaryUploadPersistsEachAssetSHA256Immediately() async throws {
+        // 1st upload succeeds, 2nd upload fails on both initial attempt (#2) and immediate retry (#3),
+        // then succeeds on explicit retry (#4). Image #1 must only ever be uploaded once.
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            failAttachmentUploadAttempts: [2, 3]
+        )
+        DeliveryProtocol.install(state)
+        let (file, connection, client, store) = try setup()
+        let firstBytes = Data(repeating: 0x11, count: 64)
+        let secondBytes = Data(repeating: 0x22, count: 96)
+        let firstDigest = SHA256.hash(data: firstBytes).map { String(format: "%02x", $0) }.joined()
+        let secondDigest = SHA256.hash(data: secondBytes).map { String(format: "%02x", $0) }.joined()
+        let firstPhoto = AgentAttachment(name: "one.png", kind: .image, mediaType: "image/png", byteCount: firstBytes.count, data: firstBytes)
+        let secondPhoto = AgentAttachment(name: "two.png", kind: .image, mediaType: "image/png", byteCount: secondBytes.count, data: secondBytes)
+        try store.addAttachments([firstPhoto, secondPhoto])
+        store.setDraft("two screenshots")
+        let id = try store.enqueue()
+        await store.refresh()
+
+        // After attempt #1 + immediate retry (where image #1 succeeded and image #2 failed twice),
+        // image #1 already has assetSHA256 written back and was NOT re-uploaded on immediate retry.
+        let afterFailure = try XCTUnwrap(store.tasks.first(where: { $0.id == id })?.attachments)
+        XCTAssertEqual(afterFailure.count, 2)
+        XCTAssertEqual(afterFailure[0].assetSHA256, firstDigest)
+        XCTAssertNil(afterFailure[0].data)
+        XCTAssertNil(afterFailure[1].assetSHA256)
+        XCTAssertEqual(afterFailure[1].data, secondBytes)
+        XCTAssertEqual(
+            state.attachmentUploadKeys,
+            [firstPhoto.id.uuidString.lowercased(), secondPhoto.id.uuidString.lowercased(), secondPhoto.id.uuidString.lowercased()],
+            "Immediate retry must skip image #1 after its assetSHA256 was persisted"
+        )
+
+        // Survives process reconstruction and explicit retry only uploads image #2.
+        store.background()
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        let restored = try XCTUnwrap(reopened.tasks.first(where: { $0.id == id })?.attachments)
+        XCTAssertEqual(restored[0].assetSHA256, firstDigest)
+        XCTAssertNil(restored[0].data)
+        XCTAssertNil(restored[1].assetSHA256)
+
+        await reopened.checkAgain(id: id)
+        XCTAssertEqual(reopened.tasks.first(where: { $0.id == id })?.run?.runID, "run-one")
+        let afterRetry = try XCTUnwrap(reopened.tasks.first(where: { $0.id == id })?.attachments)
+        XCTAssertEqual(afterRetry[0].assetSHA256, firstDigest)
+        XCTAssertEqual(afterRetry[1].assetSHA256, secondDigest)
+        XCTAssertEqual(
+            state.attachmentUploadKeys,
+            [
+                firstPhoto.id.uuidString.lowercased(),
+                secondPhoto.id.uuidString.lowercased(),
+                secondPhoto.id.uuidString.lowercased(),
+                secondPhoto.id.uuidString.lowercased()
+            ],
+            "Image #1 must never be re-uploaded across retries or process restart"
+        )
+    }
+
+    func testResumableAttachmentUploadCompletesAcrossInterruptedBackgroundWakesAndTracksActiveFlag() async throws {
+        // Reproduces the real 11:22 outage (956 KiB lossless PNG cut by 25s background wake):
+        // wake 1 commits 2 chunks then disconnects (both attempt #3 and immediate retry #4 fail);
+        // wake 2 resumes without restarting from byte 0.
+        let state = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true,
+            failAttachmentUploadAttempts: [3, 4]
+        )
+        DeliveryProtocol.install(state)
+        let (_, _, _, store) = try setup()
+        var activityEvents: [Bool] = []
+        store.onOutboxUploadActivityChanged = { activityEvents.append($0) }
+        XCTAssertFalse(store.hasActiveOutboxUpload)
+
+        // Create a 500 KiB lossless PNG (3 chunks at 192 KiB each).
+        let payload = Data("\u{89}PNG\r\n\u{1A}\n".utf8) + Data((0..<(500 * 1024 - 8)).map { UInt8(($0 * 7) & 0xFF) })
+        let expectedDigest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let photo = AgentAttachment(name: "retina-lossless.png", kind: .image, mediaType: "image/png", byteCount: payload.count, data: payload)
+        try store.addAttachments([photo])
+        store.setDraft("看看这张高清截图")
+        let taskID = try store.enqueue()
+
+        // Wake 1: uploads chunks 0 & 1 (384 KiB), then fails on chunk 2 (attempts #3 and #4).
+        do {
+            _ = try await store.deliverPendingInBackground()
+            XCTFail("Expected wake 1 to fail on simulated disconnect during chunk 2")
+        } catch {}
+        XCTAssertTrue(store.hasPendingOutboxDelivery)
+        XCTAssertFalse(store.hasActiveOutboxUpload, "Failed/backed-off outbox task must NOT hold hasActiveOutboxUpload")
+
+        // Wake 2: resumes from persisted 384 KiB offset and finishes delivering message!
+        let delivered = try await store.deliverPendingInBackground()
+        XCTAssertTrue(delivered)
+        XCTAssertFalse(store.hasPendingOutboxDelivery)
+        XCTAssertFalse(store.hasActiveOutboxUpload)
+        XCTAssertEqual(store.tasks.first(where: { $0.id == taskID })?.run?.runID, "run-one")
+        XCTAssertEqual(store.tasks.first(where: { $0.id == taskID })?.attachments?.first?.assetSHA256, expectedDigest)
+        XCTAssertTrue(activityEvents.contains(true), "hasActiveOutboxUpload must signal true while transmitting")
+        XCTAssertEqual(activityEvents.last, false, "hasActiveOutboxUpload must return to false once idle")
+        XCTAssertEqual(state.resumableStoredBytes(for: expectedDigest), payload)
+        // Chunk 0 (0) & chunk 1 (192 KiB) succeeded on wake 1; chunk 2 failed twice on wake 1 (384 KiB);
+        // wake 2 probed exact server offset (384 KiB) and uploaded ONLY chunk 2 (never restarting from byte 0!).
+        XCTAssertEqual(state.resumableChunkOffsets(for: expectedDigest), [0, 192 * 1024, 384 * 1024, 384 * 1024, 384 * 1024])
+    }
+
+    func testLegacyPersistedJournalUpgradesToResumableUploadsAndMaintainsContinuousActiveFlagAndRecoversDigestMismatch() async throws {
+        // 1. Seed a legacy persisted journal where conversation already has binaryAttachmentUpload == true
+        //    and all older capabilities populated, EXCEPT resumableAttachmentUpload == nil (P0-2).
+        let legacyState = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: false
+        )
+        DeliveryProtocol.install(legacyState)
+        let (file, connection, client, first) = try setup()
+        first.setDraft("Legacy bootstrap")
+        _ = try first.enqueue()
+        await first.refresh()
+        first.background()
+        XCTAssertEqual(first.conversation?.capabilities.binaryAttachmentUpload, true)
+        XCTAssertNil(first.conversation?.capabilities.resumableAttachmentUpload)
+
+        // 2. Mac upgrades to advertise resumable_attachment_upload == true. Reopen existing paired journal,
+        //    send a 2-image message (the real 2-PNG scenario), and inject 1 digest_mismatch on image #1 (P0-4).
+        let upgradedState = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true,
+            injectDigestMismatchCount: 1
+        )
+        DeliveryProtocol.install(upgradedState)
+        DeliveryProtocol.configure(connection)
+        let reopened = try RemoteTaskStore(file: file, connection: connection, client: client)
+        var activityEvents: [Bool] = []
+        reopened.onOutboxUploadActivityChanged = { activityEvents.append($0) }
+
+        let img1 = Data("\u{89}PNG\r\n\u{1A}\n".utf8) + Data((0..<(260 * 1024 - 8)).map { UInt8(($0 * 3) & 0xFF) })
+        let img2 = Data("\u{89}PNG\r\n\u{1A}\n".utf8) + Data((0..<(220 * 1024 - 8)).map { UInt8(($0 * 5) & 0xFF) })
+        let sha1 = SHA256.hash(data: img1).map { String(format: "%02x", $0) }.joined()
+        let sha2 = SHA256.hash(data: img2).map { String(format: "%02x", $0) }.joined()
+        try reopened.addAttachments([
+            AgentAttachment(name: "a.png", kind: .image, mediaType: "image/png", byteCount: img1.count, data: img1),
+            AgentAttachment(name: "b.png", kind: .image, mediaType: "image/png", byteCount: img2.count, data: img2),
+        ])
+        reopened.setDraft("两张截图")
+        let taskID = try reopened.enqueue()
+        await reopened.refresh()
+
+        // Must have refreshed capabilities once on-demand, upgraded to resumable chunked upload,
+        // recovered cleanly from the injected digest_mismatch without setting needsReview, and
+        // held hasActiveOutboxUpload continuously true with ZERO inter-attachment dip!
+        XCTAssertEqual(reopened.conversation?.capabilities.resumableAttachmentUpload, true)
+        let deliveredTask = try XCTUnwrap(reopened.tasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(deliveredTask.run?.runID, "run-one")
+        XCTAssertFalse(deliveredTask.needsReview)
+        XCTAssertEqual(upgradedState.resumableStoredBytes(for: sha1), img1)
+        XCTAssertEqual(upgradedState.resumableStoredBytes(for: sha2), img2)
+        XCTAssertEqual(activityEvents, [true, false], "Multi-attachment submit must NOT flicker hasActiveOutboxUpload false between images or before POST")
+
+        // 3. Exhausted 409 upload_offset_mismatch must keep the outbox task retryable (needsReview == false).
+        let conflictState = DeliveryScenario(
+            supportsBinaryAttachmentUpload: true,
+            supportsResumableAttachmentUpload: true,
+            alwaysReturnUploadOffsetMismatch: true
+        )
+        DeliveryProtocol.install(conflictState)
+        DeliveryProtocol.configure(connection)
+        let img3 = Data("\u{89}PNG\r\n\u{1A}\n".utf8) + Data((0..<(210 * 1024 - 8)).map { UInt8(($0 * 9) & 0xFF) })
+        try reopened.addAttachments([
+            AgentAttachment(name: "c.png", kind: .image, mediaType: "image/png", byteCount: img3.count, data: img3),
+        ])
+        reopened.setDraft("冲突测试")
+        let conflictID = try reopened.enqueue()
+        await reopened.refresh()
+        let conflictTask = try XCTUnwrap(reopened.tasks.first(where: { $0.id == conflictID }))
+        XCTAssertFalse(conflictTask.needsReview, "Recoverable 409 upload_offset_mismatch must never strand outbox behind needsReview")
+        XCTAssertTrue(reopened.hasPendingOutboxDelivery)
+    }
 }
 
 private final class DeliveryScenario: @unchecked Sendable {
@@ -625,6 +814,7 @@ private final class DeliveryScenario: @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [URLRequest] = []
     private var bodies: [Data] = []
+    private var uploadedKeys: [String] = []
     private var session = ""
     private var polls = 0
     let receiptsToLose: Int
@@ -633,15 +823,34 @@ private final class DeliveryScenario: @unchecked Sendable {
     let loseFirstStatus: Bool
     let supportsRecordingReferences: Bool
     let rejectsRecordingReference: Bool
+    let supportsBinaryAttachmentUpload: Bool
+    let supportsResumableAttachmentUpload: Bool
+    let failAttachmentUploadAttempts: Set<Int>
+    private var remainingDigestMismatches: Int
+    let alwaysReturnUploadOffsetMismatch: Bool
+    private var resumableBuffers: [String: Data] = [:]
+    private var resumableOffsets: [String: [Int]] = [:]
     init(receiptsToLose: Int = 0, status: String = "running", missingRun: Bool = false, loseFirstStatus: Bool = false,
-         supportsRecordingReferences: Bool = false, rejectsRecordingReference: Bool = false) {
+         supportsRecordingReferences: Bool = false, rejectsRecordingReference: Bool = false,
+         supportsBinaryAttachmentUpload: Bool = false, supportsResumableAttachmentUpload: Bool = false,
+         failAttachmentUploadAttempts: Set<Int> = [],
+         injectDigestMismatchCount: Int = 0,
+         alwaysReturnUploadOffsetMismatch: Bool = false) {
         self.receiptsToLose = receiptsToLose; self.status = status; self.missingRun = missingRun
         self.loseFirstStatus = loseFirstStatus
         self.supportsRecordingReferences = supportsRecordingReferences
         self.rejectsRecordingReference = rejectsRecordingReference
+        self.supportsBinaryAttachmentUpload = supportsBinaryAttachmentUpload
+        self.supportsResumableAttachmentUpload = supportsResumableAttachmentUpload
+        self.failAttachmentUploadAttempts = failAttachmentUploadAttempts
+        self.remainingDigestMismatches = injectDigestMismatchCount
+        self.alwaysReturnUploadOffsetMismatch = alwaysReturnUploadOffsetMismatch
     }
     var requests: [URLRequest] { lock.withLock { recorded } }
     var submissions: [Data] { lock.withLock { bodies } }
+    var attachmentUploadKeys: [String] { lock.withLock { uploadedKeys } }
+    func resumableStoredBytes(for sha: String) -> Data? { lock.withLock { resumableBuffers[sha] } }
+    func resumableChunkOffsets(for sha: String) -> [Int] { lock.withLock { resumableOffsets[sha] ?? [] } }
 
     func reply(_ request: URLRequest) throws -> Data {
         try lock.withLock {
@@ -649,9 +858,98 @@ private final class DeliveryScenario: @unchecked Sendable {
             if request.url!.path == "/momo/v1/conversation" {
                 let c = connection!
                 session = "momo-main-" + c.assistantID.uuidString.lowercased()
+                var capabilities: [String: Any] = [
+                    "shared_conversation": true,
+                    "server_owned_completion": true,
+                    "durable_steering": true,
+                    "independent_chat_while_waiting": false,
+                    "system_push": false,
+                    "recording_references": supportsRecordingReferences,
+                    "binary_attachment_upload": supportsBinaryAttachmentUpload,
+                ]
+                if supportsResumableAttachmentUpload {
+                    capabilities["resumable_attachment_upload"] = true
+                }
                 return try JSONSerialization.data(withJSONObject: ["conversation_id": "fixture", "session_id": session,
                     "assistant_id": c.assistantID.uuidString, "instance_id": c.instanceID.uuidString,
-                    "capabilities": ["shared_conversation": true, "server_owned_completion": true, "durable_steering": true, "independent_chat_while_waiting": false, "system_push": false, "recording_references": supportsRecordingReferences]])
+                    "capabilities": capabilities])
+            }
+            if request.httpMethod == "POST", request.url!.path == "/momo/v1/conversation/attachments" {
+                var body = request.httpBody ?? Data()
+                if body.isEmpty, let stream = request.httpBodyStream {
+                    stream.open(); defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        if count <= 0 { break }; body.append(buffer, count: count)
+                    }
+                }
+                if supportsResumableAttachmentUpload,
+                   let expectedSHA = request.value(forHTTPHeaderField: "X-MoMo-Upload-SHA256"),
+                   let rawOffset = request.value(forHTTPHeaderField: "X-MoMo-Upload-Offset"),
+                   let offset = Int(rawOffset),
+                   let rawTotal = request.value(forHTTPHeaderField: "X-MoMo-Upload-Total"),
+                   let total = Int(rawTotal) {
+                    var current = resumableBuffers[expectedSHA] ?? Data()
+                    if body.isEmpty {
+                        return try JSONSerialization.data(withJSONObject: [
+                            "received_bytes": current.count,
+                            "total_bytes": total,
+                            "complete": false,
+                            "__status": 202
+                        ])
+                    }
+                    let key = request.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+                    uploadedKeys.append(key)
+                    resumableOffsets[expectedSHA, default: []].append(offset)
+                    if failAttachmentUploadAttempts.contains(uploadedKeys.count) {
+                        throw URLError(.networkConnectionLost)
+                    }
+                    if alwaysReturnUploadOffsetMismatch || offset != current.count {
+                        return try JSONSerialization.data(withJSONObject: [
+                            "error": ["code": "upload_offset_mismatch", "message": "mismatch"],
+                            "received_bytes": current.count,
+                            "__status": 409
+                        ])
+                    }
+                    current.append(body)
+                    resumableBuffers[expectedSHA] = current
+                    if current.count < total {
+                        return try JSONSerialization.data(withJSONObject: [
+                            "received_bytes": current.count,
+                            "total_bytes": total,
+                            "complete": false,
+                            "__status": 202
+                        ])
+                    }
+                    if remainingDigestMismatches > 0 {
+                        remainingDigestMismatches -= 1
+                        resumableBuffers.removeValue(forKey: expectedSHA)
+                        return try JSONSerialization.data(withJSONObject: [
+                            "error": ["code": "digest_mismatch", "message": "corrupt partial"],
+                            "__status": 400
+                        ])
+                    }
+                    let digest = SHA256.hash(data: current).map { String(format: "%02x", $0) }.joined()
+                    let mediaType = request.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+                    return try JSONSerialization.data(withJSONObject: [
+                        "asset_sha256": digest,
+                        "byte_count": current.count,
+                        "media_type": mediaType
+                    ])
+                }
+                let key = request.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+                uploadedKeys.append(key)
+                if failAttachmentUploadAttempts.contains(uploadedKeys.count) {
+                    throw URLError(.networkConnectionLost)
+                }
+                let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+                let mediaType = request.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+                return try JSONSerialization.data(withJSONObject: [
+                    "asset_sha256": digest,
+                    "byte_count": body.count,
+                    "media_type": mediaType
+                ])
             }
             if request.httpMethod == "GET", request.url!.path == "/momo/v1/conversation/messages" { return Data(#"{"data":[],"next_cursor":0,"has_more":false}"#.utf8) }
             if request.url!.path == "/momo/v1/conversation/runs" { return Data(#"{"data":[]}"#.utf8) }
@@ -693,6 +991,10 @@ private final class DeliveryProtocol: URLProtocol, @unchecked Sendable {
             let state = Self.lock.withLock { Self.scenario! }
             let data = try state.reply(request)
             var status = 200
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let explicitStatus = obj["__status"] as? Int {
+                status = explicitStatus
+            }
             if state.missingRun && request.httpMethod == "GET" && request.url!.path.contains("/runs/") { status = 404 }
             if state.rejectsRecordingReference && request.httpMethod == "POST" { status = 409 }
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)

@@ -441,9 +441,9 @@ struct Fixture {
         catch { Issue.record("Fixture cleanup failed: \(error)") }
     }
     func store() throws -> ArchiveStore { try ArchiveStore(rootURL: root.appendingPathComponent("Library"), receiverDeviceID: deviceID) }
-    func envelope(chunkID: UUID = UUID(), audio data: Data? = nil, startFrame: Int64 = 0, frameCount: Int64 = 1600, sequence: Int64 = 0, sealedAt: Date = Date()) throws -> ManifestEnvelope {
+    func envelope(chunkID: UUID = UUID(), audio data: Data? = nil, startFrame: Int64 = 0, frameCount: Int64 = 1600, sequence: Int64 = 0, sealedAt: Date = Date(), audioActivity: ChunkAudioActivity? = nil) throws -> ManifestEnvelope {
         let data = data ?? (frameCount == 1600 ? audio : makeWAVFixture(frameCount: Int(frameCount)))
-        return try ManifestEnvelope(manifest: ChunkManifest(sessionID: sessionID, epochID: epochID, chunkID: chunkID, sourceDeviceID: deviceID, sourceBuild: "tests", sequence: sequence, frames: FrameRange(start: startFrame, count: frameCount), timebaseHz: 16000, wallClockAnchor: Date(timeIntervalSince1970: 1_790_000_000), timezoneOffset: 28800, codec: .pcmInt16, sampleRate: 16000, channels: 1, decodedFrameCount: frameCount, byteCount: Int64(data.count), audioSHA256: ContentHash.sha256(data), sealedAt: sealedAt, sourceKind: .fixture))
+        return try ManifestEnvelope(manifest: ChunkManifest(sessionID: sessionID, epochID: epochID, chunkID: chunkID, sourceDeviceID: deviceID, sourceBuild: "tests", sequence: sequence, frames: FrameRange(start: startFrame, count: frameCount), timebaseHz: 16000, wallClockAnchor: Date(timeIntervalSince1970: 1_790_000_000), timezoneOffset: 28800, codec: .pcmInt16, sampleRate: 16000, channels: 1, decodedFrameCount: frameCount, byteCount: Int64(data.count), audioSHA256: ContentHash.sha256(data), sealedAt: sealedAt, sourceKind: .fixture, audioActivity: audioActivity))
     }
     func deliver(_ envelope: ManifestEnvelope, to store: ArchiveStore, audio data: Data? = nil) throws -> InboxItem {
         let file = root.appendingPathComponent(UUID().uuidString)

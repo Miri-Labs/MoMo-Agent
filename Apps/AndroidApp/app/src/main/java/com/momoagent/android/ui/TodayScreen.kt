@@ -24,8 +24,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
@@ -357,7 +359,9 @@ fun TodayScreen(
                             }
                         }
 
-                        val hasBriefing = !pageEdition?.briefingMarkdown.isNullOrBlank()
+                        val hasBriefing = pageParsed.rhythmLead != null ||
+                            pageParsed.pulseItems.isNotEmpty() ||
+                            !pageParsed.extraNarrative.isNullOrBlank()
                         val hasTodos = pageEdition?.todos?.isNotEmpty() == true
                         val hasReading = pageEdition?.reading?.items?.isNotEmpty() == true
 
@@ -1003,7 +1007,10 @@ private fun AddTodoDialog(
             if (title.isNotBlank()) onAdd(category, title, detail.takeIf { it.isNotBlank() })
         },
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = category == "work",

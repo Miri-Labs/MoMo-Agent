@@ -171,6 +171,7 @@ targets:
         CFBundleName: "$(MOMO_APP_DISPLAY_NAME)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: "扫描 Mac 上的配对二维码，或拍摄照片添加到聊天。"
         NSLocalNetworkUsageDescription: "允许通过加密连接直接与附近的 Mac 通信，减少连接延迟。"
         NSAppTransportSecurity:
@@ -182,13 +183,13 @@ targets:
         NSMotionUsageDescription: "开启后，读取近 24 小时步行、跑步、骑行或乘车等出行状态并同步到配对的 Mac，帮助 MoMo 结合你的出行处境安排提醒与事项。"
         NSCalendarsFullAccessUsageDescription: "开启后，只读日历事项并同步到你的 Mac，由你选用的 AI 服务回答相关问题；不会修改日历。"
         NSRemindersFullAccessUsageDescription: "开启后，只读未完成的提醒事项并同步到你的 Mac，由你选用的 AI 服务回答相关问题；不会修改提醒事项。"
-        NSAlarmKitUsageDescription: "按你的指令设置和管理 MoMo Agent 闹钟。"
         NSHealthShareUsageDescription: "按你的选择读取最近 7 天睡眠、运动、活动三环、步数、心率、心率变异性、血氧、呼吸频率与环境音量，同步到配对的 Mac，帮助 MoMo 理解你的作息与身体状态。"
         NSHealthUpdateUsageDescription: "MoMo Agent 仅按你的选择只读同步「健康」数据以理解作息与身体状态，不会向「健康」写入或修改任何健康记录。"
         MoMoPushEnvironment: "$(MOMO_PUSH_ENVIRONMENT)"
+        MoMoDistributionChannel: "$(MOMO_DISTRIBUTION_CHANNEL)"
         MoMoGmailAuthentication: userProvided
-        NSLocationWhenInUseUsageDescription: "在你启用地点上下文后记录手机到访的位置、精度和时间。相关片段会发送到你选用的 AI 服务，与日历和录音一起帮助 MoMo 理解生活事件。"
-        NSLocationAlwaysAndWhenInUseUsageDescription: "允许后台接收低功耗的到访报告，保留到达和离开的大致时间。你可以随时停用或清空地点记录。相关片段会发送到你选用的 AI 服务。"
+        NSLocationWhenInUseUsageDescription: "在你启用地点上下文后记录手机到访的位置、精度和时间并同步到配对的 Mac，与日历和录音一起帮助 MoMo 理解生活事件。"
+        NSLocationAlwaysAndWhenInUseUsageDescription: "允许后台接收低功耗的到访报告，保留到达和离开的大致时间并同步到配对的 Mac。你可以随时停用或清空地点记录。"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIFileSharingEnabled: true
@@ -202,7 +203,7 @@ targets:
       - framework: Vendor/TailscaleKit/Build/TailscaleKit.xcframework
         embed: true
       - sdk: HealthKit.framework
-      - sdk: AlarmKit.framework
+      - sdk: WeatherKit.framework
         weak: true
       - package: MoMoAgentKit
         product: MoMoContracts
@@ -248,12 +249,13 @@ targets:
         CFBundleName: "$(MOMO_APP_DISPLAY_NAME)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         WKApplication: true
         WKCompanionAppBundleIdentifier: "$(MOMO_PHONE_BUNDLE_ID)"
         WKRunsIndependentlyOfCompanionApp: true
         NSMicrophoneUsageDescription: 在你开始录音后采集声音，经由配对的 iPhone 同步至 Mac 完成转录。
         NSLocalNetworkUsageDescription: 允许通过局域网校验通道直接与配对的 iPhone 高速同步录音。
-        NSLocationWhenInUseUsageDescription: 在手表录音期间使用低功耗定位维持后台连续性，帮助通话等中断后自动续录，不写入体能训练或健身圆环。
+        NSLocationWhenInUseUsageDescription: 录音期间低功耗记录大致区域，为录音时间轴与生活手账补充地点上下文，并在通话等中断后辅助自动续录；不写入体能训练或健身圆环。
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         UIBackgroundModes: [audio, location]
@@ -298,6 +300,7 @@ targets:
         CFBundleName: "$(MOMO_APP_DISPLAY_NAME)"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        ITSAppUsesNonExemptEncryption: false
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:

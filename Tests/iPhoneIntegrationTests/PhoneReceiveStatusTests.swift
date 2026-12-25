@@ -884,6 +884,156 @@ final class PhoneReceiveStatusTests: XCTestCase {
                      "Returning to Chat tab must suspend active waveform preparation immediately")
         await runtime.background()
     }
+
+    func testReceiverIdentityDispatchDeduplicatesSameEpochAndReplaysOnTransitions() {
+        var state = ReceiverIdentityDispatchState()
+        let epoch1 = UUID(), epoch2 = UUID()
+
+        // First evaluation in an epoch sends with replay enabled.
+        let first = state.evaluate(epoch: epoch1, isReachable: false)
+        XCTAssertTrue(first.shouldSend)
+        XCTAssertTrue(first.allowReplay)
+        state.markDispatched(epoch: epoch1, isReachable: false)
+
+        // Repeated unreachable evaluations in the same epoch are suppressed (no transferUserInfo burst).
+        let repeated = state.evaluate(epoch: epoch1, isReachable: false)
+        XCTAssertFalse(repeated.shouldSend)
+        XCTAssertFalse(repeated.allowReplay)
+
+        // Reachability false -> true retries once, and if not yet dispatched, keeps retrying until dispatched.
+        let becameReachableDeferred = state.evaluate(epoch: epoch1, isReachable: true)
+        XCTAssertTrue(becameReachableDeferred.shouldSend)
+        XCTAssertTrue(becameReachableDeferred.allowReplay)
+        let stillNeedsDispatch = state.evaluate(epoch: epoch1, isReachable: true)
+        XCTAssertTrue(stillNeedsDispatch.shouldSend)
+        state.markDispatched(epoch: epoch1, isReachable: true)
+        XCTAssertFalse(state.evaluate(epoch: epoch1, isReachable: true).shouldSend)
+
+        // Switching to a new Watch epoch triggers one fresh dispatch.
+        let newEpoch = state.evaluate(epoch: epoch2, isReachable: true)
+        XCTAssertTrue(newEpoch.shouldSend)
+        XCTAssertTrue(newEpoch.allowReplay)
+        state.markDispatched(epoch: epoch2, isReachable: true)
+        XCTAssertFalse(state.evaluate(epoch: epoch2, isReachable: true).shouldSend)
+
+        // Explicit transport failure or mismatch forces replay even within the same epoch.
+        state.markReplayRequired()
+        let forcedReplay = state.evaluate(epoch: epoch2, isReachable: false)
+        XCTAssertTrue(forcedReplay.shouldSend)
+        XCTAssertTrue(forcedReplay.allowReplay)
+        state.markDispatched(epoch: epoch2, isReachable: false)
+
+        // Confirming applied clears dispatched markers so a future unbinding immediately re-dispatches.
+        state.markApplied(isReachable: false)
+        let afterUnbind = state.evaluate(epoch: epoch2, isReachable: false)
+        XCTAssertTrue(afterUnbind.shouldSend)
+        XCTAssertTrue(afterUnbind.allowReplay)
+
+        // Interactive-only dispatch (background queue deferred) suppresses duplicate foreground sends
+        // while reachable, but immediately re-attempts background enqueue once reachability drops.
+        state.markDispatched(epoch: epoch2, isReachable: true, includesBackgroundRoute: false)
+        XCTAssertFalse(state.evaluate(epoch: epoch2, isReachable: true).shouldSend)
+        let afterReachabilityDrop = state.evaluate(epoch: epoch2, isReachable: false)
+        XCTAssertTrue(afterReachabilityDrop.shouldSend)
+        XCTAssertTrue(afterReachabilityDrop.allowReplay)
+        state.markDispatched(epoch: epoch2, isReachable: false, includesBackgroundRoute: true)
+        XCTAssertFalse(state.evaluate(epoch: epoch2, isReachable: false).shouldSend)
+    }
+
+    func testUnscopedLiveTransportDoesNotSpinRecoveryForHistoricalPeerBacklog() async throws {
+        let fixture = try await Fixture()
+        _ = try await fixture.archive.receiveReconcileRequest(fixture.request())
+        let scheduled = expectation(description: "Recovery schedules once Watch watermark or local inbox work exists")
+        let sleeper = PhoneReceiptRecoverySleeper(expectations: [scheduled])
+        addTeardownBlock { await sleeper.cancelAll() }
+
+        let coordinator = PhoneReceiveCoordinator(archive: fixture.archive, controls: fixture.controls, identity: fixture.identity,
+            recoverySleep: { try await sleeper.sleep($0) })
+        let transport = try WatchConnectivityTransport(preserveFile: { _, _ in },
+            preserveControl: { try fixture.controls.preserve($0) }, event: { _ in })
+        coordinator.attach(transport)
+        await coordinator.receive(.activationChanged(.activated))
+
+        // With live transport and nil selectedWatchWatermark, historical receipts/responses cannot be dispatched yet
+        // and must not spin an infinite background recovery loop.
+        await coordinator.reconcile()
+        try await Task.sleep(for: .milliseconds(50))
+        let unscopedDelays = await sleeper.durations
+        XCTAssertTrue(unscopedDelays.isEmpty, "Unscoped live transport should not spin recovery on inactive peer backlog")
+
+        // Once the active Watch identifies itself, normal scoped recovery resumes immediately.
+        let clock = try await fixture.selectWatch(on: coordinator)
+        await coordinator.receive(.selectedWatchStatusReceived(try fixture.snapshot(revision: 1),
+            origin: .applicationContextCallback, context: clock.receive()))
+        await fulfillment(of: [scheduled], timeout: 5)
+        let scopedDelays = await sleeper.durations
+        XCTAssertEqual(scopedDelays, [.seconds(30)])
+    }
+
+    func testInlineControlReplyDrainsPendingReceiptsDuringStagedCompanionUpdate() async throws {
+        let fixture = try await Fixture()
+        // Stage a second chunk from the same Watch (new epoch) so receipt_outbox has 2 pending receipts.
+        var writer = try PCM16SegmentWriter(
+            directory: fixture.root.appendingPathComponent("capture-second"),
+            sessionID: fixture.session, epochID: UUID(),
+            sourceDeviceID: fixture.source, sourceBuild: "182",
+            sourceKind: .watch, wallClockAnchor: Date().addingTimeInterval(60), timezoneOffset: 28800
+        )
+        _ = try writer.append([Int16](repeating: 1, count: 1600))
+        let secondChunk = try XCTUnwrap(writer.finish())
+        guard case .accepted(let secondReceipt) = try await fixture.archive.commitReceivedChunk(
+            fixture.archive.inbox.preserve(fileURL: secondChunk.audioURL, envelope: secondChunk.envelope)
+        ) else {
+            return XCTFail("Expected second chunk to commit")
+        }
+
+        let coordinator = fixture.coordinator()
+        let clock = SelectedWatchEventClock()
+        await coordinator.receive(.selectedWatchChanged(clock.select(
+            activation: .activated, peerState: .companionNotInstalled, directoryURL: nil)))
+        XCTAssertEqual(coordinator.peerState, .companionNotInstalled)
+
+        // Any interactive Watch control (e.g. captureMark) during companionNotInstalled keeps the event
+        // in controls for reconcile() AND piggybacks pending receipts onto the replyHandler.
+        let mark = try CaptureMark(sessionID: fixture.session, epochID: fixture.epoch, sourceDeviceID: fixture.source, sourceFrame: 1600)
+        try fixture.controls.preserve(.captureMark(mark))
+        let markReply = await coordinator.inlineControlReply(for: .captureMark(mark))
+        guard case .receiptBatch(let initialBatch) = markReply else {
+            return XCTFail("Expected piggybacked receiptBatch reply during companionNotInstalled, got \(String(describing: markReply))")
+        }
+        XCTAssertEqual(Set(initialBatch.items.map(\.chunkID)), Set([fixture.receipt.chunkID, secondReceipt.chunkID]))
+        XCTAssertTrue(try fixture.controls.pending().contains(.captureMark(mark)),
+                      "Capture events must remain in ControlInbox so reconcile() still projects them")
+
+        // When Watch acknowledges the first receipt interactively, inlineControlReply applies it immediately
+        // and chains the remaining unacknowledged receipt onto the replyHandler.
+        let appliedFirst = ReceiptApplied(receipt: fixture.receipt)
+        try fixture.controls.preserve(.receiptApplied(appliedFirst))
+        let chainedReply = await coordinator.inlineControlReply(for: .receiptApplied(appliedFirst))
+        guard case .receipt(let remaining) = chainedReply else {
+            return XCTFail("Expected remaining receipt chained in reply, got \(String(describing: chainedReply))")
+        }
+        XCTAssertEqual(remaining.chunkID, secondReceipt.chunkID)
+        XCTAssertFalse(try fixture.controls.pending().contains(.receiptApplied(appliedFirst)),
+                       "Inline-applied receiptApplied must be removed from ControlInbox")
+
+        // Acknowledging the last receipt drains the outbox cleanly (reply == nil).
+        let appliedSecond = ReceiptApplied(receipt: secondReceipt)
+        try fixture.controls.preserve(.receiptApplied(appliedSecond))
+        let finalReply = await coordinator.inlineControlReply(for: .receiptApplied(appliedSecond))
+        XCTAssertNil(finalReply)
+        let pendingCount = try await fixture.archive.pendingReceiptCount(sourceDeviceID: fixture.source)
+        XCTAssertEqual(pendingCount, 0)
+
+        // When peerState == .available, inlineControlReply stays out of receiptApplied's way (normal transferUserInfo owns it).
+        let directory = fixture.root.appendingPathComponent("selected-watch-available", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        await coordinator.receive(.selectedWatchChanged(clock.select(
+            activation: .activated, peerState: .available, directoryURL: directory)))
+        XCTAssertEqual(coordinator.peerState, .available)
+        let normalReply = await coordinator.inlineControlReply(for: .captureMark(mark))
+        XCTAssertNil(normalReply)
+    }
 }
 
 private actor PhoneReceiptRecoverySleeper {

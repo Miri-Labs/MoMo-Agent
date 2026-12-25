@@ -3,6 +3,7 @@ import argparse
 import base64
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -13,7 +14,7 @@ import secrets
 import sys
 import time
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientConnectorError, ClientError, ClientSession, ClientTimeout, web
 # Isolated Python omits the script directory; import siblings from this signed bundle.
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -25,11 +26,21 @@ from desktop_control import DesktopBridge, DesktopFrameFeed
 
 
 AUDIO_UPLOAD_PATHS = {'/context/v1/audio/chunks', '/context/v1/audio/chunks/batch'}
+ATTACHMENT_UPLOAD_PATH = '/momo/v1/conversation/attachments'
+MAX_ATTACHMENT_UPLOAD_BYTES = 50 * 1024 * 1024
+BODY_READ_IDLE_TIMEOUT = 30.0
+TAILNET_IPV4_NET = ipaddress.ip_network('100.64.0.0/10')
+TAILNET_IPV6_NET = ipaddress.ip_network('fd7a:115c:a1e0::/48')
+TAILNET_AUTHENTICATED = web.RequestKey('tailnet-authenticated', bool)
 UPLOAD_STAGE = web.RequestKey('audio-upload-stage', str)
 UPLOAD_ERROR = web.RequestKey('audio-upload-error', str)
 
 
 class AccessService:
+    last_tailnet_goodput_mono = None
+    last_tailnet_goodput_wall = None
+    body_read_idle_timeout = BODY_READ_IDLE_TIMEOUT
+
     def __init__(self, data, *, native_relay=False):
         self.data = Path(data)
         self.connection = json.loads((self.data / 'connection.json').read_text())
@@ -45,8 +56,56 @@ class AccessService:
         self.rtc = RTCTransport(self)
         self.desktop = DesktopBridge(self)
         self.last_stall = None
+        self.last_tailnet_goodput_mono = None
+        self.last_tailnet_goodput_wall = None
         # Per-process epoch token (Orca stale-handle guard): clients detect daemon restarts and resync state.
         self.runtime_epoch = secrets.token_hex(8)
+
+    @staticmethod
+    def _is_tailnet_forwarded(request):
+        xff_headers = request.headers.getall('X-Forwarded-For', ())
+        if not xff_headers:
+            return False
+        # Go ReverseProxy (`momo_proxy.go`) and `tailscale serve` append the verified peer IP rightmost.
+        peer = xff_headers[-1].split(',')[-1].strip()
+        if not peer:
+            return False
+        try:
+            ip = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
+        return ip in TAILNET_IPV4_NET or ip in TAILNET_IPV6_NET
+
+    def note_tailnet_goodput(self, request):
+        if request.get(TAILNET_AUTHENTICATED):
+            self.last_tailnet_goodput_mono = time.monotonic()
+            self.last_tailnet_goodput_wall = time.time()
+
+    async def _read_body_with_idle_timeout(self, request, *, idle_timeout=None):
+        timeout = self.body_read_idle_timeout if idle_timeout is None else idle_timeout
+        max_size = getattr(request, '_client_max_size', 8 * 1024 * 1024 + 65536)
+        if request.content_length is not None and max_size and request.content_length > max_size:
+            raise web.HTTPRequestEntityTooLarge(max_size=max_size, actual_size=request.content_length)
+        if type(request).read is not web.BaseRequest.read:
+            data = await asyncio.wait_for(request.read(), timeout=timeout)
+            if data:
+                self.note_tailnet_goodput(request)
+            return data
+        buf = bytearray()
+        iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
+            except StopAsyncIteration:
+                break
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if max_size and len(buf) > max_size:
+                raise web.HTTPRequestEntityTooLarge(max_size=max_size, actual_size=len(buf))
+            self.note_tailnet_goodput(request)
+        return bytes(buf)
 
     async def monitor_event_loop_stall(self):
         """Record severe Mac event-loop/CPU stalls so mobile clients distinguish host freeze from network drops."""
@@ -139,9 +198,13 @@ class AccessService:
         long_speech_op = context and path.startswith(('/v1/audio/', '/v1/speech/', '/v1/voiceprints/', '/v1/transcription/'))
         long_connector_op = context and path.startswith('/v1/connectors')
         long_diagnostics_op = (not context) and path.startswith('/momo/v1/diagnostics/')
+        long_briefing_op = (not context) and path == '/momo/v1/briefing/regenerate'
+        long_attachment_op = (not context) and (
+            path == ATTACHMENT_UPLOAD_PATH or path.startswith('/momo/v1/conversation/attachments/')
+        )
         total_timeout = (
-            300 if (context and path == '/v1/connectors/sync')
-            else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60)
+            300 if ((context and path == '/v1/connectors/sync') or long_attachment_op)
+            else (240 if long_briefing_op else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60))
         )
         timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=total_timeout, sock_connect=10)
         return await self.session.request(method, url, data=body, headers=h, allow_redirects=False, timeout=timeout)
@@ -155,10 +218,20 @@ class AccessService:
         if self.invitation and (self.invitation['expires'] <= time.time() or
                 self.invitation['endpoint'] != url and not self.invitation['endpoint'].startswith('http://127.0.0.1:')):
             self.store.invalidate_invitations(); self.invitation = None
+        goodput_age = None
+        if self.last_tailnet_goodput_mono is not None:
+            mono_age = max(0.0, time.monotonic() - self.last_tailnet_goodput_mono)
+            # Python `time.monotonic()` (`mach_absolute_time`) pauses during macOS system sleep;
+            # take max with forward wall-clock delta so post-sleep age never under-reports, while
+            # ignoring backward NTP wall-clock jumps.
+            wall_ts = self.last_tailnet_goodput_wall
+            wall_age = (time.time() - wall_ts) if wall_ts is not None else -1.0
+            goodput_age = round(max(mono_age, wall_age) if wall_age >= 0 else mono_age, 3)
         return {'agent_online': online, 'tunnel': self.provider.state, 'backup_relay': self.tunnel.backup_relay_state(),
                 'devices': self.store.devices(),
                 'invitation': self.invitation, 'paired_device_id': self.paired_device_id,
-                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status()}
+                'connection': self.public_connection(f'http://127.0.0.1:{self.port}'), 'webrtc': self.rtc.status(),
+                'tailnet_goodput_age_s': goodput_age}
 
     def token(self, request):
         auth = request.headers.get('Authorization', '')
@@ -181,6 +254,8 @@ class AccessService:
                 result['connection'] = self.public_connection(row['endpoint'])
             return web.json_response(result)
         if not self.store.authorized(self.token(request)): raise web.HTTPUnauthorized()
+        if self._is_tailnet_forwarded(request):
+            request[TAILNET_AUTHENTICATED] = True
         if path == '/pair/revoke' and request.method == 'POST' and not request.query_string:
             # Self-revocation only. Never accept a device identifier from the caller.
             device_id = self.store.device_id(self.token(request))
@@ -214,13 +289,21 @@ class AccessService:
                          and request.headers.get('Accept') == 'text/event-stream'):
             return await self.stream(request, target)
         headers = {'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
-        for passthrough in ('Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta', 'X-MoMo-Filename', 'X-MoMo-Device-Kind'):
+        for passthrough in (
+            'Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta',
+            'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language', 'X-MoMo-Prefetch',
+            'X-MoMo-Upload-SHA256', 'X-MoMo-Upload-Offset', 'X-MoMo-Upload-Total',
+        ):
             if passthrough in request.headers:
                 headers[passthrough] = request.headers[passthrough]
+        if request.method == 'POST' and target == ATTACHMENT_UPLOAD_PATH:
+            return await self._proxy_attachment_upload(request, target, headers)
+        if request.method == 'GET' and target.startswith('/momo/v1/conversation/attachments/'):
+            return await self._proxy_attachment_download(request, target, headers)
         has_body = request.method in ('POST', 'PATCH', 'PUT', 'DELETE')
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
-        body = await request.read() if has_body else None
+        body = await self._read_body_with_idle_timeout(request) if has_body else None
         if has_body:
             request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, target, body, context, headers) as response:
@@ -240,7 +323,7 @@ class AccessService:
             if has_body:
                 request[UPLOAD_STAGE] = 'mac-response'
             resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
-            for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At'):
+            for fwd in ('Retry-After', 'Accept-Ranges', 'Content-Range', 'X-MoMo-Chunk-Recorded-At', 'X-Content-Type-Options'):
                 if fwd in response.headers:
                     resp_headers[fwd] = response.headers[fwd]
             outgoing = web.Response(status=response.status, body=data, content_type=response.content_type,
@@ -258,8 +341,10 @@ class AccessService:
                     '/momo/v1/briefing/edition',
                     '/context/v1/sources',
                     '/context/v1/source',
+                    '/context/v1/source/delta',
                     '/context/v1/memories',
-                    '/context/v1/summaries', '/context/v1/summaries/lookup',
+                    '/context/v1/memories/graph',
+                    '/context/v1/summaries', '/context/v1/summaries/lookup', '/context/v1/summaries/completed',
                     '/context/v1/life-illustrations/manifest',
                     '/context/v1/audio/chunks/batch-status',
                 }
@@ -272,6 +357,100 @@ class AccessService:
                 else:
                     outgoing.enable_compression()
             return outgoing
+
+    async def _proxy_attachment_upload(self, request, target, headers):
+        if request.content_length is not None and request.content_length > MAX_ATTACHMENT_UPLOAD_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
+                actual_size=request.content_length,
+            )
+        request[UPLOAD_STAGE] = 'await-mac-headers'
+        overflow = False
+        body_read_error = False
+
+        async def _bounded_chunks():
+            nonlocal overflow, body_read_error
+            total = 0
+            request[UPLOAD_STAGE] = 'receive-body'
+            try:
+                iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(iterator.__anext__(), timeout=self.body_read_idle_timeout)
+                    except StopAsyncIteration:
+                        break
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_ATTACHMENT_UPLOAD_BYTES:
+                        overflow = True
+                        raise web.HTTPRequestEntityTooLarge(
+                            max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
+                            actual_size=total,
+                        )
+                    self.note_tailnet_goodput(request)
+                    yield chunk
+            except web.HTTPRequestEntityTooLarge:
+                raise
+            except (OSError, ClientError, asyncio.TimeoutError):
+                body_read_error = True
+                raise
+            request[UPLOAD_STAGE] = 'await-mac-headers'
+
+        try:
+            async with await self.upstream('POST', target, _bounded_chunks(), False, headers, streaming=True) as response:
+                request[UPLOAD_STAGE] = 'read-mac-response'
+                data = await response.read()
+                request[UPLOAD_STAGE] = 'mac-response'
+                resp_headers = {'Cache-Control': response.headers.get('Cache-Control', 'no-store')}
+                for fwd in ('Retry-After', 'X-Content-Type-Options'):
+                    if fwd in response.headers:
+                        resp_headers[fwd] = response.headers[fwd]
+                return web.Response(
+                    status=response.status,
+                    body=data,
+                    content_type=response.content_type,
+                    headers=resp_headers,
+                )
+        except web.HTTPRequestEntityTooLarge:
+            raise
+        except ClientConnectorError:
+            request[UPLOAD_STAGE] = 'await-mac-headers'
+            raise
+        except (OSError, ClientError, asyncio.TimeoutError):
+            if overflow:
+                raise web.HTTPRequestEntityTooLarge(
+                    max_size=MAX_ATTACHMENT_UPLOAD_BYTES,
+                    actual_size=MAX_ATTACHMENT_UPLOAD_BYTES + 1,
+                )
+            if not body_read_error:
+                request[UPLOAD_STAGE] = 'await-mac-headers'
+            raise
+
+    async def _proxy_attachment_download(self, request, target, headers):
+        async with await self.upstream('GET', target, None, False, headers, streaming=True) as upstream:
+            if upstream.status != 200:
+                err_body = await upstream.read()
+                return web.Response(
+                    status=upstream.status,
+                    body=err_body,
+                    content_type=upstream.content_type,
+                    headers={'Cache-Control': 'no-store'},
+                )
+            resp_headers = {
+                'Content-Type': upstream.headers.get('Content-Type', 'application/octet-stream'),
+                'Cache-Control': upstream.headers.get('Cache-Control', 'no-store'),
+            }
+            for fwd in ('Content-Length', 'X-Content-Type-Options'):
+                if fwd in upstream.headers:
+                    resp_headers[fwd] = upstream.headers[fwd]
+            response = web.StreamResponse(status=upstream.status, headers=resp_headers)
+            await response.prepare(request)
+            async for chunk in upstream.content.iter_chunked(64 * 1024):
+                if chunk:
+                    await response.write(chunk)
+            await response.write_eof()
+            return response
 
     async def desktop_frames(self, request):
         feed = DesktopFrameFeed(self.desktop, self.token(request))
@@ -299,10 +478,11 @@ class AccessService:
     async def stream(self, request, path):
         headers = {'Accept': 'text/event-stream', 'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
         if 'Last-Event-ID' in request.headers: headers['Last-Event-ID'] = request.headers['Last-Event-ID']
+        if 'X-MoMo-Language' in request.headers: headers['X-MoMo-Language'] = request.headers['X-MoMo-Language']
         has_body = request.method == 'POST'
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'
-        body = await request.read() if has_body else None
+        body = await self._read_body_with_idle_timeout(request) if has_body else None
         if has_body:
             request[UPLOAD_STAGE] = 'await-mac-headers'
         async with await self.upstream(request.method, path, body=body, headers=headers, streaming=True) as upstream:
@@ -385,6 +565,8 @@ class AccessService:
             else:
                 await self.tunnel.configure_backup_relay(body.get('endpoint'), body.get('registration_key', ''))
         elif path == '/tunnel/wake':
+            self.last_tailnet_goodput_mono = None
+            self.last_tailnet_goodput_wall = None
             if self.tunnel.enabled:
                 if isinstance(self.provider, RelayTunnel):
                     await self.provider.wake()
@@ -432,6 +614,7 @@ async def errors(request, handler):
                 {'error': {'code': 'request_timeout', 'message': '请求体传输中断，请重试。'}},
                 status=408,
             )
+            response.force_close()
         else:
             response = web.json_response(
                 {'error': {'code': 'unavailable', 'message': 'Mac Agent 暂时不可用，请检查运行状态。'}},
@@ -455,7 +638,8 @@ def public_application(service):
     # or a subscription whose response stays open until the phone disconnects.
     routes = {'/v1/capabilities', '/pair/identity', '/momo/v1/conversation',
               '/momo/v1/conversation/snapshot', '/momo/v1/conversation/subscribe',
-              '/momo/v1/conversation/messages', '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
+              '/momo/v1/conversation/messages', '/momo/v1/conversation/attachments',
+              '/momo/v1/conversation/runs', '/momo/v1/conversation/read',
               '/momo/v1/conversation/works',
               '/momo/v1/conversation/feedback', '/momo/v1/conversation/choices/respond',
               '/momo/v1/memories/learned-preferences',
@@ -468,9 +652,9 @@ def public_application(service):
               '/momo/v1/briefing/edition',
               '/momo/v1/model/quota',
               '/momo/v1/diagnostics/upload',
-              '/context/v1/sources', '/context/v1/source', '/context/v1/memories',
-              '/context/v1/summaries', '/context/v1/summaries/lookup',
-              '/context/v1/health', '/context/v1/phone-sources', '/context/v1/device-telemetry', '/context/v1/keyboard-diag',
+              '/context/v1/sources', '/context/v1/source', '/context/v1/source/delta', '/context/v1/memories', '/context/v1/memories/graph',
+              '/context/v1/summaries', '/context/v1/summaries/lookup', '/context/v1/summaries/completed',
+              '/context/v1/health', '/context/v1/phone-sources', '/context/v1/timeline-day-context', '/context/v1/device-telemetry', '/context/v1/keyboard-diag',
               '/context/v1/audio/chunks', '/context/v1/audio/chunks/batch',
               '/context/v1/audio/chunks/batch-status', '/context/v1/audio/stream', '/context/v1/audio/clip',
               '/context/v1/life-illustrations/manifest',
@@ -493,6 +677,7 @@ def public_application(service):
             request.path in routes
             or request.path.startswith('/momo/v1/briefing/reading/image/')
             or request.path.startswith('/momo/v1/scheduled-tasks/')
+            or request.path.startswith('/momo/v1/conversation/attachments/')
         )
         if logged_route and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key] = attempt
@@ -507,6 +692,8 @@ def public_application(service):
         return response
 
     async def record_headers(request, response):
+        if 200 <= response.status < 300:
+            service.note_tailnet_goodput(request)
         if attempt := request.get(attempt_key):
             log.info('%.3f %s response %d', time.time(), attempt, response.status)
 

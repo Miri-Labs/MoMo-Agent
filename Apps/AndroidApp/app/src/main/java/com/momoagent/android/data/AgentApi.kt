@@ -1,11 +1,15 @@
 package com.momoagent.android.data
 
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -411,12 +415,74 @@ class AgentApi(
         json.encodeToString(LearnedPreferenceRevokeBody(ruleID = ruleID, restore = restore)),
     )
 
+    fun uploadConversationAttachment(
+        connection: AgentConnection,
+        credential: String,
+        bytes: ByteArray,
+        mediaType: String,
+        filename: String,
+        operationID: String,
+    ): UploadedAttachmentReceipt {
+        require(bytes.isNotEmpty() && bytes.size <= AgentAttachment.MAX_ATTACHMENT_BYTES) {
+            "attachment too large"
+        }
+        val safeFilename = URLEncoder.encode(
+            filename.replace("\r", "").replace("\n", "").take(256).ifBlank { "attachment" },
+            "UTF-8",
+        )
+        val contentMediaType = runCatching { mediaType.toMediaType().toString() }
+            .getOrDefault("application/octet-stream")
+        val receipt: UploadedAttachmentReceipt = executeJson(
+            method = "POST",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/attachments"),
+            headers = authHeaders(connection, credential) + mapOf(
+                "Content-Type" to contentMediaType,
+                "Idempotency-Key" to operationID,
+                "X-MoMo-Filename" to safeFilename,
+                "Accept" to "application/json",
+            ),
+            body = bytes,
+            connection = connection,
+            timeoutMs = 180_000L,
+        )
+        val expectedSha256 = sha256Hex(bytes)
+        if (receipt.byteCount != bytes.size || receipt.assetSha256 != expectedSha256) {
+            throw IOException("Uploaded attachment integrity check failed")
+        }
+        return receipt
+    }
+
+    fun downloadConversationAttachment(
+        connection: AgentConnection,
+        credential: String,
+        sha256: String,
+    ): ByteArray {
+        require(Regex("^[a-f0-9]{64}$").matches(sha256)) { "invalid attachment digest" }
+        val headers = authHeaders(connection, credential) - "Content-Type"
+        val bytes = executeBytes(
+            method = "GET",
+            fullUrl = join(connection.baseURL, "momo/v1/conversation/attachments/$sha256"),
+            headers = headers,
+            connection = connection,
+            timeoutMs = 180_000L,
+            maxResponseBytes = AgentAttachment.MAX_ATTACHMENT_BYTES,
+        )
+        if (sha256Hex(bytes) != sha256) {
+            throw IOException("Downloaded attachment integrity check failed")
+        }
+        return bytes
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(Locale.ROOT, it) }
+
     fun sendMessage(
         connection: AgentConnection,
         credential: String,
         content: String,
         operationID: String,
         attachments: List<AgentAttachment> = emptyList(),
+        replyTo: ChatReplyReference? = null,
     ): AgentRun {
         val body = json.encodeToString(
             MessageBody(
@@ -424,6 +490,7 @@ class AgentApi(
                 content = content,
                 intent = "new",
                 attachments = attachments.takeIf { it.isNotEmpty() },
+                replyTo = replyTo?.takeIf { it.messageID.isNotBlank() && it.excerpt.isNotBlank() },
             ),
         ).toByteArray(Charsets.UTF_8)
         val timeoutMs = if (body.size > 32 * 1024) {
@@ -1692,8 +1759,16 @@ class AgentApi(
         mapOf(
             "Authorization" to "Bearer $credential",
             "X-MoMo-Session-Key" to "momo:${connection.assistantID.lowercase()}",
+            "X-MoMo-Language" to currentAppLanguageHeader(),
             "Content-Type" to "application/json",
         )
+
+    private fun currentAppLanguageHeader(): String = when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+        "zh" -> "zh-Hans"
+        "ja" -> "ja"
+        "ko" -> "ko"
+        else -> "en"
+    }
 
     private inline fun <reified T> executeJson(
         method: String,
@@ -1764,6 +1839,7 @@ class AgentApi(
         body: ByteArray? = null,
         connection: AgentConnection,
         timeoutMs: Long = 30_000L,
+        maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
     ): ByteArray = executeBytes(
         method = method,
         fullUrl = fullUrl,
@@ -1774,6 +1850,7 @@ class AgentApi(
         relayCode = connection.relayCode,
         tlsSHA256 = connection.tlsSHA256,
         timeoutMs = timeoutMs,
+        maxResponseBytes = maxResponseBytes,
     )
 
     private fun executeBytes(
@@ -1786,17 +1863,18 @@ class AgentApi(
         relayCode: String?,
         tlsSHA256: String?,
         timeoutMs: Long = 30_000L,
+        maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
     ): ByteArray {
         // Only synchronous RPC callers need a bridge. Route probes and streams suspend directly.
         if (network == "relay") return runBlocking {
-            relayBytes(method, fullUrl, headers, body, endpoint, relayCode, timeoutMs)
+            relayBytes(method, fullUrl, headers, body, endpoint, relayCode, timeoutMs, maxResponseBytes)
         }
         val request = buildOkHttpRequest(method, fullUrl, headers, body)
         val call = clientFor(tlsSHA256, timeoutMs).newCall(request)
         synchronousCalls.add(call)
         try {
             if (transportsClosed) throw IOException("Pairing session closed")
-            return call.execute().readBytesOrThrow()
+            return call.execute().readBytesOrThrow(maxResponseBytes)
         } finally {
             synchronousCalls.remove(call)
         }
@@ -1838,6 +1916,7 @@ class AgentApi(
         endpoint: String,
         relayCode: String?,
         timeoutMs: Long,
+        maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
     ): ByteArray {
         val response = relay.execute(
             endpoint = endpoint,
@@ -1847,6 +1926,7 @@ class AgentApi(
             headers = headers,
             body = body,
             timeoutMs = timeoutMs,
+            maxResponseBytes = maxResponseBytes,
         )
         if (response.status !in 200..299) {
             throw AgentHttpException(response.status, response.body.toString(Charsets.UTF_8).take(512))
@@ -1854,10 +1934,33 @@ class AgentApi(
         return response.body
     }
 
-    private fun Response.readBytesOrThrow(): ByteArray = use {
-        val bytes = body?.bytes() ?: ByteArray(0)
-        if (!isSuccessful) throw AgentHttpException(code, bytes.toString(Charsets.UTF_8).take(512))
-        bytes
+    private fun Response.readBytesOrThrow(maxBytes: Int = DEFAULT_MAX_RESPONSE_BYTES): ByteArray = use {
+        if (!isSuccessful) {
+            val errBody = body?.byteStream()?.use { stream ->
+                val buf = ByteArray(512)
+                val n = stream.read(buf)
+                if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+            }.orEmpty()
+            throw AgentHttpException(code, errBody)
+        }
+        val responseBody = body ?: return ByteArray(0)
+        val declared = responseBody.contentLength()
+        if (declared > maxBytes.toLong()) {
+            throw IOException("Response exceeds ${maxBytes / 1_048_576} MiB limit")
+        }
+        val out = ByteArrayOutputStream(if (declared in 1..65_536) declared.toInt() else 8_192)
+        val buffer = ByteArray(32 * 1024)
+        val stream = responseBody.byteStream()
+        while (true) {
+            val read = stream.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            if (out.size().toLong() + read.toLong() > maxBytes.toLong()) {
+                throw IOException("Response exceeds ${maxBytes / 1_048_576} MiB limit")
+            }
+            out.write(buffer, 0, read)
+        }
+        out.toByteArray()
     }
 
     private fun openSse(
@@ -1915,7 +2018,16 @@ class AgentApi(
                 }
 
                 override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                    close(t ?: AgentHttpException(response?.code ?: 0, "Stream failed with HTTP ${response?.code}"))
+                    val failure = if (response != null && !response.isSuccessful) {
+                        val raw = response.use { res ->
+                            runCatching { res.body?.string()?.take(512).orEmpty() }.getOrDefault("")
+                        }
+                        AgentHttpException(response.code, raw)
+                    } else {
+                        response?.close()
+                        t ?: AgentHttpException(0, "Stream failed")
+                    }
+                    close(failure)
                 }
 
                 override fun onClosed(eventSource: EventSource) {
@@ -1998,6 +2110,7 @@ class AgentApi(
 }
 
 private const val STREAM_IDLE_TIMEOUT_MS = 45_000L
+private const val DEFAULT_MAX_RESPONSE_BYTES = 8 * 1_048_576
 
 internal suspend fun RelayStream.nextStreamChunk(timeoutMs: Long = STREAM_IDLE_TIMEOUT_MS): ByteArray? {
     val result = withTimeoutOrNull(timeoutMs) { chunks.receiveCatching() }
@@ -2055,6 +2168,7 @@ class AgentHttpException(
     val status: Int,
     val rawBody: String,
     val errorCode: String? = extractErrorCode(rawBody),
+    val errorMessage: String? = extractErrorMessage(rawBody),
 ) : IOException("HTTP $status: $rawBody") {
     val isDomainNotFound: Boolean
         get() = status == 404 && errorCode == "not_found"
@@ -2064,9 +2178,21 @@ class AgentHttpException(
             val trimmed = body.trim()
             if (!trimmed.startsWith("{")) return null
             return runCatching {
-                val root = Json.parseToJsonElement(trimmed).jsonObject
-                val errObj = root["error"]?.jsonObject ?: return null
-                errObj["code"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                val root = Json.parseToJsonElement(trimmed) as? JsonObject ?: return null
+                val errObj = root["error"] as? JsonObject ?: return null
+                (errObj["code"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        }
+
+        internal fun extractErrorMessage(body: String): String? {
+            val trimmed = body.trim()
+            if (!trimmed.startsWith("{")) return null
+            return runCatching {
+                val root = Json.parseToJsonElement(trimmed) as? JsonObject ?: return null
+                val nested = (root["error"] as? JsonObject)?.get("message")?.let { it as? JsonPrimitive }?.contentOrNull
+                val directErr = (root["error"] as? JsonPrimitive)?.contentOrNull
+                val topMsg = (root["message"] as? JsonPrimitive)?.contentOrNull
+                (nested ?: directErr ?: topMsg)?.trim()?.takeIf { it.isNotEmpty() }
             }.getOrNull()
         }
     }

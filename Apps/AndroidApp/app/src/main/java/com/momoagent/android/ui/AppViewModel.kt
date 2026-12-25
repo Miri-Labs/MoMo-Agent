@@ -204,7 +204,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val app = getApplication<Application>()
         val recDir = File(app.filesDir, "recordings")
         val recBytes = directorySize(recDir)
-        val cacheBytes = directorySize(app.cacheDir)
+        val cacheBytes = directorySize(app.cacheDir) +
+            directorySize(File(app.filesDir, "context-cache")) +
+            directorySize(File(app.filesDir, "vault-blobs"))
         val dbFile = app.getDatabasePath("momo_audio_ledger.sqlite")
         val dbBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
             File(dbFile.path + "-wal").let { if (it.exists()) it.length() else 0L }
@@ -252,7 +254,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deferPairing() {
         pairing.clear()
-        advance(SetupStep.Deferred)
+        if (storedPairing != null) {
+            advance(SetupStep.Completed)
+        } else {
+            advance(SetupStep.Deferred)
+        }
     }
 
     fun scan(payload: String) {
@@ -329,9 +335,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         conversationStore?.setDraft(value)
     }
 
-    fun addAttachment(value: AgentAttachment) {
-        conversationStore?.addAttachment(value)
-    }
+    fun addAttachment(value: AgentAttachment): Boolean =
+        conversationStore?.addAttachment(value) == true
 
     fun removeAttachment(id: String) {
         conversationStore?.removeAttachment(id)
@@ -399,15 +404,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         sessionRoot.cancel()
         audioUploadCoordinator?.stop()
         conversationStore?.stop()
+        contextStore?.stop()
         audioPlayback?.stop()
         api.closeTransports()
         CaptureController.stopAndAwait(app)
         sessionRoot.join()
         clearBrowserData(app)
         withContext(Dispatchers.IO) {
-            wipePairingFiles(app.filesDir, app.cacheDir)
-            ledger.clearAll()
             store.clear()
+            runCatching { ledger.clearAll() }
+            runCatching { wipePairingFiles(app.filesDir, app.cacheDir) }
         }
         sessionRoot = SupervisorJob(viewModelScope.coroutineContext[Job])
         promotionJob = null
@@ -422,6 +428,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         contextStore = null
         audioPlayback = null
         storedPairing = null
+        pairing.clear()
         setup = SetupStep.Connect
         store.saveSetupStep("connect")
         if (sessionRoot.isActive) api.resumeTransports()
@@ -480,6 +487,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         promotionJob?.cancel()
         audioUploadCoordinator?.stop()
         conversationStore?.stop()
+        contextStore?.stop()
         audioPlayback?.stop()
         routeCatalog = saved.connection.primaryRoute()?.let { primary ->
             ConnectionRouteCatalog(primary, saved.connection.alternateRoutes.orEmpty())
@@ -488,6 +496,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val cacheDir = getApplication<Application>().cacheDir
         val todayCache = File(cacheDir, "today-cache-${saved.connection.assistantID}.json")
         val contextCache = File(cacheDir, "context-cache-${saved.connection.assistantID}.json")
+        val sourcesCacheDir = File(getApplication<Application>().filesDir, "context-cache")
 
         val ctxStore = ContextStore(
             api = api,
@@ -495,6 +504,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             connection = saved.connection,
             credential = saved.credential,
             cacheFile = contextCache,
+            cacheDir = sourcesCacheDir,
         )
         val tdStore = TodayStore(
             api = api,

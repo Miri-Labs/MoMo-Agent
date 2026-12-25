@@ -389,4 +389,35 @@ struct FileAttemptLedgerTests {
         journal.confirm(chunkID: id)
         #expect(try !state.allowsInteractiveAudioBlock(file))
     }
+
+    @Test func hasStalledOutstandingDetectsLongZeroProgressWithoutMutatingAttempts() throws {
+        let first = try envelope(), second = try envelope()
+        let start = Date(timeIntervalSince1970: 10_000)
+        let threshold: TimeInterval = 30 * 60
+        var journal = FileAttemptLedger()
+        #expect(!journal.hasStalledOutstanding(olderThan: threshold, now: start))
+
+        _ = try journal.begin(first, now: start)
+        #expect(!journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(29 * 60)))
+        #expect(journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(30 * 60)))
+        #expect(journal.attempts[first.manifest.chunkID]?.cancellationRequestedAt == nil)
+        #expect(journal.attempts[first.manifest.chunkID]?.outstanding == true)
+
+        // Admitting another zero-progress file does not clear a head-of-line stalled queue.
+        let secondID = try journal.begin(second, now: start.addingTimeInterval(31 * 60))
+        #expect(journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(32 * 60)))
+
+        // Actual byte progress on any outstanding transfer clears the stalled indicator until it stalls again.
+        try journal.observe(envelope: second, attemptID: secondID, completedUnits: 1_024, now: start.addingTimeInterval(32 * 60))
+        #expect(!journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(35 * 60)))
+        #expect(journal.hasStalledOutstanding(olderThan: threshold, now: start.addingTimeInterval(62 * 60)))
+
+        // Cancelling outstanding attempts clears the active stalled state once none remain uncancelled.
+        let atWatchdog = start.addingTimeInterval(FileAttemptLedger.backgroundLease + 62 * 60)
+        for candidate in journal.stalledCandidates(now: atWatchdog, limit: 4, stallLease: FileAttemptLedger.backgroundLease) {
+            let cancelled = journal.requestCancellation(candidate, now: atWatchdog, stallLease: FileAttemptLedger.backgroundLease)
+            #expect(cancelled)
+        }
+        #expect(!journal.hasStalledOutstanding(olderThan: threshold, now: atWatchdog))
+    }
 }

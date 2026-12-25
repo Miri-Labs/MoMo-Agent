@@ -50,6 +50,10 @@ struct PhoneSourcesSettingsView: View {
                 }
                 Text(kind.scope)
                     .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                if kind == .visits {
+                    Text("开启后，若在 Apple Watch「录音信息」中同时启用「地点上下文与自动续录」，手表端记录的大致区域也会补充到你的时间轴与手账。")
+                        .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                }
                 if kind == .motion && sources.authorization(.motion) == "unavailable" {
                     Text("此设备不支持运动与出行状态检测。")
                         .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)

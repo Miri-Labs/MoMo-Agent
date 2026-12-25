@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -148,7 +149,8 @@ fun MacSpeechSettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .imePadding(),
     ) {
         SubSettingsTopBar(
             title = stringResource(R.string.settings_mac_speech),
@@ -296,7 +298,6 @@ fun SpeakerProfilesScreen(
     viewModel: AppViewModel,
     onBack: () -> Unit,
 ) {
-    BackHandler(onBack = onBack)
     val palette = LocalMoMoPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -319,6 +320,17 @@ fun SpeakerProfilesScreen(
     var busyMessage by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val sampleSession = rememberVoiceClipSession()
+
+    val navigateUp: () -> Unit = {
+        if (selected != null) {
+            sampleSession.cancel()
+            playback?.stop()
+            selected = null
+        } else {
+            onBack()
+        }
+    }
+    BackHandler(onBack = navigateUp)
 
     DisposableEffect(selected?.id) {
         onDispose { sampleSession.cancel() }
@@ -363,14 +375,7 @@ fun SpeakerProfilesScreen(
     Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
         SubSettingsTopBar(
             title = selected?.name ?: stringResource(R.string.settings_speakers),
-            onBack = {
-                if (selected != null) {
-                    sampleSession.cancel()
-                    selected = null
-                } else {
-                    onBack()
-                }
-            },
+            onBack = navigateUp,
             trailing = {
                 if (selected == null) {
                     IconButton(onClick = { showCreate = true }) {

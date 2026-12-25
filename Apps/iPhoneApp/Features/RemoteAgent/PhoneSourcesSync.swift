@@ -15,9 +15,11 @@ import MoMoContracts
     func authorize(_ kind: PhoneSourceKind) async throws
     func setVisitsEnabled(_ enabled: Bool) throws
     func foregroundVisitsIfEnabled()
+    func recordWatchLocationAnchor(latitude: Double, longitude: Double, accuracy: Double, sampledAt: TimeInterval)
     func canPromptBackgroundVisits() -> Bool
     func requestBackgroundVisits()
     func read(_ kind: PhoneSourceKind, from: Date, to: Date) async throws -> [PhoneSourceSnapshot.Record]
+    func bestVisitCoordinate(forDayKey dayKey: String, calendar: Calendar) -> (latitude: Double, longitude: Double)?
 }
 
 extension PhoneSourcesReading {
@@ -26,8 +28,10 @@ extension PhoneSourcesReading {
         set { }
     }
     func foregroundVisitsIfEnabled() {}
+    func recordWatchLocationAnchor(latitude: Double, longitude: Double, accuracy: Double, sampledAt: TimeInterval) {}
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool { false }
     func canPromptBackgroundVisits() -> Bool { true }
+    func bestVisitCoordinate(forDayKey dayKey: String, calendar: Calendar) -> (latitude: Double, longitude: Double)? { nil }
 }
 
 @MainActor @Observable
@@ -125,6 +129,10 @@ final class PhoneSourcesSync {
         }
     }
     func preference(_ kind: PhoneSourceKind) -> Preference { state.sources[kind.rawValue] ?? Preference() }
+    func bestVisitCoordinate(forDayKey dayKey: String, calendar: Calendar = .current) -> (latitude: Double, longitude: Double)? {
+        guard preference(.visits).enabled else { return nil }
+        return reader.bestVisitCoordinate(forDayKey: dayKey, calendar: calendar)
+    }
     func canPromptAuthorization(_ kind: PhoneSourceKind) -> Bool { _ = authorizationRevision; return reader.canPromptAuthorization(kind) }
     func canPromptBackgroundVisits() -> Bool { _ = authorizationRevision; return reader.canPromptBackgroundVisits() }
     func authorization(_ kind: PhoneSourceKind) -> String { _ = authorizationRevision; return reader.authorization(kind) }
@@ -171,6 +179,23 @@ final class PhoneSourcesSync {
         polling?.cancel(); polling = nil
         coalescedChangeTask?.cancel(); coalescedChangeTask = nil
         dirtyKinds.removeAll()
+    }
+
+    func ingestWatchLocationAnchor(from observation: WatchStatusObservation?, expectedLibraryID: UUID) {
+        guard preference(.visits).enabled,
+              let observation,
+              case .watch(let status) = observation.snapshot.payload else { return }
+        if let receiverID = status.receiverLibraryInstanceID, receiverID != expectedLibraryID { return }
+        guard let latitude = status.locationLatitude,
+              let longitude = status.locationLongitude,
+              let accuracy = status.locationAccuracy,
+              let sampledAt = status.locationSampledAt else { return }
+        reader.recordWatchLocationAnchor(
+            latitude: latitude,
+            longitude: longitude,
+            accuracy: accuracy,
+            sampledAt: sampledAt
+        )
     }
     func refreshAll(skipIfUnchanged: Bool = false) async {
         for kind in PhoneSourceKind.allCases {

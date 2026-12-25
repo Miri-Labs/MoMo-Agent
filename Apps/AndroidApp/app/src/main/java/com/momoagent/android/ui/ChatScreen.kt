@@ -74,6 +74,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -127,6 +128,7 @@ import com.momoagent.android.remote.MemoryLinkResult
 import com.momoagent.android.remote.RecordingLinkResult
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
@@ -205,6 +207,7 @@ fun ChatScreen(
     var attachmentFailure by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<AgentAttachment?>(null) }
     var copyBubble by remember { mutableStateOf<PressedBubbleInfo?>(null) }
+    var previewAction by remember { mutableStateOf("preview") }
     var linkRecording by remember { mutableStateOf<RecordingLinkResult.Found?>(null) }
     var linkMemory by remember { mutableStateOf<ContextMemory?>(null) }
     var linkFailure by remember { mutableStateOf<LinkFailure?>(null) }
@@ -355,39 +358,62 @@ fun ChatScreen(
         }
     }
 
-    fun addImage(uri: Uri) {
-        if (store.state.value.attachments.size >= 4) {
+    fun addImages(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (store.state.value.attachments.size + uris.size > AgentAttachment.MAX_ATTACHMENT_COUNT) {
             attachmentFailure = context.getString(R.string.chat_attachment_limit)
             return
         }
         scope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { imageAttachment(context, uri) } }
-            result.onSuccess { store.addAttachment(it) }
-                .onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+            for (uri in uris) {
+                if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
+                    attachmentFailure = context.getString(R.string.chat_attachment_limit)
+                    break
+                }
+                val result = withContext(Dispatchers.IO) { runCatching { imageAttachment(context, uri) } }
+                result.onSuccess { item ->
+                    if (!store.addAttachment(item)) {
+                        val resId = if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
+                            R.string.chat_attachment_limit
+                        } else {
+                            R.string.chat_attachment_invalid
+                        }
+                        attachmentFailure = context.getString(resId)
+                    }
+                }.onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+            }
         }
     }
 
     fun addDocument(uri: Uri) {
-        if (store.state.value.attachments.size >= 4) {
+        if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
             attachmentFailure = context.getString(R.string.chat_attachment_limit)
             return
         }
         scope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { documentAttachment(context, uri) } }
-            result.onSuccess { store.addAttachment(it) }
-                .onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+            result.onSuccess { item ->
+                if (!store.addAttachment(item)) {
+                    val resId = if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
+                        R.string.chat_attachment_limit
+                    } else {
+                        R.string.chat_attachment_invalid
+                    }
+                    attachmentFailure = context.getString(resId)
+                }
+            }.onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
         }
     }
 
     val photoLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4),
+        ActivityResultContracts.PickMultipleVisualMedia(AgentAttachment.MAX_ATTACHMENT_COUNT),
     ) { uris ->
-        uris.take(4).forEach(::addImage)
+        addImages(uris)
     }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
         val uri = pendingCameraUri
         pendingCameraUri = null
-        if (saved && uri != null) addImage(uri)
+        if (saved && uri != null) addImages(listOf(uri))
     }
     fun launchCamera() {
         scope.launch {
@@ -513,7 +539,11 @@ fun ChatScreen(
                 }
                 "attachment" -> {
                     val id = value.optString("attachmentID")
-                    findAttachment(store.state.value, id)?.let { preview = it }
+                    val action = value.optString("action").ifBlank { "preview" }
+                    findAttachment(store.state.value, id)?.let {
+                        previewAction = action
+                        preview = it
+                    }
                 }
             }
         }
@@ -714,7 +744,10 @@ fun ChatScreen(
                 onDraftChange = store::setDraft,
                 onAdd = { showingAdd = true },
                 onRemove = store::removeAttachment,
-                onPreview = { preview = it },
+                onPreview = {
+                    previewAction = "preview"
+                    preview = it
+                },
                 onSend = store::send,
                 onMic = { onMicTap() },
             )
@@ -795,8 +828,13 @@ fun ChatScreen(
     preview?.let { item ->
         RichAttachmentPreview(
             attachment = item,
+            action = previewAction,
+            loadRemoteBytes = { store.resolveAttachmentBytes(it) },
             onOpenLink = ::openAgentLink,
-            onClose = { preview = null },
+            onClose = {
+                preview = null
+                previewAction = "preview"
+            },
         )
     }
 
@@ -833,6 +871,7 @@ fun ChatScreen(
             state = state,
             onPreviewAttachment = { att ->
                 showingTasks = false
+                previewAction = "preview"
                 preview = att
             },
             onDismiss = {
@@ -1855,6 +1894,8 @@ private fun findAttachment(state: ConversationState, id: String): AgentAttachmen
         .firstOrNull { it.id == id }?.let { return it }
     state.outgoing.asSequence().flatMap { it.attachments.asSequence() }
         .firstOrNull { it.id == id }?.let { return it }
+    state.workDetail?.attachments.orEmpty()
+        .firstOrNull { it.id == id }?.let { return it }
     return state.attachments.firstOrNull { it.id == id }
 }
 
@@ -1863,82 +1904,96 @@ private fun copyText(context: Context, value: String) {
     clipboard.setPrimaryClip(ClipData.newPlainText("MoMo", value))
 }
 
-private fun imageAttachment(context: Context, uri: Uri): AgentAttachment {
-    val decoded = decodeScaledImage(context, uri, maxSide = 1536)
-        ?: throw IllegalArgumentException("cannot decode image")
-    val encoded = compressJpegToLimit(decoded, maxBytes = 1_048_576, fallbackMaxSide = 1024)
-        ?: throw IllegalArgumentException("image too large")
-    val preview = previewJpeg(decoded) ?: throw IllegalArgumentException("cannot preview image")
-    val baseName = displayName(context, uri, "image.jpg")
-    val normalizedName = if (baseName.contains('.')) {
-        baseName.substringBeforeLast('.') + ".jpg"
-    } else {
-        "$baseName.jpg"
+internal fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(64 * 1024)
+    var total = 0
+    while (true) {
+        val read = stream.read(buffer)
+        if (read <= 0) break
+        total += read
+        if (total > maxBytes) throw IllegalArgumentException("attachment too large")
+        output.write(buffer, 0, read)
     }
+    return output.toByteArray()
+}
+
+private fun declaredSize(context: Context, uri: Uri): Long? = runCatching {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+    }
+}.getOrNull()
+
+private fun imageAttachment(context: Context, uri: Uri): AgentAttachment {
+    val resolver = context.contentResolver
+    val name = displayName(context, uri, "image.jpg")
+    val ext = name.substringAfterLast('.', "").lowercase()
+    val rawMime = resolver.getType(uri)?.lowercase().orEmpty()
+    val mime = when {
+        rawMime in AgentAttachment.SUPPORTED_IMAGE_MEDIA_TYPES -> rawMime
+        rawMime == "image/jpg" -> "image/jpeg"
+        ext in setOf("jpg", "jpeg") -> "image/jpeg"
+        ext == "png" -> "image/png"
+        ext == "webp" -> "image/webp"
+        ext == "heic" -> "image/heic"
+        ext == "heif" -> "image/heif"
+        ext == "gif" -> "image/gif"
+        else -> throw IllegalArgumentException("unsupported image")
+    }
+    val knownSize = declaredSize(context, uri)
+    if (knownSize != null && knownSize > AgentAttachment.MAX_ATTACHMENT_BYTES) {
+        throw IllegalArgumentException("image too large")
+    }
+    val bytes = resolver.openInputStream(uri)?.use { stream ->
+        readBoundedBytes(stream, AgentAttachment.MAX_ATTACHMENT_BYTES)
+    } ?: throw IllegalArgumentException("cannot read image")
+    if (bytes.isEmpty()) throw IllegalArgumentException("image too large")
+    val bitmap = decodeThumbnailBitmap(context, uri, bytes, maxSide = 512)
+        ?: throw IllegalArgumentException("cannot decode image")
+    val preview = previewJpeg(bitmap) ?: throw IllegalArgumentException("cannot preview image")
     return AgentAttachment(
         id = UUID.randomUUID().toString().lowercase(),
-        name = normalizedName,
+        name = name,
         kind = "image",
-        mediaType = "image/jpeg",
-        byteCount = encoded.size,
-        data = Base64.encodeToString(encoded, Base64.NO_WRAP),
+        mediaType = mime,
+        byteCount = bytes.size,
+        data = Base64.encodeToString(bytes, Base64.NO_WRAP),
         preview = Base64.encodeToString(preview, Base64.NO_WRAP),
     )
 }
 
-private fun decodeScaledImage(context: Context, uri: Uri, maxSide: Int): Bitmap? {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        val source = ImageDecoder.createSource(context.contentResolver, uri)
-        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            val w = info.size.width
-            val h = info.size.height
-            val longest = maxOf(w, h)
-            if (longest > maxSide && longest > 0) {
-                val scale = maxSide.toFloat() / longest.toFloat()
-                decoder.setTargetSize(
-                    (w * scale).toInt().coerceAtLeast(1),
-                    (h * scale).toInt().coerceAtLeast(1),
-                )
-            }
-        }
-    }
+internal fun decodeBoundedBitmap(bytes: ByteArray, maxSide: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    if (longest <= 0) return null
     var sample = 1
-    while (longest > 0 && (longest / sample) > maxSide * 2) {
+    while (longest / (sample * 2) >= maxSide) {
         sample *= 2
     }
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-    val bitmap = context.contentResolver.openInputStream(uri)?.use {
-        BitmapFactory.decodeStream(it, null, decodeOpts)
-    } ?: return null
-    val currentMax = maxOf(bitmap.width, bitmap.height)
-    if (currentMax <= maxSide) return bitmap
-    val scale = maxSide.toFloat() / currentMax.toFloat()
-    return bitmap.scale(
-        (bitmap.width * scale).toInt().coerceAtLeast(1),
-        (bitmap.height * scale).toInt().coerceAtLeast(1),
-    )
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
 }
 
-private fun compressJpegToLimit(source: Bitmap, maxBytes: Int, fallbackMaxSide: Int): ByteArray? {
-    val candidates = mutableListOf(source)
-    val longest = maxOf(source.width, source.height)
-    if (longest > fallbackMaxSide) {
-        val scale = fallbackMaxSide.toFloat() / longest.toFloat()
-        candidates += source.scale(
-            (source.width * scale).toInt().coerceAtLeast(1),
-            (source.height * scale).toInt().coerceAtLeast(1),
-        )
-    }
-    for (candidate in candidates) {
-        for (quality in intArrayOf(72, 60, 48, 36, 28)) {
-            val output = ByteArrayOutputStream()
-            candidate.compress(Bitmap.CompressFormat.JPEG, quality, output)
-            if (output.size() <= maxBytes) return output.toByteArray()
-        }
+private fun decodeThumbnailBitmap(context: Context, uri: Uri, bytes: ByteArray, maxSide: Int): Bitmap? {
+    decodeBoundedBitmap(bytes, maxSide)?.let { return it }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        return runCatching {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width
+                val h = info.size.height
+                val longest = maxOf(w, h)
+                if (longest > maxSide && longest > 0) {
+                    val scale = maxSide.toFloat() / longest.toFloat()
+                    decoder.setTargetSize(
+                        (w * scale).toInt().coerceAtLeast(1),
+                        (h * scale).toInt().coerceAtLeast(1),
+                    )
+                }
+            }
+        }.getOrNull()
     }
     return null
 }
@@ -1967,19 +2022,10 @@ private fun documentAttachment(context: Context, uri: Uri): AgentAttachment {
     if (!supportedMime && extension !in SUPPORTED_TEXT_EXTENSIONS) {
         throw IllegalArgumentException("unsupported document")
     }
-    val maxBytes = 256_000
-    val rawBytes = resolver.openInputStream(uri)?.use { input ->
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(8_192)
-        var total = 0
-        while (true) {
-            val read = input.read(buf)
-            if (read <= 0) break
-            total += read
-            if (total > maxBytes) throw IllegalArgumentException("document too large")
-            out.write(buf, 0, read)
-        }
-        out.toByteArray()
+    val knownSize = declaredSize(context, uri)
+    if (knownSize != null && knownSize > 256_000L) throw IllegalArgumentException("document too large")
+    val rawBytes = resolver.openInputStream(uri)?.use { stream ->
+        readBoundedBytes(stream, 256_000)
     } ?: throw IllegalArgumentException("cannot read document")
     val text = rawBytes.toString(Charsets.UTF_8)
     if (text.isBlank() || text.indexOf('\u0000') >= 0) throw IllegalArgumentException("unsupported document")

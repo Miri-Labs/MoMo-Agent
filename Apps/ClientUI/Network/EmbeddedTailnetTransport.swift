@@ -12,10 +12,12 @@ enum TailnetLane: String, CaseIterable {
             self = ["frame", "frames"].contains(url.lastPathComponent) ? .desktopMedia : .desktopControl
         } else if path == "/momo/v1/conversation/subscribe" || (path.hasPrefix("/v1/runs/") && path.hasSuffix("/events")) {
             self = .events
-        } else if path == "/momo/v1/conversation/messages", (request.httpBody?.count ?? 0) > 32 * 1024 {
-            // Isolate large photo/file chat uploads onto their own h2c lane so they neither head-of-line
-            // block lightweight interactive RPCs/probes nor get killed when `.interactive` probes reset
-            // or stall behind multi-MB `.bulk` audio chunk uploads over DERP.
+        } else if path == "/momo/v1/conversation/attachments"
+                    || path.hasPrefix("/momo/v1/conversation/attachments/")
+                    || (path == "/momo/v1/conversation/messages" && (request.httpBody?.count ?? 0) > 32 * 1024) {
+            // Isolate large photo/file chat uploads and binary attachment downloads onto their own h2c lane
+            // so they neither head-of-line block lightweight interactive RPCs/probes nor get killed when
+            // `.interactive` probes reset or stall behind multi-MB `.bulk` audio chunk uploads over DERP.
             self = .attachments
         } else if path.hasPrefix("/context/v1/life-illustrations/")
                     || path.hasPrefix("/momo/v1/briefing/reading/image/")
@@ -141,10 +143,14 @@ struct EmbeddedTailnetTransport: AgentTransport {
         let method = (request.httpMethod ?? "GET").uppercased()
         let idempotent = ["GET", "HEAD"].contains(method) || request.value(forHTTPHeaderField: "Idempotency-Key") != nil
         guard idempotent else { return false }
+        let isLargeBody = (request.httpBody?.count ?? 0) > 32 * 1024
         if nsError.domain == NSURLErrorDomain {
             let code = URLError.Code(rawValue: nsError.code)
-            if (code == .timedOut || code == .networkConnectionLost), (request.httpBody?.count ?? 0) > 32 * 1024 {
-                // The peer may already have received the body. Let the upload queue own the next attempt.
+            if isLargeBody, code != .badURL {
+                // Large (>32 KB) uploads may already have transmitted bytes before failing with
+                // timeout, connection loss, or Go h2c stream/connection reset (`.cannotConnectToHost`).
+                // Never blindly duplicate a multi-MB body in a hidden 200ms transport retry; let the
+                // owning upload coordinator (AudioUploadCoordinator / resumable attachment uploader) handle it.
                 return false
             }
             if code == .timedOut, elapsed >= .seconds(2) {
@@ -153,12 +159,13 @@ struct EmbeddedTailnetTransport: AgentTransport {
             }
             return [.badURL, .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(code)
         }
+        if isLargeBody { return false }
         return AgentTransportFailure.isSocketOrLinkFailure(error)
     }
 }
 
 final class TailnetChunkStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let maximumBufferedBytes = 16 * 1024 * 1024
+    private static let maximumBufferedBytes = 56 * 1024 * 1024
 
     private let lock = NSLock()
     private let originalRequest: URLRequest

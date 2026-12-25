@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -63,6 +65,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -157,6 +160,10 @@ fun MemoryScreen(
     val expandedFolders = remember { mutableStateMapOf<String, Boolean>() }
 
     if (contextStore != null && showingLearnedPreferences) {
+        DisposableEffect(contextStore) {
+            contextStore.enterLearnedPreferencesPane()
+            onDispose { contextStore.exitLearnedPreferencesPane() }
+        }
         val state by contextStore.state.collectAsStateWithLifecycle()
         LearnedPreferencesPane(
             state = state,
@@ -170,7 +177,7 @@ fun MemoryScreen(
         return
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().imePadding()) {
         PageHeader(
             title = stringResource(R.string.memory_title),
             onRefresh = contextStore?.let {
@@ -768,6 +775,14 @@ private fun LearnedPreferencesPane(
     var editingRuleID by remember { mutableStateOf<String?>(null) }
     var editDraft by remember { mutableStateOf("") }
 
+    BackHandler {
+        if (editingRuleID != null) {
+            editingRuleID = null
+        } else {
+            onBack()
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (!state.learnedPreferencesLoaded && !state.learnedPreferencesLoading) {
             onReload()
@@ -784,7 +799,7 @@ private fun LearnedPreferencesPane(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
+    Column(modifier = Modifier.fillMaxSize().background(palette.canvas).imePadding()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()

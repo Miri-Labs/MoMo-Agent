@@ -36,11 +36,17 @@ internal suspend fun clearBrowserData(context: Context) {
 }
 
 internal fun wipePairingFiles(filesDir: File, cacheDir: File) {
-    check(File(filesDir, "recordings").deleteRecursively())
-    val caches = setOf("audio-cache", "shares", "camera", "dictation")
-    for (child in checkNotNull(cacheDir.listFiles())) {
-        if (child.name.startsWith("today-cache-") || child.name.startsWith("context-cache-") || child.name in caches) {
-            check(child.deleteRecursively())
+    for (dirName in listOf("recordings", "context-cache", "vault-blobs")) {
+        runCatching { File(filesDir, dirName).deleteRecursively() }
+    }
+    val caches = setOf("audio-cache", "audio_playback_cache", "shares", "camera", "dictation")
+    for (child in cacheDir.listFiles().orEmpty()) {
+        if (child.name.startsWith("today-cache-") ||
+            child.name.startsWith("context-cache-") ||
+            child.name.startsWith("momo-video-") ||
+            child.name in caches
+        ) {
+            runCatching { child.deleteRecursively() }
         }
     }
 }

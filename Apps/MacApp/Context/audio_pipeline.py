@@ -483,6 +483,9 @@ def init_audio_pipeline_schema(db: sqlite3.Connection) -> None:
     )
     db.execute("CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_time ON audio_chunks(source_id, recorded_at, chunk_seq, chunk_id)")
     db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audio_chunks_source_acoustic ON audio_chunks(source_id) WHERE acoustic_tags IS NOT NULL"
+    )
+    db.execute(
         """
         CREATE TABLE IF NOT EXISTS transcription_windows (
             window_id TEXT PRIMARY KEY,
@@ -662,11 +665,19 @@ class MacSpeechBridgeClient:
             payload["end_sec"] = end_sec
         return self._call("POST", "/internal/v1/embed", payload, timeout=60.0)
 
-    def dictate(self, audio_path: str, hotwords: list[str] | None = None) -> dict[str, Any]:
+    def dictate(
+        self,
+        audio_path: str,
+        hotwords: list[str] | None = None,
+        language_hint: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"audio_path": audio_path, "hotwords": hotwords or []}
+        if language_hint:
+            payload["language_hint"] = language_hint
         return self._call(
             "POST",
             "/internal/v1/dictate",
-            {"audio_path": audio_path, "hotwords": hotwords or []},
+            payload,
             timeout=120.0,
         )
 
@@ -2194,7 +2205,8 @@ class AudioPipeline:
             return _mark_window_failure(str(exc), retryable=False)
 
         elapsed = time.perf_counter() - t0
-        segments = resp.get("segments") or []
+        from timeline_events import clean_ingested_segments
+        segments = clean_ingested_segments(resp.get("segments") or [])
         speaker_embeddings = resp.get("speaker_embeddings") or []
 
         # Map each concatenated window offset back to exact wall-clock timestamps & owning chunk_id
@@ -2687,7 +2699,11 @@ class AudioPipeline:
         try:
             settings = self.read_settings()
             hotwords = self.voiceprints.build_hotwords(settings.get("custom_hotwords") or [])
-            return speech_bridge.dictate(str(tmp_path), hotwords=hotwords)
+            return speech_bridge.dictate(
+                str(tmp_path),
+                hotwords=hotwords,
+                language_hint=settings.get("language_hint"),
+            )
         finally:
             try:
                 tmp_path.unlink()

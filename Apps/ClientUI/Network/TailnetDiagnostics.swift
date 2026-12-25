@@ -226,6 +226,7 @@ final class TailnetDiagnostics: @unchecked Sendable {
         guard let path = url?.path else { return nil }
         switch path {
         case "/momo/v1/conversation/messages": return "messages"
+        case "/momo/v1/conversation/attachments": return "conversation-attachment"
         case "/momo/v1/conversation/works": return "work-overview"
         case "/momo/v1/scheduled-tasks": return "scheduled-tasks"
         case "/momo/v1/conversation/runs": return "runs"
@@ -259,16 +260,21 @@ final class TailnetDiagnostics: @unchecked Sendable {
         case "/context/v1/voiceprints/guests/dismiss": return "voiceprint-guest-dismiss"
         case "/context/v1/summaries": return "recording-summaries"
         case "/context/v1/summaries/lookup": return "recording-summaries"
+        case "/context/v1/summaries/completed": return "recording-summaries"
         case "/context/v1/sources": return "sources"
         case "/context/v1/source": return "source-text"
+        case "/context/v1/source/delta": return "source-delta"
         case "/context/v1/memories": return "memories"
+        case "/context/v1/memories/graph": return "memory-graph"
         case "/context/v1/health": return "health"
         case "/context/v1/phone-sources": return "phone-sources"
+        case "/context/v1/timeline-day-context": return "timeline-day-context"
         case "/context/v1/device-telemetry": return "device-telemetry"
         case "/context/v1/keyboard-diag": return "keyboard-diag"
         default:
             if path.hasPrefix("/momo/v1/scheduled-tasks/") { return "scheduled-tasks-action" }
             if path.hasPrefix("/momo/v1/briefing/reading/image/") { return "interest-reading-image" }
+            if path.hasPrefix("/momo/v1/conversation/attachments/") { return "conversation-attachment" }
             if path.hasPrefix("/desktop/") {
                 return ["frame", "frames", "status"].contains(url?.lastPathComponent ?? "") ? "desktop-" + (url?.lastPathComponent ?? "") : "desktop-control"
             }

@@ -35,6 +35,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -67,7 +68,7 @@ data class TranscriptDetail(
         val selected = requireNotNull(window)
         val started = requireNotNull(selected.recordedAt ?: source.recordedAt).toLong()
         val offset = selected.timezoneOffset ?: ZoneId.systemDefault().rules.getOffset(Instant.ofEpochSecond(started)).totalSeconds
-        // Mac indexes one newline between spans in Unicode scalar offsets, but hashes two.
+        // Mac indexes one newline between spans in Unicode scalar offsets, and hashes canonical speaker-independent paragraphs.
         var position = 0
         val text = spans.filter { span ->
             val start = position
@@ -75,10 +76,31 @@ data class TranscriptDetail(
             start < selected.end && position - 1 > selected.offset
         }.joinToString("\n\n") { it.text }
         require(text.isNotBlank())
-        val fingerprint = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+        val fingerprint = canonicalSummaryFingerprint(text)
         return SummaryInput(source.id.substringBefore('/'), "$started-$offset", fingerprint, text)
     }
+}
+
+private val speakerTagPrefixRegex = Regex("""^\[([^\[\]\r\n]{1,32})][\s\p{Z}]*""")
+private val preservedBracketTagRegex = Regex(
+    """^(?:\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}(?::\d{2})?|MoMo\s|近期|日期参考|说话人归属提醒|本次新增|⚠️)""",
+)
+
+internal fun canonicalSummaryFingerprint(rawText: String): String {
+    val normalizedParagraphs = rawText.replace("\r\n", "\n").replace('\r', '\n')
+        .split("\n\n")
+        .mapNotNull { paragraph ->
+            var body = paragraph.trim { it.isWhitespace() }
+            val match = speakerTagPrefixRegex.find(body)
+            val tag = match?.groupValues?.get(1)?.trim { it.isWhitespace() }.orEmpty()
+            if (match != null && tag.isNotEmpty() && !preservedBracketTagRegex.containsMatchIn(tag)) {
+                body = body.substring(match.range.last + 1).trim { it.isWhitespace() }
+            }
+            body.takeIf { it.hasTranscriptContent() }
+        }
+    val canonical = if (normalizedParagraphs.isNotEmpty()) normalizedParagraphs.joinToString("\n\n") else rawText.trim { it.isWhitespace() }
+    return MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
 }
 
 internal data class SummaryInput(val library: String, val window: String, val fingerprint: String, val text: String)
@@ -149,19 +171,30 @@ data class ContextState(
 
 @Serializable
 private data class ContextDiskCache(
+    val instanceID: String = "",
+    val workspaceID: String = "",
     val memoriesRevision: Long = 0L,
     val memories: List<ContextMemory> = emptyList(),
     val sources: List<ContextSource> = emptyList(),
     val illustrations: List<LifeIllustrationItem> = emptyList(),
 )
 
-/** View of the Mac v0.8.38 context APIs used by Memory, Transcripts, Life Illustrations, and Settings. */
+@Serializable
+private data class SourcesDiskCache(
+    val schemaVersion: Int = 1,
+    val instanceID: String,
+    val workspaceID: String,
+    val sources: List<ContextSource> = emptyList(),
+)
+
+/** View of the Mac context APIs used by Memory, Transcripts, Life Illustrations, and Settings. */
 class ContextStore(
     private val api: AgentApi,
     private val scope: CoroutineScope,
     connection: AgentConnection,
     private val credential: String,
     private val cacheFile: File? = null,
+    private val cacheDir: File? = null,
 ) {
     @Volatile
     private var connection: AgentConnection = connection
@@ -169,6 +202,11 @@ class ContextStore(
 
     private val _state = MutableStateFlow(ContextState())
     val state: StateFlow<ContextState> = _state
+    private val cacheJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    @Volatile private var hasLiveSources = false
+    @Volatile private var learnedPreferencesPaneEpoch = 0L
+    @Volatile private var learnedPreferencesPaneOpen = false
+    private var hydrateJob: Job? = null
     private var memoriesJob: Job? = null
     private var learnedPreferencesJob: Job? = null
     private var sourcesJob: Job? = null
@@ -194,6 +232,82 @@ class ContextStore(
 
     fun updateConnection(next: AgentConnection) {
         connection = next
+    }
+
+    init {
+        hydrateSourcesDiskCache()
+    }
+
+    fun stop() {
+        restoreJob?.cancel()
+        hydrateJob?.cancel()
+        memoriesJob?.cancel()
+        learnedPreferencesJob?.cancel()
+        sourcesJob?.cancel()
+        illustrationsJob?.cancel()
+        detailJob?.cancel()
+        searchJob?.cancel()
+    }
+
+    private fun sourcesCacheFile(): File? = cacheDir?.let { File(it, "sources-cache-v1.json") }
+
+    private fun hydrateSourcesDiskCache() {
+        val file = sourcesCacheFile() ?: return
+        hydrateJob = scope.launch {
+            val cached = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!file.isFile || file.length() > MAX_SOURCES_CACHE_BYTES) return@runCatching null
+                    val decoded = cacheJson.decodeFromString<SourcesDiskCache>(file.readText())
+                    if (decoded.schemaVersion != 1 ||
+                        decoded.instanceID != connection.instanceID ||
+                        decoded.workspaceID != connection.workspaceID ||
+                        decoded.sources.isEmpty()
+                    ) {
+                        null
+                    } else {
+                        decoded.sources
+                    }
+                }.getOrNull()
+            }
+            if (cached != null && !hasLiveSources) {
+                _state.update { current ->
+                    if (hasLiveSources || current.sources.isNotEmpty()) current
+                    else current.copy(sources = cached, sourcesLoading = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun persistSourcesDiskCache(items: List<ContextSource>) {
+        val file = sourcesCacheFile() ?: return
+        withContext(Dispatchers.IO + NonCancellable) {
+            runCatching {
+                val payload = cacheJson.encodeToString(
+                    SourcesDiskCache(
+                        schemaVersion = 1,
+                        instanceID = connection.instanceID,
+                        workspaceID = connection.workspaceID,
+                        sources = items,
+                    ),
+                )
+                val bytes = payload.toByteArray(Charsets.UTF_8)
+                if (bytes.size > MAX_SOURCES_CACHE_BYTES) return@runCatching
+                synchronized(diskWriteLock) {
+                    file.parentFile?.mkdirs()
+                    val temp = File(file.parentFile, "${file.name}.tmp")
+                    temp.writeBytes(bytes)
+                    if (!temp.renameTo(file)) {
+                        file.writeBytes(bytes)
+                        temp.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_SOURCES_CACHE_BYTES = 16 * 1024 * 1024
+        private val diskWriteLock = Any()
     }
 
     fun loadAll() {
@@ -362,18 +476,40 @@ class ContextStore(
         _state.update { it.copy(learnedPreferencesActionError = null) }
     }
 
-    private fun extractPreferenceActionError(error: Exception): String {
-        if (error is AgentHttpException) {
-            val raw = error.message.orEmpty().substringAfter("HTTP ${error.status}: ", "").trim()
-            val parsed = runCatching {
-                val root = Json.parseToJsonElement(raw).jsonObject
-                root["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
-                    ?: root["message"]?.jsonPrimitive?.content
-            }.getOrNull()?.trim()
-            if (!parsed.isNullOrEmpty()) return parsed
-        }
-        return ""
+    fun enterLearnedPreferencesPane() {
+        learnedPreferencesPaneEpoch += 1
+        learnedPreferencesPaneOpen = true
     }
+
+    fun exitLearnedPreferencesPane() {
+        learnedPreferencesPaneOpen = false
+        learnedPreferencesPaneEpoch += 1
+        _state.update { current ->
+            if (current.locallyRevokedPreferenceIDs.isEmpty() &&
+                current.learnedPreferences.items.none { it.status == "revoked" } &&
+                current.learnedPreferencesActionError == null
+            ) {
+                current
+            } else {
+                val nextItems = current.learnedPreferences.items.filterNot {
+                    it.id in current.locallyRevokedPreferenceIDs || it.status == "revoked"
+                }
+                val nextCounts = LearnedPreferencesCounts(
+                    pending = current.learnedPreferences.pendingProposals.size,
+                    active = nextItems.count { it.status == "active" },
+                    observing = nextItems.count { it.status == "observing" },
+                )
+                current.copy(
+                    learnedPreferences = current.learnedPreferences.copy(items = nextItems, counts = nextCounts),
+                    locallyRevokedPreferenceIDs = emptySet(),
+                    learnedPreferencesActionError = null,
+                )
+            }
+        }
+    }
+
+    private fun extractPreferenceActionError(error: Exception): String =
+        (error as? AgentHttpException)?.errorMessage.orEmpty()
 
     fun decideLearnedPreferenceProposal(proposalID: String, action: String) {
         if (proposalID.isBlank() || action !in setOf("approve", "reject")) return
@@ -520,6 +656,7 @@ class ContextStore(
 
     fun revokeLearnedPreference(ruleID: String, restore: Boolean) {
         if (ruleID.isBlank() || ruleID in _state.value.busyPreferenceIDs) return
+        val paneEpochAtStart = learnedPreferencesPaneEpoch
         _state.update {
             it.copy(
                 busyPreferenceIDs = it.busyPreferenceIDs + ruleID,
@@ -533,13 +670,19 @@ class ContextStore(
                     api.revokeLearnedPreference(connection, credential, ruleID, restore, operationID)
                 }
                 _state.update { current ->
-                    val nextRevoked = if (restore) {
-                        current.locallyRevokedPreferenceIDs - ruleID
-                    } else {
-                        current.locallyRevokedPreferenceIDs + ruleID
+                    val stayInPane = learnedPreferencesPaneOpen && learnedPreferencesPaneEpoch == paneEpochAtStart
+                    val nextRevoked = when {
+                        restore -> current.locallyRevokedPreferenceIDs - ruleID
+                        stayInPane -> current.locallyRevokedPreferenceIDs + ruleID
+                        else -> current.locallyRevokedPreferenceIDs - ruleID
                     }
-                    val nextItems = current.learnedPreferences.items.map { item ->
+                    val mapped = current.learnedPreferences.items.map { item ->
                         if (item.id == ruleID) result.item ?: item else item
+                    }
+                    val nextItems = if (!restore && !stayInPane) {
+                        mapped.filterNot { it.id == ruleID || it.status == "revoked" }
+                    } else {
+                        mapped
                     }
                     val nextCounts = LearnedPreferencesCounts(
                         pending = current.learnedPreferences.pendingProposals.size,
@@ -567,11 +710,17 @@ class ContextStore(
         sourcesJob?.cancel()
         sourcesJob = scope.launch {
             restoreJob?.join()
-            _state.update { it.copy(sourcesLoading = true, sourcesFailure = null) }
+            hydrateJob?.join()
+            _state.update { it.copy(sourcesLoading = it.sources.isEmpty(), sourcesFailure = null) }
             try {
                 val items = fetchSources()
+                hasLiveSources = true
                 _state.update {
-                    it.copy(sources = items, sourcesLoading = false, sourcesFailure = null)
+                    it.copy(sources = items, sourcesFailure = null)
+                }
+                persistSourcesDiskCache(items)
+                _state.update {
+                    it.copy(sourcesLoading = false)
                 }
                 val detail = _state.value.detail
                 if (detail != null && detail.source.id == pendingSpeakerRefresh) {
@@ -580,6 +729,14 @@ class ContextStore(
                         val window = fresh.windows.firstOrNull { it.id == detail.window?.id }
                             ?: fresh.windows.firstOrNull { (detail.window?.offset ?: -1) in it.offset until it.end }
                         openSource(fresh, window)
+                    }
+                } else if (detail != null) {
+                    val fresh = items.firstOrNull { it.id == detail.source.id }
+                    if (fresh != null && fresh.revision == detail.source.revision) {
+                        val window = detail.window?.id?.let { wid -> fresh.windows.firstOrNull { it.id == wid } } ?: detail.window
+                        _state.update { cur ->
+                            cur.copy(detail = cur.detail?.copy(source = fresh, window = window))
+                        }
                     }
                 }
                 pendingSpeakerRefresh = null
@@ -835,14 +992,23 @@ class ContextStore(
         if (!file.exists()) return
         runCatching {
             val cached = json.decodeFromString<ContextDiskCache>(file.readText())
-            _state.update {
-                it.copy(
-                    memories = cached.memories,
-                    memoriesRevision = cached.memoriesRevision,
-                    sources = cached.sources,
-                    illustrations = cached.illustrations,
-                    memoriesLoading = cached.memories.isEmpty(),
-                    sourcesLoading = cached.sources.isEmpty(),
+            if ((cached.instanceID.isNotEmpty() && cached.instanceID != connection.instanceID) ||
+                (cached.workspaceID.isNotEmpty() && cached.workspaceID != connection.workspaceID)
+            ) {
+                return
+            }
+            _state.update { current ->
+                val hydrateSources = cacheDir == null && !hasLiveSources && current.sources.isEmpty() && cached.sources.isNotEmpty()
+                val nextSources = if (hydrateSources) cached.sources else current.sources
+                val nextMemories = if (current.memories.isEmpty()) cached.memories else current.memories
+                val nextIllustrations = if (current.illustrations.isEmpty()) cached.illustrations else current.illustrations
+                current.copy(
+                    memories = nextMemories,
+                    memoriesRevision = if (current.memories.isEmpty()) cached.memoriesRevision else current.memoriesRevision,
+                    sources = nextSources,
+                    illustrations = nextIllustrations,
+                    memoriesLoading = nextMemories.isEmpty() && current.memoriesLoading,
+                    sourcesLoading = nextSources.isEmpty() && current.sourcesLoading,
                 )
             }
         }
@@ -857,17 +1023,21 @@ class ContextStore(
                     val current = _state.value
                     file.parentFile?.mkdirs()
                     val tmp = File(file.parentFile, file.name + ".tmp")
-                    tmp.writeText(
-                        json.encodeToString(
-                            ContextDiskCache(
-                                memoriesRevision = current.memoriesRevision,
-                                memories = current.memories,
-                                sources = current.sources,
-                                illustrations = current.illustrations,
-                            ),
+                    val text = json.encodeToString(
+                        ContextDiskCache(
+                            instanceID = connection.instanceID,
+                            workspaceID = connection.workspaceID,
+                            memoriesRevision = current.memoriesRevision,
+                            memories = current.memories,
+                            sources = current.sources,
+                            illustrations = current.illustrations,
                         ),
                     )
-                    tmp.renameTo(file)
+                    tmp.writeText(text)
+                    if (!tmp.renameTo(file)) {
+                        file.writeText(text)
+                        tmp.delete()
+                    }
                 }
             }
         }
@@ -1020,7 +1190,10 @@ class ContextStore(
 
     private suspend fun refreshSourcesAndFind(sessionID: String): ContextSource? {
         val items = fetchSources()
-        _state.update { it.copy(sources = items, sourcesLoading = false, sourcesFailure = null) }
+        hasLiveSources = true
+        _state.update { it.copy(sources = items, sourcesFailure = null) }
+        persistSourcesDiskCache(items)
+        _state.update { it.copy(sourcesLoading = false) }
         return items.firstOrNull { it.matchesSession(sessionID) }
     }
 

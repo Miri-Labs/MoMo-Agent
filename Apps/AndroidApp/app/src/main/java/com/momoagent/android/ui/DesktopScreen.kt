@@ -172,6 +172,10 @@ fun DesktopScreen(store: ConversationStore, onClose: () -> Unit) {
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        androidx.activity.compose.BackHandler(enabled = showKeyboard) {
+            activeModifiers = emptySet()
+            showKeyboard = false
+        }
         val palette = LocalMoMoPalette.current
         Box(Modifier.fillMaxSize().background(palette.canvas)
             .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {

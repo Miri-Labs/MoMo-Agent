@@ -540,7 +540,7 @@ class DesktopRtcClient(
         }
 
         override fun onMessage(buffer: DataChannel.Buffer) {
-            if (isFast || closed.get()) return
+            if (isFast || closed.get() || buffer.binary) return
             if (buffer.data.remaining() > 32_768) return close()
             val data = ByteArray(buffer.data.remaining())
             buffer.data.get(data)

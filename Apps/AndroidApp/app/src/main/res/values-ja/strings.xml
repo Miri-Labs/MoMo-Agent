@@ -71,8 +71,8 @@
     <string name="chat_dismiss">閉じる</string>
     <string name="chat_retry">再試行</string>
     <string name="chat_notice_ok">OK</string>
-    <string name="chat_attachment_invalid">添付ファイルを処理できませんでした。画像は自動リサイズされ、テキストは 256 KB まで対応します。</string>
-    <string name="chat_attachment_limit">添付は最大 4 件までです。</string>
+    <string name="chat_attachment_invalid">1 枚 50 MB 以下（1 メッセージ合計 100 MB 以下）の画像、および 256 KB 以下のプレーンテキストファイルのみ対応しています。</string>
+    <string name="chat_attachment_limit">添付は最大 9 件までです。</string>
     <string name="chat_desktop">デスクトップ</string>
     <string name="chat_copy_title">メッセージ</string>
     <string name="chat_copy_message">メッセージをコピー</string>
@@ -246,7 +246,7 @@
     <string name="transcripts_discuss">この区間について質問</string>
     <string name="transcripts_reference_name">録音参照 · %1$s</string>
     <string name="transcripts_reference_changed">この録音は更新または削除されました。開き直してからお試しください。</string>
-    <string name="transcripts_reference_limit">添付は最大 4 件（録音参照は 1 件まで）です。他の添付を削除してください。</string>
+    <string name="transcripts_reference_limit">添付は最大 9 件（録音参照は 1 件まで）です。他の添付を削除してください。</string>
     <string name="transcripts_discuss_unavailable">録音を引用するには Mac に接続してください。</string>
     <string name="transcripts_discuss_failed">録音参照を追加できませんでした</string>
     <string name="recording_reference_changed">送信前に録音が更新されました。開き直してからお試しください。</string>

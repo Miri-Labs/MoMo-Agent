@@ -40,8 +40,13 @@ extension ArchiveStore {
                     continue
                 }
                 try projectRecordingManifest(sessionID: id)
-                if try row.requireInt(1) > row.requireInt(2) { try projectTranscript(sessionID: id) }
-                try database.execute("DELETE FROM metadata WHERE key=?", [.text("recording_projection_pending/" + id.uuidString)])
+                let pendingKey = "recording_projection_pending/" + id.uuidString
+                let hasPendingMarker = try !database.rows("SELECT 1 FROM metadata WHERE key=? LIMIT 1", [.text(pendingKey)]).isEmpty
+                let transcriptVersion = try row.requireInt(1)
+                if transcriptVersion > (try row.requireInt(2)) || (hasPendingMarker && transcriptVersion > 0) {
+                    try projectTranscript(sessionID: id)
+                }
+                try database.execute("DELETE FROM metadata WHERE key=?", [.text(pendingKey)])
                 cacheVerifiedRecordingFiles(sessionID: id)
             } catch let error as CancellationError {
                 throw error
@@ -67,7 +72,9 @@ extension ArchiveStore {
 
     public func transcriptFileURL(sessionID: UUID, markdown: Bool = true) throws -> URL {
         let document = try readTranscript(sessionID: sessionID)
+        let hasPendingMarker = try !database.rows("SELECT 1 FROM metadata WHERE key=? LIMIT 1", [.text("recording_projection_pending/" + sessionID.uuidString)]).isEmpty
         guard let row = try database.rows("SELECT projection_version,projection_blocked FROM sessions WHERE id=?", [.text(sessionID.uuidString)]).first,
+              !hasPendingMarker,
               row.integer(0) == document.version, row.integer(1) == 0 else { throw ArchiveError.projectionPending }
         let directory = try transcriptDirectory(sessionID: sessionID)
         let url = directory.appendingPathComponent(markdown ? "transcript.md" : "transcript.json")

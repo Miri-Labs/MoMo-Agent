@@ -187,15 +187,18 @@ class TodayStore(
         restoreJob?.join()
         val conn = connectionProvider()
         while (true) {
-            val op = synchronized(outboxQueue) { outboxQueue.firstOrNull() } ?: break
+            if (synchronized(outboxQueue) { outboxQueue.isEmpty() }) break
             if (!writeCache()) break
+            val op = synchronized(outboxQueue) { outboxQueue.firstOrNull() } ?: break
             val created = try {
                 withContext(Dispatchers.IO) { executeOutboxOp(conn, op) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: AgentHttpException) {
                 if (error.status !in 400..499 || error.status in setOf(401, 408, 425, 429)) break
-                _state.update { it.copy(failed = true) }
+                if (error.status != 404) {
+                    _state.update { it.copy(failed = true) }
+                }
                 null
             } catch (_: Exception) {
                 break
@@ -203,7 +206,8 @@ class TodayStore(
             // Commit the acknowledgement and dependent IDs before sending the next operation.
             val committed = withContext(kotlinx.coroutines.NonCancellable) {
                 synchronized(outboxQueue) {
-                    outboxQueue.removeAt(0)
+                    val idx = outboxQueue.indexOfFirst { it.id == op.id }
+                    if (idx >= 0) outboxQueue.removeAt(idx)
                     if (created != null && !op.itemID.isNullOrBlank()) {
                         for (i in outboxQueue.indices) {
                             if (outboxQueue[i].itemID == op.itemID) {
@@ -507,26 +511,38 @@ class TodayStore(
 
     fun toggleReadingSaved(item: InterestReadingItem) {
         val day = _state.value.selectedDay.ifBlank { item.day.ifBlank { null } }
-        val nextSaved = !item.saved
+        if (item.saved) {
+            val removedPending = synchronized(outboxQueue) {
+                outboxQueue.removeAll { it.kind == "reading_saved" && it.itemID == item.id && (it.day == null || it.day == day) }
+            }
+            if (!removedPending) return
+            syncOutboxCount()
+            updateEditionForDay(day) { ed ->
+                ed.copy(
+                    reading = ed.reading.copy(
+                        items = ed.reading.items.map { if (it.id == item.id) it.copy(saved = false) else it },
+                    ),
+                )
+            }
+            return
+        }
         updateEditionForDay(day) { ed ->
             ed.copy(
                 reading = ed.reading.copy(
-                    items = ed.reading.items.map { if (it.id == item.id) it.copy(saved = nextSaved) else it },
+                    items = ed.reading.items.map { if (it.id == item.id) it.copy(saved = true) else it },
                 ),
             )
         }
-        if (nextSaved) {
-            enqueueOutbox(
-                TodayOutboxOp(
-                    kind = "reading_saved",
-                    day = day,
-                    itemID = item.id,
-                    title = item.title,
-                    url = item.url,
-                    topicSlug = item.topicSlug,
-                ),
-            )
-        }
+        enqueueOutbox(
+            TodayOutboxOp(
+                kind = "reading_saved",
+                day = day,
+                itemID = item.id,
+                title = item.title,
+                url = item.url,
+                topicSlug = item.topicSlug,
+            ),
+        )
     }
 
     fun dismissReading(item: InterestReadingItem) {
@@ -732,8 +748,12 @@ class TodayStore(
                     }
                     file.parentFile?.mkdirs()
                     val tmp = File(file.parentFile, file.name + ".tmp")
-                    tmp.writeText(json.encodeToString(snapshot))
-                    check(tmp.renameTo(file))
+                    val text = json.encodeToString(snapshot)
+                    tmp.writeText(text)
+                    if (!tmp.renameTo(file)) {
+                        file.writeText(text)
+                        tmp.delete()
+                    }
                     true
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -797,17 +817,27 @@ class TodayStore(
                         heading.contains("リズム") || heading.contains("리듬") -> {
                         rhythmLead = body.replace(Regex("^[-*]\\s+", RegexOption.MULTILINE), "").trim()
                     }
-                    heading.contains("脉络") || heading.contains("进展") ||
+                    heading.contains("脉络") || heading.contains("进展") || heading.contains("留意") ||
                         low.contains("pulse") || low.contains("progress") || low.contains("highlights") ||
-                        heading.contains("流れ") || heading.contains("脉絡") || heading.contains("흐름") -> {
+                        low.contains("worth noting") ||
+                        heading.contains("流れ") || heading.contains("脉絡") || heading.contains("흐름") ||
+                        heading.contains("살펴볼") -> {
+                        val sectionItems = mutableListOf<TodayPulseItem>()
                         for (raw in bodyLines) {
                             val item = raw.trim()
                             if (item.startsWith("- ") || item.startsWith("* ")) {
-                                pulseItems += parsePulseBullet(item.substring(2).trim())
-                            } else if (item.isNotEmpty() && pulseItems.isNotEmpty()) {
-                                val last = pulseItems.removeAt(pulseItems.lastIndex)
-                                pulseItems += last.copy(body = "${last.body}\n$item")
+                                sectionItems += parsePulseBullet(item.substring(2).trim())
+                            } else if (item.isNotEmpty() && sectionItems.isNotEmpty()) {
+                                val cleanedLine = item.removePrefix(">").trim()
+                                val last = sectionItems.removeAt(sectionItems.lastIndex)
+                                val nextBody = if (last.body.isBlank()) cleanedLine else "${last.body}\n$cleanedLine"
+                                sectionItems += last.copy(body = nextBody)
                             }
+                        }
+                        if (sectionItems.isNotEmpty()) {
+                            pulseItems += sectionItems
+                        } else {
+                            extra += body
                         }
                     }
                     else -> extra += "$heading\n$body"

@@ -146,7 +146,7 @@ class AudioPlaybackManager(
                     pruneOldCache(cacheDir)
                     val cached = AudioCacheKind.SAMPLE.file(cacheDir, key)
                     if (!cached.exists() || cached.length() == 0L) {
-                        cached.writeBytes(loader())
+                        writeCacheAtomically(cacheDir, cached, loader())
                     }
                     cached
                 }
@@ -283,14 +283,14 @@ class AudioPlaybackManager(
                     api.downloadAudioClip(conn, credential, targetChunk.chunkID, startUs, clipEndUs)
                 }
                 if (clipBytes != null && clipBytes.isNotEmpty()) {
-                    clipFile.writeBytes(clipBytes)
+                    writeCacheAtomically(cacheDir, clipFile, clipBytes)
                     return ResolvedAudio(clipFile, initialSeekMs = 0)
                 }
             }
             val chunkFile = AudioCacheKind.CHUNK.file(cacheDir, targetChunk.chunkID)
             if (!chunkFile.exists() || chunkFile.length() == 0L) {
                 val bytes = api.downloadAudioStream(conn, credential, chunkID = targetChunk.chunkID)
-                chunkFile.writeBytes(bytes)
+                writeCacheAtomically(cacheDir, chunkFile, bytes)
             }
             return ResolvedAudio(chunkFile, initialSeekMs = startMs)
         }
@@ -298,9 +298,24 @@ class AudioPlaybackManager(
         val fallbackFile = AudioCacheKind.FALLBACK.file(cacheDir, "$sourceID:$recordedAt:$key")
         if (!fallbackFile.exists() || fallbackFile.length() == 0L) {
             val bytes = api.downloadAudioStream(conn, credential, sourceID = sourceID, at = recordedAt)
-            fallbackFile.writeBytes(bytes)
+            writeCacheAtomically(cacheDir, fallbackFile, bytes)
         }
         return ResolvedAudio(fallbackFile, initialSeekMs = 0)
+    }
+
+    private fun writeCacheAtomically(cacheDir: File, target: File, bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val tmp = File.createTempFile("play-", ".part", cacheDir)
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                tmp.delete()
+            }
+        } catch (error: Exception) {
+            runCatching { tmp.delete() }
+            throw error
+        }
     }
 
     private fun selectChunk(chunks: List<AudioChunkInfo>, recordedAt: Double?): AudioChunkInfo? {
@@ -354,6 +369,7 @@ class AudioPlaybackManager(
                 if (player === mp) this@AudioPlaybackManager.stop()
             }
             setOnErrorListener { mp, _, _ ->
+                runCatching { file.delete() }
                 if (player === mp) playbackFailed()
                 true
             }
@@ -392,8 +408,10 @@ class AudioPlaybackManager(
                         .build(),
                 )
                 .build()
+            if (am.requestAudioFocus(req) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                throw RuntimeException("Audio focus busy")
+            }
             focusRequest = req
-            check(am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         }
     }
 

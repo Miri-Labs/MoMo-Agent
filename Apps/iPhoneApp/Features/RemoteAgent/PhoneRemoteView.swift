@@ -100,10 +100,10 @@ struct PhoneRemoteView: View {
         }.padding(.horizontal, 16).frame(height: 72)
     }
 
-    private func headerButton(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+    private func headerButton(_ title: LocalizedStringKey, icon: String, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             headerSymbol(icon)
-        }.buttonStyle(.plain).accessibilityLabel(LocalizedStringKey(title)).accessibilityIdentifier(id)
+        }.buttonStyle(.plain).accessibilityLabel(title).accessibilityIdentifier(id)
     }
 
     @ViewBuilder private func headerSymbol(_ icon: String) -> some View {
@@ -218,8 +218,11 @@ private struct RemoteConversationView: View {
     @State private var sendFailure: String?
     @State private var viewportState = ConversationViewportState()
     @State private var previewAttachment: AgentAttachment?
+    @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @State private var previewingMemoryNote: ContextMemory?
+    @State private var reportingTarget: ContentReportTarget?
+    @State private var safetyBlockAlert: String?
 
     private var identityActive: Bool {
         chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil
@@ -244,12 +247,21 @@ private struct RemoteConversationView: View {
         composerBridge.onBottomInsetChange = { [composerScroll] inset in
             composerScroll.setBottomInset(inset)
         }
+        composerBridge.onJumpToBottom = { [composerScroll] in
+            composerScroll.requestAnimatedJumpToBottom()
+        }
+        composerScroll.onScrollViewChange = { [composerBridge] scrollView in
+            composerBridge.setTranscriptScrollView(scrollView)
+        }
         composerBridge.onSent = { [composerScroll, agent] in
             sendFailure = nil
             composerScroll.requestLatest()
             agent.connectionManager.wakeIfBackedOff()
         }
-        composerBridge.onPreviewAttachment = { previewAttachment = $0 }
+        composerBridge.onPreviewAttachment = {
+            previewAttachmentAction = .preview
+            previewAttachment = $0
+        }
         composerBridge.onError = { sendFailure = $0 }
     }
 
@@ -268,6 +280,11 @@ private struct RemoteConversationView: View {
                     try store.enqueue()
                     composerBridge.onSent()
                     Task { await store.refresh(userInitiated: true) }
+                } catch let error as RemoteTaskStore.StoreError {
+                    if case .contentPolicyBlocked(let message) = error {
+                        safetyBlockAlert = message
+                    }
+                    composerBridge.onError(error.localizedDescription)
                 } catch {
                     composerBridge.onError(error.localizedDescription)
                 }
@@ -277,7 +294,7 @@ private struct RemoteConversationView: View {
                 if isEmpty {
                     identityHeader(isEmpty: true, active: identityActive)
                 } else {
-                    PhoneHeaderViewport { inset in
+                    PhoneHeaderViewport(extendBottomEdge: true) { inset, bottomInset in
                         PhoneTranscriptHost(
                             store: store,
                             agent: agent,
@@ -285,13 +302,25 @@ private struct RemoteConversationView: View {
                             chatIsVisible: chatIsVisible && previewAttachment == nil && previewingMemoryNote == nil,
                             chatIsSelected: chatIsSelected,
                             headerInset: inset,
+                            bottomInset: bottomInset,
                             openLibrary: openLibrary,
-                            onPreviewAttachment: { previewAttachment = $0 },
+                            onPreviewAttachment: { item, action in
+                                previewAttachmentAction = action
+                                previewAttachment = item
+                            },
                             onDismissKeyboard: { composerController.dismissFromTranscriptDrag() },
+                            onJumpStateChange: { composerBridge.updateJumpState($0) },
                             onSentQuickReply: {
                                 composerScroll.requestLatest()
                                 sendFailure = nil
                                 agent.connectionManager.wakeIfBackedOff()
+                            },
+                            onReportMessage: { mid in
+                                reportingTarget = ContentReportTarget(id: mid, kind: .chatMessage)
+                            },
+                            onSafetyBlocked: { message in
+                                safetyBlockAlert = message
+                                sendFailure = message
                             },
                             onError: { sendFailure = $0 }
                         )
@@ -310,6 +339,10 @@ private struct RemoteConversationView: View {
                     },
                     onOpenToday: openToday,
                     onOpenNotebook: { openNotebook(nil) },
+                    onSafetyBlocked: { message in
+                        safetyBlockAlert = message
+                        sendFailure = message
+                    },
                     onError: { sendFailure = $0 }
                 )
                 PhoneTaskControlsHost(
@@ -344,11 +377,23 @@ private struct RemoteConversationView: View {
                 composerBridge.voiceInputEnabled = enabled
             }
         }
+        .onChange(of: isEmpty, initial: true) { _, empty in
+            if empty {
+                composerBridge.updateJumpState(.hidden)
+            }
+        }
         .onChange(of: chatIsVisible) { _, visible in
-            if !visible { composerController.blur(reason: "chatNotVisible") }
+            if !visible {
+                composerController.blur(reason: "chatNotVisible")
+                composerBridge.updateJumpState(.hidden)
+            }
         }
         .onChange(of: previewAttachment != nil) { _, presenting in
-            if presenting { composerController.blur(reason: "previewAttachment") }
+            if presenting {
+                composerController.blur(reason: "previewAttachment")
+            } else {
+                previewAttachmentAction = .preview
+            }
         }
         .onChange(of: previewingMemoryNote != nil) { _, presenting in
             if presenting { composerController.blur(reason: "previewMemory") }
@@ -365,7 +410,9 @@ private struct RemoteConversationView: View {
             await memories
             await reading
         }
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction) { item in
+            try await store.resolveAttachment(item)
+        }
         .sheet(item: $previewingMemoryNote) { note in
             MemoryNotePreviewSheet(
                 memory: note,
@@ -374,6 +421,20 @@ private struct RemoteConversationView: View {
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $reportingTarget) { target in
+            ContentReportSheet(target: target)
+        }
+        .alert(
+            "内容安全提示",
+            isPresented: Binding(
+                get: { safetyBlockAlert != nil },
+                set: { if !$0 { safetyBlockAlert = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { safetyBlockAlert = nil }
+        } message: {
+            Text(safetyBlockAlert ?? "")
         }
         .environment(\.openURL, OpenURLAction { url in
             guard DreamMemoryLinkResolver.isMemoryURL(url) else {
@@ -492,13 +553,18 @@ private struct PhoneTranscriptHost: View {
     let chatIsVisible: Bool
     let chatIsSelected: Bool
     let headerInset: CGFloat
+    let bottomInset: CGFloat
     let openLibrary: () -> Void
-    let onPreviewAttachment: (AgentAttachment?) -> Void
+    let onPreviewAttachment: (AgentAttachment?, ChatAttachmentAction) -> Void
     let onDismissKeyboard: () -> Void
+    let onJumpStateChange: (ChatJumpButtonState) -> Void
     let onSentQuickReply: () -> Void
+    let onReportMessage: (String) -> Void
+    let onSafetyBlocked: (String) -> Void
     let onError: (String?) -> Void
 
     var body: some View {
+        let reportStore = ContentSafetyReportStore.shared
         let snapshot = ChatRenderSnapshot(
             store: store,
             readingPosition: agent.readingPosition,
@@ -510,8 +576,12 @@ private struct PhoneTranscriptHost: View {
             isChatVisible: chatIsVisible,
             isChatSelected: chatIsSelected,
             headerInset: headerInset,
+            bottomInset: bottomInset,
+            useNativeJumpButton: true,
+            onJumpStateChange: onJumpStateChange,
             onReadingPosition: agent.rememberReadingPosition,
-            onAttachment: { id in onPreviewAttachment(store.attachment(id: id)) },
+            onAttachment: { id in onPreviewAttachment(store.attachment(id: id), .preview) },
+            onAttachmentAction: { id, action in onPreviewAttachment(store.attachment(id: id), action) },
             onRetryMessage: { id in
                 do {
                     if try store.reselectRecording(id: id) {
@@ -528,6 +598,12 @@ private struct PhoneTranscriptHost: View {
                 do {
                     try store.enqueueIndependentMessage(text)
                     onSentQuickReply()
+                } catch let error as RemoteTaskStore.StoreError {
+                    if case .contentPolicyBlocked(let message) = error {
+                        onSafetyBlocked(message)
+                    } else {
+                        onError(error.localizedDescription)
+                    }
                 } catch {
                     onError(error.localizedDescription)
                 }
@@ -541,6 +617,14 @@ private struct PhoneTranscriptHost: View {
                 }
                 Task { _ = await store.respondToChoice(decision) }
             },
+            onReplyToMessage: { reference, focusComposer in
+                store.beginReply(to: reference, focusComposer: focusComposer)
+            },
+            onRequestComposerFocus: {
+                store.requestComposerFocus()
+            },
+            hiddenMessageIDs: reportStore.hiddenItemIDs,
+            onReportMessage: onReportMessage,
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
             },
@@ -557,6 +641,7 @@ private struct PhoneHomeSuggestionsHost: View {
     let onSent: () -> Void
     let onOpenToday: () -> Void
     let onOpenNotebook: () -> Void
+    let onSafetyBlocked: (String) -> Void
     let onError: (String) -> Void
 
     private var briefingDocument: DreamBriefingDocument? {
@@ -577,6 +662,12 @@ private struct PhoneHomeSuggestionsHost: View {
                         try store.enqueueIndependentMessage(card.prompt)
                         onSent()
                         Task { await store.refresh(userInitiated: true) }
+                    } catch let error as RemoteTaskStore.StoreError {
+                        if case .contentPolicyBlocked(let message) = error {
+                            onSafetyBlocked(message)
+                        } else {
+                            onError(error.localizedDescription)
+                        }
                     } catch {
                         onError(error.localizedDescription)
                     }

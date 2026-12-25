@@ -60,6 +60,9 @@ data class AgentAttachment(
     val text: String? = null,
     val preview: String? = null,
     val recording: RecordingReference? = null,
+    @SerialName("asset_sha256") val assetSha256: String? = null,
+    @SerialName("duration_seconds") val durationSeconds: Double? = null,
+    val presentation: String? = null,
 ) {
     val isHTMLDocument: Boolean
         get() {
@@ -73,6 +76,7 @@ data class AgentAttachment(
     val isImmersiveStory: Boolean
         get() {
             if (!isHTMLDocument) return false
+            if (presentation?.trim()?.equals("story", ignoreCase = true) == true) return true
             val header = text?.take(4_096)?.lowercase() ?: return false
             if (!header.contains("momo-presentation")) return false
             return STORY_META_REGEX.containsMatchIn(header)
@@ -87,12 +91,42 @@ data class AgentAttachment(
             return ext == "md" || ext == "markdown"
         }
 
+    val isVideoDocument: Boolean
+        get() {
+            if (kind != "document") return false
+            val mime = mediaType.lowercase()
+            if (mime.startsWith("video/")) return true
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return ext in VIDEO_EXTENSIONS
+        }
+
     companion object {
+        const val MAX_ATTACHMENT_COUNT: Int = 9
+        const val MAX_ATTACHMENT_BYTES: Int = 50 * 1_048_576
+        const val MAX_TOTAL_ATTACHMENT_BYTES: Long = 100L * 1_048_576L
+        const val MAX_INLINE_LEGACY_IMAGE_BYTES: Int = 4 * 1_048_576
+        const val MAX_INLINE_LEGACY_TOTAL_IMAGE_BYTES: Int = 5 * 1_048_576
+        val SUPPORTED_IMAGE_MEDIA_TYPES: Set<String> = setOf(
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "image/heic",
+            "image/heif",
+            "image/gif",
+        )
+        val VIDEO_EXTENSIONS: Set<String> = setOf("mp4", "mov", "m4v", "webm")
         private val STORY_META_REGEX = Regex(
             """<meta\b[^>]*name\s*=\s*["']?momo-presentation["']?[^>]*content\s*=\s*["']?story["']?|<meta\b[^>]*content\s*=\s*["']?story["']?[^>]*name\s*=\s*["']?momo-presentation["']?""",
         )
     }
 }
+
+@Serializable
+data class UploadedAttachmentReceipt(
+    @SerialName("asset_sha256") val assetSha256: String,
+    @SerialName("byte_count") val byteCount: Int,
+    @SerialName("media_type") val mediaType: String,
+)
 
 @Serializable
 data class RecordingReference(
@@ -109,6 +143,13 @@ data class RecordingReference(
 }
 
 @Serializable
+data class ChatReplyReference(
+    @SerialName("message_id") val messageID: String,
+    val role: String = "assistant",
+    val excerpt: String = "",
+)
+
+@Serializable
 data class ConversationMessage(
     val id: String,
     val seq: Int,
@@ -120,6 +161,7 @@ data class ConversationMessage(
     @SerialName("source_session") val sourceSession: String? = null,
     @SerialName("delivery_state") val deliveryState: String? = null,
     val attachments: List<AgentAttachment>? = null,
+    @SerialName("reply_to") val replyTo: ChatReplyReference? = null,
 )
 
 @Serializable
@@ -581,6 +623,12 @@ data class MemoryPage(
 )
 
 @Serializable
+data class ContextEventChapter(
+    val at: Double = 0.0,
+    val title: String = "",
+)
+
+@Serializable
 data class ContextWindow(
     val id: String,
     @SerialName("source_id") val sourceID: String = "",
@@ -595,12 +643,15 @@ data class ContextWindow(
     @SerialName("total_characters") val totalCharacters: Int = 0,
     val preview: String? = null,
     val summary: String? = null,
+    val scene: String? = null,
+    val chapters: List<ContextEventChapter> = emptyList(),
 )
 
 @Serializable
 data class ContextSource(
     val id: String,
     val revision: String = "",
+    @SerialName("events_hash") val eventsHash: String? = null,
     @SerialName("recorded_at") val recordedAt: Double? = null,
     @SerialName("total_characters") val totalCharacters: Int = 0,
     val summary: String? = null,
@@ -676,6 +727,7 @@ data class MessageBody(
     @SerialName("execution_generation") val executionGeneration: Int? = null,
     @SerialName("work_id") val workID: String? = null,
     val attachments: List<AgentAttachment>? = null,
+    @SerialName("reply_to") val replyTo: ChatReplyReference? = null,
 )
 
 @Serializable
@@ -1409,6 +1461,7 @@ data class DeviceTelemetrySnapshot(
     val state: String,
     @SerialName("observed_at") val observedAt: Double,
     val timezone: String,
+    @SerialName("app_version") val appVersion: String = com.momoagent.android.BuildConfig.VERSION_NAME,
     val phone: PhoneTelemetry? = null,
 ) {
     @Serializable

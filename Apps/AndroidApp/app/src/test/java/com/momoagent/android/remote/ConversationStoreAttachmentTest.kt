@@ -74,10 +74,12 @@ class ConversationStoreAttachmentTest {
     }
 
     @Test
-    fun refusesToExceedFourAttachments() {
+    fun refusesToExceedNineAttachments() {
         val store = store()
-        (1..4).forEach { store.addAttachment(document("d$it")) }
+        (1..9).forEach { assertTrue("Attachment #$it should be accepted", store.addAttachment(document("d$it"))) }
+        assertFalse(store.addAttachment(document("d10")))
         assertFalse(store.setRecordingAttachment(recording("blocked")))
+        assertEquals(9, store.state.value.attachments.size)
         assertTrue(store.state.value.attachments.none { it.recording != null })
     }
 
@@ -524,6 +526,374 @@ class ConversationStoreAttachmentTest {
             scope.cancel()
             dispatcher.close()
             server.shutdown()
+        }
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+
+    @Test
+    fun uploadsImageViaBinaryEndpointAndSendsAssetSha256Reference() = runBlocking {
+        val rawBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+        val digest = sha256Hex(rawBytes)
+        val uploadedBodies = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
+        val messageBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path?.substringBefore('?').orEmpty()
+                return when {
+                    path == "/momo/v1/conversation/snapshot" -> MockResponse().setBody("""{"conversation_id":"c"}""")
+                    path == "/momo/v1/conversation/attachments" && request.method == "POST" -> {
+                        uploadedBodies.add(request.body.readByteArray())
+                        MockResponse().setBody(
+                            """{"asset_sha256":"$digest","byte_count":${rawBytes.size},"media_type":"image/png"}""",
+                        )
+                    }
+                    path == "/momo/v1/conversation/messages" && request.method == "POST" -> {
+                        messageBodies.add(request.body.readUtf8())
+                        MockResponse().setBody("""{"run_id":"run-bin","status":"queued"}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            val photo = AgentAttachment(
+                id = "11111111-1111-1111-1111-111111111111",
+                name = "retina.png",
+                kind = "image",
+                mediaType = "image/png",
+                byteCount = rawBytes.size,
+                data = java.util.Base64.getEncoder().encodeToString(rawBytes),
+                preview = java.util.Base64.getEncoder().encodeToString(byteArrayOf(9, 8, 7)),
+            )
+            assertTrue(store.addAttachment(photo))
+            store.setDraft("check screenshot")
+            store.send()
+            withTimeout(5_000) { store.state.first { it.outgoing.singleOrNull()?.runID == "run-bin" } }
+            assertEquals(1, uploadedBodies.size)
+            assertTrue(uploadedBodies[0].contentEquals(rawBytes))
+            assertEquals(1, messageBodies.size)
+            assertTrue(messageBodies[0].contains(digest))
+            assertFalse(messageBodies[0].contains("\"data\":"))
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun attachmentUploadAndDownloadVerifySha256AndByteCountIntegrity() {
+        val rawBytes = "hello-momo-attachment-integrity".toByteArray()
+        val validDigest = sha256Hex(rawBytes)
+        val wrongDigest = "f".repeat(64)
+        val server = MockWebServer()
+        server.start()
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val connection = AgentConnection("w", "a", "i", base, base)
+            val api = AgentApi()
+
+            // 1) Upload rejects mismatched SHA-256 digest
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"asset_sha256":"$wrongDigest","byte_count":${rawBytes.size},"media_type":"image/png"}""",
+                ),
+            )
+            var uploadDigestFailed = false
+            try {
+                api.uploadConversationAttachment(connection, "token", rawBytes, "image/png", "a.png", "op-1")
+            } catch (_: java.io.IOException) {
+                uploadDigestFailed = true
+            }
+            assertTrue("Upload must reject mismatched SHA-256", uploadDigestFailed)
+
+            // 2) Upload rejects mismatched byte_count
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"asset_sha256":"$validDigest","byte_count":${rawBytes.size + 1},"media_type":"image/png"}""",
+                ),
+            )
+            var uploadSizeFailed = false
+            try {
+                api.uploadConversationAttachment(connection, "token", rawBytes, "image/png", "a.png", "op-2")
+            } catch (_: java.io.IOException) {
+                uploadSizeFailed = true
+            }
+            assertTrue("Upload must reject mismatched byte_count", uploadSizeFailed)
+
+            // 3) Download succeeds when SHA-256 matches
+            server.enqueue(MockResponse().setBody(okio.Buffer().write(rawBytes)))
+            val downloaded = api.downloadConversationAttachment(connection, "token", validDigest)
+            assertTrue(downloaded.contentEquals(rawBytes))
+
+            // 4) Download rejects corrupted payload whose SHA-256 differs from requested digest
+            server.enqueue(MockResponse().setBody(okio.Buffer().write("corrupted-bytes".toByteArray())))
+            var downloadIntegrityFailed = false
+            try {
+                api.downloadConversationAttachment(connection, "token", validDigest)
+            } catch (_: java.io.IOException) {
+                downloadIntegrityFailed = true
+            }
+            assertTrue("Download must reject SHA-256 mismatch", downloadIntegrityFailed)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun readBoundedBytesRejectsOversizeStreamEarly() {
+        val exact = ByteArray(128) { 7 }
+        val read = com.momoagent.android.ui.readBoundedBytes(java.io.ByteArrayInputStream(exact), maxBytes = 128)
+        assertTrue(read.contentEquals(exact))
+
+        var bytesProduced = 0L
+        val endlessStream = object : java.io.InputStream() {
+            override fun read(): Int {
+                bytesProduced += 1
+                return 0x42
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val n = minOf(len, 16 * 1024)
+                java.util.Arrays.fill(b, off, off + n, 0x42.toByte())
+                bytesProduced += n
+                return n
+            }
+        }
+        var rejected = false
+        try {
+            com.momoagent.android.ui.readBoundedBytes(endlessStream, maxBytes = 32 * 1024)
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue("Oversize stream must be rejected", rejected)
+        assertTrue("Bounded reader must stop shortly after maxBytes", bytesProduced <= 64 * 1024L)
+    }
+
+    @Test
+    fun enforces100MiBTotalAttachmentLimit() {
+        val store = store()
+        val fortyMiB = 40 * 1_048_576
+        val a = AgentAttachment(id = "a1", name = "a.png", kind = "image", mediaType = "image/png", byteCount = fortyMiB)
+        val b = AgentAttachment(id = "a2", name = "b.png", kind = "image", mediaType = "image/png", byteCount = fortyMiB)
+        val c = AgentAttachment(id = "a3", name = "c.png", kind = "image", mediaType = "image/png", byteCount = fortyMiB)
+        assertTrue(store.addAttachment(a))
+        assertTrue(store.addAttachment(b))
+        assertFalse(store.addAttachment(c))
+        assertEquals(2, store.state.value.attachments.size)
+    }
+
+    @Test
+    fun checkpointsEachUploadedAttachmentSha256SoRetryResumesFromFailedItem() = runBlocking {
+        val b1 = "image-one-bytes".toByteArray()
+        val b2 = "image-two-bytes".toByteArray()
+        val sha1 = java.security.MessageDigest.getInstance("SHA-256").digest(b1).joinToString("") { "%02x".format(it) }
+        val sha2 = java.security.MessageDigest.getInstance("SHA-256").digest(b2).joinToString("") { "%02x".format(it) }
+        val b1B64 = java.util.Base64.getEncoder().encodeToString(b1)
+        val b2B64 = java.util.Base64.getEncoder().encodeToString(b2)
+        val pending = ConcurrentHashMap<String, String>()
+        val uploadCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody("""{"conversation_id":"c"}""")
+                "/momo/v1/conversation/attachments" -> {
+                    when (uploadCalls.incrementAndGet()) {
+                        1 -> MockResponse().setBody("""{"asset_sha256":"$sha1","byte_count":${b1.size},"media_type":"image/png"}""")
+                        2 -> MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}""")
+                        else -> MockResponse().setBody("""{"asset_sha256":"$sha2","byte_count":${b2.size},"media_type":"image/png"}""")
+                    }
+                }
+                "/momo/v1/conversation/messages" -> MockResponse().setBody("""{"run_id":"accepted-2img","status":"queued"}""")
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+                pendingSends = { pending.values.toList() },
+                checkpointSend = { id, value -> if (value == null) pending.remove(id) else pending[id] = value },
+            )
+            assertTrue(store.addAttachment(AgentAttachment("img-1", "1.png", "image", "image/png", b1.size, data = b1B64)))
+            assertTrue(store.addAttachment(AgentAttachment("img-2", "2.png", "image", "image/png", b2.size, data = b2B64)))
+            store.setDraft("two images")
+            store.send()
+            withTimeout(5_000) { store.state.first { it.outgoing.singleOrNull()?.failed == true } }
+            val opID = store.state.value.outgoing.single().operationID
+            // Attachment #1 must already be checkpointed with assetSha256 and stripped raw data.
+            val firstAtt = store.state.value.outgoing.single().attachments[0]
+            assertEquals(sha1, firstAtt.assetSha256)
+            assertEquals(null, firstAtt.data)
+            // Retrying must ONLY upload attachment #2 (total 3 uploads, not 4!).
+            store.retry(opID)
+            withTimeout(5_000) { store.state.first { it.outgoing.singleOrNull()?.runID == "accepted-2img" } }
+            assertEquals(3, uploadCalls.get())
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun reselectRecordingKeepsNineAttachmentsAndRapidReactionRollbackUsesConfirmedBaseline() = runBlocking {
+        // 1) reselectRecording preserves up to 9 non-recording attachments instead of truncating at 5.
+        val nineStore = store()
+        val eightDocs = (1..8).map { document("doc-$it") }
+        val failedWithNine = OutgoingMessage(
+            operationID = "op-rec-9",
+            content = "retry with nine",
+            attachments = eightDocs + listOf(recording("stale-ref")),
+            failed = true,
+            failure = "recording_reference_changed",
+            retryOnReconnect = false,
+        )
+        val pendingNine = ConcurrentHashMap(mapOf(failedWithNine.operationID to Json.encodeToString(failedWithNine)))
+        val server0 = MockWebServer()
+        server0.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.path?.startsWith("/momo/v1/conversation/snapshot") == true) {
+                    MockResponse().setBody("""{"conversation_id":"c"}""")
+                } else {
+                    MockResponse().setResponseCode(503)
+                }
+        }
+        server0.start()
+        val disp0 = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope0 = CoroutineScope(SupervisorJob() + disp0)
+        try {
+            val base0 = server0.url("/").toString().trimEnd('/')
+            val s0 = ConversationStore(
+                AgentApi(), scope0, AgentConnection("w", "a", "i", base0, base0), "token", { null }, {},
+                pendingSends = { pendingNine.values.toList() },
+                checkpointSend = { id, v -> if (v == null) pendingNine.remove(id) else pendingNine[id] = v },
+            )
+            s0.start()
+            withTimeout(5_000) { s0.state.first { it.outgoing.size == 1 } }
+            assertTrue(s0.addAttachment(document("composer-extra")))
+            assertTrue(s0.reselectRecording("op-rec-9"))
+            assertEquals(9, s0.state.value.attachments.size)
+            assertTrue(s0.state.value.attachments.none { it.recording != null })
+        } finally {
+            scope0.cancel()
+            disp0.close()
+            server0.shutdown()
+            assertEquals(0, nineStore.state.value.attachments.size)
+        }
+
+        // 2) Rapid A -> B reaction double-failure rolls back to confirmed baseline ("heart"), never unconfirmed "spark".
+        val firstStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseFirst = java.util.concurrent.CountDownLatch(1)
+        val feedbackHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody(
+                    """
+                    {
+                      "conversation_id": "c1",
+                      "cursor": 1,
+                      "feedback_server_ts": 1734169100.0,
+                      "message_feedback": {"m1": "heart"},
+                      "messages": {
+                        "data": [{"id": "m1", "seq": 1, "role": "assistant", "content": "hi", "created_at": 1796966100.0}],
+                        "next_cursor": 1,
+                        "has_more": false,
+                        "message_feedback": {"m1": "heart"}
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                "/momo/v1/conversation/feedback" -> {
+                    if (feedbackHits.incrementAndGet() == 1) {
+                        firstStarted.countDown()
+                        releaseFirst.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    MockResponse().setResponseCode(500).setBody("""{"error":{"code":"boom"}}""")
+                }
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.start()
+            val loaded = withTimeout(5_000) { store.state.first { !it.loading && it.messageFeedback["m1"] == "heart" } }
+            val startEpoch = loaded.feedbackSyncEpoch
+
+            // Tap A ("spark"), wait until request A is in-flight, then tap B ("thumbs_down") before A finishes; both fail 500.
+            store.setMessageFeedback("m1", "spark")
+            assertTrue(firstStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            store.setMessageFeedback("m1", "thumbs_down")
+            releaseFirst.countDown()
+
+            val settled = withTimeout(5_000) {
+                store.state.first { feedbackHits.get() == 2 && it.feedbackSyncEpoch > startEpoch && it.messageFeedback["m1"] == "heart" }
+            }
+            assertEquals("heart", settled.messageFeedback["m1"])
+        } finally {
+            releaseFirst.countDown()
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+
+        // 3) Legacy 404 on first-tap choice "decline" stays declined consistently.
+        val legacyServer = MockWebServer()
+        legacyServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.path?.startsWith("/momo/v1/conversation/choices/respond") == true) {
+                    MockResponse().setResponseCode(404).setBody("404: Not Found")
+                } else {
+                    MockResponse().setResponseCode(503)
+                }
+        }
+        legacyServer.start()
+        val disp3 = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope3 = CoroutineScope(SupervisorJob() + disp3)
+        try {
+            val base3 = legacyServer.url("/").toString().trimEnd('/')
+            val store3 = ConversationStore(
+                AgentApi(), scope3, AgentConnection("w", "a", "i", base3, base3), "token", { null }, {},
+            )
+            val e0 = store3.state.value.feedbackSyncEpoch
+            store3.respondToChoice(
+                com.momoagent.android.data.ChoiceRespondBody(
+                    operationID = "op-decline-legacy",
+                    messageID = "m1",
+                    cardKey = "card-0",
+                    cardKind = "decision",
+                    disposition = "decline",
+                    sendReply = false,
+                ),
+            )
+            val declinedState = withTimeout(5_000) { store3.state.first { it.feedbackSyncEpoch > e0 } }
+            assertFalse(declinedState.chatFeedbackSupported)
+            assertEquals("declined", declinedState.choiceStates["m1:card-0"]?.status)
+        } finally {
+            scope3.cancel()
+            disp3.close()
+            legacyServer.shutdown()
         }
     }
 }

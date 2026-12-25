@@ -23,10 +23,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -207,6 +209,11 @@ fun TranscriptsScreen(
         }
     }
 
+    BackHandler(enabled = searchOpen && state.detail == null) {
+        searchOpen = false
+        query = ""
+    }
+
     val detail = state.detail
     if (detail != null) {
         TranscriptDetailView(
@@ -249,7 +256,7 @@ fun TranscriptsScreen(
     }
     val today = remember { LocalDate.now() }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().imePadding()) {
         PageHeader(
             title = stringResource(R.string.transcripts_title),
             onRefresh = {
@@ -789,6 +796,7 @@ private fun TranscriptDetailView(
     val windowKey = detail.summaryKey
     var scrolledKey by remember { mutableStateOf<String?>(null) }
     val spans = remember(detail.spans) { detail.spans.filter { it.text.hasTranscriptContent() } }
+    val chapters = detail.window?.chapters.orEmpty()
     val citations = remember(detail) { citationsForWindow(detail) }
     val windowStart = detail.window?.recordedAt ?: detail.source.recordedAt ?: 0.0
     val windowEnd = detail.window?.endAt ?: detail.window?.recordedAt ?: windowStart
@@ -824,6 +832,43 @@ private fun TranscriptDetailView(
             onRefresh = if (!detail.complete || failure != null) ({ store.retryDetail() }) else null,
             onSettings = onSettings,
         )
+        if (chapters.isNotEmpty() && spans.isNotEmpty()) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(chapters, key = { idx, ch -> "${idx}_${ch.at}_${ch.title}" }) { _, chapter ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(palette.surface, RoundedCornerShape(50))
+                            .clickable {
+                                val targetIdx = spans.indexOfFirst { (it.recordedAt ?: 0.0) >= chapter.at - 1.0 }
+                                    .takeIf { it >= 0 }
+                                    ?: spans.indexOfLast { (it.recordedAt ?: 0.0) <= windowEnd + 1.0 }.takeIf { it >= 0 }
+                                    ?: spans.lastIndex
+                                if (targetIdx >= 0) {
+                                    scope.launch { listState.animateScrollToItem(targetIdx + 1) }
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(formatTime(chapter.at), style = MoMoType.caption, color = palette.muted)
+                        Text(
+                            chapter.title,
+                            style = MoMoType.caption,
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = palette.line)
+        }
         when {
             spans.isEmpty() && detail.text.isEmpty() && loading -> Loading()
             spans.isEmpty() && detail.text.isEmpty() && failure != null -> EmptyPanel(

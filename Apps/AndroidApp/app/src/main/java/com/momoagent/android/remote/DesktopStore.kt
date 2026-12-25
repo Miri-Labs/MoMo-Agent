@@ -225,6 +225,8 @@ class DesktopStore(
         invalidateInputs()
         pollJob = scope.launch { pollLoop() }
         streamJob = scope.launch { streamLoop() }
+        if (watchdogJob?.isActive != true) watchdogJob = scope.launch { frameWatchdog() }
+        if (inputJob?.isActive != true) inputJob = scope.launch { inputLoop() }
     }
 
     @Synchronized
@@ -238,22 +240,21 @@ class DesktopStore(
         pollJob = null; streamJob = null; heartbeatJob = null; inputJob = null; watchdogJob = null
         sessionJob.cancel()
         rtc?.let(::detachRtc)
+        rtc?.close()
         if (controlling && status?.session != null && currentConnection != null) {
             val session = status.session
             CoroutineScope(Dispatchers.IO).launch {
-                runCatching {
-                    val reset = DesktopInputEvent(kind = "reset", sequence = inputSequence.incrementAndGet())
-                    // The stream's finally block may already be closing the data channel.
-                    try {
-                        api.desktopInput(currentConnection, credential, session, reset, UUID.randomUUID().toString())
-                    } finally {
-                        api.desktopControl(currentConnection, credential, "release", session = session)
+                kotlinx.coroutines.withTimeoutOrNull(2_500L) {
+                    runCatching {
+                        val reset = DesktopInputEvent(kind = "reset", sequence = inputSequence.incrementAndGet())
+                        try {
+                            api.desktopInput(currentConnection, credential, session, reset, UUID.randomUUID().toString())
+                        } finally {
+                            api.desktopControl(currentConnection, credential, "release", session = session)
+                        }
                     }
                 }
-                rtc?.close()
             }
-        } else {
-            rtc?.close()
         }
         _state.value = DesktopState()
     }
@@ -687,12 +688,13 @@ class DesktopStore(
 
 internal fun classifyDesktopFailure(error: Throwable): DesktopFailure {
     if (error !is AgentHttpException) return DesktopFailure.Network
-    val body = error.message.orEmpty()
+    val code = error.errorCode.orEmpty()
+    val body = error.rawBody
     return when {
-        body.contains("device_revoked") || error.status == 401 -> DesktopFailure.Revoked
-        body.contains("desktop_permissions") -> DesktopFailure.Permissions
-        body.contains("capture_busy") -> DesktopFailure.Busy
-        body.contains("ownership_changed") -> DesktopFailure.Ownership
+        code == "device_revoked" || body.contains("device_revoked") || error.status == 401 -> DesktopFailure.Revoked
+        code == "desktop_permissions" || body.contains("desktop_permissions") -> DesktopFailure.Permissions
+        code == "capture_busy" || body.contains("capture_busy") -> DesktopFailure.Busy
+        code == "ownership_changed" || body.contains("ownership_changed") -> DesktopFailure.Ownership
         error.status == 403 -> DesktopFailure.Permissions
         else -> DesktopFailure.Unavailable
     }

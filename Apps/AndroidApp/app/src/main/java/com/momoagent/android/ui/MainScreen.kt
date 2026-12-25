@@ -115,6 +115,10 @@ fun MainScreen(
         Icons.Filled.Psychology to stringResource(R.string.memory_tab),
     )
 
+    androidx.activity.compose.BackHandler(enabled = tab != 0) {
+        tab = 0
+    }
+
     Scaffold(
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),

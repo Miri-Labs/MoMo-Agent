@@ -293,4 +293,97 @@ private final class LockedTestBox<Value>: @unchecked Sendable {
     #expect(upgraded.bannerUpdate == nil)
     #expect(upgraded.hasUnignoredUpdate == false)
 }
+
+@Test func appStoreManifestRequiresAppleStoreHostAndPrefersIosAppStorePayload() throws {
+    let payload: [String: Any] = [
+        "schemaVersion": 1,
+        "updatedAt": "2026-12-14T12:00:00Z",
+        "ios": [
+            "channel": "testflight",
+            "latestVersion": "1.0.1",
+            "latestBuild": 180,
+            "url": "https://testflight.apple.com/join/CyXeY2MP",
+        ],
+        "iosAppStore": [
+            "channel": "appstore",
+            "latestVersion": "1.0.0",
+            "latestBuild": 175,
+            "url": "https://apps.apple.com/app/id6845394740",
+        ],
+    ]
+    let data = try JSONSerialization.data(withJSONObject: payload)
+
+    let tfParsed = try PhoneUpdateManifestParser.parse(data, for: .developmentOrTestFlight)
+    #expect(tfParsed.channel == .testflight)
+    #expect(tfParsed.version.marketingVersion.description == "1.0.1")
+
+    let storeParsed = try PhoneUpdateManifestParser.parse(data, for: .appStoreProduction)
+    #expect(storeParsed.channel == .appstore)
+    #expect(storeParsed.version.marketingVersion.description == "1.0.0")
+    #expect(storeParsed.updateURL.host == "apps.apple.com")
+
+    let invalidStoreHost = try makeManifestData(
+        version: "1.0.0",
+        build: 175,
+        channel: "appstore",
+        url: "https://github.com/Miri-Labs/MoMo-Agent/releases"
+    )
+    #expect(throws: PhoneUpdateManifestError.invalidUpdateURL("https://github.com/Miri-Labs/MoMo-Agent/releases")) {
+        _ = try PhoneUpdateManifestParser.parse(invalidStoreHost, for: .appStoreProduction)
+    }
+}
+
+@Test func distributionChannelOverrideSupersedesSandboxReceiptAndFallsBackWhenAuto() {
+    // Verify Info.plist build-setting expansion wired MOMO_DISTRIBUTION_CHANNEL into the app bundle.
+    let bundledChannel = Bundle.main.object(forInfoDictionaryKey: "MoMoDistributionChannel") as? String
+    #expect(bundledChannel == "auto" || bundledChannel == "testflight" || bundledChannel == "appstore")
+
+    // Explicit App Store build setting prevents App Review sandboxReceipt from prompting TestFlight links.
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "appstore",
+        receiptFilename: "sandboxReceipt",
+        isDebugBuild: false
+    ) == .appStoreProduction)
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: " App-Store ",
+        receiptFilename: "sandboxReceipt",
+        isDebugBuild: true
+    ) == .appStoreProduction)
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "production",
+        receiptFilename: "sandboxReceipt",
+        isDebugBuild: false
+    ) == .appStoreProduction)
+
+    // Explicit TestFlight/Beta channel overrides production receipt.
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "testflight",
+        receiptFilename: "receipt",
+        isDebugBuild: false
+    ) == .developmentOrTestFlight)
+    #expect(PhoneInstallDistribution.resolve(
+        configuredChannel: "beta",
+        receiptFilename: "receipt",
+        isDebugBuild: false
+    ) == .developmentOrTestFlight)
+
+    // Default "auto", empty, nil, or unexpanded placeholder fall back to build/receipt detection.
+    for fallback in [nil, "", "auto", "$(MOMO_DISTRIBUTION_CHANNEL)"] {
+        #expect(PhoneInstallDistribution.resolve(
+            configuredChannel: fallback,
+            receiptFilename: "sandboxReceipt",
+            isDebugBuild: false
+        ) == .developmentOrTestFlight)
+        #expect(PhoneInstallDistribution.resolve(
+            configuredChannel: fallback,
+            receiptFilename: "receipt",
+            isDebugBuild: false
+        ) == .appStoreProduction)
+        #expect(PhoneInstallDistribution.resolve(
+            configuredChannel: fallback,
+            receiptFilename: "receipt",
+            isDebugBuild: true
+        ) == .developmentOrTestFlight)
+    }
+}
 }

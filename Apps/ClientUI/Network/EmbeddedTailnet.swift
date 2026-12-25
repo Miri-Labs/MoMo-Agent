@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 import Observation
 import Network
@@ -32,6 +33,8 @@ final class EmbeddedTailnet {
     @ObservationIgnored var homeDERPCheckInterval: Duration = .seconds(45)
     @ObservationIgnored var homeDERPMapLoader: (@Sendable () async -> [String: [String]])?
     @ObservationIgnored var homeDERPHostProber: (@Sendable (String, Bool) async -> Bool)?
+    @ObservationIgnored var systemProxyActiveChecker: (@Sendable () -> Bool)?
+    @ObservationIgnored var recentInboundGoodputProvider: (@Sendable () async -> Bool)?
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let hostname: String
     @ObservationIgnored private let controlURL: String
@@ -121,8 +124,10 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var proxyCheck: Task<Void, Never>?
     @ObservationIgnored private var proxyCheckID: UUID?
     @ObservationIgnored private var activeProxyCheckWakeLevel: RecoveryState.WakeLevel = .none
-    @ObservationIgnored private var notificationBreakDERPPending = false
-    @ObservationIgnored private var lastNotificationBreakDERPCompletedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastBreakDERPCompletedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastSuspendedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastProxyCheckRefreshedStatus = false
+    @ObservationIgnored private var pathSnapshotStaleFromSuspension = false
     @ObservationIgnored private var proxyCheckWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var statusRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var observedTargetPeer: String?
@@ -150,8 +155,7 @@ final class EmbeddedTailnet {
         recovery.requestWake(.rebindAndRestun)
         recovery.peerWarmupNeeded = true
         lastPeerWarmupAt = nil
-        notificationBreakDERPPending = false
-        lastNotificationBreakDERPCompletedAt = nil
+        lastBreakDERPCompletedAt = nil
         let attempt = generation
         // Await the Go lane reset BEFORE returning so the immediately-following `.silentSocket`
         // recovery probe never races with a late `resetLane(nil)` wiping its newly-opened h2c pool.
@@ -200,7 +204,16 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var peerWarmupWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var signingOut = false
     @ObservationIgnored private var signedOut = false
-    @ObservationIgnored private var isSuspended = false
+    @ObservationIgnored private var isSuspended = false {
+        didSet {
+            if !isSuspended {
+                suspendEpoch &+= 1
+                suspendResetTask?.cancel()
+            }
+        }
+    }
+    @ObservationIgnored private var suspendEpoch: UInt64 = 0
+    @ObservationIgnored private var suspendResetTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathSignature: String?
     @ObservationIgnored private var lastPrimaryInterface: String?
@@ -248,8 +261,9 @@ final class EmbeddedTailnet {
     func start() async throws {
         guard proxySettingsError == nil else { throw TailnetError.unavailable }
         isSuspended = false
+        await drainPendingSuspendReset()
         let checkedProxy = needsProxyCheck
-        await checkProxyIfNeeded()
+        let refreshedInProxyCheck = await checkProxyIfNeeded()
         if let closing { await closing.value }
         try Task.checkCancellation()
         guard !signingOut, !signedOut else { throw TailnetError.loginRequired }
@@ -264,7 +278,7 @@ final class EmbeddedTailnet {
         if let existing = node {
             let attempt = generation
             let recoveringWithinCooldown = needsRestart
-            if checkedProxy || state != "Running" || recoveringWithinCooldown {
+            if (checkedProxy && !refreshedInProxyCheck) || state != "Running" || recoveringWithinCooldown {
                 await refreshStatus(ignoreFailedRestartGate: recoveringWithinCooldown)
                 try Task.checkCancellation()
                 guard attempt == generation else { throw CancellationError() }
@@ -929,7 +943,7 @@ final class EmbeddedTailnet {
         watch = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.generation == attempt else { return }
-                if self.readinessPollTask == nil {
+                if self.readinessPollTask == nil && self.proxyCheck == nil && !self.needsProxyCheck {
                     await self.refreshStatus()
                 }
                 let interval: Duration = self.state == "Running" ? .seconds(6) : .seconds(2)
@@ -974,18 +988,23 @@ final class EmbeddedTailnet {
         }
         let hosts = Array(rawHosts.prefix(4))
         let settings = proxySettings
-        // Only bypass the OS proxy stack when the user explicitly chose `.direct` mode.
-        // In `.auto` and `.system` modes, obey the effective OS proxy/TUN routing table so
-        // healthy DERP connections riding a system HTTP/PAC/SOCKS5 proxy are never falsely
-        // killed as silent brownouts.
+        // Only bypass the OS proxy stack first when the user explicitly chose `.direct` mode.
+        // In `.auto` mode, match Go's `resolveAppleProxy` semantics: try the OS proxy/TUN path
+        // first (so healthy proxied setups never false-alarm) and fall back to direct public-IP
+        // probing only when an OS proxy is actually active (avoiding redundant 5s timeouts when
+        // no proxy exists while preventing a flaky Clash/PAC proxy from triggering false breakDERP).
         let primaryBypassProxy = (settings.mode == .direct)
+        let allowAutoDirectFallback = (settings.mode == .auto) && (systemProxyActiveChecker?() ?? Self.hasActiveSystemProxy())
         let prober = homeDERPHostProber ?? { host, bypassProxy in
             await Self.probeDERPHost(host, bypassProxy: bypassProxy, proxySettings: settings)
         }
         let results: [String: Bool] = await withTaskGroup(of: (String, Bool).self) { group in
             for host in hosts {
                 group.addTask {
-                    let ok = await prober(host, primaryBypassProxy)
+                    var ok = await prober(host, primaryBypassProxy)
+                    if !ok && allowAutoDirectFallback {
+                        ok = await prober(host, true)
+                    }
                     return (host, ok)
                 }
             }
@@ -1003,13 +1022,23 @@ final class EmbeddedTailnet {
             // never thrashes its Tailscale sockets.
             let controlHost = URL(string: controlURL)?.host ?? "controlplane.tailscale.com"
             hasExternalConnectivity = await prober(controlHost, primaryBypassProxy)
+            if !hasExternalConnectivity && allowAutoDirectFallback {
+                hasExternalConnectivity = await prober(controlHost, true)
+            }
         }
         guard !Task.isCancelled, generation == expectedGen, self.node === node else { return }
+
+        var hasRecentInboundGoodput = false
+        if results.values.contains(false), let goodputProvider = recentInboundGoodputProvider {
+            hasRecentInboundGoodput = await goodputProvider()
+            guard !Task.isCancelled, generation == expectedGen, self.node === node else { return }
+        }
 
         let evaluation = homeDERPPolicy.recordProbe(
             region: region,
             hostReachability: results,
-            hasExternalConnectivity: hasExternalConnectivity
+            hasExternalConnectivity: hasExternalConnectivity,
+            hasRecentInboundGoodput: hasRecentInboundGoodput
         )
         guard evaluation.shouldWakeBreakDERP else { return }
         diagnostics.recordLink(
@@ -1111,6 +1140,25 @@ final class EmbeddedTailnet {
         return parsed
     }
 
+    nonisolated static func hasActiveSystemProxy() -> Bool {
+        guard let proxyDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return false
+        }
+        let enableKeys = [
+            "HTTPEnable",
+            "HTTPSEnable",
+            "SOCKSEnable",
+            "ProxyAutoConfigEnable",
+            "ProxyAutoDiscoveryEnable"
+        ]
+        for key in enableKeys {
+            if let num = proxyDict[key] as? NSNumber, num.intValue != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     nonisolated private static func probeDERPHost(
         _ host: String,
         bypassProxy: Bool,
@@ -1120,12 +1168,12 @@ final class EmbeddedTailnet {
         let session = makeExternalProbeSession(
             bypassProxy: bypassProxy,
             proxySettings: proxySettings,
-            timeout: 2.5
+            timeout: 5.0
         )
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 2.5
+        request.timeoutInterval = 5.0
         guard let (_, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse else {
             return false
@@ -1186,11 +1234,26 @@ final class EmbeddedTailnet {
         if !vpnInterfaces.isEmpty { details["vpn"] = vpnInterfaces.joined(separator: ",") }
         if path.status == .unsatisfied { details["reason"] = String(describing: path.unsatisfiedReason) }
         self.diagnostics.recordLink("networkPath", String(describing: path.status), details: details)
-        guard decision.signatureChanged else { return false }
+        guard decision.signatureChanged else {
+            if !self.isSuspended { self.pathSnapshotStaleFromSuspension = false }
+            return false
+        }
+        let wasStaleFromSuspension = self.pathSnapshotStaleFromSuspension
+        if !self.isSuspended {
+            self.pathSnapshotStaleFromSuspension = false
+        }
         if path.status == .unsatisfied {
             self.invalidateCachedSessions(finishTasks: false)
         }
         if self.node != nil, decision.shouldBreakDERPAndReset {
+            let coveredByPostSuspensionBreakDERP = wasStaleFromSuspension && path.status == .satisfied
+                && ((self.proxyCheck != nil && self.activeProxyCheckWakeLevel >= .breakDERP)
+                    || self.wakeBreakDERP
+                    || (self.lastBreakDERPCompletedAt.map { $0.duration(to: .now) < .seconds(3) } ?? false))
+            if coveredByPostSuspensionBreakDERP {
+                self.diagnostics.recordLink("networkPath", "coalesced-post-suspension-break-derp")
+                return false
+            }
             // Break DERP sockets and flush proxy/PAC caches when the primary interface switches,
             // a VPN/TUN (`utun*`) interface appears or disappears, or connectivity drops — while
             // still ignoring benign iOS Wi-Fi Assist secondary cellular toggles.
@@ -1200,8 +1263,7 @@ final class EmbeddedTailnet {
             self.wakeBreakDERP = true
             self.needsPeerWarmup = true
             self.lastPeerWarmupAt = nil
-            self.notificationBreakDERPPending = false
-            self.lastNotificationBreakDERPCompletedAt = nil
+            self.lastBreakDERPCompletedAt = nil
             if path.status == .satisfied && !self.isSuspended {
                 // Keep healthy 127.0.0.1 loopback URLSessions alive so WireGuard magicsock roams
                 // seamlessly across Wi-Fi/Cellular/VPN changes without dropping active SSE streams;
@@ -1273,8 +1335,9 @@ final class EmbeddedTailnet {
 
     func suspendSessions() {
         isSuspended = true
-        notificationBreakDERPPending = false
-        lastNotificationBreakDERPCompletedAt = nil
+        lastSuspendedAt = .now
+        lastBreakDERPCompletedAt = nil
+        pathSnapshotStaleFromSuspension = true
         diagnostics.recordLink("activity", "suspended")
         watch?.cancel(); watch = nil
         statusRefreshTask?.cancel(); statusRefreshTask = nil
@@ -1284,6 +1347,20 @@ final class EmbeddedTailnet {
         resumeAllPeerWarmupWaiters()
         if usesDirectInMemoryStream {
             pendingLaneResets = Set(TailnetLane.allCases)
+            suspendEpoch &+= 1
+            let epoch = suspendEpoch
+            suspendResetTask?.cancel()
+            suspendResetTask = nil
+            if let activeNode = node {
+                // Proactively close Go h2c/h1 sockets so the peer sees FIN/RST before iOS freezes
+                // the process, guarded by `suspendEpoch` + cancellation so a fast resume can never
+                // have its brand-new foreground requests torn down by a late reset.
+                suspendResetTask = Task(priority: .userInitiated) { [weak self, weak activeNode] in
+                    guard let self, let activeNode, !Task.isCancelled,
+                          self.isSuspended, self.suspendEpoch == epoch, self.node === activeNode else { return }
+                    await activeNode.resetLane("*")
+                }
+            }
         }
         invalidateCachedSessions(finishTasks: false)
         if node != nil {
@@ -1306,54 +1383,102 @@ final class EmbeddedTailnet {
         }
     }
 
+    /// Returns `true` only when waking from a genuinely long suspension (`>= minimumSuspension`)
+    /// where NAT/DERP sockets may be silently half-open; short back-to-back background wakes and
+    /// already-awake passes keep healthy DERP sockets warm instead of thrashing `break-derp-conns`.
+    func shouldBreakDERPForBackgroundWake(
+        minimumSuspension: Duration = .seconds(60),
+        now: ContinuousClock.Instant = .now
+    ) -> Bool {
+        guard node != nil, isSuspended, let lastSuspendedAt else { return false }
+        return lastSuspendedAt.duration(to: now) >= minimumSuspension
+    }
+
     /// Arms a fresh DERP + Go h2c lane reset before a notification-tap snapshot opens so the
     /// first request never races ahead on a half-open background socket or a `breakDERP: false` prewarm.
-    func prepareForNotificationWake(peer: String?) {
-        guard !signingOut, !signedOut, proxySettingsError == nil else { return }
+    @discardableResult
+    func prepareForNotificationWake(peer: String?) -> Bool {
+        prepareBreakDERPWake(peer: peer, activity: "notification-wake")
+    }
+
+    /// Arms a fresh DERP + Go h2c lane reset synchronously when returning from a long suspension
+    /// before `RemoteTaskStore.foreground()` starts outbox/attachment uploads, so uploads share the
+    /// single `breakDERP` wake instead of being killed mid-body by a racing `longForeground` probe.
+    @discardableResult
+    func prepareForLongForegroundWake(peer: String?) -> Bool {
+        prepareBreakDERPWake(peer: peer, activity: "long-foreground-wake")
+    }
+
+    private func prepareBreakDERPWake(peer: String?, activity: String) -> Bool {
+        guard !signingOut, !signedOut, proxySettingsError == nil else { return false }
         guard let existing = node else {
             prewarm(peer: peer)
-            return
+            return false
         }
         isSuspended = false
-        diagnostics.recordLink("activity", "notification-wake")
+        diagnostics.recordLink("activity", activity)
         let checkLoopbackBridge = !usesDirectInMemoryStream || clientProxy != nil
         let coveredByInFlightBreakDERP = proxyCheck != nil && activeProxyCheckWakeLevel >= .breakDERP
         let coveredByRecentBreakDERP = !checkLoopbackBridge
             && !needsProxyCheck && !localProxyDead && !needsRestart
-            && (lastNotificationBreakDERPCompletedAt.map { $0.duration(to: .now) < .seconds(1) } ?? false)
+            && (lastBreakDERPCompletedAt.map { $0.duration(to: .now) < .seconds(3) } ?? false)
+        var armedFreshBreakDERP = false
         if !coveredByInFlightBreakDERP && !coveredByRecentBreakDERP {
-            if usesDirectInMemoryStream {
+            if !usesDirectInMemoryStream {
                 pendingLaneResets = Set(TailnetLane.allCases)
+            } else {
+                // `node.wake(breakDERP: true)` invokes Go `bridge.resetUpstream()` atomically before
+                // resuming waiters, so clearing per-lane resets avoids concurrent `.interactive` dials
+                // racing `lane.reset()` against each other.
+                pendingLaneResets.removeAll()
             }
-            notificationBreakDERPPending = true
             recovery.requestWake(.breakDERP)
             recovery.peerWarmupNeeded = true
             lastPeerWarmupAt = nil
+            armedFreshBreakDERP = true
         }
         if Self.startupStates.contains(state) {
             ensureNodeUp(existing, attempt: generation)
         }
         ensureWatchRunning(attempt: generation)
+        return armedFreshBreakDERP
     }
 
     /// Verify and rebind any iOS-reclaimed local bridge listener (in <1ms without restarting tsnet)
     /// and wake magicsock before foreground chat/context streams open.
     /// Pass `breakDERP: true` after long iOS background suspensions or manual reconnects so half-open
     /// DERP TCP sockets and stale Go h2c pools are replaced on the first probe instead of timing out twice.
-    func ensureForegroundReady(peer: String? = nil, breakDERP: Bool = false, forceWake: Bool = false) async {
+    /// Returns `true` when this call armed a fresh `breakDERP` wake (as opposed to coalescing with one).
+    private func drainPendingSuspendReset() async {
+        guard let pending = suspendResetTask else { return }
+        suspendResetTask = nil
+        pending.cancel()
+        await pending.value
+    }
+
+    @discardableResult
+    func ensureForegroundReady(peer: String? = nil, breakDERP: Bool = false, forceWake: Bool = false) async -> Bool {
         isSuspended = false
+        await drainPendingSuspendReset()
         diagnostics.recordLink("activity", breakDERP ? "long-foreground-check" : "foreground-check")
-        guard !signingOut, !signedOut, proxySettingsError == nil else { return }
+        guard !signingOut, !signedOut, proxySettingsError == nil else { return false }
+        var armedFreshBreakDERP = false
         if let existing = node {
             let checkLoopbackBridge = !usesDirectInMemoryStream || clientProxy != nil
             let requestedWake: RecoveryState.WakeLevel = breakDERP ? .breakDERP : .rebindAndRestun
             let coveredByInFlightWake = !forceWake && proxyCheck != nil && activeProxyCheckWakeLevel >= requestedWake
-            let coveredByRecentNotificationBreakDERP = !forceWake && !checkLoopbackBridge
+            let coveredByPendingArmedWake = !forceWake && needsProxyCheck && needsWake && (!breakDERP || wakeBreakDERP)
+            let coveredByRecentBreakDERP = !forceWake && !checkLoopbackBridge
                 && !needsProxyCheck && !localProxyDead && !needsRestart
-                && (lastNotificationBreakDERPCompletedAt.map { $0.duration(to: .now) < .seconds(1) } ?? false)
-            if !coveredByInFlightWake && !coveredByRecentNotificationBreakDERP {
-                if breakDERP && usesDirectInMemoryStream {
-                    pendingLaneResets = Set(TailnetLane.allCases)
+                && (lastBreakDERPCompletedAt.map { $0.duration(to: .now) < .seconds(3) } ?? false)
+            if !coveredByInFlightWake && !coveredByPendingArmedWake && !coveredByRecentBreakDERP {
+                if breakDERP {
+                    if !usesDirectInMemoryStream {
+                        pendingLaneResets = Set(TailnetLane.allCases)
+                    } else {
+                        pendingLaneResets.removeAll()
+                    }
+                    armedFreshBreakDERP = true
                 }
                 needsProxyCheck = true
                 needsWake = true
@@ -1367,7 +1492,7 @@ final class EmbeddedTailnet {
                 ensureNodeUp(existing, attempt: generation)
             }
             ensureWatchRunning(attempt: generation)
-            await checkProxyIfNeeded()
+            _ = await checkProxyIfNeeded()
             if localProxyDead || (needsRestart && canRebuildForRecoveryNow) {
                 try? await start()
             }
@@ -1382,6 +1507,7 @@ final class EmbeddedTailnet {
                 startPeerWarmupIfNeeded(peer, node: currentNode)
             }
         }
+        return armedFreshBreakDERP
     }
 
     func prepareForForeground(peer: String? = nil) {
@@ -1427,8 +1553,7 @@ final class EmbeddedTailnet {
         recovery.requestWake(.breakDERP)
         recovery.peerWarmupNeeded = true
         lastPeerWarmupAt = nil
-        notificationBreakDERPPending = false
-        lastNotificationBreakDERPCompletedAt = nil
+        lastBreakDERPCompletedAt = nil
         if Self.startupStates.contains(state) {
             ensureNodeUp(existing, attempt: generation)
         }
@@ -1478,8 +1603,7 @@ final class EmbeddedTailnet {
         recovery.requestWake(.rebindAndRestun)
         recovery.peerWarmupNeeded = true
         lastPeerWarmupAt = nil
-        notificationBreakDERPPending = false
-        lastNotificationBreakDERPCompletedAt = nil
+        lastBreakDERPCompletedAt = nil
         let outcome: String
         if resetAllLanes {
             recovery.requestWake(.breakDERP)
@@ -1723,29 +1847,29 @@ final class EmbeddedTailnet {
         }
     }
 
-    private func checkProxyIfNeeded() async {
+    @discardableResult
+    private func checkProxyIfNeeded() async -> Bool {
         var passes = 0
+        var refreshedStatus = false
         while passes < 3 {
             if proxyCheck != nil {
                 await awaitCurrentProxyCheck()
-                if Task.isCancelled || !needsProxyCheck || node == nil || localProxyDead { return }
+                if lastProxyCheckRefreshedStatus { refreshedStatus = true }
+                if Task.isCancelled || !needsProxyCheck || node == nil || localProxyDead { return refreshedStatus }
                 passes += 1
                 continue
             }
-            guard needsProxyCheck, let node else { return }
+            guard needsProxyCheck, let node else { return refreshedStatus }
             passes += 1
             needsProxyCheck = false
             let shouldWake = needsWake
             let breakDERP = wakeBreakDERP
-            let isNotificationBreakDERP = breakDERP && notificationBreakDERPPending
             needsWake = false
             wakeBreakDERP = false
-            if isNotificationBreakDERP {
-                notificationBreakDERPPending = false
-            }
             let attempt = generation
             let checkID = UUID()
             proxyCheckID = checkID
+            lastProxyCheckRefreshedStatus = false
             activeProxyCheckWakeLevel = shouldWake ? (breakDERP ? .breakDERP : .rebindAndRestun) : .none
             let checkLoopbackBridge = !usesDirectInMemoryStream || clientProxy != nil
             let task = Task { [weak self] in
@@ -1811,8 +1935,14 @@ final class EmbeddedTailnet {
                         }
                         return
                     }
-                    if isNotificationBreakDERP {
-                        self.lastNotificationBreakDERPCompletedAt = .now
+                    if breakDERP {
+                        self.lastBreakDERPCompletedAt = .now
+                        if self.usesDirectInMemoryStream {
+                            // Go `TsnetMoMoWake(..., breakDERP=1)` already called `bridge.resetUpstream()`
+                            // synchronously before returning; clear pending per-lane resets so concurrent
+                            // waiters do not race `lane.reset()` against each other after unblocking.
+                            self.pendingLaneResets.removeAll()
+                        }
                     }
                     self.diagnostics.recordLink("nodeWake", breakDERP ? "rebind-restun-break-derp" : "rebind-restun")
                 }
@@ -1824,9 +1954,10 @@ final class EmbeddedTailnet {
                         try Self.parseStatusJSON(data, targetPeer: targetPeer)
                     }.value
                     guard !Task.isCancelled, self.generation == attempt, self.proxyCheckID == checkID else { return }
-        self.mappedAddresses = parsed.mappedAddresses
+                    self.mappedAddresses = parsed.mappedAddresses
                     self.currentSelfRelay = parsed.selfRelay
                     self.lastHealthPacError = parsed.pacError
+                    self.lastProxyCheckRefreshedStatus = true
                     self.diagnostics.recordParsedStatus(
                         backendState: parsed.backendState,
                         healthLines: parsed.healthLines,
@@ -1861,10 +1992,12 @@ final class EmbeddedTailnet {
             }
             proxyCheck = task
             await awaitCurrentProxyCheck()
+            if lastProxyCheckRefreshedStatus { refreshedStatus = true }
             if Task.isCancelled || generation != attempt || !needsProxyCheck || self.node == nil || localProxyDead {
-                return
+                return refreshedStatus
             }
         }
+        return refreshedStatus
     }
 
     func close() async {
@@ -1882,13 +2015,17 @@ final class EmbeddedTailnet {
         resumeAllPeerWarmupWaiters()
         proxyCheck?.cancel(); proxyCheck = nil; proxyCheckID = nil
         activeProxyCheckWakeLevel = .none
-        notificationBreakDERPPending = false
-        lastNotificationBreakDERPCompletedAt = nil
+        lastBreakDERPCompletedAt = nil
+        lastSuspendedAt = nil
+        lastProxyCheckRefreshedStatus = false
+        pathSnapshotStaleFromSuspension = false
         resumeAllProxyCheckWaiters()
         statusRefreshTask?.cancel(); statusRefreshTask = nil
         readinessPollTask?.cancel(); readinessPollTask = nil; readinessPollID = nil
         resumeAllReadinessWaiters()
         observedTargetPeer = nil
+        suspendEpoch &+= 1
+        suspendResetTask?.cancel(); suspendResetTask = nil
         isSuspended = false
         invalidateCachedSessions(finishTasks: false)
         let pending = startup
@@ -1970,7 +2107,7 @@ struct HomeDERPHealthPolicy: Sendable {
     let wholeRegionBackoff: [Duration]
 
     init(
-        consecutiveFailureThreshold: Int = 2,
+        consecutiveFailureThreshold: Int = 3,
         partialWakeCooldown: Duration = .seconds(90),
         wholeRegionBackoff: [Duration] = [.seconds(90), .seconds(300), .seconds(600)]
     ) {
@@ -1990,6 +2127,7 @@ struct HomeDERPHealthPolicy: Sendable {
         region: String,
         hostReachability: [String: Bool],
         hasExternalConnectivity: Bool,
+        hasRecentInboundGoodput: Bool = false,
         now: ContinuousClock.Instant = .now
     ) -> Evaluation {
         let normalizedRegion = region.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -2041,6 +2179,11 @@ struct HomeDERPHealthPolicy: Sendable {
         let newlyDegraded = confirmedFailed.subtracting(handledDegradedHosts)
         guard !newlyDegraded.isEmpty else {
             return Evaluation(shouldWakeBreakDERP: false, reason: "already-handled", failedHosts: sortedFailed)
+        }
+        if hasRecentInboundGoodput {
+            // In-band inbound traffic is actively succeeding; suppress out-of-band partial-brownout
+            // breaks without marking the host handled so a real stall later still triggers recovery.
+            return Evaluation(shouldWakeBreakDERP: false, reason: "active-goodput", failedHosts: sortedFailed)
         }
         if let lastWakeAt, lastWakeAt.duration(to: now) < partialWakeCooldown {
             return Evaluation(shouldWakeBreakDERP: false, reason: "cooldown", failedHosts: sortedFailed)

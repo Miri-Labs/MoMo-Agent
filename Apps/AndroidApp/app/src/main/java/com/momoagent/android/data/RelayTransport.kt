@@ -14,6 +14,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -112,6 +113,7 @@ class RelayTransport(
         headers: Map<String, String>,
         body: ByteArray? = null,
         timeoutMs: Long = DEFAULT_HEADER_TIMEOUT_MS,
+        maxResponseBytes: Int = MAX_REQUEST_BODY_BYTES,
         idempotent: Boolean = method.equals("GET", ignoreCase = true) ||
             method.equals("HEAD", ignoreCase = true) ||
             headers.keys.any { it.equals("Idempotency-Key", ignoreCase = true) },
@@ -122,7 +124,11 @@ class RelayTransport(
                 val chunk = withTimeoutOrNull(BODY_IDLE_TIMEOUT_MS) { stream.chunks.receiveCatching() }
                     ?: throw SocketTimeoutException("Relay response stalled")
                 chunk.exceptionOrNull()?.let { throw it }
-                buffer.write(chunk.getOrNull() ?: break)
+                val slice = chunk.getOrNull() ?: break
+                if (buffer.size().toLong() + slice.size.toLong() > maxResponseBytes.toLong()) {
+                    throw IOException("Relay response exceeds $maxResponseBytes byte limit")
+                }
+                buffer.write(slice)
             }
             RelayResponse(stream.status, stream.headers, buffer.toByteArray())
         }
@@ -141,8 +147,9 @@ class RelayTransport(
             headers.keys.any { it.equals("Idempotency-Key", ignoreCase = true) },
     ): RelayStream {
         val requestGeneration = generation
-        if (body != null && body.size > MAX_REQUEST_BODY_BYTES) {
-            throw IOException("Request body exceeds 8 MiB relay limit")
+        val maxBodyBytes = maxRequestBodyBytes(method, path)
+        if (body != null && body.size > maxBodyBytes) {
+            throw IOException("Request body exceeds ${maxBodyBytes / (1024 * 1024)} MiB relay limit")
         }
         val key = SessionKey(normalizeOrigin(endpoint), relayCode)
         var canRetry = idempotent
@@ -205,15 +212,26 @@ class RelayTransport(
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L
         private const val CONTROL_SEND_TIMEOUT_MS = 10_000L
         private const val DEFAULT_HEADER_TIMEOUT_MS = 30_000L
+        private const val MAX_HEADER_TIMEOUT_MS = 300_000L
         private const val BODY_IDLE_TIMEOUT_MS = 75_000L
         private const val IDLE_ROOM_TIMEOUT_MS = 90_000L
         private const val OVERFLOW_IDLE_TIMEOUT_MS = 10_000L
         private const val PING_INTERVAL_SECONDS = 20L
         private const val MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+        private const val MAX_ATTACHMENT_REQUEST_BODY_BYTES = 50 * 1024 * 1024
         private const val SINGLE_FRAME_BODY_LIMIT = 256 * 1024
         private const val CHUNKED_REQUEST_SIZE = 48 * 1024
-        private const val STREAM_BUFFER_CAPACITY = 256
+        private const val MAX_SEND_QUEUE_BYTES = 4L * 1024 * 1024
+        private const val STREAM_BUFFER_CAPACITY = 1792
         private const val MAX_CONCURRENT_CALLS = 24
+
+        internal fun maxRequestBodyBytes(method: String, path: String): Int {
+            val cleanPath = (if (path.startsWith("/")) path else "/$path").substringBefore('?')
+            if (method.equals("POST", ignoreCase = true) && cleanPath == "/momo/v1/conversation/attachments") {
+                return MAX_ATTACHMENT_REQUEST_BODY_BYTES
+            }
+            return MAX_REQUEST_BODY_BYTES
+        }
 
         fun relayWebSocketUrl(endpoint: String, relayCode: String): String {
             val uri = URI(endpoint.trim())
@@ -357,7 +375,7 @@ class RelayTransport(
                 }
                 ready = true
                 sendRequestFrames(id, method, path, headers, body)
-                val boundedTimeout = headerTimeoutMs.coerceIn(1L, 120_000L)
+                val boundedTimeout = headerTimeoutMs.coerceIn(1L, MAX_HEADER_TIMEOUT_MS)
                 withTimeoutOrNull(boundedTimeout) { call.head.await() }
                     ?: throw SocketTimeoutException("Relay response headers timed out")
             } catch (error: Exception) {
@@ -419,6 +437,7 @@ class RelayTransport(
             var offset = 0
             while (offset < body.size) {
                 currentCoroutineContext().ensureActive()
+                awaitSendBufferRoom()
                 val end = minOf(body.size, offset + CHUNKED_REQUEST_SIZE)
                 val slice = body.copyOfRange(offset, end)
                 sendEncrypted(
@@ -430,7 +449,24 @@ class RelayTransport(
                 )
                 offset = end
             }
+            awaitSendBufferRoom()
             sendEncrypted(RelayFrame(t = "hreq_end", id = id))
+        }
+
+        // Pace chunked uploads well below OkHttp's 16 MiB WebSocket outbound queue ceiling
+        // so concurrent multiplexed SSE/control frames never trigger a forced disconnect.
+        private suspend fun awaitSendBufferRoom() {
+            val deadline = System.currentTimeMillis() + BODY_IDLE_TIMEOUT_MS
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val ws = socket ?: throw IOException("Relay socket not open")
+                if (closed.get()) throw IOException("Relay session closed")
+                if (ws.queueSize() <= MAX_SEND_QUEUE_BYTES) return
+                if (System.currentTimeMillis() >= deadline) {
+                    throw SocketTimeoutException("Relay upload queue stalled")
+                }
+                delay(15L)
+            }
         }
 
         private fun sendCancel(id: String) {

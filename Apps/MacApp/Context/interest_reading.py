@@ -420,7 +420,8 @@ class InterestReadingStore:
                     CREATE TABLE IF NOT EXISTS todo_editions (
                         day TEXT PRIMARY KEY,
                         generated_at REAL NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'ready'
+                        status TEXT NOT NULL DEFAULT 'ready',
+                        evidence_sha256 TEXT NOT NULL DEFAULT ''
                     );
                     CREATE TABLE IF NOT EXISTS today_todos (
                         id TEXT PRIMARY KEY,
@@ -439,6 +440,7 @@ class InterestReadingStore:
                         carried_from_day TEXT NOT NULL DEFAULT '',
                         carried_reset_day TEXT NOT NULL DEFAULT '',
                         completion_hint TEXT NOT NULL DEFAULT '',
+                        source_meta TEXT NOT NULL DEFAULT '{}',
                         sort_order INTEGER NOT NULL DEFAULT 0,
                         created_at REAL NOT NULL
                     );
@@ -452,7 +454,9 @@ class InterestReadingStore:
                         item_id TEXT NOT NULL,
                         category TEXT NOT NULL DEFAULT 'work',
                         title TEXT NOT NULL DEFAULT '',
+                        detail TEXT NOT NULL DEFAULT '',
                         source TEXT NOT NULL DEFAULT '',
+                        source_meta TEXT NOT NULL DEFAULT '{}',
                         action TEXT NOT NULL,
                         created_at REAL NOT NULL
                     );
@@ -468,12 +472,22 @@ class InterestReadingStore:
                 if "origin_day" not in cols:
                     conn.execute("ALTER TABLE today_todos ADD COLUMN origin_day TEXT NOT NULL DEFAULT ''")
                     conn.execute("UPDATE today_todos SET origin_day=day WHERE origin_day=''")
+                te_cols = {r[1] for r in conn.execute("PRAGMA table_info(todo_editions)").fetchall()}
+                if "evidence_sha256" not in te_cols:
+                    conn.execute("ALTER TABLE todo_editions ADD COLUMN evidence_sha256 TEXT NOT NULL DEFAULT ''")
                 if "carried_from_day" not in cols:
                     conn.execute("ALTER TABLE today_todos ADD COLUMN carried_from_day TEXT NOT NULL DEFAULT ''")
                 if "carried_reset_day" not in cols:
                     conn.execute("ALTER TABLE today_todos ADD COLUMN carried_reset_day TEXT NOT NULL DEFAULT ''")
                 if "completion_hint" not in cols:
                     conn.execute("ALTER TABLE today_todos ADD COLUMN completion_hint TEXT NOT NULL DEFAULT ''")
+                if "source_meta" not in cols:
+                    conn.execute("ALTER TABLE today_todos ADD COLUMN source_meta TEXT NOT NULL DEFAULT '{}'")
+                fb_cols = {r[1] for r in conn.execute("PRAGMA table_info(todo_feedback)").fetchall()}
+                if "detail" not in fb_cols:
+                    conn.execute("ALTER TABLE todo_feedback ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
+                if "source_meta" not in fb_cols:
+                    conn.execute("ALTER TABLE todo_feedback ADD COLUMN source_meta TEXT NOT NULL DEFAULT '{}'")
                 conn.commit()
             _SCHEMA_READY_PATHS.add(key)
 
@@ -761,6 +775,9 @@ class InterestReadingStore:
             if int(r["cnt"] or 0) > 0
         }
 
+        import morning_briefing
+
+        today_day = logical_today_day(self.data_dir)
         all_days = sorted(
             set(resolved_briefings.keys()) | set(reading_days.keys()) | set(todo_days.keys()),
             reverse=True,
@@ -772,15 +789,16 @@ class InterestReadingStore:
             td = todo_days.get(d)
             reading_count = rc[0] if rc else 0
             todo_count = td[0] if td else 0
-            if b is None and reading_count == 0 and todo_count == 0:
+            has_briefing_body = bool(b and morning_briefing.has_briefing_items(b[0]))
+            if not has_briefing_body and reading_count == 0 and todo_count == 0 and d != today_day:
                 continue
             primary_gen_at = max(b[1] if b else 0.0, rc[1] if rc else 0.0)
             gen_at = primary_gen_at if primary_gen_at > 0 else (td[1] if td else 0.0)
             out.append({
                 "day": d,
-                "has_briefing": b is not None,
+                "has_briefing": has_briefing_body,
                 "reading_count": reading_count,
-                "preview": self._briefing_preview(b[0]) if b else "",
+                "preview": self._briefing_preview(b[0]) if has_briefing_body and b else "",
                 "generated_at": gen_at if gen_at > 0 else None,
             })
         return out
@@ -860,6 +878,28 @@ class InterestReadingStore:
             if row is None or not row["generated_at"]:
                 return None
             return float(row["generated_at"])
+
+    def get_todos_evidence_sha256(self, day: str, *, conn: sqlite3.Connection | None = None) -> str:
+        cm = contextlib.nullcontext(conn) if conn is not None else closing(self._connect())
+        with cm as active_conn:
+            row = active_conn.execute(
+                "SELECT evidence_sha256 FROM todo_editions WHERE day=?",
+                (day,),
+            ).fetchone()
+            if row is None or not row["evidence_sha256"]:
+                return ""
+            return str(row["evidence_sha256"])
+
+    def get_delivered_briefing_at(self, day: str) -> float | None:
+        """Return generated_at strictly from the `briefing_editions` table (ignoring un-delivered BRIEFING.md)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT generated_at FROM briefing_editions WHERE day=?",
+                (str(day or "").strip(),),
+            ).fetchone()
+        if row and row["generated_at"] and float(row["generated_at"]) > 0:
+            return float(row["generated_at"])
+        return None
 
     def get_briefing_generated_at(self, day: str) -> float | None:
         briefings = self._collect_briefing_archive()
@@ -1185,62 +1225,31 @@ class InterestReadingStore:
         source: str,
         action: str,
         now: float,
+        detail: str = "",
+        source_meta: Any = None,
     ) -> None:
         if action not in VALID_TODO_FEEDBACK_ACTIONS:
             return
+        from todo_learning import serialize_source_meta
+
+        clean_detail = _clean_single_line(str(detail or ""))[:180]
+        meta_json = serialize_source_meta(source_meta)
         conn.execute(
-            """INSERT INTO todo_feedback(day, item_id, category, title, source, action, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (day, item_id, category, title[:160], source[:40], action, now),
+            """INSERT INTO todo_feedback(day, item_id, category, title, detail, source, source_meta, action, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (day, item_id, category, title[:160], clean_detail, source[:40], meta_json, action, now),
         )
 
     def build_todo_feedback_prompt_block(self, days: int = TODO_FEEDBACK_DAYS, *, now: float | None = None) -> str:
+        from todo_learning import format_todo_feedback_prompt_block, query_effective_todo_feedback
+
         ts = time.time() if now is None else float(now)
         cutoff = ts - days * 86400
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                """WITH effective AS (
-                       SELECT f.*, ROW_NUMBER() OVER (
-                           PARTITION BY f.item_id ORDER BY f.created_at DESC, f.id DESC
-                       ) AS item_rank
-                       FROM todo_feedback f JOIN today_todos t ON t.id = f.item_id
-                       WHERE f.created_at >= ?
-                         AND ((t.completed=1 AND t.dismissed=0 AND f.action='completed')
-                           OR (t.dismissed=1 AND t.completed=0 AND f.action='dismissed')
-                           OR (t.completed=0 AND t.dismissed=0
-                               AND f.action IN ('confirmed','delegated','manual_added','renewed')))
-                   )
-                   SELECT day, category, title, source, action
-                   FROM effective WHERE item_rank=1
-                   ORDER BY ROW_NUMBER() OVER (
-                       PARTITION BY action, category ORDER BY created_at DESC, id DESC
-                   ), created_at DESC, id DESC LIMIT 36""",
-                (cutoff,),
-            ).fetchall()
-        if not rows:
+            all_dicts = query_effective_todo_feedback(conn, since_ts=cutoff, balanced_order=True)
+        if not all_dicts:
             return ""
-
-        lines = [
-            f"=== 过去 {days} 天待办反馈样本（每项一次，按动作和类别均衡抽样，数量不代表偏好）===",
-            "- 先按语义去重：已完成或删除的同一事项不要换个说法再提。完成主要用于去重，不代表认可整类事项。",
-            "- 未处理、过期、系统替换、完成后又删除都不能用于推断偏好。单次删除只针对该事项，不推断类别偏好。",
-            "- 仅当多个不同事项反复被删除，才对相似且依据薄弱的候选轻微降权。确认、委派、手动补录和拉回仅供参考。",
-            "- 检查同一来源中被接受或完成的反例，不得整体屏蔽某个来源、人物或类别。",
-            "- 新证据优先：明确由用户负责、有具体交付物、截止时间或阻塞点时，优先考虑，历史偏好不能覆盖这些证据。",
-        ]
-        labels = {
-            "confirmed": "确认收入",
-            "delegated": "交给MoMo做",
-            "completed": "已完成",
-            "dismissed": "右滑删除",
-            "manual_added": "手动补录",
-            "renewed": "拉回今日",
-        }
-        for r in rows:
-            cat_cn = "工作" if r["category"] == "work" else "生活"
-            src_part = f"（来源：{r['source']}）" if r["source"] else ""
-            lines.append(f"- [{r['day']}] {labels.get(r['action'], r['action'])} · {cat_cn}：{r['title']}{src_part}")
-        return "\n".join(lines) + "\n"
+        return format_todo_feedback_prompt_block(all_dicts, all_dicts[:36], days=days)
 
     def save_auto_todos(
         self,
@@ -1248,6 +1257,7 @@ class InterestReadingStore:
         items: list[dict[str, Any]],
         *,
         now: float | None = None,
+        evidence_sha256: str = "",
     ) -> list[dict[str, Any]]:
         ts = time.time() if now is None else float(now)
         clean_day = str(day or _dt.datetime.fromtimestamp(ts).date().isoformat()).strip()
@@ -1289,6 +1299,8 @@ class InterestReadingStore:
                 (clean_day, clean_day),
             )
 
+            from todo_learning import serialize_source_meta
+
             seen_new: set[str] = set()
             for idx, raw in enumerate(items):
                 if not isinstance(raw, dict):
@@ -1306,21 +1318,28 @@ class InterestReadingStore:
                 detail = _clean_single_line(str(raw.get("detail") or ""))[:180]
                 due = _clean_single_line(str(raw.get("due") or ""))[:40]
                 source = _clean_single_line(str(raw.get("source") or ""))[:32]
+                meta_json = serialize_source_meta(raw.get("source_meta"))
                 tid = "td_" + hashlib.sha256(f"{clean_day}|{cat}|{key}".encode("utf-8")).hexdigest()[:16]
                 conn.execute(
                     """INSERT OR REPLACE INTO today_todos
                        (id, day, category, title, detail, due, source, status, completed, completed_at,
                         dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint,
-                        sort_order, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'suggested', 0, NULL, 0, 'auto', ?, '', '', '', ?, ?)""",
-                    (tid, clean_day, cat, title, detail, due, source, clean_day, idx, ts),
+                        source_meta, sort_order, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'suggested', 0, NULL, 0, 'auto', ?, '', '', '', ?, ?, ?)""",
+                    (tid, clean_day, cat, title, detail, due, source, clean_day, meta_json, idx, ts),
                 )
 
             conn.execute(
-                """INSERT INTO todo_editions(day, generated_at, status)
-                   VALUES (?, ?, 'ready')
-                   ON CONFLICT(day) DO UPDATE SET generated_at=excluded.generated_at, status='ready'""",
-                (clean_day, ts),
+                """INSERT INTO todo_editions(day, generated_at, status, evidence_sha256)
+                   VALUES (?, ?, 'ready', ?)
+                   ON CONFLICT(day) DO UPDATE SET
+                       generated_at=excluded.generated_at,
+                       status='ready',
+                       evidence_sha256=CASE
+                           WHEN excluded.evidence_sha256 != '' THEN excluded.evidence_sha256
+                           ELSE todo_editions.evidence_sha256
+                       END""",
+                (clean_day, ts, str(evidence_sha256 or "")),
             )
             conn.commit()
         return self.load_todos(clean_day)
@@ -1363,13 +1382,16 @@ class InterestReadingStore:
                 "SELECT COALESCE(MAX(sort_order), -1) FROM today_todos WHERE day=? AND category=?",
                 (clean_day, cat),
             ).fetchone()[0]
+            manual_meta = {"source_kind": "manual", "owner_participated": True}
+            from todo_learning import serialize_source_meta
+
             conn.execute(
                 """INSERT INTO today_todos
                    (id, day, category, title, detail, due, source, status, completed, completed_at,
                     dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint,
-                    sort_order, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, '手动添加', 'confirmed', 0, NULL, 0, 'manual', ?, '', '', '', ?, ?)""",
-                (tid, clean_day, cat, clean_title, clean_detail, clean_due, clean_day, int(max_order) + 1, ts),
+                    source_meta, sort_order, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, '手动添加', 'confirmed', 0, NULL, 0, 'manual', ?, '', '', '', ?, ?, ?)""",
+                (tid, clean_day, cat, clean_title, clean_detail, clean_due, clean_day, serialize_source_meta(manual_meta), int(max_order) + 1, ts),
             )
             self._record_todo_feedback_conn(
                 conn,
@@ -1377,7 +1399,9 @@ class InterestReadingStore:
                 item_id=tid,
                 category=cat,
                 title=clean_title,
+                detail=clean_detail,
                 source="手动添加",
+                source_meta=manual_meta,
                 action="manual_added",
                 now=ts,
             )
@@ -1403,7 +1427,7 @@ class InterestReadingStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
                    FROM today_todos WHERE id=?""",
                 (str(item_id),),
             ).fetchone()
@@ -1421,7 +1445,9 @@ class InterestReadingStore:
                     item_id=str(item_id),
                     category=str(row["category"]),
                     title=str(row["title"]),
+                    detail=str(row["detail"] or ""),
                     source=str(row["source"] or ""),
+                    source_meta=row["source_meta"],
                     action="confirmed",
                     now=ts,
                 )
@@ -1440,7 +1466,7 @@ class InterestReadingStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
                    FROM today_todos WHERE id=?""",
                 (str(item_id),),
             ).fetchone()
@@ -1456,7 +1482,9 @@ class InterestReadingStore:
                 item_id=str(item_id),
                 category=str(row["category"]),
                 title=str(row["title"]),
+                detail=str(row["detail"] or ""),
                 source=str(row["source"] or ""),
+                source_meta=row["source_meta"],
                 action="delegated",
                 now=ts,
             )
@@ -1474,7 +1502,7 @@ class InterestReadingStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
                    FROM today_todos WHERE id=?""",
                 (str(item_id),),
             ).fetchone()
@@ -1493,7 +1521,9 @@ class InterestReadingStore:
                     item_id=str(item_id),
                     category=str(row["category"]),
                     title=str(row["title"]),
+                    detail=str(row["detail"] or ""),
                     source=str(row["source"] or ""),
+                    source_meta=row["source_meta"],
                     action="completed",
                     now=ts,
                 )
@@ -1513,7 +1543,7 @@ class InterestReadingStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
                    FROM today_todos WHERE id=?""",
                 (str(item_id),),
             ).fetchone()
@@ -1539,7 +1569,9 @@ class InterestReadingStore:
                 item_id=str(item_id),
                 category=str(row["category"]),
                 title=str(row["title"]),
+                detail=str(row["detail"] or ""),
                 source=str(row["source"] or ""),
+                source_meta=row["source_meta"],
                 action="renewed",
                 now=ts,
             )
@@ -1556,7 +1588,7 @@ class InterestReadingStore:
         ts = time.time() if now is None else float(now)
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT day, category, title, source, dismissed FROM today_todos WHERE id=?",
+                "SELECT day, category, title, detail, source, source_meta, dismissed FROM today_todos WHERE id=?",
                 (str(item_id),),
             ).fetchone()
             if row is None:
@@ -1572,7 +1604,9 @@ class InterestReadingStore:
                     item_id=str(item_id),
                     category=str(row["category"]),
                     title=str(row["title"]),
+                    detail=str(row["detail"] or ""),
                     source=str(row["source"] or ""),
+                    source_meta=row["source_meta"],
                     action="dismissed",
                     now=ts,
                 )
@@ -1649,6 +1683,7 @@ class InterestReadingStore:
         due: str = "",
         source: str = "MoMo",
         status: str = "confirmed",
+        source_meta: Any = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Create a Today todo on behalf of MoMo with normalized-title dedup against open items."""
@@ -1695,6 +1730,10 @@ class InterestReadingStore:
                 "SELECT COALESCE(MAX(sort_order), -1) FROM today_todos WHERE day=? AND category=?",
                 (target_day, cat),
             ).fetchone()[0]
+            from todo_learning import serialize_source_meta
+
+            default_meta = {"source_kind": "chat", "owner_participated": True} if clean_source == "MoMo" else {}
+            meta_json = serialize_source_meta(source_meta if source_meta is not None else default_meta)
             tid = "tda_" + hashlib.sha256(
                 f"{target_day}|{cat}|{clean_title}|{ts}|{secrets.token_hex(4)}".encode("utf-8")
             ).hexdigest()[:16]
@@ -1702,9 +1741,9 @@ class InterestReadingStore:
                 """INSERT INTO today_todos
                    (id, day, category, title, detail, due, source, status, completed, completed_at,
                     dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint,
-                    sort_order, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, '', '', '', ?, ?)""",
-                (tid, target_day, cat, clean_title, clean_detail, clean_due, clean_source, clean_status, origin, target_day, int(max_order) + 1, ts),
+                    source_meta, sort_order, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, '', '', '', ?, ?, ?)""",
+                (tid, target_day, cat, clean_title, clean_detail, clean_due, clean_source, clean_status, origin, target_day, meta_json, int(max_order) + 1, ts),
             )
             created_row = conn.execute(
                 """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
@@ -1772,7 +1811,7 @@ class InterestReadingStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """SELECT id, day, category, title, detail, due, source, status, completed, completed_at,
-                          dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint
+                          dismissed, origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
                    FROM today_todos WHERE id=?""",
                 (clean_id,),
             ).fetchone()
@@ -1855,7 +1894,9 @@ class InterestReadingStore:
                     item_id=clean_id,
                     category=next_cat,
                     title=next_title,
+                    detail=next_detail,
                     source=next_source,
+                    source_meta=row["source_meta"],
                     action="completed",
                     now=ts,
                 )
@@ -1866,7 +1907,9 @@ class InterestReadingStore:
                     item_id=clean_id,
                     category=next_cat,
                     title=next_title,
+                    detail=next_detail,
                     source=next_source,
+                    source_meta=row["source_meta"],
                     action="confirmed",
                     now=ts,
                 )
@@ -2574,17 +2617,24 @@ def item_needs_cover_backfill(
     return verdict
 
 
-def _fetch_page_status_and_html(url: str, *, timeout: float = 12.0) -> tuple[int | None, str, str]:
+def _fetch_page_status_and_html(
+    url: str,
+    *,
+    timeout: float = 12.0,
+    language: str | None = None,
+) -> tuple[int | None, str, str]:
     """Fetch a candidate URL once. Returns (http_status_or_None, final_url, html_text)."""
     parsed = urllib.parse.urlsplit(url)
     if not _is_resolved_public_host(parsed.hostname or ""):
         return 403, url, ""
+    from app_language import accept_language_header
+
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": DEFAULT_BROWSER_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Language": accept_language_header(language),
         },
     )
     try:
@@ -2902,13 +2952,14 @@ def verify_and_enrich_items(
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
     title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
+    language: str | None = None,
 ) -> list[dict[str, Any]]:
     """Concurrently verify live URLs (drop 404/410, keep 403/429), cache clean og:image covers,
     and optionally generate subscribed-account editorial covers when no usable cover was fetched."""
     if not items:
         return []
 
-    fetch_page = page_fetcher or _fetch_page_status_and_html
+    fetch_page = page_fetcher or (lambda target_url: _fetch_page_status_and_html(target_url, language=language))
     download_img = image_downloader or _download_bytes
 
     def process_one(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -3202,8 +3253,14 @@ def _serialize_budgeted_context_pack(
     return json.dumps(budgeted, ensure_ascii=False, indent=2)
 
 
-def build_interest_reading_prompt(context_pack: dict[str, Any]) -> tuple[str, str]:
+def build_interest_reading_prompt(
+    context_pack: dict[str, Any],
+    *,
+    language: str | None = None,
+) -> tuple[str, str]:
     """Return (system_prompt, user_prompt) capturing Dayflow's editorial taste for MoMo."""
+    from app_language import prompt_language_directive
+
     day = context_pack["day"]
     ipack = context_pack["interest_pack"]
     pack_json = _serialize_budgeted_context_pack(
@@ -3272,6 +3329,8 @@ def build_interest_reading_prompt(context_pack: dict[str, Any]) -> tuple[str, st
         f"{pack_json}\n\n"
         "现在请开始并行搜索、实读验证，最后只输出符合 Schema 的纯 JSON。"
     )
+    if lang_directive := prompt_language_directive(language, scope="interest_reading"):
+        system_prompt += lang_directive
     return system_prompt, user_prompt
 
 
@@ -3428,7 +3487,12 @@ def generate_interest_reading(
     if not ctx["has_signal"]:
         return store.save_edition(target_day, [], status="empty", notes="no_user_context", now=now_ts)
 
-    system_prompt, user_prompt = build_interest_reading_prompt(ctx)
+    from app_language import resolve_app_language
+    app_lang = resolve_app_language(data_dir=base)
+    system_prompt, user_prompt = build_interest_reading_prompt(
+        ctx,
+        language=app_lang,
+    )
     discovered_urls: set[str] = set()
     search_stats = {"calls": 0, "succeeded": 0, "last_error": ""}
     search_stats_lock = threading.Lock()
@@ -3485,6 +3549,7 @@ def generate_interest_reading(
         page_fetcher=page_fetcher,
         image_downloader=image_downloader,
         stop=stop,
+        language=app_lang,
     )
 
     if not verified and search_stats["calls"] > 0 and search_stats["succeeded"] == 0:
@@ -3594,100 +3659,101 @@ def build_today_todos_prompt(
     active_carried_todos: list[dict[str, Any]] | None = None,
     prior_auto_candidates: list[dict[str, Any]] | None = None,
     feedback_block: str = "",
+    annotated_pack: dict[str, Any] | None = None,
+    language: str | None = None,
 ) -> str:
-    """Build a crisp, zero-slop prompt separating actionable Work vs Life todos with semantic dedup & rollover hygiene."""
-    pack_json = _serialize_budgeted_context_pack(
-        [
-            ("situation_and_schedule", pack.get("situation_and_schedule"), 3_500, 5_000),
-            ("recent_connector_updates", pack.get("recent_connector_updates") or [], 7_000, 10_000),
-            ("recent_recordings_36h", pack.get("recent_recordings_36h") or [], 6_000, 9_000),
-            ("recent_chat_requests", pack.get("recent_chat_requests") or [], 2_000, 3_000),
-            ("recent_journals", pack.get("recent_journals") or [], 3_500, 5_000),
-            ("project_and_core_notes", pack.get("project_and_core_notes") or [], 3_500, 6_000),
-            ("user_and_core_memory", pack.get("user_and_core_memory"), 2_500, 4_500),
+    """Build an ownership-first, preference-aware Today Todos prompt (delegated to `todo_learning.py`)."""
+    from app_language import prompt_language_directive
+    from todo_learning import build_today_todos_prompt as _build_prompt
+
+    prompt = _build_prompt(
+        day,
+        pack,
+        dismissed_or_done=dismissed_or_done,
+        active_carried_todos=active_carried_todos,
+        prior_auto_candidates=prior_auto_candidates,
+        feedback_block=feedback_block,
+        annotated_pack=annotated_pack,
+        serialize_pack_fn=_serialize_budgeted_context_pack,
+    )
+    if directive := prompt_language_directive(language, scope="today_todos"):
+        prompt += directive
+    return prompt
+
+
+_VOLATILE_TODO_EVIDENCE_KEYS = frozenset({
+    "clock",
+    "concise_summary",
+    "age_seconds",
+    "snapshot_age_seconds",
+    "starts_in_minutes",
+    "starts_in_hours",
+    "ends_in_minutes",
+    "due_in_hours",
+    "due_in_minutes",
+    "pending_hours",
+    "device_status",
+    "devices",
+    "battery",
+    "generated_at",
+})
+
+
+def _strip_volatile_todo_evidence(obj: Any) -> Any:
+    """Strip wall-clock/countdown/telemetry fields so `evidence_sha256` changes only on semantic updates."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_volatile_todo_evidence(v)
+            for k, v in obj.items()
+            if k not in _VOLATILE_TODO_EVIDENCE_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_volatile_todo_evidence(item) for item in obj]
+    return obj
+
+
+def _compute_today_todos_evidence_sha256(
+    day: str,
+    pack: dict[str, Any],
+    *,
+    dismissed_or_done: list[str],
+    active_carried_todos: list[dict[str, Any]],
+    prior_auto_candidates: list[dict[str, Any]],
+    feedback_block: str,
+    language: str | None = None,
+) -> str:
+    from app_language import normalize_app_language
+
+    canonical: dict[str, Any] = {
+        "day": day,
+        "pack": _strip_volatile_todo_evidence(pack),
+        "dismissed_or_done": dismissed_or_done,
+        "active_carried_todos": [
+            {
+                "id": str(it.get("id") or ""),
+                "category": str(it.get("category") or ""),
+                "title": str(it.get("title") or ""),
+                "detail": str(it.get("detail") or ""),
+                "carried_days": int(it.get("carried_days") or 0),
+            }
+            for it in active_carried_todos[:24]
         ],
-        total_budget=28_000,
-    )
-
-    active_block = ""
-    if active_carried_todos:
-        lines: list[str] = []
-        for it in active_carried_todos[:24]:
-            tid = str(it.get("id") or "").strip()
-            cat_cn = "工作" if str(it.get("category") or "") == "work" else "生活"
-            title = str(it.get("title") or "").strip()
-            detail = str(it.get("detail") or "").strip()
-            carried = int(it.get("carried_days") or 0)
-            age_tag = f"已顺延{carried}天" if carried > 0 else "今日已确认"
-            detail_part = f"（{detail}）" if detail else ""
-            lines.append(f"- [id={tid}] [{cat_cn} · {age_tag}] {title}{detail_part}")
-        if lines:
-            active_block = (
-                "\n=== 用户清单中已在推进的待办（含从之前顺延的未完成事项）===\n"
-                "处理规则（极重要）：\n"
-                "1. **严格语义消重**：上述事项已经在用户今日待办里，严禁在 `work`/`life` 中重复或换个说法再生成同义待办！\n"
-                "2. **温和完成核对（可选 `completion_hints`）**：如果下方最新录音、日志、飞书/邮件或聊天里有**明确、具体的完成证据**（例如明确提到“已经发了/办完了/对齐完了”），"
-                "可在输出 JSON 的 `completion_hints` 里轻声提示 `{\"id\": \"原id\", \"hint\": \"≤12字依据\"}`（如 `录音中似已完成`、`飞书已确认发出`）；"
-                "如果不确定或没提到，**不要瞎猜、留空即可**，绝对不要替用户删掉它。\n"
-                + "\n".join(lines)
-                + "\n"
-            )
-
-    candidates_block = ""
-    if prior_auto_candidates:
-        cand_lines: list[str] = []
-        for it in prior_auto_candidates[:10]:
-            cat_cn = "工作" if str(it.get("category") or "") == "work" else "生活"
-            cday = str(it.get("day") or "").strip()
-            title = str(it.get("title") or "").strip()
-            detail = str(it.get("detail") or "").strip()
-            detail_part = f"（{detail}）" if detail else ""
-            cand_lines.append(f"- [{cday} · {cat_cn}] {title}{detail_part}")
-        if cand_lines:
-            candidates_block = (
-                "\n=== 近两日 AI 曾建议但用户未操作的候选池（请结合今日新上下文重新评估）===\n"
-                "评估规则：不要机械复制！结合今日最新资料判断：\n"
-                "- 若最新上下文显示已经完成/已解决 → 直接丢弃；\n"
-                "- 若已过时效/不再重要/已被上述已在推进的待办覆盖 → 直接丢弃；\n"
-                "- 若今天仍真实待办且重要 → 重新纳入下方 `work` 或 `life` 输出（可刷新 `detail`/`due`/`source`）。\n"
-                + "\n".join(cand_lines)
-                + "\n"
-            )
-
-    excl_block = ""
-    if dismissed_or_done:
-        excl_lines = "\n".join(f"- {t}" for t in dismissed_or_done[:24])
-        excl_block = f"\n=== 近期已完成或已删除的事项（同一事项不要重复再提，有明确新请求、新期限或新一期交付时可列为新事项并注明变化）===\n{excl_lines}\n"
-
-    fb_part = f"\n{feedback_block}" if feedback_block else ""
-
-    return (
-        f"你是用户的私人管家 MoMo，今天是 {day}。请从下方用户的多维上下文（近 36 小时录音、提醒事项/日程、昨日日志、项目笔记、飞书/邮件、聊天与画像）中，"
-        "为用户梳理今天真正需要推进的待办清单，**严格拆成「工作（work）」和「生活（life）」两类**。\n\n"
-        "### 极重要原则\n"
-        "1. **只抽真实、具体、可执行的待办，宁缺毋滥**：\n"
-        "   - **work（工作）**：真实业务交付、会议约定、对外同步/确认、项目卡点、工作类提醒事项或飞书/邮件待复；**不要**把在聊天框里调试 MoMo 软件本身的元对话塞成工作待办。\n"
-        "     * **飞书/邮件未回复来信优先抽取**：认真核查 `recent_connector_updates` 中标注 `\"awaiting_reply\": true` 或他人直接发给主人（咨询、求助、交办、确认）且主人尚未回复的飞书私聊/邮件（留意 `preview` 中的多条连续追问细节与 `pending_hours`）。只要涉及具体工作或生活事务而非纯寒暄，务必优先抽成具体可执行的待办（`source` 写 `飞书` 或 `邮件`），`title` 点明对方与核心事项，`detail` 概括全部待回应的关键点。\n"
-        "   - **life（生活）**：个人生活琐事、租房/办事、宠物/伴侣/家人/朋友约定、体检/运动/采购、生活类提醒事项等。**如果资料里今天确实没有具体的生活待办，直接返回空数组 `[]`！严禁编造“多喝水”“早点休息”“保持好心情”这类空话鸡汤！**\n"
-        "2. **动词开头、一目了然**：\n"
-        "   - `title`：简洁动词短语，建议 8–22 个汉字（如 `交接首批 Benchmark 标注包`、`向 Haoyu 确认 Tapien 上线时间`）。\n"
-        "   - `detail`：可选，1 句具体补充（≤45 字，如关键口径、联系人或前置核对点）；无必要可留空 `\"\"`。\n"
-        "   - `due`：仅在资料中有明确时间锚点时填写（如 `今天`、`今天 15:00`、`本周五`），绝不瞎猜截止时间，无则留空 `\"\"`。\n"
-        "   - `source`：2–4 字自然来源标签（如 `昨日录音`、`提醒事项`、`日程`、`项目笔记`、`飞书`、`近期对话`），严禁暴露 UUID、文件路径或内部术语。\n"
-        "3. **数量克制**：`work` 最多 5 条，`life` 最多 5 条，按优先级排序；已明显办完的不要再列，不确定是否线下办完的可在 `detail` 里轻描一句“先核对是否已完成”。\n"
-        "4. **只输出纯 JSON（不要 Markdown 代码围栏，不要解释）**：\n"
-        "{\n"
-        '  "work": [{"title": "...", "detail": "...", "due": "...", "source": "..."}],\n'
-        '  "life": [{"title": "...", "detail": "...", "due": "...", "source": "..."}],\n'
-        '  "completion_hints": [{"id": "仅限上方已在推进清单中的id", "hint": "≤12字，无明确证据则输出空数组[]"}]\n'
-        "}\n"
-        f"{active_block}"
-        f"{candidates_block}"
-        f"{excl_block}"
-        f"{fb_part}\n"
-        "=== 用户近期多维上下文 ===\n"
-        + pack_json
-    )
+        "prior_auto_candidates": [
+            {
+                "day": str(it.get("day") or ""),
+                "category": str(it.get("category") or ""),
+                "title": str(it.get("title") or ""),
+                "detail": str(it.get("detail") or ""),
+            }
+            for it in prior_auto_candidates[:10]
+        ],
+        "feedback_block": feedback_block,
+    }
+    norm_lang = normalize_app_language(language)
+    if norm_lang and norm_lang != "zh-Hans":
+        canonical["language"] = norm_lang
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
@@ -3701,7 +3767,8 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
             prompt=prompt,
             instructions="Follow the user prompt accurately and output strict JSON only.",
             max_tokens=2048,
-            timeout_seconds=60.0,
+            timeout_seconds=90.0,
+            usage_source="today_todos",
         )
     ).text
 
@@ -3713,6 +3780,7 @@ def generate_today_todos(
     chat_db: sqlite3.Connection | None = None,
     now: float | None = None,
     llm_fn: Callable[[str], str] | None = None,
+    force: bool = True,
 ) -> list[dict[str, Any]]:
     """Extract and persist today's structured Work & Life todos with tiered rollover & semantic dedup."""
     import morning_briefing
@@ -3736,7 +3804,20 @@ def generate_today_todos(
 
     try:
         if db is not None:
-            bundle = morning_briefing.build_holistic_briefing_pack(base, db, now=now_ts)
+            import inspect
+
+            pack_fn = morning_briefing.build_holistic_briefing_pack
+            sig = None
+            with contextlib.suppress(TypeError, ValueError):
+                sig = inspect.signature(pack_fn)
+            supports_purpose = sig is None or (
+                "connector_purpose" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+            if supports_purpose:
+                bundle = pack_fn(base, db, now=now_ts, connector_purpose="action")
+            else:
+                bundle = pack_fn(base, db, now=now_ts)
             pack = bundle.get("pack") or {}
         else:
             pack = {}
@@ -3773,6 +3854,22 @@ def generate_today_todos(
     closed_titles = store.load_recent_closed_titles(target_day, lookback_days=2)
     prior_auto_candidates = store.load_prior_auto_candidates(target_day)
     feedback_block = store.build_todo_feedback_prompt_block(TODO_FEEDBACK_DAYS, now=now_ts)
+    from app_language import resolve_app_language
+    app_lang = resolve_app_language(data_dir=base)
+    evidence_sha256 = _compute_today_todos_evidence_sha256(
+        target_day,
+        pack,
+        dismissed_or_done=closed_titles,
+        active_carried_todos=active_carried,
+        prior_auto_candidates=prior_auto_candidates,
+        feedback_block=feedback_block,
+        language=app_lang,
+    )
+    if not force and store.has_todos_for_day(target_day) and store.get_todos_evidence_sha256(target_day) == evidence_sha256:
+        return store.load_todos(target_day)
+    from todo_learning import annotate_pack_with_refs, resolve_todo_source_meta
+
+    annotated_pack, ref_map = annotate_pack_with_refs(pack)
     prompt = build_today_todos_prompt(
         target_day,
         pack,
@@ -3780,9 +3877,20 @@ def generate_today_todos(
         active_carried_todos=active_carried,
         prior_auto_candidates=prior_auto_candidates,
         feedback_block=feedback_block,
+        annotated_pack=annotated_pack,
+        language=app_lang,
     )
     raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt)
     parsed = _parse_json_object(raw)
+    if not isinstance(parsed, dict) or (
+        not isinstance(parsed.get("work"), list) and not isinstance(parsed.get("life"), list)
+    ):
+        log.warning(
+            "today_todos extraction returned empty/invalid JSON (day=%s chars=%d); keeping existing todos",
+            target_day,
+            len(raw or ""),
+        )
+        return store.load_todos(target_day)
 
     flattened: list[dict[str, Any]] = []
     for cat in ("work", "life"):
@@ -3798,6 +3906,7 @@ def generate_today_todos(
                 "detail": entry.get("detail") or "",
                 "due": entry.get("due") or "",
                 "source": entry.get("source") or "",
+                "source_meta": resolve_todo_source_meta(entry, ref_map),
             })
 
     hints_map: dict[str, str] = {}
@@ -3811,7 +3920,7 @@ def generate_today_todos(
             if tid in active_carried_ids and hint:
                 hints_map[tid] = hint
 
-    store.save_auto_todos(target_day, flattened, now=now_ts)
+    store.save_auto_todos(target_day, flattened, now=now_ts, evidence_sha256=evidence_sha256)
     store.apply_completion_hints(target_day, hints_map)
     return store.load_todos(target_day)
 
@@ -3864,7 +3973,7 @@ def latest_context_activity_ts(
     for vault in vault_dirs:
         if not vault.is_dir():
             continue
-        for subdir in ("journal", "projects"):
+        for subdir in ("journal", "projects", "life"):
             target = vault / subdir
             if not target.is_dir():
                 continue
@@ -3874,6 +3983,11 @@ def latest_context_activity_ts(
                         continue
                     with contextlib.suppress(OSError):
                         latest = max(latest, float(md_path.stat().st_mtime))
+        for hot_name in ("PROACTIVE_PREFERENCES.md", "MIND.md"):
+            hot_md = vault / hot_name
+            if hot_md.is_file() and not hot_md.is_symlink():
+                with contextlib.suppress(OSError):
+                    latest = max(latest, float(hot_md.stat().st_mtime))
         break
 
     # 3. Substantive user chat messages

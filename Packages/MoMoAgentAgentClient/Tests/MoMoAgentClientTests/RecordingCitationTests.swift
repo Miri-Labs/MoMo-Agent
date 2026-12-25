@@ -94,6 +94,43 @@ final class RecordingCitationTests: XCTestCase, @unchecked Sendable {
             catch is RecordingCitationError { }
         }
     }
+
+    func testSourceDeltaEncodesQueryAndDecodesWirePayload() async throws {
+        let deletedID = "00000000-0000-0000-0000-000000000099"
+        let (client, transport) = try client([[
+            "source_id": sourceID,
+            "source_revision": revision,
+            "generation": 1,
+            "version": 86,
+            "after_seq": 42,
+            "next_seq": 44,
+            "has_more": true,
+            "reset_required": false,
+            "spans": [target],
+            "deleted_span_ids": [deletedID],
+        ]])
+        let page = try await client.sourceDelta(sourceID: sourceID, afterSeq: 42, generation: 1, limit: 200)
+        XCTAssertEqual(page.sourceId, sourceID)
+        XCTAssertEqual(page.sourceRevision, revision)
+        XCTAssertEqual(page.generation, 1)
+        XCTAssertEqual(page.version, 86)
+        XCTAssertEqual(page.afterSeq, 42)
+        XCTAssertEqual(page.nextSeq, 44)
+        XCTAssertTrue(page.hasMore)
+        XCTAssertFalse(page.resetRequired)
+        XCTAssertEqual(page.spans.map(\.id), [span])
+        XCTAssertEqual(page.deletedSpanIds, [deletedID])
+
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 1)
+        let reqURL = try XCTUnwrap(requests[0].url)
+        XCTAssertEqual(reqURL.path, "/v1/source/delta")
+        let items = Dictionary(uniqueKeysWithValues: (URLComponents(url: reqURL, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(items["source_id"], sourceID)
+        XCTAssertEqual(items["after_seq"], "42")
+        XCTAssertEqual(items["generation"], "1")
+        XCTAssertEqual(items["limit"], "200")
+    }
 }
 
 private actor CitationTransport: AgentTransport {

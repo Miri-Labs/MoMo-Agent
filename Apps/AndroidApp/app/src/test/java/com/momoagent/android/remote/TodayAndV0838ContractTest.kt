@@ -83,6 +83,49 @@ class TodayAndV0838ContractTest {
     }
 
     @Test
+    fun parsesWorthNotingSectionAcrossAllFourLocales() {
+        val headings = listOf(
+            "## \u7559\u610f",
+            "## Worth Noting",
+            "## \u7559\u610f\u70b9",
+            "## \uc0b4\ud3b4\ubcfc \uc810",
+        )
+        for (heading in headings) {
+            // 1) Rich-context two-stage format produced by Mac normalize_generated_briefing (headline + detail + evidence)
+            val bulletMd = """
+                # Briefing
+                $heading
+                - **Schedule tension**
+                  Two afternoon reviews overlap by 30 minutes.
+                  > Evidence: Calendar 15:00-16:00
+            """.trimIndent()
+            val parsedBullets = TodayStore.parseBriefingMarkdown(bulletMd)
+            assertEquals(1, parsedBullets.pulseItems.size)
+            assertEquals("Schedule tension", parsedBullets.pulseItems.single().lead)
+            assertEquals(
+                "Two afternoon reviews overlap by 30 minutes.\nEvidence: Calendar 15:00-16:00",
+                parsedBullets.pulseItems.single().body,
+            )
+
+            // 2) Prose-only fallback under Worth Noting preserves extraNarrative without polluting earlier pulse items
+            val proseMd = """
+                ## Status & Rhythm
+                Steady energy today.
+                ## Today's Pulse & Latest Updates
+                - **Build**: Green across modules.
+                $heading
+                Watch memory pressure on older devices.
+            """.trimIndent()
+            val parsedProse = TodayStore.parseBriefingMarkdown(proseMd)
+            assertEquals("Steady energy today.", parsedProse.rhythmLead)
+            assertEquals(1, parsedProse.pulseItems.size)
+            assertEquals("Build", parsedProse.pulseItems.single().lead)
+            assertEquals("Green across modules.", parsedProse.pulseItems.single().body)
+            assertEquals("Watch memory pressure on older devices.", parsedProse.extraNarrative)
+        }
+    }
+
+    @Test
     fun delegatePromptIncludesDetailWhenPresent() {
         val withDetail = TodayTodoItem(id = "t1", title = "更新 APK", detail = "补齐 Relay")
         val withoutDetail = TodayTodoItem(id = "t2", title = "回复邮件")

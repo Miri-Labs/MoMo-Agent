@@ -283,6 +283,23 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
 }
 @main struct RecoveryTests {
     @MainActor static func main() async throws {
+        verifyAccessHealthLease()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try verifyDiagnosticsSanitization(directory: directory)
+        let network = EmbeddedTailnet(directory: directory, device: "fixture")
+        network.recoveryRestartInterval = .zero // Independent legacy repair cases do not wait a minute each.
+        try await verifyConcurrentPoolsAndRecovery(network)
+        try await verifyLoginLifecycle(network)
+        try await verifyProxySettings(network, directory: directory)
+        try await verifyRebuildRateLimit(directory: directory)
+        try await verifyZombieRecoverySuite()
+        try await testDirectInMemoryFFI()
+        try await verifyLongForegroundBreakDERPCoalescing()
+        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, direct FFI stream & lane reset")
+    }
+
+    @MainActor private static func verifyAccessHealthLease() {
         // Use the access service's 15-second deadline and the desktop refresh cadence.
         let healthURL = URL(string: "http://100.64.0.2:8767")!
         let start = ContinuousClock.now
@@ -306,6 +323,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(!health.recentlyVerified(URL(string: "http://100.64.0.3:8767")!, now: justAfterFailure))
         precondition(!health.recentlyVerified(healthURL, now: start.advanced(by: .seconds(150))))
         print("PASS: verified endpoint lease, periodic identity check and bounded ATS recovery")
+    }
+
+    @MainActor private static func verifyDiagnosticsSanitization(directory: URL) throws {
         let peer: [String: Any] = ["Active": true, "Online": true, "TailscaleIPs": ["100.64.0.2"],
             "CurAddr": "192.168.1.2:41641", "Relay": "fixture-region", "HostName": "private-name"]
         let direct = TailnetDiagnostics.routeSummary(["Peer": ["private-key": peer]], target: "100.64.0.2")
@@ -325,8 +345,6 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(TailnetDiagnostics.category(URL(string: "http://100.64.0.2/context/v1/audio/chunks/batch")) == "audio-upload-batch")
         precondition(TailnetDiagnostics.category(URL(string: "http://100.64.0.2/context/v1/audio/stream")) == "audio-stream")
         precondition(TailnetDiagnostics.category(URL(string: "http://100.64.0.2/private/path")) == nil)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let diagnosticsDir = directory.appendingPathComponent("incident")
         try FileManager.default.createDirectory(at: diagnosticsDir, withIntermediateDirectories: true)
         let log = diagnosticsDir.appendingPathComponent("network-timing.json")
@@ -371,8 +389,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(pathAtOnset["localProxy"] == nil && incidents[0]["lastEvidence"] != nil)
         precondition(!String(decoding: recorded, as: UTF8.self).contains("100.64.0.2"))
         precondition(!String(decoding: recorded, as: UTF8.self).contains("private-"))
-        let network = EmbeddedTailnet(directory: directory, device: "fixture")
-        network.recoveryRestartInterval = .zero // Independent legacy repair cases do not wait a minute each.
+    }
+
+    @MainActor private static func verifyConcurrentPoolsAndRecovery(_ network: EmbeddedTailnet) async throws {
         async let a = network.connectedSession()
         async let b = network.connectedSession()
         let (first, same) = try await (a, b)
@@ -459,7 +478,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         await network.close()
         precondition(Probe.counts.1 == 0)
         print("PASS: concurrent pools, automatic recovery, healthy-proxy badURL repair, peer timeouts, stale errors, cancellation and resume")
+    }
 
+    @MainActor private static func verifyLoginLifecycle(_ network: EmbeddedTailnet) async throws {
         Probe.configureLogin(delay: .seconds(5))
         let delayed = try await network.loginURL()
         precondition(delayed?.host == "login.tailscale.com", "Login must survive the old 4.5-second deadline")
@@ -501,7 +522,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         catch is CancellationError { }
         await network.close()
         print("PASS: delayed login, URL reuse, timeout, existing login, machine approval, cancellation and replaced node")
+    }
 
+    @MainActor private static func verifyProxySettings(_ network: EmbeddedTailnet, directory: URL) async throws {
         Probe.configureLogin(state: "Running")
         try await network.start()
         let oldNode = network.node
@@ -533,7 +556,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         try await corrupt.updateProxy(TailnetProxySettings())
         try await corrupt.start(); await corrupt.close()
         print("PASS: proxy persistence, validation, node-only restart, identity retention and corrupt-setting recovery")
+    }
 
+    @MainActor private static func verifyRebuildRateLimit(directory: URL) async throws {
         Probe.useHealthyProxy(true)
         Probe.configureState("Running")
         let bounded = EmbeddedTailnet(directory: directory.appendingPathComponent("bounded"), device: "fixture")
@@ -552,7 +577,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         bounded.sessionProtocolClasses = nil
         await bounded.close()
         print("PASS: rebuild rate limit and policy failures preserve the node")
+    }
 
+    @MainActor private static func verifyZombieRecoverySuite() async throws {
         // Regression 1: Zombie "Stopped" node after background wakeup with healthy localapi proxy
         // must re-invoke node.up() and recover in-place without trapping connectedSession forever.
         let recoveryDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -560,6 +587,16 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let zombieNet = EmbeddedTailnet(directory: recoveryDir, device: "fixture")
         zombieNet.startupTimeout = .milliseconds(350)
         zombieNet.peerMapTimeout = .milliseconds(300)
+        defer { zombieNet.sessionProtocolClasses = nil }
+        try await verifyZombieAndPeerMapRecovery(zombieNet)
+        let endpoint = URL(string: "http://100.118.16.18:8767")!
+        let transport = try await verifyPeerWarmupAndTransportLanes(zombieNet, recoveryDir: recoveryDir, endpoint: endpoint)
+        try await verifyDirectBridgeAndATSRecovery(zombieNet, transport: transport, endpoint: endpoint)
+        try await verifyInteractiveTimeoutAndProbeEscalation(zombieNet, transport: transport, endpoint: endpoint)
+        await zombieNet.close()
+    }
+
+    @MainActor private static func verifyZombieAndPeerMapRecovery(_ zombieNet: EmbeddedTailnet) async throws {
         Probe.useHealthyProxy(true)
         Probe.configureState("Running", resumeOnUp: false, peers: ["100.118.16.18"])
         _ = try await zombieNet.connectedSession(peer: "100.118.16.18")
@@ -622,14 +659,19 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let chatAfterFailures = try await zombieNet.connectedSession(lane: .interactive)
         precondition(chatAfterFailures === originalChat && Probe.counts.0 == beforePeerTimeoutNodes,
                      "Repeated remote timeouts must not restart a healthy local node")
+    }
 
+    @MainActor private static func verifyPeerWarmupAndTransportLanes(
+        _ zombieNet: EmbeddedTailnet,
+        recoveryDir: URL,
+        endpoint: URL
+    ) async throws -> EmbeddedTailnetTransport {
         // Regression 5: Peer warmup triggers disco + TSMP LocalAPI pings and retries cold TSMP once.
         let proxyAddr = ProcessInfo.processInfo.environment["MOMO_TEST_PROXY"]!
         zombieNet.suspendSessions()
         _ = try await URLSession.shared.data(from: URL(string: "http://\(proxyAddr)/reset-pings?fail_first_tsmp=1")!)
         zombieNet.sessionProtocolClasses = [TransientPeerProtocol.self]
         TransientPeerProtocol.reset(failures: 0)
-        let endpoint = URL(string: "http://100.118.16.18:8767")!
         let session = try await zombieNet.connectedSession(peer: "100.118.16.18", lane: .interactive)
         let reply = try await TailnetChunkStream.read(URLRequest(url: endpoint), session: session, network: zombieNet, limit: 1024)
         precondition(reply.status == 200)
@@ -657,7 +699,6 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition((cachedPingPayload["tsmp"] as? Int) == 2, "Steady-state session reuse must not re-ping")
 
         // Regression 6: EmbeddedTailnetTransport transparently retries safe pre-header socket failures (-1000 badURL) once.
-        defer { zombieNet.sessionProtocolClasses = nil }
         zombieNet.suspendSessions()
         let transport = EmbeddedTailnetTransport(network: zombieNet, endpoint: endpoint)
         TransientPeerProtocol.reset(failures: 1)
@@ -754,7 +795,14 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             } catch let error as URLError where error.code == code {}
             precondition(TransientPeerProtocol.attempts == 1)
         }
+        return transport
+    }
 
+    @MainActor private static func verifyDirectBridgeAndATSRecovery(
+        _ zombieNet: EmbeddedTailnet,
+        transport: EmbeddedTailnetTransport,
+        endpoint: URL
+    ) async throws {
         // Regression 7: Direct 127.0.0.1 client bridge uses connectionProxyDictionary == [:] and
         // proxyConfigurations == [] (completely immune to system VPN/PAC proxies and ATS -1022),
         // and any synthetic -1022 still renews the pool cleanly and remaps to transient TailnetError.unavailable.
@@ -842,7 +890,15 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
             precondition(AgentTransportFailure.isTransient(TailnetError.unavailable),
                          "Remapped TailnetError.unavailable must be treated as transient")
         }
+    }
 
+    @MainActor private static func verifyInteractiveTimeoutAndProbeEscalation(
+        _ zombieNet: EmbeddedTailnet,
+        transport: EmbeddedTailnetTransport,
+        endpoint: URL
+    ) async throws {
+        var memReq = URLRequest(url: endpoint.appendingPathComponent("context/v1/memories"))
+        memReq.httpMethod = "GET"
         // Regression 8: Two cold pre-response failures recover transparently on attempt 3, and a single
         // pre-header interactive timeout must be counted ONCE (never double-counted by both
         // TailnetChunkStream.didCompleteWithError and EmbeddedTailnetTransport.openOnce).
@@ -938,10 +994,6 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(Probe.counts.0 == nodesBeforeDeadBridge + 1 && zombieNet.node !== oldNodeObj,
                      "Unrecoverable dead node bridge must rebuild immediately even inside 60s cooldown")
         Probe.setFailEnsureProxy(false)
-
-        await zombieNet.close()
-        try await testDirectInMemoryFFI()
-        print("PASS: zombie Stopped recovery, wedged node recycle, missing-peer recovery, repeated remote timeouts, peer warmup, direct FFI stream & lane reset")
     }
 
     @MainActor static func testDirectInMemoryFFI() async throws {
@@ -995,7 +1047,7 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         // Verify checkProxyIfNeeded drains escalated breakDERP wake arriving while a soft wake is in flight (CONN-06).
         Probe.resetWakes()
         Probe.setWakeDelay(.milliseconds(60))
-        let softWake = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        let softWake = Task { _ = await directNet.ensureForegroundReady(peer: "100.118.16.18") }
         try await Task.sleep(for: .milliseconds(15))
         directNet.prepareForSystemWake()
         await softWake.value
@@ -1029,14 +1081,16 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         directNet.prepareForSystemWake()
         try await Task.sleep(for: .milliseconds(20))
         let cancelStart = ContinuousClock.now
-        let cancelledCaller = Task { await directNet.ensureForegroundReady(peer: "100.118.16.18") }
+        let cancelledCaller = Task { _ = await directNet.ensureForegroundReady(peer: "100.118.16.18") }
         try await Task.sleep(for: .milliseconds(25))
         cancelledCaller.cancel()
         await cancelledCaller.value
         let cancelElapsed = cancelStart.duration(to: .now)
         precondition(cancelElapsed < .milliseconds(200), "Cancelled caller must return promptly from checkProxyIfNeeded; took \(cancelElapsed)")
         Probe.setWakeDelay(nil)
-        // Verify long foreground suspension recovery breaks half-open DERP and resets Go h2c lanes on attempt #1.
+        // Verify long foreground suspension recovery breaks half-open DERP (which resets all Go h2c lanes
+        // atomically via bridge.resetUpstream()) without arming a redundant racing resetLane=true on the dial,
+        // while a short (breakDERP: false) wake after suspendSessions still carries one-shot resetLane=true.
         Probe.resetWakes()
         Probe.resetDirectStats(failNext: 0)
         directNet.suspendSessions()
@@ -1044,8 +1098,17 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(Probe.wakes.contains(true), "Long suspension ensureForegroundReady(breakDERP: true) must break half-open DERP")
         let afterLongSuspendStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
         afterLongSuspendStream.cancel()
+        precondition(Probe.directOpens.last?.resetLane == false,
+                     "node.wake(breakDERP: true) already resets Go h2c lanes atomically; dial must not pass racing resetLane=true")
+        Probe.resetWakes()
+        Probe.resetDirectStats(failNext: 0)
+        directNet.suspendSessions()
+        await directNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: false)
+        precondition(Probe.wakes == [false], "Short suspension ensureForegroundReady(breakDERP: false) must rebind+restun without breaking DERP")
+        let afterShortSuspendStream = try await directNet.openDirectByteStream(directReq, lane: .interactive)
+        afterShortSuspendStream.cancel()
         precondition(Probe.directOpens.last?.resetLane == true,
-                     "First direct dial after suspendSessions/longForeground must reset stale Go h2c lane")
+                     "First direct dial after suspendSessions + breakDERP=false must reset stale Go h2c lane")
         // Verify uncancelled internal CancellationError from Go FFI remaps to networkConnectionLost and resets lane.
         Probe.resetDirectStats(failNext: 1, error: CancellationError())
         do {
@@ -1059,6 +1122,10 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
                      "Uncancelled internal CancellationError must arm resetLane on next dial")
         try await verifyCoalescedReadinessPolling(directNet)
         try await verifyHomeDERPBrownoutRecovery(directNet)
+        verifyLargeChatAttachmentLaneIsolation()
+        try await verifyGoCrashLogSanitizationAndHarvest()
+        try await verifyNotificationTapWakeCoalescing()
+        try await verifyNotificationTapConcurrentLaneReset()
         await directNet.close()
         Probe.useHealthyProxy(true)
     }
@@ -1090,29 +1157,46 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
     }
 
     @MainActor private static func verifyHomeDERPBrownoutRecovery(_ directNet: EmbeddedTailnet) async throws {
-        // 1. Pure state machine tests: transient single failure, partial brownout one-shot + no-thrash,
-        //    recovery re-arm, offline suppression, and whole-region backoff.
+        // 1. Pure state machine tests: default threshold (3), transient failure, partial brownout one-shot + no-thrash,
+        //    active-goodput suppression for partial brownout (not region outage), recovery re-arm, offline suppression,
+        //    and whole-region backoff.
         let t0 = ContinuousClock.now
+        let defaultPolicy = HomeDERPHealthPolicy()
+        precondition(defaultPolicy.consecutiveFailureThreshold == 3,
+                     "Default HomeDERPHealthPolicy consecutiveFailureThreshold must be 3; got \(defaultPolicy.consecutiveFailureThreshold)")
         var policy = HomeDERPHealthPolicy(
             consecutiveFailureThreshold: 2,
             partialWakeCooldown: .seconds(90),
             wholeRegionBackoff: [.seconds(90), .seconds(300)]
         )
-        let e1 = policy.recordProbe(
+        // Active inbound goodput suppresses partial-brownout wake without marking the host handled.
+        let g1 = policy.recordProbe(
             region: "hkg",
             hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
             hasExternalConnectivity: true,
+            hasRecentInboundGoodput: true,
             now: t0
         )
-        precondition(!e1.shouldWakeBreakDERP, "Single transient DERP timeout must not trigger wake")
+        precondition(!g1.shouldWakeBreakDERP)
+        let g2 = policy.recordProbe(
+            region: "hkg",
+            hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
+            hasExternalConnectivity: true,
+            hasRecentInboundGoodput: true,
+            now: t0.advanced(by: .seconds(45))
+        )
+        precondition(!g2.shouldWakeBreakDERP && g2.reason == "active-goodput",
+                     "Active inbound goodput must suppress partial-brownout wake; got \(g2)")
+        // Once active goodput ceases, the still-degraded host immediately triggers partial-brownout recovery.
         let e2 = policy.recordProbe(
             region: "hkg",
             hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
             hasExternalConnectivity: true,
-            now: t0.advanced(by: .seconds(45))
+            hasRecentInboundGoodput: false,
+            now: t0.advanced(by: .seconds(90))
         )
         precondition(e2.shouldWakeBreakDERP && e2.reason == "partial-brownout" && e2.failedHosts == ["derp20c.tailscale.com"],
-                     "Two consecutive failures on derp20c must trigger partial-brownout wake; got \(e2)")
+                     "After active goodput ceases, degraded derp20c must trigger partial-brownout wake; got \(e2)")
         let e3 = policy.recordProbe(
             region: "hkg",
             hostReachability: ["derp20b.tailscale.com": true, "derp20c.tailscale.com": false],
@@ -1144,44 +1228,101 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(e6.shouldWakeBreakDERP && e6.reason == "partial-brownout",
                      "Recovered host degrading again must trigger fresh recovery")
         // Whole-region outage while completely offline must never thrash.
-        var offlinePolicy = HomeDERPHealthPolicy()
+        var offlinePolicy = HomeDERPHealthPolicy(consecutiveFailureThreshold: 2)
         _ = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: false, now: t0)
         let off2 = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: false, now: t0.advanced(by: .seconds(45)))
         precondition(!off2.shouldWakeBreakDERP && off2.reason == "offline")
-        // Same whole-region direct outage WITH system proxy / external connectivity MUST trigger region-outage wake.
-        let onlineOutage = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, now: t0.advanced(by: .seconds(90)))
+        // Same whole-region direct outage WITH system proxy / external connectivity MUST trigger region-outage wake
+        // even if recent goodput was recorded (true total outage overrides goodput suppression).
+        let onlineOutage = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, hasRecentInboundGoodput: true, now: t0.advanced(by: .seconds(90)))
         precondition(onlineOutage.shouldWakeBreakDERP && onlineOutage.reason == "region-outage")
         let cooledDown = offlinePolicy.recordProbe(region: "hkg", hostReachability: ["derp20b.tailscale.com": false, "derp20c.tailscale.com": false], hasExternalConnectivity: true, now: t0.advanced(by: .seconds(120)))
         precondition(!cooledDown.shouldWakeBreakDERP && cooledDown.reason == "cooldown")
 
-        // 2. Live EmbeddedTailnet integration: Self.Relay="hkg", Health=[], derp20c silent brownout.
-        //    Also assert .auto mode does NOT force bypassProxy=true (preventing false brownouts on HTTP/PAC proxies).
+        // 2. Live EmbeddedTailnet integration: Self.Relay="hkg", Health=[].
+        //    (a) .auto mode with active OS proxy tries proxy (bypass=false) first and falls back to direct (bypass=true)
+        //        when proxy fails (matching Go dialer direct-fallback semantics — zero false brownouts!).
         Probe.configureState("Running", peers: [])
         Probe.setSelfRelay("hkg")
-        defer { Probe.setSelfRelay(nil) }
+        defer {
+            Probe.setSelfRelay(nil)
+            directNet.recentInboundGoodputProvider = nil
+            directNet.systemProxyActiveChecker = nil
+        }
         directNet.enableHomeDERPMonitor = false
         directNet.homeDERPMapLoader = { ["hkg": ["derp20b.tailscale.com", "derp20c.tailscale.com"]] }
-        final class BypassRecorder: @unchecked Sendable {
+        final class ProbeRecorder: @unchecked Sendable {
             private let lock = NSLock()
-            private var values: [Bool] = []
-            func record(_ v: Bool) { lock.withLock { values.append(v) } }
-            var snapshot: [Bool] { lock.withLock { values } }
+            private var entries: [(String, Bool)] = []
+            func record(_ host: String, _ bypass: Bool) { lock.withLock { entries.append((host, bypass)) } }
+            func reset() { lock.withLock { entries.removeAll() } }
+            var snapshot: [(String, Bool)] { lock.withLock { entries } }
         }
-        let bypassRecorder = BypassRecorder()
+        let recorder = ProbeRecorder()
+        // Proxy active & rejects derp20c (bypass=false -> false), direct succeeds (bypass=true -> true): must NOT breakDERP!
+        directNet.systemProxyActiveChecker = { true }
         directNet.homeDERPHostProber = { host, bypass in
-            bypassRecorder.record(bypass)
-            return host != "derp20c.tailscale.com"
+            recorder.record(host, bypass)
+            if host == "derp20c.tailscale.com" {
+                return bypass
+            }
+            return true
         }
         await directNet.refreshStatus()
         Probe.resetWakes()
+        for _ in 0..<4 {
+            await directNet.checkHomeDERPHealthOnce()
+        }
+        precondition(Probe.wakes.isEmpty,
+                     ".auto direct fallback succeeding on derp20c must never trigger false breakDERP; wakes=\(Probe.wakes)")
+        let derp20cCalls = recorder.snapshot.filter { $0.0 == "derp20c.tailscale.com" }.map(\.1)
+        precondition(derp20cCalls.contains(false) && derp20cCalls.contains(true),
+                     ".auto mode with active OS proxy must try proxy (false) then direct (true); got \(derp20cCalls)")
+        let derp20bCalls = recorder.snapshot.filter { $0.0 == "derp20b.tailscale.com" }.map(\.1)
+        precondition(derp20bCalls.allSatisfy { $0 == false },
+                     "Healthy host via proxy must not invoke unnecessary direct fallback; got \(derp20bCalls)")
+
+        //    (a2) .auto mode WITHOUT an active OS proxy must NOT waste a redundant bypass=true probe on failure.
+        recorder.reset()
+        directNet.systemProxyActiveChecker = { false }
+        directNet.homeDERPHostProber = { host, bypass in
+            recorder.record(host, bypass)
+            return host != "derp20c.tailscale.com"
+        }
         await directNet.checkHomeDERPHealthOnce()
-        precondition(bypassRecorder.snapshot.allSatisfy { $0 == false },
-                     ".auto mode must probe DERP via effective OS proxy/TUN stack (bypassProxy == false), got \(bypassRecorder.snapshot)")
+        let noProxyDerp20cCalls = recorder.snapshot.filter { $0.0 == "derp20c.tailscale.com" }.map(\.1)
+        precondition(noProxyDerp20cCalls == [false],
+                     ".auto mode without active OS proxy must not perform redundant direct fallback; got \(noProxyDerp20cCalls)")
+
+        //    (b) True derp20c brownout (both proxy & direct fail): suppressed while active goodput is true,
+        //        then triggers wake(breakDERP: true) on 3rd consecutive failure once goodput stops, without thrashing.
+        directNet.systemProxyActiveChecker = { true }
+        directNet.homeDERPHostProber = { host, bypass in
+            recorder.record(host, bypass)
+            return host != "derp20c.tailscale.com"
+        }
+        directNet.recentInboundGoodputProvider = { true }
+        Probe.resetWakes()
+        for _ in 0..<4 {
+            await directNet.checkHomeDERPHealthOnce()
+        }
+        precondition(Probe.wakes.isEmpty,
+                     "Active inbound goodput must suppress partial-brownout breakDERP; got \(Probe.wakes)")
+
+        directNet.recentInboundGoodputProvider = { false }
+        // Reset healthy first so we test exact 3-strike threshold cleanly.
+        directNet.homeDERPHostProber = { _, _ in true }
+        await directNet.checkHomeDERPHealthOnce()
+        directNet.homeDERPHostProber = { host, _ in host != "derp20c.tailscale.com" }
+        Probe.resetWakes()
+        await directNet.checkHomeDERPHealthOnce()
         precondition(Probe.wakes.isEmpty, "1st failed Home DERP probe must not break DERP")
         await directNet.checkHomeDERPHealthOnce()
-        precondition(Probe.wakes == [true], "2nd consecutive Home DERP brownout probe must call wake(breakDERP: true); got \(Probe.wakes)")
+        precondition(Probe.wakes.isEmpty, "2nd failed Home DERP probe must not break DERP under 3-strike threshold")
         await directNet.checkHomeDERPHealthOnce()
-        precondition(Probe.wakes == [true], "3rd probe on already-handled brownout must not thrash wake(breakDERP: true); got \(Probe.wakes)")
+        precondition(Probe.wakes == [true], "3rd consecutive Home DERP brownout probe must call wake(breakDERP: true); got \(Probe.wakes)")
+        await directNet.checkHomeDERPHealthOnce()
+        precondition(Probe.wakes == [true], "4th probe on already-handled brownout must not thrash wake(breakDERP: true); got \(Probe.wakes)")
 
         // 3. NetworkPathChangeEvaluator: VPN/TUN toggles trigger reset while Wi-Fi Assist cellular churn does not.
         let assist = NetworkPathChangeEvaluator.evaluate(
@@ -1236,8 +1377,29 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.configureState("Running", peers: [], health: [])
         await directNet.refreshStatus()
 
-        print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, and NoState stall self-healing verified")
+        // 5. Background wake DERP break guard: already-awake nodes and short back-to-back suspensions (<60s)
+        //    keep warm DERP instead of tearing down the socket every 25s, while genuine long suspensions (>=60s) break DERP.
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(),
+                     "Already-awake node (isSuspended == false) must NOT breakDERP")
+        directNet.suspendSessions()
+        let suspendedAt = ContinuousClock.now
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(1))),
+                     "1s after suspendSessions must NOT breakDERP on consecutive background wakes")
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(30))),
+                     "30s after suspendSessions must NOT breakDERP")
+        precondition(directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(61))),
+                     "61s after suspendSessions MUST breakDERP to replace half-open DERP sockets")
+        await directNet.ensureForegroundReady(peer: nil, breakDERP: false)
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(120))),
+                     "Woken node (isSuspended == false) must NOT breakDERP again on follow-up loop iterations")
+        await directNet.close()
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(),
+                     "Closed node (node == nil) must return false since start() creates a fresh node")
 
+        print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, NoState stall self-healing, and background DERP wake guard verified")
+    }
+
+    @MainActor private static func verifyLargeChatAttachmentLaneIsolation() {
         // 5. Verify large photo/file chat POSTs isolate onto `.attachments` while plain text stays `.interactive`.
         let msgURL = URL(string: "http://100.118.16.18:8767/momo/v1/conversation/messages")!
         var smallChat = URLRequest(url: msgURL)
@@ -1261,7 +1423,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(TailnetLane(request: audioPost, url: audioURL) == .bulk,
                      "Audio chunk upload must stay on .bulk lane")
         print("PASS: Large chat attachment lane isolation (.attachments vs .interactive vs .bulk) verified")
+    }
 
+    @MainActor private static func verifyGoCrashLogSanitizationAndHarvest() async throws {
         // 6. Verify Go crash log privacy sanitizer and EmbeddedTailnet startup harvest + configureCrashLog.
         let watchdogCrash = """
         panic: ipnlocal: watchdog timeout
@@ -1314,7 +1478,9 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         precondition(goCrashEntry != nil, "Previous Go crash summary must be persisted to TailnetDiagnostics")
         await crashNet.close()
         print("PASS: Go crash log privacy sanitization and startup harvest verified")
+    }
 
+    @MainActor private static func verifyNotificationTapWakeCoalescing() async throws {
         // 7. Verify notification-tap wake breaks half-open DERP on Pass 1, resets lanes, and coalesces
         //    with the immediately-following foreground ensureForegroundReady(breakDERP: true) without
         //    running a second destructive break-derp-conns that would tear down the snapshot stream.
@@ -1333,21 +1499,130 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         let snapTask = Task { try await notifNet.openDirectByteStream(snapReq, lane: .interactive) }
         try await Task.sleep(for: .milliseconds(25))
         // Simulate scenePhase == .active arriving while Pass 1 (breakDERP: true) is in flight.
-        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        let coalescedInFlight = await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
         let snapStream = try await snapTask.value
         snapStream.cancel()
+        precondition(!coalescedInFlight, "Coalesced ensureForegroundReady must report it did not arm a fresh breakDERP wake")
         precondition(Probe.wakes == [true], "Notification wake + concurrent foreground check must coalesce into a single breakDERP=true wake; got \(Probe.wakes)")
-        precondition(Probe.directOpens.count == 1 && Probe.directOpens[0].resetLane == true,
-                     "Notification snapshot must open with resetLane=true after notification wake; got \(Probe.directOpens)")
-        // Immediate follow-up ensureForegroundReady within the 1s coalescing window must also avoid a duplicate breakDERP.
-        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
-        precondition(Probe.wakes == [true], "Immediate follow-up ensureForegroundReady must reuse the just-completed breakDERP wake; got \(Probe.wakes)")
+        precondition(Probe.directOpens.count == 1 && Probe.directOpens[0].resetLane == false,
+                     "node.wake(breakDERP: true) already resets Go upstream lanes via bridge.resetUpstream(), so follow-up direct open must not pass redundant resetLane=true; got \(Probe.directOpens)")
+        // Immediate follow-up ensureForegroundReady within the 3s coalescing window must also avoid a duplicate breakDERP.
+        let coalescedRecent = await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(!coalescedRecent && Probe.wakes == [true], "Immediate follow-up ensureForegroundReady must reuse the just-completed breakDERP wake; got \(Probe.wakes)")
         // Explicit manual reconnect (`forceWake: true`) must still run a fresh breakDERP wake.
-        await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true, forceWake: true)
-        precondition(Probe.wakes == [true, true], "Manual forceWake must still execute a fresh breakDERP wake; got \(Probe.wakes)")
+        let manualArmed = await notifNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true, forceWake: true)
+        precondition(manualArmed && Probe.wakes == [true, true], "Manual forceWake must still execute a fresh breakDERP wake; got \(Probe.wakes)")
         Probe.setWakeDelay(nil)
         await notifNet.close()
         print("PASS: Notification-tap Tailnet wake coalescing and Pass-1 breakDERP verified")
+    }
+
+    @MainActor private static func verifyNotificationTapConcurrentLaneReset() async throws {
+        // 8. Verify notification-tap concurrent .interactive dials (/snapshot + /capabilities) do NOT race
+        //    on Go lane.reset() after node.wake(breakDERP: true) already called bridge.resetUpstream(),
+        //    do NOT run duplicate statusJSON() calls, and coalesce ensureForegroundReady(breakDERP: true)
+        //    across Lock Screen / FaceID delays (>1s, within 3s window).
+        let raceDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: raceDir) }
+        try FileManager.default.createDirectory(at: raceDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"], health: [])
+        let raceNet = EmbeddedTailnet(directory: raceDir, device: "notif-race")
+        try await raceNet.start()
+        raceNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.resetStatusCalls()
+        Probe.setWakeDelay(.milliseconds(80))
+        raceNet.prepareForNotificationWake(peer: "100.118.16.18")
+        let reqSnap = URLRequest(url: URL(string: "http://100.118.16.18:8767/momo/v1/conversation/snapshot")!)
+        let reqCap = URLRequest(url: URL(string: "http://100.118.16.18:8767/v1/capabilities")!)
+        async let s1 = raceNet.openDirectByteStream(reqSnap, lane: .interactive)
+        async let s2 = raceNet.openDirectByteStream(reqCap, lane: .interactive)
+        let (opened1, opened2) = try await (s1, s2)
+        opened1.cancel()
+        opened2.cancel()
+        precondition(Probe.wakes == [true], "Concurrent notification wake dials must share one breakDERP wake; got \(Probe.wakes)")
+        precondition(Probe.directOpens.count == 2 && Probe.directOpens.allSatisfy { !$0.resetLane },
+                     "After node.wake(breakDERP: true) resets Go upstream lanes atomically, concurrent .interactive dials must not pass resetLane=true and kill each other; got \(Probe.directOpens)")
+        precondition(Probe.statusCalls <= 1,
+                     "start() must not execute a redundant second synchronous statusJSON() immediately after checkProxyIfNeeded(); got \(Probe.statusCalls)")
+        // Simulate Lock Screen / FaceID notification tap where scenePhase == .active arrives 1.2s after Pass-1 wake.
+        try await Task.sleep(for: .milliseconds(1_200))
+        await raceNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(Probe.wakes == [true],
+                     "Lock-screen ensureForegroundReady(breakDERP: true) within 3s of Pass-1 wake must coalesce instead of breaking the freshly connecting DERP socket; got \(Probe.wakes)")
+        Probe.setWakeDelay(nil)
+        await raceNet.close()
+        print("PASS: Notification-tap concurrent lane reset race, duplicate statusJSON, and 3s breakDERP coalescing verified")
+    }
+
+    @MainActor private static func verifyLongForegroundBreakDERPCoalescing() async throws {
+        // Verify prepareForLongForegroundWake arms breakDERP synchronously before attachment uploads start
+        // so both immediate (proxyCheck == nil) and in-flight longForeground ensureForegroundReady(breakDERP: true)
+        // calls coalesce with armedFreshBreakDERP == false instead of double-recovering or killing uploads.
+        let fgDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: fgDir) }
+        try FileManager.default.createDirectory(at: fgDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"], health: [])
+        let fgNet = EmbeddedTailnet(directory: fgDir, device: "long-fg-wake")
+        try await fgNet.start()
+
+        // Case A: probeMac(.longForeground) runs ensureForegroundReady(breakDERP: true) immediately while proxyCheck == nil.
+        fgNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.setWakeDelay(.milliseconds(60))
+        let armedImmediate = fgNet.prepareForLongForegroundWake(peer: "100.118.16.18")
+        precondition(armedImmediate, "prepareForLongForegroundWake must arm fresh breakDERP after suspension")
+        let immediateReArmed = await fgNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        precondition(!immediateReArmed, "Immediate ensureForegroundReady(breakDERP: true) while proxyCheck == nil must coalesce with already-armed wakeBreakDERP instead of returning true")
+        precondition(Probe.wakes == [true], "Immediate longForeground probe must execute exactly one breakDERP=true wake; got \(Probe.wakes)")
+
+        // Case B: .attachments dial starts checkProxyIfNeeded() first, then concurrent ensureForegroundReady arrives in-flight.
+        fgNet.suspendSessions()
+        Probe.resetWakes()
+        Probe.resetDirectStats()
+        Probe.setWakeDelay(.milliseconds(100))
+        let armedLongFG = fgNet.prepareForLongForegroundWake(peer: "100.118.16.18")
+        precondition(armedLongFG, "prepareForLongForegroundWake must arm fresh breakDERP after suspension")
+        let attReq = URLRequest(url: URL(string: "http://100.118.16.18:8767/momo/v1/conversation/attachments")!)
+        let attTask = Task { try await fgNet.openDirectByteStream(attReq, lane: .attachments) }
+        try await Task.sleep(for: .milliseconds(25))
+        let longFGReArmed = await fgNet.ensureForegroundReady(peer: "100.118.16.18", breakDERP: true)
+        let attStream = try await attTask.value
+        attStream.cancel()
+        precondition(!longFGReArmed, "Concurrent longForeground probe must coalesce with prepareForLongForegroundWake instead of firing a second breakDERP")
+        precondition(Probe.wakes == [true], "Long foreground wake + attachment upload must execute exactly one breakDERP=true wake; got \(Probe.wakes)")
+        Probe.setWakeDelay(nil)
+        await fgNet.close()
+        print("PASS: Long-foreground breakDERP coalescing (immediate + in-flight before .attachments upload) verified")
+
+        // 19. Large (>32 KiB) idempotent upload must NOT be silently retried locally on `.cannotConnectToHost`
+        //     (which Go's h2c layer previously emitted for "http2: client connection lost" mid-body).
+        let largeDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: largeDir) }
+        try FileManager.default.createDirectory(at: largeDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"])
+        Probe.resetDirectStats(failNext: 5, error: URLError(.cannotConnectToHost))
+        let largeUploadNet = EmbeddedTailnet(directory: largeDir, device: "phone")
+        let largeUploadTransport = EmbeddedTailnetTransport(
+            network: largeUploadNet,
+            endpoint: URL(string: "http://100.118.16.18:8767")!
+        )
+        var largePost = URLRequest(url: URL(string: "http://100.118.16.18:8767/context/v1/audio/chunks/batch")!)
+        largePost.httpMethod = "POST"
+        largePost.httpBody = Data(repeating: 0xAB, count: 64 * 1024)
+        largePost.setValue("batch-no-blind-retry", forHTTPHeaderField: "Idempotency-Key")
+        do {
+            _ = try await largeUploadTransport.open(largePost)
+            preconditionFailure("Expected .cannotConnectToHost failure")
+        } catch let error as URLError where error.code == .cannotConnectToHost {}
+        precondition(
+            Probe.directOpens.count == 1,
+            "Large (>32 KiB) POST failing with .cannotConnectToHost must NOT silently retry in transport; opens=\(Probe.directOpens.count)"
+        )
+        await largeUploadNet.close()
+        print("PASS: Large (>32 KiB) idempotent POST does not blindly retry on .cannotConnectToHost")
     }
 }
 

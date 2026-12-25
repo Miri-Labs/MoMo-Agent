@@ -276,6 +276,73 @@ class TodayOutboxTest {
         }
     }
 
+    @Test
+    fun togglingOfflinePendingReadingSaveCancelsQueuedOpWithoutSendingInvalidAction() = runBlocking {
+        val cache = File(tempDir.root, "reading-save-cancel.json")
+        var online = true
+        val offlineAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val feedbackActions = CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                if (!online) {
+                    offlineAttempts.incrementAndGet()
+                    return MockResponse().setResponseCode(503).setBody("""{"error":"offline"}""")
+                }
+                return when {
+                    path.startsWith("/momo/v1/briefing/edition") -> MockResponse().setBody(
+                        """
+                        {
+                          "day": "2026-10-30",
+                          "available_days": ["2026-10-30"],
+                          "reading": {
+                            "day": "2026-10-30",
+                            "status": "ready",
+                            "items": [{"id": "ir-1", "title": "Deep Dive", "url": "https://example.com/a", "topic_slug": "tech", "saved": false}]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                    path.contains("/reading/feedback") -> {
+                        feedbackActions += request.body.readUtf8()
+                        MockResponse().setBody("""{"status":"ok"}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val conn = AgentConnection("ws", "asst", "inst", base, "$base/context")
+            val store = TodayStore(AgentApi(), scope, { conn }, "cred", cache)
+            store.refresh(force = true)
+            waitUntil { store.state.value.edition?.reading?.items?.size == 1 && !store.state.value.loading }
+
+            online = false
+            val initial = store.state.value.edition!!.reading.items.single()
+            store.toggleReadingSaved(initial)
+            waitUntil { store.state.value.pendingOutboxCount == 1 && offlineAttempts.get() >= 1 }
+            val savedLocally = store.state.value.edition!!.reading.items.single()
+            assertTrue(savedLocally.saved)
+
+            // Toggling again while still pending cancels the offline reading_saved op cleanly.
+            store.toggleReadingSaved(savedLocally)
+            waitUntil { store.state.value.pendingOutboxCount == 0 }
+            val unsavedLocally = store.state.value.edition!!.reading.items.single()
+            assertEquals(false, unsavedLocally.saved)
+
+            online = true
+            store.flushOutbox()
+            assertTrue("Canceled offline save must send zero feedback requests", feedbackActions.isEmpty())
+        } finally {
+            scope.cancel()
+            server.shutdown()
+        }
+    }
+
     private suspend fun waitUntil(predicate: () -> Boolean) {
         repeat(60) {
             if (predicate()) return

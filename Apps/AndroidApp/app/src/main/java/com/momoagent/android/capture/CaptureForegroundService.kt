@@ -8,9 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
 import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.os.Build
@@ -34,9 +33,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -149,13 +150,16 @@ object CaptureController {
 class CaptureForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val paused = MutableStateFlow(false)
+    @Volatile
+    private var silencedDuringSegment = false
+    private var silencedBackoffMs = 0L
     private var captureJob: Job? = null
     private var session: String? = null
     private val ledger by lazy { AudioChunkLedger.getInstance(this) }
     private lateinit var libraryID: String
     private lateinit var deviceID: String
     private var wakeLock: PowerManager.WakeLock? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private val audioManager by lazy { checkNotNull(getSystemService(AudioManager::class.java)) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -178,7 +182,10 @@ class CaptureForegroundService : Service() {
                 stopSelf(startId)
             } else if (session != token) {
                 session = token
-                paused.value = false
+                silencedDuringSegment = false
+                silencedBackoffMs = 0L
+                paused.value = isCallModeActive()
+                registerRecordingMonitor(token)
                 captureJob = serviceScope.launch {
                     try {
                         val store = PairingStore(this@CaptureForegroundService)
@@ -187,10 +194,26 @@ class CaptureForegroundService : Service() {
                         recoverOrphanedSegments()
                         var seq = 0
                         while (isActive) {
+                            if (isCallModeActive()) {
+                                paused.value = true
+                                delay(1_500L)
+                                continue
+                            }
+                            if (silencedDuringSegment) {
+                                silencedDuringSegment = false
+                                silencedBackoffMs = if (silencedBackoffMs == 0L) 1_500L else minOf(silencedBackoffMs * 2L, 15_000L)
+                                paused.value = true
+                                delay(silencedBackoffMs)
+                                continue
+                            }
+                            paused.value = false
+                            var recordedDurationSec = 0.0
                             CaptureController.microphone.segment(paused) {
-                                if (focusRequest == null) requestAudioFocus(token)
                                 ensureActive()
-                                recordSegment(token, seq++)
+                                recordedDurationSec = recordSegment(token, seq++)
+                            }
+                            if (!silencedDuringSegment && recordedDurationSec >= 2.0) {
+                                silencedBackoffMs = 0L
                             }
                         }
                     } catch (error: CancellationException) {
@@ -198,8 +221,8 @@ class CaptureForegroundService : Service() {
                     } catch (error: Exception) {
                         if (isActive) CaptureController.failed(this@CaptureForegroundService, error)
                     } finally {
-                        abandonAudioFocus()
-                        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
+                        unregisterRecordingMonitor()
+                        withContext(NonCancellable + Dispatchers.Main.immediate) {
                             if (session == token) {
                                 stopCapture()
                                 stopSelf(startId)
@@ -218,6 +241,7 @@ class CaptureForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterRecordingMonitor()
         stopCapture()
         serviceScope.cancel()
         super.onDestroy()
@@ -233,40 +257,44 @@ class CaptureForegroundService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
-    private fun abandonAudioFocus() {
-        focusRequest?.let { request ->
-            focusRequest = null
-            try {
-                audioManager.abandonAudioFocusRequest(request)
-            } catch (error: RuntimeException) {
-                CaptureController.failed(this, error)
+    private fun isCallModeActive(): Boolean {
+        val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        return mode == AudioManager.MODE_IN_CALL ||
+            mode == AudioManager.MODE_IN_COMMUNICATION ||
+            mode == AudioManager.MODE_RINGTONE
+    }
+
+    private fun registerRecordingMonitor(token: String) {
+        unregisterRecordingMonitor()
+        val cb = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                if (session != token) return
+                val inCall = isCallModeActive()
+                val silenced = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    configs.any { it.isClientSilenced }
+                } else {
+                    false
+                }
+                if (silenced) {
+                    silencedDuringSegment = true
+                    paused.value = true
+                } else if (inCall) {
+                    paused.value = true
+                }
             }
+        }
+        recordingCallback = cb
+        runCatching { audioManager.registerAudioRecordingCallback(cb, null) }
+    }
+
+    private fun unregisterRecordingMonitor() {
+        recordingCallback?.let { cb ->
+            recordingCallback = null
+            runCatching { audioManager.unregisterAudioRecordingCallback(cb) }
         }
     }
 
-    private fun requestAudioFocus(token: String) {
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            .setAudioAttributes(
-                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
-            )
-            .setOnAudioFocusChangeListener { change ->
-                if (session != token) return@setOnAudioFocusChangeListener
-                when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS -> {
-                        stopCapture()
-                        stopSelf()
-                    }
-                    // Focus loss includes our own dictation and playback, not just calls.
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> paused.value = true
-                    AudioManager.AUDIOFOCUS_GAIN -> paused.value = false
-                }
-            }.build()
-        focusRequest = request
-        check(audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-    }
-
-    private suspend fun recordSegment(token: String, seq: Int) {
+    private suspend fun recordSegment(token: String, seq: Int): Double {
         val dir = File(filesDir, "recordings/$token").apply { mkdirs() }
         val file = File(dir, "chunk-$seq.m4a")
         val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else {
@@ -275,6 +303,7 @@ class CaptureForegroundService : Service() {
         }
         var startedAt = 0L
         var elapsedStart = 0L
+        var recordedDuration = 0.0
         try {
             recorder.apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
@@ -287,7 +316,7 @@ class CaptureForegroundService : Service() {
                 prepare()
             }
             currentCoroutineContext().ensureActive()
-            if (paused.value) return
+            if (paused.value) return 0.0
             val lock = checkNotNull(getSystemService(PowerManager::class.java))
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "momo:AudioCaptureWakeLock")
             wakeLock = lock
@@ -317,10 +346,14 @@ class CaptureForegroundService : Service() {
                 }
             }
             val duration = if (stopped) (SystemClock.elapsedRealtime() - elapsedStart) / 1_000.0 else 0.0
+            recordedDuration = duration
             if (!stopped || duration < 1.0 || file.length() == 0L) {
                 if (stopped) file.delete()
+                if (dir.list()?.isEmpty() == true) runCatching { dir.delete() }
             } else {
-                finalizeChunkOnDisk(file, token, seq, startedAt, duration)
+                withContext(NonCancellable) {
+                    finalizeChunkOnDisk(file, token, seq, startedAt, duration)
+                }
                 if (currentCoroutineContext().isActive) {
                     CaptureController.update { it.copy(chunksSealed = it.chunksSealed + 1) }
                     withContext(Dispatchers.Main.immediate) {
@@ -330,6 +363,7 @@ class CaptureForegroundService : Service() {
                 }
             }
         }
+        return recordedDuration
     }
 
     private fun finalizeChunkOnDisk(file: File, token: String, seq: Int, startedAt: Long, duration: Double) {
@@ -360,6 +394,7 @@ class CaptureForegroundService : Service() {
                 val duration = recoveredDurationMs(file) ?: continue
                 finalizeChunkOnDisk(file, dir.name, seq, file.lastModified() - duration, duration / 1_000.0)
             }
+            if (dir.list()?.isEmpty() == true) runCatching { dir.delete() }
         }
     }
 

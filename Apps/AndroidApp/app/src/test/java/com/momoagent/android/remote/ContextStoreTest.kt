@@ -364,4 +364,86 @@ class ContextStoreTest {
         store.clearLearnedPreferenceError()
         assertEquals(null, store.state.value.learnedPreferencesActionError)
     }
+
+    @Test
+    fun sourcesCacheHydratesOfflineOnRestartAndRejectsForeignWorkspace() = runBlocking {
+        val cacheDir = kotlin.io.path.createTempDirectory("momo-context-cache-test").toFile()
+        try {
+            server.enqueue(MockResponse().setBody("""{"revision":1,"items":[${source("s1")}],"next_cursor":null}"""))
+            val warm = ContextStore(api, this, connection(), "token", cacheDir = cacheDir)
+            warm.loadSources()
+            val loaded = withTimeout(5_000) { warm.state.first { !it.sourcesLoading && it.sources.isNotEmpty() } }
+            assertEquals("summary s1", loaded.sources.single().windows.single().summary)
+            assertTrue(java.io.File(cacheDir, "sources-cache-v1.json").isFile)
+
+            // Restart against an offline/failing server: cached transcripts & summaries hydrate from disk immediately.
+            val cold = ContextStore(api, this, connection(), "token", cacheDir = cacheDir)
+            val hydrated = withTimeout(5_000) { cold.state.first { !it.sourcesLoading } }
+            assertEquals(listOf("s1"), hydrated.sources.map { it.id })
+            assertEquals("summary s1", hydrated.sources.single().windows.single().summary)
+
+            // A connection for a different workspace must ignore the previous workspace's disk cache.
+            val foreignConn = connection().copy(workspaceID = "other-workspace")
+            val foreign = ContextStore(api, this, foreignConn, "token", cacheDir = cacheDir)
+            server.enqueue(MockResponse().setResponseCode(503).setBody("offline"))
+            foreign.loadSources()
+            val foreignState = withTimeout(5_000) { foreign.state.first { !it.sourcesLoading } }
+            assertTrue(foreignState.sources.isEmpty())
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun speakerPrefixedWindowMatchesSpeakerIndependentSummaryFingerprint() {
+        val plain = summaryDetail()
+        val speakerPrefixed = plain.copy(
+            window = plain.window!!.copy(offset = 2, end = 26),
+            spans = listOf(
+                ContextSpan("a", text = "\uD800\uDC00"),
+                ContextSpan("b", speaker = "Alice", text = "[Alice] alpha"),
+                ContextSpan("c", speaker = "Bob", text = "[Bob] beta"),
+                ContextSpan("d", speaker = "Alice", text = "[Alice] excluded"),
+            ),
+        )
+        val plainInput = plain.summaryInput()
+        val prefixedInput = speakerPrefixed.summaryInput()
+        assertEquals("67c7f39a47ef6ce0009b2dfe644d6f1625530f95a7a030d05ce8e5eb90921566", prefixedInput.fingerprint)
+        assertEquals(plainInput.fingerprint, prefixedInput.fingerprint)
+        assertEquals("[Alice] alpha\n\n[Bob] beta", prefixedInput.text)
+        // Full-width space after speaker tag strips cleanly, while whitespace-only brackets stay literal.
+        assertEquals(plainInput.fingerprint, canonicalSummaryFingerprint("[Alice]\u3000alpha\n\n[Bob]\u00A0beta"))
+        assertTrue(canonicalSummaryFingerprint("[   ] alpha") != canonicalSummaryFingerprint("alpha"))
+    }
+
+    @Test
+    fun enteringAndExitingLearnedPreferencesPanePrunesRevokedRows() = runBlocking {
+        server.enqueue(
+            MockResponse().setBody(
+                """{"pending_proposals":[],"items":[{"id":"rule_1","rule_text":"Always concise","status":"active"},{"id":"rule_2","rule_text":"Use dark mode","status":"active"}],"counts":{"pending":0,"active":2,"observing":0}}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """{"ok":true,"item":{"id":"rule_1","rule_text":"Always concise","status":"revoked"}}""",
+            ),
+        )
+        val store = ContextStore(api, this, connection(), "token")
+        store.enterLearnedPreferencesPane()
+        store.loadLearnedPreferences()
+        withTimeout(5_000) { store.state.first { it.learnedPreferencesLoaded && !it.learnedPreferencesLoading } }
+        assertEquals(listOf("rule_1", "rule_2"), store.state.value.learnedPreferences.items.map { it.id })
+
+        store.revokeLearnedPreference("rule_1", restore = false)
+        val whileOpen = withTimeout(5_000) {
+            store.state.first { "rule_1" in it.locallyRevokedPreferenceIDs && "rule_1" !in it.busyPreferenceIDs }
+        }
+        assertEquals(2, whileOpen.learnedPreferences.items.size)
+        assertEquals(1, whileOpen.learnedPreferences.counts.active)
+
+        store.exitLearnedPreferencesPane()
+        val afterExit = store.state.value
+        assertEquals(listOf("rule_2"), afterExit.learnedPreferences.items.map { it.id })
+        assertTrue(afterExit.locallyRevokedPreferenceIDs.isEmpty())
+    }
 }

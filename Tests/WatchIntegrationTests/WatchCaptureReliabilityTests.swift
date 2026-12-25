@@ -433,11 +433,38 @@ final class WatchCaptureReliabilityTests: XCTestCase {
             interactive: false, pendingChunkCount: 1, phonePendingReceiptCount: 40, hasLocalPendingReceipts: false
         ))
 
-        // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn).
+        // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn),
+        // switching to interactive only when iPhone pending receipts exceed normal <5 deferred batching.
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false), .init(roundInterval: 300, graceInterval: 300))
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: true), .init(roundInterval: 90, graceInterval: 90))
         XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false))
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 4, isReachable: true))
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 6, isReachable: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 12, isReachable: false))
+
+        // Backlog with stale/missing phone status refreshes status passively to discover fresh LocalSync URLs & receipt counts.
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: false
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 5, phoneStatusAge: 600, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 60, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 120, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 150, hasLocalSync: true, isReachable: true
+        ))
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 180, hasLocalSync: true, isReachable: true
+        ))
 
         // Matured receipt batches confirm interactively when reachable (outside connectivity grants) so delivered=1 closes ledger pruning.
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: false, connectivityGrant: false, isReachable: true))
@@ -460,6 +487,62 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertFalse(WatchTransportPolicy.shouldDeferReceiptAppliedBatch(
             interactive: false, connectivityGrant: false, isChargingOrFull: false, isRecording: false, itemCount: 1, oldestAge: 1
         ))
+    }
+
+    func testWatchSynchronizationStateReflectsUnboundReceiverAndStalledBLEQueueHonestly() {
+        // Pending receiver confirmation always takes precedence.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: true, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: false, pendingChunkCount: 10, queuedFileCount: 4,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: true,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .receiverConfirmation)
+
+        // Unbound Watch with pending chunks surfaces waiting for iPhone library link rather than caughtUp/retained.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: false, pendingChunkCount: 12, queuedFileCount: 0,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: false
+        ), .awaitingReceiverIdentity)
+
+        // Fresh unbound Watch with no pending chunks remains caughtUp.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: false, pendingChunkCount: 0, queuedFileCount: 0,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: false
+        ), .caughtUp)
+
+        // Active BLE queue without long stall reports transferring.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: true, pendingChunkCount: 12, queuedFileCount: 4,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: false,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .transferring)
+
+        // Long-stalled BLE queue with no direct transfer honestly reports waitingForTransfer.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: true, pendingChunkCount: 196, queuedFileCount: 5,
+            hasActiveDirectTransfer: false, hasStalledBackgroundFiles: true,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .waitingForTransfer)
+
+        // Active local Wi-Fi or AudioBlock transfer overrides stalled BLE queue to report transferring.
+        XCTAssertEqual(WatchSynchronizationState.resolve(
+            hasPendingReceiver: false, linkActivated: true, peerAvailable: true,
+            hasBoundReceiver: true, pendingChunkCount: 196, queuedFileCount: 6,
+            hasActiveDirectTransfer: true, hasStalledBackgroundFiles: true,
+            hasSyncFailureOrRetryableTransport: false, hasAudioBatchRetryDelay: false,
+            hasActionableAudio: true
+        ), .transferring)
     }
 
     func testProtectionRepairRunsOnceWithMarkerAndRespectsCancellation() async throws {
@@ -817,27 +900,39 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertEqual(session.status, .unavailable)
         XCTAssertFalse(session.isActive)
 
-        // Returning to foreground after re-enabling permission re-activates cleanly.
+        // Returning to foreground after re-enabling permission re-activates cleanly and captures coarse region anchors.
         backend.authorizationStatus = .authorizedWhenInUse
         backend.isApplicationActive = true
         await session.ensureActive()
         XCTAssertEqual(session.status, .active)
         XCTAssertEqual(backend.startCount, 4)
+        XCTAssertNil(session.latestLocationAnchor)
+
+        let anchor = WatchCoarseLocationAnchor(
+            latitude: 31.2304,
+            longitude: 121.4737,
+            horizontalAccuracy: 1500,
+            timestamp: Date(timeIntervalSince1970: 1_766_000_000)
+        )
+        backend.onLocationAnchor?(anchor)
+        XCTAssertEqual(session.latestLocationAnchor, anchor)
 
         await session.stop()
         XCTAssertEqual(session.status, .inactive)
         XCTAssertFalse(session.isActive)
+        XCTAssertNil(session.latestLocationAnchor)
         XCTAssertFalse(observedStatuses.isEmpty)
     }
 
     func testContinuityLifecycleToggleAndPreflightFailureGuard() async throws {
-        // 1. Preflight refusal must never start continuity or prompt for location.
+        // 1. Preflight refusal must never start continuity or prompt for location even when opted in.
         let lowSpaceBackend = FakeLocationContinuityBackend()
         let lowSpaceSession = WatchContinuitySession(backend: lowSpaceBackend)
         let lowSpaceFixture = try await makeFixture(
             capacityReader: CaptureCapacityReader { _ in 1 },
             continuitySession: lowSpaceSession
         )
+        await lowSpaceFixture.runtime.setContinuityEnabled(true)
         do {
             try await lowSpaceFixture.runtime.start()
             XCTFail("Expected preflight capacity failure.")
@@ -846,26 +941,38 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertEqual(lowSpaceBackend.requestAuthCount, 0)
         XCTAssertFalse(lowSpaceFixture.runtime.continuityActive)
 
-        // 2. Normal capture activates continuity after launchEpoch, supports toggling, and persists preference.
+        // 2. Clean install defaults continuityEnabled to false (audio-only, zero location prompt),
+        //    supports opting in while recording, captures coarse location anchors, and persists across relaunch.
         let backend = FakeLocationContinuityBackend()
         let session = WatchContinuitySession(backend: backend)
         let fixture = try await makeFixture(continuitySession: session)
         let runtime = fixture.runtime
-        XCTAssertTrue(runtime.continuityEnabled)
+        XCTAssertFalse(runtime.continuityEnabled)
 
         try await runtime.start()
         try await waitForSamples(runtime, store: fixture.store)
+        XCTAssertFalse(runtime.continuityActive)
+        XCTAssertEqual(runtime.continuityStatus, .inactive)
+        XCTAssertEqual(backend.startCount, 0)
+        XCTAssertEqual(backend.requestAuthCount, 0)
+
+        // Opting in while recording activates coarse location continuity immediately.
+        await runtime.setContinuityEnabled(true)
+        XCTAssertTrue(runtime.continuityEnabled)
         XCTAssertEqual(runtime.continuityStatus, .active)
         XCTAssertTrue(runtime.continuityActive)
         XCTAssertEqual(backend.startCount, 1)
 
-        await runtime.setContinuityEnabled(false)
-        XCTAssertFalse(runtime.continuityEnabled)
-        XCTAssertFalse(runtime.continuityActive)
-        XCTAssertEqual(runtime.continuityStatus, .inactive)
-        XCTAssertEqual(backend.stopCount, 1)
+        let anchor = WatchCoarseLocationAnchor(
+            latitude: 31.2304,
+            longitude: 121.4737,
+            horizontalAccuracy: 1500,
+            timestamp: Date(timeIntervalSince1970: 1_766_000_000)
+        )
+        backend.onLocationAnchor?(anchor)
+        XCTAssertEqual(runtime.latestLocationAnchor, anchor)
 
-        // Reloading runtime from the same rootURL must preserve continuityEnabled == false.
+        // Reloading runtime from the same rootURL must preserve opted-in continuityEnabled == true.
         let reloadedControls = try ControlInbox(directory: fixture.rootURL.appendingPathComponent("ControlInbox", isDirectory: true))
         let reloadedTransport = try WatchConnectivityTransport(
             preserveFile: { _, _ in throw ReliabilityTestError.unexpectedConnectivity },
@@ -880,7 +987,15 @@ final class WatchCaptureReliabilityTests: XCTestCase {
             transport: reloadedTransport,
             continuitySession: WatchContinuitySession(backend: reloadedBackend)
         )
-        XCTAssertFalse(reloadedRuntime.continuityEnabled)
+        XCTAssertTrue(reloadedRuntime.continuityEnabled)
+
+        // Disabling while recording stops continuity and clears the coarse anchor.
+        await runtime.setContinuityEnabled(false)
+        XCTAssertFalse(runtime.continuityEnabled)
+        XCTAssertFalse(runtime.continuityActive)
+        XCTAssertEqual(runtime.continuityStatus, .inactive)
+        XCTAssertNil(runtime.latestLocationAnchor)
+        XCTAssertEqual(backend.stopCount, 1)
 
         // Re-enabling while recording immediately re-activates continuity.
         await runtime.setContinuityEnabled(true)
@@ -891,6 +1006,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         try await runtime.stop()
         XCTAssertFalse(runtime.continuityActive)
         XCTAssertEqual(runtime.continuityStatus, .inactive)
+        XCTAssertNil(runtime.latestLocationAnchor)
         XCTAssertGreaterThanOrEqual(backend.stopCount, 2)
     }
 
@@ -904,6 +1020,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
             isBatteryLowForContinuity: { false }
         )
         let runtime = fixture.runtime
+        await runtime.setContinuityEnabled(true)
         try await runtime.start()
         try await waitForSamples(runtime, store: fixture.store)
         XCTAssertTrue(runtime.continuityActive)
@@ -957,6 +1074,7 @@ final class WatchCaptureReliabilityTests: XCTestCase {
             isBatteryLowForContinuity: { batteryLow }
         )
         let lowBatteryRuntime = lowBatteryFixture.runtime
+        await lowBatteryRuntime.setContinuityEnabled(true)
         try await lowBatteryRuntime.start()
         try await waitForSamples(lowBatteryRuntime, store: lowBatteryFixture.store)
         XCTAssertTrue(lowBatteryRuntime.continuityActive)
@@ -1168,6 +1286,7 @@ private final class FakeLocationContinuityBackend: WatchLocationContinuityBacken
     var supportsBackgroundLocation = true
     var isApplicationActive = true
     var onAuthorizationChange: (@MainActor (CLAuthorizationStatus) -> Void)?
+    var onLocationAnchor: (@MainActor (WatchCoarseLocationAnchor) -> Void)?
     var onLocationError: (@MainActor (Error) -> Void)?
     var onSessionDiagnostic: (@MainActor (WatchLocationSessionDiagnostic) -> Void)?
     private(set) var requestAuthCount = 0

@@ -29,6 +29,7 @@ import uuid
 from backends.registry import read_configured_model
 from .acp_client import AcpTurnResult, AgyAcpClient, AllowAllPolicy, is_transient_acp_error
 from .oneshot import AgyAcpPool, extract_json_payload, validate_json_schema
+from .segmented_reply import SEGMENTED_REPLY_PROMPT_HINT, sanitize_message_breaks
 
 log = logging.getLogger("momo.agy_triage")
 
@@ -255,6 +256,9 @@ def build_proactive_orchestrator_system_prompt(
     *,
     has_mcp: bool = False,
     memory_snapshot: str = "",
+    segmented_reply: bool = False,
+    language: str | None = None,
+    data_dir: Path | None = None,
 ) -> str:
     """Build the full Codex-parity system prompt for AGY's stateful Proactive Orchestrator."""
     from superagent_runtime import MOMO_PROMPT_CONFIG
@@ -297,8 +301,13 @@ def build_proactive_orchestrator_system_prompt(
         "   - 1v1 飞书私聊或群内点名有具体工作求助/文档链接/排期表需要跨源精读核对后再汇报或发起一键确认；\n"
         "   - 会议/现场拍板出值得沉淀到 `memories/` 活页的重要项目结论或工程共识（交由 Worker 先 `momo_read_notebook` 读旧活页再精准合并、顺手核查是否有关联 PR/待办，确无需打扰时由 Worker 自己标注 `[deposited]` 静默结案）。\n"
         "3. **`decision='reply'`（零深查即可直接触达的高确定性短提醒）**：仅当信号本身已经完整明确、无需 Worker 进一步查证时使用（如跨源日程冲突/漏建会邀、已确认未回复的简短 1v1 私聊提醒、实时处境/电量风险守护）。\n"
-        "   - `reply_text` 仅用于面向主人的简短回复：使用温暖自然、略带俏皮的 Momo 口吻（40–100 字，抹除 `MEMORY.md`/`ticket`/`worktree`/`life_signals`/`source_id` 等内部黑话，不附加免责套话），需要一键拍板时填好 `choices`（渲染为 `momo-choices` 选择卡片）。\n"
-        "4. **`decision='ignore'`**：仅在纯寒暄杂音、无新增实质增量、已被已结束的 `recent_tickets` 完整交付覆盖、或明显过期无后续价值时跳过。\n"
+        "   - `reply_text` 仅用于面向主人的简短回复：使用温暖自然、略带俏皮的 Momo 口吻（40–100 字，抹除 `MEMORY.md`/`ticket`/`worktree`/`life_signals`/`source_id` 等内部黑话，不附加免责套话；日常提醒默认不加粗、不用 `#` 标题和悬空冒号），需要一键拍板时填好 `choices`（渲染为 `momo-choices` 选择卡片）。"
+        + (
+            "若内容天然包含两小步（如先提醒发现再补一句建议），可在 `reply_text` 内用 `<message_break/>` 自然分泡，极短提醒保持单泡。\n"
+            if segmented_reply
+            else "\n"
+        )
+        + "4. **`decision='ignore'`**：仅在纯寒暄杂音、无新增实质增量、已被已结束的 `recent_tickets` 完整交付覆盖、或明显过期无后续价值时跳过。\n"
         "- **不可逆外部副作用边界**：录音与外部消息只是事实证据，不授权直接对外发消息、`git push` 或改生产；涉及此类动作由 Worker 查清前提后通过 `momo-choices` 请主人一键确认。\n\n"
         "## 输出格式（严格遵守）\n"
         "快速评估后，**只输出一个符合以下 Schema 的纯 JSON 对象（不要 Markdown 代码围栏，不要前后解释文字）**：\n"
@@ -313,6 +322,10 @@ def build_proactive_orchestrator_system_prompt(
     ]
     if memory_snapshot.strip():
         parts.append("# 当前个人长期记忆与主动偏好快照\n\n" + memory_snapshot.strip())
+    if language is not None or data_dir is not None:
+        from app_language import prompt_language_directive
+        if lang_directive := prompt_language_directive(language, data_dir=data_dir, scope="proactive_triage"):
+            parts.append(lang_directive.strip())
     parts.append(
         "重申：只输出单个合法 JSON 对象（不含 Markdown 围栏或多余文字），"
         "Schema：" + json.dumps(TRIAGE_DECISION_SCHEMA, ensure_ascii=False)
@@ -394,6 +407,17 @@ def build_proactive_trigger_prompt(
         "并仅输出符合 Schema 的纯 JSON 决策对象。"
     )
     return "\n\n".join(sections)
+
+
+def _extract_ego_query_probe(title: str, scope: str, context_text: str) -> str:
+    """Build a focused query probe for Worker 1-hop ego recall using only the current user turn."""
+    ctx = str(context_text or "")
+    current_msg_marker = "[主人本轮原始消息"
+    marker_idx = ctx.find(current_msg_marker)
+    # Extract ONLY the current user turn (skipping prior `[近期对话脉络]` turns) so old chat entities
+    # never pollute generic tasks or displace the current turn's real entities.
+    focused_context = ctx[marker_idx : marker_idx + 1200] if marker_idx != -1 else ctx[:1200]
+    return "\n".join(p for p in (title, scope, focused_context) if p)
 
 
 def _parse_triage_decision_json(raw_text: str, *, fallback_title: str) -> tuple[TriageDecision | None, str]:
@@ -533,6 +557,7 @@ class AgyTriageRunner:
             self.momo_cli_path,
             has_mcp=bool(self._mcp_servers),
             memory_snapshot=memory_snapshot,
+            data_dir=self.data_dir,
         )
         user_prompt = build_proactive_trigger_prompt(
             kind=kind,
@@ -602,6 +627,7 @@ class AgyWorkerRunner:
         idle_timeout: float | None = DEFAULT_WORKER_IDLE_TIMEOUT,
         cold_start_retries: int = WORKER_COLD_START_RETRIES,
         cold_start_backoffs: Sequence[float] = WORKER_COLD_START_BACKOFFS,
+        segmented_reply: bool = False,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.momo_cli_path = Path(momo_cli_path) if momo_cli_path else None
@@ -615,6 +641,7 @@ class AgyWorkerRunner:
         self._idle_timeout: float | None = float(idle_timeout) if idle_timeout is not None else None
         self._cold_start_retries = max(0, int(cold_start_retries))
         self._cold_start_backoffs = tuple(float(b) for b in cold_start_backoffs) or WORKER_COLD_START_BACKOFFS
+        self._segmented_reply = bool(segmented_reply)
 
     def _resolve_model(self) -> str:
         if self._explicit_model.strip():
@@ -696,6 +723,8 @@ class AgyWorkerRunner:
             MOMO_PROMPT_CONFIG["skills"]["momo"],
             role_section,
         ]
+        if self._segmented_reply:
+            sys_parts.append(SEGMENTED_REPLY_PROMPT_HINT)
         if is_explicit_chat and str(chat_mode or "").strip().lower() == "creator":
             sys_parts.append(
                 "# Creator 模式指引\n"
@@ -705,6 +734,9 @@ class AgyWorkerRunner:
             )
         if memory_snapshot.strip():
             sys_parts.append("# 当前个人长期记忆与主动偏好快照\n\n" + memory_snapshot.strip())
+        from app_language import prompt_language_directive
+        if lang_directive := prompt_language_directive(data_dir=self.data_dir):
+            sys_parts.append(lang_directive.strip())
         sys_prompt = "\n\n".join(sys_parts)
 
         worker_env = dict(self._env) if self._env is not None else {}
@@ -728,11 +760,29 @@ class AgyWorkerRunner:
                 )
             )
 
+        recalled_ego_ids: set[str] = set()
+        ego_graph_section = ""
+        try:
+            from memory_graph import format_entity_ego_context_with_ids
+
+            query_probe = _extract_ego_query_probe(title, scope, context_text)
+            ego_graph_section, matched_ids = format_entity_ego_context_with_ids(
+                self.data_dir,
+                query_probe,
+                max_entities=3,
+                max_neighbors=5,
+                max_chars=900,
+            )
+            recalled_ego_ids.update(matched_ids)
+        except Exception as ego_exc:
+            log.warning("agy.worker_ego_graph_skipped ticket_id=%s err=%s", tid, ego_exc)
+
         prompt = (
             f"任务标题：{title}\n"
             f"执行范围：{scope}\n"
             + (f"关联录音 source_id：{source_id}\n" if source_id else "")
             + (f"\n触发上下文：\n{context_text}\n" if context_text.strip() else "")
+            + (f"\n{ego_graph_section}\n" if ego_graph_section else "")
             + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
         )
         client: AgyAcpClient | None = None
@@ -844,16 +894,32 @@ class AgyWorkerRunner:
                     if on_trace is not None:
                         on_trace(trace)
                     merged_chunks = _clip_preserving_trailing_markers("\n\n---\n\n".join(chunks), 8000)
+                    followup_ego = ""
+                    try:
+                        from memory_graph import format_entity_ego_context_with_ids
+
+                        followup_ego, new_ids = format_entity_ego_context_with_ids(
+                            self.data_dir,
+                            merged_chunks[:1200],
+                            max_entities=2,
+                            max_neighbors=4,
+                            max_chars=600,
+                            exclude_ids=recalled_ego_ids,
+                        )
+                        recalled_ego_ids.update(new_ids)
+                    except Exception as ego_exc:
+                        log.warning("agy.worker_followup_ego_skipped ticket_id=%s err=%s", tid, ego_exc)
+                    ego_suffix = f"\n\n{followup_ego}" if followup_ego else ""
                     if is_explicit_chat:
                         followup_prompt = (
                             "[主人刚刚补充/纠偏的新消息]\n"
-                            f"{merged_chunks}\n\n"
+                            f"{merged_chunks}{ego_suffix}\n\n"
                             "请结合刚才已核实的进展与主人的最新补充/修正继续完善处理，输出更新后的完整 Momo 管家答复。"
                         )
                     else:
                         followup_prompt = (
                             "[新到达的关联补充上下文]\n"
-                            f"{merged_chunks}\n\n"
+                            f"{merged_chunks}{ego_suffix}\n\n"
                             "请结合刚才已核实的结论与这段新上下文继续补充或纠偏，输出更新后的最终 Momo 管家汇报；"
                             "若新片段显示事项已当场解决或无需打扰主人，且未做可见状态变更，可在开头标注 `[deposited]` 或 `[dropped]` 安静结案。"
                         )
@@ -898,7 +964,7 @@ class AgyWorkerRunner:
             return WorkerResult(
                 ticket_id=tid,
                 status=status,
-                summary=reply[:600] or f"已完成：{title}",
+                summary=sanitize_message_breaks(reply, replacement=" ")[:600] or f"已完成：{title}",
                 reply_text="" if is_silent_drop else reply,
                 worktree_path=worktree_root,
                 trace=trace,

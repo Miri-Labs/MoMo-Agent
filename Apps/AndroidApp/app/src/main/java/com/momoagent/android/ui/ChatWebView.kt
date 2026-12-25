@@ -10,6 +10,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.Keep
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
@@ -99,7 +100,7 @@ private fun ChatRenderer(
                 settings.useWideViewPort = true
                 settings.loadWithOverviewMode = true
                 settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
-                addJavascriptInterface(AndroidChatBridge(controller), "AndroidChat")
+                addJavascriptInterface(AndroidChatBridge(controller::receive), "AndroidChat")
                 setOnLongClickListener {
                     controller.triggerLongPress()
                 }
@@ -114,9 +115,11 @@ private fun ChatRenderer(
         onRelease = { view ->
             if (controller.web === view) {
                 controller.web = null
-                view.removeJavascriptInterface("AndroidChat")
-                view.stopLoading()
             }
+            view.setOnLongClickListener(null)
+            view.removeJavascriptInterface("AndroidChat")
+            view.stopLoading()
+            view.webViewClient = WebViewClient()
             view.destroy()
         },
         modifier = modifier,
@@ -127,8 +130,18 @@ internal fun WebView.configureSandbox(enableScripts: Boolean) {
     settings.javaScriptEnabled = enableScripts
     settings.allowFileAccess = false
     settings.allowContentAccess = false
+    @Suppress("DEPRECATION")
+    settings.allowFileAccessFromFileURLs = false
+    @Suppress("DEPRECATION")
+    settings.allowUniversalAccessFromFileURLs = false
     settings.blockNetworkLoads = true
     settings.domStorageEnabled = false
+    @Suppress("DEPRECATION")
+    settings.databaseEnabled = false
+    @Suppress("DEPRECATION")
+    settings.setGeolocationEnabled(false)
+    settings.javaScriptCanOpenWindowsAutomatically = false
+    settings.setSupportMultipleWindows(false)
 }
 
 internal fun WebView.loadChatAsset(
@@ -157,9 +170,10 @@ internal fun WebView.loadChatAsset(
     loadUrl("https://${WebViewAssetLoader.DEFAULT_DOMAIN}/assets/chat/$page")
 }
 
-private class AndroidChatBridge(private val controller: ChatWebController) {
+@Keep
+internal class AndroidChatBridge(private val onPostMessage: (String) -> Unit) {
     @JavascriptInterface
-    fun postMessage(value: String) = controller.receive(value)
+    fun postMessage(value: String) = onPostMessage(value)
 }
 
 private class ChatWebController {
@@ -263,7 +277,7 @@ private class ChatWebController {
             renderedStructureKey == frame.structureKey &&
             frame.tailPatch != null
         ) {
-            val tail = jsonArgument(frame.tailPatch)
+            val tail = jsJsonArgument(frame.tailPatch)
             val fallbackFull = frame.fullPayload
             lastFullPayload = fallbackFull
             w.evaluateJavascript(
@@ -282,13 +296,13 @@ private class ChatWebController {
     }
 
     private fun renderFull(view: WebView, payload: String) {
-        view.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(${jsonArgument(payload)})", null)
+        view.evaluateJavascript("window.MoMoChat && window.MoMoChat.render(${jsJsonArgument(payload)})", null)
     }
+}
 
-    private fun jsonArgument(payload: String): String {
-        val quoted = JSONObject.quote(payload)
-            .replace("\u2028", "\\u2028")
-            .replace("\u2029", "\\u2029")
-        return "JSON.parse($quoted)"
-    }
+internal fun jsJsonArgument(payload: String): String {
+    val quoted = JSONObject.quote(payload)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    return "JSON.parse($quoted)"
 }

@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from context_store import ContextStore, Conflict
 from audio_pipeline import AudioPipeline, MacSpeechBridgeClient
+from memory_graph import peek_memory_graph_watermark, read_memory_graph, refresh_memory_graph
 from memory_search import MemorySearch
 from voiceprint_store import VoiceprintStore
 from momo_memory import MoMoMemory, memory_home
@@ -21,10 +22,12 @@ import daily_review
 import transcript_ingestion
 import memory_review
 import recording_summary
+import timeline_events
 from life_illustrations import LifeIllustrations
 from device_telemetry import read_device_telemetry, sync_device_telemetry
 from health_store import read_health, sync_health
 from phone_sources import read_phone_sources, sync_phone_source
+from timeline_day_context import read_timeline_day_contexts, sync_timeline_day_contexts
 from connectors import (
     ComposioKeyRejectedError,
     ConnectorError,
@@ -518,6 +521,8 @@ class ContextService:
                         elif url.path == "/v1/phone-sources":
                             result = sync_phone_source(store, body)
                             service.maybe_emit_life_pulse(store)
+                        elif url.path == "/v1/timeline-day-context":
+                            result = sync_timeline_day_contexts(store, body)
                         elif url.path == "/v1/summaries":
                             result = recording_summary.enqueue(store, body, auto_background=body.get("user_requested") is not True,
                                                                hold=service.background_provider_hold())
@@ -533,6 +538,7 @@ class ContextService:
                             if isinstance(identity, str) and identity.startswith("momo-page-") and revision is None:
                                 raise Conflict("Refresh memory before forgetting a notebook")
                             result = service.memory.forget(identity, revision, forget_person=lambda path: VoiceprintStore(store).forget_linked_profiles(path))
+                            service.next_graph_refresh = 0
                         elif url.path == "/v1/memories/dream":
                             job, enqueued = memory_review.enqueue_manual_dream(store, service.data)
                             service.next_dispatch = 0
@@ -561,6 +567,7 @@ class ContextService:
                         elif url.path == "/v1/connectors/sync":
                             target = str(body.get("connector") or "all").strip()
                             result = sync_connectors(service.data, store, target)
+                            service.next_graph_refresh = 0
                         elif url.path == "/v1/connectors/disconnect":
                             target = str(body.get("connector") or "").strip()
                             clear_data = bool(body.get("clear_data", False))
@@ -580,6 +587,9 @@ class ContextService:
                         result = item
                     elif url.path == "/v1/summaries":
                         result = recording_summary.read(store, query['id'][0], hold=service.background_provider_hold())
+                    elif url.path == "/v1/summaries/completed":
+                        raw_limit = int(query.get("limit", ["100"])[0])
+                        result = recording_summary.list_completed_summaries(store, after=after, limit=raw_limit)
                     elif url.path == "/v1/device-telemetry":
                         result = read_device_telemetry(store, after, limit=min(limit, 50))
                     elif url.path == "/v1/situation":
@@ -588,12 +598,30 @@ class ContextService:
                         result = read_health(store, after, limit=min(limit, 50), category=query.get("category", ["all"])[0])
                     elif url.path == "/v1/phone-sources":
                         result = read_phone_sources(store, query.get("kind", [""])[0], after, limit=min(limit, 100))
+                    elif url.path == "/v1/timeline-day-context":
+                        raw_limit = int(query.get("limit", ["90"])[0])
+                        result = read_timeline_day_contexts(store, limit=min(max(raw_limit, 1), 400))
                     elif url.path == "/v1/memories":
                         revision = query.get("revision", [None])[0]
                         since = query.get("since_revision", [None])[0]
                         result = service.memory.list(after, limit, int(revision) if revision is not None else None,
                                                      int(since) if since is not None else None)
                         result["workspace_id"] = connection["workspace_id"]
+                    elif url.path == "/v1/memories/graph":
+                        since_wm = (query.get("since_watermark", [""])[0] or "").strip()
+                        force = query.get("refresh", ["0"])[0] == "1"
+                        graph = read_memory_graph(service.data, store=store, allow_stale=not force, force=force)
+                        if since_wm and graph.get("watermark") == since_wm:
+                            result = {
+                                "version": graph["version"],
+                                "unchanged": True,
+                                "watermark": graph["watermark"],
+                                "workspace_id": connection["workspace_id"],
+                            }
+                        else:
+                            result = dict(graph)
+                            result["unchanged"] = False
+                            result["workspace_id"] = connection["workspace_id"]
                     elif url.path == "/v1/sources":
                         summarize = query.get("summarize", ["0"])[0] == "1"
                         metadata_only = query.get("metadata_only", ["0"])[0] == "1"
@@ -611,8 +639,10 @@ class ContextService:
                         for item in result["items"]:
                             item["summary"] = item.pop("recorded_summary", None); item["organization"] = None
                     elif url.path == "/v1/source":
-                        source_limit = min(int(query.get("limit", ["12000"])[0]), 24_000)
                         compact = query.get("compact", ["0"])[0] == "1"
+                        events_only = query.get("events_only", ["0"])[0] == "1"
+                        max_source_limit = 120_000 if compact else 24_000
+                        source_limit = min(int(query.get("limit", ["12000"])[0]), max_source_limit)
                         result = store.read_source(
                             query["source_id"][0],
                             query["revision"][0],
@@ -620,6 +650,15 @@ class ContextService:
                             source_limit,
                             location_offset=int(query.get("location_offset", ["0"])[0]),
                             compact=compact,
+                            events_only=events_only,
+                        )
+                    elif url.path == "/v1/source/delta" and self.command == "GET":
+                        gen_param = query.get("generation", [None])[0]
+                        result = store.read_source_delta(
+                            query["source_id"][0],
+                            after_seq=int(query.get("after_seq", ["0"])[0]),
+                            expected_generation=int(gen_param) if gen_param not in (None, "") else None,
+                            limit=min(int(query.get("limit", ["200"])[0]), 500),
                         )
                     elif url.path == "/v1/status":
                         blocked = service.background_provider_paused(time.time())
@@ -627,7 +666,9 @@ class ContextService:
                                   "engine": "superagent",
                                   "revision": store.revision, "source_sync": True,
                                   "memories_watermark": service.memory.stat_watermark(),
+                                  "memory_graph_watermark": peek_memory_graph_watermark(service.data),
                                   "sources_watermark": store.sources_watermark(),
+                                  "summaries_watermark": recording_summary.completed_summaries_watermark(store),
                                   "memory_writer": "SuperAgent",
                                   "memory_pending": store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='running' OR (state='pending' AND ?)", (not blocked,)).fetchone()[0],
                                   "memory_needs_review": store.db.execute("SELECT COUNT(*) FROM jobs WHERE state='needs_review'").fetchone()[0]}
@@ -668,6 +709,10 @@ class ContextService:
                     self.respond(404, {'error': {'code': 'not_found', 'message': msg}})
                 except (ValueError, KeyError, TypeError) as error:
                     self.respond(400, {"error": {"code": "invalid_source", "message": str(error)}})
+                except (BrokenPipeError, ConnectionResetError) as error:
+                    self.close_connection = True
+                    path_only = urllib.parse.urlsplit(self.path).path
+                    logging.debug("MoMo context client disconnected during %s: %s", path_only, type(error).__name__)
                 except Exception as error:
                     logging.error("MoMo context transaction failed: %s", type(error).__name__)
                     self.respond(500, {"error": {"code": "storage_failure", "message": "MoMo context could not be committed"}})
@@ -779,6 +824,7 @@ class ContextService:
                     sync_connectors(self.data, store, connector)
                 finally:
                     store.close()
+                self.next_graph_refresh = 0
             except Exception as exc:
                 logging.warning("MoMo connector sync failed: %s", type(exc).__name__)
 
@@ -908,6 +954,8 @@ class ContextService:
                 pipeline = AudioPipeline(store, data_dir=self.data)
                 while not self.stopped.is_set():
                     stats = pipeline.process_pending_acoustic_batch(self.speech_bridge, limit=4)
+                    if stats.get("tagged", 0) > 0:
+                        self.notify_domain_changed("transcripts")
                     if stats["processed"] == 0 or stats["failed"] > 0:
                         break
             except Exception as error:
@@ -996,6 +1044,20 @@ class ContextService:
                     self.next_connector_sync = time.monotonic() + 900
                     if has_connector_config(self.data):
                         self.trigger_connector_sync("all")
+                memory = getattr(self, "memory", None)
+                if memory is not None:
+                    vault_wm = memory.stat_watermark()
+                    if vault_wm != getattr(self, "_graph_vault_wm", None):
+                        self._graph_vault_wm = vault_wm
+                        self.next_graph_refresh = 0
+                    if time.monotonic() >= getattr(self, "next_graph_refresh", 0):
+                        self.next_graph_refresh = time.monotonic() + 900
+                        try:
+                            _, graph_changed = refresh_memory_graph(self.data, store=store, now=now)
+                            if graph_changed:
+                                self.notify_domain_changed("memories")
+                        except Exception as exc:
+                            logging.warning("MoMo memory graph refresh failed: %s", type(exc).__name__)
                 blocked = self.background_provider_paused(now)
                 # Reconcile a known active run once even while the provider is unavailable.
                 # Parked or unadmitted work becomes eligible again only after recovery.
@@ -1047,22 +1109,70 @@ class ContextService:
             finally:
                 store.close()
 
+    def _dispatch_summaries_step(self, store, now_ts, last_event_scan):
+        recording_summary.recover_provider_failures(store, self.data)
+        if recording_summary.backfill_canonical_fingerprints(store):
+            self.notify_domain_changed("summaries")
+        recording_summary.prune_orphaned_auto_jobs(store)
+        blocked = self.background_provider_paused(now_ts)
+        # Collect any already-running Layer 2 event refinement before dispatching the next
+        # summary job (cheap status poll, zero new LLM slots) so finished event boundaries
+        # are never starved behind a deep recording_summaries queue.
+        polled_running_ev_still_active = False
+        try:
+            running_ev = timeline_events.next_running_refinement_job(store, now=now_ts, require_run_id=True)
+            if running_ev is not None:
+                if timeline_events.advance_refinement(store, running_ev, self.request, data_dir=self.data):
+                    self.notify_domain_changed("transcripts")
+                else:
+                    still = store.db.execute(
+                        "SELECT state FROM source_event_boundaries WHERE source_id=? AND early_hour=?",
+                        (running_ev["source_id"], running_ev["early_hour"]),
+                    ).fetchone()
+                    polled_running_ev_still_active = still is not None and still["state"] == "running"
+        except Exception as ev_error:
+            logging.error('MoMo event boundary collection failed: %s', type(ev_error).__name__)
+        job = recording_summary.next_job(store, now=now_ts, provider_blocked=blocked)
+        if job:
+            before = (job["state"], job["result"], job["error"])
+            recording_summary.advance(store, job, self.request, data_dir=self.data)
+            after = store.db.execute(
+                "SELECT state, result, error FROM recording_summaries WHERE id=?",
+                (job["id"],),
+            ).fetchone()
+            if after is not None and (after["state"], after["result"], after["error"]) != before:
+                self.notify_domain_changed("summaries")
+        elif not polled_running_ev_still_active:
+            # When summary queue is idle (and we did not just poll the same still-running event),
+            # advance Layer 2 semantic event boundaries & chapters.
+            now_mono = time.monotonic()
+            if blocked:
+                has_active_ev = store.db.execute(
+                    "SELECT 1 FROM source_event_boundaries WHERE state='running' AND COALESCE(defer_until, 0) <= ? LIMIT 1",
+                    (now_ts,),
+                ).fetchone()
+            else:
+                has_active_ev = store.db.execute(
+                    """SELECT 1 FROM source_event_boundaries
+                       WHERE state IN ('running','pending','waiting_provider')
+                         AND COALESCE(defer_until, 0) <= ?
+                       LIMIT 1""",
+                    (now_ts,),
+                ).fetchone()
+            if has_active_ev or (not blocked and now_mono - last_event_scan >= 30.0):
+                last_event_scan = now_mono
+                ev_job = timeline_events.next_refinement_job(store, now=now_ts, provider_blocked=blocked)
+                if ev_job is not None:
+                    if timeline_events.advance_refinement(store, ev_job, self.request, data_dir=self.data):
+                        self.notify_domain_changed("transcripts")
+        return last_event_scan
+
     def dispatch_summaries(self):
+        last_event_scan = 0.0
         while not self.stopped.wait(2):
             store = ContextStore(self.directory)
             try:
-                recording_summary.recover_provider_failures(store, self.data)
-                recording_summary.prune_orphaned_auto_jobs(store)
-                job = recording_summary.next_job(store, provider_blocked=self.background_provider_paused(time.time()))
-                if job:
-                    before = (job["state"], job["result"], job["error"])
-                    recording_summary.advance(store, job, self.request)
-                    after = store.db.execute(
-                        "SELECT state, result, error FROM recording_summaries WHERE id=?",
-                        (job["id"],),
-                    ).fetchone()
-                    if after is not None and (after["state"], after["result"], after["error"]) != before:
-                        self.notify_domain_changed("summaries")
+                last_event_scan = self._dispatch_summaries_step(store, time.time(), last_event_scan)
             except Exception as error:
                 logging.error('MoMo summary dispatch failed: %s', type(error).__name__)
             finally:
@@ -1193,7 +1303,13 @@ class ContextService:
                             job = daily_review.skip_superseded_in_transaction(store, job)
                 if time.time() >= deadline:
                     raise Conflict('Memory review admission receipt expired; inspect the original run')
-                prompt = daily_review.prompt(store, job) if json.loads(job['input']).get('daily') else memory_review.prompt(job)
+                from app_language import resolve_app_language
+                app_lang = resolve_app_language(data_dir=self.data)
+                prompt = (
+                    daily_review.prompt(store, job, language=app_lang)
+                    if json.loads(job['input']).get('daily')
+                    else memory_review.prompt(job, language=app_lang)
+                )
                 snapshot = self.request('/v1/runs', {'input': prompt, 'session_id': session}, job['id'])
                 store.db.execute("UPDATE memory_reviews SET run_id=?,state='running',error=NULL WHERE id=?", (snapshot['run_id'],job['id']))
                 snapshot = self.request('/v1/runs/' + urllib.parse.quote(snapshot['run_id'], safe=''))

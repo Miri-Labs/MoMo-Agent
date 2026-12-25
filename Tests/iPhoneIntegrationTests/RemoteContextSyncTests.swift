@@ -608,6 +608,188 @@ final class RemoteContextSyncTests: XCTestCase {
         try await sync.prepareSubmission(input: staleLocalCitation, attachments: [])
         XCTAssertEqual(MemoryResponse.state.sourceAttempts, 1, "Already-acknowledged session referenced inline must not redundantly re-POST")
     }
+
+    func testMemoryGraphHydratesFromDiskOnLaunchAndSyncsViaStatusWatermark() async throws {
+        let (sync, root, archive, connection) = try fixture()
+        MemoryResponse.state.graphWatermark = "v2:2026-12-22:wm1"
+
+        // 1. Initial fetch populates memoryGraph and persists memory-graph-cache.json on disk.
+        await sync.refreshMemoryGraph(force: false)
+        XCTAssertEqual(sync.memoryGraph?.watermark, "v2:2026-12-22:wm1")
+        XCTAssertEqual(MemoryResponse.state.graphRequests, 1)
+
+        // Wait briefly for detached cache writer to flush to disk.
+        let cacheURL = root.appendingPathComponent("memory-graph-cache.json")
+        for _ in 0..<40 where !FileManager.default.fileExists(atPath: cacheURL.path) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+        sync.background()
+
+        // 2. Cold relaunch with deferHeavyDiskLoad: true hydrates cached graph from disk with zero network traffic.
+        let beforeRelaunchRequests = MemoryResponse.state.graphRequests
+        let relaunched = try PhoneContextSync(
+            directory: root,
+            archive: archive,
+            deviceID: UUID(),
+            connection: connection,
+            key: "fixture",
+            configuration: configuration(),
+            deferHeavyDiskLoad: true
+        )
+        defer { relaunched.background() }
+        await relaunched.ensureMemoryGraphHydrated()
+        XCTAssertEqual(relaunched.memoryGraph?.watermark, "v2:2026-12-22:wm1")
+        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
+                       "Startup disk hydration must not hit the network")
+
+        // 3. Matching memory_graph_watermark in /v1/status must fire zero /v1/memories/graph calls.
+        await relaunched.refreshMemories()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests,
+                       "Matching /v1/status memory_graph_watermark must skip /v1/memories/graph")
+
+        // 4. Advancing memory_graph_watermark in /v1/status triggers silent background graph sync.
+        MemoryResponse.state.graphWatermark = "v2:2026-12-22:wm2"
+        await relaunched.refreshMemories()
+        for _ in 0..<40 where relaunched.memoryGraph?.watermark != "v2:2026-12-22:wm2" {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(relaunched.memoryGraph?.watermark, "v2:2026-12-22:wm2")
+        XCTAssertEqual(MemoryResponse.state.graphRequests, beforeRelaunchRequests + 1)
+    }
+
+    func testCanonicalContentFingerprintLookupAndPendingStateHonesty() async throws {
+        let speakerPrefixed = "[说话人 2] 讨论了发布计划。\n\n[说话人 1] 。\n\n[我] 决定周五交付。"
+        let bare = "讨论了发布计划。\n\n决定周五交付。"
+        XCTAssertEqual(
+            TranscriptText.canonicalContentFingerprint(for: speakerPrefixed),
+            TranscriptText.canonicalContentFingerprint(for: bare),
+            "Speaker brackets and punctuation-only paragraphs must normalize to the exact bare content digest"
+        )
+        XCTAssertEqual(
+            TranscriptText.canonicalContentFingerprint(for: bare),
+            ContentHash.sha256(Data(bare.utf8))
+        )
+        let datePrefixed = "[2026-12-22] 保留日期前缀。"
+        XCTAssertEqual(
+            TranscriptText.canonicalContentFingerprint(for: datePrefixed),
+            ContentHash.sha256(Data(datePrefixed.utf8)),
+            "Non-speaker date brackets must not be stripped"
+        )
+
+        let (sync, root, archive, _) = try fixture()
+        let window = try await summaryWindow(archive: archive, root: root)
+        let summaries = try XCTUnwrap(sync.recordingSummaries)
+        let canonicalFP = TranscriptText.canonicalContentFingerprint(for: window.text)
+
+        // 1. Lookup hydrates Mac-completed summary using canonical content fingerprint.
+        MemoryResponse.state.completedLookupByFingerprint[canonicalFP] = "Mac 后台已完成的总结"
+        try await summaries.loadCompletedSummaries(for: [window])
+        XCTAssertEqual(
+            summaries.cachedSummaries(for: [window.summaryRevision])[window.summaryRevision],
+            "Mac 后台已完成的总结"
+        )
+        XCTAssertFalse(summaries.isPending(for: window.summaryRevision))
+
+        // 2. When not yet completed, queueing marks the revision honestly pending until done.
+        MemoryResponse.state.completedLookupByFingerprint.removeAll()
+        let (sync2, root2, archive2, _) = try fixture()
+        let window2 = try await summaryWindow(archive: archive2, root: root2)
+        let summaries2 = try XCTUnwrap(sync2.recordingSummaries)
+        _ = try await summaries2.summaries(for: [window2])
+        XCTAssertTrue(summaries2.isPending(for: window2.summaryRevision))
+        let doneReceived = expectation(description: "Pending summary transitions to done")
+        summaries2.onChanged = { doneReceived.fulfill() }
+        summaries2.foreground()
+        await fulfillment(of: [doneReceived], timeout: 8)
+        summaries2.background()
+        XCTAssertFalse(summaries2.isPending(for: window2.summaryRevision))
+        XCTAssertEqual(
+            summaries2.cachedSummaries(for: [window2.summaryRevision])[window2.summaryRevision],
+            "团队决定周五交付。"
+        )
+    }
+
+    func testRecordingSummariesProactiveFeedSyncPopulatesFingerprintCacheOfflineAcrossRestarts() async throws {
+        let (sync, root, archive, connection) = try fixture()
+        let window = try await summaryWindow(archive: archive, root: root)
+        let summaries = try XCTUnwrap(sync.recordingSummaries)
+        let canonicalFP = TranscriptText.canonicalContentFingerprint(for: window.text)
+
+        // 0. Empty store watermark ("0:0.0", cursor == nil) must still short-circuit subsequent polls.
+        MemoryResponse.state.completedFeedItems = []
+        MemoryResponse.state.summariesWatermark = "0:0.0"
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "0:0.0")
+        XCTAssertEqual(summaries.lastSyncedWatermark, "0:0.0")
+        XCTAssertFalse(summaries.hasCompletedCursor)
+        let requestsAfterEmptySync = MemoryResponse.state.requests
+        XCTAssertEqual(requestsAfterEmptySync, 1)
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "0:0.0")
+        XCTAssertEqual(MemoryResponse.state.requests, requestsAfterEmptySync, "Unchanged empty watermark must not re-poll")
+
+        MemoryResponse.state.completedFeedItems = [
+            (id: "feed-sum-1", fingerprint: canonicalFP, text: "## 周五发布计划\n\n团队决定下周五交付第一版。", finished: 1_795_000_000.5)
+        ]
+        MemoryResponse.state.summariesWatermark = "1:1795000000.5"
+
+        // 1. Proactive incremental feed sync populates fingerprint index off the lookup path.
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1:1795000000.5")
+        XCTAssertEqual(
+            summaries.cachedSummaries(forFingerprints: [canonicalFP])[canonicalFP],
+            "## 周五发布计划\n\n团队决定下周五交付第一版。"
+        )
+        XCTAssertEqual(summaries.lastSyncedWatermark, "1:1795000000.5")
+        XCTAssertTrue(summaries.hasCompletedCursor)
+        let requestsAfterSync = MemoryResponse.state.requests
+        XCTAssertEqual(requestsAfterSync, requestsAfterEmptySync + 1)
+
+        // 2. Unchanged watermark short-circuits with zero network calls.
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1:1795000000.5")
+        XCTAssertEqual(MemoryResponse.state.requests, requestsAfterSync)
+
+        // 3. Opening detail (`summaries(for:)`) resolves from local fingerprint cache with zero POSTs and stays non-pending.
+        let resolved = try await summaries.summaries(for: [window])
+        XCTAssertEqual(resolved[window.summaryRevision], "## 周五发布计划\n\n团队决定下周五交付第一版。")
+        XCTAssertFalse(summaries.isPending(for: window.summaryRevision))
+        XCTAssertEqual(MemoryResponse.state.requests, requestsAfterSync, "Fingerprint cache hit must not POST /v1/summaries")
+
+        // 4. Cold restart with network completely offline still serves both fingerprint and revision caches from disk.
+        sync.background()
+        MemoryResponse.state.completedFeedStatus = 503
+        let reopened = try PhoneContextSync(
+            directory: root,
+            archive: archive,
+            deviceID: UUID(),
+            connection: connection,
+            key: "fixture",
+            configuration: configuration(),
+            deferHeavyDiskLoad: true
+        )
+        defer { reopened.background() }
+        let restoredSummaries = try XCTUnwrap(reopened.recordingSummaries)
+        try await restoredSummaries.ensureHydrated()
+        XCTAssertEqual(
+            restoredSummaries.cachedSummaries(forFingerprints: [canonicalFP])[canonicalFP],
+            "## 周五发布计划\n\n团队决定下周五交付第一版。"
+        )
+        XCTAssertEqual(
+            restoredSummaries.cachedSummaries(for: [window.summaryRevision])[window.summaryRevision],
+            "## 周五发布计划\n\n团队决定下周五交付第一版。"
+        )
+
+        // 5. Older Mac returning 404 pauses feed until reconnect resets availability.
+        MemoryResponse.state.completedFeedStatus = 404
+        let before404 = MemoryResponse.state.requests
+        await restoredSummaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1795000100.0")
+        XCTAssertEqual(MemoryResponse.state.requests, before404 + 1)
+        await restoredSummaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1795000100.0")
+        XCTAssertEqual(MemoryResponse.state.requests, before404 + 1, "404 must suppress repeated feed probes until reconnect")
+        restoredSummaries.resetCompletedFeedAvailability()
+        MemoryResponse.state.completedFeedStatus = nil
+        await restoredSummaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1795000100.0")
+        XCTAssertEqual(MemoryResponse.state.requests, before404 + 2)
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }
@@ -654,6 +836,10 @@ private final class MemoryResponses: @unchecked Sendable {
     private let lock = NSLock()
     private var workspace = UUID(), count = 0, synced: [String] = []
     private var summaryRevision: String?
+    private var completedLookup: [String: String] = [:]
+    private var completedFeed: [(id: String, fingerprint: String, text: String, finished: Double)] = []
+    private var completedFeedStatusCode: Int?
+    private var summariesWM: String?
     private var payloads: [SourceEnvelope] = []
     private var rejected = false
     private var memoriesRejected = false
@@ -661,6 +847,8 @@ private final class MemoryResponses: @unchecked Sendable {
     private var forgetAllowed = false
     private var forgotten = false
     private var sourceCount = 0
+    private var graphCount = 0
+    private var graphWM: String?
     private var sourceStatus: Int?
     private var legacyNotebook = false
     private var waitingForStatus: XCTestExpectation?
@@ -702,6 +890,11 @@ private final class MemoryResponses: @unchecked Sendable {
         response?()
     }
     var sourceAttempts: Int { lock.withLock { sourceCount } }
+    var graphRequests: Int { lock.withLock { graphCount } }
+    var graphWatermark: String? {
+        get { lock.withLock { graphWM } }
+        set { lock.withLock { graphWM = newValue } }
+    }
     var legacyMemory: Bool {
         get { lock.withLock { legacyNotebook } }
         set { lock.withLock { legacyNotebook = newValue } }
@@ -733,9 +926,27 @@ private final class MemoryResponses: @unchecked Sendable {
     var requests: Int { lock.withLock { count } }
     var syncedSourceIDs: [String] { lock.withLock { synced } }
     var sourcePayloads: [SourceEnvelope] { lock.withLock { payloads } }
+    var completedLookupByFingerprint: [String: String] {
+        get { lock.withLock { completedLookup } }
+        set { lock.withLock { completedLookup = newValue } }
+    }
+    var completedFeedItems: [(id: String, fingerprint: String, text: String, finished: Double)] {
+        get { lock.withLock { completedFeed } }
+        set { lock.withLock { completedFeed = newValue } }
+    }
+    var completedFeedStatus: Int? {
+        get { lock.withLock { completedFeedStatusCode } }
+        set { lock.withLock { completedFeedStatusCode = newValue } }
+    }
+    var summariesWatermark: String? {
+        get { lock.withLock { summariesWM } }
+        set { lock.withLock { summariesWM = newValue } }
+    }
     func reset(_ workspace: UUID) { lock.withLock {
-        self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil
+        self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil; completedLookup = [:]
+        completedFeed = []; completedFeedStatusCode = nil; summariesWM = nil
         rejected = false; memoriesRejected = false; statusRejected = false; forgetAllowed = false; forgotten = false; sourceCount = 0
+        graphCount = 0; graphWM = nil
         waitingForSource = nil; heldResponse = nil; waitingForMemory = nil; heldMemory = nil
         waitingForStatus = nil; heldStatus = nil; sourceStatus = nil
         legacyNotebook = false
@@ -746,6 +957,48 @@ private final class MemoryResponses: @unchecked Sendable {
             if request.url?.path == "/v1/sources", request.httpMethod == "POST" {
                 sourceCount += 1
                 if let sourceStatus { return (sourceStatus, "{}") }
+            }
+            if request.url?.path == "/v1/summaries/completed", request.httpMethod == "GET" {
+                if let code = completedFeedStatusCode { return (code, "{}") }
+                let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let after = queryItems.first(where: { $0.name == "after" })?.value ?? ""
+                let limit = Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "") ?? 100
+                let startIndex: Int
+                if after.isEmpty {
+                    startIndex = 0
+                } else if let idx = Int(after.split(separator: ":").last ?? "") {
+                    startIndex = min(completedFeed.count, max(0, idx))
+                } else {
+                    startIndex = completedFeed.count
+                }
+                let endIndex = min(completedFeed.count, startIndex + max(1, limit))
+                let slice = startIndex < endIndex ? Array(completedFeed[startIndex..<endIndex]) : []
+                let hasMore = endIndex < completedFeed.count
+                let nextCursor: Any
+                if slice.isEmpty {
+                    nextCursor = after.isEmpty ? NSNull() : after
+                } else {
+                    nextCursor = "\(slice.last!.finished):\(endIndex)"
+                }
+                let encodedItems: [[String: Any]] = slice.map { item in
+                    ["id": item.id, "fingerprint": item.fingerprint, "text": item.text, "finished": item.finished]
+                }
+                let payload: [String: Any] = ["items": encodedItems, "cursor": nextCursor, "has_more": hasMore]
+                let encoded = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                return (200, encoded)
+            }
+            if request.url?.path == "/v1/summaries/lookup", request.httpMethod == "POST",
+               let body = request.BodyData,
+               let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let revisions = json["revisions"] as? [String: String] {
+                var matched: [String: [String: String]] = [:]
+                for (_, fp) in revisions {
+                    if let text = completedLookup[fp] {
+                        matched[fp] = ["id": "lookup-\(fp.prefix(8))", "text": text]
+                    }
+                }
+                let encoded = (try? JSONSerialization.data(withJSONObject: matched)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                return (200, encoded)
             }
             if request.url?.path == "/v1/summaries", request.httpMethod == "POST",
                let body = request.BodyData,
@@ -759,7 +1012,47 @@ private final class MemoryResponses: @unchecked Sendable {
             }
             if request.url?.path == "/v1/status" {
                 if statusRejected { return (503, "{}") }
-                return (200, "{\"workspace_id\":\"\(workspace)\",\"source_sync\":true,\"memory_writer\":\"SuperAgent\"}")
+                var body: [String: Any] = [
+                    "workspace_id": workspace.uuidString,
+                    "source_sync": true,
+                    "memory_writer": "SuperAgent",
+                ]
+                if let graphWM { body["memory_graph_watermark"] = graphWM }
+                if let summariesWM { body["summaries_watermark"] = summariesWM }
+                let encoded = (try? JSONSerialization.data(withJSONObject: body)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                return (200, encoded)
+            }
+            if request.url?.path == "/v1/memories/graph" {
+                graphCount += 1
+                let wm = graphWM ?? "v2:2026-12-22:default"
+                let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let since = queryItems.first(where: { $0.name == "since_watermark" })?.value
+                let force = queryItems.first(where: { $0.name == "refresh" })?.value == "1"
+                if !force, let since, since == wm {
+                    return (200, "{\"version\":2,\"unchanged\":true,\"watermark\":\"\(wm)\",\"workspace_id\":\"\(workspace)\"}")
+                }
+                let body = """
+                {
+                  "version": 2,
+                  "unchanged": false,
+                  "generated_at": "2026-12-22",
+                  "watermark": "\(wm)",
+                  "workspace_id": "\(workspace)",
+                  "hubs": {
+                    "threads": { "7d": ["projects/alpha.md"], "30d": ["projects/alpha.md"], "all": ["projects/alpha.md"] },
+                    "people": { "7d": ["people/a.md"], "30d": ["people/a.md"], "all": ["people/a.md"] }
+                  },
+                  "nodes": {
+                    "projects/alpha.md": { "id": "projects/alpha.md", "memory_id": "m1", "kind": "project", "label": "Alpha", "full_title": "Alpha 主线" },
+                    "people/a.md": { "id": "people/a.md", "memory_id": "m2", "kind": "person", "label": "林青", "full_title": "林青" }
+                  },
+                  "edges": [
+                    { "a": "people/a.md", "b": "projects/alpha.md", "rel": "推进", "w_7d": 5.0, "w_30d": 5.0, "w_all": 5.0 }
+                  ],
+                  "stats": { "entity_nodes": 2, "total_edges": 1, "active_edges_7d": 1 }
+                }
+                """
+                return (200, body)
             }
             if request.url?.path == "/v1/sources", rejected { return (503, "{}") }
             if request.url?.path == "/v1/sources", request.httpMethod == "POST",

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -222,6 +223,274 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         catch AgentClientError.responseTooLarge { }
     }
 
+    func testConversationAttachmentDownloadSupportsUpTo50MiBAndValidatesDigest() async throws {
+        let digest = String(repeating: "a", count: 64)
+        let thirtyMiB = Data(repeating: 0x42, count: 30 * 1024 * 1024)
+        // Exclusive transports (EmbeddedTailnet / Relay) continue to serve binary downloads up to 50 MiB.
+        let exclusiveTransport = ByteStub(
+            status: 200,
+            chunks: [thirtyMiB],
+            contentType: "application/octet-stream",
+            requiresExclusiveRouting: true
+        )
+        let fetched = try await client(transport: exclusiveTransport).conversationAttachment(sha256: digest)
+        XCTAssertEqual(fetched.count, thirtyMiB.count)
+        let recorded = await exclusiveTransport.request
+        XCTAssertEqual(recorded?.url?.path, "/momo/v1/conversation/attachments/\(digest)")
+
+        let oversizeTransport = ByteStub(
+            status: 200,
+            chunks: [Data(repeating: 0x42, count: 50 * 1024 * 1024 + 1)],
+            contentType: "application/octet-stream",
+            requiresExclusiveRouting: true
+        )
+        do {
+            _ = try await client(transport: oversizeTransport).conversationAttachment(sha256: digest)
+            XCTFail("Expected 50 MiB download limit")
+        } catch AgentClientError.responseTooLarge { }
+
+        // Non-exclusive transport (e.g. WebRTC DataChannel) must be bypassed in favor of HTTPS so large
+        // downloads cannot overflow the bounded control DataChannel or head-of-line block chat RPCs.
+        let httpPayload = "binary-payload-via-https"
+        APIStub.state.reset(status: 200, body: httpPayload)
+        let rtcStub = ByteStub(status: 500, chunks: [], contentType: "application/octet-stream", requiresExclusiveRouting: false)
+        let viaHTTPS = try await client(transport: rtcStub).conversationAttachment(sha256: digest)
+        XCTAssertEqual(viaHTTPS, Data(httpPayload.utf8))
+        let rtcRecorded = await rtcStub.request
+        XCTAssertNil(rtcRecorded)
+        XCTAssertEqual(APIStub.state.requests().last?.url?.path, "/momo/v1/conversation/attachments/\(digest)")
+
+        do {
+            _ = try await client(transport: exclusiveTransport).conversationAttachment(sha256: "../etc/passwd")
+            XCTFail("Expected invalid digest rejection")
+        } catch AgentClientError.invalidInput { }
+    }
+
+    func testConversationAttachmentBinaryUploadEndpoint() async throws {
+        let payload = Data(repeating: 0x5A, count: 6 * 1024 * 1024)
+        let digest = String(repeating: "b", count: 64)
+        let responseBody = Data(#"{"asset_sha256":"\#(digest)","byte_count":\#(payload.count),"media_type":"image/png"}"#.utf8)
+        let exclusiveTransport = ByteStub(
+            status: 200,
+            chunks: [responseBody],
+            contentType: "application/json",
+            requiresExclusiveRouting: true
+        )
+        let opID = UUID()
+        let receipt = try await client(transport: exclusiveTransport).uploadConversationAttachment(
+            payload,
+            mediaType: "image/png",
+            filename: "retina screenshot.png",
+            operationID: opID
+        )
+        XCTAssertEqual(receipt.assetSHA256, digest)
+        XCTAssertEqual(receipt.byteCount, payload.count)
+        XCTAssertEqual(receipt.mediaType, "image/png")
+        let recorded = await exclusiveTransport.request
+        XCTAssertEqual(recorded?.httpMethod, "POST")
+        XCTAssertEqual(recorded?.url?.path, "/momo/v1/conversation/attachments")
+        XCTAssertEqual(recorded?.value(forHTTPHeaderField: "Content-Type"), "image/png")
+        XCTAssertEqual(recorded?.value(forHTTPHeaderField: "Idempotency-Key"), opID.uuidString.lowercased())
+        XCTAssertEqual(recorded?.httpBody?.count, payload.count)
+
+        // Non-exclusive transport (e.g. 32 KiB WebRTC DataChannel) must be bypassed in favor of HTTPS.
+        APIStub.state.reset(status: 200, body: String(decoding: responseBody, as: UTF8.self))
+        let rtcStub = ByteStub(status: 500, chunks: [], requiresExclusiveRouting: false)
+        let viaHTTPS = try await client(transport: rtcStub).uploadConversationAttachment(
+            payload,
+            mediaType: "image/png",
+            filename: "fallback.png",
+            operationID: opID
+        )
+        XCTAssertEqual(viaHTTPS.assetSHA256, digest)
+        let rtcRecorded = await rtcStub.request
+        XCTAssertNil(rtcRecorded)
+        XCTAssertEqual(APIStub.state.requests().last?.url?.path, "/momo/v1/conversation/attachments")
+
+        do {
+            _ = try await client(transport: exclusiveTransport).uploadConversationAttachment(
+                Data(repeating: 0x01, count: 50 * 1024 * 1024 + 1),
+                mediaType: "image/png",
+                filename: "too-big.png",
+                operationID: UUID()
+            )
+            XCTFail("Expected 50 MiB upload limit")
+        } catch AgentClientError.invalidInput { }
+    }
+
+    func testConversationAttachmentResumableUploadSurvivesInterruptsAndConflictSeek() async throws {
+        actor ResumableServerStub: AgentTransport {
+            let requiresExclusiveRouting = true
+            var received = Data()
+            var requests: [(offset: Int, bodyCount: Int)] = []
+            var dropOnChunkIndex: Int? = 1 // Simulate mid-chunk disconnect after persisting 64 KiB
+            var forceConflictOnce = true
+
+            func open(_ request: URLRequest) async throws -> AgentByteStream? {
+                let offset = Int(request.value(forHTTPHeaderField: "X-MoMo-Upload-Offset") ?? "") ?? -1
+                let total = Int(request.value(forHTTPHeaderField: "X-MoMo-Upload-Total") ?? "") ?? 0
+                let expectedSHA = request.value(forHTTPHeaderField: "X-MoMo-Upload-SHA256") ?? ""
+                let body = request.httpBody ?? Data()
+                requests.append((offset: offset, bodyCount: body.count))
+
+                // 0-byte resume probe
+                if body.isEmpty {
+                    let payload = Data(#"{"received_bytes":\#(received.count),"total_bytes":\#(total),"complete":false}"#.utf8)
+                    return AgentByteStream(status: 202, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                if let dropIdx = dropOnChunkIndex, requests.count - 1 == dropIdx {
+                    // Persist partial prefix (64 KiB) before simulating 25s background disconnect!
+                    let partialPrefix = min(64 * 1024, body.count)
+                    received.append(body.prefix(partialPrefix))
+                    dropOnChunkIndex = nil
+                    throw URLError(.networkConnectionLost)
+                }
+                if forceConflictOnce && offset == received.count && received.count > 200 * 1024 {
+                    // Simulate another retry having already advanced the offset by 16 KiB -> 409 auto-seek
+                    forceConflictOnce = false
+                    let extra = min(16 * 1024, body.count)
+                    received.append(body.prefix(extra))
+                    let payload = Data(#"{"error":{"code":"upload_offset_mismatch","message":"mismatch"},"received_bytes":\#(received.count)}"#.utf8)
+                    return AgentByteStream(status: 409, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                if offset != received.count {
+                    let payload = Data(#"{"error":{"code":"upload_offset_mismatch","message":"mismatch"},"received_bytes":\#(received.count)}"#.utf8)
+                    return AgentByteStream(status: 409, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                received.append(body)
+                if received.count < total {
+                    let payload = Data(#"{"received_bytes":\#(received.count),"total_bytes":\#(total),"complete":false}"#.utf8)
+                    return AgentByteStream(status: 202, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                        c.yield(payload); c.finish()
+                    })
+                }
+                let actualSHA = SHA256.hash(data: received).map { String(format: "%02x", $0) }.joined()
+                XCTAssertEqual(actualSHA, expectedSHA)
+                let receipt = Data(#"{"asset_sha256":"\#(actualSHA)","byte_count":\#(received.count),"media_type":"image/png"}"#.utf8)
+                return AgentByteStream(status: 200, contentType: "application/json", chunks: AsyncThrowingStream { c in
+                    c.yield(receipt); c.finish()
+                })
+            }
+        }
+
+        let payload = Data((0..<(520 * 1024)).map { UInt8(($0 * 31) & 0xFF) })
+        let expectedSHA = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let stub = ResumableServerStub()
+        let c = try client(transport: stub)
+        let opID = UUID()
+
+        // Wake 1: uploads chunk 0 (192 KiB), then disconnects mid-chunk 1 (server saved 64 KiB prefix).
+        do {
+            _ = try await c.uploadConversationAttachment(
+                payload,
+                mediaType: "image/png",
+                filename: "retina.png",
+                operationID: opID,
+                resumable: true,
+                chunkSize: 192 * 1024
+            )
+            XCTFail("Expected simulated disconnect on wake 1")
+        } catch let err as URLError {
+            XCTAssertEqual(err.code, .networkConnectionLost)
+        }
+
+        // Wake 2: automatically probes exact persisted offset (256 KiB), handles 409 seek, and finishes!
+        let receipt = try await c.uploadConversationAttachment(
+            payload,
+            mediaType: "image/png",
+            filename: "retina.png",
+            operationID: opID,
+            resumable: true,
+            chunkSize: 192 * 1024
+        )
+        XCTAssertEqual(receipt.assetSHA256, expectedSHA)
+        XCTAssertEqual(receipt.byteCount, payload.count)
+        let serverBytes = await stub.received
+        XCTAssertEqual(serverBytes, payload)
+        let reqs = await stub.requests
+        // Verify wake 2 started with a 0-byte probe (NOT restarting from byte 0!) and never re-sent chunk 0.
+        XCTAssertEqual(reqs[0].offset, 0)
+        XCTAssertEqual(reqs[0].bodyCount, 192 * 1024)
+        XCTAssertEqual(reqs[2].bodyCount, 0, "Wake 2 after mid-chunk disconnect must send a 0-byte probe first")
+        XCTAssertEqual(reqs[3].offset, 256 * 1024, "Wake 2 must resume at server's exact saved prefix (192 KiB + 64 KiB)")
+    }
+
+    func testAgentAttachmentValidationAndRemotePayloadResolution() throws {
+        let sixMiB = Data(repeating: 1, count: 6 * 1024 * 1024)
+        let fortyMiB = Data(repeating: 2, count: 40 * 1024 * 1024)
+        let fiftyMiB = Data(repeating: 3, count: 50 * 1024 * 1024)
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "retina.png", kind: .image, mediaType: "image/png", byteCount: sixMiB.count, data: sixMiB)
+        ]))
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "photo.heic", kind: .image, mediaType: "image/heic", byteCount: fiftyMiB.count, data: fiftyMiB)
+        ]))
+        XCTAssertNoThrow(try AgentAttachment.validate([
+            AgentAttachment(name: "a.webp", kind: .image, mediaType: "image/webp", byteCount: fortyMiB.count, data: fortyMiB),
+            AgentAttachment(name: "b.png", kind: .image, mediaType: "image/png", byteCount: fortyMiB.count, data: fortyMiB),
+        ]))
+        // > 50 MiB single attachment rejected
+        XCTAssertThrowsError(try AgentAttachment.validate([
+            AgentAttachment(name: "oversize.png", kind: .image, mediaType: "image/png",
+                            byteCount: 50 * 1024 * 1024 + 1, data: Data(repeating: 4, count: 50 * 1024 * 1024 + 1))
+        ]))
+        // > 100 MiB total across message rejected (3 x 40 MiB = 120 MiB)
+        let digest = String(repeating: "f", count: 64)
+        XCTAssertThrowsError(try AgentAttachment.validate([
+            AgentAttachment(name: "a.png", kind: .image, mediaType: "image/png", byteCount: 40 * 1024 * 1024, assetSHA256: digest),
+            AgentAttachment(name: "b.png", kind: .image, mediaType: "image/png", byteCount: 40 * 1024 * 1024, assetSHA256: digest),
+            AgentAttachment(name: "c.png", kind: .image, mediaType: "image/png", byteCount: 40 * 1024 * 1024, assetSHA256: digest),
+        ]))
+
+        // Up to 9 attachments per message are allowed; 10 must be rejected.
+        let smallPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let nineImages = (1...9).map { idx in
+            AgentAttachment(name: "photo-\(idx).png", kind: .image, mediaType: "image/png", byteCount: smallPNG.count, data: smallPNG)
+        }
+        XCTAssertNoThrow(try AgentAttachment.validate(nineImages))
+        let tenImages = nineImages + [
+            AgentAttachment(name: "photo-10.png", kind: .image, mediaType: "image/png", byteCount: smallPNG.count, data: smallPNG)
+        ]
+        XCTAssertThrowsError(try AgentAttachment.validate(tenImages))
+
+        let json = """
+        {"id":"11111111-1111-1111-1111-111111111111","name":"dream.png","kind":"image","media_type":"image/png","byte_count":5242880,"asset_sha256":"\(digest)"}
+        """
+        let decoded = try JSONDecoder().decode(AgentAttachment.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.assetSHA256, digest)
+        XCTAssertTrue(decoded.needsRemotePayload)
+        let resolvedImage = decoded.withResolvedPayload(Data([0x89, 0x50, 0x4E, 0x47]))
+        XCTAssertFalse(resolvedImage.needsRemotePayload)
+        XCTAssertEqual(resolvedImage.data, Data([0x89, 0x50, 0x4E, 0x47]))
+
+        let htmlMeta = AgentAttachment(name: "report.html", kind: .document, mediaType: "text/html",
+                                       byteCount: 24, assetSHA256: digest)
+        XCTAssertTrue(htmlMeta.needsRemotePayload)
+        let resolvedHTML = htmlMeta.withResolvedPayload(Data("<html><body>ok</body></html>".utf8))
+        XCTAssertFalse(resolvedHTML.needsRemotePayload)
+        XCTAssertEqual(resolvedHTML.text, "<html><body>ok</body></html>")
+        XCTAssertNil(resolvedHTML.data)
+
+        let storyJSON = """
+        {"id":"22222222-2222-2222-2222-222222222222","name":"MoMo-周记-2026-12-14.html","kind":"document","media_type":"text/html","byte_count":28,"asset_sha256":"\(digest)","presentation":"story"}
+        """
+        let decodedStory = try JSONDecoder().decode(AgentAttachment.self, from: Data(storyJSON.utf8))
+        XCTAssertEqual(decodedStory.presentation, "story")
+        XCTAssertTrue(decodedStory.needsRemotePayload)
+        XCTAssertTrue(decodedStory.isImmersiveStory)
+        let resolvedStory = decodedStory.withResolvedPayload(Data("<html><body>hi</body></html>".utf8))
+        XCTAssertFalse(resolvedStory.needsRemotePayload)
+        XCTAssertEqual(resolvedStory.presentation, "story")
+        XCTAssertTrue(resolvedStory.isImmersiveStory)
+        XCTAssertEqual(resolvedStory.text, "<html><body>hi</body></html>")
+    }
+
     func testPrivateTransportNeverFallsBackForTasksSyncOrSSE() async throws {
         APIStub.state.reset(status: 200, body: "{}")
         let configuration = URLSessionConfiguration.ephemeral
@@ -270,6 +539,38 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         } catch PairingError.unavailable { }
         XCTAssertEqual(server.acceptedCount, 2)
     }
+
+    func testDirectHTTPSConversationEventsKeepAliveDuringLargeSlowFrame() async throws {
+        // Stream a single 20 KiB SSE line in 4 KiB chunks paced every 0.35s (~1.75s total)
+        // against a 1.1s idleTimeout: without per-4KiB activity.touch(), direct HTTP SSE times out
+        // before the trailing newline arrives.
+        let payloadText = String(repeating: "a", count: 20_480)
+        let frame = Data("data: {\"conversation_id\":\"conv-1\",\"cursor\":1,\"kind\":\"message.created\",\"message\":{\"id\":\"m1\",\"seq\":1,\"role\":\"assistant\",\"content\":\"\(payloadText)\",\"created_at\":1}}\n\n".utf8)
+        let server = try LoopbackSlowSSEServer(frame: frame, chunkSize: 4096, chunkDelaySeconds: 0.35)
+        defer { server.stop() }
+        let endpoint = URL(string: "http://127.0.0.1:\(server.port)")!
+        let client = try AgentClient(baseURL: endpoint, credential: "secret", assistantID: UUID(), configuration: .ephemeral)
+        var received: [ConversationEvent] = []
+        for try await event in try client.conversationEvents(after: 0, idleTimeout: 1.1) {
+            received.append(event)
+            break
+        }
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received[0].message?.content.count, 20_480)
+
+        // Negative control: a genuinely stalled server (no bytes for > idleTimeout) still times out.
+        let stalledServer = try LoopbackSlowSSEServer(frame: frame, chunkSize: 128, chunkDelaySeconds: 2.5)
+        defer { stalledServer.stop() }
+        let stalledClient = try AgentClient(baseURL: URL(string: "http://127.0.0.1:\(stalledServer.port)")!, credential: "secret", assistantID: UUID(), configuration: .ephemeral)
+        do {
+            for try await _ in try stalledClient.conversationEvents(after: 0, idleTimeout: 1.0) {
+                XCTFail("Stalled SSE stream should time out before completing the frame")
+            }
+            XCTFail("Expected URLError.timedOut")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+    }
 }
 
 private struct UnavailablePrivateRoute: AgentTransport {
@@ -287,10 +588,21 @@ private actor ByteStub: AgentTransport {
     let chunks: [Data]
     let contentType: String
     let fails: Bool
+    let requiresExclusiveRouting: Bool
     var request: URLRequest?
     var http = false
-    init(status: Int, chunks: [Data], contentType: String = "application/json", fails: Bool = false) {
-        self.status = status; self.chunks = chunks; self.contentType = contentType; self.fails = fails
+    init(
+        status: Int,
+        chunks: [Data],
+        contentType: String = "application/json",
+        fails: Bool = false,
+        requiresExclusiveRouting: Bool = false
+    ) {
+        self.status = status
+        self.chunks = chunks
+        self.contentType = contentType
+        self.fails = fails
+        self.requiresExclusiveRouting = requiresExclusiveRouting
     }
     func useHTTP() { http = true }
     func open(_ request: URLRequest) async throws -> AgentByteStream? {
@@ -332,6 +644,28 @@ private final class StubState: @unchecked Sendable {
     func requests() -> [URLRequest] { lock.withLock { received } }
 }
 
+private func bindLoopbackListener(backlog: Int32 = 8) throws -> (fd: Int32, port: UInt16) {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw POSIXError(.EIO) }
+    var yes: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bound = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    guard bound == 0, Darwin.listen(fd, backlog) == 0 else { Darwin.close(fd); throw POSIXError(.EIO) }
+    var assigned = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &assigned) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &len) }
+    }
+    return (fd, UInt16(bigEndian: assigned.sin_port))
+}
+
 private final class LoopbackRedirectServer: @unchecked Sendable {
     let port: UInt16
     private let listenFD: Int32
@@ -342,26 +676,9 @@ private final class LoopbackRedirectServer: @unchecked Sendable {
     var acceptedCount: Int { lock.withLock { accepted } }
 
     init() throws {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw POSIXError(.EIO) }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        let bound = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-        }
-        guard bound == 0, Darwin.listen(fd, 8) == 0 else { Darwin.close(fd); throw POSIXError(.EIO) }
-        var assigned = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &assigned) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(fd, $0, &len) }
-        }
-        self.listenFD = fd
-        self.port = UInt16(bigEndian: assigned.sin_port)
+        let bound = try bindLoopbackListener(backlog: 8)
+        self.listenFD = bound.fd
+        self.port = bound.port
         let thread = Thread { [weak self] in self?.serve() }
         self.worker = thread
         thread.start()
@@ -381,6 +698,58 @@ private final class LoopbackRedirectServer: @unchecked Sendable {
     }
 
     func stop() {
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
+}
+
+private final class LoopbackSlowSSEServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let frame: Data
+    private let chunkSize: Int
+    private let chunkDelaySeconds: Double
+    private let stopSignal = DispatchSemaphore(value: 0)
+    private var worker: Thread?
+
+    init(frame: Data, chunkSize: Int, chunkDelaySeconds: Double) throws {
+        self.frame = frame
+        self.chunkSize = chunkSize
+        self.chunkDelaySeconds = chunkDelaySeconds
+        let bound = try bindLoopbackListener(backlog: 4)
+        self.listenFD = bound.fd
+        self.port = bound.port
+        let thread = Thread { [weak self] in self?.serve() }
+        self.worker = thread
+        thread.start()
+    }
+
+    private func serve() {
+        let client = Darwin.accept(listenFD, nil, nil)
+        guard client >= 0 else { return }
+        defer { Darwin.close(client) }
+        var noSigPipe: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var buf = [UInt8](repeating: 0, count: 2048)
+        _ = Darwin.recv(client, &buf, buf.count, 0)
+        let header = Array("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".utf8)
+        _ = header.withUnsafeBytes { Darwin.send(client, $0.baseAddress, $0.count, 0) }
+        var offset = 0
+        let total = frame.count
+        while offset < total {
+            let end = min(total, offset + chunkSize)
+            let slice = frame[offset..<end]
+            let sent = slice.withUnsafeBytes { Darwin.send(client, $0.baseAddress, $0.count, 0) }
+            if sent <= 0 { break }
+            offset = end
+            if offset < total, stopSignal.wait(timeout: .now() + chunkDelaySeconds) == .success {
+                break
+            }
+        }
+    }
+
+    func stop() {
+        stopSignal.signal()
         Darwin.shutdown(listenFD, SHUT_RDWR)
         Darwin.close(listenFD)
     }

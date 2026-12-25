@@ -66,10 +66,30 @@ struct TimelineDetailView: View {
                     TranscriptDetailDateHeader(date: TimelineDate.day(id.day),
                         time: window.map { TimelineDate.range($0.id, end: $0.end) },
                         duration: window.flatMap { $0.speechDuration > 0 ? String(localized: "说话约 \(TimelineDate.duration($0.speechDuration))") : nil })
-                    if let window, let summary = library.timeline.summary(for: window) {
+                    if let window, let summary = library.timeline.displaySummary(for: window) {
                         TimelineSummaryView(text: summary).padding(.top, 10)
+                        if library.timeline.summary(for: window) == nil,
+                           library.timeline.isSummaryPending?(window.summaryRevision) == true {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("内容更新中，总结将自动刷新…")
+                                    .phoneText(.caption)
+                                    .foregroundStyle(MoMoPalette.muted)
+                            }
+                        }
                     } else if let window, let waiting = library.timeline.summaryWaitingMessage?(window.summaryRevision) {
                         Text(waiting).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
+                    } else if let window, window.canSummarize, library.timeline.isSummaryPending?(window.summaryRevision) == true {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在生成总结…")
+                                .phoneText(.metadata)
+                                .foregroundStyle(MoMoPalette.muted)
+                        }
+                        .accessibilityIdentifier("timeline.detail.summaryPending")
+                    }
+                    if let window, !window.resolvedChapters.isEmpty {
+                        chapterStrip(window)
                     }
                     if let window, !window.marks.isEmpty {
                         markPicker(window)
@@ -111,17 +131,8 @@ struct TimelineDetailView: View {
                             Text(explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                         }
                         if window.unavailableAudio {
-                            Text("部分原音尚不可用或已清理，播放器中的断点不可定位，文字仍可阅读。")
+                            Text("部分原音暂不可用")
                                 .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                        }
-                        if window.sources.count > 1 {
-                            Text("按说话片段连接回听，跳过长静默和未录音的间隔。")
-                                .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-                        }
-                        if window.hasUnknownTail {
-                            Text(window.state == .complete ? String(localized: "已处理完当前收到的音频。结束回执尚未同步，不影响现有文字和回听。") : String(localized: "已收到的原音会先处理，不等待结束回执。"))
-                                .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
-                                .accessibilityIdentifier("timeline.detail.unknownTail")
                         }
                         if let failure { Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure) }
                     } header: {
@@ -235,6 +246,48 @@ struct TimelineDetailView: View {
             #endif
     }
 
+    private func chapterStrip(_ window: TimelineWindow) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(window.resolvedChapters) { chapter in
+                    Button {
+                        jumpToChapter(chapter, in: window)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(TimelineDate.time(chapter.at, offset: window.id.timezoneOffset))
+                                .monospacedDigit()
+                                .foregroundStyle(MoMoPalette.muted)
+                            Text(chapter.title)
+                                .foregroundStyle(MoMoPalette.ink)
+                                .lineLimit(1)
+                        }
+                        .font(.system(size: 12.5, weight: .medium))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(MoMoPalette.surface, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("timeline.chapter.\(Int64(chapter.at.timeIntervalSince1970))")
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func jumpToChapter(_ chapter: TimelineChapter, in window: TimelineWindow) {
+        let readable = window.paragraphs.filter(\.hasReadableText)
+        let target = readable.first(where: { $0.recordedAt >= chapter.at.addingTimeInterval(-1) }) ?? readable.last
+        guard let target else { return }
+        let turnID = readingTurnID(for: target.id) ?? target.id
+        pendingReadingRestore = nil
+        issuedReadingRestore = nil
+        readyReadingRestore = nil
+        readingPosition.scrollTo(
+            id: TimelineDetailEntry.ID.paragraph(turnID),
+            anchor: viewport.restorationAnchor ?? .top
+        )
+    }
+
     private func pendingWindowPlaceholder(_ issue: TimelineIssuePresentation) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -262,7 +315,7 @@ struct TimelineDetailView: View {
             Text("\(TimelineDate.time(issue.start, offset: window.id.timezoneOffset, seconds: false))–\(TimelineDate.time(issue.end, offset: window.id.timezoneOffset, seconds: false)) · \(issue.title)")
                 .phoneText(.metadata).monospacedDigit()
                 .foregroundStyle(issue.isPendingWaiting ? MoMoPalette.muted : MoMoPalette.ink)
-            if !issue.isPendingWaiting || issue.issue.kind == .transcriptUnavailable {
+            if !issue.isPendingWaiting {
                 Text(issue.explanation).phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
             }
             if issue.issue.kind == .transcriptionFailed, let uploader {
@@ -433,7 +486,7 @@ struct TimelineDetailView: View {
                 Task {
                     do { try await playback.play(.window(window.id, window.sources), from: position) }
                     catch is CancellationError { }
-                    catch { failure = String(localized: "标记处的原音暂时无法回听，请检查是否已同步或已清理。") }
+                    catch { failure = String(localized: "此处原音暂时无法回听") }
                 }
             } label: {
                 Label("从 \(TimelineDate.time(mark.recordedAt, offset: window.id.timezoneOffset, seconds: true)) 标记处回听", systemImage: "play.fill")
@@ -443,10 +496,10 @@ struct TimelineDetailView: View {
             .disabled(!mark.audioAvailable || mark.playbackPosition(in: window.sources) == nil)
             .accessibilityIdentifier("timeline.mark.play.\(mark.id)")
             if mark.playbackPosition(in: window.sources) == nil {
-                Text("标记位于当前录音末尾，可查看附近文字。")
+                Text("标记位于录音末尾")
                     .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
             } else if !mark.audioAvailable {
-                Text("标记已保留，此处原音尚未同步或已不可用。")
+                Text("此处原音暂不可用")
                     .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
             }
         }
@@ -543,8 +596,13 @@ struct TimelineDetailView: View {
     }
 
     private func updateEntries(_ window: TimelineWindow) {
-        entries = TimelineDetailEntry.ordered(window: window,
-            issues: TimelineIssuePresentation.rows(for: window))
+        let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
+        let issues = TimelineIssuePresentation.rows(for: window).filter { issue in
+            // L0 silent self-healing: never inject internal historical backfill gaps between
+            // already-transcribed paragraphs; keep real failures and unavailability notices.
+            !(hasReadable && issue.isPendingWaiting)
+        }
+        entries = TimelineDetailEntry.ordered(window: window, issues: issues)
     }
 
     private func rememberVisibleParagraph() {

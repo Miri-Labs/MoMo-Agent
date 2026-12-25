@@ -19,10 +19,44 @@ android {
         versionName = "0.8.38"
     }
 
+    androidResources {
+        localeFilters += listOf("en", "zh-rCN", "ja", "ko")
+    }
+
+    val keystorePath = System.getenv("MOMO_ANDROID_KEYSTORE_PATH")
+        ?: (findProperty("momo.keystorePath") as? String)
+    val keystorePassword = System.getenv("MOMO_ANDROID_KEYSTORE_PASSWORD")
+        ?: (findProperty("momo.keystorePassword") as? String)
+    val keyAliasName = System.getenv("MOMO_ANDROID_KEY_ALIAS")
+        ?: (findProperty("momo.keyAlias") as? String)
+    val keyAliasPassword = System.getenv("MOMO_ANDROID_KEY_PASSWORD")
+        ?: (findProperty("momo.keyPassword") as? String)
+    val hasReleaseSigning = !keystorePath.isNullOrBlank() &&
+        !keystorePassword.isNullOrBlank() &&
+        !keyAliasName.isNullOrBlank() &&
+        !keyAliasPassword.isNullOrBlank()
+    val allowDebugSignedRelease = (findProperty("momo.allowDebugSignedRelease") as? String)?.toBoolean() == true
+
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = keyAliasName
+                keyPassword = keyAliasPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (allowDebugSignedRelease) {
+                signingConfig = signingConfigs.getByName("debug")
+            }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -38,7 +72,12 @@ android {
     }
 
     packaging {
-        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        resources.excludes += setOf(
+            "/META-INF/{AL2.0,LGPL2.1}",
+            "/META-INF/*.version",
+            "DebugProbesKt.bin",
+            "kotlin-tooling-metadata.json",
+        )
     }
 }
 
@@ -75,7 +114,9 @@ dependencies {
 
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")
-    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2") {
+        exclude(group = "androidx.camera", module = "camera-video")
+    }
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")

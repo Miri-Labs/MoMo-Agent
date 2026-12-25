@@ -605,8 +605,8 @@ private struct DesktopSidebarRail: View {
     }
 
     private var brandHelpText: String {
-        if busy { return "MoMo 正在处理任务…" }
-        return online ? "MoMo 本地在线就绪" : "MoMo 服务未运行"
+        if busy { return String(localized: "MoMo 正在处理任务…") }
+        return online ? String(localized: "MoMo 本地在线就绪") : String(localized: "MoMo 服务未运行")
     }
 
     private var memoryHelpText: String {
@@ -1229,16 +1229,16 @@ private struct DesktopSidebarQuotaButton: View {
     }
 
     private var captionText: String {
-        if isInitialLoading { return "额度" }
-        if errorMessage != nil && snapshot == nil { return "额度" }
+        if isInitialLoading { return String(localized: "额度") }
+        if errorMessage != nil && snapshot == nil { return String(localized: "额度") }
         if let bucket = primaryBucket {
             let value = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
             return "\(value)%"
         }
         if let snapshot, !snapshot.balanceText.isEmpty {
-            return snapshot.compactBalanceLabel ?? (snapshot.exhausted ? "耗尽" : "余额")
+            return snapshot.compactBalanceLabel ?? (snapshot.exhausted ? String(localized: "耗尽") : String(localized: "余额"))
         }
-        return "额度"
+        return String(localized: "额度")
     }
 
     private var hasNumericCaption: Bool {
@@ -1270,7 +1270,7 @@ private struct DesktopSidebarQuotaButton: View {
         if let snapshot {
             let provider = snapshot.displayProviderLabel.isEmpty ? String(localized: "模型额度") : snapshot.displayProviderLabel
             if !snapshot.buckets.isEmpty {
-                let prefix = displayMode.showingRemaining ? "剩余" : "已用"
+                let prefix = displayMode.showingRemaining ? String(localized: "剩余") : String(localized: "已用")
                 let parts = snapshot.buckets.prefix(3).map { bucket in
                     let label = bucket.name.isEmpty ? bucket.window : bucket.name
                     let pct = bucket.displayedPercent(showingRemaining: displayMode.showingRemaining)
@@ -1284,7 +1284,7 @@ private struct DesktopSidebarQuotaButton: View {
             if !snapshot.summary.isEmpty {
                 return "\(provider) · \(snapshot.summary)"
             }
-            return "\(provider) 额度详情"
+            return String(localized: "\(provider) 额度详情")
         }
         if let errorMessage, !errorMessage.isEmpty {
             return errorMessage
@@ -1802,6 +1802,7 @@ struct DesktopChat: View {
     @Binding var inspectorWidth: CGFloat
     @State private var composerScroll = ComposerScroll()
     @State private var previewAttachment: AgentAttachment?
+    @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
     @Environment(\.accessibilityReduceMotion) private var reduced
 
@@ -1855,7 +1856,10 @@ struct DesktopChat: View {
                             isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
-                            onPreviewAttachment: { previewAttachment = $0 },
+                            onPreviewAttachment: { item, action in
+                                previewAttachmentAction = action
+                                previewAttachment = item
+                            },
                             onNavigateSources: {
                                 model.failure = nil
                                 model.selection = "sources"
@@ -1897,7 +1901,10 @@ struct DesktopChat: View {
                         store: store,
                         focusRequestToken: composerFocusToken,
                         onSent: { composerScroll.requestLatest() },
-                        onPreviewAttachment: { previewAttachment = $0 },
+                        onPreviewAttachment: {
+                            previewAttachmentAction = .preview
+                            previewAttachment = $0
+                        },
                         onError: { model.failure = $0 }
                     )
                     .frame(maxWidth: 724)
@@ -2009,7 +2016,13 @@ struct DesktopChat: View {
                 await model.loadContextIfStale(maxAge: 15)
             }
         }
-        .clientAttachmentPreviewPresenter($previewAttachment)
+        .onChange(of: previewAttachment != nil) { _, presenting in
+            if !presenting { previewAttachmentAction = .preview }
+        }
+        .clientAttachmentPreviewPresenter($previewAttachment, initialAction: previewAttachmentAction) { item in
+            guard let store = model.taskStore else { return item }
+            return try await store.resolveAttachment(item)
+        }
         .animation(reduced ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.taskStore?.isEmpty)
     }
 }
@@ -2034,14 +2047,14 @@ private struct DesktopMascotStatusAnchor: View {
     }
 
     private var statusTitle: String {
-        if !online { return "MoMo 尚未运行" }
-        return busy ? "MoMo 正在思考…" : "MoMo 正在运行"
+        if !online { return String(localized: "MoMo 尚未运行") }
+        return busy ? String(localized: "MoMo 正在思考…") : String(localized: "MoMo 正在运行")
     }
 
     private var moodText: String {
-        if !online { return "本地引擎休眠中，可前往设置检查连接" }
-        if busy { return "正在认真处理你的任务，稍等片刻 ✦" }
-        return "耳朵竖着，等你随时喊我 ✦"
+        if !online { return String(localized: "本地引擎休眠中，可前往设置检查连接") }
+        if busy { return String(localized: "正在认真处理你的任务，稍等片刻 ✦") }
+        return String(localized: "耳朵竖着，等你随时喊我 ✦")
     }
 
     private func scheduleCloseIfNeeded() {
@@ -2160,7 +2173,7 @@ private struct DesktopChatTranscriptStage: View {
     let isChatVisible: Bool
     let isChatSelected: Bool
     let onReadingPosition: (ChatReadingPosition) -> Void
-    let onPreviewAttachment: (AgentAttachment) -> Void
+    let onPreviewAttachment: (AgentAttachment, ChatAttachmentAction) -> Void
     let onNavigateSources: () -> Void
     let onError: (String) -> Void
 
@@ -2178,7 +2191,12 @@ private struct DesktopChatTranscriptStage: View {
             onReadingPosition: onReadingPosition,
             onAttachment: { id in
                 if let att = store.attachment(id: id) {
-                    onPreviewAttachment(att)
+                    onPreviewAttachment(att, .preview)
+                }
+            },
+            onAttachmentAction: { id, action in
+                if let att = store.attachment(id: id) {
+                    onPreviewAttachment(att, action)
                 }
             },
             onRetryMessage: { id in
@@ -2207,6 +2225,9 @@ private struct DesktopChatTranscriptStage: View {
                     composerScroll.requestLatest()
                 }
                 Task { _ = await store.respondToChoice(decision) }
+            },
+            onReplyToMessage: { reference, focusComposer in
+                store.beginReply(to: reference, focusComposer: focusComposer)
             },
             onLoadOlder: {
                 Task { await store.loadOlderPage() }
@@ -2341,6 +2362,7 @@ private struct DesktopComposerHost: View {
     let onSent: () -> Void
     let onPreviewAttachment: (AgentAttachment) -> Void
     let onError: (String) -> Void
+    @State private var safetyBlockAlert: String?
 
     var body: some View {
         ClientComposer(
@@ -2357,9 +2379,25 @@ private struct DesktopComposerHost: View {
                 try store.enqueue()
                 onSent()
                 Task { await store.refresh(userInitiated: true) }
+            } catch let error as RemoteTaskStore.StoreError {
+                if case .contentPolicyBlocked(let message) = error {
+                    safetyBlockAlert = message
+                }
+                onError(error.localizedDescription)
             } catch {
                 onError(error.localizedDescription)
             }
+        }
+        .alert(
+            "内容安全提示",
+            isPresented: Binding(
+                get: { safetyBlockAlert != nil },
+                set: { if !$0 { safetyBlockAlert = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { safetyBlockAlert = nil }
+        } message: {
+            Text(safetyBlockAlert ?? "")
         }
     }
 }
@@ -2474,6 +2512,14 @@ struct DesktopSettings: View {
         case devicesAndSystem = "设备与系统"
         var id: Self { self }
 
+        var title: LocalizedStringKey {
+            switch self {
+            case .personal: "个人"
+            case .voiceAndSources: "语音与来源"
+            case .devicesAndSystem: "设备与系统"
+            }
+        }
+
         var pages: [Page] {
             switch self {
             case .personal: [.general, .proactive, .model]
@@ -2493,6 +2539,17 @@ struct DesktopSettings: View {
         case advanced = "高级与诊断"
 
         var id: Self { self }
+        var title: LocalizedStringKey {
+            switch self {
+            case .general: "通用"
+            case .proactive: "主动守护"
+            case .model: "模型"
+            case .speech: "声纹与转录"
+            case .connectors: "连接器"
+            case .devices: "设备与权限"
+            case .advanced: "高级与诊断"
+            }
+        }
         var icon: String {
             switch self {
             case .general: "gearshape"
@@ -2518,7 +2575,7 @@ struct DesktopSettings: View {
         }
 
         var title: LocalizedStringKey {
-            self == .connectionMethod ? "连接方式" : LocalizedStringKey(page.rawValue)
+            self == .connectionMethod ? "连接方式" : page.title
         }
     }
 
@@ -2547,9 +2604,9 @@ struct DesktopSettings: View {
                 ForEach(PageGroup.allCases) { group in
                     let groupPages = group.pages.filter { matched.contains($0) }
                     if !groupPages.isEmpty {
-                        Section(LocalizedStringKey(group.rawValue)) {
+                        Section(group.title) {
                             ForEach(groupPages) { destination in
-                                Label(LocalizedStringKey(destination.rawValue), systemImage: destination.icon)
+                                Label(destination.title, systemImage: destination.icon)
                                     .symbolVariant(.none)
                                     .symbolRenderingMode(.monochrome)
                                     .tag(destination)
@@ -2784,6 +2841,7 @@ struct DesktopSettings: View {
         DesktopUpdateSettingsSection(updater: model.updater) {
             model.prepareForUpdateRestart()
         }
+        DesktopSafetyPolicyRow()
     }
 
     @ViewBuilder private var proactivePreferences: some View {
@@ -3027,11 +3085,11 @@ struct DesktopSettings: View {
         }
     }
 
-    private func settingsAction(_ title: String, action label: String, id: String, disabled: Bool = false, perform: @escaping () -> Void) -> some View {
+    private func settingsAction(_ title: LocalizedStringKey, action label: LocalizedStringKey, id: String, disabled: Bool = false, perform: @escaping () -> Void) -> some View {
         HStack {
-            Text(LocalizedStringKey(title)).font(.system(size: 14))
+            Text(title).font(.system(size: 14))
             Spacer()
-            Button(LocalizedStringKey(label), action: perform)
+            Button(label, action: perform)
                 .buttonStyle(.bordered)
                 .disabled(disabled).accessibilityIdentifier(id)
         }
@@ -3275,5 +3333,34 @@ private struct DesktopSpeechModelBanner: View {
 
     private static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
+private struct DesktopSafetyPolicyRow: View {
+    @State private var showingSafetyPolicy = false
+
+    var body: some View {
+        Section("关于与隐私") {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("使用条款与内容安全")
+                        .font(.system(size: 14))
+                    Text("查看零容忍内容安全政策、隐私边界与举报渠道。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("查看详情") {
+                    showingSafetyPolicy = true
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("desktop.settings.contentSafety")
+            }
+        }
+        .sheet(isPresented: $showingSafetyPolicy) {
+            NavigationStack {
+                ContentSafetyPolicyView(dismissButtonTitle: "完成")
+            }
+        }
     }
 }

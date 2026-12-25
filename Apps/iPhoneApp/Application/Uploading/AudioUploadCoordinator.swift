@@ -29,11 +29,11 @@ final class AudioUploadCoordinator {
         var errorDescription: String? {
             switch self {
             case .corruptedLocalAudio:
-                return "本地录音原音校验异常，暂不上传以防覆盖。"
+                return String(localized: "本地录音原音校验异常，暂不上传以防覆盖。")
             case .transcodeFailed(let reason):
-                return "音频压缩转码失败：\(reason)"
+                return String(localized: "音频压缩转码失败：\(reason)")
             case .receiptIntegrityMismatch:
-                return "Mac 音频上传回执校验不一致，保留本地原音等待重试。"
+                return String(localized: "Mac 音频上传回执校验不一致，保留本地原音等待重试。")
             case .transientDeliveryIncomplete(let msg):
                 return msg
             }
@@ -48,7 +48,7 @@ final class AudioUploadCoordinator {
     private nonisolated static let initialBatchChunks = 1
     private nonisolated static let initialBatchBytes = 500_000
     private nonisolated static let mediumBatchChunks = 4
-    private nonisolated static let mediumBatchBytes = 900_000
+    private nonisolated static let mediumBatchBytes = 1_000_000
     private nonisolated static let maxChunksPerHTTPBatch = 12
     private nonisolated static let maxBytesPerHTTPBatch = 3_200_000
     private nonisolated static let maxConcurrentBatchUploads = 2
@@ -62,6 +62,7 @@ final class AudioUploadCoordinator {
     private(set) var failedCount = 0
     private(set) var permanentFailedCount = 0
     private(set) var isUploading = false
+    private(set) var isBackfillingOlderAudio = false
     private(set) var lastUploadedAt: Date?
     private(set) var lastSyncedTranscriptsAt: Date?
     var macStatus: MacTranscriptionStatus? {
@@ -78,12 +79,19 @@ final class AudioUploadCoordinator {
         pendingUploadHint || pendingCount > 0 || failedCount > 0
     }
 
+    /// True when the link is currently slow (e.g. Tailscale DERP) and audio uploads are
+    /// actively running or have fresh pending work (excluding idle backed-off `failedCount`).
+    var shouldDeferBulkBackgroundSync: Bool {
+        slowLinkBreatherRequired && (isUploading || pendingUploadHint || pendingCount > 0)
+    }
+
     @ObservationIgnored private let archive: ArchiveStore
     @ObservationIgnored private let speechStatusProvider: @MainActor () -> MacSpeechStatusProbe?
     @ObservationIgnored private let deviceID: UUID
     @ObservationIgnored private let onTranscriptsUpdated: @MainActor () async -> Void
     @ObservationIgnored private let onLinkFailure: @MainActor (Error) -> Void
     @ObservationIgnored private let onAuthenticationRequired: @MainActor (Error) -> Void
+    @ObservationIgnored private let shouldYieldForPriorityTransfer: @MainActor () -> Bool
     @ObservationIgnored private var uploadTask: Task<Error?, Never>?
     @ObservationIgnored private var uploadTaskToken = UUID()
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -92,8 +100,11 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var retryScheduled = false
     @ObservationIgnored private var knownSourceRevisions: [String: String] = [:]
+    @ObservationIgnored private var knownEventHashes: [String: String] = [:]
     @ObservationIgnored private var hydratedSourceRevisions = false
     @ObservationIgnored private var batchEndpointSupported: Bool?
+    @ObservationIgnored private var deltaEndpointSupported: Bool?
+    @ObservationIgnored private var uploadsSinceOldestBackfill = 0
     @ObservationIgnored private var consecutiveTransportOutages = 0
     @ObservationIgnored private(set) var adaptiveMaxChunksPerBatch = initialBatchChunks
     @ObservationIgnored private(set) var adaptiveMaxBytesPerBatch = initialBatchBytes
@@ -101,6 +112,10 @@ final class AudioUploadCoordinator {
     @ObservationIgnored private(set) var adaptiveMaxConcurrentSingles = 1
     @ObservationIgnored private var slowLinkBreatherRequired = false
     @ObservationIgnored private var consecutiveBatchTimeouts = 0
+    @ObservationIgnored private var consecutiveFastBatches = 0
+    @ObservationIgnored private var lastUploadBytesPerSec: Double?
+    @ObservationIgnored private var recentTimeout408Count = 0
+    @ObservationIgnored private var recentConflict409Count = 0
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios", category: "MacAudioRelay")
 
     init(
@@ -109,7 +124,8 @@ final class AudioUploadCoordinator {
         speechStatusProvider: @escaping @MainActor () -> MacSpeechStatusProbe?,
         onTranscriptsUpdated: @escaping @MainActor () async -> Void = {},
         onLinkFailure: @escaping @MainActor (Error) -> Void = { _ in },
-        onAuthenticationRequired: @escaping @MainActor (Error) -> Void = { _ in }
+        onAuthenticationRequired: @escaping @MainActor (Error) -> Void = { _ in },
+        shouldYieldForPriorityTransfer: @escaping @MainActor () -> Bool = { false }
     ) {
         self.archive = archive
         self.deviceID = deviceID
@@ -117,31 +133,46 @@ final class AudioUploadCoordinator {
         self.onTranscriptsUpdated = onTranscriptsUpdated
         self.onLinkFailure = onLinkFailure
         self.onAuthenticationRequired = onAuthenticationRequired
+        self.shouldYieldForPriorityTransfer = shouldYieldForPriorityTransfer
     }
 
     func notePendingUploadArrived() {
         pendingUploadHint = true
     }
 
-    private func resetAdaptiveSizing() {
+    private func resetAdaptiveSizing(preserveSlowLink: Bool = false) {
+        consecutiveTransportOutages = 0
+        batchEndpointSupported = nil
+        deltaEndpointSupported = nil
         adaptiveMaxChunksPerBatch = Self.initialBatchChunks
         adaptiveMaxBytesPerBatch = Self.initialBatchBytes
         adaptiveMaxConcurrentBatches = 1
         adaptiveMaxConcurrentSingles = 1
-        slowLinkBreatherRequired = false
+        let keepSlow = preserveSlowLink
+            && slowLinkBreatherRequired
+            && (lastUploadBytesPerSec.map { $0 < Self.mediumThroughputBytesPerSec } ?? true)
+        slowLinkBreatherRequired = keepSlow
         consecutiveBatchTimeouts = 0
+        consecutiveFastBatches = 0
     }
 
-    private func recordSuccessfulTransfer(bytes: Int, elapsedSeconds: TimeInterval, fromBatch: Bool = false) {
+    private func recordSuccessfulTransfer(
+        bytes: Int,
+        elapsedSeconds: TimeInterval,
+        fromBatch: Bool = false,
+        batchChunkCount: Int = 1
+    ) {
         guard bytes > 0 else { return }
         if fromBatch {
             consecutiveBatchTimeouts = 0
         }
         let elapsed = max(0.005, elapsedSeconds)
         let throughput = Double(bytes) / elapsed
+        lastUploadBytesPerSec = throughput
         // If multi-chunk batches have already timed out repeatedly in this session, stay in
         // single-chunk mode until network recovery or foreground reset to avoid oscillating.
         if consecutiveBatchTimeouts >= 2 {
+            consecutiveFastBatches = 0
             adaptiveMaxChunksPerBatch = 1
             adaptiveMaxBytesPerBatch = Self.initialBatchBytes
             adaptiveMaxConcurrentBatches = 1
@@ -151,19 +182,31 @@ final class AudioUploadCoordinator {
         }
         if throughput >= Self.fastThroughputBytesPerSec {
             if adaptiveMaxChunksPerBatch <= 1 {
-                // Gradual AIMD recovery: step 1 -> 4 before jumping to 12x2.
+                // Gradual AIMD recovery: step 1 -> 4 before escalating to 12x2.
                 adaptiveMaxChunksPerBatch = Self.mediumBatchChunks
                 adaptiveMaxBytesPerBatch = Self.initialBatchBytes
                 adaptiveMaxConcurrentBatches = 1
                 adaptiveMaxConcurrentSingles = 2
-            } else {
-                adaptiveMaxChunksPerBatch = Self.maxChunksPerHTTPBatch
-                adaptiveMaxBytesPerBatch = Self.maxBytesPerHTTPBatch
-                adaptiveMaxConcurrentBatches = Self.maxConcurrentBatchUploads
-                adaptiveMaxConcurrentSingles = Self.maxConcurrentSingleUploads
+                consecutiveFastBatches = (fromBatch && batchChunkCount >= 2) ? 1 : 0
+            } else if fromBatch {
+                // Raise medium byte budget to 900 KB first so large (~300 KB) Watch chunks actually
+                // prove a multi-chunk medium batch before escalating to 12x2 (3.2 MB x 2).
+                if adaptiveMaxBytesPerBatch < Self.mediumBatchBytes {
+                    adaptiveMaxBytesPerBatch = Self.mediumBatchBytes
+                }
+                if batchChunkCount >= 2 {
+                    consecutiveFastBatches += 1
+                    if consecutiveFastBatches >= 2 {
+                        adaptiveMaxChunksPerBatch = Self.maxChunksPerHTTPBatch
+                        adaptiveMaxBytesPerBatch = Self.maxBytesPerHTTPBatch
+                        adaptiveMaxConcurrentBatches = Self.maxConcurrentBatchUploads
+                        adaptiveMaxConcurrentSingles = Self.maxConcurrentSingleUploads
+                    }
+                }
             }
             slowLinkBreatherRequired = false
         } else if throughput >= Self.mediumThroughputBytesPerSec {
+            consecutiveFastBatches = 0
             adaptiveMaxChunksPerBatch = Self.mediumBatchChunks
             adaptiveMaxBytesPerBatch = Self.mediumBatchBytes
             adaptiveMaxConcurrentBatches = 1
@@ -172,6 +215,7 @@ final class AudioUploadCoordinator {
         } else {
             // Slow link (e.g. Tailscale DERP at 10-80 KB/s): send 1 chunk serially at a time
             // with a short breather between chunks so chat/SSE never suffer bufferbloat or 5s SOCKS5 timeouts.
+            consecutiveFastBatches = 0
             adaptiveMaxChunksPerBatch = 1
             adaptiveMaxBytesPerBatch = Self.initialBatchBytes
             adaptiveMaxConcurrentBatches = 1
@@ -184,6 +228,7 @@ final class AudioUploadCoordinator {
         if batchTimedOut {
             consecutiveBatchTimeouts += 1
         }
+        consecutiveFastBatches = 0
         adaptiveMaxChunksPerBatch = 1
         adaptiveMaxBytesPerBatch = Self.initialBatchBytes
         adaptiveMaxConcurrentBatches = 1
@@ -193,9 +238,7 @@ final class AudioUploadCoordinator {
 
     func foreground() {
         guard pollTask == nil else { return }
-        batchEndpointSupported = nil
-        consecutiveTransportOutages = 0
-        resetAdaptiveSizing()
+        resetAdaptiveSizing(preserveSlowLink: true)
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
             await self.refreshCounts()
@@ -245,7 +288,11 @@ final class AudioUploadCoordinator {
                 let sleepSeconds: Double
                 if !self.isUploading && hasDuePending {
                     sleepSeconds = 3
-                } else if self.isUploading || self.pendingCount > 0 || hasUnsettledRemote {
+                } else if !self.isUploading && self.speechStatusProvider() != nil && (self.pendingCount > 0 || self.failedCount > 0) {
+                    // Chunks are parked in short (3s-20s) retry backoff; wake promptly once due
+                    // instead of stranding retries behind a 10-20s idle poll timer.
+                    sleepSeconds = 4
+                } else if self.isUploading || hasUnsettledRemote {
                     sleepSeconds = 10
                 } else {
                     sleepSeconds = 20
@@ -265,9 +312,7 @@ final class AudioUploadCoordinator {
     func handleNetworkPathRecovered() {
         Task { [weak self] in
             guard let self else { return }
-            self.consecutiveTransportOutages = 0
-            self.batchEndpointSupported = nil
-            self.resetAdaptiveSizing()
+            self.resetAdaptiveSizing(preserveSlowLink: false)
             try? await self.archive.resetTransientMacAudioUploadBackoff()
             await self.refreshCounts()
             if self.pendingCount > 0 || self.failedCount > 0 {
@@ -283,9 +328,7 @@ final class AudioUploadCoordinator {
 
     func retryNow() {
         lastError = nil
-        consecutiveTransportOutages = 0
-        batchEndpointSupported = nil
-        resetAdaptiveSizing()
+        resetAdaptiveSizing(preserveSlowLink: false)
         Task { [weak self] in
             guard let self else { return }
             try? await self.archive.resetTransientMacAudioUploadBackoff()
@@ -313,6 +356,7 @@ final class AudioUploadCoordinator {
             syncTask = nil
         }
         isUploading = false
+        isBackfillingOlderAudio = false
     }
 
     func requestUpload() {
@@ -354,29 +398,103 @@ final class AudioUploadCoordinator {
     }
 
     /// Background delivery entry point owned by `PhoneContextDelivery` (single 25s OS background grant).
-    /// Strictly serializes against any in-flight upload without spawning concurrent passes, uses a
-    /// bounded 20s per-request timeout, skips full history transcript pulls during the upload pass,
-    /// and throws on transient/auth failures so `PhoneContextDelivery` reports `success = false`
-    /// and keeps `BGProcessingTask` scheduled.
-    func deliverInBackgroundPass() async throws {
-        let passStartedAt = ContinuousClock.now
+    /// Strictly serializes against any in-flight upload without spawning concurrent passes, respects the
+    /// overall pass deadline so chunks are never launched only to be killed mid-body into HTTP 408 at
+    /// `expire()`, skips full history transcript pulls during the upload pass, and throws on
+    /// transient/auth failures so `PhoneContextDelivery` reports `success = false` and keeps
+    /// `BGProcessingTask` scheduled.
+    func deliverInBackgroundPass(deadline: ContinuousClock.Instant? = nil) async throws {
+        let passDeadline = deadline ?? ContinuousClock.now.advanced(by: .seconds(25))
+        let uploadDeadline = passDeadline.advanced(by: .seconds(-2))
+        if slowLinkBreatherRequired {
+            // On slow DERP links, serialize audio upload before transcript pull so a 25s
+            // OS background grant is never saturated by concurrent uploads + source fetches.
+            let failure = try await runBackgroundUploadPass(deadline: uploadDeadline)
+            try Task.checkCancellation()
+            let skipSync = failure.map {
+                let kind = Self.classifyUploadError($0)
+                return kind == .transportOutage || kind == .unauthorized
+            } ?? false
+            let remainingForSync = Self.secondsRemaining(until: passDeadline.advanced(by: .seconds(-1.5)))
+            if !skipSync && remainingForSync >= 2.0 {
+                await syncRemoteTranscriptsFromMac(
+                    maxWait: .seconds(min(8.0, remainingForSync)),
+                    cancelOnTimeout: true,
+                    quickBackground: true
+                )
+                try Task.checkCancellation()
+            }
+            if let failure { throw failure }
+            return
+        }
+        let syncBudget = max(3.0, min(22.0, Self.secondsRemaining(until: uploadDeadline)))
         async let transcriptSync: Void = syncRemoteTranscriptsFromMac(
-            maxWait: .seconds(22), cancelOnTimeout: true, quickBackground: true
+            maxWait: .seconds(syncBudget), cancelOnTimeout: true, quickBackground: true
         )
+        let failure: Error?
+        do {
+            failure = try await runBackgroundUploadPass(deadline: uploadDeadline)
+        } catch {
+            await transcriptSync
+            throw error
+        }
+        try Task.checkCancellation()
+        await transcriptSync
+        try Task.checkCancellation()
+        if let failure { throw failure }
+    }
+
+    nonisolated static func secondsRemaining(
+        until deadline: ContinuousClock.Instant,
+        now: ContinuousClock.Instant = .now
+    ) -> Double {
+        let delta = now.duration(to: deadline)
+        let (secs, atto) = delta.components
+        return Double(secs) + Double(atto) / 1e18
+    }
+
+    /// Estimates whether another background chunk upload can complete before `PhoneContextDelivery`
+    /// expires and calls `suspendSessions()` (which otherwise strands the Mac body read into HTTP 408).
+    nonisolated static func canFitNextBackgroundUpload(
+        chunkBytes: Int,
+        measuredBytesPerSec: Double?,
+        remainingSeconds: Double,
+        uploadedAny: Bool
+    ) -> Bool {
+        if !uploadedAny {
+            if let bps = measuredBytesPerSec, bps.isFinite, bps > 0 {
+                let rawSeconds = Double(max(1, chunkBytes)) / bps
+                // Never launch even the first chunk when recent measured throughput proves the
+                // remaining background grant cannot plausibly finish the body (avoids guaranteed
+                // mid-body kill into HTTP 408 on PhoneContextDelivery.expire()). Cap at 10s so a
+                // fresh 23s pass can still probe whether a previously slow link has recovered.
+                let firstChunkNeeded = min(10.0, max(3.0, rawSeconds * 0.9 + 1.0))
+                return remainingSeconds >= firstChunkNeeded
+            }
+            return remainingSeconds >= 3.0
+        }
+        let estimatedNeeded: Double
+        if let bps = measuredBytesPerSec, bps.isFinite, bps > 0 {
+            let rawSeconds = Double(max(1, chunkBytes)) / bps
+            estimatedNeeded = min(20.0, max(2.5, rawSeconds * 1.25 + 1.5))
+        } else {
+            estimatedNeeded = 4.0
+        }
+        return remainingSeconds >= estimatedNeeded
+    }
+
+    private func runBackgroundUploadPass(deadline: ContinuousClock.Instant) async throws -> Error? {
         // Prevent any active foreground pass's defer from spawning an extra foreground grant behind our back.
         retryScheduled = false
         while let existing = uploadTask {
             let err = await existing.value
             try Task.checkCancellation()
             if let err {
-                await transcriptSync
-                try Task.checkCancellation()
-                throw err
+                return err
             }
         }
         let token = UUID()
         uploadTaskToken = token
-        let uploadCutoff = passStartedAt.advanced(by: .seconds(13))
         let task = Task<Error?, Never> { [weak self] in
             guard let self else { return CancellationError() }
             defer {
@@ -392,24 +510,55 @@ final class AudioUploadCoordinator {
                     ownsBackgroundGrant: false,
                     requestTimeout: 20,
                     syncAfterUpload: false,
-                    backgroundUploadCutoff: uploadCutoff
+                    backgroundDeadline: deadline
                 ) {
                     lastFailure = err
                     break
                 }
-            } while self.retryScheduled && !Task.isCancelled && ContinuousClock.now < uploadCutoff
+            } while self.retryScheduled && !Task.isCancelled && ContinuousClock.now < deadline
             return lastFailure
         }
         uploadTask = task
-        let failure = await withTaskCancellationHandler {
+        return await withTaskCancellationHandler {
             await task.value
         } onCancel: {
             task.cancel()
         }
-        try Task.checkCancellation()
-        await transcriptSync
-        try Task.checkCancellation()
-        if let failure { throw failure }
+    }
+
+    /// Privacy-safe audio upload queue snapshot for diagnostics uploads (counts, rates, and relative ages only).
+    func relayDiagnosticsSummary(now: Date = Date()) async -> [String: String] {
+        await refreshCounts()
+        let ageSummary = (try? await archive.macAudioUploadAgeSummary(now: now)) ?? MacAudioUploadAgeSummary()
+        var summary: [String: String] = [
+            "audio_pending_count": String(pendingCount),
+            "audio_uploaded_count": String(uploadedCount),
+            "audio_failed_count": String(failedCount),
+            "audio_permanent_failed_count": String(permanentFailedCount),
+            "audio_unsettled_count": String(ageSummary.unsettledCount),
+            "audio_is_uploading": isUploading ? "true" : "false",
+            "audio_is_backfilling": isBackfillingOlderAudio ? "true" : "false",
+            "audio_adaptive_batch_chunks": String(adaptiveMaxChunksPerBatch),
+            "audio_slow_link": slowLinkBreatherRequired ? "true" : "false",
+            "audio_timeout_408_count": String(recentTimeout408Count),
+            "audio_conflict_409_count": String(recentConflict409Count),
+        ]
+        if let bps = lastUploadBytesPerSec, bps.isFinite, bps >= 0 {
+            summary["audio_last_throughput_kbps"] = String(Int((bps / 1024.0).rounded()))
+        }
+        if let oldestAge = ageSummary.oldestPendingAgeSec {
+            summary["audio_oldest_pending_age_s"] = String(oldestAge)
+        }
+        if let newestAge = ageSummary.newestPendingAgeSec {
+            summary["audio_newest_pending_age_s"] = String(newestAge)
+        }
+        if let lastUploadedAt {
+            summary["audio_last_upload_age_s"] = String(max(0, Int(now.timeIntervalSince(lastUploadedAt).rounded())))
+        }
+        if let lastSyncedTranscriptsAt {
+            summary["audio_last_sync_age_s"] = String(max(0, Int(now.timeIntervalSince(lastSyncedTranscriptsAt).rounded())))
+        }
+        return summary
     }
 
     func refreshCounts() async {
@@ -424,12 +573,29 @@ final class AudioUploadCoordinator {
         }
     }
 
+    /// Yields audio bulk upload bandwidth while a higher-priority interactive chat attachment or
+    /// message upload is actively transmitting, bounded to 20s per pause so audio never starves.
+    private func waitForPriorityTransferYieldIfNeeded(deadline: ContinuousClock.Instant?) async -> Bool {
+        guard shouldYieldForPriorityTransfer() else { return false }
+        let maxYieldDeadline = ContinuousClock.now.advanced(by: .seconds(20))
+        while !Task.isCancelled && shouldYieldForPriorityTransfer() {
+            if let deadline, Self.secondsRemaining(until: deadline) < 3.0 {
+                return true
+            }
+            if ContinuousClock.now >= maxYieldDeadline {
+                return false
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return true }
+        }
+        return Task.isCancelled
+    }
+
     private func runSerializedUploadLoop(
         token: UUID,
         ownsBackgroundGrant: Bool,
         requestTimeout: TimeInterval,
         syncAfterUpload: Bool,
-        backgroundUploadCutoff: ContinuousClock.Instant? = nil
+        backgroundDeadline: ContinuousClock.Instant? = nil
     ) async -> Error? {
         await refreshCounts()
         guard uploadTaskToken == token, !Task.isCancelled else { return nil }
@@ -502,37 +668,67 @@ final class AudioUploadCoordinator {
         defer {
             if self.uploadTaskToken == token {
                 self.isUploading = false
+                self.isBackfillingOlderAudio = false
             }
         }
 
         var uploadedAny = false
+        var uploadedSpeechInPass = false
         var supportsVerifiedReceipts = true
         var firstBlockingError: Error?
+        var lastIsolatedTimeoutError: Error?
+        var inPassConsecutiveTimeouts = 0
         var reportedAuthError = false
-        var attemptedInPass = Set<UUID>()
+        // Only tracks chunks that failed/were skipped in this pass; uploaded chunks already
+        // leave `pendingMacAudioUploads`, and over-fetching by `failedInPass.count` prevents
+        // an expired 3s retry backoff from prematurely ending the pass on slow DERP (`fetchLimit = 1`).
+        var failedInPass = Set<UUID>()
+        let allowMultiChunkBatches = ownsBackgroundGrant
         let effectiveTimeout: TimeInterval = ownsBackgroundGrant ? max(requestTimeout, 60) : requestTimeout
 
         while !Task.isCancelled {
-            if let cutoff = backgroundUploadCutoff, uploadedAny, ContinuousClock.now >= cutoff {
-                // Leave the remaining seconds of the 25s OS background grant for transcript pull
-                // instead of starting another 200 KB upload that will be cancelled mid-flight.
+            if await waitForPriorityTransferYieldIfNeeded(deadline: backgroundDeadline) {
                 break
             }
+            if let deadline = backgroundDeadline, Self.secondsRemaining(until: deadline) < (uploadedAny ? 2.5 : 3.0) {
+                // Stop before disk read/transcode once remaining grant cannot fit even a fast chunk.
+                break
+            }
+            let effectiveMaxChunks = allowMultiChunkBatches ? adaptiveMaxChunksPerBatch : 1
+            let effectiveConcurrentBatches = allowMultiChunkBatches ? adaptiveMaxConcurrentBatches : 1
             let fetchLimit: Int
-            if adaptiveMaxChunksPerBatch <= 1 {
+            if effectiveMaxChunks <= 1 {
                 fetchLimit = 1
             } else {
                 fetchLimit = min(
                     Self.maxFetchBatchLimit,
-                    max(adaptiveMaxChunksPerBatch, adaptiveMaxChunksPerBatch * adaptiveMaxConcurrentBatches)
+                    max(effectiveMaxChunks, effectiveMaxChunks * effectiveConcurrentBatches)
                 )
             }
-            guard let pending = try? await archive.pendingMacAudioUploads(limit: fetchLimit) else { break }
-            let batch = pending.filter { !attemptedInPass.contains($0.chunkID) }
-            if batch.isEmpty { break }
-            for chunk in batch {
-                attemptedInPass.insert(chunk.chunkID)
+            // 3-lane priority: `pendingMacAudioUploads` orders speech/unknown (`speech_priority = 0`)
+            // strictly ahead of likely-silent (`speech_priority = 1`), interleaving 2 newest : 1 oldest.
+            // On slow background passes where speech already uploaded, exclude silent chunks so
+            // remaining short OS seconds go straight to syncing those fresh transcripts.
+            let includeSilent = !(backgroundDeadline != nil && slowLinkBreatherRequired && uploadedSpeechInPass)
+            let preferOldest = (pendingCount + failedCount) > 1 && uploadsSinceOldestBackfill >= 2
+            let queryLimit = min(128, fetchLimit + failedInPass.count)
+            var usedOldestOrder = preferOldest
+            guard var pending = try? await archive.pendingMacAudioUploads(
+                limit: queryLimit, oldestFirst: preferOldest, includeSilent: includeSilent
+            ) else { break }
+            var batch = Array(pending.filter { !failedInPass.contains($0.chunkID) }.prefix(fetchLimit))
+            if batch.isEmpty && preferOldest {
+                usedOldestOrder = false
+                pending = (try? await archive.pendingMacAudioUploads(
+                    limit: queryLimit, oldestFirst: false, includeSilent: includeSilent
+                )) ?? []
+                batch = Array(pending.filter { !failedInPass.contains($0.chunkID) }.prefix(fetchLimit))
             }
+            if batch.contains(where: { !$0.isLikelySilent }) {
+                batch.removeAll(where: \.isLikelySilent)
+            }
+            if batch.isEmpty { break }
+            var uploadedInIteration = 0
 
             // Prepare payloads (disk read + SHA-256 + >460 KB AAC transcode) off-MainActor in parallel.
             let preparedOutcomes = await Self.prepareBatchOffMainActor(chunks: batch)
@@ -559,6 +755,7 @@ final class AudioUploadCoordinator {
                     )
                     readyItems.append(ReadyUploadItem(chunk: chunk, payload: payload, meta: meta))
                 case .failed(let chunk, let error):
+                    failedInPass.insert(chunk.chunkID)
                     let kind = Self.classifyUploadError(error)
                     let displayMsg = Self.userFacingErrorMessage(for: error)
                     logger.warning("Failed preparing chunk \(chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
@@ -585,6 +782,9 @@ final class AudioUploadCoordinator {
             let retryReceipts = await recoverReceipts(for: readyItems.filter { $0.chunk.isRetry }, client: client,
                                                    supported: &supportsVerifiedReceipts)
             if !retryReceipts.isEmpty {
+                if readyItems.contains(where: { retryReceipts.contains($0.chunk.chunkID) && !$0.chunk.isLikelySilent }) {
+                    uploadedSpeechInPass = true
+                }
                 readyItems.removeAll { retryReceipts.contains($0.chunk.chunkID) }
                 uploadedAny = true
             }
@@ -593,26 +793,27 @@ final class AudioUploadCoordinator {
                 await refreshCounts()
                 continue
             }
+            if let newestRecordedAt = readyItems.map(\.chunk.recordedAt).max() {
+                isBackfillingOlderAudio = readyItems.allSatisfy(\.chunk.isLikelySilent)
+                    || Date().timeIntervalSince(newestRecordedAt) > 10 * 60
+            }
 
             var hitTransportOutage = false
+            var hitBackgroundDeadline = false
             var fallbackSingles: [ReadyUploadItem] = []
 
-            if client.supportsLargePayloads && batchEndpointSupported != false && adaptiveMaxChunksPerBatch >= 2 && readyItems.count >= 2 {
+            if await waitForPriorityTransferYieldIfNeeded(deadline: backgroundDeadline) {
+                break
+            }
+
+            if allowMultiChunkBatches && client.supportsLargePayloads && batchEndpointSupported != false && effectiveMaxChunks >= 2 && readyItems.count >= 2 {
                 let allBatches = Self.packHTTPBatches(
                     readyItems,
-                    maxChunks: adaptiveMaxChunksPerBatch,
+                    maxChunks: effectiveMaxChunks,
                     maxBytes: adaptiveMaxBytesPerBatch
                 )
-                let maxInFlight = max(1, adaptiveMaxConcurrentBatches)
+                let maxInFlight = max(1, effectiveConcurrentBatches)
                 let activeBatches = Array(allBatches.prefix(maxInFlight))
-                if allBatches.count > maxInFlight {
-                    // Defer overflow batches to the next iteration so throughput measurement adapts batch size first.
-                    for deferredBatch in allBatches.dropFirst(maxInFlight) {
-                        for item in deferredBatch {
-                            attemptedInPass.remove(item.chunk.chunkID)
-                        }
-                    }
-                }
                 let batchStart = Date()
                 let batchResults = await Self.uploadHTTPBatchesConcurrently(
                     batches: activeBatches,
@@ -640,6 +841,7 @@ final class AudioUploadCoordinator {
                         for item in groupItems {
                             let expectedID = item.chunk.chunkID.uuidString.lowercased()
                             guard let r = byID[expectedID] else {
+                                failedInPass.insert(item.chunk.chunkID)
                                 let mismatch = UploadError.receiptIntegrityMismatch(
                                     expectedChunkID: expectedID,
                                     expectedSHA: item.payload.sha256
@@ -658,6 +860,7 @@ final class AudioUploadCoordinator {
                                       let rSHA = r.sha256,
                                       rSHA.lowercased() == item.payload.sha256.lowercased(),
                                       let sourceID = r.sourceId, sourceID.lowercased() == item.expectedSourceID else {
+                                    failedInPass.insert(item.chunk.chunkID)
                                     let mismatch = UploadError.receiptIntegrityMismatch(
                                         expectedChunkID: expectedID,
                                         expectedSHA: item.payload.sha256
@@ -674,6 +877,7 @@ final class AudioUploadCoordinator {
                                 verifiedReceipts.append((chunkID: item.chunk.chunkID, remoteSHA256: rSHA, remoteSourceID: sourceID))
                                 transcodeCleanupChunks.append(item.chunk)
                             } else {
+                                failedInPass.insert(item.chunk.chunkID)
                                 let itemErr = AgentClientError.http(
                                     status: r.status ?? 400,
                                     code: nil,
@@ -734,18 +938,37 @@ final class AudioUploadCoordinator {
                             firstBlockingError = firstBlockingError ?? error
                             hitTransportOutage = true
                         case .transportOutage:
-                            onLinkFailure(error)
                             let timedOut = Self.isTimeoutError(error)
+                            if timedOut {
+                                recentTimeout408Count += 1
+                                inPassConsecutiveTimeouts += 1
+                                lastIsolatedTimeoutError = error
+                            }
                             downshiftAfterTransportFailure(batchTimedOut: timedOut)
                             // If a multi-chunk batch timed out (common on slow DERP links), immediately fall back
-                            // to serial single-chunk upload instead of parking the whole batch in backoff.
+                            // to serial single-chunk upload WITHOUT prematurely calling onLinkFailure/tearing down
+                            // the tunnel; `inPassConsecutiveTimeouts` is now >= 1 so one subsequent serial timeout escalates.
                             if timedOut && groupItems.count > 1 && ownsBackgroundGrant {
                                 let recovered = await recoverReceipts(for: groupItems, client: client, supported: &supportsVerifiedReceipts)
-                                if !recovered.isEmpty { uploadedAny = true }
+                                if !recovered.isEmpty {
+                                    uploadedAny = true
+                                    uploadedInIteration += recovered.count
+                                    if groupItems.contains(where: { recovered.contains($0.chunk.chunkID) && !$0.chunk.isLikelySilent }) {
+                                        uploadedSpeechInPass = true
+                                    }
+                                    if recovered.count == groupItems.count {
+                                        inPassConsecutiveTimeouts = 0
+                                        if firstBlockingError == nil { lastError = nil }
+                                    }
+                                }
                                 fallbackSingles.append(contentsOf: groupItems.filter { !recovered.contains($0.chunk.chunkID) })
                             } else {
+                                if !hitTransportOutage {
+                                    onLinkFailure(error)
+                                }
                                 let delay = nextTransportRetryDelay()
                                 for item in groupItems {
+                                    failedInPass.insert(item.chunk.chunkID)
                                     try? await archive.markMacAudioChunkFailed(
                                         chunkID: item.chunk.chunkID,
                                         error: displayMsg,
@@ -770,12 +993,22 @@ final class AudioUploadCoordinator {
                             Self.removeCachedTranscodeIfPresent(for: chunk)
                         }
                         if !hitTransportOutage && firstBlockingError == nil && fallbackSingles.isEmpty {
-                            recordSuccessfulTransfer(bytes: succeededBatchBytes, elapsedSeconds: batchElapsed, fromBatch: true)
+                            recordSuccessfulTransfer(
+                                bytes: succeededBatchBytes,
+                                elapsedSeconds: batchElapsed,
+                                fromBatch: true,
+                                batchChunkCount: verifiedReceipts.count
+                            )
                             consecutiveTransportOutages = 0
+                            inPassConsecutiveTimeouts = 0
                             lastError = nil
                         }
                         lastUploadedAt = Date()
                         uploadedAny = true
+                        if transcodeCleanupChunks.contains(where: { !$0.isLikelySilent }) {
+                            uploadedSpeechInPass = true
+                        }
+                        uploadedInIteration += verifiedReceipts.count
                     } catch {
                         firstBlockingError = firstBlockingError ?? error
                         hitTransportOutage = true
@@ -786,17 +1019,39 @@ final class AudioUploadCoordinator {
             }
 
             if !fallbackSingles.isEmpty && !hitTransportOutage && !Task.isCancelled {
-                if adaptiveMaxConcurrentSingles <= 1 || fallbackSingles.count == 1 {
+                // Read live `adaptiveMaxConcurrentSingles` AFTER any batch timeout downshift above
+                // so a timed-out multi-chunk batch immediately falls back to serial 1-by-1 uploads.
+                let currentConcurrentSingles = allowMultiChunkBatches ? adaptiveMaxConcurrentSingles : 1
+                if currentConcurrentSingles <= 1 || fallbackSingles.count == 1 {
                     // Serial single-chunk mode: persist & refresh UI after every single chunk and abort
                     // immediately on the first transport outage without hammering a congested/dead link.
                     for (idx, item) in fallbackSingles.enumerated() {
                         if Task.isCancelled { break }
+                        if await waitForPriorityTransferYieldIfNeeded(deadline: backgroundDeadline) {
+                            if backgroundDeadline != nil { hitBackgroundDeadline = true }
+                            break
+                        }
+                        var chunkTimeout = effectiveTimeout
+                        if let deadline = backgroundDeadline {
+                            let remaining = Self.secondsRemaining(until: deadline)
+                            if !Self.canFitNextBackgroundUpload(
+                                chunkBytes: item.payload.data.count,
+                                measuredBytesPerSec: lastUploadBytesPerSec,
+                                remainingSeconds: remaining,
+                                uploadedAny: uploadedAny
+                            ) {
+                                // Stop cleanly before PhoneContextDelivery expires and resets the socket into HTTP 408.
+                                hitBackgroundDeadline = true
+                                break
+                            }
+                            chunkTimeout = min(effectiveTimeout, max(3.0, remaining + 1.0))
+                        }
                         let singleStart = Date()
                         do {
                             let receipt = try await client.uploadAudioChunk(
                                 meta: item.meta,
                                 audioData: item.payload.data,
-                                timeout: effectiveTimeout
+                                timeout: chunkTimeout
                             )
                             let singleElapsed = Date().timeIntervalSince(singleStart)
                             let expectedChunkID = item.chunk.chunkID.uuidString.lowercased()
@@ -808,6 +1063,7 @@ final class AudioUploadCoordinator {
                                     expectedChunkID: expectedChunkID,
                                     expectedSHA: item.payload.sha256
                                 )
+                                failedInPass.insert(item.chunk.chunkID)
                                 lastError = mismatch.localizedDescription
                                 try? await archive.markMacAudioChunkFailed(
                                     chunkID: item.chunk.chunkID,
@@ -825,62 +1081,34 @@ final class AudioUploadCoordinator {
                             Self.removeCachedTranscodeIfPresent(for: item.chunk)
                             recordSuccessfulTransfer(bytes: item.payload.data.count, elapsedSeconds: singleElapsed)
                             consecutiveTransportOutages = 0
+                            inPassConsecutiveTimeouts = 0
                             lastUploadedAt = Date()
                             if firstBlockingError == nil {
                                 lastError = nil
                             }
                             uploadedAny = true
+                            if !item.chunk.isLikelySilent {
+                                uploadedSpeechInPass = true
+                            }
+                            uploadedInIteration += 1
                             await refreshCounts()
                             if slowLinkBreatherRequired && idx + 1 < fallbackSingles.count && !Task.isCancelled {
                                 try? await Task.sleep(for: .milliseconds(150))
                             }
                         } catch {
                             if Task.isCancelled { break }
-                            let kind = Self.classifyUploadError(error)
-                            let displayMsg = Self.userFacingErrorMessage(for: error)
-                            logger.warning("Failed uploading chunk \(item.chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
-                            lastError = displayMsg
-                            switch kind {
-                            case .unauthorized:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false,
-                                    retryDelay: 60
-                                )
-                                if !reportedAuthError {
-                                    reportedAuthError = true
-                                    onAuthenticationRequired(error)
-                                }
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            case .permanentChunkError:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: true
-                                )
-                                Self.removeCachedTranscodeIfPresent(for: item.chunk)
-                            case .transientChunkError:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                            case .transportOutage:
-                                onLinkFailure(error)
-                                downshiftAfterTransportFailure()
-                                let delay = nextTransportRetryDelay()
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: displayMsg,
-                                    permanent: false,
-                                    retryDelay: delay
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            }
+                            failedInPass.insert(item.chunk.chunkID)
+                            _ = await handleSingleChunkFailure(
+                                item: item,
+                                error: error,
+                                reportedAuthError: &reportedAuthError,
+                                firstBlockingError: &firstBlockingError,
+                                lastIsolatedTimeoutError: &lastIsolatedTimeoutError,
+                                inPassConsecutiveTimeouts: &inPassConsecutiveTimeouts,
+                                hitTransportOutage: &hitTransportOutage,
+                                allowBreatherSleep: true,
+                                backgroundDeadline: backgroundDeadline
+                            )
                             if hitTransportOutage { break }
                         }
                     }
@@ -890,7 +1118,7 @@ final class AudioUploadCoordinator {
                         items: fallbackSingles,
                         client: client,
                         timeout: effectiveTimeout,
-                        maxConcurrency: adaptiveMaxConcurrentSingles
+                        maxConcurrency: currentConcurrentSingles
                     )
                     let singlesElapsed = Date().timeIntervalSince(singlesStart)
                     if Task.isCancelled { break }
@@ -898,6 +1126,7 @@ final class AudioUploadCoordinator {
                     var verifiedReceipts: [(chunkID: UUID, remoteSHA256: String, remoteSourceID: String)] = []
                     var transcodeCleanupChunks: [PendingMacAudioChunk] = []
                     var succeededBytes = 0
+                    var sawTimeoutInWave = false
 
                     for (item, result) in singleResults {
                         switch result {
@@ -907,6 +1136,7 @@ final class AudioUploadCoordinator {
                                   receipt.chunkId.lowercased() == expectedChunkID,
                                   receipt.sourceId.lowercased() == item.expectedSourceID,
                                   receipt.sha256.lowercased() == item.payload.sha256.lowercased() else {
+                                failedInPass.insert(item.chunk.chunkID)
                                 let mismatch = UploadError.receiptIntegrityMismatch(
                                     expectedChunkID: expectedChunkID,
                                     expectedSHA: item.payload.sha256
@@ -926,53 +1156,19 @@ final class AudioUploadCoordinator {
 
                         case .failure(let error):
                             if Task.isCancelled { break }
-                            let kind = Self.classifyUploadError(error)
-                            let displayMsg = Self.userFacingErrorMessage(for: error)
-                            logger.warning("Failed uploading chunk \(item.chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
-                            lastError = displayMsg
-                            switch kind {
-                            case .unauthorized:
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false,
-                                    retryDelay: 60
-                                )
-                                if !reportedAuthError {
-                                    reportedAuthError = true
-                                    onAuthenticationRequired(error)
-                                }
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            case .permanentChunkError:
-                                // Isolate poison/missing/corrupt chunk permanently so older healthy chunks are NEVER head-of-line blocked.
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: true
-                                )
-                                Self.removeCachedTranscodeIfPresent(for: item.chunk)
-                            case .transientChunkError:
-                                // Back off just this chunk (e.g. receipt/in-transit SHA mismatch) and keep advancing healthy chunks.
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: error.localizedDescription,
-                                    permanent: false
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                            case .transportOutage:
-                                onLinkFailure(error)
-                                downshiftAfterTransportFailure()
-                                let delay = nextTransportRetryDelay()
-                                try? await archive.markMacAudioChunkFailed(
-                                    chunkID: item.chunk.chunkID,
-                                    error: displayMsg,
-                                    permanent: false,
-                                    retryDelay: delay
-                                )
-                                firstBlockingError = firstBlockingError ?? error
-                                hitTransportOutage = true
-                            }
+                            failedInPass.insert(item.chunk.chunkID)
+                            let timedOut = await handleSingleChunkFailure(
+                                item: item,
+                                error: error,
+                                reportedAuthError: &reportedAuthError,
+                                firstBlockingError: &firstBlockingError,
+                                lastIsolatedTimeoutError: &lastIsolatedTimeoutError,
+                                inPassConsecutiveTimeouts: &inPassConsecutiveTimeouts,
+                                hitTransportOutage: &hitTransportOutage,
+                                allowBreatherSleep: false,
+                                backgroundDeadline: backgroundDeadline
+                            )
+                            if timedOut { sawTimeoutInWave = true }
                         }
                     }
 
@@ -982,13 +1178,19 @@ final class AudioUploadCoordinator {
                             for chunk in transcodeCleanupChunks {
                                 Self.removeCachedTranscodeIfPresent(for: chunk)
                             }
-                            if !hitTransportOutage && firstBlockingError == nil {
+                            // Never undo a partial-wave timeout downshift or clear timeout streak if any chunk in this wave timed out.
+                            if !hitTransportOutage && firstBlockingError == nil && !sawTimeoutInWave {
                                 recordSuccessfulTransfer(bytes: succeededBytes, elapsedSeconds: singlesElapsed)
                                 consecutiveTransportOutages = 0
+                                inPassConsecutiveTimeouts = 0
                                 lastError = nil
                             }
                             lastUploadedAt = Date()
                             uploadedAny = true
+                            if transcodeCleanupChunks.contains(where: { !$0.isLikelySilent }) {
+                                uploadedSpeechInPass = true
+                            }
+                            uploadedInIteration += verifiedReceipts.count
                         } catch {
                             firstBlockingError = firstBlockingError ?? error
                             hitTransportOutage = true
@@ -997,9 +1199,12 @@ final class AudioUploadCoordinator {
                 }
             }
 
+            if uploadedInIteration > 0 {
+                uploadsSinceOldestBackfill = usedOldestOrder ? 0 : (uploadsSinceOldestBackfill + uploadedInIteration)
+            }
             await refreshCounts()
-            if hitTransportOutage { break }
-            if slowLinkBreatherRequired && !Task.isCancelled {
+            if hitTransportOutage || hitBackgroundDeadline { break }
+            if slowLinkBreatherRequired && (pendingCount > 0 || failedCount > 0) && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
             }
         }
@@ -1013,7 +1218,99 @@ final class AudioUploadCoordinator {
                 await syncRemoteTranscriptsFromMac()
             }
         }
+        if firstBlockingError == nil && !uploadedAny, let isolated = lastIsolatedTimeoutError {
+            return isolated
+        }
         return firstBlockingError
+    }
+
+    /// Unified single-chunk upload failure handler for both serial and concurrent modes.
+    /// Returns `true` when the failure was a timeout/408 (used by concurrent waves to avoid
+    /// undoing downshift on partial success).
+    private func handleSingleChunkFailure(
+        item: ReadyUploadItem,
+        error: Error,
+        reportedAuthError: inout Bool,
+        firstBlockingError: inout Error?,
+        lastIsolatedTimeoutError: inout Error?,
+        inPassConsecutiveTimeouts: inout Int,
+        hitTransportOutage: inout Bool,
+        allowBreatherSleep: Bool,
+        backgroundDeadline: ContinuousClock.Instant?
+    ) async -> Bool {
+        let kind = Self.classifyUploadError(error)
+        let displayMsg = Self.userFacingErrorMessage(for: error)
+        logger.warning("Failed uploading chunk \(item.chunk.chunkID.uuidString, privacy: .public) [\(String(describing: kind), privacy: .public)]: \(error.localizedDescription, privacy: .public)")
+        lastError = displayMsg
+        switch kind {
+        case .unauthorized:
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: error.localizedDescription,
+                permanent: false,
+                retryDelay: 60
+            )
+            if !reportedAuthError {
+                reportedAuthError = true
+                onAuthenticationRequired(error)
+            }
+            firstBlockingError = firstBlockingError ?? error
+            hitTransportOutage = true
+            return false
+        case .permanentChunkError:
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: error.localizedDescription,
+                permanent: true
+            )
+            Self.removeCachedTranscodeIfPresent(for: item.chunk)
+            return false
+        case .transientChunkError:
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: error.localizedDescription,
+                permanent: false
+            )
+            firstBlockingError = firstBlockingError ?? error
+            return false
+        case .transportOutage:
+            let timedOut = Self.isTimeoutError(error)
+            downshiftAfterTransportFailure()
+            let delay = nextTransportRetryDelay()
+            try? await archive.markMacAudioChunkFailed(
+                chunkID: item.chunk.chunkID,
+                error: displayMsg,
+                permanent: false,
+                retryDelay: delay
+            )
+            if timedOut {
+                recentTimeout408Count += 1
+                inPassConsecutiveTimeouts += 1
+                lastIsolatedTimeoutError = error
+                if inPassConsecutiveTimeouts >= 2 {
+                    if !hitTransportOutage {
+                        onLinkFailure(error)
+                    }
+                    firstBlockingError = firstBlockingError ?? error
+                    hitTransportOutage = true
+                } else if allowBreatherSleep && !Task.isCancelled {
+                    // Isolated single 408/timeout on a slow DERP link: downshift to serial,
+                    // park just this chunk briefly, take a short breather, and keep draining
+                    // the remaining queue without spooking PhoneMacConnectionManager into a reconnect.
+                    let canSleep = backgroundDeadline.map { Self.secondsRemaining(until: $0) >= 4.0 } ?? true
+                    if canSleep {
+                        try? await Task.sleep(for: .milliseconds(800))
+                    }
+                }
+                return true
+            }
+            if !hitTransportOutage {
+                onLinkFailure(error)
+            }
+            firstBlockingError = firstBlockingError ?? error
+            hitTransportOutage = true
+            return false
+        }
     }
 
     /// Only disk-verified receipts can replace an upload. Older peers return ordinary status entries.
@@ -1053,15 +1350,7 @@ final class AudioUploadCoordinator {
     }
 
     private static func isTimeoutError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain,
-           URLError.Code(rawValue: nsError.code) == .timedOut {
-            return true
-        }
-        if case AgentClientError.http(let status, _, _, _) = error, status == 408 || status == 504 {
-            return true
-        }
-        return false
+        AgentTransportFailure.isTimeout(error)
     }
 
     private static func shouldFallbackFromBatchEndpoint(_ error: Error) -> Bool {
@@ -1652,14 +1941,171 @@ final class AudioUploadCoordinator {
         }
     }
 
+    private enum DeltaSyncOutcome {
+        case handled(Bool)
+        case fallback(latchImmediately: Bool)
+    }
+
+    private func deltaFallbackMode(for error: Error) -> Bool? {
+        if case AgentClientError.http(let status, _, _, _) = error,
+           status == 404 || status == 405 || status == 501 {
+            return true
+        }
+        // Legacy Python Relay (`RelayError.unavailable` / `.protocolFailure`) and legacy WebRTC
+        // (`AgentRTCError.disconnected`) reject unknown allowlist routes via `TransientTransportError`.
+        // Probe fallback tentatively on unproven peers; only latch once legacy `/v1/source` succeeds.
+        if deltaEndpointSupported == nil,
+           let transient = error as? any TransientTransportError,
+           transient.isTransientTransportFailure {
+            return false
+        }
+        return nil
+    }
+
+    private nonisolated static func mapSourceTextSpansOffMainActor(
+        _ spans: [SourceTextSpan]
+    ) async -> [MacRemoteTranscriptSpanInput] {
+        guard !spans.isEmpty else { return [] }
+        return await Task.detached(priority: .utility) {
+            spans.compactMap { sp in
+                guard let uid = UUID(uuidString: sp.id),
+                      let rawTxt = sp.text, !rawTxt.isEmpty,
+                      let rec = sp.recordedAt else { return nil }
+                let cleanTxt = TranscriptText.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
+                return MacRemoteTranscriptSpanInput(
+                    id: uid,
+                    text: cleanTxt,
+                    recordedAt: Date(timeIntervalSince1970: rec),
+                    endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
+                    speaker: sp.speaker,
+                    isOwner: sp.isOwner,
+                    timezoneOffset: sp.timezoneOffset
+                )
+            }
+        }.value
+    }
+
+    /// Incrementally pulls only spans added/modified/deleted since the persisted `(generation, sync_seq)` cursor.
+    /// Returns `.fallback` when the connected Mac does not support `/v1/source/delta`.
+    private func downloadAndCacheMacSourceDelta(
+        _ initialSource: ContextSource,
+        sessionUUID: UUID,
+        client: AgentClient,
+        timeout: TimeInterval,
+        notifyImmediately: Bool,
+        quickBackground: Bool
+    ) async throws -> DeltaSyncOutcome {
+        let savedCursor = try await archive.macSyncedSourceCursor(sourceID: initialSource.id)
+        var afterSeq = savedCursor?.syncSeq ?? 0
+        var expectedGeneration = savedCursor?.generation
+        let pageLimit = (!client.supportsLargePayloads || quickBackground || slowLinkBreatherRequired) ? 200 : 500
+        var didApplyAny = false
+        var pageGuard = 0
+
+        while pageGuard < 256 {
+            if Task.isCancelled { break }
+            pageGuard += 1
+            let page: SourceDeltaPage
+            do {
+                page = try await client.sourceDelta(
+                    sourceID: initialSource.id,
+                    afterSeq: afterSeq,
+                    generation: expectedGeneration,
+                    limit: pageLimit,
+                    timeout: timeout
+                )
+                deltaEndpointSupported = true
+            } catch {
+                if !didApplyAny, let latchImmediately = deltaFallbackMode(for: error) {
+                    if latchImmediately {
+                        deltaEndpointSupported = false
+                    }
+                    return .fallback(latchImmediately: latchImmediately)
+                }
+                if didApplyAny && notifyImmediately {
+                    await onTranscriptsUpdated()
+                }
+                throw error
+            }
+
+            let inputs = await Self.mapSourceTextSpansOffMainActor(page.spans)
+            let deletedIDs = Set(page.deletedSpanIds.compactMap(UUID.init(uuidString:)))
+            let applied = try await archive.applyMacRemoteTranscriptDelta(
+                sessionID: sessionUUID,
+                upsertedSpans: inputs,
+                deletedSpanIDs: deletedIDs,
+                resetExisting: page.resetRequired,
+                macGeneration: page.generation,
+                macVersion: page.version,
+                deltaSource: (
+                    sourceID: initialSource.id,
+                    afterSeq: afterSeq,
+                    nextSeq: page.nextSeq,
+                    hasMore: page.hasMore,
+                    completedRevision: page.hasMore ? nil : page.sourceRevision
+                )
+            )
+            guard applied else { return .handled(false) }
+            if !inputs.isEmpty || !deletedIDs.isEmpty || page.resetRequired {
+                didApplyAny = true
+            }
+            if page.hasMore {
+                knownSourceRevisions.removeValue(forKey: initialSource.id)
+            } else {
+                knownSourceRevisions[initialSource.id] = page.sourceRevision
+                if let remoteEventsHash = initialSource.eventsHash,
+                   !remoteEventsHash.isEmpty,
+                   knownEventHashes[initialSource.id] != remoteEventsHash {
+                    if await refreshMacEventWindowsOnly(
+                        initialSource,
+                        sessionUUID: sessionUUID,
+                        client: client,
+                        timeout: timeout
+                    ) {
+                        didApplyAny = true
+                    }
+                }
+                if notifyImmediately && didApplyAny {
+                    await onTranscriptsUpdated()
+                }
+                return .handled(true)
+            }
+            guard page.nextSeq > afterSeq || page.resetRequired else { break }
+            afterSeq = page.nextSeq
+            expectedGeneration = page.generation
+        }
+
+        if notifyImmediately && didApplyAny {
+            await onTranscriptsUpdated()
+        }
+        return .handled(false)
+    }
+
     private func downloadAndCacheMacSource(
         _ initialSource: ContextSource,
         sessionUUID: UUID,
         client: AgentClient,
         timeout: TimeInterval,
         restoreIfMissing: Bool = false,
-        notifyImmediately: Bool = true
+        notifyImmediately: Bool = true,
+        quickBackground: Bool = false
     ) async throws -> Bool {
+        var tentativeDeltaFallback = false
+        if !restoreIfMissing && deltaEndpointSupported != false {
+            switch try await downloadAndCacheMacSourceDelta(
+                initialSource,
+                sessionUUID: sessionUUID,
+                client: client,
+                timeout: timeout,
+                notifyImmediately: notifyImmediately,
+                quickBackground: quickBackground
+            ) {
+            case .handled(let complete):
+                return complete
+            case .fallback(let latchImmediately):
+                tentativeDeltaFallback = !latchImmediately
+            }
+        }
         var currentSource = initialSource
         var retriedConflict = false
         while true {
@@ -1667,7 +2113,11 @@ final class AudioUploadCoordinator {
                 let (macGen, macVer) = Self.parseRevision(currentSource.revision)
                 var allRawSpans: [SourceTextSpan] = []
                 var seenSpanIDs = Set<String>()
+                var latestEventWindows: [ContextEventWindow]? = nil
+                var latestEventsHash: String? = nil
+                var latestEarlyHour: Int? = nil
                 var textOffset = 0
+                var resumedFromSavedPages = false
                 if !restoreIfMissing {
                     let saved = try await archive.macTranscriptDownloadPages(sourceID: currentSource.id, revision: currentSource.revision)
                     if !saved.isEmpty {
@@ -1688,6 +2138,7 @@ final class AudioUploadCoordinator {
                         allRawSpans = restored.0
                         seenSpanIDs = restored.1
                         textOffset = restored.2
+                        resumedFromSavedPages = textOffset > 0
                     }
                 }
                 var pageGuard = 0
@@ -1695,15 +2146,30 @@ final class AudioUploadCoordinator {
                 while pageGuard < 512 {
                     if Task.isCancelled { break }
                     pageGuard += 1
-                    // Compact 16,000-char pages stay ~35-42 KB gzipped (~3 x 16 KiB HTTP/2 frames),
-                    // pulling a 2+ hour recording in just 2 DERP round-trips without slow-link stalls.
+                    // Pick page size by transport cap + link speed/budget:
+                    // - Relay (!supportsLargePayloads): 16,000 chars (~35-42 KB gzipped)
+                    // - Slow DERP or short quickBackground (10s timeout): 24,000 chars (~45-65 KB gzipped)
+                    //   so pages checkpoint promptly while Mac's 180s snapshot pinning prevents 409 livelocks
+                    // - Fast Tailscale/direct foreground: 96,000 chars (1 round-trip; older Macs clamp to 24,000).
+                    let pageLimit: Int
+                    if !client.supportsLargePayloads {
+                        pageLimit = 16_000
+                    } else if quickBackground || slowLinkBreatherRequired {
+                        pageLimit = 24_000
+                    } else {
+                        pageLimit = 96_000
+                    }
                     let textPage = try await client.sourceText(
                         currentSource,
                         offset: textOffset,
-                        limit: 16_000,
+                        limit: pageLimit,
                         compact: true,
                         timeout: timeout
                     )
+                    if tentativeDeltaFallback {
+                        deltaEndpointSupported = false
+                        tentativeDeltaFallback = false
+                    }
                     guard textPage.sourceRevision == currentSource.revision, textPage.offset == textOffset,
                           textPage.end >= textOffset, textPage.end <= textPage.totalCharacters,
                           textPage.nextOffset == (textPage.end < textPage.totalCharacters ? textPage.end : nil),
@@ -1714,6 +2180,11 @@ final class AudioUploadCoordinator {
                         for sp in batchSpans where seenSpanIDs.insert(sp.id).inserted {
                             allRawSpans.append(sp)
                         }
+                    }
+                    if textOffset == 0, let evWindows = textPage.eventWindows {
+                        latestEventWindows = evWindows
+                        latestEventsHash = textPage.eventsHash ?? currentSource.eventsHash
+                        latestEarlyHour = textPage.earlyHour
                     }
                     if let next = textPage.nextOffset, next > textOffset {
                         if !restoreIfMissing {
@@ -1739,27 +2210,19 @@ final class AudioUploadCoordinator {
                 guard !allRawSpans.isEmpty else {
                     knownSourceRevisions[currentSource.id] = currentSource.revision
                     try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
+                    if let evWindows = latestEventWindows {
+                        _ = await persistMacEventWindows(
+                            sourceID: currentSource.id,
+                            sessionUUID: sessionUUID,
+                            windows: evWindows,
+                            earlyHour: latestEarlyHour ?? TranscriptReadingBoundary.resolvedHour(),
+                            eventsHash: latestEventsHash ?? currentSource.eventsHash
+                        )
+                    }
                     return true
                 }
 
-                let rawSpansToMap = allRawSpans
-                let inputs: [MacRemoteTranscriptSpanInput] = await Task.detached(priority: .utility) {
-                    rawSpansToMap.compactMap { sp in
-                        guard let uid = UUID(uuidString: sp.id),
-                              let rawTxt = sp.text, !rawTxt.isEmpty,
-                              let rec = sp.recordedAt else { return nil }
-                        let cleanTxt = Self.stripLeadingSpeakerBracket(rawTxt, speaker: sp.speaker)
-                        return MacRemoteTranscriptSpanInput(
-                            id: uid,
-                            text: cleanTxt,
-                            recordedAt: Date(timeIntervalSince1970: rec),
-                            endAt: sp.endAt.map { Date(timeIntervalSince1970: $0) },
-                            speaker: sp.speaker,
-                            isOwner: sp.isOwner,
-                            timezoneOffset: sp.timezoneOffset
-                        )
-                    }
-                }.value
+                let inputs = await Self.mapSourceTextSpansOffMainActor(allRawSpans)
                 if !inputs.isEmpty {
                     if restoreIfMissing {
                         let remoteChunks = try await fetchRemoteAudioChunksForRestore(
@@ -1787,6 +2250,25 @@ final class AudioUploadCoordinator {
                     }
                     knownSourceRevisions[currentSource.id] = currentSource.revision
                     try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
+                    if let evWindows = latestEventWindows {
+                        _ = await persistMacEventWindows(
+                            sourceID: currentSource.id,
+                            sessionUUID: sessionUUID,
+                            windows: evWindows,
+                            earlyHour: latestEarlyHour ?? TranscriptReadingBoundary.resolvedHour(),
+                            eventsHash: latestEventsHash ?? currentSource.eventsHash
+                        )
+                    } else if resumedFromSavedPages,
+                              let remoteEventsHash = currentSource.eventsHash,
+                              !remoteEventsHash.isEmpty,
+                              knownEventHashes[currentSource.id] != remoteEventsHash {
+                        _ = await refreshMacEventWindowsOnly(
+                            currentSource,
+                            sessionUUID: sessionUUID,
+                            client: client,
+                            timeout: timeout
+                        )
+                    }
                     if notifyImmediately {
                         await onTranscriptsUpdated()
                     }
@@ -1795,7 +2277,14 @@ final class AudioUploadCoordinator {
                 knownSourceRevisions[currentSource.id] = currentSource.revision
                 try? await archive.setMacSyncedSourceRevision(sourceID: currentSource.id, revision: currentSource.revision)
                 return false
-            } catch AgentClientError.http(409, _, _, _) where !retriedConflict && !Task.isCancelled {
+            } catch let error as AgentClientError {
+                guard case .http(409, _, _, _) = error else {
+                    throw error
+                }
+                recentConflict409Count += 1
+                guard !retriedConflict && !Task.isCancelled else {
+                    throw error
+                }
                 // Active recording advanced revision mid-pagination; refresh metadata once and retry cleanly.
                 retriedConflict = true
                 let refreshedPage = try await client.sources(
@@ -1822,6 +2311,9 @@ final class AudioUploadCoordinator {
             if let persisted = try? await archive.macSyncedSourceRevisions() {
                 knownSourceRevisions = persisted
             }
+            if let persistedHashes = try? await archive.macSyncedEventHashes() {
+                knownEventHashes = persistedHashes
+            }
             hydratedSourceRevisions = true
         }
         var pendingUIRefresh = false
@@ -1847,6 +2339,9 @@ final class AudioUploadCoordinator {
             var seenCursors = Set<String>()
             var fetchedPages = 0
             var syncedUpdatedSessions = 0
+            var syncedEventsOnlyCount = 0
+            let maxEventsOnlyPerSync = quickBackground ? 2 : 8
+            let passiveEventBackfillCutoff = Date().timeIntervalSince1970 - 7 * 86_400
             var restoredSessionsCount = 0
             var foundTargetSource = false
             repeat {
@@ -1863,6 +2358,7 @@ final class AudioUploadCoordinator {
                 if force && targetSourceID == nil && !clearedRevisionsForForce {
                     clearedRevisionsForForce = true
                     knownSourceRevisions.removeAll()
+                    knownEventHashes.removeAll()
                     try? await archive.clearMacSyncedSourceRevisions()
                 }
                 var sawNewOrChangedInPage = false
@@ -1883,10 +2379,45 @@ final class AudioUploadCoordinator {
                     }
                     if !force && targetSourceID == nil && knownSourceRevisions[src.id] == src.revision {
                         syncedOrCurrentSessions.insert(sessionUUID)
+                        if let remoteEventsHash = src.eventsHash,
+                           !remoteEventsHash.isEmpty,
+                           knownEventHashes[src.id] != remoteEventsHash,
+                           syncedEventsOnlyCount < maxEventsOnlyPerSync,
+                           localVersions[sessionUUID] != nil,
+                           (isLocalLibrarySource || remoteSourceIDsBySession[sessionUUID]?.lowercased() == src.id.lowercased()) {
+                            let isPassiveUpgradeBackfill = knownEventHashes[src.id] == nil
+                            let isRecentForBackfill = (src.recordedAt ?? passiveEventBackfillCutoff) >= passiveEventBackfillCutoff
+                            if !isPassiveUpgradeBackfill || isRecentForBackfill {
+                                if await refreshMacEventWindowsOnly(
+                                    src,
+                                    sessionUUID: sessionUUID,
+                                    client: client,
+                                    timeout: sourceTextTimeout
+                                ) {
+                                    syncedEventsOnlyCount += 1
+                                    pendingUIRefresh = true
+                                    if !isPassiveUpgradeBackfill {
+                                        sawNewOrChangedInPage = true
+                                    }
+                                }
+                            }
+                        }
                         continue
                     }
                     if let targetSourceID, src.id.lowercased() == targetSourceID, knownSourceRevisions[src.id] == src.revision {
                         syncedOrCurrentSessions.insert(sessionUUID)
+                        if let remoteEventsHash = src.eventsHash,
+                           !remoteEventsHash.isEmpty,
+                           knownEventHashes[src.id] != remoteEventsHash {
+                            if await refreshMacEventWindowsOnly(
+                                src,
+                                sessionUUID: sessionUUID,
+                                client: client,
+                                timeout: sourceTextTimeout
+                            ) {
+                                pendingUIRefresh = true
+                            }
+                        }
                         break
                     }
 
@@ -1937,7 +2468,8 @@ final class AudioUploadCoordinator {
                             client: client,
                             timeout: sourceTextTimeout,
                             restoreIfMissing: restoreIfMissing,
-                            notifyImmediately: shouldNotifyNow
+                            notifyImmediately: shouldNotifyNow,
+                            quickBackground: quickBackground
                         )
                         if cached {
                             syncedOrCurrentSessions.insert(sessionUUID)
@@ -2139,21 +2671,82 @@ final class AudioUploadCoordinator {
         }
     }
 
+    @discardableResult
+    private func persistMacEventWindows(
+        sourceID: String,
+        sessionUUID: UUID,
+        windows: [ContextEventWindow],
+        earlyHour: Int,
+        eventsHash: String?
+    ) async -> Bool {
+        let mapped: [MacEventWindowInput] = windows.compactMap { win in
+            guard let firstID = UUID(uuidString: win.firstSpanId),
+                  let lastID = UUID(uuidString: win.lastSpanId) else { return nil }
+            let chapters = (win.chapters ?? []).map {
+                TimelineChapter(at: Date(timeIntervalSince1970: $0.at), title: $0.title)
+            }
+            return MacEventWindowInput(
+                startAt: Date(timeIntervalSince1970: win.startAt),
+                endAt: Date(timeIntervalSince1970: win.endAt),
+                firstSpanID: firstID,
+                lastSpanID: lastID,
+                timezoneOffset: win.timezoneOffset,
+                scene: win.scene,
+                chapters: chapters
+            )
+        }
+        do {
+            let persisted = try await archive.replaceMacEventWindows(
+                sessionID: sessionUUID,
+                earlyHour: earlyHour,
+                windows: mapped,
+                eventsHashSourceID: sourceID,
+                eventsHash: eventsHash
+            )
+            if persisted, let eventsHash, !eventsHash.isEmpty {
+                knownEventHashes[sourceID] = eventsHash
+            }
+            return persisted
+        } catch {
+            logger.debug("Failed persisting Mac event windows for \(sourceID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private func refreshMacEventWindowsOnly(
+        _ source: ContextSource,
+        sessionUUID: UUID,
+        client: AgentClient,
+        timeout: TimeInterval
+    ) async -> Bool {
+        do {
+            let page = try await client.sourceText(
+                source,
+                offset: 0,
+                limit: 1,
+                compact: true,
+                eventsOnly: true,
+                timeout: timeout
+            )
+            guard let evWindows = page.eventWindows else { return false }
+            return await persistMacEventWindows(
+                sourceID: source.id,
+                sessionUUID: sessionUUID,
+                windows: evWindows,
+                earlyHour: page.earlyHour ?? TranscriptReadingBoundary.resolvedHour(),
+                eventsHash: page.eventsHash ?? source.eventsHash
+            )
+        } catch {
+            logger.debug("Skipped events-only refresh for \(source.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     private static func parseRevision(_ revision: String) -> (Int64?, Int64?) {
         let parts = revision.split(separator: ":")
         guard parts.count >= 2, let g = Int64(parts[0]), let v = Int64(parts[1]) else {
             return (nil, nil)
         }
         return (g, v)
-    }
-
-    private nonisolated static func stripLeadingSpeakerBracket(_ text: String, speaker: String?) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { return trimmed }
-        let tag = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close]).trimmingCharacters(in: .whitespaces)
-        if let speaker, !speaker.isEmpty, tag == speaker {
-            return String(trimmed[trimmed.index(after: close)...]).trimmingCharacters(in: .whitespaces)
-        }
-        return trimmed
     }
 }

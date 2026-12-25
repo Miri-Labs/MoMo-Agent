@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import importlib.util
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import tempfile
 import time
 import unittest
 import uuid
+import warnings
 from unittest.mock import AsyncMock
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -130,6 +132,60 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         self.event(); await self.out.tick(); self.provider.send.assert_awaited_once()
         with self.assertRaises(ValueError): self.out.register(device, dict(registration, topic=TOPIC))
 
+    async def test_run_wakes_immediately_on_emit_instead_of_waiting_poll_interval(self):
+        dev_id = self.device()
+        await self.out.tick()  # Register device first so loop enters idle sleep.
+        sent = asyncio.Event()
+        revoked = asyncio.Event()
+        async def record_send(_):
+            sent.set()
+            return {'state': 'accepted'}
+        async def record_revoke(_):
+            revoked.set()
+            return {'state': 'revoked'}
+        self.provider.send.side_effect = record_send
+        self.provider.revoke = AsyncMock(side_effect=record_revoke)
+        runner = asyncio.create_task(self.out.run())
+        try:
+            await asyncio.sleep(0.05)  # Let run() settle into its idle wait.
+            # Same-thread emit wakes immediately.
+            t0 = time.monotonic()
+            self.event('instant-wake')
+            await asyncio.wait_for(sent.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+            # Register wakes immediately to sync a second device without waiting 2s.
+            registered = asyncio.Event()
+            async def record_register(_):
+                registered.set()
+                return {'state': 'accepted'}
+            self.provider.register = AsyncMock(side_effect=record_register)
+            t1 = time.monotonic()
+            self.device()
+            await asyncio.wait_for(registered.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t1, 0.5)
+
+            # Cross-thread _signal_wake() also wakes run() via call_soon_threadsafe.
+            woke_from_thread = asyncio.Event()
+            orig_tick = self.out.tick
+            async def observe_tick():
+                woke_from_thread.set()
+                return await orig_tick()
+            self.out.tick = observe_tick
+            t_ct = time.monotonic()
+            await asyncio.to_thread(self.out._signal_wake)
+            await asyncio.wait_for(woke_from_thread.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t_ct, 0.5)
+
+            # Revoke wakes immediately as well.
+            t2 = time.monotonic()
+            self.out.revoke(dev_id)
+            await asyncio.wait_for(revoked.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t2, 0.5)
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
     async def test_public_testflight_topic_is_accepted_end_to_end(self):
         self.provider.topic = PUBLIC_TOPIC
         self.provider.environment = 'production'
@@ -209,6 +265,105 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.out.status(a)['configured'])
         with self.assertRaises(ValueError): self.out.register(a,dict(token='a'*64,topic='another.app',environment='development',registration_id=str(uuid.uuid4())))
 
+    def test_paired_closes_readonly_sqlite_connection_without_resource_warning(self):
+        approved = self.device()
+        unknown = str(uuid.uuid4())
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', ResourceWarning)
+            for _ in range(10):
+                self.assertTrue(self.out.paired(approved))
+                self.assertFalse(self.out.paired(unknown))
+            gc.collect()
+        unclosed = [w for w in caught if 'unclosed database' in str(w.message)]
+        self.assertEqual([], unclosed, f"Expected PushOutbox.paired() to close sqlite connections, got: {unclosed}")
+
+    async def test_badge_count_negotiation_and_per_device_unread_accuracy(self):
+        # Historical messages before device posts its first /read must not inflate badge.
+        for i in range(5):
+            self.store.append_assistant(f'hist-{i}', f'old reply {i}', time.time(), 'run-old')
+        device = self.device()
+
+        # Legacy gateway without supports_badge omits badge field completely.
+        self.provider.supports_badge = False
+        first = self.event('m-1')
+        await self.out.tick()
+        self.assertEqual(1, self.provider.send.await_count)
+        self.assertNotIn('badge', self.provider.send.call_args.args[0])
+
+        # Badge-capable gateway receives active push count before first /read (2, not 7!).
+        self.provider.supports_badge = True
+        second = self.event('m-2')
+        await self.out.tick()
+        self.assertEqual(2, self.provider.send.await_count)
+        self.assertEqual(2, self.provider.send.call_args.args[0].get('badge'))
+
+        # After device marks messages read through `second`, a single new reply reports badge=1.
+        self.out.read(device, second['seq'])
+        self.event('m-3')
+        await self.out.tick()
+        self.assertEqual(3, self.provider.send.await_count)
+        self.assertEqual(1, self.provider.send.call_args.args[0].get('badge'))
+
+        # Two unread assistant replies report badge=2 (unified with iOS assistant-only unread count).
+        self.event('m-4')
+        await self.out.tick()
+        self.assertEqual(4, self.provider.send.await_count)
+        self.assertEqual(2, self.provider.send.call_args.args[0].get('badge'))
+
+        # Verify EXPLAIN QUERY PLAN uses index for pre-read delivery query (no full table scan).
+        plan_rows = self.store.db.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT count(*)
+               FROM notification_deliveries d
+               JOIN push_events e ON e.event_key = d.event_key
+               WHERE d.device_id = ?
+                 AND d.state IN ('pending', 'retry', 'accepted')
+                 AND e.active = 1
+                 AND e.expires > ?
+                 AND e.message_seq IS NOT NULL""",
+            (device, time.time()),
+        ).fetchall()
+        plan_text = ' '.join(str(r[-1]) for r in plan_rows)
+        self.assertIn('idx_notification_deliveries_device_state', plan_text)
+        self.assertNotIn('SCAN d', plan_text)
+
+        # Verify GatewayProvider.check() detects badge capability from /v1/status and resets on failure.
+        instance_id = self.connection['instance_id']
+        cred = f"m1_{instance_id.replace('-', '')}_{'y' * 43}"
+        status_state = {'enabled': False, 'http_status': 200}
+
+        async def handle_status(request):
+            if status_state['http_status'] != 200:
+                return web.json_response({'error': 'unauthorized'}, status=status_state['http_status'])
+            resp = dict(configured=True, instance_id=instance_id, topic=PUBLIC_TOPIC, environment='production')
+            if status_state['enabled']:
+                resp['badge'] = True
+            return web.json_response(resp)
+
+        app = web.Application()
+        app.router.add_get('/v1/status', handle_status)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            url = str(server.make_url('')).rstrip('/')
+            cfg_path = self.root / 'badge-status-gateway.json'
+            cfg_path.write_text(json.dumps({'url': url, 'credential': cred, 'environment': 'production', 'topic': PUBLIC_TOPIC}))
+            cfg_path.chmod(0o600)
+            from push_notifications import GatewayProvider
+            gp = GatewayProvider(json.loads(cfg_path.read_text()), instance_id, config_path=cfg_path)
+            self.assertTrue(await gp.check())
+            self.assertFalse(gp.supports_badge)
+            status_state['enabled'] = True
+            self.assertTrue(await gp.check())
+            self.assertTrue(gp.supports_badge)
+            status_state['http_status'] = 401
+            self.assertFalse(await gp.check())
+            self.assertFalse(gp.ready)
+            self.assertFalse(gp.supports_badge)
+        finally:
+            await server.close()
+
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.provider=Provider(); self.g=gateway.Gateway(Path(self.temp.name)/'gateway.db',self.provider)
@@ -272,6 +427,28 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(400, (await self.client.post('/v1/notifications',headers=self.headers,json=value)).status)
         self.provider.send.assert_not_awaited()
 
+    async def test_gateway_badge_validation_status_and_retry_with_updated_badge(self):
+        await self.register()
+        status = await (await self.client.get('/v1/status', headers=self.headers)).json()
+        self.assertTrue(status.get('badge'))
+
+        # Invalid badge values rejected with 400.
+        for bad in (-1, 1000, True, "2", 1.5):
+            v = self.payload(); v['badge'] = bad
+            self.assertEqual(400, (await self.client.post('/v1/notifications', headers=self.headers, json=v)).status)
+
+        # Retry with fresher badge succeeds without 409 Conflict.
+        value = self.payload(); value['badge'] = 1
+        self.provider.send.return_value = {'state': 'retry', 'retry_after': 60}
+        r1 = await self.client.post('/v1/notifications', headers=self.headers, json=value)
+        self.assertEqual('retry', (await r1.json())['state'])
+        value['badge'] = 3
+        self.provider.send.return_value = {'state': 'accepted'}
+        r2 = await self.client.post('/v1/notifications', headers=self.headers, json=value)
+        self.assertEqual(200, r2.status)
+        self.assertEqual('accepted', (await r2.json())['state'])
+        self.assertEqual(3, self.provider.send.call_args.kwargs.get('badge'))
+
 
 class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
     def provider(self, responses):
@@ -288,7 +465,7 @@ class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
             'json': lambda _: {'reason':reason} if reason else {}})()
 
     async def test_visible_alert_is_private_and_acceptance_is_not_delivery(self):
-        provider = self.provider([self.response(200), self.response(200)])
+        provider = self.provider([self.response(200), self.response(200), self.response(200)])
         payload = dict(v=1,kind='final',conversation_id='conversation-fixture',delivery_id=str(uuid.uuid4()),message_id='persisted-message')
         self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload))
         call = provider.client.post.call_args
@@ -296,11 +473,16 @@ class APNsProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('10', call.kwargs['headers']['apns-priority'])
         self.assertEqual({'title':'MoMo','body':'MoMo 有新回复'}, call.kwargs['json']['aps']['alert'])
         self.assertEqual(1, call.kwargs['json']['aps']['content-available'])
+        self.assertNotIn('badge', call.kwargs['json']['aps'])
         self.assertEqual(payload, call.kwargs['json']['momo'])
         self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload, preview='明天 9 点开会别忘了'))
         call2 = provider.client.post.call_args
         self.assertEqual({'title':'MoMo','body':'明天 9 点开会别忘了'}, call2.kwargs['json']['aps']['alert'])
         self.assertEqual(payload, call2.kwargs['json']['momo'])
+        self.assertEqual({'state':'accepted'}, await provider.send({'token':'test-device-token'}, payload, preview='新消息', badge=4))
+        call3 = provider.client.post.call_args
+        self.assertEqual(4, call3.kwargs['json']['aps']['badge'])
+        self.assertNotIn('badge', call3.kwargs['json']['momo'])
 
     async def test_formal_apns_uses_the_formal_signed_topic(self):
         provider = self.provider([self.response(200)]); provider.topic = 'com.momoagent.ios'

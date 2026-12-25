@@ -97,6 +97,7 @@ fun SettingsScreen(
         }
         SettingsSubPage.None -> Unit
     }
+    androidx.activity.compose.BackHandler(onBack = onClose)
 
     val connectionLabel = when (chatState?.connection) {
         ConnectionState.Ready -> stringResource(R.string.settings_connected)
@@ -343,7 +344,7 @@ fun SettingsScreen(
                                     }
                                 }
                             }
-                            if (ctxState?.illustrationFailure == true) {
+                            if (ctxState.illustrationFailure) {
                                 Text(stringResource(R.string.task_hint_failed), color = palette.failure, modifier = Modifier.padding(16.dp))
                             }
                             if (illSettings.retryableCount > 0) {
