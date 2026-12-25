@@ -752,7 +752,9 @@ class SuperAgentGateway:
         self._reading_cover_backfill_draining: set[asyncio.Task] = set()
         self._reading_cover_backfill_last_attempt: dict[str, float] = {}
         self._today_todos_task: asyncio.Task | None = None
+        self._today_todos_stop: threading.Event | None = None
         self._today_todos_last_attempt: dict[str, float] = {}
+        self._bg_thread_events: set[threading.Event] = set()
         self._today_dynamic_refresh_task: asyncio.Task | None = None
         self._today_dynamic_refresh_last_attempt: dict[str, float] = {}
         self._weekly_wrapped_task: asyncio.Task | None = None
@@ -901,10 +903,21 @@ class SuperAgentGateway:
         self._stopping = True
         self.store.events.close()
 
+    def _bg_thread_call(self, fn, *args, **kwargs):
+        done = threading.Event()
+        self._bg_thread_events.add(done)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            done.set()
+            self._bg_thread_events.discard(done)
+
     async def on_cleanup(self, _: web.Application) -> None:
         self._stopping = True
         if self._interest_reading_stop is not None:
             self._interest_reading_stop.set()
+        if self._today_todos_stop is not None:
+            self._today_todos_stop.set()
         self._cancel_reading_cover_backfill()
         if self._interest_reading_task is not None and not self._interest_reading_task.done():
             self._interest_reading_task.cancel()
@@ -934,6 +947,16 @@ class SuperAgentGateway:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        pending_bg = list(self._bg_thread_events)
+        if pending_bg:
+            def _drain_bg() -> None:
+                deadline = time.monotonic() + 5.0
+                for ev in pending_bg:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        ev.wait(remaining)
+
+            await asyncio.to_thread(_drain_bg)
         try:
             self.flush_pending_transcripts(force=True)
         except Exception as exc:
@@ -3275,6 +3298,7 @@ class SuperAgentGateway:
 
         try:
             facts, clip_map, sticker_map = await asyncio.to_thread(
+                self._bg_thread_call,
                 weekly_wrapped.extract_weekly_facts,
                 self.data,
                 start_day,
@@ -3534,7 +3558,7 @@ class SuperAgentGateway:
         while not self._stopping:
             try:
                 if not self._background_hold():
-                    due = await asyncio.to_thread(self.scheduled_tasks.claim_due_tasks)
+                    due = await asyncio.to_thread(self._bg_thread_call, self.scheduled_tasks.claim_due_tasks)
                     for task, slot_key, work_id in due:
                         if self._stopping:
                             break
@@ -3842,9 +3866,11 @@ class SuperAgentGateway:
 
         async def _runner() -> list | None:
             stop_todos = threading.Event()
+            self._today_todos_stop = stop_todos
             try:
                 result = await asyncio.wait_for(
                     asyncio.to_thread(
+                        self._bg_thread_call,
                         interest_reading.generate_today_todos,
                         self.data,
                         day=day,
@@ -3927,7 +3953,7 @@ class SuperAgentGateway:
         async def _runner() -> dict | None:
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(gen_fn, self.data, **gen_kwargs),
+                    asyncio.to_thread(self._bg_thread_call, gen_fn, self.data, **gen_kwargs),
                     timeout=INTEREST_READING_GENERATION_TIMEOUT,
                 )
                 if result is not None:
