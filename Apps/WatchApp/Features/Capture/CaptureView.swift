@@ -357,7 +357,7 @@ struct CaptureView: View {
             CheekFrostedCircleButton(
                 systemImage: "clock",
                 size: buttonSize,
-                isEmphasizedCoral: false,
+                style: isPaused ? .subdued : .frosted,
                 accessibilityLabel: String(localized: "切换表盘模式")
             ) {
                 WKInterfaceDevice.current().play(.click)
@@ -365,7 +365,6 @@ struct CaptureView: View {
                 revealFaceControls()
             }
             .accessibilityIdentifier("capture.watchFaceToggle")
-            .opacity(isPaused ? 0.45 : 1)
             .disabled(busy || isPaused || runtime.captureActivity == .starting || runtime.isFinalizingCapture)
 
             Spacer(minLength: 0)
@@ -374,7 +373,7 @@ struct CaptureView: View {
                 CheekFrostedCircleButton(
                     systemImage: isPaused ? "mic.slash" : "mic",
                     size: buttonSize,
-                    isEmphasizedCoral: isPaused,
+                    style: isPaused ? .coral : .frosted,
                     accessibilityLabel: isPaused ? String(localized: "恢复聆听") : String(localized: "静音暂歇")
                 ) {
                     togglePauseMute()
@@ -385,7 +384,7 @@ struct CaptureView: View {
                 CheekFrostedCircleButton(
                     systemImage: "text.alignleft",
                     size: buttonSize,
-                    isEmphasizedCoral: false,
+                    style: .frosted,
                     accessibilityLabel: String(localized: "录音信息")
                 ) {
                     WKInterfaceDevice.current().play(.click)
@@ -785,22 +784,44 @@ private struct CapturePillStyle: ViewModifier {
 
 /// Translucent warm-gray frosted circular button floating directly on MoMo's bright cheeks.
 private struct CheekFrostedCircleButton: View {
+    enum Style { case frosted, coral, subdued }
+
     let systemImage: String
     let size: CGFloat
-    let isEmphasizedCoral: Bool
+    let style: Style
     let accessibilityLabel: String
     let action: () -> Void
+
+    private var fillColor: Color {
+        switch style {
+        case .frosted: MoMoPeekColors.frosted.opacity(0.44)
+        case .coral: MoMoPeekColors.coral.opacity(0.86)
+        case .subdued: MoMoPeekColors.charcoal.opacity(0.08)
+        }
+    }
+
+    private var borderColor: Color {
+        switch style {
+        case .frosted: .white.opacity(0.45)
+        case .coral: .white.opacity(0.40)
+        case .subdued: MoMoPeekColors.charcoal.opacity(0.14)
+        }
+    }
+
+    private var iconColor: Color {
+        style == .subdued ? MoMoPeekColors.charcoal.opacity(0.30) : .white
+    }
 
     var body: some View {
         Button(action: action) {
             ZStack {
                 Circle()
-                    .fill(isEmphasizedCoral ? MoMoPeekColors.coral.opacity(0.84) : MoMoPeekColors.frosted.opacity(0.44))
-                    .overlay { Circle().strokeBorder(.white.opacity(isEmphasizedCoral ? 0.40 : 0.45), lineWidth: 1) }
-                    .shadow(color: MoMoPeekColors.charcoal.opacity(0.08), radius: 4, x: 0, y: 2)
+                    .fill(fillColor)
+                    .overlay { Circle().strokeBorder(borderColor, lineWidth: 1) }
+                    .shadow(color: MoMoPeekColors.charcoal.opacity(style == .subdued ? 0 : 0.08), radius: 4, x: 0, y: 2)
                 Image(systemName: systemImage)
                     .font(.system(size: size * 0.44, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(iconColor)
             }
             .frame(width: size, height: size)
             .frame(minWidth: 42, minHeight: 42)

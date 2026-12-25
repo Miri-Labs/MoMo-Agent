@@ -1209,6 +1209,49 @@ final class WatchNativeCaptureTests: XCTestCase {
         ))
         XCTAssertEqual(instantAOD.png, settledAOD.png, "AOD entry must not freeze on previousMode's open eyes or unsunk height.")
 
+        // 1b. Dimmed silhouette modes (.aod and .muted) must composite as one layer without X-ray overlap seams
+        // where leftEar / rightEar / baseSkirt overlap head.
+        func rgbaBuffer(for cgImage: CGImage) -> [UInt8] {
+            var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+            pixels.withUnsafeMutableBytes { buffer in
+                let ctx = CGContext(
+                    data: buffer.baseAddress, width: cgImage.width, height: cgImage.height,
+                    bitsPerComponent: 8, bytesPerRow: cgImage.width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+            }
+            return pixels
+        }
+        func luma(in pixels: [UInt8], image: CGImage, ptX: CGFloat, ptY: CGFloat) -> Int {
+            let px = min(image.width - 1, max(0, Int((ptX * 2).rounded())))
+            let py = min(image.height - 1, max(0, Int((ptY * 2).rounded())))
+            let offset = (py * image.width + px) * 4
+            return Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2])
+        }
+        let aodPixels = rgbaBuffer(for: settledAOD.cgImage)
+        // In AOD (unitScale ≈ 1.147, head center y ≈ 172pt): (-39, -35) is inside leftEar∩head,
+        // (0, -35) is head-only, and (0, +35) is baseSkirt∩head; all three must be uniform matte color.
+        let aodEarOverlap = luma(in: aodPixels, image: settledAOD.cgImage, ptX: 55, ptY: 132)
+        let aodHeadOnly = luma(in: aodPixels, image: settledAOD.cgImage, ptX: 99, ptY: 132)
+        let aodSkirtOverlap = luma(in: aodPixels, image: settledAOD.cgImage, ptX: 99, ptY: 212)
+        XCTAssertGreaterThan(aodHeadOnly, 40, "Positive control: AOD silhouette body must be visible above black background.")
+        XCTAssertLessThanOrEqual(abs(aodEarOverlap - aodHeadOnly), 3, "AOD must not show an ear-overlap X-ray seam inside the head.")
+        XCTAssertLessThanOrEqual(abs(aodSkirtOverlap - aodHeadOnly), 3, "AOD must not show a skirt-overlap X-ray seam inside the head.")
+
+        let mutedRender = try render(MoMoPeekCanvas(
+            mode: .muted, previousMode: .muted, modeChangedAt: 99.0,
+            reaction: nil, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: false, reduceMotion: false, animated: false, now: 100.0
+        ))
+        let mutedPixels = rgbaBuffer(for: mutedRender.cgImage)
+        // Right across the top boundary of baseSkirt (head center y ≈ 165pt, skirt top y = +6 -> ~172pt),
+        // luminance must vary smoothly with no hard jump from double-alpha compositing.
+        let aboveSkirt = luma(in: mutedPixels, image: mutedRender.cgImage, ptX: 99, ptY: 168)
+        let insideSkirt = luma(in: mutedPixels, image: mutedRender.cgImage, ptX: 99, ptY: 176)
+        XCTAssertGreaterThan(aboveSkirt, 400, "Positive control: muted silhouette must remain bright snow-white.")
+        XCTAssertLessThanOrEqual(abs(insideSkirt - aboveSkirt), 12, "Muted mode must not show a hard skirt-overlap seam.")
+
         // 2. Reduce Motion or paused TimelineView must not freeze a mid-wink reaction or ripple.
         let reaction = MoMoReactionEvent(kind: .wink, startedAt: 100.0, id: 1)
         let calmListening = try render(MoMoPeekCanvas(
@@ -1231,24 +1274,10 @@ final class WatchNativeCaptureTests: XCTestCase {
 
         // 3. Active tap ripple draws a visible charcoal ring at elapsed = 0.10s and disappears after 0.52s.
         func ringContrast(for cgImage: CGImage, ringY: CGFloat) -> Int {
-            var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
-            pixels.withUnsafeMutableBytes { buffer in
-                let ctx = CGContext(
-                    data: buffer.baseAddress, width: cgImage.width, height: cgImage.height,
-                    bitsPerComponent: 8, bytesPerRow: cgImage.width * 4,
-                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                )!
-                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
-            }
-            func luma(ptX: CGFloat, ptY: CGFloat) -> Int {
-                let px = min(cgImage.width - 1, max(0, Int((ptX * 2).rounded())))
-                let py = min(cgImage.height - 1, max(0, Int((ptY * 2).rounded())))
-                let offset = (py * cgImage.width + px) * 4
-                return Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2])
-            }
+            let pixels = rgbaBuffer(for: cgImage)
             let cx = size.width * 0.5
-            let neighborAvg = (luma(ptX: cx, ptY: ringY - 5) + luma(ptX: cx, ptY: ringY + 5)) / 2
-            return neighborAvg - luma(ptX: cx, ptY: ringY)
+            let neighborAvg = (luma(in: pixels, image: cgImage, ptX: cx, ptY: ringY - 5) + luma(in: pixels, image: cgImage, ptX: cx, ptY: ringY + 5)) / 2
+            return neighborAvg - luma(in: pixels, image: cgImage, ptX: cx, ptY: ringY)
         }
         let p = 0.10 / 0.52
         let eased = 1.0 - pow(1.0 - p, 3)

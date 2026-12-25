@@ -322,19 +322,23 @@ struct MoMoPeekCanvas: View {
                 return 1.0
             }()
 
+            let bodyOpacity = previousMode.bodyOpacity + (mode.bodyOpacity - previousMode.bodyOpacity) * t
             // Anchor head at 62.5% height so top ~25-27% stays pure black sky for clock & ••• menu.
-            var root = context
-            root.opacity = previousMode.bodyOpacity + (mode.bodyOpacity - previousMode.bodyOpacity) * t
-            root.translateBy(x: w * 0.5, y: h * 0.625 + sinkOffset)
-            root.scaleBy(x: unitScale, y: unitScale)
-            root.translateBy(x: 0, y: -liftUnits)
-            root.rotate(by: .degrees(expression.headTilt))
-            root.scaleBy(x: scaleX, y: scaleY)
+            let applyCharacterTransform: (inout GraphicsContext) -> Void = { target in
+                target.translateBy(x: w * 0.5, y: h * 0.625 + sinkOffset)
+                target.scaleBy(x: unitScale, y: unitScale)
+                target.translateBy(x: 0, y: -liftUnits)
+                target.rotate(by: .degrees(expression.headTilt))
+                target.scaleBy(x: scaleX, y: scaleY)
+            }
 
             // Lightweight rim halo in place of a per-frame offscreen Gaussian shadow pass.
             if !isAOD {
+                var haloCtx = context
+                haloCtx.opacity = bodyOpacity
+                applyCharacterTransform(&haloCtx)
                 let haloRect = CGRect(x: -112, y: -124, width: 224, height: 150)
-                root.fill(
+                haloCtx.fill(
                     Path(ellipseIn: haloRect),
                     with: .radialGradient(
                         Gradient(colors: [Color.white.opacity(0.11), .clear]),
@@ -354,19 +358,35 @@ struct MoMoPeekCanvas: View {
                     endRadius: 176
                 )
 
-            root.fill(MoMoPeekGeometry.baseSkirt, with: bodyShading)
-            drawEar(MoMoPeekGeometry.leftEar, pivot: MoMoPeekGeometry.leftEarPivot, angle: -earPerk, shading: bodyShading, in: root)
-            drawEar(MoMoPeekGeometry.rightEar, pivot: MoMoPeekGeometry.rightEarPivot, angle: earPerk * 0.85, shading: bodyShading, in: root)
-            root.fill(MoMoPeekGeometry.head, with: bodyShading)
+            let drawCharacter: (GraphicsContext) -> Void = { base in
+                var target = base
+                applyCharacterTransform(&target)
+                target.fill(MoMoPeekGeometry.baseSkirt, with: bodyShading)
+                drawEar(MoMoPeekGeometry.leftEar, pivot: MoMoPeekGeometry.leftEarPivot, angle: -earPerk, shading: bodyShading, in: target)
+                drawEar(MoMoPeekGeometry.rightEar, pivot: MoMoPeekGeometry.rightEarPivot, angle: earPerk * 0.85, shading: bodyShading, in: target)
+                target.fill(MoMoPeekGeometry.head, with: bodyShading)
 
-            let leftCenter = CGPoint(x: -MoMoPeekGeometry.eyeHalfSpacingX + gazeX, y: MoMoPeekGeometry.eyeBaseY + gazeY)
-            let rightCenter = CGPoint(x: MoMoPeekGeometry.eyeHalfSpacingX + gazeX, y: MoMoPeekGeometry.eyeBaseY + gazeY)
-            for (center, spec) in [(leftCenter, expression.left), (rightCenter, expression.right)] {
-                let path = MoMoPeekGeometry.eyePath(center: center, spec: spec, blinkScale: blinkScale)
-                let shading: GraphicsContext.Shading = isAOD
-                    ? .color(.black)
-                    : .radialGradient(Self.eyeGlossGradient, center: CGPoint(x: center.x - 3.5, y: center.y - 7.0), startRadius: 1, endRadius: 24)
-                root.fill(path, with: shading)
+                let leftCenter = CGPoint(x: -MoMoPeekGeometry.eyeHalfSpacingX + gazeX, y: MoMoPeekGeometry.eyeBaseY + gazeY)
+                let rightCenter = CGPoint(x: MoMoPeekGeometry.eyeHalfSpacingX + gazeX, y: MoMoPeekGeometry.eyeBaseY + gazeY)
+                for (center, spec) in [(leftCenter, expression.left), (rightCenter, expression.right)] {
+                    let path = MoMoPeekGeometry.eyePath(center: center, spec: spec, blinkScale: blinkScale)
+                    let shading: GraphicsContext.Shading = isAOD
+                        ? .color(.black)
+                        : .radialGradient(Self.eyeGlossGradient, center: CGPoint(x: center.x - 3.5, y: center.y - 7.0), startRadius: 1, endRadius: 24)
+                    target.fill(path, with: shading)
+                }
+            }
+
+            // Composite overlapping silhouette sub-shapes in one layer whenever dimmed (muted/AOD)
+            // so ears and skirt never show semi-transparent X-ray overlap seams inside the head.
+            if bodyOpacity < 0.999 {
+                var composite = context
+                composite.opacity = bodyOpacity
+                composite.drawLayer { layer in
+                    drawCharacter(layer)
+                }
+            } else {
+                drawCharacter(context)
             }
 
             if animated && !isAOD && !reduceMotion, let reaction {
