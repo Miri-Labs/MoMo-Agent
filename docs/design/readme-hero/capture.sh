@@ -8,7 +8,9 @@ FILM=${1:?film project}; APP=${2:?MoMoAgentMac binary}; BEZELS=${3:?folder with 
 REPO=${0:A:h:h:h:h}
 DEMO=$REPO/docs/design/readme-showcase/demo
 srv=""; dir=""
-trap '[[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$dir"' EXIT
+cleanup() { [[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$dir"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 mkdir -p "$FILM/public/mac" "$FILM/public/watch" "$FILM/public/scenes"
 port=19470
 snap() {

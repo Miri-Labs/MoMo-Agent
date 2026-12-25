@@ -43,7 +43,6 @@ const T = {
   swap: 340,
   replyIn: 344,
   replySettled: 358,
-  ptrOut: 340,
   // Act 4: Tangible result window opens on the macOS desktop
   resultOpen: 384,
   resultConfirm: 398,
@@ -281,7 +280,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
         { who: 'Sam', parts: [{ text: '“Dropping the template picker too?”' }] },
         { who: 'You', parts: [{ text: '“No, ' }, { text: 'keep it — move it to their first project', hlAt: T.hl2 }, { text: '.”' }] },
       ],
-      turnHeadline: 'Back at your desk. MoMo beat you to it.',
+      turnHeadline: 'Back at your desk.\nMoMo beat you to it.',
       turnMeta: 'studio/web · signup/two-steps → main',
       turnMetaMono: true,
       turnBadge: 'Draft PR ready',
@@ -299,7 +298,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
         { who: '阿哲', parts: [{ text: '「那选模板也一起砍了？」' }] },
         { who: '你', parts: [{ text: '「别，' }, { text: '模板得留着，挪到第一次建项目再弹', hlAt: T.hl2 }, { text: '。」' }] },
       ],
-      turnHeadline: '回到工位，MoMo 已经替你写好了。',
+      turnHeadline: '回到工位，\nMoMo 已经替你写好了。',
       turnMeta: 'studio/web · signup/two-steps → main',
       turnMetaMono: true,
       turnBadge: '草稿 PR 已就绪',
@@ -319,7 +318,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
         { who: 'Alex', parts: [{ text: '“I’m flying Tuesday — could we do Thursday at 10 AM, and CC Claire?”' }] },
         { who: 'You', parts: [{ text: '“Done — ' }, { text: 'Thursday at 10 AM, and I’ll CC Claire', hlAt: T.hl2 }, { text: '.”' }] },
       ],
-      turnHeadline: 'Back at your desk. MoMo beat you to it.',
+      turnHeadline: 'Back at your desk.\nMoMo beat you to it.',
       turnMeta: 'Q4 Proposal (CC Claire) · Thu 10:00 AM invite',
       turnBadge: 'Ready to send',
       notifTitle: 'Proposal email & Thu invite ready',
@@ -336,7 +335,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
         { who: '陈总', parts: [{ text: '「周二我出差，改周四上午十点行吗？顺便抄送林总监。」' }] },
         { who: '你', parts: [{ text: '「没问题，' }, { text: '周四上午十点，记着抄送林总监', hlAt: T.hl2 }, { text: '。」' }] },
       ],
-      turnHeadline: '回到工位，MoMo 已经替你备好了。',
+      turnHeadline: '回到工位，\nMoMo 已经替你备好了。',
       turnMeta: '报价邮件（抄送林总监）· 周四 10:00 会议邀请',
       turnBadge: '等你确认',
       notifTitle: '报价邮件与周四会议邀请已备好',
@@ -604,7 +603,7 @@ const TurnScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number; portr
   const lineP = at(frame, T.cutToTurn + 4, 15, ease.expoOut);
   const pillP = at(frame, T.turnPill, 14, ease.expoOut);
   const exitP = at(frame, T.cutToMac - 8, 8, ease.in);
-  const headline = portrait ? s.turnHeadline.replace(/(desk\. |工位，)/, '$1\n') : s.turnHeadline;
+  const headline = portrait ? s.turnHeadline : s.turnHeadline.replace('\n', lang === 'en' ? ' ' : '');
 
   return (
     <AbsoluteFill style={{ background: DAYLIGHT, fontFamily: sansOf(lang), display: 'flex', alignItems: 'center', justifyContent: 'center', padding: portrait ? '0 64px' : 0 }}>
@@ -682,6 +681,18 @@ const P_MAC_TOP = 432;
 const MacSlice: React.FC<{ src: string; x: number; y: number; w: number; h: number; style?: React.CSSProperties }> = ({ src, x, y, w, h, style }) => (
   <div style={{ position: 'absolute', left: x, top: y, width: w, height: h, overflow: 'hidden', ...style }}>
     <Img src={src} style={{ position: 'absolute', left: -x, top: -y, width: MAC_W, height: MAC_H, maxWidth: 'none' }} />
+  </div>
+);
+
+const WhiteMask: React.FC<{ x: number; y: number; w: number; h: number }> = ({ x, y, w, h }) => (
+  <div style={{ position: 'absolute', left: x, top: y, width: w, height: h, background: '#FFFFFF' }} />
+);
+
+const TrafficLights: React.FC<{ style?: React.CSSProperties }> = ({ style }) => (
+  <div style={{ display: 'flex', alignItems: 'center', gap: 9, ...style }}>
+    {['#FF5F57', '#FEBC2E', '#28C840'].map((col) => (
+      <span key={col} style={{ width: 13, height: 13, borderRadius: 99, background: col, boxShadow: 'inset 0 0 0 0.5px rgba(0,0,0,0.12)' }} />
+    ))}
   </div>
 );
 
@@ -831,11 +842,7 @@ const ResultShell: React.FC<{
           flexShrink: 0,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-          {['#FF5F57', '#FEBC2E', '#28C840'].map((col) => (
-            <span key={col} style={{ width: 13, height: 13, borderRadius: 99, background: col, boxShadow: 'inset 0 0 0 0.5px rgba(0,0,0,0.12)' }} />
-          ))}
-        </div>
+        <TrafficLights />
         {toolbar}
         <div style={{ width: 64 }} />
       </div>
@@ -846,7 +853,6 @@ const ResultShell: React.FC<{
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          background: '#FFFFFF',
         }}
       >
         <div>{children}</div>
@@ -866,7 +872,7 @@ const GitHubPRWindow: React.FC<{ lang: Lang; frame: number; portrait: boolean }>
     const fg = kind === 'del' ? '#82071E' : kind === 'add' ? '#116329' : '#57606A';
     const sig = kind === 'del' ? '−' : kind === 'add' ? '+' : ' ';
     return (
-      <div key={`${kind}-${num}-${code}`} style={{ display: 'flex', background: bg, fontFamily: MONO, fontSize: portrait ? 16.5 : 16.5, lineHeight: portrait ? '40px' : '34px', color: fg }}>
+      <div key={`${kind}-${num}-${code}`} style={{ display: 'flex', background: bg, fontFamily: MONO, fontSize: 16.5, lineHeight: portrait ? '40px' : '34px', color: fg }}>
         <span style={{ width: portrait ? 44 : 54, textAlign: 'right', paddingRight: 10, background: gutterBg, color: 'rgba(31,35,40,0.45)', flexShrink: 0 }}>{num}</span>
         <span style={{ width: 24, textAlign: 'center', fontWeight: 700, flexShrink: 0 }}>{sig}</span>
         <span style={{ whiteSpace: 'pre', paddingRight: 14 }}>{code}</span>
@@ -1101,9 +1107,9 @@ const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number;
   const headerIn = at(frame, T.msgIn + 5, 8, ease.expoOut);
   const tsP = at(frame, T.msgIn + 5, 7, ease.out);
   const msgPop = popOut(at(frame, T.msgPop, T.msgSettled - T.msgPop));
-  const msgOp = clamp(at(frame, T.msgPop, 5, ease.out));
+  const msgOp = at(frame, T.msgPop, 5, ease.out);
   const replyPop = popOut(at(frame, T.replyIn, T.replySettled - T.replyIn), 0.75);
-  const replyOp = clamp(at(frame, T.replyIn, 4, ease.out));
+  const replyOp = at(frame, T.replyIn, 4, ease.out);
 
   const toScreenX = (x: number) => (portrait ? P_MAC_LEFT + (x - P_CROP_X) * P_MAC_SCALE : MAC_LEFT + x);
   const toScreenY = (y: number) => (portrait ? P_MAC_TOP + y * P_MAC_SCALE : MAC_TOP + y);
@@ -1131,7 +1137,7 @@ const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number;
       {/* Empty -> Proactive pop-in: centered MoMo lifts away, compact header docks, proactive card springs out from nothing */}
       {frame >= T.msgIn && frame < T.msgSettled && (
         <>
-          <div style={{ position: 'absolute', left: 780, top: 450, width: 224, height: 360, background: '#FFFFFF' }} />
+          <WhiteMask x={780} y={450} w={224} h={360} />
           {mascotOut < 0.995 && (
             <MacSlice
               src={emptyImg}
@@ -1170,7 +1176,7 @@ const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number;
       {/* Physical CTA button press */}
       {frame >= T.click - 3 && frame < T.swap && (
         <>
-          <div style={{ position: 'absolute', left: b.x, top: b.y, width: b.w, height: b.h, background: '#FFFFFF' }} />
+          <WhiteMask x={b.x} y={b.y} w={b.w} h={b.h} />
           <MacSlice src={cardImg} x={b.x} y={b.y} w={b.w} h={b.h} style={{ transform: `scale(${mix(press, 1, 0.955)})` }} />
         </>
       )}
@@ -1178,7 +1184,7 @@ const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number;
       {/* Click -> confirmation reply springs in underneath the flipped Proceeded card */}
       {frame >= T.swap && frame < T.replySettled && (
         <>
-          <div style={{ position: 'absolute', left: 196, top: 784, width: 1256, height: 150, background: '#FFFFFF' }} />
+          <WhiteMask x={196} y={784} w={1256} h={150} />
           {frame >= T.replyIn && (
             <MacSlice
               src={decidedImg}
@@ -1237,13 +1243,7 @@ const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number;
         }}
       >
         {macStage}
-        {portrait && (
-          <div style={{ position: 'absolute', left: 22, top: 20, display: 'flex', alignItems: 'center', gap: 9, zIndex: 10 }}>
-            {['#FF5F57', '#FEBC2E', '#28C840'].map((col) => (
-              <span key={col} style={{ width: 13, height: 13, borderRadius: 99, background: col, boxShadow: 'inset 0 0 0 0.5px rgba(0,0,0,0.12)' }} />
-            ))}
-          </div>
-        )}
+        {portrait && <TrafficLights style={{ position: 'absolute', left: 22, top: 20, zIndex: 10 }} />}
       </div>
 
       {ringOn && (
@@ -1274,7 +1274,7 @@ const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number;
           clicks={[T.click]}
           size={portrait ? 44 : 48}
           ring={false}
-          exitAt={T.ptrOut}
+          exitAt={T.swap}
           exitDur={7}
         />
       )}
