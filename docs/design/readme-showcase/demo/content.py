@@ -106,6 +106,18 @@ ZH = {
         '"detail": "studio/web · signup/two-steps → main", "reply": "开草稿 PR", '
         '"submit_label": "开草稿 PR", "dismiss_label": "稍后"}\n'
         "```")],
+    "lunch_pr_opened": (14.82, "assistant",
+        "草稿 PR 已开好：**`studio/web#142`** —— 两步注册，模板保留在首次建项目。"),
+    "lunch_followup": [(14.8, "assistant",
+        "**听见你中午答应陈总回来发报价单，我顺手把邮件和会议邀请都备好了。**\n\n"
+        "报价单 PDF 已附上，也记住了他临时改到周四上午 10:00 并抄送林总监。你确认一眼就能发出去。\n\n"
+        "```momo-choices\n"
+        '{"id": "send-followup", "kind": "decision", "title": "要发送邮件并约好周四会议吗？", '
+        '"detail": "收件人：陈总 · 抄送：林总监 · 日历：周四 10:00", "reply": "发送并预约", '
+        '"submit_label": "发送并预约", "dismiss_label": "稍后"}\n'
+        "```")],
+    "lunch_followup_opened": (14.82, "assistant",
+        "已全部发出：报价邮件已发送（已抄送林总监），周四 10:00 会议已加入 **日历**。"),
     "stickers": [
         # (file, hour_start, hour_end, place, summary, lat, lon)
         ("sticker-morning.png", 8.15, 8.5, "家", "早上在书桌前过发布说明", 39.9925, 116.4740),
@@ -222,6 +234,18 @@ EN = {
         '"detail": "studio/web · signup/two-steps → main", "reply": "Open draft PR", '
         '"submit_label": "Open draft PR", "dismiss_label": "Later"}\n'
         "```")],
+    "lunch_pr_opened": (14.82, "assistant",
+        "Draft PR opened: **`studio/web#142`** — two-step signup with the template picker on a user’s first project."),
+    "lunch_followup": [(14.8, "assistant",
+        "**Heard you promise Alex the Q4 proposal at lunch — I prepared the email.**\n\n"
+        "Attached the PDF, moved the meeting to Thursday at 10 AM as he asked, and added Claire on CC. Ready whenever you are.\n\n"
+        "```momo-choices\n"
+        '{"id": "send-followup", "kind": "decision", "title": "Send this email and Thursday’s invite?", '
+        '"detail": "To: Alex · CC: Claire · Calendar: Thu 10:00 AM", "reply": "Send & invite", '
+        '"submit_label": "Send & invite", "dismiss_label": "Later"}\n'
+        "```")],
+    "lunch_followup_opened": (14.82, "assistant",
+        "Sent: Proposal email is out (CC Claire) and Thursday’s 10 AM meeting is on **Calendar**."),
     "stickers": [
         ("sticker-morning.png", 8.15, 8.5, "Home", "Reviewing release notes at the desk", 37.7793, -122.4193),
         ("sticker-meeting.png", 8.8, 9.1, "Office", "Stand-up on analytics and design review", 37.7890, -122.4010),

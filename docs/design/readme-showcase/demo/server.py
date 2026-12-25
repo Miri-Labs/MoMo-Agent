@@ -37,12 +37,12 @@ def main():
     ap.add_argument("--port", type=int, default=19400)
     ap.add_argument("--dir", type=pathlib.Path, default=pathlib.Path("/tmp/momo-readme-demo"))
     ap.add_argument("--tz", default="Asia/Shanghai")
-    ap.add_argument("--chat", choices=("showcase", "lunch-pr"), default="showcase",
-                    help="lunch-pr: the README hero's proactive PR message")
-    ap.add_argument("--decided", action="store_true", help="with --chat lunch-pr: the PR card is already confirmed")
+    ap.add_argument("--chat", choices=("showcase", "lunch-pr", "lunch-followup"), default="showcase",
+                    help="lunch-pr / lunch-followup: the README hero's proactive message scenarios")
+    ap.add_argument("--decided", action="store_true", help="with --chat lunch-pr or lunch-followup: the card is already confirmed")
     a = ap.parse_args()
-    if a.decided and a.chat != "lunch-pr":
-        ap.error("--decided needs --chat lunch-pr")
+    if a.decided and a.chat == "showcase":
+        ap.error("--decided needs --chat lunch-pr or lunch-followup")
     c = CONTENT[a.lang]
     from zoneinfo import ZoneInfo
     zone = ZoneInfo(a.tz)
@@ -73,15 +73,19 @@ def main():
     # Chat
     messages, runs = [], []
     run = None
-    chat = c["lunch_pr"] if a.chat == "lunch-pr" else c["chat"]
+    chat_key = {"showcase": "chat", "lunch-pr": "lunch_pr", "lunch-followup": "lunch_followup"}[a.chat]
+    chat = list(c[chat_key])
+    if a.decided:
+        chat.append(c[f"{chat_key}_opened"])
     for seq, (hour, role, text) in enumerate(chat, start=1):
         if role == "user":
             run = f"run-{seq}"
             runs.append(dict(run_id=run, session_id=session_id, status="completed", output=None, error=None, created_at=at(hour)))
         messages.append(dict(id=f"m{seq}", seq=seq, role=role, content=text, created_at=at(hour), run_id=run, operation_id=None))
     last_seq = messages[-1]["seq"] if messages else 0
-    choice_states = {"m1:open-pr": dict(message_id="m1", card_key="open-pr", card_id="open-pr", card_kind="decision",
-                                        disposition="proceed", status="submitted", updated_at=at(14.9))
+    card_id = "open-pr" if a.chat == "lunch-pr" else "send-followup"
+    choice_states = {f"m1:{card_id}": dict(message_id="m1", card_key=card_id, card_id=card_id, card_kind="decision",
+                                           disposition="proceed", status="submitted", updated_at=at(14.9))
                      } if a.decided else {}
 
     # Today

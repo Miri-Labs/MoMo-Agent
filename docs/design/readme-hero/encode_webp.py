@@ -9,12 +9,10 @@ previous source frame; pixels outside it are identical in the source, so the can
 Identical frames are merged into a longer duration.
 
 Crisp UI patches (Watch meter ticks, Act 2 headline, and Mac clicks) stay lossless (-lossless -z 9) with 0 RGB error
-inside the replaced patch; full-canvas transitions and large photographic wood/wallpaper patches fall back to
-high-quality non-blending VP8 (LOSSY_Q, -sharp_yuv) so total file size stays compact with zero ghosting.
-
-Output is assembled into a temp file, decoded back frame-by-frame, and verified before atomically replacing `out`:
-no 16x16 block of any frame may stray by more than GATE, no frame may fall under MIN_PSNR, and every lossless patch
-must match its source bit-for-bit (0).
+inside the replaced patch; full-canvas transitions and large photographic wood/wallpaper patches use high-quality
+non-blending VP8 (LOSSY_Q, -sharp_yuv). After muxing into a temp file, every frame is decoded and checked; any
+individual frame that falls under MIN_PSNR or exceeds GATE is automatically upgraded (q=96, then lossless) and
+re-verified before atomically replacing `out`.
 
   uv run --with pillow --with numpy python3 encode_webp.py out/frames-en docs/assets/lunch-pr-en.webp
 """
@@ -30,8 +28,9 @@ import numpy as np
 from PIL import Image, ImageSequence
 
 FPS = 30
-LOSSY_Q = 91
-PHOTO_LOSSLESS_LIMIT = 18_000  # lossless patches larger than this are photographic; use LOSSY_Q if <40% size
+LOSSY_Q = 89
+RESCUE_QS = (92, 95, None)
+PHOTO_LOSSLESS_LIMIT = 14_000  # lossless patches larger than this are photographic; use LOSSY_Q if <40% size
 GATE = 10.0  # max mean error (0-255) of any 16x16 block of any frame
 MIN_PSNR = 42.0
 
@@ -74,8 +73,12 @@ def plan(frames: list[pathlib.Path]):
     return out
 
 
-def cwebp_lossy(src: pathlib.Path, dst: pathlib.Path):
-    subprocess.run(["cwebp", "-quiet", "-q", str(LOSSY_Q), "-m", "6", "-sharp_yuv", str(src), "-o", str(dst)], check=True)
+def cwebp(src: pathlib.Path, dst: pathlib.Path, q: int | None):
+    if q is None:
+        cmd = ["cwebp", "-quiet", "-lossless", "-z", "9", str(src), "-o", str(dst)]
+    else:
+        cmd = ["cwebp", "-quiet", "-q", str(q), "-m", "6", "-sharp_yuv", str(src), "-o", str(dst)]
+    subprocess.run(cmd, check=True)
 
 
 def decoded_frames(webp: pathlib.Path, repeats: list[int]):
@@ -106,6 +109,14 @@ def verify(webp: pathlib.Path, frames: list[pathlib.Path], steps, actual_lossles
     return out
 
 
+def mux(steps, files: list[pathlib.Path], dst: pathlib.Path):
+    cmd = ["webpmux"]
+    for (i, (x0, y0, _, _), _, repeat), f in zip(steps, files, strict=True):
+        ms = round((i + repeat) * 1000 / FPS) - round(i * 1000 / FPS)
+        cmd += ["-frame", str(f), f"+{ms}+{x0}+{y0}+0-b"]
+    subprocess.run(cmd + ["-loop", "0", "-bgcolor", "255,255,255,255", "-o", str(dst)], check=True, capture_output=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("frames", type=pathlib.Path)
@@ -123,29 +134,38 @@ def main():
             png, webp = tmp / f"{i:05d}.png", tmp / f"{i:05d}.webp"
             Image.open(frames[i]).convert("RGB").crop((x0, y0, x1, y1)).save(png)
             if prefer_ll:
-                subprocess.run(["cwebp", "-quiet", "-lossless", "-z", "9", str(png), "-o", str(webp)], check=True)
+                cwebp(png, webp, None)
                 if webp.stat().st_size > PHOTO_LOSSLESS_LIMIT:
                     alt = tmp / f"{i:05d}.q.webp"
-                    cwebp_lossy(png, alt)
+                    cwebp(png, alt, LOSSY_Q)
                     if alt.stat().st_size < webp.stat().st_size * 0.40:
                         alt.replace(webp)
-                        return webp, False
-                return webp, True
-            cwebp_lossy(png, webp)
-            return webp, False
+                        return png, webp, False
+                return png, webp, True
+            cwebp(png, webp, LOSSY_Q)
+            return png, webp, False
 
         with concurrent.futures.ThreadPoolExecutor() as pool:
             encoded = list(pool.map(encode, steps))
-        files = [f for f, _ in encoded]
-        actual_lossless = [ll for _, ll in encoded]
-        cmd = ["webpmux"]
-        for (i, (x0, y0, _, _), _, repeat), f in zip(steps, files, strict=True):
-            ms = round((i + repeat) * 1000 / FPS) - round(i * 1000 / FPS)
-            cmd += ["-frame", str(f), f"+{ms}+{x0}+{y0}+0-b"]
+        pngs = [p for p, _, _ in encoded]
+        files = [f for _, f, _ in encoded]
+        actual_lossless = [ll for _, _, ll in encoded]
+        step_of_frame = [si for si, (_, _, _, rep) in enumerate(steps) for _ in range(rep)]
         staged = tmp / "out.webp"
-        subprocess.run(cmd + ["-loop", "0", "-bgcolor", "255,255,255,255", "-o", str(staged)], check=True, capture_output=True)
 
-        errs = verify(staged, frames, steps, actual_lossless)
+        # Verify, upgrading only offending lossy steps smoothly (92 -> 95 -> lossless) if a sharp edge needs it.
+        for rescue_q in (*RESCUE_QS, "done"):
+            mux(steps, files, staged)
+            errs = verify(staged, frames, steps, actual_lossless)
+            bad_steps = sorted({step_of_frame[fi] for fi, (ps, blk, _) in enumerate(errs) if ps < MIN_PSNR or blk > GATE})
+            if not bad_steps or rescue_q == "done":
+                break
+            for si in bad_steps:
+                if actual_lossless[si]:
+                    continue
+                cwebp(pngs[si], files[si], rescue_q)
+                actual_lossless[si] = rescue_q is None
+
         psnr = min(e[0] for e in errs)
         worst = max(range(len(errs)), key=lambda i: errs[i][1])
         worst_ll_err = max(e[2] for e in errs)
