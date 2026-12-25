@@ -37,11 +37,11 @@ def main():
     ap.add_argument("--port", type=int, default=19400)
     ap.add_argument("--dir", type=pathlib.Path, default=pathlib.Path("/tmp/momo-readme-demo"))
     ap.add_argument("--tz", default="Asia/Shanghai")
-    ap.add_argument("--chat", choices=("showcase", "lunch-pr", "lunch-followup"), default="showcase",
-                    help="lunch-pr / lunch-followup: the README hero's proactive message scenarios")
+    ap.add_argument("--chat", choices=("showcase", "empty", "lunch-pr", "lunch-followup"), default="showcase",
+                    help="empty / lunch-pr / lunch-followup: the README hero's Mac chat states")
     ap.add_argument("--decided", action="store_true", help="with --chat lunch-pr or lunch-followup: the card is already confirmed")
     a = ap.parse_args()
-    if a.decided and a.chat == "showcase":
+    if a.decided and a.chat not in ("lunch-pr", "lunch-followup"):
         ap.error("--decided needs --chat lunch-pr or lunch-followup")
     c = CONTENT[a.lang]
     from zoneinfo import ZoneInfo
@@ -71,11 +71,11 @@ def main():
     session_id = "momo-main-" + assistant_lower
 
     # Chat
-    CHATS = {"showcase": ("chat", None), "lunch-pr": ("lunch_pr", "open-pr"), "lunch-followup": ("lunch_followup", "send-followup")}
+    CHATS = {"showcase": ("chat", None), "empty": (None, None), "lunch-pr": ("lunch_pr", "open-pr"), "lunch-followup": ("lunch_followup", "send-followup")}
     messages, runs = [], []
     run = None
     chat_key, card_id = CHATS[a.chat]
-    chat = list(c[chat_key])
+    chat = list(c[chat_key]) if chat_key else []
     if a.decided and card_id:
         chat.append(c[f"{chat_key}_opened"])
     for seq, (hour, role, text) in enumerate(chat, start=1):
