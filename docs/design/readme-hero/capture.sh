@@ -8,33 +8,41 @@ FILM=${1:?film project}; APP=${2:?MoMoAgentMac binary}; BEZELS=${3:?folder with 
 REPO=${0:A:h:h:h:h}
 DEMO=$REPO/docs/design/readme-showcase/demo
 srv=""; dir=""
-trap '[[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$dir"' EXIT
+cleanup() { [[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$dir"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 mkdir -p "$FILM/public/mac" "$FILM/public/watch" "$FILM/public/scenes"
 port=19470
+snap() {
+  local scenario=$1 lang=$2 out=$3 extra=${4:-}
+  port=$((port + 10)); dir=$(mktemp -d)
+  local args=(--lang "$lang" --port "$port" --dir "$dir" --chat "$scenario")
+  [[ -n $extra ]] && args+=("$extra")
+  uv run --quiet --with aiohttp python3 "$DEMO/server.py" "${args[@]}" >"$dir/server.log" 2>&1 &
+  srv=$!
+  for _ in {1..50}; do [ -f "$dir/mac/connection.json" ] && break; sleep 0.2; done
+  if [ ! -f "$dir/mac/connection.json" ] || ! kill -0 $srv 2>/dev/null; then
+    echo "demo server failed on port $port ($scenario $lang $extra):" >&2
+    cat "$dir/server.log" >&2
+    exit 1
+  fi
+  local applang=zh-Hans locale=zh_CN
+  [ "$lang" = en ] && applang=en locale=en_US
+  rm -f "$out"
+  TZ=Asia/Shanghai MOMO_UI_PREVIEW=1 MOMO_PREVIEW_SIZE=820x620 "$APP" --data-dir "$dir/mac" --selection chat --snapshot "$out" \
+    -AppleLanguages "($applang)" -AppleLocale "$locale" >/dev/null 2>&1 || true
+  kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
+  rm -rf "$dir"; dir=""
+  [ -s "$out" ] || { echo "capture failed: $scenario $lang $extra" >&2; exit 1; }
+}
+for lang in en zh; do
+  snap empty "$lang" "$FILM/public/mac/mac-$lang-empty.png"
+done
 for scenario in lunch-pr lunch-followup; do
-  [ $scenario = lunch-pr ] && prefix="mac" || prefix="mac-followup"
+  [ "$scenario" = lunch-pr ] && prefix="mac" || prefix="mac-followup"
   for lang in en zh; do
-    for state in card decided; do
-      port=$((port + 10)); dir=$(mktemp -d)
-      args=(--lang $lang --port $port --dir "$dir" --chat $scenario)
-      [ $state = decided ] && args+=(--decided)
-      uv run --quiet --with aiohttp python3 "$DEMO/server.py" "${args[@]}" >"$dir/server.log" 2>&1 &
-      srv=$!
-      for _ in {1..50}; do [ -f "$dir/mac/connection.json" ] && break; sleep 0.2; done
-      if [ ! -f "$dir/mac/connection.json" ] || ! kill -0 $srv 2>/dev/null; then
-        echo "demo server failed on port $port ($scenario $lang $state):" >&2
-        cat "$dir/server.log" >&2
-        exit 1
-      fi
-      [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
-      out="$FILM/public/mac/$prefix-$lang-$state.png"
-      rm -f "$out"
-      TZ=Asia/Shanghai MOMO_UI_PREVIEW=1 MOMO_PREVIEW_SIZE=820x620 "$APP" --data-dir "$dir/mac" --selection chat --snapshot "$out" \
-        -AppleLanguages "($applang)" -AppleLocale $locale >/dev/null 2>&1 || true
-      kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
-      rm -rf "$dir"; dir=""
-      [ -s "$out" ] || { echo "capture failed: $scenario $lang $state" >&2; exit 1; }
-    done
+    snap "$scenario" "$lang" "$FILM/public/mac/$prefix-$lang-card.png"
+    snap "$scenario" "$lang" "$FILM/public/mac/$prefix-$lang-decided.png" --decided
   done
 done
 cp "$BEZELS/watch-s11-slate.png" "$FILM/public/watch/bezel.png"

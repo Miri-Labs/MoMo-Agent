@@ -24,12 +24,29 @@ MoMo is an open-source personal agent that runs on your Mac. Record a conversati
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-followup-en.png" />
-  <img src="docs/assets/lunch-followup-en.webp" width="100%" alt="Illustrative scenario. At 12:18 over coffee, you promise Alex you will email the Q4 proposal and invite him for Tuesday, then adjust on the spot to Thursday at 10:00 AM with Claire CC’d while Apple Watch records. Back at your Mac at 2:48 PM, MoMo notifies you and proactively has the email and invite waiting in Chat. You press Send & invite, MoMo confirms both are done, and the sent email (PDF attached, Claire on CC) and Thursday 10:00 AM Calendar invite appear on your desktop." />
+  <img src="docs/assets/lunch-followup-en.webp" width="100%" alt="Illustrative scenario. At 12:18 over coffee, you promise Alex you will email the Q4 proposal and invite him for Tuesday, then adjust on the spot to Thursday at 10:00 AM with Claire CC’d while Apple Watch records. Back at your Mac at 2:48 PM, a notification slides in and MoMo proactively pops the prepared email and invite card into an empty Chat with zero prompt. You click Send & invite, MoMo confirms in Chat, and the sent email (PDF attached, Claire on CC) and Thursday 10:00 AM Calendar invite open on your desktop." />
 </picture>
 
-You return to your desk and MoMo already has the follow-up ready. It attached the PDF, caught the last-second switch to Thursday at 10:00 AM, and added Claire on CC. All that’s left is to review it and click **Send & invite**.
+You return to your desk and MoMo proactively pops up the follow-up. It attached the PDF, caught the last-second switch to Thursday at 10:00 AM, and added Claire on CC. All that’s left is to review it and click **Send & invite**.
 
-<sub>Illustrative demo with MoMo’s Watch UI and Mac app. The conversation, email, and invite are fictional. MoMo needs your explicit approval before sending email or calendar invites.</sub>
+### Or for developers: from lunch chat to draft PR
+
+> “Five steps to sign up is brutal. Half of new users drop off.”
+>
+> “Got it — I’ll cut it to email and a code when I’m back.”
+>
+> “Dropping the template picker too?”
+>
+> “No, keep it — move it to their first project.”
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-en.png" />
+  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. At 12:18 over lunch, you promise Sam you will cut signup to email and a code when you are back while keeping the template picker for the first project, as Apple Watch records. Back at your Mac at 2:48 PM, a notification slides in and MoMo proactively pops the ready draft PR card into an empty Chat with zero prompt. You click Open draft PR, MoMo confirms studio/web#142, and the draft PR opens on GitHub with both code diffs and passing checks." />
+</picture>
+
+Signup takes two steps, and the template picker moves to **New project**. Review the diff and click **Open draft PR** whenever you are ready.
+
+<sub>Illustrative demos with MoMo’s Watch UI and Mac app. Conversations, emails, invites, and PRs are fictional. MoMo always needs your explicit approval before sending email, booking calendar invites, or opening a PR on GitHub.</sub>
 
 ## Try MoMo for the first time
 

@@ -1,13 +1,13 @@
 # README hero animations
 
-16.0 s silent launch stories (1280 × 720, 30 fps) and their reduced-motion stills, built from [Film.tsx](Film.tsx) with real MoMo Watch and Mac captures plus fictional demo data:
+Two 16.0 s silent launch stories (30 fps) rendered from the same responsive Remotion source [Film.tsx](Film.tsx) with real MoMo Watch and Mac captures plus fictional demo data — supporting both **16:9 landscape** (`1280 × 720` WebP + reduced-motion PNG for GitHub README) and **9:16 portrait** (`1080 × 1920` MP4 for mobile/social):
 
-- **Shipped README hero (`docs/assets/lunch-followup-{en,zh}.{webp,png}`):** coffee with Alex (`陈总`) → explicit promise to email the Q4 proposal PDF and book Tuesday, adjusted on the spot to **Thursday 10:00 AM** with **Claire (`林总监`) CC'd** → proactive Mac draft → one-click **Send & invite** → Apple Mail (Sent with PDF & CC) and the rescheduled Thursday 10:00 AM Apple Calendar invite appear on the desktop.
-- **Optional developer variant (`main` / `main-zh` compositions in [Film.tsx](Film.tsx)):** lunch talk with Sam (`阿哲`) → explicit promise to cut signup to two steps while keeping the template picker for the first project → proactive Mac draft PR → one-click **Open draft PR** → MoMo confirms `studio/web#142` and the GitHub Draft PR opens with both code diffs and passing checks (renderable via the rebuild command below; binary assets are not checked in while the README features `lunch-followup`).
+- **Everyday workplace scenario (`docs/assets/lunch-followup-{en,zh}.{webp,png}`):** coffee with Alex (`陈总`) → explicit promise to email the Q4 proposal PDF and book Tuesday, adjusted on the spot to **Thursday 10:00 AM** with **Claire (`林总监`) CC'd** → Mac opens on empty Chat and MoMo proactively pops up the prepared draft → one-click **Send & invite** → confirmation reply pops in, then Apple Mail (Sent with PDF & CC) and the rescheduled Thursday 10:00 AM Apple Calendar invite open on the desktop.
+- **Developer scenario (`docs/assets/lunch-pr-{en,zh}.{webp,png}`):** lunch talk with Sam (`阿哲`) → explicit promise to cut signup to two steps while keeping the template picker for the first project → Mac opens on empty Chat and MoMo proactively pops up the draft PR card → one-click **Open draft PR** → confirmation reply pops in (`studio/web#142`), then Safari opens the GitHub Draft PR with both code diffs and passing checks.
 
 ## Sources
 
-- **Mac:** real `820 × 620` captures per scenario and language (proactive proposal card and confirmed `Proceeded` + follow-up reply), taken from the app in isolated `MOMO_UI_PREVIEW` mode against the loopback demo server (`../readme-showcase/demo`, `--chat lunch-pr|lunch-followup [--decided]`).
+- **Mac:** real `820 × 620` captures per language and scenario (`empty` chat state, proactive proposal card, and confirmed `Proceeded` + follow-up reply), taken from the app in isolated `MOMO_UI_PREVIEW` mode against the loopback demo server (`../readme-showcase/demo`, `--chat empty|lunch-pr|lunch-followup [--decided]`).
 - **Watch:** the README showcase recording screenshot with lunchtime `12:18` and its meter redrawn from `CaptureDotsFrame` and `CaptureMeter` (29 × 15 dots, 10 Hz stepped clock, 0.72 decay) synchronized to the four spoken turns, plus `MoMoWatchMark` behind it. The bezel is Apple Design Resources' `watch-s11-slate.png`, which may be used in mock-ups but is not redistributed here.
 - **Scenes:** original daylight backdrops in `scenes/lunch-table.jpg` (sunlit cafe table) and `scenes/mac-wallpaper.jpg` (airy macOS desktop wallpaper).
 
@@ -24,19 +24,25 @@ Needs `MoMoAgentMacBeta` built as in [the showcase guide](../readme-showcase/REA
 node <cinetic>/kit/scripts/new-film.mjs /tmp/momo-hero --name MoMo
 cp docs/design/readme-hero/Film.tsx /tmp/momo-hero/src/films/main/Film.tsx
 #    in /tmp/momo-hero/src/films.ts: import { Film, FilmZh, FollowupEn, FollowupZh, duration, FPS }
-#    and register main, main-zh, followup, followup-zh
+#    and register main, main-zh, followup, followup-zh (plus *-vertical with width: 1080, height: 1920)
 
-# 2. stage the 820x620 Mac captures (both scenarios), scene backdrops, Watch screen and bezel
+# 2. stage the 820x620 Mac captures (empty + both scenarios), scene backdrops, Watch screen and bezel
 docs/design/readme-hero/capture.sh /tmp/momo-hero \
   "/path/to/MoMo Agent Beta.app/Contents/MacOS/MoMoAgentMac" /path/to/bezels
 
-# 3. render PNG frames and encode the shipped README hero (swap in main:lunch-pr-en / main-zh:lunch-pr-zh for the developer variant)
+# 3. render 16:9 PNG frames and encode README WebPs + reduced-motion stills
 cd /tmp/momo-hero
-for spec in followup:lunch-followup-en followup-zh:lunch-followup-zh; do
+for spec in followup:lunch-followup-en followup-zh:lunch-followup-zh main:lunch-pr-en main-zh:lunch-pr-zh; do
   comp=${spec%%:*}; out=${spec##*:}
   npx remotion render src/index.ts $comp out/frames-$out --sequence --image-format=png --scale=0.6666666667
   uv run --with pillow --with numpy python3 <repo>/docs/design/readme-hero/encode_webp.py \
     out/frames-$out <repo>/docs/assets/$out.webp
-  cp out/frames-$out/element-280.png <repo>/docs/assets/$out.png
+  cp out/frames-$out/element-288.png <repo>/docs/assets/$out.png
+done
+
+# 4. (optional) render 9:16 portrait MP4s (1080x1920) for mobile/social sharing
+for spec in followup-vertical:momo-followup-en-9x16 followup-zh-vertical:momo-followup-zh-9x16 main-vertical:momo-pr-en-9x16 main-zh-vertical:momo-pr-zh-9x16; do
+  comp=${spec%%:*}; out=${spec##*:}
+  npx remotion render src/index.ts $comp out/vertical/$out.mp4 --codec=h264 --crf=17 --pixel-format=yuv420p
 done
 ```
