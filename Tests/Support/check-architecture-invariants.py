@@ -6889,6 +6889,23 @@ def main() -> int:
     for violation in _find_watch_capture_observation_isolation_violations(watch_capture_view):
         FAILURES.append(f"Watch CaptureView observation isolation: {violation}")
 
+    # 68. macOS composer image/file drag-and-drop overlay (ahead of NSTextField field editor & WKWebView) and paste
+    chat_renderer_swift = read("Apps/ClientUI/ChatRendererView.swift")
+    desktop_views_swift = read("Apps/MacApp/Desktop/DesktopViews.swift")
+    mac_app_swift = read("Apps/MacApp/Desktop/MoMoAgentMacApp.swift")
+    check(
+        ".onDrop(of: [.fileURL]" not in client_controls
+        and "MacComposerDropOverlay(" in client_controls
+        and "MacComposerDropOverlay(" in desktop_views_swift
+        and "onPaste:" in client_controls
+        and "addAttachmentsAsync(" in client_controls
+        and "NSFilePromiseReceiver.readableDraggedTypes" in composer_surface
+        and "override func hitTest(" in composer_surface
+        and "unregisterDraggedTypes()" in chat_renderer_swift
+        and "performPasteInKeyWindow()" in mac_app_swift,
+        "macOS composer attachments: must use AppKit MacComposerDropOverlay (ahead of NSTextField field editor & WKWebView) with NSFilePromiseReceiver + raw image support, Cmd+V / Edit->Paste interception, WKWebView unregisterDraggedTypes, and off-MainActor addAttachmentsAsync",
+    )
+
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
         for item in FAILURES:

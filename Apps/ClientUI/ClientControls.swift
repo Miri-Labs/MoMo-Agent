@@ -54,7 +54,9 @@ struct ClientComposer: View {
     var onCompose: () -> Void = {}
     var onPreviewAttachment: ((AgentAttachment) -> Void)? = nil
     var onError: ((String) -> Void)? = nil
-    #if !os(macOS)
+    #if os(macOS)
+    var dropBridge: MacComposerDropBridge? = nil
+    #else
     var composerController: NativeComposerController? = nil
     var editingState: ComposerEditingState? = nil
     var bridge: ComposerHostBridge? = nil
@@ -65,7 +67,9 @@ struct ClientComposer: View {
     let send: () -> Void
     #if os(macOS)
     @State private var showingFiles = false
-    @State private var importingAttachments = false
+    @State private var activeImportCount = 0
+    @State private var pendingAttachmentSlots = 0
+    @State private var activeImportTasks: [UUID: Task<Void, Never>] = [:]
     @FocusState private var focused: Bool
     @State private var attachHovered = false
     @State private var sendHovered = false
@@ -73,6 +77,7 @@ struct ClientComposer: View {
     @State private var heldReasonMessage: String?
     @State private var heldReasonDismissTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var importingAttachments: Bool { activeImportCount > 0 }
     #else
     @State private var ownedNativeController = NativeComposerController()
     private var nativeController: NativeComposerController { composerController ?? ownedNativeController }
@@ -117,21 +122,15 @@ struct ClientComposer: View {
                 guard !wasFocused, nowFocused else { return }
                 onCompose()
             }
+            .onDisappear {
+                heldReasonDismissTask?.cancel()
+                for task in activeImportTasks.values { task.cancel() }
+                activeImportTasks.removeAll()
+            }
             .fileImporter(isPresented: $showingFiles, allowedContentTypes: ClientAttachmentImporter.allowedTypes, allowsMultipleSelection: true) { result in
                 do {
                     let urls = try result.get()
-                    guard urls.count + attachments.count <= AgentAttachment.maxAttachmentCount else {
-                        onError?(String(localized: "一次最多添加 9 个附件。"))
-                        return
-                    }
-                    importingAttachments = true
-                    Task {
-                        defer { importingAttachments = false }
-                        do {
-                            let values = try await Task.detached(priority: .userInitiated) { try urls.map(ClientAttachmentImporter.file) }.value
-                            try store?.addAttachments(values)
-                        } catch { onError?(error.localizedDescription) }
-                    }
+                    importAttachmentPayload(.files(urls), focusAfter: false)
                 } catch { onError?(error.localizedDescription) }
             }
         #else
@@ -202,7 +201,14 @@ struct ClientComposer: View {
                     if store != nil { attachmentButton }
                     ComposerReturnKeyHandler(
                         send: { if canSend { send() } },
-                        onCancel: replyTo != nil ? { store?.cancelReply() } : nil
+                        onCancel: replyTo != nil ? { store?.cancelReply() } : nil,
+                        onPaste: store != nil ? { perform in
+                            handleComposerPaste(perform: perform)
+                        } : nil,
+                        dropBridge: dropBridge,
+                        onExternalDrop: store != nil ? { payload in
+                            importAttachmentPayload(payload, focusAfter: true)
+                        } : nil
                     ) {
                         inputField
                     }
@@ -217,42 +223,125 @@ struct ClientComposer: View {
             }
             .momoElevatedCard(
                 cornerRadius: radius,
-                isFocused: focused || isDragOver,
+                isFocused: focused || isDragOver || (dropBridge?.isExternalDragTargeted == true),
                 shadowStrength: focused ? 1.35 : 1.0
             )
-            .onDrop(of: [.fileURL], isTargeted: $isDragOver) { providers in
-                guard store != nil else { return false }
-                let remaining = AgentAttachment.maxAttachmentCount - attachments.count
-                guard remaining > 0 else {
-                    presentHeldReason(String(localized: "一次最多添加 9 个附件"))
-                    return false
-                }
-                importingAttachments = true
-                Task {
-                    defer { importingAttachments = false }
-                    var urls: [URL] = []
-                    for provider in providers.prefix(remaining) {
-                        if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier),
-                           let data = item as? Data,
-                           let url = URL(dataRepresentation: data, relativeTo: nil) {
-                            urls.append(url)
-                        }
-                    }
-                    guard !urls.isEmpty else { return }
-                    do {
-                        let values = try await Task.detached(priority: .userInitiated) { try urls.map(ClientAttachmentImporter.file) }.value
-                        try store?.addAttachments(values)
-                    } catch {
-                        onError?(error.localizedDescription)
+            .overlay {
+                if store != nil, dropBridge == nil {
+                    MacComposerDropOverlay(isTargeted: $isDragOver) { payload in
+                        importAttachmentPayload(payload, focusAfter: true)
                     }
                 }
-                return true
             }
         }
         .animation(reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.0), value: expanded)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: focused)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: heldReasonMessage != nil)
         .tint(MoMoPalette.ink)
+    }
+
+    private func handleComposerPaste(perform: Bool) -> Bool {
+        guard store != nil else { return false }
+        if !perform {
+            return MacComposerPasteboard.hasAttachablePaste(in: .general)
+        }
+        guard let payload = MacComposerPasteboard.extractForPaste(from: .general) else {
+            return false
+        }
+        importAttachmentPayload(payload, focusAfter: true)
+        return true
+    }
+
+    private func importAttachmentPayload(_ payload: MacAttachmentDropPayload, focusAfter: Bool) {
+        guard let targetStore = store else {
+            payload.discard()
+            return
+        }
+        let remaining = AgentAttachment.maxAttachmentCount - targetStore.draftAttachments.count - pendingAttachmentSlots
+        let incomingCount: Int = switch payload {
+        case .files(let urls): urls.count
+        case .rawImages(let images): images.count
+        case .promisedFiles(let batch): batch.expectedCount
+        }
+        guard incomingCount > 0 else {
+            payload.discard()
+            return
+        }
+        if remaining <= 0 {
+            payload.discard()
+            presentHeldReason(String(localized: "一次最多添加 9 个附件"))
+            return
+        }
+        if incomingCount > remaining {
+            payload.discard()
+            onError?(String(localized: "一次最多添加 9 个附件。"))
+            return
+        }
+
+        let taskID = UUID()
+        pendingAttachmentSlots += incomingCount
+        activeImportCount += 1
+        let importTask = Task { @MainActor in
+            var tempDirectoryToClean: URL?
+            defer {
+                pendingAttachmentSlots = max(0, pendingAttachmentSlots - incomingCount)
+                activeImportCount = max(0, activeImportCount - 1)
+                activeImportTasks.removeValue(forKey: taskID)
+                if let dir = tempDirectoryToClean {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+            }
+            do {
+                let resolvedPayload: MacAttachmentDropPayload
+                if case .promisedFiles(let batch) = payload {
+                    tempDirectoryToClean = batch.tempDirectory
+                    let (urls, hadError) = await batch.receive()
+                    guard !Task.isCancelled else { return }
+                    let availableAfterPromise = AgentAttachment.maxAttachmentCount
+                        - targetStore.draftAttachments.count
+                        - max(0, pendingAttachmentSlots - incomingCount)
+                    if !urls.isEmpty {
+                        guard urls.count <= availableAfterPromise else {
+                            onError?(String(localized: "一次最多添加 9 个附件。"))
+                            return
+                        }
+                        resolvedPayload = .files(urls)
+                    } else if !batch.fallbackImages.isEmpty {
+                        guard batch.fallbackImages.count <= availableAfterPromise else {
+                            onError?(String(localized: "一次最多添加 9 个附件。"))
+                            return
+                        }
+                        resolvedPayload = .rawImages(batch.fallbackImages)
+                    } else {
+                        if hadError { onError?(ClientAttachmentImportError.unreadable.localizedDescription) }
+                        return
+                    }
+                } else {
+                    resolvedPayload = payload
+                }
+
+                let values: [AgentAttachment] = try await Task.detached(priority: .userInitiated) {
+                    switch resolvedPayload {
+                    case .files(let urls):
+                        return try urls.map(ClientAttachmentImporter.file)
+                    case .rawImages(let images):
+                        return try images.map { try ClientAttachmentImporter.image($0.data, name: $0.suggestedName) }
+                    case .promisedFiles:
+                        return []
+                    }
+                }.value
+                guard !Task.isCancelled, !values.isEmpty else { return }
+                try await targetStore.addAttachmentsAsync(values)
+                if focusAfter, self.store === targetStore { focused = true }
+            } catch is CancellationError {
+                return
+            } catch AttachmentError.invalid {
+                onError?(String(localized: "附件超出本次发送限制，请减少文件或缩短文件内容后重试。"))
+            } catch {
+                onError?(error.localizedDescription)
+            }
+        }
+        activeImportTasks[taskID] = importTask
     }
 
     @ViewBuilder private func macReplyPreviewBanner(_ reply: ChatReplyReference) -> some View {

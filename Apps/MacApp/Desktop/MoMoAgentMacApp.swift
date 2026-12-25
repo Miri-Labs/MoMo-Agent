@@ -57,6 +57,30 @@ struct MoMoAgentMacApp: App {
                 Button("检查更新…") { model.updater.checkForUpdates(userInitiated: true) }
                     .disabled(model.isLivePreviewClient)
             }
+            CommandGroup(replacing: .pasteboard) {
+                Button("剪切") {
+                    NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("x", modifiers: .command)
+                Button("拷贝") {
+                    NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("c", modifiers: .command)
+                Button("粘贴") {
+                    if !MacComposerPasteRegistry.performPasteInKeyWindow() {
+                        NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+                    }
+                }
+                .keyboardShortcut("v", modifiers: .command)
+                Button("删除") {
+                    NSApp.sendAction(#selector(NSText.delete(_:)), to: nil, from: nil)
+                }
+                Divider()
+                Button("全选") {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("a", modifiers: .command)
+            }
             CommandGroup(after: .sidebar) {
                 Button("聊天") { model.selection = "chat" }
                     .keyboardShortcut("1", modifiers: .command)
