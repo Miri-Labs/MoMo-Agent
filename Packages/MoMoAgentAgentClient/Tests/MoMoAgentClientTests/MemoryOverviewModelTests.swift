@@ -650,4 +650,37 @@ final class MemoryOverviewModelTests: XCTestCase {
         XCTAssertEqual(case6.text, "重要外部操作仍需授权。落在「用户档案」与 主动提醒与晨间简报偏好。")
         XCTAssertFalse(case6.text.contains(".md"))
     }
+
+    func testBuildWithPrecomputedPathTitlesMatchesDefaultBuild() {
+        let ref = makeDate(2026, 12, 19)
+        let memories = [
+            makeMemory(
+                id: "p1",
+                text: "# 桌面端记忆对齐\n## 2026-12-19\n- 跟进 [[people/alice.md]] 与 `topics/orbit.md`。",
+                kind: "project",
+                path: "projects/desktop-memory.md"
+            ),
+            makeMemory(
+                id: "ppl1",
+                text: "# Alice\n- 客户端评审负责人。",
+                kind: "person",
+                path: "people/alice.md"
+            ),
+            makeMemory(
+                id: "t1",
+                text: "# 轨道图谱交互\n- 1-hop 椭圆布局。",
+                kind: "topic",
+                path: "topics/orbit.md"
+            ),
+        ]
+        let expected = MemoryOverviewSnapshot.build(from: memories, referenceDate: ref, calendar: shanghaiCalendar)
+        let precomputedTitles = MemoryOverviewSnapshot.buildPathTitleMap(from: memories)
+        let actual = MemoryOverviewSnapshot.build(
+            from: memories,
+            referenceDate: ref,
+            calendar: shanghaiCalendar,
+            pathTitles: precomputedTitles
+        )
+        XCTAssertEqual(actual, expected)
+    }
 }

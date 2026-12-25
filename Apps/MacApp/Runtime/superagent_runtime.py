@@ -1116,8 +1116,18 @@ def seed_superagent_orchestrator(
             seed_meta = json.loads(seed_file.read_text(encoding="utf-8"))
         except ValueError:
             seed_meta = {}
+    prompt_config = MOMO_PROMPT_CONFIG
+    try:
+        from app_language import prompt_language_directive
+        if lang_directive := prompt_language_directive(data_dir=work_dir.parent.parent):
+            prompt_config = {
+                **MOMO_PROMPT_CONFIG,
+                "communication": MOMO_PROMPT_CONFIG["communication"] + lang_directive,
+            }
+    except Exception:
+        pass
     rules_digest = hashlib.sha256(json.dumps(DEFAULT_PROACTIVE_RULES, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-    prompts_digest = hashlib.sha256(json.dumps(MOMO_PROMPT_CONFIG, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    prompts_digest = hashlib.sha256(json.dumps(prompt_config, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     settings = dsh_api_request(dsh_port, "GET", "/orchestrator/api/settings")
     policy_block = settings["blocks"]["policy"]
@@ -1224,21 +1234,21 @@ def seed_superagent_orchestrator(
         seed_rev = seed_meta.get("prompts_revision")
         desired = None
         if cur_rev == 0 or (cur_rev == 1 and not seed_rev and current.get("source") == "panel"):
-            desired = MOMO_PROMPT_CONFIG
+            desired = prompt_config
         elif seed_rev is not None:
             if previous is None:
                 prior = current if cur_rev == seed_rev else dsh_api_request(
                     dsh_port, "GET", f"/orchestrator/api/prompts?revision={int(seed_rev)}"
                 )["current"]
                 previous = prior["config"]
-            desired = _upgrade_prompt_defaults(previous, current["config"], MOMO_PROMPT_CONFIG)
+            desired = _upgrade_prompt_defaults(previous, current["config"], prompt_config)
         if desired is not None:
             if desired != current.get("config"):
                 saved = dsh_api_request(dsh_port, "PUT", "/orchestrator/api/prompts",
                                         {"baseRevision": cur_rev, "config": desired})
                 cur_rev = int(saved["revision"])
             seed_meta.update(prompts_revision=cur_rev, prompts_sha256=prompts_digest,
-                             prompt_defaults=MOMO_PROMPT_CONFIG)
+                             prompt_defaults=prompt_config)
     if seed_meta:
         _atomic_private(seed_file, json.dumps(seed_meta, indent=2) + "\n", 0o600)
 

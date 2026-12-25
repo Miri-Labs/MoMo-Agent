@@ -49,6 +49,8 @@ struct NativeChatSurface: UIViewRepresentable {
     let choiceDecision: (ChatChoiceDecisionRequest) -> Void
     var onReplyToMessage: ((ChatReplyReference, Bool) -> Void)? = nil
     var onRequestComposerFocus: (() -> Void)? = nil
+    var hiddenMessageIDs: Set<String> = []
+    var onReportMessage: ((String) -> Void)? = nil
     let loadOlder: (() -> Void)?
     let dismissKeyboard: (() -> Void)?
     let onJumpStateChange: ((ChatJumpButtonState) -> Void)?
@@ -109,6 +111,7 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     let uiState = NativeChatUIState()
 
     private var lastSnapshot: ChatRenderSnapshot?, lastAppearance: Appearance?, lastScrollRequest: ChatScrollRequest?
+    private var lastHiddenMessageIDs: Set<String> = []
     private var lastAppliedDark: Bool?, lastFocusRequestID: String?, lastJumpState: ChatJumpButtonState?
     private var orderedItems: [NativeChatItem] = [], itemsByID: [String: NativeChatItem] = [:]
 
@@ -192,9 +195,10 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
         let requestChanged = lastScrollRequest != surface.scrollRequest
         let sessionChanged = lastSnapshot?.sessionID != surface.snapshot.sessionID
         let snapshotChanged = lastSnapshot.map { !surface.snapshot.isSameSessionRenderEquivalent(to: $0) } ?? true
+        let hiddenChanged = lastHiddenMessageIDs != surface.hiddenMessageIDs
 
         if appearanceChanged { applyAppearance(appearance); lastAppearance = appearance }
-        guard snapshotChanged || requestChanged || appearanceChanged else { return }
+        guard snapshotChanged || requestChanged || appearanceChanged || hiddenChanged else { return }
 
         if sessionChanged {
             activeSelectionTextView?.deactivateInPlaceSelection(); activeSelectionTextView = nil
@@ -206,11 +210,11 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
         if !surface.snapshot.loadingOlderMessages { loadOlderInFlight = false; loadOlderGuardTask?.cancel(); loadOlderGuardTask = nil }
 
         let prevItems = orderedItems, prevByID = itemsByID
-        let newItems = NativeChatModel.buildItems(from: surface.snapshot)
+        let newItems = NativeChatModel.buildItems(from: surface.snapshot, hiddenMessageIDs: surface.hiddenMessageIDs)
         let prepend = detectPrependAnchor(oldItems: prevItems, newItems: newItems)
         let appendedNewAssistant = !sessionChanged && entryPlaced && prepend == nil && hasNewAssistantContent(old: prevItems, new: newItems)
 
-        lastSnapshot = surface.snapshot; lastScrollRequest = surface.scrollRequest
+        lastSnapshot = surface.snapshot; lastScrollRequest = surface.scrollRequest; lastHiddenMessageIDs = surface.hiddenMessageIDs
         orderedItems = newItems; itemsByID = Dictionary(uniqueKeysWithValues: newItems.map { ($0.id, $0) })
         applyDiff(old: prevItems, oldByID: prevByID, new: newItems, forceAll: scaleChanged && !prevItems.isEmpty, forceTyping: typingAnimChanged, prepend: prepend)
 
@@ -520,6 +524,7 @@ final class NativeChatCoordinator: NSObject, UICollectionViewDelegate, UIGesture
     }
     func openSystemAction(id: UUID) { surface?.systemAction(id) }
     func setFeedback(messageID: String, reaction: String?) { surface?.messageFeedback(messageID, reaction) }
+    func reportMessage(messageID: String) { surface?.onReportMessage?(messageID) }
     func stageReply(_ reference: ChatReplyReference, focusComposer: Bool = false) {
         guard reference.isValid else { return }
         surface?.onReplyToMessage?(reference, focusComposer)

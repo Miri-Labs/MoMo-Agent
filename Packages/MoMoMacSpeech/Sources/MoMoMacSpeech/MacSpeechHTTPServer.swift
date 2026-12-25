@@ -423,7 +423,12 @@ public final class MacSpeechHTTPServer: @unchecked Sendable {
                     ) { [weak self] in
                         guard let self else { return }
                         let res = try self.runMOSSWithSelfHealing(cancelToken: cancelToken) { moss in
-                            try moss.dictate(samples: normalized, hotwords: req.hotwords ?? [], cancelToken: cancelToken)
+                            try moss.dictate(
+                                samples: normalized,
+                                hotwords: req.hotwords ?? [],
+                                languageHint: req.languageHint,
+                                cancelToken: cancelToken
+                            )
                         }
                         self.sendEncodable(
                             conn: conn,
@@ -848,6 +853,7 @@ private struct EmbedRequest: Decodable {
 private struct DictateRequest: Decodable {
     let audioPath: String
     let hotwords: [String]?
+    let languageHint: String?
 }
 
 private struct DictateResponse: Encodable {

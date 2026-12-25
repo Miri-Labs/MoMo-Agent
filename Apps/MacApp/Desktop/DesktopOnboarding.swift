@@ -629,10 +629,10 @@ struct DesktopOnboarding: View {
         default: EmptyView()
         }
     }
-    private func title(_ title: String, detail: String) -> some View {
+    private func title(_ title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
         VStack(spacing: 12) {
-            Text(LocalizedStringKey(title)).phoneText(.heading).multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
-            Text(LocalizedStringKey(detail)).phoneText(.body).foregroundStyle(MoMoPalette.muted).multilineTextAlignment(.center)
+            Text(title).phoneText(.heading).multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
+            Text(detail).phoneText(.body).foregroundStyle(MoMoPalette.muted).multilineTextAlignment(.center)
         }
     }
 }

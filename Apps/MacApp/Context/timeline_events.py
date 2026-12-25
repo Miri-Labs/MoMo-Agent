@@ -1055,9 +1055,19 @@ def _refinement_operation(job: sqlite3.Row) -> str:
     )
 
 
-def _refinement_prompt(job: sqlite3.Row) -> str:
+def _refinement_prompt(
+    job: sqlite3.Row,
+    *,
+    language: str | None = None,
+    data_dir: str | Path | None = None,
+) -> str:
+    from app_language import prompt_language_directive
+
     payload = json.loads(job["input_json"] or "{}")
-    return "MOMO_EVENT_SEGMENTATION\n" + REFINEMENT_POLICY + "\nEVIDENCE_JSON=" + _canonical_json(payload)
+    policy = REFINEMENT_POLICY
+    if language is not None or data_dir is not None:
+        policy += prompt_language_directive(language, data_dir=data_dir, scope="timeline_chapters")
+    return "MOMO_EVENT_SEGMENTATION\n" + policy + "\nEVIDENCE_JSON=" + _canonical_json(payload)
 
 
 def _parse_json_object(output: str) -> dict[str, Any]:
@@ -1076,6 +1086,27 @@ def _parse_json_object(output: str) -> dict[str, Any]:
         except ValueError:
             continue
     raise ValueError("Refinement output did not contain a valid JSON object")
+
+
+def next_running_refinement_job(
+    store: Any,
+    now: float | None = None,
+    *,
+    require_run_id: bool = True,
+) -> sqlite3.Row | None:
+    """Return the oldest due running refinement job (respecting `defer_until` backoff)."""
+    ts_now = time.time() if now is None else float(now)
+    run_id_clause = "AND COALESCE(b.run_id, '') != ''" if require_run_id else ""
+    return store.db.execute(
+        f"""SELECT b.* FROM source_event_boundaries b
+            JOIN sources s ON s.id = b.source_id AND s.deleted = 0
+            LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
+            WHERE b.state='running' {run_id_clause}
+              AND e.source_id IS NULL
+              AND COALESCE(b.defer_until, 0) <= ?
+            ORDER BY b.updated_at ASC LIMIT 1""",
+        (ts_now,),
+    ).fetchone()
 
 
 def next_refinement_job(
@@ -1109,14 +1140,8 @@ def next_refinement_job(
                     (orow["source_id"], orow["early_hour"]),
                 )
 
-    # Always reconcile an already-running admission first (even while provider is blocked).
-    running = store.db.execute(
-        """SELECT b.* FROM source_event_boundaries b
-           JOIN sources s ON s.id = b.source_id AND s.deleted = 0
-           LEFT JOIN memory_exclusions e ON e.source_id = b.source_id
-           WHERE b.state='running' AND e.source_id IS NULL
-           ORDER BY b.updated_at ASC LIMIT 1"""
-    ).fetchone()
+    # Always reconcile an already-running admission first (including corrupt run_id IS NULL rows so they self-heal).
+    running = next_running_refinement_job(store, now=ts_now, require_run_id=False)
     if running is not None:
         return running
 
@@ -1345,7 +1370,7 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
     return material_changed
 
 
-def advance_refinement(store: Any, job: sqlite3.Row, request: Any) -> bool:
+def advance_refinement(store: Any, job: sqlite3.Row, request: Any, *, data_dir: str | Path | None = None) -> bool:
     """Advance one durable semantic event refinement job via `/v1/runs`.
 
     Returns True if boundaries or chapters were committed (caller should notify clients).
@@ -1358,7 +1383,7 @@ def advance_refinement(store: Any, job: sqlite3.Row, request: Any) -> bool:
         if job["run_id"] and job["state"] != "waiting_provider":
             run = request("/v1/runs/" + urllib.parse.quote(job["run_id"], safe=""))
         else:
-            body: dict[str, Any] = {"input": _refinement_prompt(job), "session_id": session}
+            body: dict[str, Any] = {"input": _refinement_prompt(job, data_dir=data_dir), "session_id": session}
             resuming = job["state"] == "waiting_provider"
             if resuming and job["resume_failed_at"] is not None:
                 body["resume_failed_at"] = job["resume_failed_at"]

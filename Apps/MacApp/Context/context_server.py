@@ -1109,48 +1109,70 @@ class ContextService:
             finally:
                 store.close()
 
+    def _dispatch_summaries_step(self, store, now_ts, last_event_scan):
+        recording_summary.recover_provider_failures(store, self.data)
+        if recording_summary.backfill_canonical_fingerprints(store):
+            self.notify_domain_changed("summaries")
+        recording_summary.prune_orphaned_auto_jobs(store)
+        blocked = self.background_provider_paused(now_ts)
+        # Collect any already-running Layer 2 event refinement before dispatching the next
+        # summary job (cheap status poll, zero new LLM slots) so finished event boundaries
+        # are never starved behind a deep recording_summaries queue.
+        polled_running_ev_still_active = False
+        try:
+            running_ev = timeline_events.next_running_refinement_job(store, now=now_ts, require_run_id=True)
+            if running_ev is not None:
+                if timeline_events.advance_refinement(store, running_ev, self.request, data_dir=self.data):
+                    self.notify_domain_changed("transcripts")
+                else:
+                    still = store.db.execute(
+                        "SELECT state FROM source_event_boundaries WHERE source_id=? AND early_hour=?",
+                        (running_ev["source_id"], running_ev["early_hour"]),
+                    ).fetchone()
+                    polled_running_ev_still_active = still is not None and still["state"] == "running"
+        except Exception as ev_error:
+            logging.error('MoMo event boundary collection failed: %s', type(ev_error).__name__)
+        job = recording_summary.next_job(store, now=now_ts, provider_blocked=blocked)
+        if job:
+            before = (job["state"], job["result"], job["error"])
+            recording_summary.advance(store, job, self.request, data_dir=self.data)
+            after = store.db.execute(
+                "SELECT state, result, error FROM recording_summaries WHERE id=?",
+                (job["id"],),
+            ).fetchone()
+            if after is not None and (after["state"], after["result"], after["error"]) != before:
+                self.notify_domain_changed("summaries")
+        elif not polled_running_ev_still_active:
+            # When summary queue is idle (and we did not just poll the same still-running event),
+            # advance Layer 2 semantic event boundaries & chapters.
+            now_mono = time.monotonic()
+            if blocked:
+                has_active_ev = store.db.execute(
+                    "SELECT 1 FROM source_event_boundaries WHERE state='running' AND COALESCE(defer_until, 0) <= ? LIMIT 1",
+                    (now_ts,),
+                ).fetchone()
+            else:
+                has_active_ev = store.db.execute(
+                    """SELECT 1 FROM source_event_boundaries
+                       WHERE state IN ('running','pending','waiting_provider')
+                         AND COALESCE(defer_until, 0) <= ?
+                       LIMIT 1""",
+                    (now_ts,),
+                ).fetchone()
+            if has_active_ev or (not blocked and now_mono - last_event_scan >= 30.0):
+                last_event_scan = now_mono
+                ev_job = timeline_events.next_refinement_job(store, now=now_ts, provider_blocked=blocked)
+                if ev_job is not None:
+                    if timeline_events.advance_refinement(store, ev_job, self.request, data_dir=self.data):
+                        self.notify_domain_changed("transcripts")
+        return last_event_scan
+
     def dispatch_summaries(self):
         last_event_scan = 0.0
         while not self.stopped.wait(2):
             store = ContextStore(self.directory)
             try:
-                recording_summary.recover_provider_failures(store, self.data)
-                if recording_summary.backfill_canonical_fingerprints(store):
-                    self.notify_domain_changed("summaries")
-                recording_summary.prune_orphaned_auto_jobs(store)
-                now_ts = time.time()
-                blocked = self.background_provider_paused(now_ts)
-                job = recording_summary.next_job(store, now=now_ts, provider_blocked=blocked)
-                if job:
-                    before = (job["state"], job["result"], job["error"])
-                    recording_summary.advance(store, job, self.request)
-                    after = store.db.execute(
-                        "SELECT state, result, error FROM recording_summaries WHERE id=?",
-                        (job["id"],),
-                    ).fetchone()
-                    if after is not None and (after["state"], after["result"], after["error"]) != before:
-                        self.notify_domain_changed("summaries")
-                else:
-                    # When summary queue is idle, advance Layer 2 semantic event boundaries & chapters.
-                    now_mono = time.monotonic()
-                    if blocked:
-                        has_active_ev = store.db.execute(
-                            "SELECT 1 FROM source_event_boundaries WHERE state='running' LIMIT 1"
-                        ).fetchone()
-                    else:
-                        has_active_ev = store.db.execute(
-                            """SELECT 1 FROM source_event_boundaries
-                               WHERE state='running'
-                                  OR (state IN ('pending','waiting_provider') AND COALESCE(defer_until, 0) <= ?)
-                               LIMIT 1""",
-                            (now_ts,),
-                        ).fetchone()
-                    if has_active_ev or (not blocked and now_mono - last_event_scan >= 30.0):
-                        last_event_scan = now_mono
-                        ev_job = timeline_events.next_refinement_job(store, now=now_ts, provider_blocked=blocked)
-                        if ev_job is not None:
-                            if timeline_events.advance_refinement(store, ev_job, self.request):
-                                self.notify_domain_changed("transcripts")
+                last_event_scan = self._dispatch_summaries_step(store, time.time(), last_event_scan)
             except Exception as error:
                 logging.error('MoMo summary dispatch failed: %s', type(error).__name__)
             finally:
@@ -1281,7 +1303,13 @@ class ContextService:
                             job = daily_review.skip_superseded_in_transaction(store, job)
                 if time.time() >= deadline:
                     raise Conflict('Memory review admission receipt expired; inspect the original run')
-                prompt = daily_review.prompt(store, job) if json.loads(job['input']).get('daily') else memory_review.prompt(job)
+                from app_language import resolve_app_language
+                app_lang = resolve_app_language(data_dir=self.data)
+                prompt = (
+                    daily_review.prompt(store, job, language=app_lang)
+                    if json.loads(job['input']).get('daily')
+                    else memory_review.prompt(job, language=app_lang)
+                )
                 snapshot = self.request('/v1/runs', {'input': prompt, 'session_id': session}, job['id'])
                 store.db.execute("UPDATE memory_reviews SET run_id=?,state='running',error=NULL WHERE id=?", (snapshot['run_id'],job['id']))
                 snapshot = self.request('/v1/runs/' + urllib.parse.quote(snapshot['run_id'], safe=''))

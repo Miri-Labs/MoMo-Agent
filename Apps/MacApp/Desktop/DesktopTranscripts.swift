@@ -20,6 +20,7 @@ struct DesktopTranscriptWindow: Identifiable, Equatable, Sendable {
     let summaryLead: String
     let searchText: String
     let startTimeLabel: String
+    let endTimeLabel: String?
     let durationLabel: String
     let rangeTimeLabel: String
     let datedTimeLabel: String
@@ -116,6 +117,7 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
             let endTimestamp = pair.window.endAt ?? timestamp
             let dayKeyValue: String
             let startLabel: String
+            let endLabel: String?
             let durationLabel: String
             let rangeLabel: String
             let datedLabel: String
@@ -142,19 +144,16 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
                 let eText = endDate.formatted(clock)
                 let rText = sText == eText ? sText : "\(sText)–\(eText)"
                 startLabel = sText
-                rangeLabel = rText
                 let spanSec = max(0, (endTimestamp ?? ts) - ts)
-                if spanSec >= 60 {
-                    let mins = Int((spanSec / 60.0).rounded())
-                    durationLabel = mins < 60 ? "\(mins)m" : (mins % 60 == 0 ? "\(mins / 60)h" : String(format: "%dh%02dm", mins / 60, mins % 60))
-                } else {
-                    durationLabel = ""
-                }
+                endLabel = TimelineSpineFormatting.spanEndClock(startClock: sText, endClock: eText, elapsed: spanSec)
+                rangeLabel = rText
+                durationLabel = spanSec >= 60 ? TimelineSpineFormatting.compactDuration(spanSec) : ""
                 let dayPrefix = logicalStart.formatted(.dateTime.locale(locale).month().day())
                 datedLabel = "\(dayPrefix) \(sText)"
             } else {
                 dayKeyValue = ""
                 startLabel = unknownLabel
+                endLabel = nil
                 durationLabel = ""
                 rangeLabel = unknownLabel
                 datedLabel = unknownLabel
@@ -178,6 +177,7 @@ struct DesktopTranscriptSnapshot: Equatable, Sendable {
                 summaryLead: resolvedLead,
                 searchText: searchable,
                 startTimeLabel: startLabel,
+                endTimeLabel: endLabel,
                 durationLabel: durationLabel,
                 rangeTimeLabel: rangeLabel,
                 datedTimeLabel: datedLabel
@@ -221,7 +221,7 @@ struct DesktopSources: View {
     @State private var expandedDays: [String: Bool] = [:]
     @State private var selectedSpanID: String?
     @State private var revealWindowID: String?
-    @State private var sunsetClockTick = 0
+    @State private var sunClockTick = 0
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
     private let calendar = Calendar.current
     private let defaultLocalOffset = TimeZone.current.secondsFromGMT()
@@ -405,18 +405,6 @@ struct DesktopSources: View {
             guard isActive else { return }
             await model.loadContextIfStale(maxAge: 10)
         }
-        .task(id: model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset) {
-            guard let sunset = model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset else { return }
-            let delay = sunset.timeIntervalSinceNow
-            guard delay > 0, delay <= 86_400 else { return }
-            do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
-            sunsetClockTick &+= 1
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if let sunset = model.resolvedDayContext(forDayKey: selectedDayKey)?.sun?.sunset, sunset <= Date() {
-                sunsetClockTick &+= 1
-            }
-        }
         .onChange(of: model.dayStartHour) {
             expandedDays.removeAll()
             expandedDays[selectedDayKey] = TranscriptReadingBoundary.initiallyExpanded(
@@ -439,13 +427,16 @@ struct DesktopSources: View {
         }
     }
 
-    private func buildTimelineEntries(
+    static func buildTimelineEntries(
         currentVisible: [DesktopTranscriptWindow],
         early: [DesktopTranscriptWindow],
         daytime: [DesktopTranscriptWindow],
         expanded: Bool,
         activeWindowID: String?,
         dayContext: TimelineDayContext?,
+        query: String,
+        dayStartHour: Int,
+        calendar: Calendar = .current,
         now: Date = Date()
     ) -> [MacTranscriptListEntry] {
         var entries: [MacTranscriptListEntry] = []
@@ -453,7 +444,7 @@ struct DesktopSources: View {
         if !isSearching && !early.isEmpty {
             entries.append(.earlyHeader(
                 count: early.count,
-                rangeText: "00:00–" + TranscriptReadingBoundary.label(for: model.dayStartHour),
+                rangeText: "00:00–" + TranscriptReadingBoundary.label(for: dayStartHour),
                 isExpanded: expanded
             ))
         }
@@ -477,6 +468,7 @@ struct DesktopSources: View {
             return .window(
                 item: item,
                 timeLabel: isSearching ? item.datedTimeLabel : item.startTimeLabel,
+                endTimeLabel: isSearching ? nil : item.endTimeLabel,
                 headline: headline,
                 excerpt: bodyText,
                 isSelected: activeWindowID == item.id,
@@ -505,26 +497,25 @@ struct DesktopSources: View {
 
         let workouts = (dayContext?.exercise?.workouts ?? []).sorted(by: DayWorkoutItem.chronologicalOrder)
         let hasExercise = (dayContext?.exercise?.totalMinutes ?? 0) > 0 || !workouts.isEmpty
-        let sunsetDate = dayContext?.sun?.sunset
-        let hasOccurredSunset = sunsetDate.map { $0 <= now } ?? false
-        let showSunset = hasOccurredSunset && (!windows.isEmpty || hasExercise || dayContext?.weather != nil)
+        let hasTimelineContent = !currentVisible.isEmpty || hasExercise || dayContext?.weather != nil
+        let sunEvents = hasTimelineContent ? (dayContext?.sun?.occurredEvents(by: now) ?? []) : []
 
         var timed: [(timestamp: Double, priority: Int, order: Int, entry: MacTranscriptListEntry)] = []
-        timed.reserveCapacity(windows.count + workouts.count + (showSunset ? 1 : 0))
+        timed.reserveCapacity(windows.count + workouts.count + sunEvents.count)
 
-        if showSunset, let sunset = sunsetDate {
-            let sunsetOffset = dayContext?.sun?.timezoneOffsetSeconds
-                ?? calendar.timeZone.secondsFromGMT(for: sunset)
+        for (idx, event) in sunEvents.enumerated() {
+            let offset = dayContext?.sun?.timezoneOffsetSeconds
+                ?? calendar.timeZone.secondsFromGMT(for: event.timestamp)
             timed.append((
-                timestamp: sunset.timeIntervalSince1970,
+                timestamp: event.timestamp.timeIntervalSince1970,
                 priority: 0,
-                order: 0,
+                order: idx,
                 entry: .ambient(
-                    id: "ambient|sunset|\(Int(sunset.timeIntervalSince1970))",
-                    timeLabel: formatClock(sunset, offset: sunsetOffset),
-                    symbolName: "sunset.fill",
-                    tone: .amber,
-                    title: String(localized: "日落"),
+                    id: "ambient|\(event.kind.rawValue)|\(Int(event.timestamp.timeIntervalSince1970))",
+                    timeLabel: formatClock(event.timestamp, offset: offset),
+                    symbolName: event.kind.symbolName,
+                    tone: event.kind == .sunrise ? .amber : .orange,
+                    title: event.kind.displayTitle,
                     trailingLabel: ""
                 )
             ))
@@ -601,15 +592,20 @@ struct DesktopSources: View {
             hour: model.dayStartHour
         )
         let currentDayContext = query.isEmpty ? model.resolvedDayContext(forDayKey: selectedDayKey) : nil
-        let _ = sunsetClockTick
-        let entries = buildTimelineEntries(
+        let _ = sunClockTick
+        let now = Date()
+        let renderedSunCount = currentDayContext?.sun?.occurredEvents(by: now).count ?? 0
+        let entries = Self.buildTimelineEntries(
             currentVisible: currentVisible,
             early: early,
             daytime: daytime,
             expanded: expanded,
             activeWindowID: activeWindowID,
             dayContext: currentDayContext,
-            now: Date()
+            query: query,
+            dayStartHour: model.dayStartHour,
+            calendar: calendar,
+            now: now
         )
         let currentDayIllustrations = (!searching && query.isEmpty) ? dayIllustrations : []
 
@@ -801,7 +797,7 @@ struct DesktopSources: View {
                                             TimelineAmbientSpineRow(
                                                 timeLabel: item.timeLabel,
                                                 symbolName: item.symbolName,
-                                                symbolColor: item.tone == .amber ? TimelineAccentColors.amber : TimelineAccentColors.green,
+                                                symbolColor: item.tone.swiftUIColor,
                                                 title: item.title,
                                                 trailingLabel: item.trailingLabel.isEmpty ? nil : item.trailingLabel,
                                                 connected: idx < ambientOnly.count - 1,
@@ -894,6 +890,9 @@ struct DesktopSources: View {
         }
         .onChange(of: currentVisible.isEmpty, initial: true) { _, empty in
             if !empty, expandedDays[selectedDayKey] == nil { expandedDays[selectedDayKey] = expanded }
+        }
+        .observeSunTransitions(sun: currentDayContext?.sun, renderedCount: renderedSunCount) {
+            sunClockTick &+= 1
         }
     }
 
@@ -1005,19 +1004,30 @@ struct DesktopSources: View {
 
 enum MacTranscriptAmbientTone: Equatable {
     case amber
+    case orange
     case green
+
+    var swiftUIColor: Color {
+        switch self {
+        case .amber: return TimelineAccentColors.amber
+        case .orange: return TimelineAccentColors.orange
+        case .green: return TimelineAccentColors.green
+        }
+    }
+
+    var nsColor: NSColor { NSColor(swiftUIColor) }
 }
 
 enum MacTranscriptListEntry: Equatable {
     case earlyHeader(count: Int, rangeText: String, isExpanded: Bool)
-    case window(item: DesktopTranscriptWindow, timeLabel: String, headline: String, excerpt: String, isSelected: Bool, durationLabel: String = "")
+    case window(item: DesktopTranscriptWindow, timeLabel: String, endTimeLabel: String? = nil, headline: String, excerpt: String, isSelected: Bool, durationLabel: String = "")
     case ambient(id: String, timeLabel: String, symbolName: String, tone: MacTranscriptAmbientTone, title: String, trailingLabel: String)
 
     var id: String {
         switch self {
         case let .earlyHeader(count, _, isExpanded):
             return "early|\(count)|\(isExpanded)"
-        case let .window(item, _, _, _, _, _):
+        case let .window(item, _, _, _, _, _, _):
             return item.id
         case let .ambient(id, _, _, _, _, _):
             return id
@@ -1025,7 +1035,7 @@ enum MacTranscriptListEntry: Equatable {
     }
 
     var isSelectedWindow: Bool {
-        if case let .window(_, _, _, _, isSelected, _) = self { return isSelected }
+        if case let .window(_, _, _, _, _, isSelected, _) = self { return isSelected }
         return false
     }
 
@@ -1038,8 +1048,8 @@ enum MacTranscriptListEntry: Equatable {
         switch (self, other) {
         case let (.earlyHeader(c1, r1, e1), .earlyHeader(c2, r2, e2)):
             return c1 == c2 && r1 == r2 && e1 == e2
-        case let (.window(i1, t1, h1, ex1, _, d1), .window(i2, t2, h2, ex2, _, d2)):
-            return i1 == i2 && t1 == t2 && h1 == h2 && ex1 == ex2 && d1 == d2
+        case let (.window(i1, t1, et1, h1, ex1, _, d1), .window(i2, t2, et2, h2, ex2, _, d2)):
+            return i1 == i2 && t1 == t2 && et1 == et2 && h1 == h2 && ex1 == ex2 && d1 == d2
         case let (.ambient(id1, t1, s1, tone1, ti1, tr1), .ambient(id2, t2, s2, tone2, ti2, tr2)):
             return id1 == id2 && t1 == t2 && s1 == s2 && tone1 == tone2 && ti1 == ti2 && tr1 == tr2
         default:
@@ -1179,6 +1189,8 @@ final class MacTranscriptRowCellView: NSTableCellView {
     private let spineTopView = NSView()
     private let spineBottomView = NSView()
     private let timeBadgeLabel = NSTextField(labelWithString: "")
+    private let microTickView = NSView()
+    private let endTimeBadgeLabel = NSTextField(labelWithString: "")
     private let ambientIconView = NSImageView()
     private let headlineLabel = NSTextField(labelWithString: "")
     private let excerptLabel = NSTextField(labelWithString: "")
@@ -1224,6 +1236,18 @@ final class MacTranscriptRowCellView: NSTableCellView {
         timeBadgeLabel.lineBreakMode = .byClipping
         timeBadgeLabel.maximumNumberOfLines = 1
         addSubview(timeBadgeLabel)
+
+        microTickView.wantsLayer = true
+        microTickView.layer?.cornerRadius = 0.5
+        microTickView.isHidden = true
+        addSubview(microTickView)
+
+        endTimeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        endTimeBadgeLabel.alignment = .center
+        endTimeBadgeLabel.lineBreakMode = .byClipping
+        endTimeBadgeLabel.maximumNumberOfLines = 1
+        endTimeBadgeLabel.isHidden = true
+        addSubview(endTimeBadgeLabel)
 
         ambientIconView.imageScaling = .scaleProportionallyDown
         ambientIconView.isHidden = true
@@ -1289,6 +1313,9 @@ final class MacTranscriptRowCellView: NSTableCellView {
             headlineLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
             headlineLabel.isHidden = false
             timeBadgeLabel.stringValue = "00:00"
+            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+            microTickView.isHidden = true
+            endTimeBadgeLabel.isHidden = true
             durationLabel.stringValue = rangeText
             durationLabel.isHidden = false
             excerptLabel.isHidden = true
@@ -1296,13 +1323,18 @@ final class MacTranscriptRowCellView: NSTableCellView {
             setAccessibilitySelected(false)
             setAccessibilityIdentifier("desktop.transcripts.early.toggle")
 
-        case let .window(item, timeLabel, headline, excerpt, isSelected, duration):
+        case let .window(item, timeLabel, endTimeLabel, headline, excerpt, isSelected, duration):
             isSelectedState = isSelected
             ambientIconView.isHidden = true
             chevronView.image = NSImage(systemSymbolName: "arrow.up.right", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 10.5, weight: isSelected ? .semibold : .medium))
             chevronView.isHidden = false
+            let hasSpanEnd = (endTimeLabel?.isEmpty == false) && endTimeLabel != timeLabel
             timeBadgeLabel.stringValue = timeLabel
+            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: hasSpanEnd ? .medium : .regular)
+            microTickView.isHidden = !hasSpanEnd
+            endTimeBadgeLabel.stringValue = hasSpanEnd ? (endTimeLabel ?? "") : ""
+            endTimeBadgeLabel.isHidden = !hasSpanEnd
             headlineLabel.stringValue = headline
             headlineLabel.isHidden = headline.isEmpty
             headlineLabel.font = NSFont.systemFont(ofSize: 14.5, weight: .semibold)
@@ -1322,6 +1354,9 @@ final class MacTranscriptRowCellView: NSTableCellView {
             ambientIconView.isHidden = false
             chevronView.isHidden = true
             timeBadgeLabel.stringValue = timeLabel
+            timeBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+            microTickView.isHidden = true
+            endTimeBadgeLabel.isHidden = true
             headlineLabel.stringValue = title
             headlineLabel.font = NSFont.systemFont(ofSize: 14, weight: .medium)
             headlineLabel.isHidden = false
@@ -1368,7 +1403,7 @@ final class MacTranscriptRowCellView: NSTableCellView {
             durationLabel.textColor = muted.withAlphaComponent(0.75)
             chevronView.contentTintColor = muted.withAlphaComponent(0.75)
 
-        case let .window(_, _, headline, _, isSelected, _):
+        case let .window(_, _, _, headline, _, isSelected, _):
             selectionBarView.isHidden = !isSelected
             selectionBarView.layer?.backgroundColor = ink.withAlphaComponent(dark ? 0.90 : 0.85).cgColor
             let bgColor: NSColor = if isSelected {
@@ -1381,7 +1416,14 @@ final class MacTranscriptRowCellView: NSTableCellView {
             cardLayerView.layer?.backgroundColor = bgColor.cgColor
             cardLayerView.layer?.borderWidth = isSelected ? 0.65 : 0
             cardLayerView.layer?.borderColor = ink.withAlphaComponent(dark ? 0.18 : 0.13).cgColor
-            timeBadgeLabel.textColor = isSelected ? ink : (isHoveredState ? ink.withAlphaComponent(0.85) : muted)
+            let hasSpanEnd = !endTimeBadgeLabel.isHidden
+            timeBadgeLabel.textColor = isSelected
+                ? ink
+                : (isHoveredState ? ink.withAlphaComponent(0.85) : (hasSpanEnd ? ink.withAlphaComponent(0.72) : muted))
+            microTickView.layer?.backgroundColor = ink.withAlphaComponent(dark ? 0.28 : 0.24).cgColor
+            endTimeBadgeLabel.textColor = isSelected
+                ? muted
+                : muted.withAlphaComponent(0.62)
             headlineLabel.textColor = ink
             excerptLabel.textColor = headline.isEmpty
                 ? (isSelected ? ink : ink.withAlphaComponent(0.88))
@@ -1400,9 +1442,7 @@ final class MacTranscriptRowCellView: NSTableCellView {
             timeBadgeLabel.textColor = muted
             headlineLabel.textColor = ink
             durationLabel.textColor = muted
-            ambientIconView.contentTintColor = tone == .amber
-                ? NSColor(srgbRed: 0.95, green: 0.72, blue: 0.29, alpha: 1.0)
-                : NSColor(srgbRed: 0.27, green: 0.77, blue: 0.40, alpha: 1.0)
+            ambientIconView.contentTintColor = tone.nsColor
 
         case .none:
             selectionBarView.isHidden = true
@@ -1524,15 +1564,38 @@ final class MacTranscriptRowCellView: NSTableCellView {
                 excerptLabel.frame = NSRect(x: contentX, y: topY - 4 - exH, width: contentW, height: exH)
             }
 
-            timeBadgeLabel.frame = NSRect(x: railX, y: anchorY, width: timeW, height: timeH)
+            let showV2Span = !isWideSearchLabel && !endTimeBadgeLabel.isHidden
+            let spineTopAnchorY: CGFloat
+            let spineBottomAnchorY: CGFloat
+            if showV2Span {
+                endTimeBadgeLabel.sizeToFit()
+                let endH = ceil(endTimeBadgeLabel.frame.height)
+                let tickH: CGFloat = 6
+                let tickGap: CGFloat = 2.5
+                let topClockY = min(h - timeH - 6, max(endH + tickH + tickGap * 2 + 6, anchorY))
+                let tickY = topClockY - tickGap - tickH
+                let endClockY = tickY - tickGap - endH
+                timeBadgeLabel.frame = NSRect(x: railX, y: topClockY, width: timeW, height: timeH)
+                microTickView.isHidden = false
+                microTickView.frame = NSRect(x: spineX, y: tickY, width: 1, height: tickH)
+                endTimeBadgeLabel.frame = NSRect(x: railX, y: endClockY, width: timeW, height: endH)
+                spineTopAnchorY = topClockY
+                spineBottomAnchorY = endClockY
+            } else {
+                microTickView.isHidden = true
+                timeBadgeLabel.frame = NSRect(x: railX, y: anchorY, width: timeW, height: timeH)
+                spineTopAnchorY = anchorY
+                spineBottomAnchorY = anchorY
+            }
+
             if isWideSearchLabel {
                 spineTopView.isHidden = true
                 spineBottomView.isHidden = true
             } else {
                 spineTopView.isHidden = !continuesFromPrevious
                 spineBottomView.isHidden = !connectsToNext
-                spineTopView.frame = NSRect(x: spineX, y: anchorY + timeH + 4, width: 1, height: max(0, h - (anchorY + timeH + 4)))
-                spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, anchorY - 4))
+                spineTopView.frame = NSRect(x: spineX, y: spineTopAnchorY + timeH + 4, width: 1, height: max(0, h - (spineTopAnchorY + timeH + 4)))
+                spineBottomView.frame = NSRect(x: spineX, y: 0, width: 1, height: max(0, spineBottomAnchorY - 4))
             }
 
             let compactRow = h <= 58
@@ -1633,11 +1696,13 @@ struct MacTranscriptTimelineListView: NSViewRepresentable {
                 return 42
             case .ambient:
                 return 42
-            case let .window(_, _, headline, excerpt, _, _):
+            case let .window(_, _, endTimeLabel, headline, excerpt, _, _):
+                let hasSpan = endTimeLabel?.isEmpty == false
                 if headline.isEmpty {
-                    return excerpt.count > 26 ? 68 : 48
+                    let base: CGFloat = excerpt.count > 26 ? 68 : 48
+                    return hasSpan ? max(base, 62) : base
                 }
-                if excerpt.isEmpty { return 48 }
+                if excerpt.isEmpty { return hasSpan ? 62 : 48 }
                 return excerpt.count > 28 ? 88 : 68
             }
         }
@@ -1670,7 +1735,7 @@ struct MacTranscriptTimelineListView: NSViewRepresentable {
             switch entries[row] {
             case .earlyHeader:
                 onToggleEarly()
-            case let .window(item, _, _, _, _, _):
+            case let .window(item, _, _, _, _, _, _):
                 onSelectWindow(item)
             case .ambient:
                 break
@@ -1760,7 +1825,7 @@ struct MacTranscriptTimelineListView: NSViewRepresentable {
 private struct TranscriptStepButton: View {
     let symbol: String
     let enabled: Bool
-    let label: String
+    let label: LocalizedStringKey
     let action: () -> Void
     @State private var hovered = false
 
@@ -1779,7 +1844,7 @@ private struct TranscriptStepButton: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .onHover { hovered = $0 }
-        .accessibilityLabel(LocalizedStringKey(label))
+        .accessibilityLabel(label)
     }
 }
 
@@ -2064,7 +2129,7 @@ struct DesktopSourceReader: View {
                         DesktopAudioPlaybackBar(player: audioPlayer)
                     } else if audioLookup == .failed {
                         HStack {
-                            Text("无法加载这段录音的原音。")
+                            Text("无法加载原音")
                             Button("重试") { audioRetry += 1 }
                                 .accessibilityIdentifier("desktop.source.audio.retry")
                         }
@@ -2074,7 +2139,7 @@ struct DesktopSourceReader: View {
                             Image(systemName: "waveform.slash")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(MoMoPalette.muted)
-                            Text("该段录音原音未同步至此 Mac 或已按保留策略清理，仅展示转写文字")
+                            Text("原音未同步或已清理")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(MoMoPalette.muted)
                             Spacer(minLength: 0)

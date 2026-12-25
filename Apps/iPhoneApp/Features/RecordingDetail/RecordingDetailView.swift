@@ -81,7 +81,7 @@ struct RecordingDetailView: View {
                         }
                 if let issue = fileIssue {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("资料文件当前不可用，已有记录仍保留。")
+                        Text("资料文件暂不可用")
                             .phoneText(.metadata).foregroundStyle(MoMoPalette.muted)
                             .accessibilityIdentifier("transcript.files.unavailable")
                         if let resolveFiles {
@@ -401,12 +401,12 @@ struct RecordingDetailView: View {
     }
 
     private var recordingAudioUnavailable: String? {
-        if fileIssue != nil { return String(localized: "资料文件需要处理，修复后可回听原音。") }
+        if fileIssue != nil { return String(localized: "修复资料文件后可回听") }
         if locations.values.contains(where: \.audioAvailable) { return nil }
         switch recording?.audioState {
-        case .expired: return String(localized: "原音已按保留设置清理，转录文字仍可阅读。")
-        case .expiryPending: return String(localized: "原音正在清理，转录文字仍可阅读。")
-        case .unavailable: return String(localized: "这次录音尚未收到可回听的原音。")
+        case .expired: return String(localized: "原音已清理")
+        case .expiryPending: return String(localized: "原音正在清理")
+        case .unavailable: return String(localized: "暂无可回听的原音")
         default: return nil
         }
     }
@@ -442,18 +442,18 @@ struct RecordingDetailView: View {
 
     private var processingStatus: String? {
         if transcriptionPresentation?.activity == .failed {
-            return String(localized: "部分内容未能完成转录，已收到的音频会保留。")
+            return document?.spans.isEmpty == false ? String(localized: "部分文字未能生成") : nil
         }
         if isProcessing {
-            return String(localized: "正在转录，已有内容可以先阅读。")
+            return nil
         }
-        if coverage?.epochs.contains(where: { !$0.notReceived.isEmpty }) == true { return String(localized: "还有录音未传到手机，已收到的内容可以先阅读。") }
+        if coverage?.epochs.contains(where: { !$0.notReceived.isEmpty }) == true { return String(localized: "还有录音待手表同步") }
         if let status = transcriptionPresentation?.status { return status }
         switch recording?.audioState {
-        case .expired: return String(localized: "原音已按保留设置清理，文字仍可阅读。")
-        case .partiallyExpired: return String(localized: "部分原音已清理，文字仍可阅读。")
-        case .expiryPending: return String(localized: "正在清理到期原音，文字仍可阅读。")
-        case .missingUnexpected: return String(localized: "部分原音文件缺失，请查看同步与转录详情。")
+        case .expired: return recordingAudioUnavailable == nil ? String(localized: "原音已清理") : nil
+        case .partiallyExpired: return String(localized: "部分原音已清理")
+        case .expiryPending: return recordingAudioUnavailable == nil ? String(localized: "原音正在清理") : nil
+        case .missingUnexpected: return String(localized: "部分原音文件缺失")
         default: return nil
         }
     }
@@ -464,11 +464,10 @@ struct RecordingDetailView: View {
         } else if recording?.transcriptionState == .noSpeech {
             ContentUnavailableView("没有检测到说话声", systemImage: "waveform.slash")
         } else if recording?.transcriptionState == .completedWithoutText || document?.spans.isEmpty == true {
-            ContentUnavailableView("这段录音没有转写文字", systemImage: "waveform",
-                                   description: Text("识别未返回文字，或正文已被修改为空。"))
+            ContentUnavailableView("这段录音没有转写文字", systemImage: "waveform")
         } else if recording?.transcriptionState == .failed {
             ContentUnavailableView("转写尚未完成", systemImage: "exclamationmark.circle",
-                                   description: Text("已收到的录音会保留。重新打开 App 后会再检查待处理内容。"))
+                                   description: Text("稍后会自动重试"))
         } else if failure == nil {
             ContentUnavailableView("等待转录", systemImage: "waveform",
                                    description: Text("转录完成后，文字会显示在这里。"))

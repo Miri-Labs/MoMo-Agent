@@ -116,9 +116,9 @@ public enum PairingError: Error, LocalizedError {
     case invalidCode, unavailable, identityChanged
     public var errorDescription: String? {
         switch self {
-        case .invalidCode: "这不是有效的 MoMo Agent 配对码，或已过期。请在 Mac 刷新后重新扫描。"
-        case .unavailable: "暂时无法联系 Mac，请检查异地入口后重试。"
-        case .identityChanged: "连接身份与二维码不一致，已停止配对。"
+        case .invalidCode: String(localized: "这不是有效的 MoMo Agent 配对码，或已过期。请在 Mac 刷新后重新扫描。")
+        case .unavailable: String(localized: "暂时无法联系 Mac，请检查异地入口后重试。")
+        case .identityChanged: String(localized: "连接身份与二维码不一致，已停止配对。")
         }
     }
 }

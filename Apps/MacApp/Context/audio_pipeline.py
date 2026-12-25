@@ -665,11 +665,19 @@ class MacSpeechBridgeClient:
             payload["end_sec"] = end_sec
         return self._call("POST", "/internal/v1/embed", payload, timeout=60.0)
 
-    def dictate(self, audio_path: str, hotwords: list[str] | None = None) -> dict[str, Any]:
+    def dictate(
+        self,
+        audio_path: str,
+        hotwords: list[str] | None = None,
+        language_hint: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"audio_path": audio_path, "hotwords": hotwords or []}
+        if language_hint:
+            payload["language_hint"] = language_hint
         return self._call(
             "POST",
             "/internal/v1/dictate",
-            {"audio_path": audio_path, "hotwords": hotwords or []},
+            payload,
             timeout=120.0,
         )
 
@@ -2691,7 +2699,11 @@ class AudioPipeline:
         try:
             settings = self.read_settings()
             hotwords = self.voiceprints.build_hotwords(settings.get("custom_hotwords") or [])
-            return speech_bridge.dictate(str(tmp_path), hotwords=hotwords)
+            return speech_bridge.dictate(
+                str(tmp_path),
+                hotwords=hotwords,
+                language_hint=settings.get("language_hint"),
+            )
         finally:
             try:
                 tmp_path.unlink()

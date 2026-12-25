@@ -97,6 +97,115 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         XCTAssertEqual(dec20Projects.chips.first(where: { $0.id == "proj-day2" })?.dateBadge, "2026-12-20")
     }
 
+    func testMemoryVaultSnapshotAndPresentationHelpers() throws {
+        let payload: [[String: Any]] = [
+            [
+                "id": "briefing-1",
+                "kind": "briefing",
+                "basis": "dream",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "BRIEFING.md",
+                "text": "# 晨间简报\n今日概览。"
+            ],
+            [
+                "id": "forgotten-1",
+                "kind": "project",
+                "basis": "dream",
+                "status": "forgotten",
+                "revision": 1,
+                "evidence": [],
+                "path": "projects/archived.md",
+                "text": "# 已遗忘项目\n不应出现。"
+            ],
+            [
+                "id": "proj-root",
+                "kind": "project",
+                "basis": "dream",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "projects/alpha.md",
+                "text": "# Alpha 项目\n## 2026-12-19\n- 推进桌面端记忆对齐并对接 [[people/lin.md]]。"
+            ],
+            [
+                "id": "proj-nested",
+                "kind": "project",
+                "basis": "dream",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "projects/sub/deep/spec.md",
+                "text": "# 深层规格\n- 包含关键检索词 needle-sub。"
+            ],
+            [
+                "id": "person-lin",
+                "kind": "person",
+                "basis": "dream",
+                "status": "current",
+                "revision": 1,
+                "evidence": [],
+                "path": "people/lin.md",
+                "text": "# 林远\n- 交互设计伙伴。"
+            ]
+        ]
+        let memories = try JSONDecoder().decode([ContextMemory].self, from: JSONSerialization.data(withJSONObject: payload))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Calendar.autoupdatingCurrent.timeZone
+        let dec19 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 9)))
+        let dec20 = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 9)))
+
+        // All-forgotten vault produces `.empty`.
+        let forgottenOnly = MemoryVaultSnapshot.build(from: [memories[1]], referenceDate: dec19)
+        XCTAssertEqual(forgottenOnly, .empty)
+        XCTAssertNil(forgottenOnly.overviewReferenceDay)
+
+        // Briefing-only vault keeps briefingDocument in activeMemories while tree/overview stay empty.
+        let briefingOnly = MemoryVaultSnapshot.build(from: [memories[0]], referenceDate: dec19)
+        XCTAssertEqual(briefingOnly.activeMemories.count, 1)
+        XCTAssertTrue(briefingOnly.tree.isEmpty)
+        XCTAssertTrue(briefingOnly.flatVisibleItems.isEmpty)
+        XCTAssertEqual(briefingOnly.overview, .empty)
+
+        // Full snapshot computes overview, pathTitles, and day rollover cleanly.
+        let snap19 = MemoryVaultSnapshot.build(from: memories, referenceDate: dec19)
+        let snap20 = MemoryVaultSnapshot.build(from: memories, referenceDate: dec20)
+        XCTAssertEqual(snap19.flatVisibleItems.count, 3)
+        XCTAssertEqual(snap19.overviewReferenceDay, Calendar.autoupdatingCurrent.startOfDay(for: dec19))
+        XCTAssertNotEqual(snap19.overviewReferenceDay, snap20.overviewReferenceDay)
+        XCTAssertEqual(snap19.pathTitles["people/lin.md"], "林远")
+        XCTAssertTrue(snap19.overview.categories.contains(where: { $0.kind == .projects && $0.totalCount == 2 }))
+        XCTAssertTrue(snap19.overview.categories.contains(where: { $0.kind == .people && $0.totalCount == 1 }))
+
+        // MemoryPresentationHelper: flattenedSubtreeRows, filterFolder, collectSubfolderNoteGroups, searchSnippet, units.
+        let projectsFolder = try XCTUnwrap(snap19.tree.rootFolders.first(where: { $0.id == "projects" }))
+        let collapsedRows = MemoryPresentationHelper.flattenedSubtreeRows(under: projectsFolder, baseDepth: 1, isExpanded: { _ in false })
+        XCTAssertEqual(collapsedRows.count, 2) // 1 collapsed subfolder + 1 direct note
+        let expandedRows = MemoryPresentationHelper.flattenedSubtreeRows(under: projectsFolder, baseDepth: 1, isExpanded: { _ in true })
+        XCTAssertEqual(expandedRows.count, 4) // sub + deep + nested note + direct note
+
+        let filtered = try XCTUnwrap(MemoryPresentationHelper.filterFolder(projectsFolder, matching: "needle-sub"))
+        XCTAssertEqual(filtered.totalItemCount, 1)
+        XCTAssertTrue(filtered.directItems.isEmpty)
+        XCTAssertEqual(filtered.subfolders.count, 1)
+        XCTAssertNil(MemoryPresentationHelper.filterFolder(projectsFolder, matching: "no-such-match-xyz"))
+
+        let groups = MemoryPresentationHelper.collectSubfolderNoteGroups(under: projectsFolder)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertNil(groups[0].subfolderTitle)
+        XCTAssertEqual(groups[0].notes.map(\.id), ["proj-root"])
+        XCTAssertEqual(groups[1].subfolderTitle, "sub")
+        XCTAssertEqual(groups[1].notes.map(\.id), ["proj-nested"])
+
+        XCTAssertEqual(MemoryPresentationHelper.searchSnippet(for: memories[3], query: "needle-sub"), "包含关键检索词 needle-sub。")
+        XCTAssertNil(MemoryPresentationHelper.searchSnippet(for: memories[3], query: "深层规格")) // skips `# ` heading
+        XCTAssertEqual(MemoryPresentationHelper.categoryDisplayUnit(for: .people, count: 1), String(localized: "memory.unit.person.singular", defaultValue: "位"))
+        XCTAssertEqual(MemoryPresentationHelper.categoryDisplayUnit(for: .people, count: 2), String(localized: "位"))
+        XCTAssertEqual(MemoryPresentationHelper.categoryDisplayUnit(for: .core, count: 2), String(localized: "条"))
+        XCTAssertEqual(MemoryPresentationHelper.categoryDisplayUnit(for: .projects, count: 2), String(localized: "篇"))
+    }
+
     private func largeMemoryFixture() throws -> [ContextMemory] {
         let body = String(repeating: "- 记录项目讨论、下一步安排及来源。\n", count: 60)
         let payload = (0..<1_200).map { index -> [String: Any] in
@@ -224,6 +333,59 @@ final class LifeIllustrationJourneyLayoutTests: XCTestCase {
         XCTAssertTrue(doc.cards[0].prompt.contains("联调的检查清单"))
         XCTAssertEqual(doc.cards[1].title, "梳理周末出行安排")
         XCTAssertEqual(doc.cards[1].motif, .voiceWave)
+    }
+
+    func testTodayBriefingExtractNoticeCalmEmptyAndLegacyPulse() {
+        let noticeMarkdown = """
+        # 晨间简报 · 2026-12-24
+
+        ## 留意
+        - **去首尔休假前只剩 2 * 1.5 个工作日，手头还有 3 件事要收口**
+          12 月 30 日就出发，回来紧接着就是 1 月 8 日汇报。
+          > 依据：`life/seoul.md` × `journal/2026-12/2026-12-23.md`
+        - **和何旭同步过“下周三推进”，但那天已经在首尔**
+          12 月 22 日沟通里提过的下周三刚好撞上跨年休假第一天。
+          >依据：12-22 录音 × 首尔行程（life/seoul.md）
+        """
+        let notice = DreamBriefingDocument.extractTodaySections(from: noticeMarkdown, stripTodoSection: true)
+        XCTAssertTrue(notice.isNoticeStyle)
+        XCTAssertNil(notice.rhythmSummary)
+        XCTAssertEqual(notice.pulseItems.count, 2)
+        XCTAssertEqual(notice.pulseItems[0].lead, "去首尔休假前只剩 2 * 1.5 个工作日，手头还有 3 件事要收口")
+        XCTAssertEqual(notice.pulseItems[0].body, "12 月 30 日就出发，回来紧接着就是 1 月 8 日汇报。")
+        XCTAssertEqual(notice.pulseItems[0].evidence, "life/seoul.md × journal/2026-12/2026-12-23.md")
+        XCTAssertEqual(notice.pulseItems[1].lead, "和何旭同步过“下周三推进”，但那天已经在首尔")
+        XCTAssertEqual(notice.pulseItems[1].evidence, "12-22 录音 × 首尔行程（life/seoul.md）")
+
+        let parsedNotice = DreamBriefingDocument.parse(markdown: noticeMarkdown)
+        XCTAssertTrue(parsedNotice.overview.contains("手头还有 3 件事要收口"))
+        XCTAssertFalse(parsedNotice.overview.contains("依据"))
+
+        // Calm 0-item editions (header-only or empty ## 留意) collapse cleanly with zero raw H1 fallback.
+        for calmRaw in ["# 晨间简报 · 2026-12-24", "# 晨间简报 · 2026-12-24\n\n## 留意\n"] {
+            let calm = DreamBriefingDocument.extractTodaySections(from: calmRaw, stripTodoSection: true)
+            XCTAssertNil(calm.rhythmSummary)
+            XCTAssertTrue(calm.pulseItems.isEmpty)
+            XCTAssertNil(calm.extraNarrativeMarkdown)
+            XCTAssertNil(calm.narrativeMarkdown)
+        }
+
+        // Legacy historical editions preserve ## 状态与节律 and ## 今日脉络 layout.
+        let legacyMarkdown = """
+        # 晨间简报 · 2026-11-17
+
+        ## 状态与节律
+        昨晚睡满 6.8 小时，今早精力平稳。
+
+        ## 今日脉络与最新进展
+        - **灰度白名单**：今天上午需要定下来。
+        """
+        let legacy = DreamBriefingDocument.extractTodaySections(from: legacyMarkdown, stripTodoSection: true)
+        XCTAssertFalse(legacy.isNoticeStyle)
+        XCTAssertEqual(legacy.rhythmSummary, "昨晚睡满 6.8 小时，今早精力平稳。")
+        XCTAssertEqual(legacy.pulseItems.count, 1)
+        XCTAssertEqual(legacy.pulseItems[0].lead, "灰度白名单")
+        XCTAssertEqual(legacy.pulseItems[0].body, "今天上午需要定下来。")
     }
 
     private func item(index: Int, points: [LifeIllustrationRoutePoint] = []) -> LifeIllustration {

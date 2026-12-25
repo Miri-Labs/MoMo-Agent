@@ -239,6 +239,7 @@ class AgyGateway(SuperAgentGateway):
         self._warm_chat_idle_timeout: float | None = DEFAULT_WARM_CHAT_IDLE_SECONDS
         self._main_chat_session_id: str = ""
         self._main_chat_mode: str = "standard"
+        self._main_chat_language: str = ""
         self._main_mem_fingerprint: str = ""
         self._chat_prompt_hash: str = ""
         self._chat_turns_in_session: int = 0
@@ -262,6 +263,7 @@ class AgyGateway(SuperAgentGateway):
         self._warm_proactive_idle_timeout: float | None = DEFAULT_WARM_PROACTIVE_IDLE_SECONDS
         self._last_warm_reap_at: float = 0.0
         self._proactive_session_id: str = ""
+        self._proactive_language: str = ""
         self._proactive_turns_in_session: int = 0
         self._proactive_mem_fingerprint: str = ""
         self._proactive_mem_section_fps: dict[str, str] = {}
@@ -620,7 +622,14 @@ class AgyGateway(SuperAgentGateway):
             )
         return super()._format_recording_reference_prompt(operation_id)
 
-    def _build_main_chat_system_prompt(self, *, memory_snapshot: str, chat_mode: str = "standard") -> str:
+    def _build_main_chat_system_prompt(
+        self,
+        *,
+        memory_snapshot: str,
+        chat_mode: str = "standard",
+        language: str | None = None,
+        include_language: bool = True,
+    ) -> str:
         router_protocol = (
             "# 你的角色：MoMo 前台主会话大管家（Chat Orchestrator · 快速响应与派单）\n"
             "你的名字就是 Momo，运行在主人的 Mac 上，只为主人一人服务，是温暖、聪明、带点恰到好处的俏皮机灵又踏实靠谱的私人小管家"
@@ -677,11 +686,15 @@ class AgyGateway(SuperAgentGateway):
             )
         if memory_snapshot:
             parts.append("# 当前个人长期记忆与主动偏好快照\n\n" + memory_snapshot)
+        if include_language:
+            from app_language import prompt_language_directive
+            if lang_directive := prompt_language_directive(language, data_dir=self.data):
+                parts.append(lang_directive.strip())
         return "\n\n".join(parts)
 
     def _chat_router_prompt_hash(self, *, chat_mode: str = "standard") -> str:
         """Stable fingerprint of the Chat Router prompt template so upgrades roll over legacy monolithic sessions."""
-        base = self._build_main_chat_system_prompt(memory_snapshot="", chat_mode=chat_mode)
+        base = self._build_main_chat_system_prompt(memory_snapshot="", chat_mode=chat_mode, include_language=False)
         return hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
 
     def _ensure_warm_chat_client(self, router_dir: Path) -> tuple[AgyAcpClient, bool]:
@@ -2450,13 +2463,21 @@ class AgyGateway(SuperAgentGateway):
                         )
                     else:
                         prompt_prefixes.append("[系统提示：当前对话已切换回标准（standard）模式。]")
+                from app_language import resolve_app_language, session_language_switch_note
+                current_chat_lang = resolve_app_language(data_dir=self.data)
+                if target_sid and self._main_chat_language and current_chat_lang != self._main_chat_language:
+                    prompt_prefixes.append(session_language_switch_note(current_chat_lang))
                 if self._pending_barge_in_notice:
                     if target_sid:
                         prompt_prefixes.append(self._pending_barge_in_notice)
                     self._pending_barge_in_notice = ""
                 router_visible_msg = self._summarize_prompt_for_router(raw_prompt)
                 prompt_text = "\n\n".join(prompt_prefixes) + f"\n\n[用户本轮消息]\n{router_visible_msg}"
-                system_prompt = self._build_main_chat_system_prompt(memory_snapshot=mem_snapshot, chat_mode=chat_mode)
+                system_prompt = self._build_main_chat_system_prompt(
+                    memory_snapshot=mem_snapshot,
+                    chat_mode=chat_mode,
+                    language=current_chat_lang,
+                )
                 mcp_servers = self._mcp_servers(router_only=True)
                 desired_model = self.model_name
 
@@ -2877,6 +2898,7 @@ class AgyGateway(SuperAgentGateway):
                     if active_sid:
                         self._main_chat_session_id = active_sid
                         self._main_chat_mode = chat_mode
+                        self._main_chat_language = current_chat_lang
                         self._chat_prompt_hash = prompt_hash
                         self._chat_turns_in_session = (self._chat_turns_in_session + 1) if reused_session else 1
                         self._chat_router_last_seen_seq = max(self._chat_router_last_seen_seq, seen_seq_watermark)
@@ -3549,6 +3571,8 @@ class AgyGateway(SuperAgentGateway):
                 prompt_changed = bool(self._proactive_session_id and self._proactive_prompt_hash != prompt_hash)
                 rollover = self._proactive_turns_in_session >= MAX_PROACTIVE_SESSION_TURNS or prompt_changed
                 target_sid = "" if rollover else self._proactive_session_id
+                from app_language import resolve_app_language, session_language_switch_note
+                current_proactive_lang = resolve_app_language(data_dir=self.data)
                 mem_update = (
                     self._build_resumed_memory_refresh(
                         mem_parts,
@@ -3558,15 +3582,15 @@ class AgyGateway(SuperAgentGateway):
                     if (target_sid and self._proactive_mem_fingerprint and self._proactive_mem_fingerprint != mem_fp)
                     else ""
                 )
-                sys_prompt = (
-                    build_proactive_orchestrator_system_prompt(
-                        self._momo_cli_path,
-                        has_mcp=bool(mcp_servers),
-                        memory_snapshot=mem_snapshot,
-                        segmented_reply=proactive_segmented,
-                    )
-                    if mem_snapshot.strip()
-                    else sys_prompt_base
+                if target_sid and self._proactive_language and current_proactive_lang != self._proactive_language:
+                    lang_note = session_language_switch_note(current_proactive_lang)
+                    mem_update = f"{mem_update}\n\n{lang_note}".strip() if mem_update else lang_note
+                sys_prompt = build_proactive_orchestrator_system_prompt(
+                    self._momo_cli_path,
+                    has_mcp=bool(mcp_servers),
+                    memory_snapshot=mem_snapshot,
+                    segmented_reply=proactive_segmented,
+                    language=current_proactive_lang,
                 )
                 user_prompt = build_proactive_trigger_prompt(
                     kind=kind,
@@ -3686,6 +3710,7 @@ class AgyGateway(SuperAgentGateway):
                 self._proactive_retry_not_before.pop(trig_id, None)
                 if active_sid:
                     self._proactive_session_id = active_sid
+                    self._proactive_language = current_proactive_lang
                     self._proactive_turns_in_session = (self._proactive_turns_in_session + 1) if reused_session else 1
                     self._proactive_prompt_hash = prompt_hash
                 if mem_fp or self._proactive_mem_fingerprint:

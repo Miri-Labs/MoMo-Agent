@@ -189,10 +189,13 @@ def load_provider(data, connection, *, default_url=None):
 
 
 class PushOutbox:
-    def __init__(self, store, connection, pairing_path, provider=None, now=time.time):
+    def __init__(self, store, connection, pairing_path, provider=None, now=time.time, *, data_dir=None):
         self.store = store; self.db = store.db; self.connection = connection
         self.pairing_path = Path(pairing_path); self.provider = provider; self.now = now
+        self.data_dir = Path(data_dir) if data_dir is not None else None
         self.next_check = 0
+        self._wake = None
+        self._wake_loop = None
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS push_seen(device TEXT NOT NULL,event_key TEXT NOT NULL,PRIMARY KEY(device,event_key));
         CREATE TABLE IF NOT EXISTS push_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -210,6 +213,17 @@ class PushOutbox:
         cols = {row[1] for row in self.db.execute('PRAGMA table_info(push_events)').fetchall()}
         if 'preview' not in cols:
             self.db.execute('ALTER TABLE push_events ADD COLUMN preview TEXT')
+
+    def _signal_wake(self):
+        wake = self._wake
+        loop = self._wake_loop
+        if wake is None or loop is None:
+            return
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            pass
 
     def paired(self, ident):
         if not self.pairing_path.exists(): return False
@@ -245,12 +259,14 @@ class PushOutbox:
               registered_at=excluded.registered_at,registration_id=excluded.registration_id,enabled=1,gateway_state='pending',attempts=0,next_attempt=0''',
               (device,token,value['topic'],value['environment'],revision,self.now(),value['registration_id']))
             self.db.execute("UPDATE notification_deliveries SET token_revision=? WHERE device_id=? AND state IN ('pending','retry')",(revision,device))
+        self._signal_wake()
         return self.status(device)
 
     def revoke(self, device):
         with self.db:
             self.db.execute("UPDATE push_devices SET enabled=0,revision=revision+1,gateway_state='revoke_pending',next_attempt=0,attempts=0 WHERE device_id=? AND enabled=1",(device,))
             self.db.execute("UPDATE notification_deliveries SET state='disabled' WHERE device_id=? AND state IN ('pending','retry')",(device,))
+        self._signal_wake()
 
     def briefing_alerts_enabled(self):
         preference = self.db.execute("SELECT value FROM push_meta WHERE key='briefing_alerts'").fetchone()
@@ -266,6 +282,14 @@ class PushOutbox:
             (message.get('content') or message.get('text')) if isinstance(message, dict) else None
         )
         clean_preview = build_push_preview(raw_preview)
+        if clean_preview is None:
+            try:
+                from app_language import localized_push_fallback, resolve_app_language
+                lang = resolve_app_language(data_dir=self.data_dir)
+                if lang != "zh-Hans":
+                    clean_preview = localized_push_fallback(kind, lang)
+            except Exception:
+                pass
         now = self.now()
         with self.db:
             created = self.db.execute(
@@ -279,6 +303,7 @@ class PushOutbox:
                 state = 'pending' if self.provider else 'disabled'
                 self.db.execute('INSERT OR IGNORE INTO notification_deliveries(delivery_id,event_key,device_id,token_revision,state) VALUES(?,?,?,?,?)',
                     (delivery,key,device['device_id'],device['revision'],state))
+        self._signal_wake()
 
     def read(self, device, seq):
         with self.db:
@@ -392,8 +417,18 @@ class PushOutbox:
                     self.db.execute("UPDATE push_devices SET enabled=0,gateway_state='invalid_token' WHERE device_id=? AND revision=?",(delivery['device_id'],delivery['token_revision']))
 
     async def run(self):
-        while True:
-            try: await self.tick()
-            except asyncio.CancelledError: raise
-            except Exception: pass  # Bounded retry; tokens/credentials are never logged.
-            await asyncio.sleep(2)
+        self._wake_loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
+        try:
+            while True:
+                self._wake.clear()
+                try: await self.tick()
+                except asyncio.CancelledError: raise
+                except Exception: pass  # Bounded retry; tokens/credentials are never logged.
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=2)
+                except TimeoutError:
+                    pass
+        finally:
+            self._wake = None
+            self._wake_loop = None

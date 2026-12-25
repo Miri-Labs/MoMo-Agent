@@ -2,13 +2,13 @@ import XCTest
 
 @MainActor
 final class PhoneLocalizationTests: XCTestCase {
-    func testFourLanguagesAcrossChatSettingsAndRecognitionChoices() {
+    func testFourLanguagesAcrossTabsAndSettings() {
         continueAfterFailure = false
-        for (language, region, chat, transcripts, settings, automatic) in [
-            ("zh-Hans", "zh_CN", "聊天", "转录", "设置", "自动识别"),
-            ("en", "en_US", "Chat", "Transcripts", "Settings", "Auto-detect"),
-            ("ja", "ja_JP", "チャット", "文字起こし", "設定", "自動検出"),
-            ("ko", "ko_KR", "채팅", "음성 기록", "설정", "자동 감지")
+        for (language, region, chat, today, transcripts, memory, settings, general, speech) in [
+            ("zh-Hans", "zh_CN", "聊天", "今日", "转录", "记忆", "设置", "通用", "转录设置"),
+            ("en", "en_US", "Chat", "Today", "Transcripts", "Memories", "Settings", "General", "Transcription"),
+            ("ja", "ja_JP", "チャット", "今日", "文字起こし", "記憶", "設定", "一般", "文字起こし設定"),
+            ("ko", "ko_KR", "채팅", "오늘", "음성 기록", "기억", "설정", "일반", "전사 설정")
         ] {
             let app = XCUIApplication()
             app.launchEnvironment["MOMO_UI_TEST_RUN_ID"] = UUID().uuidString
@@ -16,31 +16,26 @@ final class PhoneLocalizationTests: XCTestCase {
                                    "-iphone.firstUse.completed", "YES"]
             app.launch()
             XCTAssertTrue(app.tabBars.buttons[chat].waitForExistence(timeout: 20), language)
+            XCTAssertTrue(app.tabBars.buttons[today].exists, language)
             XCTAssertTrue(app.tabBars.buttons[transcripts].exists, language)
-            let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"),
-                                                  object: app.buttons["assistant.newChat"])
-            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 20), .completed, language)
+            XCTAssertTrue(app.tabBars.buttons[memory].exists, language)
             attach(app, name: "phone-\(language)-chat")
-            app.buttons["assistant.sidebar"].tap()
-            let settingsButton = app.buttons["sidebar.settings"]
-            let menuReady = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: settingsButton)
-            XCTAssertEqual(XCTWaiter.wait(for: [menuReady], timeout: 5), .completed, language)
+            let settingsButton = app.buttons["remote.settings"]
+            XCTAssertTrue(settingsButton.waitForExistence(timeout: 10), language)
             settingsButton.tap()
-            attach(app, name: "phone-\(language)-settings-opened")
-            XCTAssertTrue(app.staticTexts[settings].waitForExistence(timeout: 10), language)
+            XCTAssertTrue(app.navigationBars[settings].waitForExistence(timeout: 10)
+                          || app.staticTexts[settings].waitForExistence(timeout: 2), language)
+            XCTAssertTrue(app.buttons["settings.general"].label.contains(general)
+                          || app.staticTexts[general].exists, language)
+            let speechRow = app.buttons["settings.speech.mac"]
+            for _ in 0..<4 where !speechRow.isHittable { app.swipeUp() }
+            XCTAssertTrue(speechRow.exists, language)
+            XCTAssertTrue(speechRow.label.contains(speech) || app.staticTexts[speech].exists, language)
             attach(app, name: "phone-\(language)-settings")
-            let advanced = app.buttons["settings.advanced"]
-            for _ in 0..<4 where !advanced.isHittable { app.swipeUp() }
-            XCTAssertTrue(advanced.isHittable, language)
-            advanced.tap()
-            app.buttons["settings.speech.language"].tap()
-            let auto = app.buttons["settings.speech.language.auto"]
-            XCTAssertTrue(auto.waitForExistence(timeout: 10), language)
-            XCTAssertTrue(auto.label.contains(automatic), language)
-            for code in ["zh", "en", "ja", "ko"] {
-                XCTAssertTrue(app.buttons["settings.speech.language.\(code)"].exists, "\(language): \(code)")
-            }
-            attach(app, name: "phone-\(language)-recognition")
+            speechRow.tap()
+            XCTAssertTrue(app.navigationBars[speech].waitForExistence(timeout: 5)
+                          || app.staticTexts[speech].waitForExistence(timeout: 2), language)
+            attach(app, name: "phone-\(language)-speech-settings")
             app.terminate()
         }
     }

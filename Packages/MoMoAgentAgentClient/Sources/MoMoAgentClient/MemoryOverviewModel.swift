@@ -88,7 +88,8 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
         referenceDate: Date = Date(),
         calendar: Calendar = .autoupdatingCurrent,
         maxOverviewCategories: Int = 4,
-        maxChipsPerCategory: Int = 4
+        maxChipsPerCategory: Int = 4,
+        pathTitles: [String: String]? = nil
     ) -> MemoryOverviewSnapshot {
         let active = memories.filter { $0.status != "forgotten" && $0.kind != "briefing" }
         guard !active.isEmpty else {
@@ -239,7 +240,7 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
             let primaryBuckets = sortedBuckets.filter { $0.kind != .journal && $0.kind != .core }
             let chosenBuckets = Array((primaryBuckets.isEmpty ? sortedBuckets : primaryBuckets).prefix(maxOverviewCategories))
 
-            let pathTitles = buildPathTitleMap(from: active)
+            let pathTitles = pathTitles ?? buildPathTitleMap(from: active)
             categories = chosenBuckets.map { bucket in
                 let bucketItems = bucket.ids.compactMap { analyzedByID[$0] }
                 let hasNonIndex = bucketItems.contains { !$0.isIndexDocument }
@@ -835,13 +836,15 @@ public struct MemoryOverviewSnapshot: Equatable, Sendable {
     private static let trailingSeeClauseRegex = try? NSRegularExpression(
         pattern: #"(?:[。；;，,]\s*)?(?:详见|参见|见)\s*$"#
     )
-    private static let coreNotebookDisplayTitles: [String: String] = [
-        "user.md": "用户档案",
-        "memory.md": "长期记忆",
-        "briefing.md": "今日简报",
-        "learnings.md": "已验证的协作纠偏",
-        "proactive_preferences.md": "主动提醒偏好",
-    ]
+    private static var coreNotebookDisplayTitles: [String: String] {
+        [
+            "user.md": String(localized: "用户档案"),
+            "memory.md": String(localized: "长期记忆"),
+            "briefing.md": String(localized: "今日简报"),
+            "learnings.md": String(localized: "已验证的协作纠偏"),
+            "proactive_preferences.md": String(localized: "主动提醒偏好"),
+        ]
+    }
     private static let cjkSpaceBeforeOpenQuoteRegex = try? NSRegularExpression(
         pattern: #"(?<=[\p{Han}])\s+「"#
     )

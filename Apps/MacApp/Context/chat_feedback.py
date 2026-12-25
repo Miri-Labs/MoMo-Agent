@@ -499,6 +499,9 @@ class FeedbackConsolidator:
             "请结合样本上下文归纳为通用的待办筛选偏好规则（`target_file='PROACTIVE_PREFERENCES.md'`，`category='decision'`，写清应避开的场景特征与明确直接归属本人的例外前提），"
             "使用 `add_proposal`、`strengthen_rule` 或 `supersede_rule`；严禁硬编码具体一次性事项或盲目屏蔽整个渠道。"
         )
+        from app_language import prompt_language_directive
+        if lang_directive := prompt_language_directive(data_dir=base, scope="chat_feedback"):
+            system_prompt += lang_directive
         user_prompt = (
             "以下是近期已去重、经时间衰减与跨日门控统计后的反馈摘要（JSON）：\n"
             + json.dumps(digest, ensure_ascii=False, separators=(",", ":"))

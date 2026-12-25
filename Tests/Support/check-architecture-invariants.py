@@ -464,6 +464,25 @@ def _strip_swift_comments_and_strings(source: str) -> str:
                     out.append("\n" if source[i] == "\n" else " ")
                     i += 1
             continue
+        if ch == "#" and i + 1 < n:
+            j = i
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = "#" * (j - i)
+                is_multi = source.startswith('"""', j)
+                delim = ('"""' if is_multi else '"') + hashes
+                open_len = (j - i) + (3 if is_multi else 1)
+                out.append(" " * open_len)
+                i += open_len
+                while i < n:
+                    if source.startswith(delim, i):
+                        out.append(" " * len(delim))
+                        i += len(delim)
+                        break
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                continue
         if source.startswith('"""', i):
             out.append("   ")
             i += 3
@@ -4134,6 +4153,78 @@ def _find_attachment_preview_hygiene_violations(
     return violations
 
 
+def _find_resumable_attachment_and_fg_delivery_violations(
+    gateway_py: str,
+    access_py: str,
+    relay_access_py: str,
+    native_relay_swift: str,
+    phone_remote_swift: str,
+    phone_context_delivery_swift: str,
+    tailnet_transport_swift: str,
+) -> list[str]:
+    """Verify resumable attachment upload parity and prevent PhoneContextDelivery foreground self-sabotage.
+
+    Guards against three empirically-proven mobile delivery regressions:
+    1. `PhoneRemoteAgent` invoking 25s background `contextDelivery.request()` from foreground-only paths
+       (`startAncillaryConnectedServicesNow`) or letting background `expire()` cancel foreground transfers.
+    2. Missing `X-MoMo-Upload-*` passthrough headers (Access + Python/Swift Relay) or `resumable_attachment_upload`
+       gateway capability.
+    3. `EmbeddedTailnetTransport.canRetryBeforeResponse` silently retrying `>32 KiB` POST bodies on
+       `.cannotConnectToHost` / socket errors after bytes may have left the device.
+    """
+    violations: list[str] = []
+
+    if "resumable_attachment_upload=True" not in gateway_py:
+        violations.append("superagent_gateway.py: CAPABILITIES must advertise resumable_attachment_upload=True")
+    for hdr in ("X-MoMo-Upload-SHA256", "X-MoMo-Upload-Offset", "X-MoMo-Upload-Total"):
+        if hdr not in access_py:
+            violations.append(f"access_server.py: missing passthrough header {hdr!r}")
+        lower = hdr.lower()
+        if lower not in relay_access_py:
+            violations.append(f"relay_access.py: missing allowed header {lower!r}")
+        if lower not in native_relay_swift:
+            violations.append(f"NativeRelayHost.swift: missing allowedRequestHeaders entry {lower!r}")
+
+    phone_funcs = {name: body for name, _, body in _extract_swift_functions(phone_remote_swift)}
+    ancillary_body = _strip_swift_comments_and_strings(phone_funcs.get("startAncillaryConnectedServicesNow", ""))
+    if "contextDelivery.request" in ancillary_body:
+        violations.append(
+            "PhoneRemoteAgent.swift: startAncillaryConnectedServicesNow() must not invoke 25s background "
+            "contextDelivery.request() in foreground (use requestForegroundContextSync())"
+        )
+    fg_body = _strip_swift_comments_and_strings(phone_funcs.get("foreground", ""))
+    if "contextDelivery.handOffToForeground()" not in fg_body:
+        violations.append(
+            "PhoneRemoteAgent.swift: foreground() must call contextDelivery.handOffToForeground() so an active "
+            "25s background timer cannot expire into foreground transfers"
+        )
+    if "func handOffToForeground(" not in _strip_swift_comments_and_strings(phone_context_delivery_swift):
+        violations.append("PhoneContextDelivery.swift: missing handOffToForeground()")
+
+    cleaned_phone = _strip_swift_comments_and_strings(phone_remote_swift)
+    cd_match = re.search(r"\bPhoneContextDelivery\s*\(", cleaned_phone)
+    cd_ext = _extract_balanced_parens(cleaned_phone, cd_match.end() - 1) if cd_match else None
+    cd_args = cd_ext[0] if cd_ext else ""
+    cancel_match = re.search(r"\bcancel\s*:\s*\{", cd_args)
+    cancel_ext = _extract_brace_block(cd_args, cancel_match.end() - 1) if cancel_match else None
+    cancel_body = cancel_ext[0] if cancel_ext else ""
+    if not re.search(r"\bguard\s+!self\.active\b", cancel_body):
+        violations.append(
+            "PhoneRemoteAgent.swift: PhoneContextDelivery cancel closure must guard `!self.active` so "
+            "background expiration never kills foreground audio/context transfers"
+        )
+
+    transport_funcs = {name: body for name, _, body in _extract_swift_functions(tailnet_transport_swift)}
+    retry_body = _strip_swift_comments_and_strings(transport_funcs.get("canRetryBeforeResponse", ""))
+    if "isLargeBody" not in retry_body or "code != .badURL" not in retry_body:
+        violations.append(
+            "EmbeddedTailnetTransport.swift: canRetryBeforeResponse() must block silent retries for >32 KiB "
+            "bodies on all URL/socket errors other than pre-connect .badURL / ATS"
+        )
+
+    return violations
+
+
 def _find_todo_learning_provenance_violations(
     todo_learning_py: str,
     chat_feedback_py: str,
@@ -4199,6 +4290,189 @@ def _find_todo_learning_provenance_violations(
         for required_key in ('"owner_participated"', '"mentions_self"', '"mentions_others_only"'):
             if required_key not in digest_src:
                 violations.append(f"connectors.py: recent_connector_digest must expose {required_key}")
+    return violations
+
+
+def _find_watch_test_run_defaults_isolation_violations(
+    watch_sources: dict[str, str],
+    watch_composition_src: str,
+) -> list[str]:
+    """Ensure every Watch persisted preference is cleared on a new `MOMO_WATCH_TEST_RUN_ID`.
+
+    Passes if WatchComposition.make() writes `momo.watch.lastTestRunID` inside its reset block AND either:
+    - sweeps `dictionaryRepresentation()` keys with `.hasPrefix("momo.watch.")` via a non-literal
+      `removeObject(forKey:)` while preserving `momo.watch.lastTestRunID` (and all declared keys match), or
+    - explicitly calls `removeObject(forKey:)` for every declared Watch preference key.
+    """
+    sentinel = "momo.watch.lastTestRunID"
+    declared_keys: dict[str, str] = {}
+    violations: list[str] = []
+
+    for rel_path, source in sorted(watch_sources.items()):
+        code_only = _strip_swift_comments_and_strings(source)
+        no_comments = _strip_c_style_comments(source)
+        local_consts = {
+            m.group(1): m.group(2)
+            for m in re.finditer(r'\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String)?\s*=\s*"([^"]+)"', no_comments)
+        }
+
+        for m in re.finditer(r"@AppStorage\s*\(", code_only):
+            extracted = _extract_balanced_parens(code_only, m.end() - 1)
+            if not extracted:
+                continue
+            _, close_idx = extracted
+            raw_args = no_comments[m.end() : close_idx]
+            key_scan = re.sub(r'\bwrappedValue\s*:\s*"[^"]*"', "", raw_args)
+            key_match = re.search(r'"([^"]+)"', key_scan)
+            if key_match:
+                key = key_match.group(1)
+            else:
+                ident_match = re.search(r'(?:^|,)\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)\s*(?:,|$)', key_scan)
+                if ident_match and ident_match.group(1) in local_consts:
+                    key = local_consts[ident_match.group(1)]
+                else:
+                    violations.append(
+                        f"{rel_path}: @AppStorage({raw_args.strip()}) uses a non-literal key that cannot be verified for MOMO_WATCH_TEST_RUN_ID reset"
+                    )
+                    continue
+            if key != sentinel and key not in declared_keys:
+                declared_keys[key] = rel_path
+
+        for m in re.finditer(r"\.(?:set|setValue)\s*\(", code_only):
+            extracted = _extract_balanced_parens(code_only, m.end() - 1)
+            if not extracted:
+                continue
+            _, close_idx = extracted
+            raw_args = no_comments[m.end() : close_idx]
+            fk_lit = re.search(r'\bforKey\s*:\s*"(momo\.watch\.[^"]+)"', raw_args)
+            if fk_lit:
+                key = fk_lit.group(1)
+            else:
+                fk_id = re.search(r"\bforKey\s*:\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)\b", raw_args)
+                key = local_consts.get(fk_id.group(1), "") if fk_id else ""
+                if not key.startswith("momo.watch."):
+                    continue
+            if key != sentinel and key not in declared_keys:
+                declared_keys[key] = rel_path
+
+    comp_code = _strip_swift_comments_and_strings(watch_composition_src)
+    comp_nocomm = _strip_c_style_comments(watch_composition_src)
+    make_match = re.search(r"\bstatic\s+func\s+make\s*\(\s*\)[^{]*\{", comp_code)
+    if not make_match:
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: missing static func make()"]
+    make_extracted = _extract_brace_block(comp_code, make_match.end() - 1)
+    if not make_extracted:
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: unterminated static func make()"]
+    make_start = make_match.end() - 1
+    _, make_end = make_extracted
+    make_code = comp_code[make_start : make_end + 1]
+    make_nocomm = comp_nocomm[make_start : make_end + 1]
+
+    if not re.search(r'(?<!#)\b(?:if|guard)\b[\s\S]*?"MOMO_WATCH_TEST_RUN_ID"', make_nocomm):
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: missing MOMO_WATCH_TEST_RUN_ID simulator test-isolation check in make()"]
+
+    sentinel_idents = {
+        m.group(1)
+        for m in re.finditer(
+            r'\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String)?\s*=\s*"momo\.watch\.lastTestRunID"',
+            make_nocomm,
+        )
+    }
+    sentinel_alts = [r'"momo\.watch\.lastTestRunID"'] + [rf"\b{re.escape(name)}\b" for name in sorted(sentinel_idents)]
+    sentinel_pat = "(?:" + "|".join(sentinel_alts) + ")"
+
+    reset_span: tuple[int, int] | None = None
+    for if_m in re.finditer(r"(?<!#)\bif\b", make_code):
+        idx = if_m.end()
+        while idx < len(make_code):
+            ch = make_code[idx]
+            if ch == "(":
+                bal = _extract_balanced_parens(make_code, idx)
+                idx = bal[1] + 1 if bal else idx + 1
+                continue
+            if ch == "{":
+                cond_text = make_nocomm[if_m.end() : idx]
+                if re.search(sentinel_pat, cond_text):
+                    body_ex = _extract_brace_block(make_code, idx)
+                    if body_ex:
+                        reset_span = (idx, body_ex[1] + 1)
+                break
+            idx += 1
+        if reset_span is not None:
+            break
+
+    if reset_span is None:
+        return [*violations, "Apps/WatchApp/Bootstrap/WatchComposition.swift: missing momo.watch.lastTestRunID reset guard inside make()"]
+
+    reset_code = make_code[reset_span[0] : reset_span[1]]
+    reset_nocomm = make_nocomm[reset_span[0] : reset_span[1]]
+
+    sentinel_set_positions: list[int] = []
+    for m in re.finditer(r"\.(?:set|setValue)\s*\(", reset_code):
+        ex = _extract_balanced_parens(reset_code, m.end() - 1)
+        if ex and re.search(rf"\bforKey\s*:\s*{sentinel_pat}", reset_nocomm[m.end() : ex[1]]):
+            sentinel_set_positions.append(m.start())
+    if not sentinel_set_positions:
+        violations.append(
+            "Apps/WatchApp/Bootstrap/WatchComposition.swift: reset block must persist momo.watch.lastTestRunID via set(..., forKey:)"
+        )
+
+    literal_removed_keys: set[str] = set()
+    dynamic_remove_positions: list[int] = []
+    for m in re.finditer(r"\bremoveObject\s*\(", reset_code):
+        ex = _extract_balanced_parens(reset_code, m.end() - 1)
+        if not ex:
+            continue
+        raw_arg = reset_nocomm[m.end() : ex[1]]
+        lit_m = re.search(r'\bforKey\s*:\s*"([^"]+)"', raw_arg)
+        if lit_m:
+            literal_removed_keys.add(lit_m.group(1))
+        elif re.search(r"\bforKey\s*:", raw_arg):
+            dynamic_remove_positions.append(m.start())
+
+    has_dynamic_prefix_sweep = bool(
+        dynamic_remove_positions
+        and re.search(r"\bdictionaryRepresentation\s*\(\s*\)", reset_code)
+        and re.search(r'\.hasPrefix\s*\(\s*"momo\.watch\."\s*\)', reset_nocomm)
+    )
+    if has_dynamic_prefix_sweep:
+        excludes_sentinel = bool(
+            re.search(rf"!=\s*{sentinel_pat}|{sentinel_pat}\s*!=", reset_nocomm)
+            or re.search(rf"(?:==\s*{sentinel_pat}|{sentinel_pat}\s*==)[\s\S]{{0,80}}\bcontinue\b", reset_nocomm)
+        )
+        sets_after_remove = bool(sentinel_set_positions and sentinel_set_positions[-1] > dynamic_remove_positions[-1])
+        if not (excludes_sentinel or sets_after_remove):
+            violations.append(
+                "Apps/WatchApp/Bootstrap/WatchComposition.swift: momo.watch.* prefix sweep wipes "
+                "momo.watch.lastTestRunID; exclude it or write it after removeObject(forKey:)"
+            )
+        for key, rel_path in sorted(declared_keys.items()):
+            if not key.startswith("momo.watch.") and key not in literal_removed_keys:
+                violations.append(
+                    f"{rel_path}: Watch preference '{key}' lacks the 'momo.watch.' prefix and escapes the prefix sweep in WatchComposition.swift"
+                )
+        return violations
+
+    for key, rel_path in sorted(declared_keys.items()):
+        if key not in literal_removed_keys:
+            violations.append(
+                f"{rel_path}: Watch preference '{key}' is not cleared on new MOMO_WATCH_TEST_RUN_ID in "
+                "Apps/WatchApp/Bootstrap/WatchComposition.swift (add removeObject(forKey:) or sweep momo.watch.* by prefix)"
+            )
+    return violations
+
+
+def _find_watch_capture_observation_isolation_violations(
+    watch_capture_view_src: str,
+) -> list[str]:
+    """Ensure CaptureView never observes 10 Hz `captureMeter.history` / `displayHistory` directly."""
+    stripped = _strip_swift_comments_and_strings(watch_capture_view_src)
+    violations: list[str] = []
+    if re.search(r"\bcaptureMeter\s*\.\s*(?:history|displayHistory)\b", stripped):
+        violations.append(
+            "Apps/WatchApp/Features/Capture/CaptureView.swift must not read captureMeter.history or "
+            "captureMeter.displayHistory directly (use coalesced isVoiceActive/hasSignal)"
+        )
     return violations
 
 
@@ -4760,18 +5034,26 @@ def main() -> int:
     for violation in _find_agent_runtime_test_runner_violations(ROOT):
         FAILURES.append(f"AgentRuntime CI runner hygiene: {violation}")
 
-    # 20. Cross-source Today visible pulse contract & general Action Disclosure contract
+    # 20. Cross-source first-principles Today blindspot ('留意') contract & general Action Disclosure contract
     mb_py = read("Apps/MacApp/Context/morning_briefing.py")
     mr_py = read("Apps/MacApp/Context/memory_review.py")
     sa_rt = read("Apps/MacApp/Runtime/superagent_runtime.py")
-    check("2–5 条" in mb_py
-          and "不再输出 `## 今日焦点与必办` 或 `## 卡片：`" in mb_py
+    deliver_briefing_fn = _extract_python_function(
+        gateway_py, "_deliver_morning_briefing", class_name="SuperAgentGateway"
+    ) or ""
+    check("0–5 条" in mb_py
+          and "## 留意" in mb_py
+          and "不再输出 `## 状态与节律`、`## 今日焦点与必办` 或 `## 卡片：`" in mb_py
           and "## 今日焦点与必办\\n" not in mb_py
           and "## 卡片：<简短行动标题" not in mb_py
           and "无论来自哪一个外部渠道" in mb_py
-          and "2–5 条" in mr_py
-          and "不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`" in mr_py,
-          "morning_briefing.py & memory_review.py: Today briefing prompt must stay source-agnostic (2-5 visible pulse items) and omit UI-stripped ## 今日焦点与必办 / ## 卡片： sections")
+          and '"mind_state": mind_state or None' in mb_py
+          and "def has_briefing_items(" in mb_py
+          and "不要改写 `BRIEFING.md`" in mr_py
+          and '"reasoning_effort": "high"' in deliver_briefing_fn
+          and "has_briefing_items(markdown)" in deliver_briefing_fn
+          and "get_delivered_briefing_at(day)" in deliver_briefing_fn,
+          "morning_briefing.py, memory_review.py & superagent_gateway.py: Today briefing must use strong-thinking first-principles 0-5 item ## 留意 synthesis (with mind_state, calm-day quiet idempotent delivery, Dream ownership separation, and zero legacy ## 状态与节律 / ## 今日焦点与必办 / ## 卡片： blocks)")
     check("行动知会原则" in sa_rt
           and "仅当未对任何用户可见状态或外部对象做变更" in sa_rt
           and "行动知会硬规则（通用，不限工具类型）" in sa_rt,
@@ -6580,12 +6862,32 @@ def main() -> int:
     ):
         FAILURES.append(f"Today Todo provenance & learning loop: {violation}")
 
-    # 65. Watch CaptureView observation isolation: never read 10 Hz captureMeter.history directly in CaptureView
+    # 65. Resumable chat attachment upload parity, foreground PhoneContextDelivery separation, and >32 KiB no-blind-retry guard
+    relay_access_py = read("Apps/MacApp/Access/relay_access.py")
+    native_relay_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    phone_context_delivery_swift = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneContextDelivery.swift")
+    tailnet_transport_swift = read("Apps/ClientUI/Network/EmbeddedTailnetTransport.swift")
+    for violation in _find_resumable_attachment_and_fg_delivery_violations(
+        gateway_py, access, relay_access_py, native_relay_swift,
+        phone_remote, phone_context_delivery_swift, tailnet_transport_swift,
+    ):
+        FAILURES.append(f"Resumable attachment & foreground delivery hygiene: {violation}")
+
+    # 66. Watch UI-test state isolation: every Watch persisted preference must reset on new `MOMO_WATCH_TEST_RUN_ID`
+    watch_app_root = ROOT / "Apps/WatchApp"
+    watch_sources = {
+        swift_file.relative_to(ROOT).as_posix(): swift_file.read_text(encoding="utf-8")
+        for swift_file in sorted(watch_app_root.rglob("*.swift"))
+        if ".build" not in swift_file.parts and "Tests" not in swift_file.parts
+    }
+    watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
+    for violation in _find_watch_test_run_defaults_isolation_violations(watch_sources, watch_composition_swift):
+        FAILURES.append(f"Watch UI-test defaults isolation: {violation}")
+
+    # 67. Watch CaptureView observation isolation: never read 10 Hz captureMeter.history directly in CaptureView
     watch_capture_view = read("Apps/WatchApp/Features/Capture/CaptureView.swift")
-    if "captureMeter.history" in watch_capture_view:
-        FAILURES.append(
-            "Watch CaptureView observation isolation: CaptureView.swift must not read captureMeter.history directly (use coalesced isVoiceActive/hasSignal)"
-        )
+    for violation in _find_watch_capture_observation_isolation_violations(watch_capture_view):
+        FAILURES.append(f"Watch CaptureView observation isolation: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

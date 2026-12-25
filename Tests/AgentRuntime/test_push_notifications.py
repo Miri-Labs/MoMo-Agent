@@ -132,6 +132,60 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         self.event(); await self.out.tick(); self.provider.send.assert_awaited_once()
         with self.assertRaises(ValueError): self.out.register(device, dict(registration, topic=TOPIC))
 
+    async def test_run_wakes_immediately_on_emit_instead_of_waiting_poll_interval(self):
+        dev_id = self.device()
+        await self.out.tick()  # Register device first so loop enters idle sleep.
+        sent = asyncio.Event()
+        revoked = asyncio.Event()
+        async def record_send(_):
+            sent.set()
+            return {'state': 'accepted'}
+        async def record_revoke(_):
+            revoked.set()
+            return {'state': 'revoked'}
+        self.provider.send.side_effect = record_send
+        self.provider.revoke = AsyncMock(side_effect=record_revoke)
+        runner = asyncio.create_task(self.out.run())
+        try:
+            await asyncio.sleep(0.05)  # Let run() settle into its idle wait.
+            # Same-thread emit wakes immediately.
+            t0 = time.monotonic()
+            self.event('instant-wake')
+            await asyncio.wait_for(sent.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+            # Register wakes immediately to sync a second device without waiting 2s.
+            registered = asyncio.Event()
+            async def record_register(_):
+                registered.set()
+                return {'state': 'accepted'}
+            self.provider.register = AsyncMock(side_effect=record_register)
+            t1 = time.monotonic()
+            self.device()
+            await asyncio.wait_for(registered.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t1, 0.5)
+
+            # Cross-thread _signal_wake() also wakes run() via call_soon_threadsafe.
+            woke_from_thread = asyncio.Event()
+            orig_tick = self.out.tick
+            async def observe_tick():
+                woke_from_thread.set()
+                return await orig_tick()
+            self.out.tick = observe_tick
+            t_ct = time.monotonic()
+            await asyncio.to_thread(self.out._signal_wake)
+            await asyncio.wait_for(woke_from_thread.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t_ct, 0.5)
+
+            # Revoke wakes immediately as well.
+            t2 = time.monotonic()
+            self.out.revoke(dev_id)
+            await asyncio.wait_for(revoked.wait(), timeout=0.6)
+            self.assertLess(time.monotonic() - t2, 0.5)
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
     async def test_public_testflight_topic_is_accepted_end_to_end(self):
         self.provider.topic = PUBLIC_TOPIC
         self.provider.environment = 'production'

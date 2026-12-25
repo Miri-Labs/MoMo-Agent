@@ -26,10 +26,10 @@ struct LibraryView: View {
     let refresh: () async -> Void
     var onAppearRefresh: (() async -> Void)? = nil
     let canDiscuss: Bool
+    var isMacDisconnected: Bool = false
     let discuss: (SourceReference) -> Void
     var illustrations: LifeIllustrationStore? = nil
     var dayContext: TimelineDayContextStore? = nil
-    var openSettings: (() -> Void)? = nil
     var discussSources: (([SourceReference], TimelineWindow) -> Void)? = nil
     var requestWatchStatus: ((Bool) -> Void)? = nil
     var onSpeakersChanged: (() async -> Void)? = nil
@@ -52,6 +52,7 @@ struct LibraryView: View {
     @State private var recordingID: UUID?
     @State private var navigationFailure: String?
     @State private var readingStates = TimelineDayReadingStates()
+    @State private var pendingClockTick = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var timeline: TimelineModel { model.timeline }
@@ -60,13 +61,21 @@ struct LibraryView: View {
     }
 
     var body: some View {
+        let _ = pendingClockTick
+        let nextPendingDeadline: Date? = isTabSelected
+            ? TimelinePresentation.nextPendingDeadline(
+                windows: timeline.listWindows[timeline.selectedDay] ?? [],
+                isMacDisconnected: isMacDisconnected
+            )
+            : nil
+        let pendingDeadlineKey: String = if let deadline = nextPendingDeadline {
+            "\(timeline.selectedDay.id):\(Int(deadline.timeIntervalSince1970.rounded())):\(pendingClockTick)"
+        } else {
+            ""
+        }
         VStack(spacing: 8) {
             if !searching, !selectedDayFileIssues.isEmpty {
                 fileIssueBanner(selectedDayFileIssues).padding(.horizontal, 24)
-            }
-            if !searching, let progress = timeline.processingProgress[timeline.selectedDay], progress.received > 0,
-               (progress.remaining ?? 0) >= 0.01 || progress.awaitingSync > 0 {
-                processingProgress(progress).padding(.horizontal, 24)
             }
             if searching { searchField.padding(.horizontal, 24).padding(.top, 6) }
             if searching && !query.isEmpty { searchResults }
@@ -75,6 +84,15 @@ struct LibraryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .phonePageSurface()
         .watchStatusRefresh(requestWatchStatus, active: isTabSelected, initialViewing: true, continuousViewing: false, intervalSeconds: 6)
+        .task(id: pendingDeadlineKey) {
+            guard isTabSelected, let deadline = nextPendingDeadline else { return }
+            let waitSeconds = max(0.1, deadline.timeIntervalSinceNow + 0.25)
+            do {
+                try await Task.sleep(for: .seconds(waitSeconds))
+                guard !Task.isCancelled else { return }
+                pendingClockTick &+= 1
+            } catch {}
+        }
         .navigationTitle("转录")
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -131,13 +149,6 @@ struct LibraryView: View {
                 }
                 .accessibilityLabel("分享")
                 .accessibilityIdentifier("timeline.share")
-
-                if let openSettings {
-                    Menu { Button("设置", systemImage: "gearshape", action: openSettings) }
-                    label: { Image(systemName: "ellipsis") }
-                    .accessibilityLabel("转录更多操作")
-                    .accessibilityIdentifier("library.more")
-                }
             }
         }
         .sheet(item: $remoteSelection) { hit in
@@ -264,70 +275,6 @@ struct LibraryView: View {
         }
     }
 
-    private func processingProgress(_ progress: TimelineDayProgress) -> some View {
-        let isToday = timeline.selectedDay == TimelineDay(Date())
-        let remaining = progress.remaining ?? progress.received
-        let active = remaining >= 0.01 && (uploader?.isUploading == true || ((uploader?.macStatus?.queue.processing ?? 0) > 0))
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
-                HStack(spacing: 7) {
-                    if active {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .accessibilityHidden(true)
-                    } else {
-                        Image(systemName: "clock")
-                            .foregroundStyle(MoMoPalette.muted)
-                            .accessibilityHidden(true)
-                    }
-                    if !isToday, let processed = progress.processed, remaining >= 0.01 {
-                        Text(active ? String(localized: "正在转录") : String(localized: "转录进度"))
-                        Text("\(Int(min(1, processed / progress.received) * 100))%")
-                            .foregroundStyle(MoMoPalette.muted)
-                    } else {
-                        processingSummary(progress)
-                            .accessibilityIdentifier("timeline.todayProcessing")
-                    }
-                }
-                .phoneText(.metadata).monospacedDigit()
-                .foregroundStyle(MoMoPalette.ink)
-                .accessibilityElement(children: .combine)
-                Spacer(minLength: 0)
-            }
-            if !isToday, let processed = progress.processed, remaining >= 0.01 {
-                ProgressView(value: processed, total: progress.received).tint(MoMoPalette.muted)
-                    .accessibilityLabel("录音转录进度")
-                    .accessibilityIdentifier("timeline.processingProgress")
-            }
-            if progress.awaitingSync > 0, remaining >= 0.01 {
-                Text("另有 \(TimelineDate.duration(progress.awaitingSync)) 原音待从手表同步")
-                    .phoneText(.caption).foregroundStyle(MoMoPalette.muted)
-            }
-        }.accessibilityElement(children: .contain)
-    }
-
-    private func processingSummary(_ progress: TimelineDayProgress) -> Text {
-        guard let remaining = progress.remaining else {
-            return Text("已接收 \(TimelineDate.duration(progress.received)) 原音")
-        }
-        guard remaining >= 0.01 else {
-            return Text("\(TimelineDate.duration(progress.awaitingSync))原音待同步")
-        }
-        if uploader?.isUploading == true {
-            if uploader?.isBackfillingOlderAudio == true {
-                if (uploader?.macStatus?.queue.processing ?? 0) > 0 {
-                    return Text("正在转录 · \(TimelineDate.liveDuration(remaining))待完成")
-                }
-                return Text("正在补传较早录音 · \(TimelineDate.liveDuration(remaining))待转录")
-            }
-            return Text("正在上传 · \(TimelineDate.liveDuration(remaining))待转录")
-        }
-        if (uploader?.macStatus?.queue.processing ?? 0) > 0 {
-            return Text("正在转录 · \(TimelineDate.liveDuration(remaining))待完成")
-        }
-        return Text("\(TimelineDate.duration(remaining))等待转录")
-    }
-
     private var selectedDayFileIssues: [RecordingFileIssue] {
         guard !model.fileIssues.isEmpty else { return [] }
         let day = timeline.selectedDay
@@ -394,6 +341,8 @@ struct LibraryView: View {
                         let currentDayContext = dayContext?.context(for: day)
                         TimelineDayPage(day: day, timeline: timeline, reading: readingStates.state(for: day),
                             isSelectedDay: day == timeline.selectedDay,
+                            isMacDisconnected: isMacDisconnected,
+                            pendingClockTick: pendingClockTick,
                             dateRange: dateRange,
                             dayContext: currentDayContext,
                             illustrations: illustrations, dayIllustrations: illustrations(for: day),
@@ -811,7 +760,6 @@ private enum TimelineScrollItemID: Hashable {
     var positioned = false
     var userScrolled = false
     var earlyExpanded: Bool?
-    var backfillExpanded = false
 }
 
 private struct TimelineDayPage: View {
@@ -819,6 +767,8 @@ private struct TimelineDayPage: View {
     let timeline: TimelineModel
     @Bindable var reading: TimelineDayReadingState
     let isSelectedDay: Bool
+    let isMacDisconnected: Bool
+    let pendingClockTick: Int
     let dateRange: TimelineDateRange
     let dayContext: TimelineDayContext?
     let illustrations: LifeIllustrationStore?
@@ -832,14 +782,11 @@ private struct TimelineDayPage: View {
     let illustrationFailure: (String) -> Void
 
     @AppStorage(TranscriptReadingBoundary.defaultsKey) private var earlyHour = TranscriptReadingBoundary.defaultHour
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var sunsetClockTick = 0
+    @State private var sunClockTick = 0
+    @State private var expandedAlertGroupIDs: Set<String> = []
 
     private var isToday: Bool { day == TimelineDay(Date()) }
     private var hasIllustrations: Bool { illustrations != nil && !dayIllustrations.isEmpty }
-    private func isEarly(_ window: TimelineWindow) -> Bool {
-        TranscriptReadingBoundary.isEarly(window.id.start, offset: window.id.timezoneOffset, hour: earlyHour)
-    }
 
     private func scrollToTop() {
         reading.positioned = true
@@ -852,7 +799,8 @@ private struct TimelineDayPage: View {
         _ window: TimelineWindow,
         connected: Bool,
         continuesFromPrevious: Bool,
-        repeatedClockRanges: Set<TimelineWindowID>
+        repeatedClockRanges: Set<TimelineWindowID>,
+        now: Date
     ) -> some View {
         Button { open(TimelineDestination(windowID: window.id)) } label: {
             TimelineRow(
@@ -861,7 +809,9 @@ private struct TimelineDayPage: View {
                 status: TimelinePresentation.status(window),
                 connected: connected,
                 continuesFromPrevious: continuesFromPrevious,
-                includeUTCOffset: repeatedClockRanges.contains(window.id)
+                includeUTCOffset: repeatedClockRanges.contains(window.id),
+                isMacDisconnected: isMacDisconnected,
+                now: now
             )
         }
         .buttonStyle(.plain)
@@ -870,19 +820,32 @@ private struct TimelineDayPage: View {
     }
 
     var body: some View {
+        let _ = sunClockTick
+        let _ = pendingClockTick
+        let now = Date()
         let windows = timeline.listWindows[day] ?? []
         let repeatedClockRanges = timeline.repeatedClockRanges[day] ?? []
-        let early = windows.filter(isEarly)
-        let daytime = windows.filter { !isEarly($0) }
-        let expanded = reading.earlyExpanded ?? TranscriptReadingBoundary.initiallyExpanded(
-            hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
-        let visible = expanded ? windows : daytime
-        let _ = sunsetClockTick
+        let projection = TimelinePresentation.projectDay(
+            windows: windows,
+            earlyHour: earlyHour,
+            isMacDisconnected: isMacDisconnected,
+            now: now
+        )
+        let early = projection.earlyWindows
+        let daytime = projection.daytimeWindows
+        let expanded = reading.earlyExpanded ?? (
+            projection.hasEarlyAlertPending
+                || TranscriptReadingBoundary.initiallyExpanded(hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
+        )
+        let visible = expanded ? projection.visibleWindows : daytime
+        let renderedSunCount = dayContext?.sun?.occurredEvents(by: now).count ?? 0
         let spineEntries = TimelinePresentation.spineEntries(
             windows: visible,
             dayContext: dayContext,
-            historicalBackfillDisplay: reading.backfillExpanded ? .expanded : .collapsed,
-            now: Date()
+            isMacDisconnected: isMacDisconnected,
+            hasAnyWindows: !projection.visibleWindows.isEmpty,
+            anchorEnd: projection.anchorEnd,
+            now: now
         )
         let hasEarlyRow = !early.isEmpty
 
@@ -946,31 +909,61 @@ private struct TimelineDayPage: View {
                                 window,
                                 connected: connected,
                                 continuesFromPrevious: continues,
-                                repeatedClockRanges: repeatedClockRanges
+                                repeatedClockRanges: repeatedClockRanges,
+                                now: now
                             )
-                        case .backfillGroup(_, let timeLabel, let count, let totalDuration, _):
-                            TimelineBackfillSpineRow(
-                                timeLabel: timeLabel,
-                                count: count,
-                                durationLabel: TimelineDate.compactDuration(totalDuration),
-                                isExpanded: reading.backfillExpanded,
-                                connected: connected,
-                                continuesFromPrevious: continues,
-                                canvasColor: MoMoPalette.canvas
-                            ) {
-                                reading.backfillExpanded.toggle()
+                        case .alertPendingGroup(let groupID, let alertWindows, let timeLabel, let endTimeLabel, let statusLabel, let trailingLabel, _):
+                            let isGroupExpanded = alertWindows.count > 1 && expandedAlertGroupIDs.contains(groupID)
+                            Button {
+                                if alertWindows.count <= 1, let only = alertWindows.first {
+                                    open(TimelineDestination(windowID: only.id))
+                                } else if expandedAlertGroupIDs.contains(groupID) {
+                                    expandedAlertGroupIDs.remove(groupID)
+                                } else {
+                                    expandedAlertGroupIDs.insert(groupID)
+                                }
+                            } label: {
+                                TimelineTranscriptSpineRow(
+                                    timeLabel: timeLabel,
+                                    endTimeLabel: endTimeLabel,
+                                    title: nil,
+                                    lead: "",
+                                    statusLabel: statusLabel,
+                                    statusTone: .alert,
+                                    trailingLabel: trailingLabel,
+                                    isStatusTrailing: false,
+                                    speakersText: nil,
+                                    markCount: 0,
+                                    connected: connected || isGroupExpanded,
+                                    continuesFromPrevious: continues,
+                                    canvasColor: MoMoPalette.canvas,
+                                    bottomSpacing: isGroupExpanded ? 12 : 22
+                                )
                             }
-                        case .sunset(let timeLabel, _):
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("timeline.alertPending.\(alertWindows.first?.id.key ?? groupID)")
+                            if isGroupExpanded {
+                                ForEach(Array(alertWindows.enumerated()), id: \.element.id) { subIdx, alertWindow in
+                                    windowItem(
+                                        alertWindow,
+                                        connected: subIdx < alertWindows.count - 1 || connected,
+                                        continuesFromPrevious: true,
+                                        repeatedClockRanges: repeatedClockRanges,
+                                        now: now
+                                    )
+                                }
+                            }
+                        case .sun(let kind, let timeLabel, _):
                             TimelineAmbientSpineRow(
                                 timeLabel: timeLabel,
-                                symbolName: "sunset.fill",
-                                symbolColor: TimelineAccentColors.amber,
-                                title: String(localized: "日落"),
+                                symbolName: kind.symbolName,
+                                symbolColor: kind.symbolColor,
+                                title: kind.displayTitle,
                                 trailingLabel: nil,
                                 connected: connected,
                                 continuesFromPrevious: continues,
                                 canvasColor: MoMoPalette.canvas,
-                                accessibilityID: "timeline.ambient.sunset"
+                                accessibilityID: kind.accessibilityID
                             )
                         case .workout(_, let timeLabel, _, let symbolName, let title, let durationMinutes):
                             TimelineAmbientSpineRow(
@@ -1008,7 +1001,7 @@ private struct TimelineDayPage: View {
                     if let failure = timeline.failures[day] {
                         Text(failure).phoneText(.metadata).foregroundStyle(MoMoPalette.failure)
                         Button("重试") { Task { await timeline.load(day) } }.frame(minHeight: 44)
-                    } else if windows.isEmpty, timeline.snapshots[day] != nil,
+                    } else if projection.visibleWindows.isEmpty, timeline.snapshots[day] != nil,
                               !timeline.loading.contains(day), !dateRange.isUnknown {
                         ContentUnavailableView(timeline.earliestDay == nil ? String(localized: "还没有可读的转录") : String(localized: "这一天没有可读的转录"),
                             systemImage: "waveform", description: Text(timeline.earliestDay == nil
@@ -1021,7 +1014,7 @@ private struct TimelineDayPage: View {
                 .padding(.bottom, 24)
             }
             .overlay {
-                if windows.isEmpty, timeline.failures[day] == nil,
+                if projection.visibleWindows.isEmpty, timeline.failures[day] == nil,
                    timeline.snapshots[day] == nil || timeline.loading.contains(day) || dateRange.isUnknown {
                     ProgressView("正在读取记录")
                         .multilineTextAlignment(.center)
@@ -1049,15 +1042,15 @@ private struct TimelineDayPage: View {
                       let replacement, replacement != previous else { return }
                 reading.position.scrollTo(id: TimelineScrollItemID.window(replacement))
             }
-            .onChange(of: windows.isEmpty, initial: true) { _, empty in
+            .onChange(of: projection.visibleWindows.isEmpty, initial: true) { _, empty in
                 guard !empty else { return }
                 if reading.earlyExpanded == nil { reading.earlyExpanded = expanded }
                 guard day == timeline.selectedDay, !reading.positioned else { return }
                 scrollToTop()
             }
             .onChange(of: earlyHour) {
-                reading.earlyExpanded = TranscriptReadingBoundary.initiallyExpanded(
-                    hasDaytime: windows.contains { !isEarly($0) }, isToday: isToday, hour: earlyHour)
+                reading.earlyExpanded = projection.hasEarlyAlertPending
+                    || TranscriptReadingBoundary.initiallyExpanded(hasDaytime: !daytime.isEmpty, isToday: isToday, hour: earlyHour)
             }
             .refreshable { await refresh() }
             .modifier(TimelineReadingEdge())
@@ -1067,17 +1060,8 @@ private struct TimelineDayPage: View {
         // regrouping replaces a row ID, scrollTo(id:) can otherwise align that
         // inset target horizontally and consume the 24pt page margin.
         .padding(.horizontal, 24)
-        .task(id: dayContext?.sun?.sunset) {
-            guard let sunset = dayContext?.sun?.sunset else { return }
-            let delay = sunset.timeIntervalSinceNow
-            guard delay > 0, delay <= 86_400 else { return }
-            do { try await Task.sleep(for: .seconds(delay + 1)) } catch { return }
-            sunsetClockTick &+= 1
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active, let sunset = dayContext?.sun?.sunset, sunset <= Date() {
-                sunsetClockTick &+= 1
-            }
+        .observeSunTransitions(sun: dayContext?.sun, renderedCount: renderedSunCount) {
+            sunClockTick &+= 1
         }
     }
 }

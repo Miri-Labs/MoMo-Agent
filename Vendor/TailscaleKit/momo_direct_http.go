@@ -228,7 +228,9 @@ func classifyDirectError(err error, timedOut bool) C.int {
 	}
 	if strings.Contains(msg, "reset") || strings.Contains(msg, "refused") ||
 		strings.Contains(msg, "closed") || strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "eof") || strings.Contains(msg, "could not be established") {
+		strings.Contains(msg, "eof") || strings.Contains(msg, "could not be established") ||
+		strings.Contains(msg, "connection lost") || strings.Contains(msg, "goaway") ||
+		strings.Contains(msg, "stream error") {
 		return momoDirectErrLink
 	}
 	return momoDirectErrGeneric

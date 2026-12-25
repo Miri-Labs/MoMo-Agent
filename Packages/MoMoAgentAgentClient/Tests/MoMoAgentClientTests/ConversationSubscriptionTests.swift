@@ -2006,6 +2006,72 @@ import XCTest
         await wire.setHoldAttachmentUploads(false)
         await firstUpload.value
     }
+
+    func testHasPendingForegroundChatSyncTracksInitialStaleNotificationAndPreviewAttachments() async throws {
+        let (wire, store, _, _) = try fixture()
+        XCTAssertTrue(store.hasPendingForegroundChatSync, "Cold store before initial sync must prioritize chat")
+
+        store.foreground()
+        defer { store.background() }
+        try await eventually {
+            store.initialMessagesSynced && !store.hasPendingForegroundChatSync
+        }
+
+        // Warm foreground while observation stayed alive: marking subscription stale must re-arm chat priority.
+        store.markCurrentSubscriptionStale()
+        XCTAssertTrue(store.hasPendingForegroundChatSync)
+        await store.retryConnection(ifNeeded: true)
+        try await eventually { !store.hasPendingForegroundChatSync }
+
+        // Incoming assistant image message with preview + asset_sha256 (no inline data) persists off MainActor,
+        // AND the immediate follow-up `run.updated` while that binary message is still dirty ALSO stays off MainActor.
+        let sha = String(repeating: "a", count: 64)
+        let previewBase64 = Data([0xFF, 0xD8, 0xFF, 0xD9]).base64EncodedString()
+        let assistantMsg: [String: Any] = [
+            "id": "assistant-img-1",
+            "seq": 1,
+            "role": "assistant",
+            "content": "配图完成",
+            "created_at": 2,
+            "attachments": [[
+                "id": UUID().uuidString.lowercased(),
+                "name": "sun.png",
+                "kind": "image",
+                "media_type": "image/png",
+                "byte_count": 1_800_000,
+                "preview": previewBase64,
+                "asset_sha256": sha,
+            ]],
+        ]
+        let asyncCountBefore = store.outboxAsyncOffMainPersistCount
+        await wire.emit("message.created", ["message": assistantMsg])
+        try await eventually { store.messages.contains(where: { $0.id == "assistant-img-1" }) }
+        let asyncCountAfterMsg = store.outboxAsyncOffMainPersistCount
+        XCTAssertGreaterThan(asyncCountAfterMsg, asyncCountBefore, "message.created with binary preview must persist off MainActor")
+
+        let sessionID = await wire.root
+        await wire.pushRun(["run_id": "run-img-follow", "session_id": sessionID, "status": "completed"])
+        try await eventually { store.sharedRuns.contains(where: { $0.runID == "run-img-follow" }) }
+        XCTAssertGreaterThan(
+            store.outboxAsyncOffMainPersistCount,
+            asyncCountAfterMsg,
+            "Follow-up run.updated while dirtyMessageRevisions still holds a binary preview must also persist off MainActor"
+        )
+
+        let delivered = try XCTUnwrap(store.messages.first(where: { $0.id == "assistant-img-1" }))
+        XCTAssertEqual(delivered.attachments?.count, 1)
+        XCTAssertNil(delivered.attachments?[0].data)
+        XCTAssertEqual(delivered.attachments?[0].assetSHA256, sha)
+        XCTAssertEqual(delivered.attachments?[0].preview, Data([0xFF, 0xD8, 0xFF, 0xD9]))
+
+        // Pending notification catch-up also holds chat priority until settled.
+        await wire.setHoldInboxPage(true)
+        store.requestNotificationCatchUp(throughMessageID: "missing-msg-2")
+        XCTAssertTrue(store.hasPendingNotificationCatchUp)
+        XCTAssertTrue(store.hasPendingForegroundChatSync)
+        await wire.setHoldInboxPage(false)
+        try await eventually { !store.hasPendingNotificationCatchUp && !store.hasPendingForegroundChatSync }
+    }
 }
 
 private actor LiveWire: AgentTransport {

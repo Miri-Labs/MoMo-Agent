@@ -579,7 +579,7 @@ def previous_writes(store, job):
     return count, sorted(targets)
 
 
-def prompt(store, job):
+def prompt(store, job, *, language: str | None = None):
     payload = json.loads(job["input"])
     snapshot = payload.get("snapshot_id", job["id"])
     # Keep admission replay anchored to the attempt's original resume position.
@@ -627,7 +627,7 @@ def prompt(store, job):
         _, targets = previous_writes(store, job)
         if targets:
             instruction += " 上次已有变更的目标：" + canonical(targets)
-    return (review.prompt(job, scope) + "\n" + instruction + "\nreview_id=" + job["id"]
+    return (review.prompt(job, scope, language=language) + "\n" + instruction + "\nreview_id=" + job["id"]
             + "\nDAILY_EVIDENCE=" + canonical(evidence))
 
 

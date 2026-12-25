@@ -775,6 +775,9 @@ class InterestReadingStore:
             if int(r["cnt"] or 0) > 0
         }
 
+        import morning_briefing
+
+        today_day = logical_today_day(self.data_dir)
         all_days = sorted(
             set(resolved_briefings.keys()) | set(reading_days.keys()) | set(todo_days.keys()),
             reverse=True,
@@ -786,15 +789,16 @@ class InterestReadingStore:
             td = todo_days.get(d)
             reading_count = rc[0] if rc else 0
             todo_count = td[0] if td else 0
-            if b is None and reading_count == 0 and todo_count == 0:
+            has_briefing_body = bool(b and morning_briefing.has_briefing_items(b[0]))
+            if not has_briefing_body and reading_count == 0 and todo_count == 0 and d != today_day:
                 continue
             primary_gen_at = max(b[1] if b else 0.0, rc[1] if rc else 0.0)
             gen_at = primary_gen_at if primary_gen_at > 0 else (td[1] if td else 0.0)
             out.append({
                 "day": d,
-                "has_briefing": b is not None,
+                "has_briefing": has_briefing_body,
                 "reading_count": reading_count,
-                "preview": self._briefing_preview(b[0]) if b else "",
+                "preview": self._briefing_preview(b[0]) if has_briefing_body and b else "",
                 "generated_at": gen_at if gen_at > 0 else None,
             })
         return out
@@ -885,6 +889,17 @@ class InterestReadingStore:
             if row is None or not row["evidence_sha256"]:
                 return ""
             return str(row["evidence_sha256"])
+
+    def get_delivered_briefing_at(self, day: str) -> float | None:
+        """Return generated_at strictly from the `briefing_editions` table (ignoring un-delivered BRIEFING.md)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT generated_at FROM briefing_editions WHERE day=?",
+                (str(day or "").strip(),),
+            ).fetchone()
+        if row and row["generated_at"] and float(row["generated_at"]) > 0:
+            return float(row["generated_at"])
+        return None
 
     def get_briefing_generated_at(self, day: str) -> float | None:
         briefings = self._collect_briefing_archive()
@@ -2590,17 +2605,24 @@ def item_needs_cover_backfill(
     return verdict
 
 
-def _fetch_page_status_and_html(url: str, *, timeout: float = 12.0) -> tuple[int | None, str, str]:
+def _fetch_page_status_and_html(
+    url: str,
+    *,
+    timeout: float = 12.0,
+    language: str | None = None,
+) -> tuple[int | None, str, str]:
     """Fetch a candidate URL once. Returns (http_status_or_None, final_url, html_text)."""
     parsed = urllib.parse.urlsplit(url)
     if not _is_resolved_public_host(parsed.hostname or ""):
         return 403, url, ""
+    from app_language import accept_language_header
+
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": DEFAULT_BROWSER_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Language": accept_language_header(language),
         },
     )
     try:
@@ -2918,13 +2940,14 @@ def verify_and_enrich_items(
     cover_generator: Callable[[dict[str, Any]], bytes | None] | None = None,
     title_card_detector: Callable[[bytes], bool] | None = None,
     stop: threading.Event | None = None,
+    language: str | None = None,
 ) -> list[dict[str, Any]]:
     """Concurrently verify live URLs (drop 404/410, keep 403/429), cache clean og:image covers,
     and optionally generate subscribed-account editorial covers when no usable cover was fetched."""
     if not items:
         return []
 
-    fetch_page = page_fetcher or _fetch_page_status_and_html
+    fetch_page = page_fetcher or (lambda target_url: _fetch_page_status_and_html(target_url, language=language))
     download_img = image_downloader or _download_bytes
 
     def process_one(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -3218,8 +3241,14 @@ def _serialize_budgeted_context_pack(
     return json.dumps(budgeted, ensure_ascii=False, indent=2)
 
 
-def build_interest_reading_prompt(context_pack: dict[str, Any]) -> tuple[str, str]:
+def build_interest_reading_prompt(
+    context_pack: dict[str, Any],
+    *,
+    language: str | None = None,
+) -> tuple[str, str]:
     """Return (system_prompt, user_prompt) capturing Dayflow's editorial taste for MoMo."""
+    from app_language import prompt_language_directive
+
     day = context_pack["day"]
     ipack = context_pack["interest_pack"]
     pack_json = _serialize_budgeted_context_pack(
@@ -3288,6 +3317,8 @@ def build_interest_reading_prompt(context_pack: dict[str, Any]) -> tuple[str, st
         f"{pack_json}\n\n"
         "现在请开始并行搜索、实读验证，最后只输出符合 Schema 的纯 JSON。"
     )
+    if lang_directive := prompt_language_directive(language, scope="interest_reading"):
+        system_prompt += lang_directive
     return system_prompt, user_prompt
 
 
@@ -3444,7 +3475,12 @@ def generate_interest_reading(
     if not ctx["has_signal"]:
         return store.save_edition(target_day, [], status="empty", notes="no_user_context", now=now_ts)
 
-    system_prompt, user_prompt = build_interest_reading_prompt(ctx)
+    from app_language import resolve_app_language
+    app_lang = resolve_app_language(data_dir=base)
+    system_prompt, user_prompt = build_interest_reading_prompt(
+        ctx,
+        language=app_lang,
+    )
     discovered_urls: set[str] = set()
     search_stats = {"calls": 0, "succeeded": 0, "last_error": ""}
     search_stats_lock = threading.Lock()
@@ -3501,6 +3537,7 @@ def generate_interest_reading(
         page_fetcher=page_fetcher,
         image_downloader=image_downloader,
         stop=stop,
+        language=app_lang,
     )
 
     if not verified and search_stats["calls"] > 0 and search_stats["succeeded"] == 0:
@@ -3611,11 +3648,13 @@ def build_today_todos_prompt(
     prior_auto_candidates: list[dict[str, Any]] | None = None,
     feedback_block: str = "",
     annotated_pack: dict[str, Any] | None = None,
+    language: str | None = None,
 ) -> str:
     """Build an ownership-first, preference-aware Today Todos prompt (delegated to `todo_learning.py`)."""
+    from app_language import prompt_language_directive
     from todo_learning import build_today_todos_prompt as _build_prompt
 
-    return _build_prompt(
+    prompt = _build_prompt(
         day,
         pack,
         dismissed_or_done=dismissed_or_done,
@@ -3625,6 +3664,9 @@ def build_today_todos_prompt(
         annotated_pack=annotated_pack,
         serialize_pack_fn=_serialize_budgeted_context_pack,
     )
+    if directive := prompt_language_directive(language, scope="today_todos"):
+        prompt += directive
+    return prompt
 
 
 _VOLATILE_TODO_EVIDENCE_KEYS = frozenset({
@@ -3666,8 +3708,11 @@ def _compute_today_todos_evidence_sha256(
     active_carried_todos: list[dict[str, Any]],
     prior_auto_candidates: list[dict[str, Any]],
     feedback_block: str,
+    language: str | None = None,
 ) -> str:
-    canonical = {
+    from app_language import normalize_app_language
+
+    canonical: dict[str, Any] = {
         "day": day,
         "pack": _strip_volatile_todo_evidence(pack),
         "dismissed_or_done": dismissed_or_done,
@@ -3692,6 +3737,9 @@ def _compute_today_todos_evidence_sha256(
         ],
         "feedback_block": feedback_block,
     }
+    norm_lang = normalize_app_language(language)
+    if norm_lang and norm_lang != "zh-Hans":
+        canonical["language"] = norm_lang
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -3794,6 +3842,8 @@ def generate_today_todos(
     closed_titles = store.load_recent_closed_titles(target_day, lookback_days=2)
     prior_auto_candidates = store.load_prior_auto_candidates(target_day)
     feedback_block = store.build_todo_feedback_prompt_block(TODO_FEEDBACK_DAYS, now=now_ts)
+    from app_language import resolve_app_language
+    app_lang = resolve_app_language(data_dir=base)
     evidence_sha256 = _compute_today_todos_evidence_sha256(
         target_day,
         pack,
@@ -3801,6 +3851,7 @@ def generate_today_todos(
         active_carried_todos=active_carried,
         prior_auto_candidates=prior_auto_candidates,
         feedback_block=feedback_block,
+        language=app_lang,
     )
     if not force and store.has_todos_for_day(target_day) and store.get_todos_evidence_sha256(target_day) == evidence_sha256:
         return store.load_todos(target_day)
@@ -3815,6 +3866,7 @@ def generate_today_todos(
         prior_auto_candidates=prior_auto_candidates,
         feedback_block=feedback_block,
         annotated_pack=annotated_pack,
+        language=app_lang,
     )
     raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt)
     parsed = _parse_json_object(raw)
@@ -3909,7 +3961,7 @@ def latest_context_activity_ts(
     for vault in vault_dirs:
         if not vault.is_dir():
             continue
-        for subdir in ("journal", "projects"):
+        for subdir in ("journal", "projects", "life"):
             target = vault / subdir
             if not target.is_dir():
                 continue
@@ -3919,10 +3971,11 @@ def latest_context_activity_ts(
                         continue
                     with contextlib.suppress(OSError):
                         latest = max(latest, float(md_path.stat().st_mtime))
-        prefs_md = vault / "PROACTIVE_PREFERENCES.md"
-        if prefs_md.is_file() and not prefs_md.is_symlink():
-            with contextlib.suppress(OSError):
-                latest = max(latest, float(prefs_md.stat().st_mtime))
+        for hot_name in ("PROACTIVE_PREFERENCES.md", "MIND.md"):
+            hot_md = vault / hot_name
+            if hot_md.is_file() and not hot_md.is_symlink():
+                with contextlib.suppress(OSError):
+                    latest = max(latest, float(hot_md.stat().st_mtime))
         break
 
     # 3. Substantive user chat messages

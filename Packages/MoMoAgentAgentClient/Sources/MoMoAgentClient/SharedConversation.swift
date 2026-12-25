@@ -30,6 +30,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
         public var domainEvents: Bool? = nil
         public var recordingReferences: Bool? = nil
         public var binaryAttachmentUpload: Bool? = nil
+        public var resumableAttachmentUpload: Bool? = nil
         public var chatFeedback: Bool? = nil
         public var snapshotDelta: Bool? = nil
         public var messageReplies: Bool? = nil
@@ -43,6 +44,7 @@ public struct SharedConversation: Codable, Sendable, Equatable {
             case domainEvents = "domain_events"
             case recordingReferences = "recording_references"
             case binaryAttachmentUpload = "binary_attachment_upload"
+            case resumableAttachmentUpload = "resumable_attachment_upload"
             case chatFeedback = "chat_feedback"
             case snapshotDelta = "snapshot_delta"
             case messageReplies = "message_replies"

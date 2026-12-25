@@ -133,8 +133,10 @@ struct SettingsView: View {
             }
             Section {
                 externalSettingsLink("隐私政策", symbol: "hand.raised", url: privacyPolicyURL, id: "settings.privacyPolicy")
+                settingsLink("使用条款与内容安全", symbol: "checkmark.shield", id: "settings.contentSafety") {
+                    ContentSafetyPolicyView()
+                }
                 externalSettingsLink("帮助与支持", symbol: "questionmark.circle", url: supportURL, id: "settings.helpSupport")
-                externalSettingsLink("天气数据来源 ·  Weather", symbol: "cloud.sun", url: WeatherAttributionInfo.fallbackLegalURL, id: "settings.weatherAttribution")
             } header: {
                 Text("关于与隐私")
             } footer: {
@@ -180,11 +182,11 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func externalSettingsLink(_ title: String, symbol: String, url: URL, id: String) -> some View {
+    private func externalSettingsLink(_ title: LocalizedStringKey, symbol: String, url: URL, id: String) -> some View {
         Link(destination: url) {
             HStack {
                 Label {
-                    Text(LocalizedStringKey(title))
+                    Text(title)
                         .foregroundStyle(.primary)
                 } icon: {
                     Image(systemName: symbol).symbolVariant(.none).foregroundStyle(.secondary)
@@ -200,7 +202,7 @@ struct SettingsView: View {
     }
 
     private func settingsLink<Destination: View>(
-        _ title: String, symbol: String, value: String? = nil, id: String,
+        _ title: LocalizedStringKey, symbol: String, value: String? = nil, id: String,
         @ViewBuilder destination: () -> Destination
     ) -> some View {
         NavigationLink(destination: destination()) {
@@ -208,7 +210,7 @@ struct SettingsView: View {
                 if let value { Text(LocalizedStringKey(value)).multilineTextAlignment(.trailing) }
             } label: {
                 Label {
-                    Text(LocalizedStringKey(title))
+                    Text(title)
                 } icon: {
                     Image(systemName: symbol).symbolVariant(.none).foregroundStyle(.secondary)
                 }

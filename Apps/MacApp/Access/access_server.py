@@ -198,12 +198,13 @@ class AccessService:
         long_speech_op = context and path.startswith(('/v1/audio/', '/v1/speech/', '/v1/voiceprints/', '/v1/transcription/'))
         long_connector_op = context and path.startswith('/v1/connectors')
         long_diagnostics_op = (not context) and path.startswith('/momo/v1/diagnostics/')
+        long_briefing_op = (not context) and path == '/momo/v1/briefing/regenerate'
         long_attachment_op = (not context) and (
             path == ATTACHMENT_UPLOAD_PATH or path.startswith('/momo/v1/conversation/attachments/')
         )
         total_timeout = (
             300 if ((context and path == '/v1/connectors/sync') or long_attachment_op)
-            else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60)
+            else (240 if long_briefing_op else (120 if (long_speech_op or long_connector_op or long_diagnostics_op) else 60))
         )
         timeout = ClientTimeout(total=None, sock_connect=10, sock_read=stream_read) if streaming else ClientTimeout(total=total_timeout, sock_connect=10)
         return await self.session.request(method, url, data=body, headers=h, allow_redirects=False, timeout=timeout)
@@ -280,7 +281,11 @@ class AccessService:
                          and request.headers.get('Accept') == 'text/event-stream'):
             return await self.stream(request, target)
         headers = {'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
-        for passthrough in ('Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta', 'X-MoMo-Filename', 'X-MoMo-Device-Kind'):
+        for passthrough in (
+            'Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta',
+            'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language',
+            'X-MoMo-Upload-SHA256', 'X-MoMo-Upload-Offset', 'X-MoMo-Upload-Total',
+        ):
             if passthrough in request.headers:
                 headers[passthrough] = request.headers[passthrough]
         if request.method == 'POST' and target == ATTACHMENT_UPLOAD_PATH:
@@ -465,6 +470,7 @@ class AccessService:
     async def stream(self, request, path):
         headers = {'Accept': 'text/event-stream', 'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
         if 'Last-Event-ID' in request.headers: headers['Last-Event-ID'] = request.headers['Last-Event-ID']
+        if 'X-MoMo-Language' in request.headers: headers['X-MoMo-Language'] = request.headers['X-MoMo-Language']
         has_body = request.method == 'POST'
         if has_body:
             request[UPLOAD_STAGE] = 'receive-body'

@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from aiohttp import web
+from aiohttp import ClientError, web
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 if str(REPOSITORY / "Apps/MacApp/Runtime") not in sys.path:
@@ -117,6 +117,7 @@ CAPABILITIES = dict(
     domain_events=True,
     recording_references=True,
     binary_attachment_upload=True,
+    resumable_attachment_upload=True,
     proactive_agent=True,
     chat_feedback=True,
     snapshot_delta=True,
@@ -129,6 +130,8 @@ _ACTIVE_RUN_STATUSES = frozenset({"queued", "started", "waiting_for_input"})
 MAX_MESSAGE_ATTACHMENT_COUNT = 9
 MAX_ATTACHMENT_ASSET_BYTES = 50 * 1024 * 1024
 MAX_MESSAGE_ATTACHMENTS_BYTES = 100 * 1024 * 1024
+PARTIAL_ATTACHMENT_TTL_SECONDS = 24 * 3600
+MAX_PARTIAL_ATTACHMENT_STORE_BYTES = 200 * 1024 * 1024
 MAX_INLINE_USER_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_INLINE_USER_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024
 _SUPPORTED_UPLOAD_IMAGE_TYPES = frozenset(
@@ -660,17 +663,19 @@ class SuperAgentGateway:
         self.api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
         self._conversation_db_path = self.data / "runtime/conversation.sqlite"
         self.attachment_assets = self.data / "runtime/conversation-assets"
+        self._attachment_upload_locks: dict[str, list[Any]] = {}
+        self._last_partial_cleanup_at: float = 0.0
         self.store = ProductStore(
             self._conversation_db_path,
             connection,
             asset_directory=self.attachment_assets,
         )
         try:
-            migrated = self.store.externalize_inline_text_attachments()
+            migrated = self.store.externalize_inline_attachments()
             if migrated:
-                log.info("Externalized inline text attachments in %d historical messages", migrated)
+                log.info("Externalized inline attachments in %d historical messages", migrated)
         except OSError as exc:
-            log.warning("Failed to externalize historical inline text attachments: %s", exc)
+            log.warning("Failed to externalize historical inline attachments: %s", exc)
         self.bridge = BridgeStore(self.data / "superagent/bridge.sqlite")
         default_push_url = None
         if self.manage_dsh:
@@ -688,6 +693,7 @@ class SuperAgentGateway:
             connection,
             self.data / "access/devices.sqlite3",
             provider,
+            data_dir=self.data,
         )
         self.dsh_port = _allocate_loopback_port(
             {connection["port"], connection["port"] + 1, connection["port"] + 2, connection["port"] + 3}
@@ -826,6 +832,14 @@ class SuperAgentGateway:
             return web.json_response({"error": {"code": "unauthorized", "message": "Invalid bearer token"}}, status=401)
         return None
 
+    def _record_interactive_language(self, request: web.Request) -> None:
+        """Persist `X-MoMo-Language` only for explicit foreground user requests (never background polls/prefetches)."""
+        if request.headers.get("X-MoMo-Prefetch", "").strip() == "1":
+            return
+        if lang_header := request.headers.get("X-MoMo-Language"):
+            from app_language import record_app_language
+            record_app_language(self.data, lang_header)
+
     def _check_bridge_secret(self, request: web.Request) -> web.Response | None:
         provided = request.headers.get("X-MoMo-Bridge", "").strip()
         if not self.bridge_secret or not provided or not hmac.compare_digest(provided, self.bridge_secret):
@@ -838,6 +852,9 @@ class SuperAgentGateway:
         self._stopping = False
         if hasattr(self.store.events, "_closing"):
             self.store.events._closing = False
+        with suppress(Exception):
+            from app_language import sync_launch_language
+            sync_launch_language(self.data)
         # Remove transcript snapshots created by the earlier recording-reference implementation.
         for path in (self.data / "workspace/attachments").glob("recording-*.jsonl"):
             operation = path.stem.removeprefix("recording-")
@@ -3000,28 +3017,44 @@ class SuperAgentGateway:
         silent: bool = False,
         daytime_update: bool = False,
     ) -> dict | None:
+        import interest_reading
         import memory_review
         import morning_briefing
 
+        day_hour = read_day_start_hour(self.data)
+        now_dt = datetime.now()
+
         def due_day():
-            now = datetime.now()
+            cur = datetime.now()
             if force or silent:
-                return now.date().isoformat()
-            return now.date().isoformat() if now.hour >= read_day_start_hour(self.data) else None
+                return cur.date().isoformat()
+            return cur.date().isoformat() if cur.hour >= day_hour else None
 
         if self._background_hold():
             return None
         day = due_day()
         if not day:
             return None
-        # Recognise dated bubbles from releases which used a content hash for the key.
-        heading = "# 晨间简报 · " + day
-        if not force and not silent and self.store.db.execute(
-            "SELECT 1 FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%' "
-            "AND (source_key=? OR trim(substr(content,1,instr(content || char(10),char(10))-1)) LIKE ?)",
-            ("dream-briefing:" + day, "# %" + day + "%"),
-        ).fetchone():
-            return None
+        from app_language import briefing_heading, resolve_app_language
+        app_lang = resolve_app_language(data_dir=self.data)
+        # Recognise dated bubbles from releases which used a content hash for the key,
+        # AND editions already persisted after today's day_start_hour (including calm 0-item days
+        # that intentionally skip posting a Chat bubble).
+        heading = briefing_heading(day, app_lang)
+        ir_store = interest_reading.InterestReadingStore(self.data)
+        today_gate = now_dt.replace(hour=day_hour, minute=0, second=0, microsecond=0)
+        delivered_ts: float | None = None
+        with suppress(Exception):
+            delivered_ts = ir_store.get_delivered_briefing_at(day)
+        if not force and not silent:
+            if delivered_ts is not None and datetime.fromtimestamp(delivered_ts) >= today_gate:
+                return None
+            if self.store.db.execute(
+                "SELECT 1 FROM messages WHERE role='assistant' AND source_key LIKE 'dream-briefing:%' "
+                "AND (source_key=? OR trim(substr(content,1,instr(content || char(10),char(10))-1)) LIKE ?)",
+                ("dream-briefing:" + day, "# %" + day + "%"),
+            ).fetchone():
+                return None
 
         # Kick off 'Related to your interests' discovery and Work/Life Todos in parallel (never blocks BRIEFING.md).
         with suppress(Exception):
@@ -3036,7 +3069,6 @@ class SuperAgentGateway:
             if alt.is_file():
                 note = alt
         markdown = note.read_text(encoding="utf-8").strip() if note.is_file() else ""
-        now_dt = datetime.now()
         needs_regen = force or silent or morning_briefing.should_regenerate_morning_briefing(
             note if note.is_file() else None, markdown, day, self.data, now_dt
         )
@@ -3048,23 +3080,35 @@ class SuperAgentGateway:
                 return None
             generated_ok = False
             markdown = heading + "\n\n" + fallback
-            if bundle["evidence_json"]:
+            if bundle["evidence_json"] or bundle.get("todo_ledger"):
                 prompt = morning_briefing.build_morning_briefing_prompt(
                     day,
                     bundle,
                     daytime_update=is_daytime,
                     local_time=now_dt.strftime("%H:%M"),
+                    language=app_lang,
                 )
                 try:
                     usage_token = _ONESHOT_USAGE_SOURCE.set("today_briefing")
+                    is_rich = bool(bundle.get("has_rich_context"))
+                    oneshot_timeout = 200.0 if is_rich else 105.0
+                    oneshot_kwargs = (
+                        {"timeout": oneshot_timeout, "reasoning_effort": "high", "max_tokens": 8192}
+                        if is_rich
+                        else {"timeout": oneshot_timeout, "max_tokens": 1024}
+                    )
                     try:
                         generated = await asyncio.wait_for(
-                            asyncio.to_thread(self._call_configured_llm_oneshot, prompt),
-                            timeout=110 if bundle.get("has_rich_context") else 105,
+                            asyncio.to_thread(
+                                self._call_configured_llm_oneshot,
+                                prompt,
+                                **oneshot_kwargs,
+                            ),
+                            timeout=oneshot_timeout + 15.0,
                         )
                     finally:
                         _ONESHOT_USAGE_SOURCE.reset(usage_token)
-                    normalized = morning_briefing.normalize_generated_briefing(day, generated)
+                    normalized = morning_briefing.normalize_generated_briefing(day, generated, language=app_lang)
                     if normalized:
                         markdown = normalized
                         generated_ok = True
@@ -3081,7 +3125,7 @@ class SuperAgentGateway:
             if silent and not generated_ok:
                 # Never overwrite a good existing edition with a terse fallback during silent daytime updates.
                 return None
-            if generated_ok and (bundle.get("has_rich_context") or force or silent):
+            if generated_ok:
                 with suppress(Exception):
                     from momo_memory import MoMoMemory
                     momo_mem = MoMoMemory(self.data)
@@ -3090,22 +3134,27 @@ class SuperAgentGateway:
                         note.write_text(markdown.rstrip() + "\n", encoding="utf-8")
 
         if force or silent or due_day() == day:
-            now_ts = time.time()
+            now_ts = datetime.now().timestamp()
             saved_edition = False
-            with suppress(Exception):
-                import interest_reading
-                interest_reading.InterestReadingStore(self.data).save_briefing_edition(day, markdown, now=now_ts)
-                saved_edition = True
+            if needs_regen or delivered_ts is None:
+                with suppress(Exception):
+                    ir_store.save_briefing_edition(day, markdown, now=now_ts)
+                    saved_edition = True
             if saved_edition:
                 self._notify_today_changed()
-            if silent:
-                log.info("Silently refreshed Today edition for %s at %s", day, now_dt.strftime("%H:%M"))
+            if silent or not morning_briefing.has_briefing_items(markdown):
+                log.info(
+                    "Stored Today briefing without chat bubble (day=%s silent=%s has_items=%s)",
+                    day,
+                    silent,
+                    morning_briefing.has_briefing_items(markdown),
+                )
                 return {
                     "day": day,
                     "message_id": None,
                     "briefing_markdown": markdown,
                     "chat_content": None,
-                    "silent": True,
+                    "silent": silent,
                 }
             key = f"dream-briefing:{day}:r{int(now_ts * 1000)}" if force else "dream-briefing:" + day
             chat_body = memory_review.format_briefing_chat_message(markdown)
@@ -3130,6 +3179,7 @@ class SuperAgentGateway:
     async def handle_regenerate_briefing(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         silent = False
@@ -3240,7 +3290,12 @@ class SuperAgentGateway:
             limit=3,
             exclude_edition_id=resolved_edition,
         )
-        prompt = weekly_wrapped.build_weekly_wrapped_prompt(facts, recent_ledgers)
+        from app_language import resolve_app_language
+        prompt = weekly_wrapped.build_weekly_wrapped_prompt(
+            facts,
+            recent_ledgers,
+            language=resolve_app_language(data_dir=self.data),
+        )
 
         try:
             usage_token = _ONESHOT_USAGE_SOURCE.set("weekly_wrapped")
@@ -3371,6 +3426,7 @@ class SuperAgentGateway:
     async def handle_generate_weekly_wrapped(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         body: dict = {}
@@ -3533,6 +3589,12 @@ class SuperAgentGateway:
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
+            from content_safety import ContentPolicyBlockedError, enforce_content_safety
+            enforce_content_safety(
+                f"{body.get('title', '')}\n{body.get('prompt', '')}",
+                has_image_attachments=False,
+                data_dir=self.data,
+            )
             created = await asyncio.to_thread(
                 self.scheduled_tasks.create_task,
                 title=body.get("title", ""),
@@ -3542,6 +3604,11 @@ class SuperAgentGateway:
                 weekdays=body.get("weekdays"),
                 once_date=body.get("once_date"),
                 enabled=bool(body.get("enabled", True)),
+            )
+        except ContentPolicyBlockedError as exc:
+            return web.json_response(
+                {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                status=400,
             )
         except (ValueError, TypeError) as exc:
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
@@ -3573,9 +3640,20 @@ class SuperAgentGateway:
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
+            from content_safety import ContentPolicyBlockedError, enforce_content_safety
+            enforce_content_safety(
+                f"{body.get('title', '')}\n{body.get('prompt', '')}",
+                has_image_attachments=False,
+                data_dir=self.data,
+            )
             updated = await asyncio.to_thread(self.scheduled_tasks.update_task, task_id, body)
         except scheduled_tasks_mod.TaskNotFoundError:
             return web.json_response({"error": {"code": "not_found", "message": "Scheduled task not found"}}, status=404)
+        except ContentPolicyBlockedError as exc:
+            return web.json_response(
+                {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                status=400,
+            )
         except (ValueError, TypeError) as exc:
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400)
         self._notify_scheduled_tasks_changed()
@@ -4140,6 +4218,7 @@ class SuperAgentGateway:
     async def handle_refresh_today_todos(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         import interest_reading
@@ -4173,6 +4252,7 @@ class SuperAgentGateway:
     async def handle_refresh_interest_reading(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
             return refused
+        self._record_interactive_language(request)
         if (wait := self._provider_wait_response()) is not None:
             return wait
         import interest_reading
@@ -4979,6 +5059,15 @@ class SuperAgentGateway:
         session_id = str(payload.get("session_id") or f"momo-run-{uuid.uuid4().hex[:12]}").strip()
         if not prompt:
             return web.json_response({"error": {"code": "invalid_request", "message": "input is required"}}, status=400)
+        if not session_id.startswith("momo-summary-") and not self._is_memory_review_run(session_id, prompt):
+            from content_safety import ContentPolicyBlockedError, enforce_content_safety
+            try:
+                enforce_content_safety(prompt, has_image_attachments=False, data_dir=self.data)
+            except ContentPolicyBlockedError as exc:
+                return web.json_response(
+                    {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                    status=400,
+                )
         idem = request.headers.get("Idempotency-Key", "").strip() or None
         now = time.time()
         blocked = self._provider_wait_response()
@@ -7334,6 +7423,303 @@ class SuperAgentGateway:
         snapshot["runs"] = [selected[seq] for seq in sorted(selected)]
         return snapshot
 
+    @staticmethod
+    def _hash_file_sha256(path: Path) -> str:
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while True:
+                block = handle.read(64 * 1024)
+                if not block:
+                    break
+                hasher.update(block)
+        return hasher.hexdigest()
+
+    @staticmethod
+    async def _drain_request_body(request: web.Request, *, limit: int = 1024 * 1024, timeout: float = 5.0) -> None:
+        if request.content_length is not None and request.content_length > limit:
+            return
+        async def _consume() -> None:
+            drained = 0
+            async for chunk in request.content.iter_chunked(64 * 1024):
+                drained += len(chunk)
+                if drained > limit:
+                    break
+        with suppress(OSError, ClientError, asyncio.TimeoutError):
+            await asyncio.wait_for(_consume(), timeout=timeout)
+
+    def _cleanup_partial_attachments(self, partial_dir: Path, *, keep_name: str | None = None) -> None:
+        import stat
+        now_ts = time.time()
+        if now_ts - self._last_partial_cleanup_at < 300.0:
+            return
+        self._last_partial_cleanup_at = now_ts
+        active_shas = set(self._attachment_upload_locks.keys())
+        entries: list[tuple[float, int, Path]] = []
+        total_bytes = 0
+        try:
+            for item in partial_dir.iterdir():
+                if item.name == keep_name or not item.name.endswith(".part"):
+                    continue
+                if item.stem in active_shas:
+                    continue
+                try:
+                    st = item.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    with suppress(OSError):
+                        item.unlink()
+                    continue
+                if now_ts - st.st_mtime > PARTIAL_ATTACHMENT_TTL_SECONDS:
+                    with suppress(OSError):
+                        item.unlink()
+                    continue
+                total_bytes += st.st_size
+                entries.append((st.st_mtime, st.st_size, item))
+        except OSError:
+            return
+        if total_bytes > MAX_PARTIAL_ATTACHMENT_STORE_BYTES:
+            entries.sort(key=lambda row: row[0])
+            for _, sz, item in entries:
+                if total_bytes <= MAX_PARTIAL_ATTACHMENT_STORE_BYTES:
+                    break
+                with suppress(OSError):
+                    item.unlink()
+                    total_bytes -= sz
+
+    ATTACHMENT_CHUNK_READ_IDLE_TIMEOUT_SECONDS = 20.0
+
+    async def _handle_resumable_attachment_upload(
+        self,
+        request: web.Request,
+        media_type: str,
+    ) -> web.Response:
+        raw_sha = (request.headers.get("X-MoMo-Upload-SHA256") or "").strip().lower()
+        raw_offset = (request.headers.get("X-MoMo-Upload-Offset") or "").strip()
+        raw_total = (request.headers.get("X-MoMo-Upload-Total") or "").strip()
+        if (
+            not re.fullmatch(r"[a-f0-9]{64}", raw_sha)
+            or not re.fullmatch(r"\d+", raw_offset)
+            or not re.fullmatch(r"\d+", raw_total)
+        ):
+            raise ValueError("Invalid resumable attachment upload headers")
+        offset = int(raw_offset)
+        expected_total = int(raw_total)
+        if expected_total <= 0:
+            raise ValueError("Empty attachment upload")
+        if expected_total > MAX_ATTACHMENT_ASSET_BYTES:
+            return web.json_response(
+                {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
+                status=413,
+                dumps=self.store.wire_json,
+            )
+        if offset > expected_total:
+            raise ValueError("Upload offset exceeds declared total")
+        if request.content_length is not None and offset + request.content_length > expected_total:
+            raise ValueError("Upload chunk exceeds declared total")
+
+        idle_timeout = float(self.ATTACHMENT_CHUNK_READ_IDLE_TIMEOUT_SECONDS)
+        entry = self._attachment_upload_locks.get(raw_sha)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._attachment_upload_locks[raw_sha] = entry
+        entry[1] += 1
+        should_drain = False
+        response: web.Response | None = None
+        try:
+            async with entry[0]:
+                self.attachment_assets.mkdir(mode=0o700, parents=True, exist_ok=True)
+                target = self.attachment_assets / raw_sha
+                partial_dir = self.attachment_assets / ".partial"
+                part_path = partial_dir / f"{raw_sha}.part"
+
+                def _receipt_response() -> web.Response:
+                    return web.json_response(
+                        {"asset_sha256": raw_sha, "byte_count": expected_total, "media_type": media_type},
+                        dumps=self.store.wire_json,
+                    )
+
+                async def _finalize_part() -> web.Response | None:
+                    actual_digest = (
+                        await asyncio.to_thread(self._hash_file_sha256, part_path)
+                        if expected_total > 1024 * 1024
+                        else self._hash_file_sha256(part_path)
+                    )
+                    if actual_digest != raw_sha:
+                        with suppress(OSError):
+                            part_path.unlink()
+                        return None
+                    if target.is_file() and not target.is_symlink():
+                        with suppress(OSError):
+                            part_path.unlink()
+                    else:
+                        os.replace(part_path, target)
+                    return _receipt_response()
+
+                if target.is_file() and not target.is_symlink():
+                    try:
+                        if target.stat().st_size == expected_total:
+                            with suppress(OSError):
+                                part_path.unlink()
+                            should_drain = True
+                            response = _receipt_response()
+                    except OSError:
+                        pass
+
+                if response is None:
+                    partial_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    self._cleanup_partial_attachments(partial_dir, keep_name=part_path.name)
+
+                    if part_path.is_symlink():
+                        with suppress(OSError):
+                            part_path.unlink()
+                    existing_size = 0
+                    if part_path.is_file():
+                        try:
+                            existing_size = part_path.stat().st_size
+                        except OSError:
+                            existing_size = 0
+                    if existing_size > expected_total:
+                        with suppress(OSError):
+                            part_path.unlink()
+                        existing_size = 0
+
+                    if existing_size == expected_total:
+                        finalized = await _finalize_part()
+                        if finalized is not None:
+                            should_drain = True
+                            response = finalized
+                        else:
+                            existing_size = 0
+
+                if response is None:
+                    # Read first non-empty chunk so 0-byte resume probes work over both Content-Length: 0
+                    # and chunked transfer encoding (e.g. access_server.py streaming proxy).
+                    iterator = request.content.iter_chunked(64 * 1024).__aiter__()
+
+                    async def _next_chunk() -> bytes | None:
+                        try:
+                            return await asyncio.wait_for(iterator.__anext__(), timeout=idle_timeout)
+                        except StopAsyncIteration:
+                            return None
+
+                    first_chunk = b""
+                    try:
+                        while not first_chunk:
+                            nxt = await _next_chunk()
+                            if nxt is None:
+                                break
+                            if nxt:
+                                first_chunk = nxt
+                    except asyncio.TimeoutError:
+                        return web.json_response(
+                            {
+                                "error": {"code": "upload_idle_timeout", "message": "Attachment upload stream timed out"},
+                                "received_bytes": existing_size,
+                                "total_bytes": expected_total,
+                            },
+                            status=408,
+                            dumps=self.store.wire_json,
+                        )
+
+                    if not first_chunk:
+                        response = web.json_response(
+                            {
+                                "received_bytes": existing_size,
+                                "total_bytes": expected_total,
+                                "complete": False,
+                            },
+                            status=202,
+                            dumps=self.store.wire_json,
+                        )
+                    elif offset != existing_size:
+                        should_drain = True
+                        response = web.json_response(
+                            {
+                                "error": {"code": "upload_offset_mismatch", "message": "Upload offset mismatch"},
+                                "received_bytes": existing_size,
+                                "total_bytes": expected_total,
+                            },
+                            status=409,
+                            dumps=self.store.wire_json,
+                        )
+                    elif existing_size + len(first_chunk) > expected_total:
+                        raise ValueError("Upload chunk exceeds declared total")
+                    else:
+                        open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                        fd = os.open(str(part_path), open_flags, 0o600)
+                        written = 0
+                        timed_out = False
+                        with os.fdopen(fd, "r+b") as handle:
+                            os.fchmod(handle.fileno(), 0o600)
+                            handle.seek(existing_size)
+                            handle.write(first_chunk)
+                            written += len(first_chunk)
+                            try:
+                                while True:
+                                    chunk = await _next_chunk()
+                                    if chunk is None:
+                                        break
+                                    if not chunk:
+                                        continue
+                                    if existing_size + written + len(chunk) > expected_total:
+                                        handle.truncate(existing_size)
+                                        handle.flush()
+                                        raise ValueError("Upload chunk exceeds declared total")
+                                    handle.write(chunk)
+                                    written += len(chunk)
+                            except asyncio.TimeoutError:
+                                with suppress(OSError):
+                                    handle.flush()
+                                timed_out = True
+                            except BaseException:
+                                # Preserve all validly received prefix bytes on mid-chunk disconnect/cancel
+                                # so the next wake resumes strictly forward instead of restarting from byte 0.
+                                with suppress(OSError):
+                                    handle.flush()
+                                raise
+                            handle.flush()
+
+                        new_size = existing_size + written
+                        if timed_out:
+                            response = web.json_response(
+                                {
+                                    "error": {"code": "upload_idle_timeout", "message": "Attachment upload stream timed out"},
+                                    "received_bytes": new_size,
+                                    "total_bytes": expected_total,
+                                },
+                                status=408,
+                                dumps=self.store.wire_json,
+                            )
+                        elif new_size < expected_total:
+                            response = web.json_response(
+                                {
+                                    "received_bytes": new_size,
+                                    "total_bytes": expected_total,
+                                    "complete": False,
+                                },
+                                status=202,
+                                dumps=self.store.wire_json,
+                            )
+                        else:
+                            finalized = await _finalize_part()
+                            if finalized is None:
+                                response = web.json_response(
+                                    {"error": {"code": "digest_mismatch", "message": "Attachment SHA-256 mismatch"}},
+                                    status=400,
+                                    dumps=self.store.wire_json,
+                                )
+                            else:
+                                response = finalized
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._attachment_upload_locks.get(raw_sha) is entry:
+                self._attachment_upload_locks.pop(raw_sha, None)
+
+        if should_drain:
+            await self._drain_request_body(request)
+        return response
+
     async def handle_conversation(self, request: web.Request) -> web.Response | web.StreamResponse:
         if (refused := self._check_bearer(request)) is not None:
             return refused
@@ -7375,14 +7761,19 @@ class SuperAgentGateway:
             if request.method == "POST" and suffix == "/attachments":
                 if request.query:
                     raise ValueError("Invalid attachment query")
+                raw_content_type = (request.content_type or "application/octet-stream").strip().lower()
+                media_type = raw_content_type if raw_content_type and len(raw_content_type) <= 128 else "application/octet-stream"
+                if any(
+                    name in request.headers
+                    for name in ("X-MoMo-Upload-SHA256", "X-MoMo-Upload-Offset", "X-MoMo-Upload-Total")
+                ):
+                    return await self._handle_resumable_attachment_upload(request, media_type)
                 if request.content_length is not None and request.content_length > MAX_ATTACHMENT_ASSET_BYTES:
                     return web.json_response(
                         {"error": {"code": "payload_too_large", "message": "单文件超过 50 MiB 上限。"}},
                         status=413,
                         dumps=self.store.wire_json,
                     )
-                raw_content_type = (request.content_type or "application/octet-stream").strip().lower()
-                media_type = raw_content_type if raw_content_type and len(raw_content_type) <= 128 else "application/octet-stream"
                 self.attachment_assets.mkdir(mode=0o700, parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix=".upload-", dir=self.attachment_assets)
                 hasher = hashlib.sha256()
@@ -7488,6 +7879,7 @@ class SuperAgentGateway:
             if request.method == "GET" and suffix == "/subscribe":
                 return await self.store.events.subscribe(request, lambda: self._check_bearer(request) is None)
             if request.method == "POST" and suffix == "/messages":
+                self._record_interactive_language(request)
                 return await self._handle_post_message(request)
             if request.method == "GET" and suffix == "/feedback":
                 if set(request.query) - {"after_ts", "limit"}:
@@ -7508,6 +7900,7 @@ class SuperAgentGateway:
             if request.method == "POST" and suffix == "/feedback":
                 return await self._handle_post_feedback(request)
             if request.method == "POST" and suffix == "/choices/respond":
+                self._record_interactive_language(request)
                 return await self._handle_choice_respond(request)
             if request.method == "GET" and suffix == "/works":
                 if set(request.query) - {"limit"}:
@@ -7580,6 +7973,13 @@ class SuperAgentGateway:
         except LookupError as exc:
             return web.json_response({"error": {"code": "not_found", "message": str(exc)}}, status=404, dumps=self.store.wire_json)
         except (ValueError, KeyError, TypeError) as exc:
+            from content_safety import ContentPolicyBlockedError
+            if isinstance(exc, ContentPolicyBlockedError):
+                return web.json_response(
+                    {"error": {"code": "content_policy_blocked", "category": exc.category, "message": exc.message}},
+                    status=400,
+                    dumps=self.store.wire_json,
+                )
             return web.json_response({"error": {"code": "invalid_request", "message": str(exc)}}, status=400, dumps=self.store.wire_json)
 
     @staticmethod
@@ -7699,6 +8099,9 @@ class SuperAgentGateway:
             reply_op = None
             reply_msg_id = None
 
+        if send_reply and reply_text:
+            from content_safety import enforce_content_safety
+            enforce_content_safety(reply_text, has_image_attachments=False, data_dir=self.data)
         result = self.store.record_choice_decision(
             operation_id=operation_id,
             message_id=body.get("message_id"),
@@ -7877,6 +8280,14 @@ class SuperAgentGateway:
             raise ValueError("Attachments require a new message")
         if not isinstance(content, str) or len(content.encode()) > 16384 or (not content.strip() and not attachments):
             raise ValueError("Invalid message")
+        from content_safety import enforce_content_safety
+        has_image_attachments = any(
+            str(item.get("kind") or "").lower() == "image"
+            or str(item.get("media_type") or "").lower().startswith("image/")
+            for item in (attachments or ())
+            if isinstance(item, dict)
+        )
+        enforce_content_safety(content, has_image_attachments=has_image_attachments, data_dir=self.data)
 
         recording = next((item["recording"] for item in attachments or () if "recording" in item), None)
         previous = self.store.db.execute("SELECT run_id, content, attachments_json, reply_to_json FROM inputs WHERE operation_id=?", (operation,)).fetchone()
@@ -8128,7 +8539,19 @@ class SuperAgentGateway:
         return event
 
     def _emit_run_stream(self, run_id: str, event: dict) -> None:
-        self.store.events.publish("run.event", {"run_event": event})
+        durable_event = event
+        if (
+            isinstance(event, dict)
+            and event.get("event") == "message.committed"
+            and isinstance(event.get("message"), dict)
+            and event["message"].get("attachments")
+        ):
+            # Canonical `message.created` (written before this `run.event`) owns attachment metadata/previews;
+            # omitting duplicate attachments from the durable `run.event` halves SSE replay traffic while
+            # per-run POST streams (`_run_streams`) still carry the full committed message.
+            stripped_msg = {k: v for k, v in event["message"].items() if k != "attachments"}
+            durable_event = {**event, "message": stripped_msg}
+        self.store.events.publish("run.event", {"run_event": durable_event})
         for queue in list(self._run_streams.get(run_id, ())):
             queue.put_nowait(event)
 

@@ -98,6 +98,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var onAssistantMessage: (() -> Void)?
     @ObservationIgnored public var onUnreadStateChanged: ((_ unreadCount: Int, _ initialSynced: Bool) -> Void)?
     @ObservationIgnored public var onConnectionRestored: (() -> Void)?
+    @ObservationIgnored public var onOutboxUploadActivityChanged: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onConnectionDiagnostic: ((StaticString, ConnectionState, Error?, Date?) -> Void)?
     @ObservationIgnored private var connectionFailures = 0
     @ObservationIgnored private var connectionConfirmation: UInt64 = 0
@@ -121,9 +122,9 @@ public final class RemoteTaskStore {
     public var connectionMessage: String? {
         switch connectionState {
         case .ready: nil
-        case .retrying: "正在连接 Mac"
-        case .authenticationRequired: "配对已失效"
-        case .unavailable: "暂时无法同步"
+        case .retrying: String(localized: "正在连接 Mac")
+        case .authenticationRequired: String(localized: "配对已失效")
+        case .unavailable: String(localized: "暂时无法同步")
         }
     }
 
@@ -144,9 +145,20 @@ public final class RemoteTaskStore {
     public var supportsChatFeedback: Bool {
         conversation?.capabilities.chatFeedback == true
     }
-    @ObservationIgnored private var chatFeedbackCapabilityProbed = false
-    @ObservationIgnored private var snapshotDeltaCapabilityProbed = false
-    @ObservationIgnored private var messageRepliesCapabilityProbed = false
+    @ObservationIgnored private var conversationCapabilitiesProbed = false
+
+    private var needsCapabilityContractRefresh: Bool {
+        lastSeenMessageSequence == nil
+            || conversation?.capabilities.messageIdempotency == nil
+            || conversation?.capabilities.conversationEvents == nil
+            || conversation?.capabilities.domainEvents == nil
+            || (!conversationCapabilitiesProbed && (
+                conversation?.capabilities.chatFeedback == nil
+                    || conversation?.capabilities.snapshotDelta == nil
+                    || conversation?.capabilities.messageReplies == nil
+                    || conversation?.capabilities.resumableAttachmentUpload == nil
+            ))
+    }
 
     private var deltaSnapshotAfterSeq: Int? {
         guard conversation?.capabilities.snapshotDelta == true,
@@ -197,7 +209,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var adoptingLegacy = false
     public func isControlInFlight(_ key: String) -> Bool { controlsInFlight.contains(key) }
     public func title(for run: AgentRun) -> String {
-        run.title ?? messages.first(where: { $0.runID == run.runID && $0.role == "user" })?.content ?? "任务"
+        run.title ?? messages.first(where: { $0.runID == run.runID && $0.role == "user" })?.content ?? String(localized: "任务")
     }
     public func canSteer(_ run: AgentRun) -> Bool {
         run.status == "running" && run.pendingControls?.isEmpty != false && run.waitReason == nil &&
@@ -283,7 +295,7 @@ public final class RemoteTaskStore {
         var lastMessage: [String: String] = [:]
         for row in ordered { if let run = row.runID { lastMessage[run] = row.id } }
         func notice(_ run: AgentRun, after row: ConversationMessage?) -> ConversationMessage {
-            let text = run.status == "failed" ? "这次请求未完成。" + (run.error.map { "\n" + $0 } ?? "") : "已停止。"
+            let text = run.status == "failed" ? String(localized: "这次请求未完成。") + (run.error.map { "\n" + $0 } ?? "") : String(localized: "已停止。")
             return ConversationMessage(id: "run-status-" + run.runID, seq: row?.seq ?? 0, role: "system", content: text,
                 createdAt: row?.createdAt ?? 0, operationID: nil, runID: run.runID, sourceSession: row?.sourceSession)
         }
@@ -292,7 +304,7 @@ public final class RemoteTaskStore {
         for row in ordered {
             result.append(row)
             if row.deliveryState == "not_applied" {
-                result.append(ConversationMessage(id: "delivery-" + row.id, seq: row.seq, role: "system", content: "这条补充未应用。", createdAt: row.createdAt, operationID: nil, runID: nil))
+                result.append(ConversationMessage(id: "delivery-" + row.id, seq: row.seq, role: "system", content: String(localized: "这条补充未应用。"), createdAt: row.createdAt, operationID: nil, runID: nil))
             }
             if let id = row.runID, lastMessage[id] == row.id, let run = byRun[id] { result.append(notice(run, after: row)) }
         }
@@ -370,6 +382,16 @@ public final class RemoteTaskStore {
     public var hasActiveNotificationCatchUp: Bool {
         notificationCatchUp != nil || catchingUpNotificationInbox != nil || loadingOlderMessagesForNotification
     }
+    /// True while foreground chat catch-up (initial snapshot/replay, stale-subscription
+    /// reconnect, active inbox catch-up read, or pending notification tap) is still in flight.
+    public var hasPendingForegroundChatSync: Bool {
+        !initialMessagesSynced
+            || hasPendingNotificationCatchUp
+            || catchingUpInbox != nil
+            || catchingUpNotificationInbox != nil
+            || (staleSubscriptionEpoch.map { subscriptionReadyEpoch <= $0 } ?? false)
+            || (subscription != nil && subscription?.isConnected != true)
+    }
     @ObservationIgnored private var snapshotRunHistory: Task<Void, Never>?
     @ObservationIgnored private var snapshotRunsBefore: Int?
     public private(set) var eventCursor: Int?
@@ -399,8 +421,23 @@ public final class RemoteTaskStore {
     @ObservationIgnored private let journalWriter: JournalWriter
     @ObservationIgnored private let draftWriter: DraftWriter
     @ObservationIgnored private let outboxWriter: OutboxWriter
-    @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:]
-    @ObservationIgnored private var pendingAttachmentUploads: [UUID: (generation: UInt64, task: Task<AgentClient.UploadedAttachmentReceipt, Error>)] = [:]
+    @ObservationIgnored private var activeOutboxSubmissions: Set<UUID> = [] {
+        didSet { notifyOutboxUploadActivityIfChanged() }
+    }
+    @ObservationIgnored private var pendingMessagePosts: [UUID: Task<AgentRun, Error>] = [:] {
+        didSet { notifyOutboxUploadActivityIfChanged() }
+    }
+    @ObservationIgnored private var pendingAttachmentUploads: [UUID: (generation: UInt64, task: Task<AgentClient.UploadedAttachmentReceipt, Error>)] = [:] {
+        didSet { notifyOutboxUploadActivityIfChanged() }
+    }
+    @ObservationIgnored private var lastNotifiedOutboxUploadActive = false
+
+    private func notifyOutboxUploadActivityIfChanged() {
+        let active = hasActiveOutboxUpload
+        guard active != lastNotifiedOutboxUploadActive else { return }
+        lastNotifiedOutboxUploadActive = active
+        onOutboxUploadActivityChanged?(active)
+    }
     @ObservationIgnored public var prepareSubmission: ((RemoteTask) async throws -> Void)?
     /// Invoked when the Mac SSE stream pushes an ephemeral domain invalidation (`resource.changed`)
     /// so illustrations, memories, summaries, Today, transcripts, and voiceprints refresh immediately.
@@ -414,6 +451,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored public var journalWriteCount: Int { journalWriter.writeCount }
     @ObservationIgnored public var draftSidecarWriteCount: Int { draftWriter.writeCount }
     @ObservationIgnored public var outboxSidecarWriteCount: Int { outboxWriter.writeCount }
+    @ObservationIgnored public private(set) var outboxAsyncOffMainPersistCount = 0
     #endif
 
     private struct OutboxSidecar: Codable, Sendable {
@@ -995,8 +1033,11 @@ public final class RemoteTaskStore {
             dirtySharedRunsOutboxRev = restoredDirtySharedRunsRev
             if needsConsolidation { journalDirty = true }
             // Journals from the first recording-reference release saved only this error text.
+            let legacyUnsupportedRefMsg = "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。"
+            let localizedUnsupportedRefMsg = StoreError.unsupportedRecordingReferences.localizedDescription
             for index in tasks.indices where tasks[index].deliveryFailure == nil && tasks[index].needsReview &&
-                tasks[index].firstAttemptAt == nil && tasks[index].lastError == "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。" {
+                tasks[index].firstAttemptAt == nil &&
+                (tasks[index].lastError == legacyUnsupportedRefMsg || tasks[index].lastError == localizedUnsupportedRefMsg) {
                 tasks[index].deliveryFailure = .macUpgradeRequired
             }
             // Heal stale `needsReview` flags left by older SSE paths where `applyLiveRun`
@@ -1586,6 +1627,12 @@ public final class RemoteTaskStore {
         let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard (hasText || !attachments.isEmpty), text.utf8.count <= 16_384 else { throw StoreError.invalidSubmission }
         if !attachments.isEmpty { try AgentAttachment.validate(attachments) }
+        let hasImageAttachments = attachments.contains {
+            $0.kind == .image || $0.mediaType.lowercased().hasPrefix("image/")
+        }
+        if case .blocked(_, let message) = ContentSafetyGuard.evaluate(text: text, hasImageAttachments: hasImageAttachments) {
+            throw StoreError.contentPolicyBlocked(message)
+        }
         let maxSharedSeq = messages.lazy.filter { $0.sourceSession == nil }.map(\.seq).max()
         let anchorSeq: Int? = if let maxSharedSeq {
             max(messageCursor, maxSharedSeq)
@@ -1645,7 +1692,7 @@ public final class RemoteTaskStore {
         observing = Task { [weak self] in
             // Upgrade older journals on entry. The durable shared inbox contract is
             // bound to the verified server identity, not a 60-second send preflight.
-            await self?.discoverConversation(refreshContract: self?.lastSeenMessageSequence == nil || self?.conversation?.capabilities.messageIdempotency == nil || self?.conversation?.capabilities.conversationEvents == nil || self?.conversation?.capabilities.domainEvents == nil || (self?.chatFeedbackCapabilityProbed == false && self?.conversation?.capabilities.chatFeedback == nil) || (self?.snapshotDeltaCapabilityProbed == false && self?.conversation?.capabilities.snapshotDelta == nil) || (self?.messageRepliesCapabilityProbed == false && self?.conversation?.capabilities.messageReplies == nil))
+            await self?.discoverConversation(refreshContract: self?.needsCapabilityContractRefresh == true)
             // The live subscription opens the interactive route. A separate short-lived
             // preflight can time out and retire that same pool while the stream connects.
             if let self, !Task.isCancelled, !self.serverIsThrottling, let conversation = self.conversation,
@@ -1727,6 +1774,13 @@ public final class RemoteTaskStore {
     /// and remains eligible for automatic delivery (not permanently failed or needing review).
     public var hasPendingOutboxDelivery: Bool {
         tasks.contains { Self.isEligibleForOutboxDelivery($0) }
+    }
+
+    /// True strictly while a user chat attachment upload or message POST is actively transmitting
+    /// over the network (never while a failed task sits in retry backoff), spanning multi-attachment
+    /// uploads + message submission without flickering false between attachments.
+    public var hasActiveOutboxUpload: Bool {
+        !activeOutboxSubmissions.isEmpty || !pendingAttachmentUploads.isEmpty || !pendingMessagePosts.isEmpty
     }
 
     private static func isEligibleForOutboxDelivery(_ task: RemoteTask) -> Bool {
@@ -2377,9 +2431,7 @@ public final class RemoteTaskStore {
             // Older journals without a server receipt have no reliable unread boundary.
             lastSeenMessageSequence = max(lastSeenMessageSequence ?? found.readThrough ?? messageCursor, visibleReadSeq)
             conversation = found
-            chatFeedbackCapabilityProbed = true
-            snapshotDeltaCapabilityProbed = true
-            messageRepliesCapabilityProbed = true
+            conversationCapabilitiesProbed = true
             do { try persist(tasks: tasks, draft: draft) } catch { conversation = nil }
             commitUnreadState()
             flushPendingReadReceiptIfNeeded()
@@ -3124,7 +3176,7 @@ public final class RemoteTaskStore {
             try update(id) {
                 $0.run = snapshot; $0.lastConfirmedAt = now(); $0.lastError = nil
                 $0.needsReview = !["started", "queued", "running", "steering", "stopping", "waiting_for_approval", "waiting_for_input", "waiting_for_computer", "not_applied", "completed", "failed", "cancelled", "interrupted"].contains(snapshot.status)
-                if snapshot.status == "not_applied" { $0.needsReview = true; $0.lastError = "补充未送达，可改为新消息。" }
+                if snapshot.status == "not_applied" { $0.needsReview = true; $0.lastError = String(localized: "补充未送达，可改为新消息。") }
                 else if $0.needsReview { $0.lastError = StoreError.unknownOutcome.localizedDescription }
             }
             failures[.delivery] = nil
@@ -3232,6 +3284,8 @@ public final class RemoteTaskStore {
                 if original.backgroundMessageIDs != nil { failures[.delivery] = StoreError.expiredReceipt.localizedDescription }
                 return
             }
+            activeOutboxSubmissions.insert(id)
+            defer { activeOutboxSubmissions.remove(id) }
             var submissionAttachments = current.attachments
             if original.sessionID == sharedSessionID,
                let pendingAttachments = submissionAttachments,
@@ -3246,7 +3300,8 @@ public final class RemoteTaskStore {
                         || !["image/jpeg", "image/png"].contains(item.mediaType.lowercased())
                 }) || inlineImageTotal > AgentAttachment.maxInlineLegacyTotalImageBytes
                 var supportsBinary = conversation?.capabilities.binaryAttachmentUpload == true
-                if requiresBinary && !supportsBinary {
+                if (requiresBinary && !supportsBinary)
+                    || (supportsBinary && conversation?.capabilities.resumableAttachmentUpload == nil && !conversationCapabilitiesProbed) {
                     await discoverConversation(refreshContract: true)
                     supportsBinary = conversation?.capabilities.binaryAttachmentUpload == true
                 }
@@ -3255,6 +3310,8 @@ public final class RemoteTaskStore {
                     throw StoreError.unsupportedBinaryAttachmentUpload
                 }
                 if supportsBinary {
+                    let supportsResumable = conversation?.capabilities.resumableAttachmentUpload == true
+                    let probeServerOffsetFirst = original.firstAttemptAt != nil
                     var resolvedList = pendingAttachments
                     for index in resolvedList.indices {
                         let item = resolvedList[index]
@@ -3266,7 +3323,9 @@ public final class RemoteTaskStore {
                                 raw,
                                 mediaType: item.mediaType,
                                 filename: item.name,
-                                operationID: item.id
+                                operationID: item.id,
+                                resumable: supportsResumable,
+                                probeServerOffsetFirst: probeServerOffsetFirst
                             )
                         }
                         pendingAttachmentUploads[id] = (generation: uploadGeneration, task: uploadTask)
@@ -3303,7 +3362,7 @@ public final class RemoteTaskStore {
                     }
                 }
             }
-            if original.replyTo != nil && conversation?.capabilities.messageReplies == nil && !messageRepliesCapabilityProbed {
+            if original.replyTo != nil && conversation?.capabilities.messageReplies == nil && !conversationCapabilitiesProbed {
                 await discoverConversation(refreshContract: true)
             }
             let supportsStructuredReplies = conversation?.capabilities.messageReplies == true
@@ -3340,7 +3399,7 @@ public final class RemoteTaskStore {
                 // A pushed state may beat the POST response. Never overwrite it with an older receipt.
                 if $0.lastConfirmedAt == nil { $0.run = receipt }
                 $0.lastError = nil; $0.admittedAt = $0.admittedAt ?? now()
-                if receipt.status == "not_applied" { $0.needsReview = true; $0.lastError = "补充未送达，可改为新消息。" }
+                if receipt.status == "not_applied" { $0.needsReview = true; $0.lastError = String(localized: "补充未送达，可改为新消息。") }
             }
             observeReplyIfNeeded(id, events: events)
             // A schema 1 outbox may create its original session only on this POST.
@@ -3492,7 +3551,9 @@ public final class RemoteTaskStore {
             // This event can overtake another device's messages. Only contiguous
             // cursor reads advance messageCursor; stable IDs dedupe the later replay.
             do {
-                try update(id, persistImmediately: persistImmediately, dirtyMessageIDs: incoming.map(\.id)) {
+                let dirtyIDs = incoming.map(\.id)
+                let asyncOffMain = hasDirtyBinaryAttachments(extraTaskIDs: [id], extraMessageIDs: dirtyIDs)
+                try update(id, persistImmediately: persistImmediately, dirtyMessageIDs: dirtyIDs, asyncOffMain: asyncOffMain) {
                     if $0.firstCommittedTextAt == nil { $0.firstCommittedTextAt = now() }
                 }
             }
@@ -3502,7 +3563,8 @@ public final class RemoteTaskStore {
         reply.apply(event)
         if reply != task.reply {
             var replyStarted = false
-            try update(id, persistImmediately: persistImmediately) {
+            let asyncOffMain = hasDirtyBinaryAttachments(extraTaskIDs: [id])
+            try update(id, persistImmediately: persistImmediately, asyncOffMain: asyncOffMain) {
                 $0.reply = reply
                 if $0.firstTextReceivedAt == nil, event.event == "message.delta", event.delta?.isEmpty == false {
                     $0.firstTextReceivedAt = now()
@@ -3527,6 +3589,11 @@ public final class RemoteTaskStore {
                     $0.deliveryFailure = .recordingReferenceChanged
                     $0.lastError = StoreError.recordingReferenceChanged.localizedDescription
                     $0.needsReview = true
+                case AgentClientError.http(409, "upload_offset_mismatch", _, _),
+                     AgentClientError.http(400, "digest_mismatch", _, _):
+                    // Recoverable resumable-upload state drift (server already purged corrupt .part or
+                    // reported authoritative received_bytes); keep eligible for automatic retry.
+                    $0.retryableDeliveryError = true
                 case AgentClientError.http(let status, _, _, _) where [400, 403, 404, 409, 410, 413, 422].contains(status):
                     $0.needsReview = true
                 case is StoreError:
@@ -3979,11 +4046,10 @@ public final class RemoteTaskStore {
             eventCursor = cursor
             if shouldPersist {
                 let dirtyTaskIDs = mutatedTaskID.map { [$0] } ?? []
-                let hasBinaryAttachments = draftAttachments.contains { $0.data != nil || $0.preview != nil }
-                    || tasks.contains { task in
-                        (dirtyTaskRevisions[task.id] != nil || dirtyTaskIDs.contains(task.id))
-                            && (task.attachments?.contains { $0.data != nil || $0.preview != nil } == true)
-                    }
+                let hasBinaryAttachments = hasDirtyBinaryAttachments(
+                    extraTaskIDs: dirtyTaskIDs,
+                    extraMessageIDs: mutatedMessageIDs
+                )
                 try persistOutbox(
                     tasks: tasks,
                     draft: draft,
@@ -4038,7 +4104,7 @@ public final class RemoteTaskStore {
         }
         guard let before = olderMessagesBefore else { return .reachedBeginning }
         guard canContactServer, connectionState != .unavailable, !serverIsThrottling else {
-            olderMessagesError = serverIsThrottling ? "请求过于频繁，请稍后重试" : "当前离线，联网后可加载更早消息"
+            olderMessagesError = serverIsThrottling ? String(localized: "请求过于频繁，请稍后重试") : String(localized: "当前离线，联网后可加载更早消息")
             return .failed
         }
         let generation = lifetime
@@ -4195,7 +4261,30 @@ public final class RemoteTaskStore {
         }
     }
 
-    private func update(_ id: UUID, persistImmediately: Bool = true, dirtyMessageIDs: [String] = [], change: (inout RemoteTask) -> Void) throws {
+    private func hasDirtyBinaryAttachments(
+        tasks: [RemoteTask]? = nil,
+        extraTaskIDs: [UUID] = [],
+        extraMessageIDs: [String] = []
+    ) -> Bool {
+        if draftAttachments.contains(where: { $0.data != nil || $0.preview != nil }) {
+            return true
+        }
+        let taskList = tasks ?? self.tasks
+        let extraTasks = Set(extraTaskIDs)
+        if taskList.contains(where: { task in
+            (dirtyTaskRevisions[task.id] != nil || extraTasks.contains(task.id))
+                && (task.attachments?.contains { $0.data != nil || $0.preview != nil } == true)
+        }) {
+            return true
+        }
+        let extraMessages = Set(extraMessageIDs)
+        return messages.contains { msg in
+            (dirtyMessageRevisions[msg.id] != nil || extraMessages.contains(msg.id))
+                && (msg.attachments?.contains { $0.data != nil || $0.preview != nil } == true)
+        }
+    }
+
+    private func update(_ id: UUID, persistImmediately: Bool = true, dirtyMessageIDs: [String] = [], asyncOffMain: Bool = false, change: (inout RemoteTask) -> Void) throws {
         var updated = tasks
         guard let index = updated.firstIndex(where: { $0.id == id }) else { throw StoreError.invalidJournal }
         change(&updated[index])
@@ -4205,7 +4294,7 @@ public final class RemoteTaskStore {
         if updated[index].run?.isTerminal == true, updated[index].finishedAt == nil { updated[index].finishedAt = now() }
         updated = stripConfirmedAttachmentPayloads(updated)
         if persistImmediately {
-            try persistOutbox(tasks: updated, draft: draft, dirtyTaskIDs: [id], dirtyMessageIDs: dirtyMessageIDs)
+            try persistOutbox(tasks: updated, draft: draft, dirtyTaskIDs: [id], dirtyMessageIDs: dirtyMessageIDs, asyncOffMain: asyncOffMain)
         }
         tasks = updated
     }
@@ -4355,6 +4444,9 @@ public final class RemoteTaskStore {
             sharedRuns: dirtySharedRunsOutboxRev > 0 ? sharedRuns : nil
         )
         if asyncOffMain {
+            #if DEBUG
+            outboxAsyncOffMainPersistCount += 1
+            #endif
             outboxWriter.stage(sidecar)
             draftWriter.clearIfNotNewer(than: nextDraftRev)
             draftSaveWorkItem?.cancel(); draftSaveWorkItem = nil; draftDirty = false
@@ -4555,24 +4647,25 @@ public final class RemoteTaskStore {
     }
 
     private func connectionErrorDescription(_ error: Error) -> String {
-        if AgentTransportFailure.isTransient(error) { return "暂时无法连接 Mac，正在重试。" }
+        if AgentTransportFailure.isTransient(error) { return String(localized: "暂时无法连接 Mac，正在重试。") }
         return error.localizedDescription
     }
 
     public enum StoreError: Error, LocalizedError {
-        case invalidJournal, invalidSubmission, unsupportedServer, unsupportedRecordingReferences, unsupportedBinaryAttachmentUpload, recordingReferenceChanged, draftOccupied, invalidResponse, expiredReceipt, unknownOutcome
+        case invalidJournal, invalidSubmission, contentPolicyBlocked(String), unsupportedServer, unsupportedRecordingReferences, unsupportedBinaryAttachmentUpload, recordingReferenceChanged, draftOccupied, invalidResponse, expiredReceipt, unknownOutcome
         public var errorDescription: String? {
             switch self {
-            case .invalidJournal: "任务记录无法读取或属于另一台 Mac，原文件已保留。"
-            case .invalidSubmission: "请输入不超过 16 KB 的文字。"
-            case .unsupportedServer: "Mac 尚不支持持久任务投递，请检查运行版本。"
-            case .unsupportedRecordingReferences: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。"
-            case .unsupportedBinaryAttachmentUpload: "Mac 端尚不支持高清原图独立上传，请更新 Mac 上的 MoMo Agent 后重试。"
-            case .recordingReferenceChanged: "引用的录音已变化或被删除"
-            case .draftOccupied: "请先处理当前聊天草稿，再重新选择录音。"
-            case .invalidResponse: "Mac 返回的任务身份不一致，需要核对原任务。"
-            case .expiredReceipt: "接收回执已超过安全重试时间，请在 Mac 核对原任务；不会自动重新执行。"
-            case .unknownOutcome: "Mac 尚不能确认任务结果；请核对原任务，不会自动重新执行。"
+            case .invalidJournal: String(localized: "任务记录无法读取或属于另一台 Mac，原文件已保留。")
+            case .invalidSubmission: String(localized: "请输入不超过 16 KB 的文字。")
+            case .contentPolicyBlocked(let message): message
+            case .unsupportedServer: String(localized: "Mac 尚不支持持久任务投递，请检查运行版本。")
+            case .unsupportedRecordingReferences: String(localized: "Mac 端尚不支持录音引用，请更新 Mac 上的 MoMo Agent 后重试。")
+            case .unsupportedBinaryAttachmentUpload: String(localized: "Mac 端尚不支持高清原图独立上传，请更新 Mac 上的 MoMo Agent 后重试。")
+            case .recordingReferenceChanged: String(localized: "引用的录音已变化或被删除")
+            case .draftOccupied: String(localized: "请先处理当前聊天草稿，再重新选择录音。")
+            case .invalidResponse: String(localized: "Mac 返回的任务身份不一致，需要核对原任务。")
+            case .expiredReceipt: String(localized: "接收回执已超过安全重试时间，请在 Mac 核对原任务；不会自动重新执行。")
+            case .unknownOutcome: String(localized: "Mac 尚不能确认任务结果；请核对原任务，不会自动重新执行。")
             }
         }
     }
