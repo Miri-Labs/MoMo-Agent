@@ -41,6 +41,8 @@ def main():
                     help="lunch-pr: the README hero's proactive PR message; empty: a fresh chat")
     ap.add_argument("--decided", action="store_true", help="with --chat lunch-pr: the PR card is already confirmed")
     a = ap.parse_args()
+    if a.decided and a.chat != "lunch-pr":
+        ap.error("--decided needs --chat lunch-pr")
     c = CONTENT[a.lang]
     from zoneinfo import ZoneInfo
     zone = ZoneInfo(a.tz)
@@ -72,7 +74,7 @@ def main():
     # Chat
     messages, runs = [], []
     run = None
-    chat = {"showcase": c["chat"], "lunch-pr": [(14.8, "assistant", c["lunch_pr"])], "empty": []}[a.chat]
+    chat = {"showcase": c["chat"], "lunch-pr": c["lunch_pr"], "empty": []}[a.chat]
     for seq, (hour, role, text) in enumerate(chat, start=1):
         if role == "user":
             run = f"run-{seq}"
@@ -81,7 +83,7 @@ def main():
     last_seq = messages[-1]["seq"] if messages else 0
     choice_states = {"m1:open-pr": dict(message_id="m1", card_key="open-pr", card_id="open-pr", card_kind="decision",
                                         disposition="proceed", status="submitted", updated_at=at(14.9))
-                     } if a.decided and a.chat == "lunch-pr" else {}
+                     } if a.decided else {}
 
     # Today
     images = HERE / "images"

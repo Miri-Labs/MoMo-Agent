@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Stage every picture the README hero film uses into a Cinetic film project's public/ folder.
-#   docs/design/readme-hero/capture.sh <film-project> "<path>/MoMo Agent.app/Contents/MacOS/MoMoAgentMac" <bezels-dir>
+#   docs/design/readme-hero/capture.sh <film-project> "<path>/MoMo Agent Beta.app/Contents/MacOS/MoMoAgentMac" <bezels-dir>
 # Mac: the real app in isolated MOMO_UI_PREVIEW mode against the fictional loopback demo server (no real data).
 # Watch: the README showcase screenshot with its meter area cleared; the film redraws the meter from code.
 set -eu
@@ -17,8 +17,10 @@ for lang in en zh; do
     uv run --quiet --with aiohttp python3 $DEMO/server.py "${args[@]}" >/dev/null 2>&1 &
     srv=$!
     for _ in {1..50}; do [ -f $dir/mac/connection.json ] && break; sleep 0.2; done
+    [ -f $dir/mac/connection.json ] || { echo "demo server failed to start on port $port" >&2; kill $srv; exit 1; }
     sleep 1
     [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
+    rm -f $FILM/public/mac/mac-$lang-$state.png
     MOMO_UI_PREVIEW=1 "$APP" --data-dir $dir/mac --selection chat --snapshot $FILM/public/mac/mac-$lang-$state.png \
       -AppleLanguages "($applang)" -AppleLocale $locale >/dev/null 2>&1 || true
     kill $srv 2>/dev/null; wait $srv 2>/dev/null || true

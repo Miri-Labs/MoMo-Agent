@@ -98,14 +98,14 @@ ZH = {
         "埋点": "埋点方案等数据组回复，先记为待办。",
         "围巾": "妈妈想要一条灰色羊绒围巾；生日午饭定在梅园靠窗位。",
     },
-    "lunch_pr": (
+    "lunch_pr": [(14.8, "assistant",
         "**午饭聊的注册改版，我把 PR 准备好了。**\n\n"
         "注册从五步减到两步，只留邮箱和验证码。你最后提的模板选择也保留了，第一次新建项目时才会出现。\n\n"
         "```momo-choices\n"
         '{"id": "open-pr", "kind": "decision", "title": "要在 GitHub 上开这个草稿 PR 吗？", '
         '"detail": "studio/web · signup/two-steps → main", "reply": "开草稿 PR", '
         '"submit_label": "开草稿 PR", "dismiss_label": "稍后"}\n'
-        "```"),
+        "```")],
     "stickers": [
         # (file, hour_start, hour_end, place, summary, lat, lon)
         ("sticker-morning.png", 8.15, 8.5, "家", "早上在书桌前过发布说明", 39.9925, 116.4740),
@@ -214,7 +214,7 @@ EN = {
         "analytics": "Analytics plan waits on the data team; kept as a to-do.",
         "scarf": "Mom wants a gray cashmere scarf; birthday lunch at Plum Garden by the window.",
     },
-    "lunch_pr": (
+    "lunch_pr": [(14.8, "assistant",
         "**Your signup PR is ready for review.**\n\n"
         "I cut signup from five steps to two. Just email and a code. As you agreed at lunch, "
         "the template picker now appears when you create your first project.\n\n"
@@ -222,7 +222,7 @@ EN = {
         '{"id": "open-pr", "kind": "decision", "title": "Open this draft PR on GitHub?", '
         '"detail": "studio/web · signup/two-steps → main", "reply": "Open draft PR", '
         '"submit_label": "Open draft PR", "dismiss_label": "Later"}\n'
-        "```"),
+        "```")],
     "stickers": [
         ("sticker-morning.png", 8.15, 8.5, "Home", "Reviewing release notes at the desk", 37.7793, -122.4193),
         ("sticker-meeting.png", 8.8, 9.1, "Office", "Stand-up on analytics and design review", 37.7890, -122.4010),

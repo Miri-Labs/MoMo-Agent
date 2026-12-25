@@ -1,4 +1,4 @@
-// MoMo README hero: an 11 s silent loop. The Watch records the lunch decision, MoMo on the Mac wakes with a
+// MoMo README hero: a 10.4 s silent loop. The Watch records the lunch decision, MoMo on the Mac wakes with a
 // PR draft and a decision card, the person confirms, the camera swings back to the Watch (the loop seam).
 // Every pixel of UI is the real product: Mac captures from the isolated demo server, the Watch screen from its
 // screenshot, the Watch meter redrawn from CaptureDotsFrame / CaptureMeter.
@@ -6,7 +6,7 @@ import React from 'react';
 import { AbsoluteFill, Img, staticFile, useCurrentFrame } from 'remotion';
 import { approach, at, chain, clamp, ease, logScale, mix, Pointer, rand } from '../../kit';
 
-export type Lang = 'en' | 'zh';
+type Lang = 'en' | 'zh';
 export const FPS = 30;
 const N = 312; // 10.4 s; the Watch meter's 10 Hz scroll repeats every 104 ticks
 
@@ -25,6 +25,7 @@ const T = {
   ptrOut: 238,
   back: 264, // the swing back to the Watch
 } as const;
+// read by the Cinetic kit's `frames.mjs joins` review tool
 export const JOINS = [
   { at: T.travel, len: T.twoShot - T.travel },
   { at: T.morph, len: 30 },
@@ -41,31 +42,26 @@ const PARALLAX = 0.06; // the Watch sits on a nearer plane and travels a little 
 
 // ---- camera ----------------------------------------------------------------------------------------------
 type Cam = { x: number; y: number; zoom: number };
-const BUBBLE = { x: MAC.left + 1057 * MAC.scale };
 const C0: Cam = { x: 320, y: 540, zoom: 1.75 }; // the Watch face (loop seam)
 const C1: Cam = { x: 1190, y: 540, zoom: 0.93 }; // the Mac, the Watch in the foreground at the left edge
-const C2: Cam = { x: BUBBLE.x, y: MAC.top + 552 * MAC.scale, zoom: 2.2 }; // the header MoMo and the message
+const C2: Cam = { x: MAC.left + 1057 * MAC.scale, y: MAC.top + 552 * MAC.scale, zoom: 2.2 }; // the header MoMo and the message
 
 const between = (f: number, f0: number, f1: number, a: Cam, b: Cam): Cam => {
   const p = ease.glide(clamp((f - f0) / (f1 - f0)));
   return { x: mix(p, a.x, b.x), y: mix(p, a.y, b.y), zoom: logScale(a.zoom, b.zoom, p) };
 };
+// Holds stay exactly still apart from the product's own motion (the meter, the pointer): an animated WebP only
+// stores what changes, and a slow sub-pixel drift is what lossy frame blending smears into ghosts.
 const camAtFrame = (f: number): Cam => {
-  let c: Cam;
-  if (f < T.travel) c = C0;
-  else if (f < T.twoShot) c = between(f, T.travel, T.twoShot, C0, C1);
-  else if (f < T.push) c = C1;
-  else if (f < T.read) c = between(f, T.push, T.read, C1, C2);
-  else if (f < T.back) c = C2;
-  else {
-    // one gesture: pull back while swinging left, then land on the Watch face
-    const p = ease.glide(clamp((f - T.back) / (N - T.back)));
-    const lz = chain(f, [[T.back, Math.log(C2.zoom)], [T.back + 22, Math.log(0.95)], [N, Math.log(C0.zoom)]]);
-    c = { x: mix(p, C2.x, C0.x), y: mix(p, C2.y, C0.y), zoom: Math.exp(lz) };
-  }
-  // Holds stay exactly still apart from the product's own motion (the meter, the pointer): an animated WebP only
-  // stores what changes, and a slow sub-pixel drift is what lossy frame blending smears into ghosts.
-  return c;
+  if (f < T.travel) return C0;
+  if (f < T.twoShot) return between(f, T.travel, T.twoShot, C0, C1);
+  if (f < T.push) return C1;
+  if (f < T.read) return between(f, T.push, T.read, C1, C2);
+  if (f < T.back) return C2;
+  // one gesture: pull back while swinging left, then land on the Watch face
+  const p = ease.glide(clamp((f - T.back) / (N - T.back)));
+  const lz = chain(f, [[T.back, Math.log(C2.zoom)], [T.back + 22, Math.log(0.95)], [N, Math.log(C0.zoom)]]);
+  return { x: mix(p, C2.x, C0.x), y: mix(p, C2.y, C0.y), zoom: Math.exp(lz) };
 };
 /** The Mac content resets once the window (and its shadow) has left the frame on the swing back. */
 const RESET = (() => {
@@ -81,7 +77,7 @@ const RESET = (() => {
 
 // ---- Watch -----------------------------------------------------------------------------------------------
 const INK = 'rgb(243,238,229)'; // MoMoPalette.ink on watchOS
-const TICKS = (N / FPS) * 10; // CaptureMeter scrolls at 10 Hz: 110 ticks a loop
+const TICKS = (N / FPS) * 10; // CaptureMeter scrolls at 10 Hz: 104 ticks a loop
 const COLS = 29;
 const ROWS = 15;
 // a lunch conversation as the meter sees it: phrases of syllables, short pauses, CaptureMeter's 0.72 decay

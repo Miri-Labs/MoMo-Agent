@@ -12,7 +12,7 @@ The previous animation smeared old shadows and cards (most visibly a grey card l
 
 ## Rebuild
 
-Needs a built Mac app (Debug is fine), `uv`, Node 22, `cwebp` / `webpmux` (`brew install webp`) and the Cinetic kit.
+Needs `MoMoAgentMacBeta` built as in [the showcase guide](../readme-showcase/README.md) (the Beta bundle keeps its preferences apart from a daily install), `uv`, Node 22, `cwebp` / `webpmux` (`brew install webp`) and the Cinetic kit (built with kit `5b945a01ed71`).
 
 ```sh
 # 1. a Cinetic film project with this film
@@ -21,15 +21,16 @@ cp docs/design/readme-hero/Film.tsx /tmp/momo-hero/src/films/main/Film.tsx
 #    in /tmp/momo-hero/src/films.ts: import { Film, FilmZh, duration, FPS } and register
 #    main: { component: Film, duration, fps: FPS }, 'main-zh': { component: FilmZh, duration, fps: FPS }
 
-# 2. stage the captures, the Watch screen and the bezel
+# 2. stage the captures, the Watch screen and the bezel (keep the mouse off the app window: a hover shows the
+#    message's feedback button; the empty-chat MoMo idles, so its eyes can differ between runs)
 docs/design/readme-hero/capture.sh /tmp/momo-hero \
-  "<DerivedData>/Build/Products/Debug/MoMo Agent.app/Contents/MacOS/MoMoAgentMac" /path/to/bezels
+  "/path/to/MoMo Agent Beta.app/Contents/MacOS/MoMoAgentMac" /path/to/bezels
 
 # 3. render PNG frames and encode
 cd /tmp/momo-hero
 for c in main:en main-zh:zh; do
   npx remotion render src/index.ts ${c%%:*} out/frames-${c##*:} --sequence --image-format=png --scale=0.6666667
-  python3 <repo>/docs/design/readme-hero/encode_webp.py out/frames-${c##*:} <repo>/docs/assets/lunch-pr-${c##*:}.webp -q 75
+  python3 <repo>/docs/design/readme-hero/encode_webp.py out/frames-${c##*:} <repo>/docs/assets/lunch-pr-${c##*:}.webp
 done
 #    reduced-motion stills: frame 196 of each sequence, saved as docs/assets/lunch-pr-{en,zh}.png
 ```
