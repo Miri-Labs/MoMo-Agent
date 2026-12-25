@@ -1,32 +1,86 @@
 import SwiftUI
 #if os(macOS)
 import AppKit
+import ImageIO
+import Observation
+import UniformTypeIdentifiers
 
-/// Zero-overhead Return / Shift+Return key interceptor that attaches an invisible NSView probe
+/// Dispatches menu-bar Edit -> Paste into the active composer in the key window before falling back to `NSText.paste(_:)`.
+@MainActor
+enum MacComposerPasteRegistry {
+    private final class WeakBox {
+        weak var value: ComposerReturnKeyProbe.Coordinator?
+        init(_ value: ComposerReturnKeyProbe.Coordinator) { self.value = value }
+    }
+    private static var coordinators: [WeakBox] = []
+
+    fileprivate static func register(_ coordinator: ComposerReturnKeyProbe.Coordinator) {
+        coordinators.removeAll { $0.value == nil || $0.value === coordinator }
+        coordinators.append(WeakBox(coordinator))
+    }
+
+    fileprivate static func unregister(_ coordinator: ComposerReturnKeyProbe.Coordinator) {
+        coordinators.removeAll { $0.value == nil || $0.value === coordinator }
+    }
+
+    @discardableResult
+    static func performPasteInKeyWindow() -> Bool {
+        coordinators.removeAll { $0.value == nil }
+        guard let keyWindow = NSApp.keyWindow else { return false }
+        for box in coordinators {
+            if let coordinator = box.value,
+               coordinator.probe?.window === keyWindow,
+               coordinator.handlePasteAction(in: keyWindow, isRepeat: false) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Zero-overhead Return / Shift+Return / Cmd+V key interceptor that attaches an invisible NSView probe
 /// instead of wrapping SwiftUI's TextField inside a nested NSHostingController (eliminating double layout on every keystroke).
 struct ComposerReturnKeyHandler<Content: View>: View {
     var send: () -> Void
     var onCancel: (() -> Void)? = nil
+    var onPaste: ((_ perform: Bool) -> Bool)? = nil
+    var dropBridge: MacComposerDropBridge? = nil
+    var onExternalDrop: ((MacAttachmentDropPayload) -> Void)? = nil
     @ViewBuilder var content: () -> Content
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         content()
-            .background(ComposerReturnKeyProbe(send: send, onCancel: onCancel))
+            .background(
+                ComposerReturnKeyProbe(
+                    send: send,
+                    onCancel: onCancel,
+                    onPaste: onPaste,
+                    dropBridge: dropBridge,
+                    onExternalDrop: onExternalDrop,
+                    isEnabled: isEnabled
+                )
+            )
     }
 }
 
 struct ComposerReturnKeyProbe: NSViewRepresentable {
     var send: () -> Void
     var onCancel: (() -> Void)? = nil
+    var onPaste: ((_ perform: Bool) -> Bool)? = nil
+    var dropBridge: MacComposerDropBridge? = nil
+    var onExternalDrop: ((MacAttachmentDropPayload) -> Void)? = nil
+    var isEnabled: Bool = true
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSView {
         let probe = NSView(frame: .zero)
-        context.coordinator.probe = probe
-        context.coordinator.send = send
-        context.coordinator.onCancel = onCancel
-        context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator = context.coordinator] event in
+        let coordinator = context.coordinator
+        coordinator.probe = probe
+        sync(coordinator)
+        MacComposerPasteRegistry.register(coordinator)
+        coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator] event in
             let handled = MainActor.assumeIsolated {
                 guard let coordinator else { return false }
                 return coordinator.handle(event) == nil
@@ -38,38 +92,90 @@ struct ComposerReturnKeyProbe: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.probe = nsView
-        context.coordinator.send = send
-        context.coordinator.onCancel = onCancel
+        sync(context.coordinator)
+    }
+
+    private func sync(_ coordinator: Coordinator) {
+        coordinator.send = send
+        coordinator.onCancel = onCancel
+        coordinator.onPaste = onPaste
+        coordinator.isEnabled = isEnabled
+        coordinator.syncDropBridge(dropBridge, handler: isEnabled ? onExternalDrop : nil)
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
         if let monitor = coordinator.monitor {
             NSEvent.removeMonitor(monitor)
         }
+        MacComposerPasteRegistry.unregister(coordinator)
+        coordinator.syncDropBridge(nil, handler: nil)
         coordinator.monitor = nil
         coordinator.probe = nil
         coordinator.send = {}
         coordinator.onCancel = nil
+        coordinator.onPaste = nil
     }
 
     @MainActor final class Coordinator {
+        let ownerID = UUID()
         weak var probe: NSView?
         var send: () -> Void = {}
         var onCancel: (() -> Void)?
+        var onPaste: ((_ perform: Bool) -> Bool)?
+        var isEnabled: Bool = true
         var monitor: Any?
+        private weak var registeredBridge: MacComposerDropBridge?
+
+        func syncDropBridge(_ bridge: MacComposerDropBridge?, handler: ((MacAttachmentDropPayload) -> Void)?) {
+            if let old = registeredBridge, old !== bridge {
+                old.unregister(owner: ownerID)
+            }
+            registeredBridge = bridge
+            if let bridge, let handler {
+                bridge.register(owner: ownerID, handler: handler)
+            } else {
+                bridge?.unregister(owner: ownerID)
+            }
+        }
+
+        private func ownedFocusedEditor(in window: NSWindow, probe: NSView) -> NSTextView? {
+            guard let editor = window.firstResponder as? NSTextView,
+                  let field = editor.delegate as? NSTextField,
+                  field.isEnabled, editor.isEditable,
+                  field.currentEditor() === editor else { return nil }
+            let probeRect = probe.convert(probe.bounds, to: nil).insetBy(dx: -12, dy: -12)
+            let fieldRect = field.convert(field.bounds, to: nil)
+            return probeRect.intersects(fieldRect) ? editor : nil
+        }
+
+        func handlePasteAction(in window: NSWindow, isRepeat: Bool) -> Bool {
+            guard isEnabled, let onPaste,
+                  let probe, !probe.isHiddenOrHasHiddenAncestor,
+                  probe.window === window, window.isKeyWindow else { return false }
+            if window.firstResponder is NSTextView {
+                guard let owned = ownedFocusedEditor(in: window, probe: probe) else { return false }
+                if !isRepeat, owned.hasMarkedText(), MacComposerPasteboard.hasAttachablePaste(in: .general) {
+                    owned.unmarkText()
+                }
+                return onPaste(!isRepeat)
+            }
+            guard window.attachedSheet == nil, !(window.firstResponder is NSTextField) else { return false }
+            return onPaste(!isRepeat)
+        }
 
         func handle(_ event: NSEvent) -> NSEvent? {
             guard event.type == .keyDown,
                   let probe, !probe.isHiddenOrHasHiddenAncestor,
-                  let window = probe.window, window.isKeyWindow, event.window === window,
-                  let editor = window.firstResponder as? NSTextView,
-                  let field = editor.delegate as? NSTextField,
-                  field.isEnabled, editor.isEditable,
-                  field.currentEditor() === editor else { return event }
-            let probeRect = probe.convert(probe.bounds, to: nil).insetBy(dx: -12, dy: -12)
-            let fieldRect = field.convert(field.bounds, to: nil)
-            guard probeRect.intersects(fieldRect) else { return event }
+                  let window = probe.window, window.isKeyWindow, event.window === window else { return event }
             let modifiers = event.modifierFlags.intersection([.shift, .command, .option, .control])
+            let isPasteShortcut = modifiers == .command
+                && (event.characters?.lowercased() == "v" || event.charactersIgnoringModifiers?.lowercased() == "v")
+
+            if isPasteShortcut, handlePasteAction(in: window, isRepeat: event.isARepeat) {
+                return nil
+            }
+
+            guard let editor = ownedFocusedEditor(in: window, probe: probe) else { return event }
             if event.keyCode == 53, modifiers.isEmpty, !editor.hasMarkedText(), let onCancel {
                 if !event.isARepeat { onCancel() }
                 return nil
@@ -87,6 +193,471 @@ struct ComposerReturnKeyProbe: NSViewRepresentable {
             if !event.isARepeat { send() }
             return nil
         }
+    }
+}
+
+struct MacAttachmentRawImage: Sendable {
+    let data: Data
+    let suggestedName: String?
+}
+
+struct MacPromisedFileBatch: Sendable {
+    let tempDirectory: URL
+    let expectedCount: Int
+    let receive: @Sendable () async -> (urls: [URL], hadError: Bool)
+    let fallbackImages: [MacAttachmentRawImage]
+}
+
+enum MacAttachmentDropPayload: Sendable {
+    case files([URL])
+    case rawImages([MacAttachmentRawImage])
+    case promisedFiles(MacPromisedFileBatch)
+
+    func discard() {
+        guard case .promisedFiles(let batch) = self else { return }
+        Task.detached(priority: .utility) {
+            _ = await batch.receive()
+            try? FileManager.default.removeItem(at: batch.tempDirectory)
+        }
+    }
+}
+
+/// Shared pasteboard and drag extraction for macOS attachments (Finder files, Photos/browser file promises,
+/// screenshots, Preview/Safari/Chrome copied images, and Apple Notes/Mail RTFD inline images).
+enum MacComposerPasteboard {
+    private static let legacyFilenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+    private static let flatRTFDType = NSPasteboard.PasteboardType("com.apple.flat-rtfd")
+    private static let urlNameType = NSPasteboard.PasteboardType("public.url-name")
+
+    static let preferredImageTypes: [NSPasteboard.PasteboardType] = [
+        .png,
+        NSPasteboard.PasteboardType(UTType.jpeg.identifier),
+        NSPasteboard.PasteboardType(UTType.heic.identifier),
+        NSPasteboard.PasteboardType(UTType.heif.identifier),
+        NSPasteboard.PasteboardType(UTType.webP.identifier),
+        NSPasteboard.PasteboardType("public.avif"),
+        NSPasteboard.PasteboardType(UTType.gif.identifier),
+        .tiff,
+        NSPasteboard.PasteboardType(UTType.bmp.identifier),
+    ]
+
+    /// Intentionally excludes `.string` / `.rtf` / `.html` so dragging plain text still drops into `NSTextField`.
+    static let draggedTypes: [NSPasteboard.PasteboardType] = {
+        var types: [NSPasteboard.PasteboardType] = [.fileURL, legacyFilenamesType]
+        types.append(contentsOf: preferredImageTypes)
+        types.append(NSPasteboard.PasteboardType(UTType.image.identifier))
+        for raw in NSFilePromiseReceiver.readableDraggedTypes {
+            let type = NSPasteboard.PasteboardType(raw)
+            if !types.contains(type) { types.append(type) }
+        }
+        return types
+    }()
+
+    private static let filePromiseQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.momoagent.mac.composer-file-promises"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
+
+    static func resolveRegularFileURL(_ url: URL) -> URL? {
+        guard url.isFileURL else { return nil }
+        let pathURL = (url as NSURL).filePathURL ?? url
+        let resolved = pathURL.resolvingSymlinksInPath()
+        guard (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            return nil
+        }
+        return pathURL
+    }
+
+    private static func rawFileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        if let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !objects.isEmpty {
+            return objects
+        }
+        var rawURLs: [URL] = []
+        for item in pasteboard.pasteboardItems ?? [] {
+            if let data = item.data(forType: .fileURL), let url = URL(dataRepresentation: data, relativeTo: nil) {
+                rawURLs.append(url)
+            } else if let str = item.string(forType: .fileURL), let url = URL(string: str) {
+                rawURLs.append(url)
+            }
+        }
+        return rawURLs
+    }
+
+    private static func hasRegularFileURL(in pasteboard: NSPasteboard) -> Bool {
+        rawFileURLs(from: pasteboard).contains { resolveRegularFileURL($0) != nil }
+    }
+
+    static func extractFileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        var seen: Set<String> = []
+        var result: [URL] = []
+        for candidate in rawFileURLs(from: pasteboard) {
+            guard let resolved = resolveRegularFileURL(candidate) else { continue }
+            let key = resolved.resolvingSymlinksInPath().path
+            if seen.insert(key).inserted {
+                result.append(resolved)
+            }
+        }
+        return result
+    }
+
+    private static func hasMeaningfulPlainText(in pasteboard: NSPasteboard) -> Bool {
+        guard let text = pasteboard.string(forType: .string) else { return false }
+        return text.unicodeScalars.contains { scalar in
+            scalar != "\u{FFFC}" && !CharacterSet.whitespacesAndNewlines.contains(scalar)
+        }
+    }
+
+    private static func candidateImageTypes(for item: NSPasteboardItem) -> [NSPasteboard.PasteboardType] {
+        var types = preferredImageTypes.filter { item.types.contains($0) }
+        for type in item.types where type != .fileURL && !types.contains(type) {
+            if UTType(type.rawValue)?.conforms(to: .image) == true {
+                types.append(type)
+            }
+        }
+        return types
+    }
+
+    private static func suggestedImageName(for item: NSPasteboardItem) -> String? {
+        if let name = item.string(forType: urlNameType)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        if let rawURL = item.string(forType: .URL), let url = URL(string: rawURL) {
+            let last = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !last.isEmpty, last != "/" { return last }
+        }
+        return nil
+    }
+
+    private static func hasDirectImage(in pasteboard: NSPasteboard) -> Bool {
+        (pasteboard.pasteboardItems ?? []).contains { !candidateImageTypes(for: $0).isEmpty }
+    }
+
+    private static func isDecodableImageData(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return false
+        }
+        return CGImageSourceGetCount(source) > 0
+    }
+
+    static func extractRawImages(from pasteboard: NSPasteboard) -> [MacAttachmentRawImage] {
+        guard let items = pasteboard.pasteboardItems else { return [] }
+        var images: [MacAttachmentRawImage] = []
+        for item in items {
+            for imageType in candidateImageTypes(for: item) {
+                if let data = item.data(forType: imageType), !data.isEmpty {
+                    images.append(MacAttachmentRawImage(data: data, suggestedName: suggestedImageName(for: item)))
+                    break
+                }
+            }
+        }
+        if !images.isEmpty { return images }
+        // Fallback for Apple Notes / Mail / TextEdit copying inline image attachments as RTFD.
+        for item in items {
+            guard let rtfdType = item.availableType(from: [.rtfd, flatRTFDType]),
+                  let rtfdData = item.data(forType: rtfdType),
+                  let attributed = NSAttributedString(rtfd: rtfdData, documentAttributes: nil) else { continue }
+            attributed.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributed.length)) { value, _, _ in
+                guard let attachment = value as? NSTextAttachment,
+                      let wrapper = attachment.fileWrapper,
+                      let contents = wrapper.regularFileContents,
+                      isDecodableImageData(contents) else { return }
+                let filename = wrapper.preferredFilename ?? wrapper.filename
+                images.append(MacAttachmentRawImage(data: contents, suggestedName: filename))
+            }
+        }
+        return images
+    }
+
+    /// Lightweight metadata check (avoids triggering lazy TIFF providers during hover or key repeat).
+    static func hasAttachablePaste(in pasteboard: NSPasteboard) -> Bool {
+        if hasRegularFileURL(in: pasteboard) { return true }
+        guard !hasMeaningfulPlainText(in: pasteboard) else { return false }
+        if hasDirectImage(in: pasteboard) { return true }
+        let hasRTFD = (pasteboard.pasteboardItems ?? []).contains { $0.availableType(from: [.rtfd, flatRTFDType]) != nil }
+        return hasRTFD && !extractRawImages(from: pasteboard).isEmpty
+    }
+
+    static func extractForPaste(from pasteboard: NSPasteboard) -> MacAttachmentDropPayload? {
+        let files = extractFileURLs(from: pasteboard)
+        if !files.isEmpty { return .files(files) }
+        guard !hasMeaningfulPlainText(in: pasteboard) else { return nil }
+        let images = extractRawImages(from: pasteboard)
+        return images.isEmpty ? nil : .rawImages(images)
+    }
+
+    static func hasFilePromises(in pasteboard: NSPasteboard) -> Bool {
+        let promiseTypes = Set(NSFilePromiseReceiver.readableDraggedTypes)
+        return (pasteboard.types ?? []).contains { promiseTypes.contains($0.rawValue) }
+    }
+
+    static func canAcceptDrop(from pasteboard: NSPasteboard) -> Bool {
+        hasRegularFileURL(in: pasteboard) || hasFilePromises(in: pasteboard) || hasDirectImage(in: pasteboard)
+    }
+
+    /// Must be called synchronously inside `NSDraggingDestination.performDragOperation(_:)`.
+    @MainActor
+    static func extractForDrop(from pasteboard: NSPasteboard) -> MacAttachmentDropPayload? {
+        let files = extractFileURLs(from: pasteboard)
+        if !files.isEmpty { return .files(files) }
+        if let receivers = pasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver],
+           !receivers.isEmpty {
+            let fallbackImages = extractRawImages(from: pasteboard)
+            if let batch = startReceivingPromises(receivers, fallbackImages: fallbackImages) {
+                return .promisedFiles(batch)
+            }
+            return fallbackImages.isEmpty ? nil : .rawImages(fallbackImages)
+        }
+        let images = extractRawImages(from: pasteboard)
+        return images.isEmpty ? nil : .rawImages(images)
+    }
+
+    private final class PromiseBatchCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remainingByReceiver: [Int]
+        private var urls: [URL] = []
+        private var hadError = false
+        private var continuation: CheckedContinuation<(urls: [URL], hadError: Bool), Never>?
+        private var completed = false
+        private var timeoutItem: DispatchWorkItem?
+
+        init(expectedCounts: [Int]) {
+            self.remainingByReceiver = expectedCounts
+        }
+
+        func armTimeout(_ item: DispatchWorkItem) {
+            lock.lock()
+            if completed {
+                lock.unlock()
+                item.cancel()
+            } else {
+                timeoutItem = item
+                lock.unlock()
+            }
+        }
+
+        func record(receiverIndex: Int, url: URL?, error: Error?) {
+            var contToResume: CheckedContinuation<(urls: [URL], hadError: Bool), Never>?
+            var result: (urls: [URL], hadError: Bool)?
+            var timeoutToCancel: DispatchWorkItem?
+            lock.lock()
+            if error != nil {
+                hadError = true
+                remainingByReceiver[receiverIndex] = 0
+            } else if let url {
+                urls.append(url)
+                remainingByReceiver[receiverIndex] = max(0, remainingByReceiver[receiverIndex] - 1)
+            }
+            if !completed, remainingByReceiver.allSatisfy({ $0 == 0 }) {
+                completed = true
+                result = (urls, hadError)
+                contToResume = continuation
+                continuation = nil
+                timeoutToCancel = timeoutItem
+                timeoutItem = nil
+            }
+            lock.unlock()
+            timeoutToCancel?.cancel()
+            if let contToResume, let result {
+                contToResume.resume(returning: result)
+            }
+        }
+
+        func finishWithTimeout() {
+            var contToResume: CheckedContinuation<(urls: [URL], hadError: Bool), Never>?
+            var result: (urls: [URL], hadError: Bool)?
+            lock.lock()
+            if !completed {
+                completed = true
+                hadError = true
+                result = (urls, hadError)
+                contToResume = continuation
+                continuation = nil
+                timeoutItem = nil
+            }
+            lock.unlock()
+            if let contToResume, let result {
+                contToResume.resume(returning: result)
+            }
+        }
+
+        func awaitResult() async -> (urls: [URL], hadError: Bool) {
+            await withCheckedContinuation { cont in
+                lock.lock()
+                if completed {
+                    let result = (urls, hadError)
+                    lock.unlock()
+                    cont.resume(returning: result)
+                } else {
+                    continuation = cont
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    static func startReceivingPromises(
+        _ receivers: [NSFilePromiseReceiver],
+        fallbackImages: [MacAttachmentRawImage],
+        timeoutSeconds: TimeInterval = 30
+    ) -> MacPromisedFileBatch? {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("momo-drop-\(UUID().uuidString.lowercased())", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        let expectedCounts = receivers.map { max(1, $0.fileNames.count) }
+        let collector = PromiseBatchCollector(expectedCounts: expectedCounts)
+        let timeout = DispatchWorkItem { collector.finishWithTimeout() }
+        collector.armTimeout(timeout)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
+        for (index, receiver) in receivers.enumerated() {
+            receiver.receivePromisedFiles(atDestination: tempDir, options: [:], operationQueue: filePromiseQueue) { fileURL, error in
+                collector.record(receiverIndex: index, url: error == nil ? fileURL : nil, error: error)
+            }
+        }
+        return MacPromisedFileBatch(
+            tempDirectory: tempDir,
+            expectedCount: expectedCounts.reduce(0, +),
+            receive: { await collector.awaitResult() },
+            fallbackImages: fallbackImages
+        )
+    }
+}
+
+/// Coordinates chat-pane drag drops into `ClientComposer` with owner-scoped registration so remounts never clobber handlers.
+@MainActor @Observable
+final class MacComposerDropBridge {
+    var isExternalDragTargeted = false
+    @ObservationIgnored private var ownerID: UUID?
+    @ObservationIgnored private var onDrop: ((MacAttachmentDropPayload) -> Void)?
+
+    func register(owner: UUID, handler: @escaping (MacAttachmentDropPayload) -> Void) {
+        ownerID = owner
+        onDrop = handler
+    }
+
+    func unregister(owner: UUID) {
+        guard ownerID == owner else { return }
+        ownerID = nil
+        onDrop = nil
+    }
+
+    func deliver(_ payload: MacAttachmentDropPayload) {
+        guard let onDrop else {
+            payload.discard()
+            return
+        }
+        onDrop(payload)
+    }
+}
+
+/// Transparent AppKit `NSDraggingDestination` placed in `.overlay(...)` above `TextField` / `WKWebView`
+/// so image/file drags are intercepted ahead of `_SystemTextFieldFieldEditor` while normal mouse clicks,
+/// text selection, hover states, and plain-text drags pass through untouched.
+final class MacComposerDropNSView: NSView {
+    var isDropEnabled: Bool = true {
+        didSet {
+            if isDropEnabled != oldValue {
+                syncDraggedTypes(deferTargetReset: true)
+            }
+        }
+    }
+    var onTargetedChange: (Bool) -> Void = { _ in }
+    var onDrop: (MacAttachmentDropPayload) -> Void = { _ in }
+    private(set) var isCurrentlyTargeted = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        syncDraggedTypes(deferTargetReset: false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func syncDraggedTypes(deferTargetReset: Bool) {
+        if isDropEnabled {
+            registerForDraggedTypes(MacComposerPasteboard.draggedTypes)
+        } else {
+            unregisterDraggedTypes()
+            setTargeted(false, deferCallback: deferTargetReset)
+        }
+    }
+
+    func setTargeted(_ value: Bool, deferCallback: Bool = false) {
+        guard isCurrentlyTargeted != value else { return }
+        isCurrentlyTargeted = value
+        if deferCallback {
+            let callback = onTargetedChange
+            DispatchQueue.main.async { callback(value) }
+        } else {
+            onTargetedChange(value)
+        }
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard isDropEnabled, MacComposerPasteboard.canAcceptDrop(from: sender.draggingPasteboard) else {
+            setTargeted(false)
+            return []
+        }
+        setTargeted(true)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        setTargeted(false)
+    }
+
+    override func draggingEnded(_ sender: any NSDraggingInfo) {
+        setTargeted(false)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        defer { setTargeted(false) }
+        guard isDropEnabled,
+              let payload = MacComposerPasteboard.extractForDrop(from: sender.draggingPasteboard) else {
+            return false
+        }
+        onDrop(payload)
+        return true
+    }
+}
+
+struct MacComposerDropOverlay: NSViewRepresentable {
+    @Binding var isTargeted: Bool
+    var onDrop: (MacAttachmentDropPayload) -> Void
+
+    func makeNSView(context: Context) -> MacComposerDropNSView {
+        let view = MacComposerDropNSView(frame: .zero)
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ nsView: MacComposerDropNSView, context: Context) {
+        nsView.onTargetedChange = { targeted in
+            if isTargeted != targeted {
+                isTargeted = targeted
+            }
+        }
+        nsView.onDrop = onDrop
+        nsView.isDropEnabled = context.environment.isEnabled
+    }
+
+    static func dismantleNSView(_ nsView: MacComposerDropNSView, coordinator: ()) {
+        nsView.unregisterDraggedTypes()
+        nsView.setTargeted(false, deferCallback: true)
+        nsView.onTargetedChange = { _ in }
+        nsView.onDrop = { _ in }
     }
 }
 

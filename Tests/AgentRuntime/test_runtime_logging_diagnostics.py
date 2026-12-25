@@ -598,6 +598,185 @@ class DiagnosticsBundleTests(unittest.TestCase):
             self.assertEqual(usage["by_source"]["triage"]["calls"], 5)
             self.assertEqual(usage["by_model_protocol"][0]["wire_api"], "anthropic-messages")
 
+    def test_diagnostics_active_jobs_ticket_privacy_and_fetch_summary(self) -> None:
+        import contextlib
+        import importlib.util
+        from unittest.mock import patch
+        import superagent_gateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+            now = time.time()
+
+            # Add historical retrying/superseded/legacy_reviewed/needs_review + active running jobs.
+            from context_store import ContextStore
+
+            cstore = ContextStore(data / "context")
+            with cstore.db:
+                for jid, st in (
+                    ("j-run", "running"),
+                    ("j-wait", "waiting_provider"),
+                    ("j-ret1", "retrying"),
+                    ("j-ret2", "retrying"),
+                    ("j-sup", "superseded"),
+                    ("j-leg", "legacy_reviewed"),
+                    ("j-rev", "needs_review"),
+                ):
+                    cstore.db.execute(
+                        "INSERT INTO jobs(id, source_id, source_revision, state, first_attempt) VALUES(?,?,?,?,?)",
+                        (jid, "s1", "r1", st, now - 30),
+                    )
+            cstore.db.close()
+
+            # Add a failed chat_run with error=NULL (honest failure bubble path) and a failed api_run.
+            bridge = superagent_gateway.BridgeStore(data / "superagent/bridge.sqlite")
+            with bridge.db:
+                bridge.db.execute(
+                    """INSERT INTO chat_runs(
+                           run_id, session_id, work_id, title, status, trigger_id, ticket_id,
+                           intent, execution_generation, error, created_at, updated_at
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        "run-agy-stalled", "momo-main", "work-stalled", "PRIVATE_TITLE",
+                        "failed", None, "agy-chat-old-failed", "new", 1, None, now - 700, now - 10,
+                    ),
+                )
+                bridge.db.execute(
+                    "INSERT INTO api_runs(run_id, session_id, input_text, status, error_text, created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
+                    ("run_sa_fail_1", "momo-summary-1", "PRIVATE_SUMMARY_PROMPT", "failed", "execution_failed", now - 20, now - 5),
+                )
+            bridge.close()
+
+            # Seed 25 newer tickets so the failed chat ticket sits outside the top-20 recent_tickets slice,
+            # plus completed/dropped/stopped/superseded tickets exercising the strict privacy allowlist.
+            tickets = [
+                {
+                    "id": f"tk-new-{i:02d}",
+                    "state": "ended",
+                    "ended": {
+                        "outcome": "completed" if i % 2 == 0 else "dropped",
+                        "reason": f"PRIVATE_TICKET_SUMMARY_{i:02d}_DO_NOT_LEAK",
+                    },
+                    "updatedAt": f"2026-12-24T09:{i:02d}:00Z",
+                }
+                for i in range(1, 22)
+            ]
+            tickets.extend([
+                {
+                    "id": "tk-stopped-freetext",
+                    "state": "ended",
+                    "ended": {"outcome": "stopped", "reason": "PRIVATE_ROUTER_STOP_REASON_DO_NOT_LEAK"},
+                    "updatedAt": "2026-12-24T09:22:00Z",
+                },
+                {
+                    "id": "tk-stopped-fixed",
+                    "state": "ended",
+                    "ended": {"outcome": "canceled", "reason": "已停止"},
+                    "updatedAt": "2026-12-24T09:23:00Z",
+                },
+                {
+                    "id": "tk-superseded-ok",
+                    "state": "ended",
+                    "ended": {"outcome": "superseded", "reason": "superseded by tk-999"},
+                    "updatedAt": "2026-12-24T09:24:00Z",
+                },
+                {
+                    "id": "tk-superseded-leak",
+                    "state": "ended",
+                    "ended": {"outcome": "superseded", "reason": "superseded by PRIVATE_USER_NOTE_DO_NOT_LEAK"},
+                    "updatedAt": "2026-12-24T09:25:00Z",
+                },
+                {
+                    "id": "tk-failed-deposit",
+                    "state": "ended",
+                    "ended": {"outcome": "failed", "reason": "静默沉淀写入失败（people/AliceSecret.md）：disk full"},
+                    "updatedAt": "2026-12-24T09:26:00Z",
+                },
+                {
+                    "id": "agy-chat-old-failed",
+                    "state": "ended",
+                    "ended": {
+                        "outcome": "failed",
+                        "reason": "ACP session/prompt stalled for /Users/secretuser/work Bearer sk-secret-ticket-1234567890",
+                    },
+                    "updatedAt": "2026-12-23T11:43:37Z",
+                },
+            ])
+
+            summary = diagnostics_bundle.build_diagnostics_summary(
+                data,
+                gateway_state={"engine": "agy", "tickets": tickets},
+                repo_root=ROOT,
+            )
+            serialized = json.dumps(summary, ensure_ascii=False)
+            for forbidden in (
+                "PRIVATE_TICKET_SUMMARY",
+                "PRIVATE_ROUTER_STOP_REASON_DO_NOT_LEAK",
+                "PRIVATE_USER_NOTE_DO_NOT_LEAK",
+                "AliceSecret.md",
+                "PRIVATE_SUMMARY_PROMPT",
+                "secretuser",
+                "sk-secret-ticket",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+            # Active jobs = pending(1 from seed) + running(1) + waiting_provider(1) = 3; excludes retrying/superseded/etc.
+            self.assertEqual(summary["context_db"]["active_jobs"], 3)
+            self.assertEqual(summary["context_db"]["job_states"]["retrying"], 2)
+
+            # Failed chat run with error=None receives redacted ticket_error even when ticket is outside top 20.
+            by_run = {r["run_id"]: r for r in summary["bridge"]["recent_chat_runs"]}
+            stalled = by_run["run-agy-stalled"]
+            self.assertIsNone(stalled["error"])
+            self.assertIn("ACP session/prompt stalled", stalled.get("ticket_error") or "")
+            self.assertIn("/Users/<user>/work", stalled.get("ticket_error") or "")
+
+            # Strict ended_reason privacy allowlist verified on recent_tickets.
+            tk_by_id = {tk["id"]: tk for tk in summary["live_orchestrator"]["recent_tickets"]}
+            self.assertIsNone(tk_by_id["tk-new-20"]["ended_reason"])
+            self.assertIsNone(tk_by_id["tk-new-21"]["ended_reason"])
+            self.assertIsNone(tk_by_id["tk-stopped-freetext"]["ended_reason"])
+            self.assertEqual(tk_by_id["tk-stopped-fixed"]["ended_reason"], "已停止")
+            self.assertEqual(tk_by_id["tk-superseded-ok"]["ended_reason"], "superseded")
+            self.assertEqual(tk_by_id["tk-superseded-leak"]["ended_reason"], "superseded")
+            self.assertIn("<notebook-path>", tk_by_id["tk-failed-deposit"]["ended_reason"] or "")
+
+            # Verify Scripts/fetch-diagnostics.py prints Jobs, ticket_error fallback, failed API Runs,
+            # legacy bundle fallback (no active_jobs), and sqlite_error handling.
+            spec = importlib.util.spec_from_file_location("fetch_diagnostics_cli", ROOT / "Scripts/fetch-diagnostics.py")
+            assert spec is not None and spec.loader is not None
+            fetch_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fetch_mod)
+
+            def _run_fetch(summary_doc: dict[str, object], subdir: str) -> str:
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("summary.json", json.dumps(summary_doc, ensure_ascii=False))
+                out_buf = io.StringIO()
+                with (
+                    patch.object(fetch_mod, "api_request", return_value=(200, buf.getvalue(), {})),
+                    contextlib.redirect_stdout(out_buf),
+                ):
+                    rc = fetch_mod.cmd_fetch("https://diag.example", "secret", "MOMO-2345-6789", Path(tmp) / subdir)
+                self.assertEqual(rc, 0)
+                return out_buf.getvalue()
+
+            printed = _run_fetch(summary, "out-full")
+            self.assertIn("Jobs:     active=3 needs_review=1 done=1 retried_history=2 stale=0", printed)
+            self.assertIn("run-agy-stalled", printed)
+            self.assertIn("ACP session/prompt stalled", printed)
+            self.assertIn("API Runs: 1 recent (1 failed)", printed)
+            self.assertIn("run_sa_fail_1 err=execution_failed", printed)
+
+            # Legacy bundle without active_jobs computes active from job_states; sqlite_error prints error cleanly.
+            legacy_summary = json.loads(json.dumps(summary))
+            legacy_summary["context_db"].pop("active_jobs", None)
+            self.assertIn("Jobs:     active=3 ", _run_fetch(legacy_summary, "out-legacy"))
+
+            err_summary = json.loads(json.dumps(summary))
+            err_summary["context_db"] = {"present": True, "sqlite_error": "OperationalError"}
+            self.assertIn("Jobs:     sqlite_error=OperationalError", _run_fetch(err_summary, "out-err"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -643,7 +643,14 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         gateway.push = Mock()
         gateway.push.briefing_alerts_enabled.return_value = False
         gateway._notify_today_changed = Mock()
-        gateway._call_configured_llm_oneshot = Mock(return_value='{"items": []}')
+        observed_stop_inside: list[bool] = []
+
+        def _fake_oneshot(_prompt: str, **kwargs) -> str:
+            stop = kwargs.get("stop")
+            observed_stop_inside.append(bool(stop is not None and not stop.is_set()))
+            return '{"items": []}'
+
+        gateway._call_configured_llm_oneshot = Mock(side_effect=_fake_oneshot)
 
         with patch("superagent_gateway.datetime", wraps=datetime) as mock_dt, patch("morning_briefing.time.time", return_value=self.now_ts):
             mock_dt.now.return_value = self.now_dt
@@ -654,7 +661,41 @@ class HolisticMorningBriefingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(first)
         self.assertIsNone(second)
         self.assertEqual(gateway._call_configured_llm_oneshot.call_count, 1)
+        self.assertEqual(observed_stop_inside, [True])
         self.assertIsNone(gateway._call_configured_llm_oneshot.call_args.kwargs.get("reasoning_effort"))
+        stop_ev = gateway._call_configured_llm_oneshot.call_args.kwargs.get("stop")
+        self.assertIsNotNone(stop_ev)
+        self.assertTrue(stop_ev.is_set())
+
+        # Timeout path: asyncio.wait_for timeout MUST set stop_briefing so worker thread exits cleanly.
+        import asyncio
+        timeout_stops: list[object] = []
+
+        def _blocking_oneshot(_prompt: str, **kwargs) -> str:
+            stop = kwargs.get("stop")
+            timeout_stops.append(stop)
+            if stop is not None:
+                stop.wait(timeout=2.0)
+            return '{"items": []}'
+
+        gateway._call_configured_llm_oneshot = Mock(side_effect=_blocking_oneshot)
+        gateway._record_provider_issue = Mock()
+        orig_wait_for = asyncio.wait_for
+
+        async def _fast_timeout(coro, timeout=None):
+            return await orig_wait_for(coro, timeout=0.05)
+
+        with (
+            patch("superagent_gateway.datetime", wraps=datetime) as mock_dt,
+            patch("morning_briefing.time.time", return_value=self.now_ts + 3600),
+            patch("superagent_gateway.asyncio.wait_for", side_effect=_fast_timeout),
+        ):
+            mock_dt.now.return_value = datetime(2026, 11, 17, 9, 5, 0)
+            timed_out = await gateway._deliver_morning_briefing(force=True, silent=True)
+
+        self.assertIsNone(timed_out)
+        self.assertEqual(len(timeout_stops), 1)
+        self.assertTrue(timeout_stops[0].is_set())
 
     def test_anthropic_claude_honors_explicit_high_reasoning_effort(self) -> None:
         from anthropic_transport import build_anthropic_kwargs_for_llm

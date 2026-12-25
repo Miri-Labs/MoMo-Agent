@@ -3090,13 +3090,15 @@ class SuperAgentGateway:
                 )
                 try:
                     usage_token = _ONESHOT_USAGE_SOURCE.set("today_briefing")
+                    stop_briefing = threading.Event()
                     is_rich = bool(bundle.get("has_rich_context"))
                     oneshot_timeout = 200.0 if is_rich else 105.0
                     oneshot_kwargs = (
-                        {"timeout": oneshot_timeout, "reasoning_effort": "high", "max_tokens": 8192}
+                        {"stop": stop_briefing, "timeout": oneshot_timeout, "reasoning_effort": "high", "max_tokens": 8192}
                         if is_rich
-                        else {"timeout": oneshot_timeout, "max_tokens": 1024}
+                        else {"stop": stop_briefing, "timeout": oneshot_timeout, "max_tokens": 1024}
                     )
+                    outer_timeout = oneshot_timeout * 2.0 + 30.0
                     try:
                         generated = await asyncio.wait_for(
                             asyncio.to_thread(
@@ -3104,9 +3106,10 @@ class SuperAgentGateway:
                                 prompt,
                                 **oneshot_kwargs,
                             ),
-                            timeout=oneshot_timeout + 15.0,
+                            timeout=outer_timeout,
                         )
                     finally:
+                        stop_briefing.set()
                         _ONESHOT_USAGE_SOURCE.reset(usage_token)
                     normalized = morning_briefing.normalize_generated_briefing(day, generated, language=app_lang)
                     if normalized:
@@ -3299,12 +3302,13 @@ class SuperAgentGateway:
 
         try:
             usage_token = _ONESHOT_USAGE_SOURCE.set("weekly_wrapped")
+            stop_wrapped = stop if stop is not None else threading.Event()
             try:
                 raw_output = await asyncio.wait_for(
                     asyncio.to_thread(
                         self._call_configured_llm_oneshot,
                         prompt,
-                        stop,
+                        stop_wrapped,
                         timeout=320.0,
                         reasoning_effort="low",
                         max_tokens=16384,
@@ -3314,9 +3318,10 @@ class SuperAgentGateway:
                             "and anti-repetition ledger."
                         ),
                     ),
-                    timeout=360.0,
+                    timeout=560.0,
                 )
             finally:
+                stop_wrapped.set()
                 _ONESHOT_USAGE_SOURCE.reset(usage_token)
         except Exception as exc:
             self._record_provider_issue(exc)
@@ -3836,10 +3841,17 @@ class SuperAgentGateway:
         self._today_todos_last_attempt[day] = time.time()
 
         async def _runner() -> list | None:
+            stop_todos = threading.Event()
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(interest_reading.generate_today_todos, self.data, day=day, force=force),
-                    timeout=110,
+                    asyncio.to_thread(
+                        interest_reading.generate_today_todos,
+                        self.data,
+                        day=day,
+                        force=force,
+                        stop=stop_todos,
+                    ),
+                    timeout=200.0,
                 )
                 if result is not None:
                     self._notify_today_changed()
@@ -3850,6 +3862,8 @@ class SuperAgentGateway:
                 self._record_provider_issue(exc)
                 log.warning("Today todos extraction failed for %s: %s", day, exc)
                 return None
+            finally:
+                stop_todos.set()
 
         task = asyncio.create_task(_runner(), name=f"today-todos:{day}")
         self._today_todos_task = task
@@ -5250,7 +5264,7 @@ class SuperAgentGateway:
                 usage_token = _ONESHOT_USAGE_SOURCE.set(usage_source)
                 try:
                     text = await asyncio.wait_for(
-                        asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review),
+                        asyncio.to_thread(self._call_configured_llm_oneshot, prompt, stop_review, timeout=120.0),
                         timeout=300.0,
                     )
                 finally:

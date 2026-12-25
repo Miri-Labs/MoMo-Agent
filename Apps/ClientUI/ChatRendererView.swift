@@ -450,6 +450,7 @@ private struct ChatWebSurface: NSViewRepresentable {
             warm.web.configuration.userContentController.removeScriptMessageHandler(forName: "chat")
             warm.web.configuration.userContentController.add(context.coordinator, name: "chat")
             warm.web.chatCoordinator = context.coordinator
+            warm.web.unregisterDraggedTypes()
             configureBackground(warm.web, coordinator: context.coordinator)
             warm.web.navigationDelegate = context.coordinator
             context.coordinator.adoptWarm(warm)
@@ -462,6 +463,7 @@ private struct ChatWebSurface: NSViewRepresentable {
         configuration.userContentController.add(context.coordinator, name: "chat")
         let web = ChatWKWebView(frame: .zero, configuration: configuration)
         web.chatCoordinator = context.coordinator
+        web.unregisterDraggedTypes()
         configureBackground(web, coordinator: context.coordinator)
         web.navigationDelegate = context.coordinator
         context.coordinator.webView = web

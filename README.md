@@ -12,22 +12,41 @@
 
 MoMo is an open-source personal agent that runs on your Mac. Record a conversation with your Apple Watch or Bluetooth earphones. MoMo remembers what you decided and follows up on commitments.
 
-## From lunch conversation to PR draft
+## From coffee chat to sent follow-up
 
-> “Five steps to sign up? Let’s keep just the email address and verification code.”
+> “Could you send over the Q4 proposal so we can review it next week?”
 >
-> “So we drop the template picker too?”
+> “Sure — I’ll email it over and invite you for Tuesday.”
 >
-> “Wait, keep it. Show it when someone creates their first project.”
+> “I’m flying Tuesday — could we do Thursday at 10 AM, and CC Claire?”
+>
+> “Done — Thursday at 10 AM, and I’ll CC Claire.”
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-followup-en.png" />
+  <img src="docs/assets/lunch-followup-en.webp" width="100%" alt="Illustrative scenario. At 12:18 over coffee, you promise Alex you will email the Q4 proposal and invite him for Tuesday, then adjust on the spot to Thursday at 10:00 AM with Claire CC’d while Apple Watch records. Back at your Mac at 2:48 PM, a notification slides in and MoMo proactively pops the prepared email and invite card into an empty Chat with zero prompt. You click Send & invite, MoMo confirms in Chat, and the sent email (PDF attached, Claire on CC) and Thursday 10:00 AM Calendar invite open on your desktop." />
+</picture>
+
+You return to your desk and MoMo proactively pops up the follow-up. It attached the PDF, caught the last-second switch to Thursday at 10:00 AM, and added Claire on CC. All that’s left is to review it and click **Send & invite**.
+
+### Or for developers: from lunch chat to draft PR
+
+> “Five steps to sign up is brutal. Half of new users drop off.”
+>
+> “Got it — I’ll cut it to email and a code when I’m back.”
+>
+> “Dropping the template picker too?”
+>
+> “No, keep it — move it to their first project.”
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-en.png" />
-  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. Apple Watch records the discussion. MoMo on Mac prepares a PR with two signup steps and a template picker for the first project." />
+  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. At 12:18 over lunch, you promise Sam you will cut signup to email and a code when you are back while keeping the template picker for the first project, as Apple Watch records. Back at your Mac at 2:48 PM, a notification slides in and MoMo proactively pops the ready draft PR card into an empty Chat with zero prompt. You click Open draft PR, MoMo confirms studio/web#142, and the draft PR opens on GitHub with both code diffs and passing checks." />
 </picture>
 
-You return to a PR draft from MoMo. It caught that last detail. Signup takes two steps. The template picker appears when you click **New project**. All that’s left is to review the changes and decide whether to open the PR.
+Signup takes two steps, and the template picker moves to **New project**. Review the diff and click **Open draft PR** whenever you are ready.
 
-<sub>Illustrative demo with MoMo’s Watch UI and Mac app. The conversation and PR are fictional. MoMo needs your explicit approval to push changes or open a PR on GitHub.</sub>
+<sub>Illustrative demos with MoMo’s Watch UI and Mac app. Conversations, emails, invites, and PRs are fictional. MoMo always needs your explicit approval before sending email, booking calendar invites, or opening a PR on GitHub.</sub>
 
 ## Try MoMo for the first time
 
@@ -43,7 +62,7 @@ You'll need an Apple silicon Mac with macOS 15 or later and an iPhone with iOS 1
 ## A few days later
 
 - **“What do I still owe the team?”** Check **Today** for your briefing and tasks. With your permission, MoMo can add items to Apple Reminders, Calendar, and Notes.
-- **“When did we decide to show the template picker?”** Browse Markdown notes by project or person in **Memories**. Follow a citation to the original audio or tell MoMo what to correct.
+- **“Why did we move Thursday’s meeting from Tuesday?”** Browse Markdown notes by project or person in **Memories**. Follow a citation to the original audio or tell MoMo what to correct.
 - **“Where did I go last Saturday?”** Browse illustrations and the map on your transcript timeline. The map needs location access.
 
 ![The daily briefing, project notes, and audio references on Mac](docs/assets/mac-agent-en.png)

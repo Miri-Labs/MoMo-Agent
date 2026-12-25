@@ -1791,7 +1791,7 @@ struct PairingQRCode: View {
 }
 
 struct DesktopChat: View {
-    private let headerOverlap: CGFloat = 12
+    private let headerInset: CGFloat = 12
     @Bindable var model: DesktopModel
     var isActive: Bool = true
     var composerFocusToken: UInt64 = 0
@@ -1801,6 +1801,7 @@ struct DesktopChat: View {
     @Binding var detailOpen: Bool
     @Binding var inspectorWidth: CGFloat
     @State private var composerScroll = ComposerScroll()
+    @State private var composerDropBridge = MacComposerDropBridge()
     @State private var previewAttachment: AgentAttachment?
     @State private var previewAttachmentAction: ChatAttachmentAction = .preview
     @State private var dismissedBriefingCardIDs: Set<String> = DreamDismissedCardsStore.load()
@@ -1843,8 +1844,9 @@ struct DesktopChat: View {
                     .frame(maxWidth: .infinity)
                     .frame(maxHeight: isEmpty ? .infinity : nil)
                     .padding(.top, isEmpty ? 0 : 18)
-                    .padding(.bottom, isEmpty ? 0 : 8)
-                    .zIndex(5)
+                    // Keep the header above the WKWebView transcript (never negative-padded underneath it) so the
+                    // transcript's opaque top fade never paints over the bottom of the MoMo wordmark.
+                    .padding(.bottom, isEmpty ? 0 : 4)
 
                     if !isEmpty {
                         // Isolated transcript host: never re-evaluates or rebuilds 400+ message snapshot when typing in draft!
@@ -1852,7 +1854,7 @@ struct DesktopChat: View {
                             store: store,
                             readingPosition: model.readingPosition,
                             composerScroll: composerScroll,
-                            headerOverlap: headerOverlap,
+                            headerInset: headerInset,
                             isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
@@ -1866,7 +1868,6 @@ struct DesktopChat: View {
                             },
                             onError: { model.failure = $0 }
                         )
-                        .padding(.top, -headerOverlap)
                     }
 
                     DesktopHomeSuggestionsHost(
@@ -1900,6 +1901,7 @@ struct DesktopChat: View {
                     DesktopComposerHost(
                         store: store,
                         focusRequestToken: composerFocusToken,
+                        dropBridge: composerDropBridge,
                         onSent: { composerScroll.requestLatest() },
                         onPreviewAttachment: {
                             previewAttachmentAction = .preview
@@ -1945,6 +1947,18 @@ struct DesktopChat: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(MoMoPalette.pane)
+            .overlay {
+                if model.taskStore != nil {
+                    MacComposerDropOverlay(
+                        isTargeted: Binding(
+                            get: { composerDropBridge.isExternalDragTargeted },
+                            set: { composerDropBridge.isExternalDragTargeted = $0 }
+                        )
+                    ) { payload in
+                        composerDropBridge.deliver(payload)
+                    }
+                }
+            }
 
             DesktopRightInspectorContainer(isOpen: $detailOpen, width: $inspectorWidth) {
                 if let noteID, let note = model.vaultSnapshot.byID[noteID] {
@@ -2169,7 +2183,7 @@ private struct DesktopChatTranscriptStage: View {
     let store: RemoteTaskStore
     let readingPosition: ChatReadingPosition?
     let composerScroll: ComposerScroll
-    let headerOverlap: CGFloat
+    let headerInset: CGFloat
     let isChatVisible: Bool
     let isChatSelected: Bool
     let onReadingPosition: (ChatReadingPosition) -> Void
@@ -2187,7 +2201,7 @@ private struct DesktopChatTranscriptStage: View {
             composerScroll: composerScroll,
             isChatVisible: isChatVisible,
             isChatSelected: isChatSelected,
-            headerInset: headerOverlap,
+            headerInset: headerInset,
             onReadingPosition: onReadingPosition,
             onAttachment: { id in
                 if let att = store.attachment(id: id) {
@@ -2359,6 +2373,7 @@ private struct DesktopChatModeCapsule: View {
 private struct DesktopComposerHost: View {
     let store: RemoteTaskStore
     var focusRequestToken: UInt64 = 0
+    var dropBridge: MacComposerDropBridge? = nil
     let onSent: () -> Void
     let onPreviewAttachment: (AgentAttachment) -> Void
     let onError: (String) -> Void
@@ -2373,7 +2388,8 @@ private struct DesktopComposerHost: View {
             prompt: String(localized: "发消息给 MoMo"),
             focusRequestToken: focusRequestToken &+ store.composerFocusRevision,
             onPreviewAttachment: onPreviewAttachment,
-            onError: onError
+            onError: onError,
+            dropBridge: dropBridge
         ) {
             do {
                 try store.enqueue()
