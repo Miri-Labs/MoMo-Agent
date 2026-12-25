@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoMo 桌面测试台</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --soft: #8882; --good: #2a9d5c; --bad: #d1495b; --warn: #c98a1b; --accent: #3a6ff2; }
+  body { font: 16px/1.6 -apple-system, "PingFang SC", sans-serif; margin: 0 auto; max-width: 900px; padding: 16px 20px 80px; }
+  h1 { font-size: 22px; margin: 8px 0; }
+  h2 { font-size: 18px; margin: 0 0 8px; }
+  section { border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin: 16px 0; }
+  button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.on { background: var(--accent); color: #fff; }
+  .muted { opacity: .65; font-size: 14px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .big { font-size: 34px; font-weight: 600; margin: 10px 0; min-height: 54px; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--line); font-size: 14px; }
+  .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  td, th { border-bottom: 1px solid var(--line); padding: 5px 6px; text-align: left; vertical-align: top; }
+  #meter { height: 12px; border-radius: 6px; background: var(--soft); overflow: hidden; flex: 1; min-width: 160px; }
+  #meter > div { height: 100%; width: 0; background: var(--good); transition: width .15s; }
+  #top { position: sticky; top: 0; background: Canvas; padding: 8px 0; border-bottom: 1px solid var(--line); z-index: 2; }
+  ol.todo li { margin: 6px 0; }
+  ol.todo .watch { display: block; }
+  .dots span { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin: 0 3px 3px 0; background: var(--soft); border: 1px solid var(--line); }
+  .dots span.hit { background: var(--good); } .dots span.miss { background: var(--bad); }
+  .turn { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 10px 0; }
+  .turn .tags button { padding: 2px 10px; font-size: 14px; }
+  input[type=number] { width: 70px; font: inherit; }
+  input[type=text] { font: inherit; flex: 1; min-width: 180px; }
+  pre { white-space: pre-wrap; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="top">
+  <h1>MoMo 桌面测试台</h1>
+  <div class="row">
+    <span class="badge" id="link">没连上</span>
+    <span class="badge" id="state">空闲</span>
+    <span class="muted" id="mic"></span>
+    <div id="meter"><div></div></div>
+    <span class="muted" id="db"></span>
+    <button onclick="send({cmd:'stop'})">停下当前这一项</button>
+  </div>
+</div>
+
+<section>
+  <h2>0 检查</h2>
+  <div>戴好耳机，随便说一句话。上面的音量条会动，“在说话”会亮。没人说话时音量条应该很低。</div>
+  <div class="row"><span class="badge" id="speech">没人说话</span><span class="muted" id="check"></span></div>
+  <div class="muted" id="where"></div>
+</section>
+
+<section>
+  <h2>1 唤醒词</h2>
+  <div class="muted">每组点“开始”。屏幕出现“请说”再开口，说一遍等它出结果，自动到下一遍。响了耳机里会有两声上行的提示音。</div>
+  <div class="big" id="trialPrompt"></div>
+  <div id="groups"></div>
+  <div class="row" style="margin-top:14px">
+    <b>7 随便说 5 分钟</b><span class="muted">读一段东西或者正常聊天，不要喊它。看它会不会自己响。</span>
+    <button id="freeBtn" onclick="startFree()">开始</button><span id="freeInfo"></span>
+  </div>
+</section>
+
+<section>
+  <h2>2 听音色</h2>
+  <div class="muted">每个音色念同样的两句。第一次听某个音色要等几秒加载。听完选一个，后面的对话就用它。</div>
+  <div id="voices"></div>
+  <div class="row"><span id="voiceInfo"></span></div>
+</section>
+
+<section>
+  <h2>3 整条对话</h2>
+  <div class="row">
+    <button class="primary" id="convBtn" onclick="toggleConv()">开始听“嘿 MoMo”</button>
+    <button id="wakeBtn" onclick="send({cmd:'wake'})" disabled>不喊，直接当作已唤醒</button>
+    <span class="badge" id="convState">没开始</span>
+  </div>
+  <div class="big" id="live"></div>
+  <div class="muted" id="liveInfo"></div>
+  <ol class="todo" id="convTodo"></ol>
+  <div id="turns"></div>
+</section>
+
+<section>
+  <h2>4 打断</h2>
+  <div class="muted">还是用上面“整条对话”的开关，结果也记在上面。照下面几条做。</div>
+  <ol class="todo" id="bargeTodo"></ol>
+  <div class="row">
+    <button id="bargeBtn" onclick="toggleBarge()">打断：开</button>
+    <span class="muted">它总被自己的声音打断时，先关掉继续测别的。</span>
+  </div>
+</section>
+
+<section>
+  <h2>可以调的数</h2>
+  <div class="row">
+    最短等 <input type="number" step="0.1" id="min_wait_s"> 秒
+    最长等 <input type="number" step="0.1" id="max_wait_s"> 秒
+    开口多久算打断 <input type="number" step="0.1" id="pause_after_s"> 秒
+    <button onclick="saveSettings()">改</button>
+  </div>
+  <div class="muted">改了之后从下一句开始生效，每次改动都会记下来。</div>
+</section>
+
+<section>
+  <h2>结果</h2>
+  <div class="row"><button class="primary" onclick="loadSummary()">出结果表</button></div>
+  <div id="summary"></div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const send = body => fetch('/command', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); kids.forEach(k => n.append(k)); return n; };
+let plan = null, mode = 'idle', convOn = false, bargeOn = true;
+let running = null;            // {group, queue: [trial indexes]}
+const done = {};               // trial index -> result
+const reasons = {finished: '像说完了', 'unfinished:short': '话很短，多等一会', silence: '一直没人说话', said_goodbye: '你说了结束',
+  hold_timeout: '等了 60 秒你没再说', stopped: '手动停了', error: '出错了'};
+const reasonText = r => reasons[r] || (r.startsWith('hold') ? '你说了“' + r.slice(5) + '”，一直等' : r.startsWith('unfinished') ? '结尾是“' + r.slice(11) + '”，多等一会' : r);
+
+fetch('/plan').then(r => r.json()).then(p => { plan = p; drawGroups(); drawVoices(); drawTodos(); });
+
+function drawGroups() {
+  $('groups').replaceChildren(...plan.wake_groups.map(g => {
+    const indexes = plan.trials.map((t, i) => t.group === g.id ? i : -1).filter(i => i >= 0);
+    const dots = el('div', {className: 'dots', id: 'dots-' + g.id}, ...indexes.map(i => el('span', {id: 'dot-' + i, title: plan.trials[i].phrase})));
+    return el('div', {style: 'margin:12px 0'},
+      el('div', {className: 'row'}, el('b', {textContent: g.title}), el('span', {className: 'muted', textContent: g.hint}),
+        el('button', {textContent: '开始', onclick: () => startGroup(g.id, indexes)}), el('span', {id: 'count-' + g.id})), dots);
+  }));
+}
+function startGroup(group, indexes) {
+  const queue = indexes.filter(i => !done[i]);
+  running = {group, queue: queue.length ? queue : indexes.slice()};
+  nextTrial();
+}
+function nextTrial() {
+  if (!running || !running.queue.length) { running = null; $('trialPrompt').textContent = ''; return; }
+  $('trialPrompt').textContent = '准备…';
+  send({cmd: 'trial_start', index: running.queue[0]});
+}
+function onTrial(e) {
+  if (e.no_speech) { $('trialPrompt').textContent = '没听到声音，再来一次'; setTimeout(nextTrial, 1200); return; }
+  done[e.index] = e;
+  const expect = e.expect_wake, ok = e.woke === expect;
+  $('dot-' + e.index).className = ok ? 'hit' : 'miss';
+  $('trialPrompt').innerHTML = (e.woke ? '响了' : '没响') + (ok ? ' <span class="good">✓</span>' : ' <span class="bad">✗</span>');
+  countGroup(e.group);
+  if (running && running.queue[0] === e.index) { running.queue.shift(); setTimeout(nextTrial, 1300); }
+}
+function countGroup(group) {
+  const all = Object.values(done).filter(t => t.group === group);
+  const woke = all.filter(t => t.woke).length;
+  $('count-' + group).textContent = all.length ? `说了 ${all.length}，响了 ${woke}` : '';
+}
+function startFree() { send({cmd: 'free_start', seconds: plan.free_talk_seconds}); }
+
+function drawVoices() {
+  $('voices').replaceChildren(...plan.voices.map(v => el('div', {className: 'row'},
+    el('b', {textContent: v.id, style: 'min-width:90px'}), el('span', {className: 'muted', textContent: v.note, style: 'min-width:130px'}),
+    el('button', {textContent: '听', onclick: () => send({cmd: 'voice_sample', voice: v.id})}),
+    el('button', {textContent: '就用这个', id: 'pick-' + v.id, onclick: () => send({cmd: 'voice_pick', voice: v.id}).then(() => markVoice(v.id))}))));
+}
+function markVoice(id) { plan.voices.forEach(v => $('pick-' + v.id).classList.toggle('on', v.id === id)); }
+function drawTodos() {
+  const item = t => el('li', {}, el('b', {textContent: t.say}), el('span', {className: 'watch muted', textContent: t.watch}));
+  $('convTodo').replaceChildren(...plan.conversation.map(item));
+  $('bargeTodo').replaceChildren(...plan.barge.map(item));
+}
+
+function toggleConv() { send({cmd: convOn ? 'stop' : 'conv_start'}); }
+function toggleBarge() { send({cmd: 'set', barge_enabled: !bargeOn}); }
+function saveSettings() {
+  send({cmd: 'set', endpoint: {min_wait_s: $('min_wait_s').value, max_wait_s: $('max_wait_s').value}, barge: {pause_after_s: $('pause_after_s').value}});
+}
+function applySettings(e) {
+  $('min_wait_s').value = e.endpoint.min_wait_s; $('max_wait_s').value = e.endpoint.max_wait_s; $('pause_after_s').value = e.barge.pause_after_s;
+  bargeOn = e.barge_enabled; $('bargeBtn').textContent = '打断：' + (bargeOn ? '开' : '关');
+}
+
+let card = null;
+function turnCard(ref) {
+  const tags = el('div', {className: 'row tags'}, ...plan.turn_tags.map(tag => el('button', {textContent: tag, onclick: ev => {
+    ev.target.classList.toggle('on'); saveMark(box); }})));
+  const note = el('input', {type: 'text', placeholder: '想补充的（比如哪个词识别错了）', onchange: () => saveMark(box)});
+  const box = el('div', {className: 'turn'}, el('div', {className: 'heard'}), el('div', {className: 'muted wait'}),
+    el('div', {className: 'reply'}), el('div', {className: 'muted time'}), tags, el('div', {className: 'row'}, note));
+  box.dataset.ref = ref;
+  $('turns').prepend(box);
+  return box;
+}
+function saveMark(box) {
+  send({cmd: 'mark', ref: box.dataset.ref, tags: [...box.querySelectorAll('.tags button.on')].map(b => b.textContent), note: box.querySelector('input').value});
+}
+const convNames = {off: '没开始', waiting: '等你喊“嘿 MoMo”', listening: '在听', replying: '在回答'};
+
+function onEvent(e) {
+  switch (e.kind) {
+    case 'hello':
+      mode = e.mode;
+      $('mic').textContent = `麦克风：${e.microphone.name}（设备 ${Math.round(e.microphone.device_rate)} Hz）`;
+      $('where').textContent = `结果和录音存在：${e.dir}。${e.wake_model ? '唤醒词模型已加载，阈值 ' + e.wake_thresholds.join(' / ') : '没有唤醒词模型：第 1 段不能测，对话用“直接当作已唤醒”的按钮'}。对话模型 ${e.dialogue_model}。`;
+      applySettings(e); setConv(e.conv_state);
+      $('voiceInfo').textContent = e.voice_ready ? `现在的音色：${e.voice_ready}` : '音色还在加载';
+      break;
+    case 'level':
+      $('meter').firstElementChild.style.width = Math.max(0, Math.min(100, (e.db + 70) * 1.6)) + '%';
+      $('db').textContent = `${e.db} dB` + (e.zeros ? '（全零）' : '') + (e.dropped ? `，丢了 ${e.dropped} 块` : '');
+      $('speech').textContent = e.speech ? '在说话' : '没人说话'; $('speech').className = 'badge ' + (e.speech ? 'good' : '');
+      $('check').textContent = e.s1 === null ? '' : `唤醒词第一段分数 ${e.s1}`;
+      break;
+    case 'trial_open': $('trialPrompt').textContent = '请说：' + plan.trials[e.index].phrase; break;
+    case 'trial_result': onTrial(e); break;
+    case 'free_started': $('freeInfo').textContent = '在听…'; $('state').textContent = '随便说'; break;
+    case 'free_wake': $('freeInfo').textContent += ` 第 ${e.t} 秒响了一次`; break;
+    case 'free_done': $('freeInfo').textContent = `听了 ${e.seconds} 秒，响了 ${e.wakes.length} 次`; break;
+    case 'voice_ready': $('voiceInfo').textContent = `现在的音色：${e.voice}（加载用了 ${e.seconds} 秒）`; break;
+    case 'voice_playing': $('voiceInfo').textContent = `在念：${e.voice}`; break;
+    case 'voice_done': $('voiceInfo').textContent = `念完了：${e.voice}`; break;
+    case 'settings': applySettings(e); break;
+    case 'conv_state': setConv(e.state); break;
+    case 'wake': $('live').textContent = '唤醒了，请说'; $('liveInfo').textContent = e.how === 'word' ? `分数 ${e.s1} / ${e.s2}` : '按钮唤醒'; card = null; break;
+    case 'session_ready': $('liveInfo').textContent += `　对话层准备好用了 ${e.seconds} 秒`; break;
+    case 'turn':
+      if (e.event === 'speech_started') $('live').textContent = '…';
+      if (e.event === 'paused' || e.event === 'done') {
+        $('live').textContent = e.text;
+        $('liveInfo').textContent = e.event === 'paused' ? `停顿了。${reasonText(e.reason)}，要等满 ${e.required_s} 秒。识别用了 ${e.asr_ms} 毫秒` : `判断你说完了（等了 ${e.silence_s} 秒）`;
+      }
+      if (e.event === 'resumed') $('liveInfo').textContent = '你接着说了';
+      if (e.event === 'discarded') $('liveInfo').textContent = '听到一点声音，没识别出字，当作杂音';
+      if (e.event === 'done') {
+        card = turnCard(`turn:${Date.now()}`);
+        card.querySelector('.heard').textContent = '你：' + e.text;
+        card.querySelector('.wait').textContent = `等了 ${e.silence_s} 秒判断说完（${reasonText(e.reason)}）`;
+      }
+      break;
+    case 'clause': if (card) card.querySelector('.reply').textContent += (card.querySelector('.reply').textContent ? '' : 'MoMo：') + e.text; break;
+    case 'tool': if (card) card.querySelector('.time').textContent += `用了工具 ${e.name}　`; break;
+    case 'first_audio': if (card) card.querySelector('.time').textContent += `判断说完后 ${e.at_s} 秒出声　`; break;
+    case 'reply_done':
+      if (card) { card.dataset.ref = `turn:${e.conversation}:${e.index}`;
+        card.querySelector('.time').textContent = `你说完 → 出声：${e.voice_end_to_audio_s ?? '—'} 秒（其中等你说完 ${e.waited_s}，出第一句字 ${e.first_clause_s ?? '—'}，出声 ${e.first_audio_s ?? '—'}）。回答念了 ${e.audio_s ?? '—'} 秒`
+          + (e.speech_error ? '。合成出错：' + e.speech_error : ''); }
+      break;
+    case 'barge': {
+      const text = {duck: '听到声音，先压低音量', unduck: '声音很短，恢复', pause: '你在说话，先暂停', resume: e.reason === 'echo' ? '听着像它自己的声音，接着念' : '没听出有效的话，接着念'}[e.event];
+      if (text) $('liveInfo').textContent = text + (e.text ? `（听到：${e.text}）` : '');
+      break; }
+    case 'interrupted':
+      if (card) { card.dataset.ref = `turn:${e.conversation}:${e.index}`;
+        card.querySelector('.time').textContent = e.before_audio ? '它还没出声你又开口了，这一轮作废' : `被你打断。念了 ${e.played_s} 秒，你大概听到：“${e.heard_by_user}”`; }
+      $('live').textContent = '…'; break;
+    case 'conversation_end': $('live').textContent = '这次对话结束了'; $('liveInfo').textContent = reasonText(e.reason); break;
+    case 'error': $('liveInfo').textContent = `出错（${e.where}）：${e.message}`; $('liveInfo').className = 'bad'; break;
+  }
+}
+function setConv(state) {
+  convOn = state !== 'off';
+  $('convState').textContent = convNames[state] || state;
+  $('convBtn').textContent = convOn ? '停止' : '开始听“嘿 MoMo”';
+  $('wakeBtn').disabled = state !== 'waiting';
+  $('state').textContent = convOn ? '整条对话' : '空闲';
+}
+function loadSummary() {
+  fetch('/summary').then(r => r.json()).then(s => {
+    const rows = Object.entries(s.wake_groups).map(([id, g]) => {
+      const title = (plan.wake_groups.find(x => x.id === id) || {title: id}).title;
+      return `<tr><td>${title}</td><td>${g.said}</td><td>${g.woke}</td><td>${g.expect_wake ? '漏了 ' + (g.said - g.woke) : '错响 ' + g.woke}</td></tr>`;
+    }).join('');
+    const free = s.free_talk.map(f => `随便说 ${f.seconds} 秒，响了 ${f.wakes} 次`).join('；') || '没做';
+    const marks = Object.entries(s.marks).map(([k, v]) => `${k} ${v}`).join('，') || '没有标';
+    const v = x => x === null || x === undefined ? '—' : x;
+    $('summary').innerHTML = `<table><tr><th>唤醒词</th><th>说了</th><th>响了</th><th></th></tr>${rows}</table>
+      <p>单说唤醒词时，说完到响：中位数 ${v(s.wake_delay_s)} 秒。${free}。</p>
+      <table><tr><th>对话</th><th></th></tr>
+      <tr><td>轮数</td><td>${s.turns}（被打断 ${s.interrupted_turns}，其中它还没出声你就又开口 ${s.interrupted_before_audio}）</td></tr>
+      <tr><td>等你说完（中位数）</td><td>${v(s.median_waited_s)} 秒</td></tr>
+      <tr><td>识别</td><td>${v(s.median_asr_ms)} 毫秒</td></tr>
+      <tr><td>判断说完 → 第一句字</td><td>${v(s.median_first_clause_s)} 秒</td></tr>
+      <tr><td>判断说完 → 出声</td><td>${v(s.median_first_audio_s)} 秒</td></tr>
+      <tr><td>你说完 → 出声</td><td>${v(s.median_voice_end_to_audio_s)} 秒</td></tr>
+      <tr><td>暂停后又接着念</td><td>${s.barge_resumed} 次</td></tr>
+      <tr><td>你标的</td><td>${marks}</td></tr>
+      <tr><td>音色</td><td>${s.voice}</td></tr>
+      <tr><td>收音丢了几块</td><td>${s.dropped_input_blocks}</td></tr></table>
+      <p class="muted">都存在 ${s.dir}</p>`;
+  });
+}
+function connect() {
+  const source = new EventSource('/events');
+  source.onopen = () => { $('link').textContent = '连上了'; $('link').className = 'badge good'; };
+  source.onerror = () => { $('link').textContent = '没连上'; $('link').className = 'badge bad'; };
+  source.onmessage = m => onEvent(JSON.parse(m.data));
+}
+connect();
+</script>
+</body>
+</html>

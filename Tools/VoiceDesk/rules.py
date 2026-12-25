@@ -1,0 +1,306 @@
+"""Turn-taking rules of the earphone voice assistant, with no audio or model code.
+
+Two small state machines, both fed one 20 ms frame at a time together with a "speech" flag
+from a voice activity detector:
+
+- `TurnListener` decides when the user has finished speaking.
+- `BargeInMonitor` decides whether sound heard while the assistant talks is the user
+  taking the floor.
+
+Time is counted in frames, never read from a clock, so a recording replays identically.
+Frames are opaque here; `transcribe` turns a list of them into text.
+"""
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+import re
+from typing import Any
+
+FRAME_S = 0.02
+
+HOLD_PHRASES = (
+    "我想一想", "我想想", "让我想想", "让我想一下", "我想一下", "等一下", "等等", "等会儿", "稍等",
+    "hold on", "wait", "let me think", "one second", "one sec", "give me a second",
+)
+UNFINISHED_TAILS = (
+    "那个", "然后", "就是", "因为", "但是", "嗯", "所以", "还有", "比如", "或者", "而且",
+    "and", "but", "so", "because", "or", "um", "uh", "like",
+)
+FILLERS = frozenset({"嗯", "啊", "呃", "哦", "唔", "哎", "um", "uh", "hmm", "mm", "ah", "oh"})
+
+_LATIN_WORD = re.compile(r"[A-Za-z0-9']+")
+_CJK = re.compile(r"[\u3400-\u9fff]")
+_NOT_TEXT = re.compile(r"[^A-Za-z0-9'\u3400-\u9fff]+")
+
+
+def tokens(text: str) -> list[str]:
+    """Lower-cased Latin words and single CJK characters, in order."""
+    return [m.group(0).lower() for m in re.finditer(r"[A-Za-z0-9']+|[\u3400-\u9fff]", text)]
+
+
+def _normalized(text: str) -> str:
+    return _NOT_TEXT.sub(" ", text).strip().lower()
+
+
+def _ends_with(text: str, phrase: str) -> bool:
+    """True when `text` ends with `phrase` on a word boundary (Latin) or at all (CJK)."""
+    if not text.endswith(phrase):
+        return False
+    if _CJK.search(phrase):
+        return True
+    before = text[: len(text) - len(phrase)]
+    return not before or not (before[-1].isascii() and before[-1].isalnum())
+
+
+@dataclass(frozen=True)
+class EndpointConfig:
+    """Numbers Xiaomeng set on 2026-12-21 as starting values; tune them from use."""
+
+    min_wait_s: float = 1.0
+    max_wait_s: float = 3.0
+    hold_wait_s: float = 60.0
+    short_tokens: int = 2          # fewer tokens than this counts as "not finished"
+    probe_after_s: float = 0.3     # silence before the pause is transcribed
+    vad_lag_s: float = 0.1         # the speech flag falls this long after the voice stops
+    no_speech_s: float = 10.0      # nobody spoke: the conversation is over
+    pre_roll_s: float = 0.3        # audio kept from before the speech flag rose
+    restart_after_s: float = 1.5   # a longer pause starts a new piece of audio
+
+
+def required_silence(text: str, config: EndpointConfig = EndpointConfig()) -> tuple[float, str]:
+    """How long the user must stay silent before `text` counts as a finished turn, and why."""
+    spoken = _normalized(text)
+    for phrase in HOLD_PHRASES:
+        if _ends_with(spoken, phrase):
+            return config.hold_wait_s, f"hold:{phrase}"
+    for tail in UNFINISHED_TAILS:
+        if _ends_with(spoken, tail):
+            return config.max_wait_s, f"unfinished:{tail}"
+    if len(tokens(text)) < config.short_tokens:
+        return config.max_wait_s, "unfinished:short"
+    return config.min_wait_s, "finished"
+
+
+@dataclass(frozen=True)
+class TurnEvent:
+    """`kind` is one of speech_started, paused, resumed, discarded, done, no_speech."""
+
+    kind: str
+    text: str = ""
+    reason: str = ""
+    required_s: float = 0.0
+    silence_s: float = 0.0
+    speech_s: float = 0.0
+    frames: tuple[Any, ...] = ()
+
+
+class TurnListener:
+    """Collects one user turn and reports when it is finished.
+
+    At each pause the audio so far is transcribed once (`probe_after_s` into the pause) and
+    `required_silence` says how long to keep waiting. Speech that transcribes to nothing is
+    dropped as noise. After "done" the listener is spent; make a new one for the next turn.
+    """
+
+    def __init__(
+        self,
+        transcribe: Callable[[Sequence[Any]], str],
+        config: EndpointConfig = EndpointConfig(),
+    ) -> None:
+        self._transcribe = transcribe
+        self._config = config
+        self._pre_roll: deque[Any] = deque(maxlen=max(1, round(config.pre_roll_s / FRAME_S)))
+        self._piece: list[Any] = []       # audio not yet folded into `_done_text`
+        self._all: list[Any] = []         # every frame of the turn, for the record
+        self._done_text = ""
+        self._piece_text = ""
+        self._in_speech = False
+        self._heard = False
+        self._probed = False
+        self._pause_frames = 0
+        self._idle_frames = 0
+        self._speech_frames = 0
+        self._required = (config.min_wait_s, "finished")
+        self._finished = False
+
+    def seed(self, frames: Sequence[Any], *, in_speech: bool) -> None:
+        """Start from audio already captured (speech that interrupted the assistant)."""
+        self._piece = list(frames)
+        self._all = list(frames)
+        self._heard = bool(frames)
+        self._in_speech = in_speech
+        self._speech_frames = len(frames)
+
+    @property
+    def text(self) -> str:
+        return (self._done_text + self._piece_text).strip()
+
+    def feed(self, frame: Any, is_speech: bool) -> list[TurnEvent]:
+        events: list[TurnEvent] = []
+        if self._finished:
+            return events
+        if is_speech:
+            if not self._in_speech:
+                self._in_speech = True
+                if self._heard:
+                    paused_s = self._pause_frames * FRAME_S
+                    if paused_s > self._config.restart_after_s and self._probed:
+                        self._done_text += self._piece_text
+                        self._piece, self._piece_text = [], ""
+                    events.append(TurnEvent("resumed", silence_s=paused_s))
+                else:
+                    self._piece = list(self._pre_roll)
+                    self._all.extend(self._pre_roll)
+                    events.append(TurnEvent("speech_started"))
+                self._heard, self._probed = True, False
+            self._pause_frames = 0
+            self._speech_frames += 1
+            self._piece.append(frame)
+            self._all.append(frame)
+            return events
+        self._in_speech = False
+        if not self._heard:
+            self._pre_roll.append(frame)
+            self._idle_frames += 1
+            if self._idle_frames * FRAME_S >= self._config.no_speech_s:
+                self._idle_frames = 0
+                events.append(TurnEvent("no_speech", silence_s=self._config.no_speech_s))
+            return events
+        self._piece.append(frame)
+        self._all.append(frame)
+        self._pause_frames += 1
+        silence_s = self._pause_frames * FRAME_S + self._config.vad_lag_s
+        if not self._probed and silence_s >= self._config.probe_after_s:
+            self._probed = True
+            self._piece_text = self._transcribe(self._piece).strip() if self._piece else ""
+            if not self.text:
+                self._reset_after_noise()
+                return [TurnEvent("discarded", silence_s=silence_s)]
+            self._required = required_silence(self.text, self._config)
+            events.append(TurnEvent("paused", self.text, self._required[1], self._required[0], silence_s))
+        if self._probed and silence_s >= self._required[0]:
+            self._finished = True
+            events.append(TurnEvent(
+                "done", self.text, self._required[1], self._required[0], silence_s,
+                self._speech_frames * FRAME_S, tuple(self._all),
+            ))
+        return events
+
+    def _reset_after_noise(self) -> None:
+        self._piece, self._all, self._piece_text = [], [], ""
+        self._heard = self._probed = False
+        self._pause_frames = self._speech_frames = 0
+        self._pre_roll.clear()
+
+
+def is_echo(heard: str, spoken: str, *, share: float = 0.6) -> bool:
+    """True when most of what the microphone heard is text the assistant is saying."""
+    heard_tokens, spoken_tokens = tokens(heard), tokens(spoken)
+    if not heard_tokens or not spoken_tokens:
+        return False
+    matcher = SequenceMatcher(a=heard_tokens, b=spoken_tokens, autojunk=False)
+    matched = sum(block.size for block in matcher.get_matching_blocks())
+    return matched / len(heard_tokens) >= share
+
+
+def has_words(text: str, *, minimum: int = 2) -> bool:
+    """True when `text` holds real words, not only fillers such as "嗯"."""
+    return len([token for token in tokens(text) if token not in FILLERS]) >= minimum
+
+
+@dataclass(frozen=True)
+class BargeInConfig:
+    """The six steps noted on 2026-12-22; echo cancellation is outside this code."""
+
+    pause_after_s: float = 0.5     # continuous voice before the assistant stops
+    gap_s: float = 0.2             # a gap this short does not break "continuous"
+    decide_after_s: float = 1.5    # voice still going: decide on what was said so far
+    settle_s: float = 0.3          # silence that ends the sound being judged
+    pre_roll_s: float = 0.3        # audio kept from before the speech flag rose
+    echo_share: float = 0.6
+    min_words: int = 2
+
+
+@dataclass(frozen=True)
+class BargeInEvent:
+    """`kind` is one of duck, unduck, pause, resume, interrupt."""
+
+    kind: str
+    text: str = ""
+    reason: str = ""
+    voice_s: float = 0.0
+    frames: tuple[Any, ...] = ()
+    in_speech: bool = False
+
+
+@dataclass
+class BargeInMonitor:
+    """Watches the microphone while the assistant talks.
+
+    Any voice lowers the volume. Half a second of it pauses the assistant. Once the voice
+    stops (or after `decide_after_s`) it is transcribed: real words that are not the
+    assistant's own sentence interrupt it; anything else lets it carry on.
+    """
+
+    transcribe: Callable[[Sequence[Any]], str]
+    spoken_text: Callable[[], str]
+    config: BargeInConfig = field(default_factory=BargeInConfig)
+    _frames: list[Any] = field(default_factory=list)
+    _recent: list[Any] = field(default_factory=list)
+    _voice_frames: int = 0
+    _gap_frames: int = 0
+    _state: str = "idle"           # idle, ducked, paused, ignoring
+
+    def feed(self, frame: Any, is_speech: bool) -> list[BargeInEvent]:
+        if self._state == "ignoring":      # after an echo: wait for quiet before listening again
+            if not is_speech:
+                self._gap_frames += 1
+                if self._gap_frames * FRAME_S >= self.config.settle_s:
+                    self._clear()
+            else:
+                self._gap_frames = 0
+            return []
+        if self._state == "idle":
+            if not is_speech:
+                self._recent = [*self._recent, frame][-max(1, round(self.config.pre_roll_s / FRAME_S)):]
+                return []
+            self._state, self._frames, self._voice_frames, self._gap_frames = "ducked", [*self._recent, frame], 1, 0
+            self._recent = []
+            return [BargeInEvent("duck")]
+        self._frames.append(frame)
+        if is_speech:
+            self._voice_frames += 1
+            self._gap_frames = 0
+        else:
+            self._gap_frames += 1
+        voice_s = self._voice_frames * FRAME_S
+        gap_s = self._gap_frames * FRAME_S
+        events: list[BargeInEvent] = []
+        if self._state == "ducked":
+            if gap_s > self.config.gap_s and voice_s < self.config.pause_after_s:
+                self._clear()
+                return [BargeInEvent("unduck", reason="short", voice_s=voice_s)]
+            if voice_s < self.config.pause_after_s:
+                return []
+            self._state = "paused"
+            events.append(BargeInEvent("pause", voice_s=voice_s))
+        if gap_s < self.config.settle_s and voice_s < self.config.decide_after_s:
+            return events
+        text = self.transcribe(self._frames).strip()
+        if is_echo(text, self.spoken_text(), share=self.config.echo_share):
+            reason = "echo"
+        elif not has_words(text, minimum=self.config.min_words):
+            reason = "no_words"
+        else:
+            frames, in_speech = tuple(self._frames), is_speech
+            self._clear()
+            return [*events, BargeInEvent("interrupt", text, "words", voice_s, frames, in_speech)]
+        self._frames, self._voice_frames, self._gap_frames = [], 0, 0
+        self._state = "ignoring" if is_speech else "idle"
+        return [*events, BargeInEvent("resume", text, reason, voice_s)]
+
+    def _clear(self) -> None:
+        self._state, self._frames, self._voice_frames, self._gap_frames = "idle", [], 0, 0

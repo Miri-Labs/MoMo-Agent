@@ -1,0 +1,39 @@
+{
+  "wake_groups": [
+    {"id": "normal", "title": "1 正常说", "hint": "平常的音量和语速，每次等它提示再说。", "expect_wake": true, "repeat": 20, "phrases": ["嘿 MoMo"]},
+    {"id": "quiet", "title": "2 小声说", "hint": "像怕吵到旁边的人那样。", "expect_wake": true, "repeat": 10, "phrases": ["嘿 MoMo"]},
+    {"id": "fast", "title": "3 说得快", "hint": "赶时间那样，一口气说完。", "expect_wake": true, "repeat": 10, "phrases": ["嘿 MoMo"]},
+    {"id": "noisy", "title": "4 旁边有声音时说", "hint": "先在电脑或手机上放一段视频或音乐，音量和平时一样。", "expect_wake": true, "repeat": 10, "phrases": ["嘿 MoMo"]},
+    {"id": "follow", "title": "5 后面直接接一句话", "hint": "不停顿，接着说一句平时会问的话，比如“嘿 MoMo 今天天气怎么样”。", "expect_wake": true, "repeat": 10, "tail_s": 3.0, "window_s": 10.0, "phrases": ["嘿 MoMo，＋一句话"]},
+    {"id": "not_wake", "title": "6 不该响的说法", "hint": "这些都不应该响。照着念就行。", "expect_wake": false, "repeat": 5, "phrases": ["你好 MoMo", "Hi MoMo", "MoMo", "嘿 Siri", "我昨天跟 MoMo 聊了一下", "嘿，妈妈", "嘿，慢慢来", "嘿，默默"]}
+  ],
+  "free_talk_seconds": 300,
+  "voices": [
+    {"id": "Vivian", "note": "女声"}, {"id": "Serena", "note": "女声"}, {"id": "Uncle_Fu", "note": "男声"},
+    {"id": "Dylan", "note": "男声，北京口音"}, {"id": "Eric", "note": "男声，四川口音"}, {"id": "Ryan", "note": "男声，英语母语"},
+    {"id": "Aiden", "note": "男声，英语母语"}, {"id": "Ono_Anna", "note": "女声，日语母语"}, {"id": "Sohee", "note": "女声，韩语母语"}
+  ],
+  "voice_sentences": [
+    "好，我查了一下，明天上午有小雨，出门记得带伞。",
+    "那个 pull request 我看过了，main 分支上的 test 都过了，可以 merge。"
+  ],
+  "conversation": [
+    {"say": "嘿 MoMo，（停一下，等提示音）今天星期几？", "watch": "最普通的一问一答。看从你说完到听到回答要多久。"},
+    {"say": "嘿 MoMo 帮我想三个周末可以做的事。", "watch": "不等提示音，一口气说。看开头有没有被吃掉。"},
+    {"say": "嘿 MoMo，我想问一下那个……（停两秒）……明天几点日出？", "watch": "句子中间停顿。看它抢不抢话。"},
+    {"say": "嘿 MoMo，我想一想。（停五六秒）一公里等于多少英里？", "watch": "说了“我想一想”，它应该一直等。"},
+    {"say": "嘿 MoMo，帮我看一下 Hyak 上那个 training job 的 learning rate 应该设多少比较合适。", "watch": "中英混说。看识别出的字对不对。"},
+    {"say": "嘿 MoMo，查一下今天西雅图的天气。", "watch": "要上网查。看它先说“我查一下”没有，等了多久。"},
+    {"say": "（接着上一条，不用再喊）那明天呢？", "watch": "同一次对话里接着问。它答完后 10 秒内说。"},
+    {"say": "嘿 MoMo，一加一等于几？（它答完后）好，没事了。", "watch": "它应该简短回一句，然后响结束的提示音。"},
+    {"say": "嘿 MoMo。（然后什么都不说）", "watch": "约 10 秒后应该自己结束，响结束的提示音。"},
+    {"say": "随便聊两三次你平时真会问的事。", "watch": "整体的手感：快慢、长短、口气。"}
+  ],
+  "barge": [
+    {"say": "嘿 MoMo，给我详细讲讲怎么煮一锅好喝的鸡汤。（它说到一半时）等等，换个问题，怎么煮米饭？", "watch": "它应该在你开口约半秒后停下，然后回答新问题。做 5 次，可以换别的问题。"},
+    {"say": "嘿 MoMo，给我讲讲火星。（它说话时咳嗽一声，或者“嗯”一下）", "watch": "它不应该停，最多声音小一下。做 3 次。"},
+    {"say": "嘿 MoMo，给我讲讲月亮。（它说话时，旁边放一小段别人说话的视频）", "watch": "看别人的声音会不会把它打断。做 2 次。"},
+    {"say": "嘿 MoMo，给我讲讲太阳。（它说话时你什么都不说，听完）", "watch": "看它会不会被自己的声音打断。做 2 次。"}
+  ],
+  "turn_tags": ["好", "抢话了", "等太久", "识别错了", "回答太长", "回答不对", "没停住", "不该停却停了"]
+}

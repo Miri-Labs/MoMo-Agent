@@ -1,0 +1,63 @@
+# Voice desk bench
+
+One local web page for trying the earphone voice assistant end to end before the phone can
+do it: the earphone is connected to this Mac, and this Mac stands in for the phone.
+
+    microphone -> wake word -> voice activity + whole-utterance recognition
+               -> "has the user finished?" rules -> dialogue layer -> speech -> earphone
+                                   barge-in rules watch the microphone while it talks
+
+The page has five parts: a microphone check, wake word trials (prompted phrases and five
+minutes of free talk), the built-in voices, a whole conversation, and barge-in.
+
+## What you need
+
+- A Python 3.12 environment with `numpy`, `sherpa-onnx`, `onnxruntime` and `sounddevice` for the bench.
+- A Python environment with `mlx-audio` and `numpy` for the speech worker (`--worker-python`).
+- `claude` (Claude Code) on `PATH`, signed in with a subscription. The dialogue layer runs it unmodified.
+- Model files, all kept outside the repository:
+  - the offline X-ASR export the phone app pins (`--asr-model`, a folder with `encoder*.int8.onnx`, `decoder*.onnx`, `joiner*.int8.onnx`, `tokens.txt`);
+  - `silero_vad.onnx` (`--vad-model`);
+  - a wake word package (`--wakeword-model`, optional). Without one, the wake word part is skipped and a button on the page starts a conversation.
+
+## Run
+
+    python Tools/VoiceDesk/desk.py \
+        --data-dir ~/voice-desk-data \
+        --asr-model ~/models/x-asr-offline --vad-model ~/models/silero_vad.onnx \
+        --wakeword-model ~/models/hey_momo \
+        --worker-python ~/tts-env/bin/python
+
+Open <http://127.0.0.1:8765>. `--input-device` and `--output-device` take a device name or
+index when the earphone is not the system default.
+
+## Privacy
+
+Everything the bench hears is written under `--data-dir`, one folder per run: the audio of
+every trial and turn, the recognised text, and the results. Keep that folder outside any
+repository. The server listens on 127.0.0.1 only. The only data that leaves the machine is
+the recognised text sent to the dialogue model, and web searches the model makes.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `rules.py` | When the user has finished speaking (`TurnListener`) and when sound during an answer is a barge-in (`BargeInMonitor`). No audio or model code; counted in frames so a recording replays the same way. Unit tests: `Tests/AgentRuntime/test_voice_desk_rules.py`. |
+| `models.py` | The wake word detector (a Python port of the reference streaming detector, "and" rule only), Silero voice activity, X-ASR. |
+| `audio.py` | Microphone, speaker with volume / pause / cut, and `ScriptSource`, a stand-in microphone that plays wav files on cue. |
+| `desk.py` | State machine, web server, results. |
+| `plan.json` | The phrases and steps shown on the page. |
+| `page.html` | The page. |
+
+## Running without a microphone
+
+`--script steps.json --output-device none --exit-after-script` replays a list of steps
+(`{"silence": s}`, `{"wav": path}`, `{"wait_for": "reply_done", "then_s": s}`,
+`{"command": {"cmd": "conv_start"}}`) and prints the summary. This is how the conversation
+and barge-in paths were first exercised, with synthetic speech as the user.
+
+## What differs from the phone
+
+- No echo cancellation: the bench hears whatever the earphone leaks into its microphone. Barge-in falls back on comparing the recognised words with the sentence being spoken.
+- The wake word, recognition and end-of-turn rules run in Python here; on the phone they are Swift. The numbers and rules carry over, the code does not.
+- Bluetooth to a Mac is not Bluetooth to an iPhone (codec, sample rate, digital silence). Treat scores and timings as a first look.
