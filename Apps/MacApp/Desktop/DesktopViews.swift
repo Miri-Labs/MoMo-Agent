@@ -1791,7 +1791,7 @@ struct PairingQRCode: View {
 }
 
 struct DesktopChat: View {
-    private let headerOverlap: CGFloat = 12
+    private let headerInset: CGFloat = 12
     @Bindable var model: DesktopModel
     var isActive: Bool = true
     var composerFocusToken: UInt64 = 0
@@ -1853,7 +1853,7 @@ struct DesktopChat: View {
                             store: store,
                             readingPosition: model.readingPosition,
                             composerScroll: composerScroll,
-                            headerOverlap: headerOverlap,
+                            headerInset: headerInset,
                             isChatVisible: isActive && previewAttachment == nil,
                             isChatSelected: isActive,
                             onReadingPosition: model.rememberReadingPosition,
@@ -2169,7 +2169,7 @@ private struct DesktopChatTranscriptStage: View {
     let store: RemoteTaskStore
     let readingPosition: ChatReadingPosition?
     let composerScroll: ComposerScroll
-    let headerOverlap: CGFloat
+    let headerInset: CGFloat
     let isChatVisible: Bool
     let isChatSelected: Bool
     let onReadingPosition: (ChatReadingPosition) -> Void
@@ -2187,7 +2187,7 @@ private struct DesktopChatTranscriptStage: View {
             composerScroll: composerScroll,
             isChatVisible: isChatVisible,
             isChatSelected: isChatSelected,
-            headerInset: headerOverlap,
+            headerInset: headerInset,
             onReadingPosition: onReadingPosition,
             onAttachment: { id in
                 if let att = store.attachment(id: id) {

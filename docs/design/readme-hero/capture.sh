@@ -21,9 +21,10 @@ for lang in en zh; do
     for _ in {1..50}; do [ -f $dir/mac/connection.json ] && break; sleep 0.2; done
     [ -f $dir/mac/connection.json ] || { echo "demo server failed to start on port $port" >&2; exit 1; }
     sleep 1
+    kill -0 $srv 2>/dev/null || { echo "demo server exited after startup on port $port" >&2; exit 1; }
     [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
     rm -f $FILM/public/mac/mac-$lang-$state.png
-    MOMO_UI_PREVIEW=1 MOMO_PREVIEW_SIZE=820x620 "$APP" --data-dir $dir/mac --selection chat --snapshot $FILM/public/mac/mac-$lang-$state.png \
+    TZ=Asia/Shanghai MOMO_UI_PREVIEW=1 MOMO_PREVIEW_SIZE=820x620 "$APP" --data-dir $dir/mac --selection chat --snapshot $FILM/public/mac/mac-$lang-$state.png \
       -AppleLanguages "($applang)" -AppleLocale $locale >/dev/null 2>&1 || true
     kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
     rm -rf "$dir"; dir=""

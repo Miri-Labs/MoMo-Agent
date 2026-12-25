@@ -88,9 +88,11 @@ struct MoMoAgentMacApp: App {
               let content = window.contentView else { return }
         var targetSize = NSSize(width: 1060, height: 752)
         if let raw = ProcessInfo.processInfo.environment["MOMO_PREVIEW_SIZE"] {
-            let parts = raw.split(separator: "x").compactMap { Double($0) }
-            if parts.count == 2, parts[0] >= 400, parts[1] >= 400 {
-                targetSize = NSSize(width: parts[0], height: parts[1])
+            let parts = raw.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "x" || $0 == "X" })
+            if parts.count == 2,
+               let w = Double(parts[0]), let h = Double(parts[1]),
+               w.isFinite, h.isFinite, (400...8192).contains(w), (400...8192).contains(h) {
+                targetSize = NSSize(width: w, height: h)
             }
         }
         window.setContentSize(targetSize)

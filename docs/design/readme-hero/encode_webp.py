@@ -8,7 +8,7 @@ whose source changed. Each frame replaces (no blending) the bounding box of ever
 previous source frame; pixels outside it are identical in the source, so the canvas stays exact by induction.
 Identical frames are merged into a longer duration.
 
-Every non-camera-motion frame (holds, Watch meter ticks, morphs, and pointer motion) is encoded lossless so every
+Every non-push frame (holds, Watch meter ticks, dialogue turns, highlights, and pointer motion) is encoded lossless so every
 readable UI state is bit-exact; fast full-canvas camera moves use high-quality lossy VP8.
 
 Every output is decoded and compared with its sources: no 16x16 block of any frame may differ from its source by
@@ -41,7 +41,7 @@ def plan(frames: list[pathlib.Path]):
 
     First collapse identical consecutive frames into runs, then assign quality:
     - Large single-frame camera moves (>40% of canvas changed): changed box, lossy MOVING_Q.
-    - Everything else (frame 0, static holds, Watch meter, morph, pointer): lossless; if it follows a lossy moving
+    - Everything else (frame 0, static holds, Watch meter, dialogue, pointer): lossless; if it follows a lossy moving
       frame, redraw the full canvas once so the entire settled stage becomes bit-exact by induction.
     """
     first = load(frames[0])
