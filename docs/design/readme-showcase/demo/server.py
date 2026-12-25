@@ -62,7 +62,6 @@ def main():
     (a.dir / "showcase-timeline.json").write_text(json.dumps([dict(hour=h, turns=t) for h, t in c["timeline"]], ensure_ascii=False))
     mac = a.dir / "mac"
     mac.mkdir(exist_ok=True)
-    (mac / "connection.json").write_text(json.dumps(connection))
     (mac / "api-key").write_text(CREDENTIAL)
     profile = mac / "profile"
     profile.mkdir(exist_ok=True)
@@ -248,6 +247,10 @@ def main():
             runner = web.AppRunner(application)
             await runner.setup()
             await web.TCPSite(runner, "127.0.0.1", port).start()
+        # Publish connection.json atomically only after both loopback ports are bound and ready.
+        conn_tmp = mac / "connection.json.tmp"
+        conn_tmp.write_text(json.dumps(connection))
+        conn_tmp.replace(mac / "connection.json")
         print(f"README demo ({a.lang}) on {base}; files in {a.dir}", flush=True)
         await asyncio.Event().wait()
 

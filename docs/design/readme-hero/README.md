@@ -12,7 +12,7 @@
 
 ## Why a custom encoder
 
-The previous animation smeared old shadows, bands, and faded cards because libwebp's lossy animation encoder blends partial frames and marks slightly-changed pixels as unchanged. [encode_webp.py](encode_webp.py) never blends across frames: each frame replaces the bounding box of every pixel that changed since the previous source frame (`dispose=none, blend=no`), so pixels outside that box remain exact by induction. Crisp UI patches (Watch meter ticks, Act 2 headline, Mac clicks and `Proceeded` swap) stay **lossless** (`-lossless -z 9`, bit-exact `0` RGB error inside the patch); full-canvas transitions and large photographic wood/wallpaper patches use high-quality non-blending VP8 (`q=90–91`, `-sharp_yuv`) to keep total size around ~4.2 MB with zero ghosting. After encoding, it decodes every frame back and fails if any 16 × 16 block strays by more than `10/255`, any frame drops under `42 dB` PSNR, or any lossless patch has non-zero RGB error (`0`).
+The previous animation smeared old shadows, bands, and faded cards because libwebp's lossy animation encoder blends partial frames and marks slightly-changed pixels as unchanged. [encode_webp.py](encode_webp.py) never blends across frames: each frame replaces the bounding box of every pixel that changed since the previous source frame (`dispose=none, blend=no`), so pixels outside that box remain exact by induction. Every UI patch (Watch meter ticks, Act 2 headline, Mac clicks and `Proceeded` swap) stays **lossless** (`-lossless -z 9`, bit-exact `0` RGB error inside the patch); full-canvas transitions and large photographic wood/wallpaper patches use high-quality non-blending VP8 (`q=91`, `-sharp_yuv`) to keep total size compact with zero ghosting. After encoding to a temp file, it decodes every frame back and fails without overwriting the target if any 16 × 16 block strays by more than `10/255`, any frame drops under `42 dB` PSNR, or any lossless patch has non-zero RGB error (`0`).
 
 ## Rebuild
 
@@ -36,5 +36,5 @@ for c in main:en main-zh:zh; do
   uv run --with pillow --with numpy python3 <repo>/docs/design/readme-hero/encode_webp.py \
     out/frames-${c##*:} <repo>/docs/assets/lunch-pr-${c##*:}.webp
 done
-#    reduced-motion stills: frame 330 of each sequence, saved as docs/assets/lunch-pr-{en,zh}.png
+#    reduced-motion stills: frame 300 of each sequence (settled notification + Mac app), saved as docs/assets/lunch-pr-{en,zh}.png
 ```

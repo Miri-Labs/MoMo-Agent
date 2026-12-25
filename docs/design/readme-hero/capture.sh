@@ -20,7 +20,6 @@ for lang in en zh; do
     srv=$!
     for _ in {1..50}; do [ -f $dir/mac/connection.json ] && break; sleep 0.2; done
     [ -f $dir/mac/connection.json ] || { echo "demo server failed to start on port $port" >&2; exit 1; }
-    sleep 1
     kill -0 $srv 2>/dev/null || { echo "demo server exited after startup on port $port" >&2; exit 1; }
     [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
     rm -f $FILM/public/mac/mac-$lang-$state.png
