@@ -1,9 +1,9 @@
 # README hero animations
 
-Two 16.0 s silent launch stories (1280 × 720, 30 fps) and their reduced-motion stills, built from the same Remotion source [Film.tsx](Film.tsx) with real MoMo Watch and Mac captures plus fictional demo data:
+16.0 s silent launch stories (1280 × 720, 30 fps) and their reduced-motion stills, built from [Film.tsx](Film.tsx) with real MoMo Watch and Mac captures plus fictional demo data:
 
-- **Developer scenario (`docs/assets/lunch-pr-{en,zh}.{webp,png}`):** lunch talk with Sam (`阿哲`) → explicit promise to cut signup to two steps while keeping the template picker for the first project → proactive Mac draft PR → one-click **Open draft PR** → MoMo confirms `studio/web#142` and the GitHub Draft PR opens with both code diffs and passing checks.
-- **Everyday workplace scenario (`docs/assets/lunch-followup-{en,zh}.{webp,png}`):** coffee with Alex (`陈总`) → explicit promise to email the Q4 proposal PDF and book Tuesday, adjusted on the spot to **Thursday 10:00 AM** with **Claire (`林总监`) CC'd** → proactive Mac draft → one-click **Send & invite** → Apple Mail (Sent with PDF & CC) and the rescheduled Thursday 10:00 AM Apple Calendar invite appear on the desktop.
+- **Shipped README hero (`docs/assets/lunch-followup-{en,zh}.{webp,png}`):** coffee with Alex (`陈总`) → explicit promise to email the Q4 proposal PDF and book Tuesday, adjusted on the spot to **Thursday 10:00 AM** with **Claire (`林总监`) CC'd** → proactive Mac draft → one-click **Send & invite** → Apple Mail (Sent with PDF & CC) and the rescheduled Thursday 10:00 AM Apple Calendar invite appear on the desktop.
+- **Optional developer variant (`main` / `main-zh` compositions in [Film.tsx](Film.tsx)):** lunch talk with Sam (`阿哲`) → explicit promise to cut signup to two steps while keeping the template picker for the first project → proactive Mac draft PR → one-click **Open draft PR** → MoMo confirms `studio/web#142` and the GitHub Draft PR opens with both code diffs and passing checks (renderable via the rebuild command below; binary assets are not checked in while the README features `lunch-followup`).
 
 ## Sources
 
@@ -30,9 +30,9 @@ cp docs/design/readme-hero/Film.tsx /tmp/momo-hero/src/films/main/Film.tsx
 docs/design/readme-hero/capture.sh /tmp/momo-hero \
   "/path/to/MoMo Agent Beta.app/Contents/MacOS/MoMoAgentMac" /path/to/bezels
 
-# 3. render PNG frames and encode
+# 3. render PNG frames and encode the shipped README hero (swap in main:lunch-pr-en / main-zh:lunch-pr-zh for the developer variant)
 cd /tmp/momo-hero
-for spec in main:lunch-pr-en main-zh:lunch-pr-zh followup:lunch-followup-en followup-zh:lunch-followup-zh; do
+for spec in followup:lunch-followup-en followup-zh:lunch-followup-zh; do
   comp=${spec%%:*}; out=${spec##*:}
   npx remotion render src/index.ts $comp out/frames-$out --sequence --image-format=png --scale=0.6666666667
   uv run --with pillow --with numpy python3 <repo>/docs/design/readme-hero/encode_webp.py \

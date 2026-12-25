@@ -14,7 +14,7 @@ non-blending VP8 (LOSSY_Q, -sharp_yuv). After muxing into a temp file beside `ou
 any individual frame that falls under MIN_PSNR or exceeds GATE is automatically upgraded (q=92, 95, then lossless) and
 re-verified before atomically replacing `out`.
 
-  uv run --with pillow --with numpy python3 encode_webp.py out/frames-en docs/assets/lunch-pr-en.webp
+  uv run --with pillow --with numpy python3 encode_webp.py out/frames-en docs/assets/lunch-followup-en.webp
 """
 import argparse
 import concurrent.futures
