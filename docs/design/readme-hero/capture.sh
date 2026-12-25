@@ -1,0 +1,40 @@
+#!/bin/zsh
+# Stage every picture the README hero film uses into a Cinetic film project's public/ folder.
+#   docs/design/readme-hero/capture.sh <film-project> "<path>/MoMo Agent.app/Contents/MacOS/MoMoAgentMac" <bezels-dir>
+# Mac: the real app in isolated MOMO_UI_PREVIEW mode against the fictional loopback demo server (no real data).
+# Watch: the README showcase screenshot with its meter area cleared; the film redraws the meter from code.
+set -eu
+FILM=${1:?film project}; APP=${2:?MoMoAgentMac binary}; BEZELS=${3:?folder with watch-s11-slate.png}
+REPO=${0:A:h:h:h:h}
+DEMO=$REPO/docs/design/readme-showcase/demo
+mkdir -p $FILM/public/mac $FILM/public/watch
+port=19470
+for lang in en zh; do
+  for state in empty card decided; do
+    port=$((port + 10)); dir=$(mktemp -d)
+    args=(--lang $lang --port $port --dir $dir)
+    case $state in empty) args+=(--chat empty) ;; card) args+=(--chat lunch-pr) ;; decided) args+=(--chat lunch-pr --decided) ;; esac
+    uv run --quiet --with aiohttp python3 $DEMO/server.py "${args[@]}" >/dev/null 2>&1 &
+    srv=$!
+    for _ in {1..50}; do [ -f $dir/mac/connection.json ] && break; sleep 0.2; done
+    sleep 1
+    [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
+    MOMO_UI_PREVIEW=1 "$APP" --data-dir $dir/mac --selection chat --snapshot $FILM/public/mac/mac-$lang-$state.png \
+      -AppleLanguages "($applang)" -AppleLocale $locale >/dev/null 2>&1 || true
+    kill $srv 2>/dev/null; wait $srv 2>/dev/null || true
+    rm -rf $dir
+    [ -s $FILM/public/mac/mac-$lang-$state.png ] || { echo "capture failed: $lang $state" >&2; exit 1; }
+  done
+done
+cp $BEZELS/watch-s11-slate.png $FILM/public/watch/bezel.png
+cp $REPO/Apps/WatchApp/Resources/Assets.xcassets/MoMoWatchMark.imageset/MoMoWatchMark.svg $FILM/public/watch/mark.svg
+uv run --quiet --with pillow python3 - $REPO/docs/design/readme-showcase/screens $FILM/public/watch <<'EOF'
+import sys
+from PIL import Image, ImageDraw
+src, out = sys.argv[1:]
+for lang in ("en", "zh"):
+    im = Image.open(f"{src}/watch-recording-{lang}.png").convert("RGB")
+    ImageDraw.Draw(im).rectangle((0, 157, 416, 425), fill=(22, 21, 18))  # CaptureDotsFrame and the mark
+    im.save(f"{out}/screen-{lang}.png")
+EOF
+echo "staged into $FILM/public"

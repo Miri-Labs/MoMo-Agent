@@ -37,6 +37,9 @@ def main():
     ap.add_argument("--port", type=int, default=19400)
     ap.add_argument("--dir", type=pathlib.Path, default=pathlib.Path("/tmp/momo-readme-demo"))
     ap.add_argument("--tz", default="Asia/Shanghai")
+    ap.add_argument("--chat", choices=("showcase", "lunch-pr", "empty"), default="showcase",
+                    help="lunch-pr: the README hero's proactive PR message; empty: a fresh chat")
+    ap.add_argument("--decided", action="store_true", help="with --chat lunch-pr: the PR card is already confirmed")
     a = ap.parse_args()
     c = CONTENT[a.lang]
     from zoneinfo import ZoneInfo
@@ -69,12 +72,16 @@ def main():
     # Chat
     messages, runs = [], []
     run = None
-    for seq, (hour, role, text) in enumerate(c["chat"], start=1):
+    chat = {"showcase": c["chat"], "lunch-pr": [(14.8, "assistant", c["lunch_pr"])], "empty": []}[a.chat]
+    for seq, (hour, role, text) in enumerate(chat, start=1):
         if role == "user":
             run = f"run-{seq}"
             runs.append(dict(run_id=run, session_id=session_id, status="completed", output=None, error=None, created_at=at(hour)))
         messages.append(dict(id=f"m{seq}", seq=seq, role=role, content=text, created_at=at(hour), run_id=run, operation_id=None))
     last_seq = messages[-1]["seq"] if messages else 0
+    choice_states = {"m1:open-pr": dict(message_id="m1", card_key="open-pr", card_id="open-pr", card_kind="decision",
+                                        disposition="proceed", status="submitted", updated_at=at(14.9))
+                     } if a.decided and a.chat == "lunch-pr" else {}
 
     # Today
     images = HERE / "images"
@@ -119,7 +126,7 @@ def main():
 
     def page(after=0, before=None):
         rows = [m for m in messages if m["seq"] > after and (before is None or m["seq"] < before)]
-        return dict(data=rows, next_cursor=rows[-1]["seq"] if rows else after, has_more=False)
+        return dict(data=rows, next_cursor=rows[-1]["seq"] if rows else after, has_more=False, choice_states=choice_states)
 
     async def handle(r: web.Request):
         p = r.path

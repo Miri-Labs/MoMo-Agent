@@ -22,7 +22,7 @@ MoMo is an open-source personal agent that runs on your Mac. Record a conversati
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/lunch-pr-en.png" />
-  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. Apple Watch records the discussion. MoMo on Mac prepares a PR with two signup steps and a template picker for the first project." />
+  <img src="docs/assets/lunch-pr-en.webp" width="100%" alt="Illustrative scenario. Apple Watch records the discussion. On the Mac, MoMo posts a draft PR: signup in two steps, the template picker kept for the first project. You press Open draft PR and the card shows Proceeded." />
 </picture>
 
 You return to a PR draft from MoMo. It caught that last detail. Signup takes two steps. The template picker appears when you click **New project**. All that’s left is to review the changes and decide whether to open the PR.
