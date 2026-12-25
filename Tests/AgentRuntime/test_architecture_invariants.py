@@ -2497,12 +2497,12 @@ def main() -> int:
         m1_sources = dict(watch_sources)
         m1_sources[capture_rel] = (
             m1_sources[capture_rel]
-            + '\n@AppStorage(\n    wrappedValue: "mute",\n    "momo.watch.rightButtonRole"\n) private var rightButtonRoleRaw: String\n'
+            + '\n@AppStorage(\n    wrappedValue: "mute",\n    "momo.watch.unresetPref"\n) private var unresetPrefRaw: String\n'
             + 'UserDefaults.standard.setValue(true, forKey: "momo.watch.kvcPref")\n'
             + '@AppStorage("watchExtraFlag") private var extraFlag = false\n'
         )
         m1_violations = INV._find_watch_test_run_defaults_isolation_violations(m1_sources, comp_src)
-        for expected in ("momo.watch.rightButtonRole", "momo.watch.kvcPref", "watchExtraFlag"):
+        for expected in ("momo.watch.unresetPref", "momo.watch.kvcPref", "watchExtraFlag"):
             self.assertTrue(any(expected in v for v in m1_violations), f"Missing violation for {expected}: {m1_violations}")
 
         # Mutation 2: comment-only, string-literal, and raw-string mentions do not trigger false positives.
@@ -2528,13 +2528,14 @@ def main() -> int:
         m4_sources = dict(watch_sources)
         m4_sources[capture_rel] = (
             m4_sources[capture_rel]
-            + '\n@AppStorage("momo.watch.rightButtonRole") private var rightButtonRoleRaw = "mute"\n'
+            + '\n@AppStorage("momo.watch.extraPref") private var extraPrefRaw = "mute"\n'
         )
         m4_comp = comp_src.replace(
             'if defaults.string(forKey: "momo.watch.lastTestRunID") != runID.uuidString {\n'
             '                defaults.set(runID.uuidString, forKey: "momo.watch.lastTestRunID")\n'
             '                defaults.removeObject(forKey: "momo.watch.faceModeEnabled")\n'
             '                defaults.removeObject(forKey: "momo.watch.faceStyle")\n'
+            '                defaults.removeObject(forKey: "momo.watch.rightButtonRole")\n'
             '            }',
             'let sentinel = "momo.watch.lastTestRunID"\n'
             '            if defaults.string(forKey: sentinel) != runID.uuidString {\n'
@@ -2546,6 +2547,7 @@ def main() -> int:
             '            }',
             1,
         )
+        self.assertNotEqual(m4_comp, comp_src)
         self.assertEqual(INV._find_watch_test_run_defaults_isolation_violations(m4_sources, m4_comp), [])
         self.assertTrue(any("watchExtraFlag" in v for v in INV._find_watch_test_run_defaults_isolation_violations(m1_sources, m4_comp)))
 
@@ -2558,13 +2560,35 @@ def main() -> int:
         self.assertTrue(any("momo.watch.faceStyle" in v for v in INV._find_watch_test_run_defaults_isolation_violations(watch_sources, m5a_comp)))
         m5b_comp = comp_src.replace(
             'defaults.removeObject(forKey: "momo.watch.faceModeEnabled")\n'
-            '                defaults.removeObject(forKey: "momo.watch.faceStyle")',
+            '                defaults.removeObject(forKey: "momo.watch.faceStyle")\n'
+            '                defaults.removeObject(forKey: "momo.watch.rightButtonRole")',
             'for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("momo.watch.") {\n'
             '                    defaults.removeObject(forKey: key)\n'
             '                }',
             1,
         )
+        self.assertNotEqual(m5b_comp, comp_src)
         self.assertTrue(any("momo.watch.lastTestRunID" in v for v in INV._find_watch_test_run_defaults_isolation_violations(m4_sources, m5b_comp)))
+
+    def test_watch_capture_observation_isolation_guard_is_falsifiable(self) -> None:
+        capture_src = (ROOT / "Apps/WatchApp/Features/Capture/CaptureView.swift").read_text(encoding="utf-8")
+
+        # Positive control: current CaptureView passes cleanly.
+        self.assertEqual(INV._find_watch_capture_observation_isolation_violations(capture_src), [])
+
+        # Mutation 1: reading 10 Hz captureMeter.history or displayHistory directly triggers violation.
+        m1_history = capture_src + "\nprivate var leaked: [Float] { runtime.captureMeter.history }\n"
+        self.assertTrue(INV._find_watch_capture_observation_isolation_violations(m1_history))
+        m1_display = capture_src + "\nprivate var leakedDisplay: [Float] { runtime.captureMeter.displayHistory(at: 0) }\n"
+        self.assertTrue(INV._find_watch_capture_observation_isolation_violations(m1_display))
+
+        # Mutation 2: comments and string literals mentioning captureMeter.history must not false-positive.
+        m2_benign = (
+            capture_src
+            + '\n// Avoid reading captureMeter.history or captureMeter.displayHistory here.\n'
+            + 'private let docNote = "captureMeter.history"\n'
+        )
+        self.assertEqual(INV._find_watch_capture_observation_isolation_violations(m2_benign), [])
 
 
 if __name__ == "__main__":
