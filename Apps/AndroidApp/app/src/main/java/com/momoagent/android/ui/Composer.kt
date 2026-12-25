@@ -53,14 +53,18 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.momoagent.android.R
 import com.momoagent.android.data.AgentAttachment
+import com.momoagent.android.data.ChatReplyReference
 
 @Composable
 fun Composer(
     store: ConversationStore,
     attachments: List<AgentAttachment>,
+    replyTo: ChatReplyReference? = null,
+    onClearReplyTo: () -> Unit = {},
     onDraftChange: (String) -> Unit,
     onAdd: () -> Unit,
     onRemove: (String) -> Unit,
@@ -81,6 +85,39 @@ fun Composer(
         contentPadding = PaddingValues(4.dp),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            if (replyTo != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(2.5.dp)
+                            .height(22.dp)
+                            .clip(CircleShape)
+                            .background(palette.ink.copy(alpha = 0.45f)),
+                    )
+                    Text(
+                        text = replyTo.excerpt,
+                        style = MoMoType.caption,
+                        color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onClearReplyTo, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.chat_dismiss),
+                            tint = palette.muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
             if (attachments.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

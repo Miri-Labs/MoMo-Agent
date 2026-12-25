@@ -7,6 +7,9 @@ import com.momoagent.android.data.AgentRun
 import com.momoagent.android.data.ConversationMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
@@ -128,5 +131,45 @@ class ConversationRenderTest {
         assertTrue("Active multi-bubble run must continue rendering streaming bubble", streamBubble != null)
         assertEquals("streaming", streamBubble!!.state)
         assertEquals("Second bubble after message_break", streamBubble.blocks.single().text)
+    }
+
+    @Test
+    fun completedStreamingToolUsesSucceededStateExpectedByChatCoreJs() = runBlocking {
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/momo/v1/conversation/snapshot") -> okhttp3.mockwebserver.MockResponse()
+                        .setBody("""{"conversation_id":"c1","cursor":1,"messages":{"data":[],"next_cursor":1,"has_more":false},"runs":[{"run_id":"r1","status":"running"}]}""")
+                    path.startsWith("/momo/v1/conversation/subscribe") -> okhttp3.mockwebserver.MockResponse()
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                            "data: {\"conversation_id\":\"c1\",\"kind\":\"ready\",\"head_cursor\":1}\n\n" +
+                                "data: {\"conversation_id\":\"c1\",\"kind\":\"run.event\",\"run_event\":{\"event\":\"tool.started\",\"run_id\":\"r1\",\"tool\":\"read_memory\",\"tool_call_id\":\"tc-1\"}}\n\n" +
+                                "data: {\"conversation_id\":\"c1\",\"kind\":\"run.event\",\"run_event\":{\"event\":\"tool.completed\",\"run_id\":\"r1\",\"tool\":\"read_memory\",\"tool_call_id\":\"tc-1\",\"text\":\"ok\"}}\n\n",
+                        )
+                    else -> okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val dispatcher = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val liveStore = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            liveStore.start()
+            val settled = kotlinx.coroutines.withTimeout(5_000) {
+                liveStore.state.first { it.streamingTools["r1"]?.singleOrNull()?.state == "succeeded" }
+            }
+            assertEquals("succeeded", settled.streamingTools["r1"]!!.single().state)
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
     }
 }

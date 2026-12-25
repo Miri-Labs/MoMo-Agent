@@ -896,4 +896,52 @@ class ConversationStoreAttachmentTest {
             legacyServer.shutdown()
         }
     }
+
+    @Test
+    fun setReplyToForwardsQuotedReferenceInOutgoingPayloadAndClearsAfterSend() = runBlocking {
+        val postedBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody("""{"conversation_id":"c"}""")
+                "/momo/v1/conversation/messages" -> {
+                    postedBodies += request.body.readUtf8()
+                    MockResponse().setBody("""{"run_id":"run-reply","status":"queued"}""")
+                }
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.setReplyTo(
+                com.momoagent.android.data.ChatReplyReference(
+                    messageID = "asst-42",
+                    role = "assistant",
+                    excerpt = "  Ship the fix   today  ",
+                ),
+            )
+            assertEquals("Ship the fix today", store.state.value.replyTo?.excerpt)
+            store.setDraft("Confirmed, pushing now")
+            store.send()
+            val settled = withTimeout(5_000) {
+                store.state.first { it.outgoing.singleOrNull()?.runID == "run-reply" }
+            }
+            assertEquals(null, settled.replyTo)
+            assertEquals("asst-42", settled.outgoing.single().replyTo?.messageID)
+            val body = postedBodies.single()
+            assertTrue("Expected reply_to in message body: $body", body.contains("\"reply_to\""))
+            assertTrue(body.contains("\"message_id\":\"asst-42\""))
+            assertTrue(body.contains("\"excerpt\":\"Ship the fix today\""))
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
 }

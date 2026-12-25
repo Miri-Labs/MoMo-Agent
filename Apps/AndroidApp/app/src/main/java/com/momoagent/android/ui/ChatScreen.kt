@@ -114,6 +114,7 @@ import com.momoagent.android.data.AgentAttachment
 import com.momoagent.android.data.AgentControl
 import com.momoagent.android.data.AgentLink
 import com.momoagent.android.data.AgentRun
+import com.momoagent.android.data.ChatReplyReference
 import com.momoagent.android.data.ChoiceRespondBody
 import com.momoagent.android.data.ContextMemory
 import com.momoagent.android.data.ConversationWork
@@ -203,7 +204,7 @@ fun ChatScreen(
     val voiceRecorder = rememberVoiceClipSession()
     val recordingVoice = voiceRecorder.recording
     var voiceError by remember { mutableStateOf<String?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var attachmentFailure by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<AgentAttachment?>(null) }
     var copyBubble by remember { mutableStateOf<PressedBubbleInfo?>(null) }
@@ -358,29 +359,43 @@ fun ChatScreen(
         }
     }
 
-    fun addImages(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun addImages(uris: List<Uri>, cleanupFiles: List<File> = emptyList()) {
+        if (uris.isEmpty()) {
+            if (cleanupFiles.isNotEmpty()) {
+                scope.launch(Dispatchers.IO) { cleanupFiles.forEach { runCatching { it.delete() } } }
+            }
+            return
+        }
         if (store.state.value.attachments.size + uris.size > AgentAttachment.MAX_ATTACHMENT_COUNT) {
             attachmentFailure = context.getString(R.string.chat_attachment_limit)
+            if (cleanupFiles.isNotEmpty()) {
+                scope.launch(Dispatchers.IO) { cleanupFiles.forEach { runCatching { it.delete() } } }
+            }
             return
         }
         scope.launch {
-            for (uri in uris) {
-                if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
-                    attachmentFailure = context.getString(R.string.chat_attachment_limit)
-                    break
-                }
-                val result = withContext(Dispatchers.IO) { runCatching { imageAttachment(context, uri) } }
-                result.onSuccess { item ->
-                    if (!store.addAttachment(item)) {
-                        val resId = if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
-                            R.string.chat_attachment_limit
-                        } else {
-                            R.string.chat_attachment_invalid
-                        }
-                        attachmentFailure = context.getString(resId)
+            try {
+                for (uri in uris) {
+                    if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
+                        attachmentFailure = context.getString(R.string.chat_attachment_limit)
+                        break
                     }
-                }.onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+                    val result = withContext(Dispatchers.IO) { runCatching { imageAttachment(context, uri) } }
+                    result.onSuccess { item ->
+                        if (!store.addAttachment(item)) {
+                            val resId = if (store.state.value.attachments.size >= AgentAttachment.MAX_ATTACHMENT_COUNT) {
+                                R.string.chat_attachment_limit
+                            } else {
+                                R.string.chat_attachment_invalid
+                            }
+                            attachmentFailure = context.getString(resId)
+                        }
+                    }.onFailure { attachmentFailure = context.getString(R.string.chat_attachment_invalid) }
+                }
+            } finally {
+                if (cleanupFiles.isNotEmpty()) {
+                    withContext(Dispatchers.IO) { cleanupFiles.forEach { runCatching { it.delete() } } }
+                }
             }
         }
     }
@@ -411,25 +426,41 @@ fun ChatScreen(
         addImages(uris)
     }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
-        val uri = pendingCameraUri
-        pendingCameraUri = null
-        if (saved && uri != null) addImages(listOf(uri))
+        val path = pendingCameraPath
+        pendingCameraPath = null
+        val photoFile = path?.let(::File)
+        if (saved && photoFile != null && photoFile.isFile) {
+            val uri = runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+            }.getOrNull()
+            if (uri != null) {
+                addImages(listOf(uri), cleanupFiles = listOf(photoFile))
+            } else {
+                scope.launch(Dispatchers.IO) { runCatching { photoFile.delete() } }
+            }
+        } else if (photoFile != null) {
+            scope.launch(Dispatchers.IO) { runCatching { photoFile.delete() } }
+        }
     }
     fun launchCamera() {
         scope.launch {
+            var createdFile: File? = null
             try {
-                val uri = withContext(Dispatchers.IO) {
+                val (photoFile, uri) = withContext(Dispatchers.IO) {
                     val dir = File(context.cacheDir, "camera")
                     check(dir.mkdirs() || dir.isDirectory)
-                    val photoFile = File(dir, "capture-${System.currentTimeMillis()}.jpg")
-                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+                    val file = File(dir, "capture-${System.currentTimeMillis()}.jpg")
+                    file to FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                 }
-                pendingCameraUri = uri
+                createdFile = photoFile
+                pendingCameraPath = photoFile.absolutePath
                 cameraLauncher.launch(uri)
             } catch (error: kotlinx.coroutines.CancellationException) {
+                createdFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.delete() } } }
                 throw error
             } catch (_: Exception) {
-                pendingCameraUri = null
+                pendingCameraPath = null
+                createdFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.delete() } } }
                 attachmentFailure = context.getString(R.string.chat_attachment_invalid)
             }
         }
@@ -543,6 +574,15 @@ fun ChatScreen(
                     findAttachment(store.state.value, id)?.let {
                         previewAction = action
                         preview = it
+                    }
+                }
+                "replyToMessage" -> {
+                    val sid = value.optString("sessionID")
+                    val messageID = value.optString("messageID").trim()
+                    val role = value.optString("role", "assistant").ifBlank { "assistant" }
+                    val excerpt = value.optString("text").trim()
+                    if ((sid.isBlank() || sid == store.connection.assistantID) && messageID.isNotEmpty() && excerpt.isNotEmpty()) {
+                        store.setReplyTo(ChatReplyReference(messageID = messageID, role = role, excerpt = excerpt))
                     }
                 }
             }
@@ -741,6 +781,8 @@ fun ChatScreen(
             Composer(
                 store = store,
                 attachments = state.attachments,
+                replyTo = state.replyTo,
+                onClearReplyTo = store::clearReplyTo,
                 onDraftChange = store::setDraft,
                 onAdd = { showingAdd = true },
                 onRemove = store::removeAttachment,

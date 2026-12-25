@@ -244,12 +244,20 @@ private fun VideoAttachmentDialog(
         if (bytes.isEmpty() || videoFile != null) return@LaunchedEffect
         val ext = attachment.name.substringAfterLast('.', "").lowercase()
             .takeIf { it in AgentAttachment.VIDEO_EXTENSIONS } ?: "mp4"
-        videoFile = withContext(Dispatchers.IO) {
-            runCatching {
-                File.createTempFile("momo-video-", ".$ext", context.cacheDir).apply {
-                    writeBytes(bytes)
+        var tempFile: File? = null
+        try {
+            val written = withContext(Dispatchers.IO) {
+                File.createTempFile("momo-video-", ".$ext", context.cacheDir).also { file ->
+                    tempFile = file
+                    file.writeBytes(bytes)
                 }
-            }.getOrNull()
+            }
+            videoFile = written
+        } catch (error: CancellationException) {
+            tempFile?.let { f -> runCatching { f.delete() } }
+            throw error
+        } catch (_: Exception) {
+            tempFile?.let { f -> runCatching { f.delete() } }
         }
     }
 

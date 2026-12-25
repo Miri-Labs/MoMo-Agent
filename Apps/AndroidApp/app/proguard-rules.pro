@@ -14,9 +14,11 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# Keep WebRTC native JNI bindings.
+# Keep WebRTC native JNI bindings (libjingle_peerconnection_so.so resolves org.jni_zero.JniInit via JNI).
 -keep class org.webrtc.** { *; }
+-keep class org.jni_zero.** { *; }
 -dontwarn org.webrtc.**
+-dontwarn org.jni_zero.**
 -dontwarn javax.annotation.**
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**

@@ -11,6 +11,7 @@ import com.momoagent.android.data.AgentRunEvent
 import com.momoagent.android.data.ConnectionMetadata
 import com.momoagent.android.data.ConnectionRouteCatalog
 import com.momoagent.android.data.ChatChoiceState
+import com.momoagent.android.data.ChatReplyReference
 import com.momoagent.android.data.ChoiceRespondBody
 import com.momoagent.android.data.ConversationEvent
 import com.momoagent.android.data.ConversationMessage
@@ -65,6 +66,7 @@ data class OutgoingMessage(
     val failed: Boolean = false,
     val failure: String? = null,
     val retryOnReconnect: Boolean = false,
+    val replyTo: ChatReplyReference? = null,
 )
 
 data class ConversationState(
@@ -99,6 +101,7 @@ data class ConversationState(
     val connection: ConnectionState = ConnectionState.Connecting,
     val draft: String = "",
     val attachments: List<AgentAttachment> = emptyList(),
+    val replyTo: ChatReplyReference? = null,
     val recordingReferenceFailure: Boolean = false,
     val runtimeEpoch: String? = null,
     val lastStall: HostEventLoopStall? = null,
@@ -438,24 +441,43 @@ class ConversationStore(
         return true
     }
 
+    fun setReplyTo(reference: ChatReplyReference?) {
+        val cleaned = reference?.let {
+            val id = it.messageID.trim()
+            val excerpt = it.excerpt.trim().replace(Regex("\\s+"), " ").take(240)
+            if (id.isEmpty() || excerpt.isEmpty()) null else it.copy(messageID = id, excerpt = excerpt)
+        }
+        _state.update { it.copy(replyTo = cleaned) }
+    }
+
+    fun clearReplyTo() {
+        _state.update { if (it.replyTo == null) it else it.copy(replyTo = null) }
+    }
+
     fun send() {
         val current = _state.value
         val content = current.draft.trim()
         if (content.isEmpty() && current.attachments.isEmpty()) return
-        enqueueMessage(content = content, attachments = current.attachments, clearDraftSnapshot = current.draft)
+        enqueueMessage(
+            content = content,
+            attachments = current.attachments,
+            clearDraftSnapshot = current.draft,
+            replyTo = current.replyTo,
+        )
     }
 
     /** Submits a `momo-choices` quick reply as an independent message without touching the user's draft. */
     fun sendQuickReply(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || trimmed.length > 2_000) return
-        enqueueMessage(content = trimmed, attachments = emptyList(), clearDraftSnapshot = null)
+        enqueueMessage(content = trimmed, attachments = emptyList(), clearDraftSnapshot = null, replyTo = null)
     }
 
     private fun enqueueMessage(
         content: String,
         attachments: List<AgentAttachment>,
         clearDraftSnapshot: String?,
+        replyTo: ChatReplyReference? = null,
     ) {
         scope.launch {
             enqueueMutex.withLock {
@@ -463,7 +485,13 @@ class ConversationStore(
                 val operationID = UUID.randomUUID().toString().lowercase()
                 val anchorSeq = current.messages.maxOfOrNull { it.seq }
                     ?: if (!current.loading) 0 else null
-                val outgoing = OutgoingMessage(operationID, content, attachments, afterMessageSeq = anchorSeq)
+                val outgoing = OutgoingMessage(
+                    operationID = operationID,
+                    content = content,
+                    attachments = attachments,
+                    afterMessageSeq = anchorSeq,
+                    replyTo = replyTo,
+                )
                 try {
                     withContext(Dispatchers.IO) { checkpointSend(operationID, json.encodeToString(outgoing)) }
                     _state.update { state ->
@@ -475,6 +503,7 @@ class ConversationStore(
                             } else {
                                 state.attachments
                             },
+                            replyTo = if (clearDraftSnapshot != null && state.replyTo == replyTo) null else state.replyTo,
                             failure = null,
                             recordingReferenceFailure = false,
                         )
@@ -1173,7 +1202,7 @@ class ConversationStore(
             try {
                 val run = withContext(Dispatchers.IO) {
                     val prepared = prepareAttachmentsForSend(outgoing.operationID, outgoing.attachments)
-                    api.sendMessage(connection, credential, outgoing.content, outgoing.operationID, prepared)
+                    api.sendMessage(connection, credential, outgoing.content, outgoing.operationID, prepared, outgoing.replyTo)
                 }
                 withContext(Dispatchers.IO) { checkpointSend(outgoing.operationID, null) }
                 synchronized(dispatchLock) {
@@ -1512,7 +1541,7 @@ class ConversationStore(
                 val idx = existingTools.indexOfLast { (id != null && it.id == id) || (id == null && it.name == toolName && it.state == "running") }
                 if (idx >= 0) {
                     existingTools.toMutableList().apply {
-                        this[idx] = this[idx].copy(state = "complete", output = event.text ?: this[idx].output)
+                        this[idx] = this[idx].copy(state = "succeeded", output = event.text ?: this[idx].output)
                     }
                 } else {
                     existingTools
@@ -1639,6 +1668,7 @@ class ConversationStore(
                 state = "complete",
                 blocks = blocks,
                 canonicalMessageID = "user-${outgoing.operationID}",
+                replyTo = outgoing.replyTo,
                 sentAtMs = outgoing.createdAt * 1_000,
                 delivery = if (outgoing.failed) "failed" else receipt(outgoing.runID?.let(current.runs::get), null),
                 // Let the renderer localize failures, including legacy persisted transport diagnostics.

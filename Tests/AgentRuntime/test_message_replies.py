@@ -383,48 +383,49 @@ class GatewayMessageRepliesIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_bad.status, 400)
 
     async def test_agy_gateway_inherits_message_replies_contract(self) -> None:
-        with tempfile.TemporaryDirectory() as agy_tmp:
-            agy_data = Path(agy_tmp) / "Agent"
-            agy_conn = momo_agent.initialize(agy_data, 19899)
-            agy_gw = AgyGateway(
-                agy_data,
-                agy_conn,
-                python_executable=Path(sys.executable),
-                base_env={},
-                manage_acp=False,
-            )
-            agy_app = agy_gw.create_app()
-            agy_server = TestServer(agy_app)
-            agy_client = TestClient(agy_server)
-            await agy_client.start_server()
-            try:
-                headers = {"Authorization": f"Bearer {agy_gw.api_key}", "X-MoMo-Device": "iphone-test"}
-                conv_resp = await agy_client.get("/momo/v1/conversation", headers=headers)
-                self.assertEqual(conv_resp.status, 200)
-                self.assertTrue((await conv_resp.json())["capabilities"].get("message_replies"))
+        agy_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(agy_tmp.cleanup)
+        agy_data = Path(agy_tmp.name) / "Agent"
+        agy_conn = momo_agent.initialize(agy_data, 19899)
+        agy_gw = AgyGateway(
+            agy_data,
+            agy_conn,
+            python_executable=Path(sys.executable),
+            base_env={},
+            manage_acp=False,
+        )
+        agy_app = agy_gw.create_app()
+        agy_server = TestServer(agy_app)
+        agy_client = TestClient(agy_server)
+        await agy_client.start_server()
+        try:
+            headers = {"Authorization": f"Bearer {agy_gw.api_key}", "X-MoMo-Device": "iphone-test"}
+            conv_resp = await agy_client.get("/momo/v1/conversation", headers=headers)
+            self.assertEqual(conv_resp.status, 200)
+            self.assertTrue((await conv_resp.json())["capabilities"].get("message_replies"))
 
-                _, _, asst_id = _seed_conversation_messages(agy_gw.store)
-                op = str(uuid.uuid4())
-                post_resp = await agy_client.post(
-                    "/momo/v1/conversation/messages",
-                    headers=headers,
-                    json={
-                        "operation_id": op,
-                        "content": "Agy 后端也按这个时间改",
-                        "reply_to": {"message_id": asst_id, "role": "assistant", "excerpt": "fallback"},
-                    },
-                )
-                self.assertEqual(post_resp.status, 200)
-                trig = agy_gw.bridge.db.execute(
-                    "SELECT text FROM triggers WHERE id=?", (f"momo:user-{op}",)
-                ).fetchone()
-                self.assertIsNotNone(trig)
-                self.assertIn(f"[引用回复 · MoMo 之前的回复 (message_id={asst_id}):", trig["text"])
-                self.assertTrue(trig["text"].endswith("Agy 后端也按这个时间改"))
-            finally:
-                await agy_client.close()
-                agy_gw.store.db.close()
-                agy_gw.bridge.db.close()
+            _, _, asst_id = _seed_conversation_messages(agy_gw.store)
+            op = str(uuid.uuid4())
+            post_resp = await agy_client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={
+                    "operation_id": op,
+                    "content": "Agy 后端也按这个时间改",
+                    "reply_to": {"message_id": asst_id, "role": "assistant", "excerpt": "fallback"},
+                },
+            )
+            self.assertEqual(post_resp.status, 200)
+            trig = agy_gw.bridge.db.execute(
+                "SELECT text FROM triggers WHERE id=?", (f"momo:user-{op}",)
+            ).fetchone()
+            self.assertIsNotNone(trig)
+            self.assertIn(f"[引用回复 · MoMo 之前的回复 (message_id={asst_id}):", trig["text"])
+            self.assertTrue(trig["text"].endswith("Agy 后端也按这个时间改"))
+        finally:
+            await agy_client.close()
+            agy_gw.store.db.close()
+            agy_gw.bridge.db.close()
 
 
 if __name__ == "__main__":
