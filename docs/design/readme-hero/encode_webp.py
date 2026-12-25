@@ -10,16 +10,16 @@ Identical frames are merged into a longer duration.
 
 Crisp UI patches (Watch meter ticks, Act 2 headline, and Mac clicks) stay lossless (-lossless -z 9) with 0 RGB error
 inside the replaced patch; full-canvas transitions and large photographic wood/wallpaper patches use high-quality
-non-blending VP8 (LOSSY_Q, -sharp_yuv). After muxing into a temp file, every frame is decoded and checked; any
-individual frame that falls under MIN_PSNR or exceeds GATE is automatically upgraded (q=96, then lossless) and
+non-blending VP8 (LOSSY_Q, -sharp_yuv). After muxing into a temp file beside `out`, every frame is decoded and checked;
+any individual frame that falls under MIN_PSNR or exceeds GATE is automatically upgraded (q=92, 95, then lossless) and
 re-verified before atomically replacing `out`.
 
   uv run --with pillow --with numpy python3 encode_webp.py out/frames-en docs/assets/lunch-pr-en.webp
 """
 import argparse
 import concurrent.futures
+import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -151,34 +151,42 @@ def main():
         files = [f for _, f, _ in encoded]
         actual_lossless = [ll for _, _, ll in encoded]
         step_of_frame = [si for si, (_, _, _, rep) in enumerate(steps) for _ in range(rep)]
-        staged = tmp / "out.webp"
-
-        # Verify, upgrading only offending lossy steps smoothly (92 -> 95 -> lossless) if a sharp edge needs it.
-        for rescue_q in (*RESCUE_QS, "done"):
-            mux(steps, files, staged)
-            errs = verify(staged, frames, steps, actual_lossless)
-            bad_steps = sorted({step_of_frame[fi] for fi, (ps, blk, _) in enumerate(errs) if ps < MIN_PSNR or blk > GATE})
-            if not bad_steps or rescue_q == "done":
-                break
-            for si in bad_steps:
-                if actual_lossless[si]:
-                    continue
-                cwebp(pngs[si], files[si], rescue_q)
-                actual_lossless[si] = rescue_q is None
-
-        psnr = min(e[0] for e in errs)
-        worst = max(range(len(errs)), key=lambda i: errs[i][1])
-        worst_ll_err = max(e[2] for e in errs)
-        lossless_n = sum(actual_lossless)
-        lossy_n = len(steps) - lossless_n
-        ll_note = f"max lossless patch RGB err {worst_ll_err:.0f}" if lossless_n else "no lossless patches"
-        print(f"{a.out}: {len(frames)} frames in {len(steps)} WebP frames ({lossless_n} lossless, {lossy_n} lossy), "
-              f"{staged.stat().st_size / 1e6:.2f} MB, min PSNR {psnr:.1f} dB, "
-              f"worst block {errs[worst][1]:.2f} at frame {worst}, {ll_note}")
-        if errs[worst][1] > GATE or psnr < MIN_PSNR or worst_ll_err > 0:
-            sys.exit("verification failed")
         a.out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(staged), str(a.out))
+        fd, staged_name = tempfile.mkstemp(dir=a.out.parent, prefix=f".{a.out.name}.", suffix=".tmp")
+        os.close(fd)
+        staged = pathlib.Path(staged_name)
+        try:
+            # Verify, upgrading only offending lossy steps smoothly (92 -> 95 -> lossless) if a sharp edge needs it.
+            for rescue_q in (*RESCUE_QS, "done"):
+                mux(steps, files, staged)
+                errs = verify(staged, frames, steps, actual_lossless)
+                bad_steps = sorted({step_of_frame[fi] for fi, (ps, blk, _) in enumerate(errs) if ps < MIN_PSNR or blk > GATE})
+                if not bad_steps or rescue_q == "done":
+                    break
+                upgraded = False
+                for si in bad_steps:
+                    if actual_lossless[si]:
+                        continue
+                    cwebp(pngs[si], files[si], rescue_q)
+                    actual_lossless[si] = rescue_q is None
+                    upgraded = True
+                if not upgraded:
+                    break
+
+            psnr = min(e[0] for e in errs)
+            worst = max(range(len(errs)), key=lambda i: errs[i][1])
+            worst_ll_err = max(e[2] for e in errs)
+            lossless_n = sum(actual_lossless)
+            lossy_n = len(steps) - lossless_n
+            ll_note = f"max lossless patch RGB err {worst_ll_err:.0f}" if lossless_n else "no lossless patches"
+            print(f"{a.out}: {len(frames)} frames in {len(steps)} WebP frames ({lossless_n} lossless, {lossy_n} lossy), "
+                  f"{staged.stat().st_size / 1e6:.2f} MB, min PSNR {psnr:.1f} dB, "
+                  f"worst block {errs[worst][1]:.2f} at frame {worst}, {ll_note}")
+            if errs[worst][1] > GATE or psnr < MIN_PSNR or worst_ll_err > 0:
+                sys.exit("verification failed")
+            os.replace(staged, a.out)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

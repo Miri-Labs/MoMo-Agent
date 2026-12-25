@@ -227,17 +227,17 @@ const Watch: React.FC<{ lang: Lang; frame: number; markGlow?: number }> = ({ lan
 // ---- Scenario-specific copy & Mac button coordinates ------------------------------------------------------
 type Seg = { text: string; hlAt?: number };
 type DialogTurn = { who: string; parts: Seg[] };
-type Box = { x: number; y: number; w: number; h: number };
+
+const BTN = { x: 258, y: 745, h: 70 } as const;
 
 const MENU = {
-  en: { app: 'MoMo Agent', items: ['File', 'Edit', 'View', 'Window'], clock: 'Tue 2:48 PM', listening: 'Watch recording', now: 'now' },
-  zh: { app: 'MoMo Agent', items: ['文件', '编辑', '显示', '窗口'], clock: '周二 14:48', listening: '手表正在录音', now: '刚刚' },
+  en: { app: 'MoMo Agent', items: ['File', 'Edit', 'View', 'Window'], clock: 'Tue 2:48 PM', listening: 'Watch recording', now: 'now', notifWidth: 516 },
+  zh: { app: 'MoMo Agent', items: ['文件', '编辑', '显示', '窗口'], clock: '周二 14:48', listening: '手表正在录音', now: '刚刚', notifWidth: 456 },
 } as const;
 
 type ScenarioData = {
   prefix: 'mac' | 'mac-followup';
-  button: Box;
-  notifWidth: number;
+  buttonW: number;
   place: string;
   turns: readonly DialogTurn[];
   turnHeadline: string;
@@ -253,8 +253,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
   pr: {
     en: {
       prefix: 'mac',
-      button: { x: 258, y: 745, w: 245, h: 70 },
-      notifWidth: 516,
+      buttonW: 245,
       place: 'Lunch with Sam',
       turns: [
         { who: 'Sam', parts: [{ text: '“Five steps to sign up is brutal. Half of new users drop off.”' }] },
@@ -272,8 +271,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
     },
     zh: {
       prefix: 'mac',
-      button: { x: 258, y: 745, w: 189, h: 70 },
-      notifWidth: 456,
+      buttonW: 189,
       place: '和阿哲吃午饭',
       turns: [
         { who: '阿哲', parts: [{ text: '「注册那五步太劝退了，新用户一半卡在半路。」' }] },
@@ -293,8 +291,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
   followup: {
     en: {
       prefix: 'mac-followup',
-      button: { x: 258, y: 745, w: 234, h: 70 },
-      notifWidth: 516,
+      buttonW: 234,
       place: 'Coffee with Alex',
       turns: [
         { who: 'Alex', parts: [{ text: '“Could you send over the Q4 proposal so we can review it next week?”' }] },
@@ -311,8 +308,7 @@ const SCENARIOS: Record<Scenario, Record<Lang, ScenarioData>> = {
     },
     zh: {
       prefix: 'mac-followup',
-      button: { x: 258, y: 745, w: 200, h: 70 },
-      notifWidth: 456,
+      buttonW: 200,
       place: '和陈总喝咖啡',
       turns: [
         { who: '陈总', parts: [{ text: '「秋季合作报价能发我一版吗？下周和团队过一下。」' }] },
@@ -368,6 +364,7 @@ const MAIL_COPY = {
     ccVal: 'Claire Lin <claire@northstar.co>',
     body1: 'Hi Alex — great catching up over coffee earlier.',
     body2: 'Attached is the Q4 proposal as promised. I moved our walkthrough to Thursday at 10:00 AM and looped Claire in as requested.',
+    body3: 'Let me know if you want to adjust anything before we meet.',
     fileName: 'Q4-Proposal-2026.pdf',
     fileMeta: 'PDF Document · 1.4 MB · Attached',
     calMonth: 'THU',
@@ -386,6 +383,7 @@ const MAIL_COPY = {
     ccVal: '林总监 <lin@northstar.co>',
     body1: '陈总您好，中午咖啡聊得很愉快。',
     body2: '按约附上秋季合作报价单 PDF；会议也已按您的出差安排调整到周四上午 10:00，并一并抄送林总监。',
+    body3: '周四会前如有需要补充或调整的地方，随时告诉我。',
     fileName: '秋季合作报价单-2026.pdf',
     fileMeta: 'PDF 文档 · 1.4 MB · 已附带',
     calMonth: '周四',
@@ -687,7 +685,7 @@ const MacNotification: React.FC<{ scenario: Scenario; lang: Lang; frame: number 
         position: 'absolute',
         right: 18,
         top: 50,
-        width: s.notifWidth,
+        width: MENU[lang].notifWidth,
         padding: '15px 18px',
         borderRadius: 20,
         background: 'rgba(255,255,255,0.95)',
@@ -716,24 +714,31 @@ const MacNotification: React.FC<{ scenario: Scenario; lang: Lang; frame: number 
   );
 };
 
-// Shared macOS result window shell (traffic lights + optional toolbar pill)
-const ResultShell: React.FC<{ frame: number; lang: Lang; height: number; top: number; toolbar: React.ReactNode; children: React.ReactNode }> = ({
-  frame,
-  lang,
-  height,
-  top,
-  toolbar,
-  children,
-}) => {
+const CheckIcon: React.FC<{ size?: number; color?: string }> = ({ size = 15, color = '#FFFFFF' }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke={color} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 8.4 L6.4 11.8 L13 4.6" />
+  </svg>
+);
+
+// Shared macOS result window shell (traffic lights + toolbar + padded body + animated confirmation footer)
+const ResultShell: React.FC<{
+  frame: number;
+  lang: Lang;
+  toolbar: React.ReactNode;
+  footer: React.ReactNode;
+  children: React.ReactNode;
+}> = ({ frame, lang, toolbar, footer, children }) => {
+  if (frame < T.resultOpen) return null;
   const openP = at(frame, T.resultOpen, 14, ease.expoOut);
+  const footP = at(frame, T.resultConfirm, 10, ease.expoOut);
   return (
     <div
       style={{
         position: 'absolute',
-        left: 196,
-        top,
-        width: 1528,
-        height,
+        left: 176,
+        top: 140,
+        width: 1568,
+        height: 718,
         borderRadius: 20,
         overflow: 'hidden',
         background: '#FFFFFF',
@@ -767,16 +772,17 @@ const ResultShell: React.FC<{ frame: number; lang: Lang; height: number; top: nu
         {toolbar}
         <div style={{ width: 72 }} />
       </div>
-      {children}
+      <div style={{ padding: '28px 46px 30px', flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', background: '#FFFFFF' }}>
+        <div>{children}</div>
+        <div style={{ opacity: clamp(footP * 1.6), transform: footP < 1 ? `translateY(${mix(footP, 12, 0)}px)` : undefined }}>{footer}</div>
+      </div>
     </div>
   );
 };
 
-// Act 4 (`pr`): Lifelike Safari + GitHub Draft PR #142 result window (tight vertical proportions, zero dead gap!)
+// Act 4 (`pr`): Lifelike Safari + GitHub Draft PR #142 result window
 const GitHubPRWindow: React.FC<{ lang: Lang; frame: number }> = ({ lang, frame }) => {
-  if (frame < T.resultOpen) return null;
   const c = PR_COPY[lang];
-  const checkP = at(frame, T.resultConfirm, 10, ease.expoOut);
   const branchChip: React.CSSProperties = { fontFamily: MONO, fontSize: 15, fontWeight: 550, color: '#0969DA', background: '#DDF4FF', borderRadius: 6, padding: '2px 8px' };
   const diffLine = (kind: 'del' | 'add' | 'ctx', num: string, code: string) => {
     const bg = kind === 'del' ? '#FFEBE9' : kind === 'add' ? '#DAFBE1' : '#FFFFFF';
@@ -784,20 +790,30 @@ const GitHubPRWindow: React.FC<{ lang: Lang; frame: number }> = ({ lang, frame }
     const fg = kind === 'del' ? '#82071E' : kind === 'add' ? '#116329' : '#57606A';
     const sig = kind === 'del' ? '−' : kind === 'add' ? '+' : ' ';
     return (
-      <div key={`${kind}-${num}-${code}`} style={{ display: 'flex', background: bg, fontFamily: MONO, fontSize: 16.5, lineHeight: '32px', color: fg }}>
+      <div key={`${kind}-${num}-${code}`} style={{ display: 'flex', background: bg, fontFamily: MONO, fontSize: 16.5, lineHeight: '34px', color: fg }}>
         <span style={{ width: 54, textAlign: 'right', paddingRight: 12, background: gutterBg, color: 'rgba(31,35,40,0.45)', flexShrink: 0 }}>{num}</span>
         <span style={{ width: 28, textAlign: 'center', fontWeight: 700, flexShrink: 0 }}>{sig}</span>
         <span style={{ whiteSpace: 'pre', paddingRight: 16 }}>{code}</span>
       </div>
     );
   };
+  const diffCard = (file: string, tag: string, stat: React.ReactNode, lines: React.ReactNode, mb = 0) => (
+    <div style={{ border: '1px solid #D0D7DE', borderRadius: 10, overflow: 'hidden', marginBottom: mb }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 18px', background: '#F6F8FA', borderBottom: '1px solid #D0D7DE' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span style={{ fontFamily: MONO, fontSize: 16, fontWeight: 650, color: '#1F2328' }}>{file}</span>
+          <span style={{ fontSize: 14, fontWeight: 550, color: EMERALD_INK, background: '#EAF8EF', borderRadius: 999, padding: '2px 10px' }}>{tag}</span>
+        </div>
+        <span style={{ fontFamily: MONO, fontSize: 15, fontWeight: 600 }}>{stat}</span>
+      </div>
+      {lines}
+    </div>
+  );
 
   return (
     <ResultShell
       frame={frame}
       lang={lang}
-      height={816}
-      top={142}
       toolbar={
         <div
           style={{
@@ -821,92 +837,11 @@ const GitHubPRWindow: React.FC<{ lang: Lang; frame: number }> = ({ lang, frame }
           <span>github.com/studio/web/pull/142</span>
         </div>
       }
-    >
-      <div style={{ padding: '30px 46px 32px', flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', background: '#FFFFFF' }}>
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12, color: '#656D76', fontSize: 16 }}>
-            <svg width={22} height={22} viewBox="0 0 16 16" fill="#1F2328">
-              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-            </svg>
-            <span>studio</span>
-            <span>/</span>
-            <span style={{ fontWeight: 650, color: '#1F2328' }}>web</span>
-            <span>·</span>
-            <span>Pull requests</span>
-          </div>
-
-          <div style={{ fontSize: lang === 'en' ? 32 : 31, fontWeight: 650, color: '#1F2328', letterSpacing: '-0.02em', lineHeight: 1.25, marginBottom: 14 }}>
-            <span>{c.title}</span> <span style={{ fontWeight: 400, color: '#656D76' }}>#142</span>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingBottom: 20, marginBottom: 22, borderBottom: '1px solid #D0D7DE' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 16, color: '#656D76' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, padding: '6px 14px', borderRadius: 999, background: '#6E7781', color: '#FFFFFF', fontSize: 15, fontWeight: 600 }}>
-                <svg width={15} height={15} viewBox="0 0 16 16" fill="#FFFFFF">
-                  <path d="M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z" />
-                </svg>
-                {c.draft}
-              </span>
-              <span style={{ fontWeight: 600, color: '#1F2328' }}>momo-agent</span>
-              <span>{c.metaPre}</span>
-              <span style={branchChip}>main</span>
-              <span>{c.metaFrom}</span>
-              <span style={branchChip}>signup/two-steps</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontFamily: MONO, fontSize: 16, fontWeight: 600 }}>
-              <span style={{ fontFamily: sansOf(lang), fontWeight: 500, color: '#656D76' }}>{c.files}</span>
-              <span style={{ color: '#1A7F37' }}>+48</span>
-              <span style={{ color: '#CF222E' }}>−91</span>
-            </div>
-          </div>
-
-          <div style={{ border: '1px solid #D0D7DE', borderRadius: 10, overflow: 'hidden', marginBottom: 16 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 18px', background: '#F6F8FA', borderBottom: '1px solid #D0D7DE' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <span style={{ fontFamily: MONO, fontSize: 16, fontWeight: 650, color: '#1F2328' }}>src/auth/SignupFlow.tsx</span>
-                <span style={{ fontSize: 14, fontWeight: 550, color: EMERALD_INK, background: '#EAF8EF', borderRadius: 999, padding: '2px 10px' }}>{c.tag1}</span>
-              </div>
-              <span style={{ fontFamily: MONO, fontSize: 15, fontWeight: 600 }}>
-                <span style={{ color: '#1A7F37', marginRight: 8 }}>+32</span>
-                <span style={{ color: '#CF222E' }}>−91</span>
-              </span>
-            </div>
-            {diffLine('del', '24', 'const STEPS = [Email, Code, Profile, Team, TemplatePicker];')}
-            {diffLine('add', '24', 'const STEPS = [EmailStep, VerificationCodeStep];')}
-          </div>
-
-          <div style={{ border: '1px solid #D0D7DE', borderRadius: 10, overflow: 'hidden' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 18px', background: '#F6F8FA', borderBottom: '1px solid #D0D7DE' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <span style={{ fontFamily: MONO, fontSize: 16, fontWeight: 650, color: '#1F2328' }}>src/projects/NewProjectModal.tsx</span>
-                <span style={{ fontSize: 14, fontWeight: 550, color: EMERALD_INK, background: '#EAF8EF', borderRadius: 999, padding: '2px 10px' }}>{c.tag2}</span>
-              </div>
-              <span style={{ fontFamily: MONO, fontSize: 15, fontWeight: 600, color: '#1A7F37' }}>+16</span>
-            </div>
-            {diffLine('ctx', '18', 'export function NewProjectModal({ isFirstProject }: Props) {')}
-            {diffLine('add', '19', '  if (isFirstProject) return <TemplatePicker onSelect={create} />;')}
-            {diffLine('ctx', '20', '  return <BlankProjectForm onSubmit={create} />;')}
-          </div>
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '15px 22px',
-            borderRadius: 12,
-            background: '#F6F8FA',
-            border: '1px solid #D0D7DE',
-            opacity: clamp(checkP * 1.6),
-            transform: checkP < 1 ? `translateY(${mix(checkP, 12, 0)}px)` : undefined,
-          }}
-        >
+      footer={
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '15px 22px', borderRadius: 12, background: '#F6F8FA', border: '1px solid #D0D7DE' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
             <div style={{ width: 32, height: 32, borderRadius: 99, background: '#1F883D', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              <svg width={18} height={18} viewBox="0 0 16 16" fill="none" stroke="#FFFFFF" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round">
-                <path d="M3.2 8.4 L6.4 11.6 L12.8 4.8" />
-              </svg>
+              <CheckIcon size={18} />
             </div>
             <div>
               <div style={{ fontSize: 17, fontWeight: 650, color: '#1F2328' }}>{c.checksTitle}</div>
@@ -915,123 +850,82 @@ const GitHubPRWindow: React.FC<{ lang: Lang; frame: number }> = ({ lang, frame }
           </div>
           <div style={{ padding: '9px 18px', borderRadius: 8, background: '#1F883D', color: '#FFFFFF', fontSize: 15.5, fontWeight: 600 }}>{c.cta}</div>
         </div>
+      }
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12, color: '#656D76', fontSize: 16 }}>
+        <svg width={22} height={22} viewBox="0 0 16 16" fill="#1F2328">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+        </svg>
+        <span>studio</span>
+        <span>/</span>
+        <span style={{ fontWeight: 650, color: '#1F2328' }}>web</span>
+        <span>·</span>
+        <span>Pull requests</span>
       </div>
+
+      <div style={{ fontSize: lang === 'en' ? 32 : 31, fontWeight: 650, color: '#1F2328', letterSpacing: '-0.02em', lineHeight: 1.25, marginBottom: 14 }}>
+        <span>{c.title}</span> <span style={{ fontWeight: 400, color: '#656D76' }}>#142</span>
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingBottom: 18, marginBottom: 20, borderBottom: '1px solid #D0D7DE' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 16, color: '#656D76' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, padding: '6px 14px', borderRadius: 999, background: '#6E7781', color: '#FFFFFF', fontSize: 15, fontWeight: 600 }}>
+            <svg width={15} height={15} viewBox="0 0 16 16" fill="#FFFFFF">
+              <path d="M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Zm0-4.25a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z" />
+            </svg>
+            {c.draft}
+          </span>
+          <span style={{ fontWeight: 600, color: '#1F2328' }}>momo-agent</span>
+          <span>{c.metaPre}</span>
+          <span style={branchChip}>main</span>
+          <span>{c.metaFrom}</span>
+          <span style={branchChip}>signup/two-steps</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontFamily: MONO, fontSize: 16, fontWeight: 600 }}>
+          <span style={{ fontFamily: sansOf(lang), fontWeight: 500, color: '#656D76' }}>{c.files}</span>
+          <span style={{ color: '#1A7F37' }}>+48</span>
+          <span style={{ color: '#CF222E' }}>−91</span>
+        </div>
+      </div>
+
+      {diffCard(
+        'src/auth/SignupFlow.tsx',
+        c.tag1,
+        <>
+          <span style={{ color: '#1A7F37', marginRight: 8 }}>+32</span>
+          <span style={{ color: '#CF222E' }}>−91</span>
+        </>,
+        <>
+          {diffLine('del', '24', 'const STEPS = [Email, Code, Profile, Team, TemplatePicker];')}
+          {diffLine('add', '24', 'const STEPS = [EmailStep, VerificationCodeStep];')}
+        </>,
+        18,
+      )}
+      {diffCard(
+        'src/projects/NewProjectModal.tsx',
+        c.tag2,
+        <span style={{ color: '#1A7F37' }}>+16</span>,
+        <>
+          {diffLine('ctx', '18', 'export function NewProjectModal({ isFirstProject }: Props) {')}
+          {diffLine('add', '19', '  if (isFirstProject) return <TemplatePicker onSelect={create} />;')}
+          {diffLine('ctx', '20', '  return <BlankProjectForm onSubmit={create} />;')}
+        </>,
+      )}
     </ResultShell>
   );
 };
 
 // Act 4 (`followup`): Lifelike Apple Mail (Sent, PDF attached, CC Claire) + Apple Calendar Invite confirmation
 const MailCalendarWindow: React.FC<{ lang: Lang; frame: number }> = ({ lang, frame }) => {
-  if (frame < T.resultOpen) return null;
   const c = MAIL_COPY[lang];
-  const calP = at(frame, T.resultConfirm, 10, ease.expoOut);
-
   return (
     <ResultShell
       frame={frame}
       lang={lang}
-      height={816}
-      top={142}
       toolbar={<span style={{ fontSize: 15.5, fontWeight: 560, color: SECONDARY }}>{c.mailbox}</span>}
-    >
-      <div style={{ padding: '32px 50px 34px', flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', background: '#FFFFFF' }}>
-        <div>
-          {/* Subject + Sent pill */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
-            <div style={{ fontSize: lang === 'en' ? 31 : 30, fontWeight: 650, color: INK, letterSpacing: '-0.02em' }}>{c.subject}</div>
-            <span
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 7,
-                padding: '6px 15px',
-                borderRadius: 999,
-                background: '#EAF8EF',
-                color: EMERALD_INK,
-                fontSize: 15.5,
-                fontWeight: 650,
-                border: '1px solid rgba(34,184,84,0.28)',
-              }}
-            >
-              <svg width={15} height={15} viewBox="0 0 16 16" fill="none" stroke={EMERALD_INK} strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
-                <path d="M3 8.4 L6.4 11.8 L13 4.6" />
-              </svg>
-              {c.sentBadge}
-            </span>
-          </div>
-
-          {/* To + CC rows (highlighting the last-second CC Claire / 抄送林总监!) */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 11, paddingBottom: 22, marginBottom: 24, borderBottom: '1px solid rgba(0,0,0,0.08)', fontSize: 17 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-              <span style={{ width: 64, color: MUTED, fontWeight: 500 }}>{c.toLabel}</span>
-              <span style={{ color: INK, fontWeight: 520, background: '#F4F4F6', borderRadius: 8, padding: '4px 12px' }}>{c.toVal}</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-              <span style={{ width: 64, color: MUTED, fontWeight: 500 }}>{c.ccLabel}</span>
-              <span style={{ color: EMERALD_INK, fontWeight: 600, background: '#EAF8EF', border: '1px solid rgba(34,184,84,0.28)', borderRadius: 8, padding: '4px 12px' }}>
-                {c.ccVal}
-              </span>
-            </div>
-          </div>
-
-          {/* Clean natural email body */}
-          <div style={{ fontSize: 21, lineHeight: 1.58, color: INK, marginBottom: 26, fontWeight: 430 }}>
-            <div style={{ marginBottom: 10 }}>{c.body1}</div>
-            <div>{c.body2}</div>
-          </div>
-
-          {/* Attached PDF proposal chip */}
-          <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 15,
-              padding: '13px 20px',
-              borderRadius: 14,
-              background: '#F7F7F9',
-              border: '1px solid rgba(0,0,0,0.08)',
-            }}
-          >
-            <div
-              style={{
-                width: 40,
-                height: 44,
-                borderRadius: 9,
-                background: '#E5484D',
-                color: '#FFFFFF',
-                fontFamily: MONO,
-                fontSize: 12.5,
-                fontWeight: 700,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              PDF
-            </div>
-            <div>
-              <div style={{ fontSize: 17, fontWeight: 620, color: INK }}>{c.fileName}</div>
-              <div style={{ fontSize: 14.5, color: SECONDARY, marginTop: 2 }}>{c.fileMeta}</div>
-            </div>
-          </div>
-        </div>
-
-        {/* Embedded Apple Calendar Invite confirmation card (Thu 10:00 AM, moved from Tue!) */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '18px 24px',
-            borderRadius: 16,
-            background: '#F7F7F9',
-            border: '1px solid rgba(0,0,0,0.08)',
-            opacity: clamp(calP * 1.6),
-            transform: calP < 1 ? `translateY(${mix(calP, 12, 0)}px)` : undefined,
-          }}
-        >
+      footer={
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '16px 24px', borderRadius: 16, background: '#F7F7F9', border: '1px solid rgba(0,0,0,0.08)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
-            {/* Authentic Apple Calendar mini tile */}
             <div style={{ width: 52, height: 52, borderRadius: 12, overflow: 'hidden', background: '#FFFFFF', border: '1px solid rgba(0,0,0,0.10)', boxShadow: '0 2px 6px rgba(0,0,0,0.06)', flexShrink: 0 }}>
               <div style={{ height: 17, background: '#FF3B30', color: '#FFFFFF', fontSize: 10.5, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center', letterSpacing: '0.02em' }}>
                 {c.calMonth}
@@ -1045,24 +939,47 @@ const MailCalendarWindow: React.FC<{ lang: Lang; frame: number }> = ({ lang, fra
               <div style={{ fontSize: 15, color: SECONDARY, marginTop: 3 }}>{c.calSub}</div>
             </div>
           </div>
-          <span
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 7,
-              padding: '8px 16px',
-              borderRadius: 999,
-              background: '#1F883D',
-              color: '#FFFFFF',
-              fontSize: 15,
-              fontWeight: 600,
-            }}
-          >
-            <svg width={15} height={15} viewBox="0 0 16 16" fill="none" stroke="#FFFFFF" strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round">
-              <path d="M3 8.4 L6.4 11.8 L13 4.6" />
-            </svg>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, padding: '8px 16px', borderRadius: 999, background: '#1F883D', color: '#FFFFFF', fontSize: 15, fontWeight: 600 }}>
+            <CheckIcon />
             {c.calBadge}
           </span>
+        </div>
+      }
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 18 }}>
+        <div style={{ fontSize: lang === 'en' ? 31 : 30, fontWeight: 650, color: INK, letterSpacing: '-0.02em' }}>{c.subject}</div>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, padding: '6px 15px', borderRadius: 999, background: '#EAF8EF', color: EMERALD_INK, fontSize: 15.5, fontWeight: 650, border: '1px solid rgba(34,184,84,0.28)' }}>
+          <CheckIcon color={EMERALD_INK} />
+          {c.sentBadge}
+        </span>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingBottom: 18, marginBottom: 22, borderBottom: '1px solid rgba(0,0,0,0.08)', fontSize: 17 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+          <span style={{ width: 64, color: MUTED, fontWeight: 500 }}>{c.toLabel}</span>
+          <span style={{ color: INK, fontWeight: 520, background: '#F4F4F6', borderRadius: 8, padding: '4px 12px' }}>{c.toVal}</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+          <span style={{ width: 64, color: MUTED, fontWeight: 500 }}>{c.ccLabel}</span>
+          <span style={{ color: EMERALD_INK, fontWeight: 600, background: '#EAF8EF', border: '1px solid rgba(34,184,84,0.28)', borderRadius: 8, padding: '4px 12px' }}>
+            {c.ccVal}
+          </span>
+        </div>
+      </div>
+
+      <div style={{ fontSize: 20.5, lineHeight: 1.56, color: INK, marginBottom: 24, fontWeight: 400 }}>
+        <div style={{ marginBottom: 10 }}>{c.body1}</div>
+        <div style={{ marginBottom: 10 }}>{c.body2}</div>
+        <div>{c.body3}</div>
+      </div>
+
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 15, padding: '12px 20px', borderRadius: 14, background: '#F7F7F9', border: '1px solid rgba(0,0,0,0.08)' }}>
+        <div style={{ width: 40, height: 44, borderRadius: 9, background: '#E5484D', color: '#FFFFFF', fontFamily: MONO, fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          PDF
+        </div>
+        <div>
+          <div style={{ fontSize: 17, fontWeight: 620, color: INK }}>{c.fileName}</div>
+          <div style={{ fontSize: 14.5, color: SECONDARY, marginTop: 2 }}>{c.fileMeta}</div>
         </div>
       </div>
     </ResultShell>
@@ -1072,7 +989,7 @@ const MailCalendarWindow: React.FC<{ lang: Lang; frame: number }> = ({ lang, fra
 const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number }> = ({ scenario, lang, frame }) => {
   const s = SCENARIOS[scenario][lang];
   const img = (state: 'card' | 'decided') => staticFile(`mac/${s.prefix}-${lang}-${state}.png`);
-  const b = s.button;
+  const b = { ...BTN, w: s.buttonW };
   const winIn = at(frame, T.cutToMac, 14, ease.expoOut);
   const resRecede = at(frame, T.resultOpen, 14, ease.expoOut);
   const press = at(frame, T.click - 3, 3, ease.out) - at(frame, T.click, 6, ease.out);
@@ -1099,11 +1016,11 @@ const MacDesktopScene: React.FC<{ scenario: Scenario; lang: Lang; frame: number 
           background: '#FFFFFF',
           transform:
             resRecede > 0
-              ? `translateY(${mix(resRecede, 0, -14)}px) scale(${mix(resRecede, 1, 0.965)})`
+              ? `translateY(${mix(resRecede, 0, -10)}px) scale(${mix(resRecede, 1, 0.86)})`
               : winIn < 1
                 ? `translateY(${mix(winIn, 24, 0)}px)`
                 : undefined,
-          transformOrigin: '50% 35%',
+          transformOrigin: '50% 0%',
           opacity: mix(resRecede, 1, 0.72),
           boxShadow: '0 0 0 1px rgba(0,0,0,.13), 0 42px 92px rgba(15,23,42,.16), 0 10px 26px rgba(15,23,42,.07)',
         }}

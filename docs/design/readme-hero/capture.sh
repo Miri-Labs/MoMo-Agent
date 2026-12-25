@@ -9,36 +9,39 @@ REPO=${0:A:h:h:h:h}
 DEMO=$REPO/docs/design/readme-showcase/demo
 srv=""; dir=""
 trap '[[ -n $srv ]] && kill $srv 2>/dev/null || true; [[ -n $dir ]] && rm -rf "$dir"' EXIT
-mkdir -p $FILM/public/mac $FILM/public/watch $FILM/public/scenes
+mkdir -p "$FILM/public/mac" "$FILM/public/watch" "$FILM/public/scenes"
 port=19470
 for scenario in lunch-pr lunch-followup; do
   [ $scenario = lunch-pr ] && prefix="mac" || prefix="mac-followup"
   for lang in en zh; do
     for state in card decided; do
       port=$((port + 10)); dir=$(mktemp -d)
-      args=(--lang $lang --port $port --dir $dir --chat $scenario)
+      args=(--lang $lang --port $port --dir "$dir" --chat $scenario)
       [ $state = decided ] && args+=(--decided)
-      uv run --quiet --with aiohttp python3 $DEMO/server.py "${args[@]}" >/dev/null 2>&1 &
+      uv run --quiet --with aiohttp python3 "$DEMO/server.py" "${args[@]}" >"$dir/server.log" 2>&1 &
       srv=$!
-      for _ in {1..50}; do [ -f $dir/mac/connection.json ] && break; sleep 0.2; done
-      [ -f $dir/mac/connection.json ] || { echo "demo server failed to start on port $port" >&2; exit 1; }
-      kill -0 $srv 2>/dev/null || { echo "demo server exited after startup on port $port" >&2; exit 1; }
+      for _ in {1..50}; do [ -f "$dir/mac/connection.json" ] && break; sleep 0.2; done
+      if [ ! -f "$dir/mac/connection.json" ] || ! kill -0 $srv 2>/dev/null; then
+        echo "demo server failed on port $port ($scenario $lang $state):" >&2
+        cat "$dir/server.log" >&2
+        exit 1
+      fi
       [ $lang = en ] && applang=en locale=en_US || { applang=zh-Hans; locale=zh_CN; }
-      out=$FILM/public/mac/$prefix-$lang-$state.png
-      rm -f $out
-      TZ=Asia/Shanghai MOMO_UI_PREVIEW=1 MOMO_PREVIEW_SIZE=820x620 "$APP" --data-dir $dir/mac --selection chat --snapshot $out \
+      out="$FILM/public/mac/$prefix-$lang-$state.png"
+      rm -f "$out"
+      TZ=Asia/Shanghai MOMO_UI_PREVIEW=1 MOMO_PREVIEW_SIZE=820x620 "$APP" --data-dir "$dir/mac" --selection chat --snapshot "$out" \
         -AppleLanguages "($applang)" -AppleLocale $locale >/dev/null 2>&1 || true
       kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
       rm -rf "$dir"; dir=""
-      [ -s $out ] || { echo "capture failed: $scenario $lang $state" >&2; exit 1; }
+      [ -s "$out" ] || { echo "capture failed: $scenario $lang $state" >&2; exit 1; }
     done
   done
 done
-cp $BEZELS/watch-s11-slate.png $FILM/public/watch/bezel.png
-cp $REPO/Apps/WatchApp/Resources/Assets.xcassets/MoMoWatchMark.imageset/MoMoWatchMark.svg $FILM/public/watch/mark.svg
-cp $REPO/docs/design/readme-hero/scenes/lunch-table.jpg $FILM/public/scenes/lunch-table.jpg
-cp $REPO/docs/design/readme-hero/scenes/mac-wallpaper.jpg $FILM/public/scenes/mac-wallpaper.jpg
-uv run --quiet --with pillow python3 - $REPO/docs/design/readme-showcase/screens $FILM/public/watch <<'EOF'
+cp "$BEZELS/watch-s11-slate.png" "$FILM/public/watch/bezel.png"
+cp "$REPO/Apps/WatchApp/Resources/Assets.xcassets/MoMoWatchMark.imageset/MoMoWatchMark.svg" "$FILM/public/watch/mark.svg"
+cp "$REPO/docs/design/readme-hero/scenes/lunch-table.jpg" "$FILM/public/scenes/lunch-table.jpg"
+cp "$REPO/docs/design/readme-hero/scenes/mac-wallpaper.jpg" "$FILM/public/scenes/mac-wallpaper.jpg"
+uv run --quiet --with pillow python3 - "$REPO/docs/design/readme-showcase/screens" "$FILM/public/watch" <<'EOF'
 import sys
 from PIL import Image, ImageDraw
 src, out = sys.argv[1:]

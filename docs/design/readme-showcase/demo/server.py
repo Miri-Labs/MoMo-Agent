@@ -71,11 +71,12 @@ def main():
     session_id = "momo-main-" + assistant_lower
 
     # Chat
+    CHATS = {"showcase": ("chat", None), "lunch-pr": ("lunch_pr", "open-pr"), "lunch-followup": ("lunch_followup", "send-followup")}
     messages, runs = [], []
     run = None
-    chat_key = {"showcase": "chat", "lunch-pr": "lunch_pr", "lunch-followup": "lunch_followup"}[a.chat]
+    chat_key, card_id = CHATS[a.chat]
     chat = list(c[chat_key])
-    if a.decided:
+    if a.decided and card_id:
         chat.append(c[f"{chat_key}_opened"])
     for seq, (hour, role, text) in enumerate(chat, start=1):
         if role == "user":
@@ -83,10 +84,9 @@ def main():
             runs.append(dict(run_id=run, session_id=session_id, status="completed", output=None, error=None, created_at=at(hour)))
         messages.append(dict(id=f"m{seq}", seq=seq, role=role, content=text, created_at=at(hour), run_id=run, operation_id=None))
     last_seq = messages[-1]["seq"] if messages else 0
-    card_id = "open-pr" if a.chat == "lunch-pr" else "send-followup"
     choice_states = {f"m1:{card_id}": dict(message_id="m1", card_key=card_id, card_id=card_id, card_kind="decision",
                                            disposition="proceed", status="submitted", updated_at=at(14.9))
-                     } if a.decided else {}
+                     } if a.decided and card_id else {}
 
     # Today
     images = HERE / "images"

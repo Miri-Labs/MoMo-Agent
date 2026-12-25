@@ -117,7 +117,7 @@ ZH = {
         '"submit_label": "发送并预约", "dismiss_label": "稍后"}\n'
         "```")],
     "lunch_followup_opened": (14.82, "assistant",
-        "已全部发出：报价邮件已发送（已抄送林总监），周四 10:00 会议已加入 **日历**。"),
+        "已全部发出：报价邮件已发送（已抄送林总监），周四 10:00 会议已加入**日历**。"),
     "stickers": [
         # (file, hour_start, hour_end, place, summary, lat, lon)
         ("sticker-morning.png", 8.15, 8.5, "家", "早上在书桌前过发布说明", 39.9925, 116.4740),
@@ -237,7 +237,7 @@ EN = {
     "lunch_pr_opened": (14.82, "assistant",
         "Draft PR opened: **`studio/web#142`** — two-step signup with the template picker on a user’s first project."),
     "lunch_followup": [(14.8, "assistant",
-        "**Heard you promise Alex the Q4 proposal at lunch — I prepared the email.**\n\n"
+        "**Heard you promise Alex the Q4 proposal over coffee — I prepared the email.**\n\n"
         "Attached the PDF, moved the meeting to Thursday at 10 AM as he asked, and added Claire on CC. Ready whenever you are.\n\n"
         "```momo-choices\n"
         '{"id": "send-followup", "kind": "decision", "title": "Send this email and Thursday’s invite?", '
