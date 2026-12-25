@@ -57,7 +57,7 @@ def _ends_with(text: str, phrase: str) -> bool:
 
 @dataclass(frozen=True)
 class EndpointConfig:
-    """Numbers Xiaomeng set on 2026-12-21 as starting values; tune them from use."""
+    """Starting values agreed in design; tune them from use."""
 
     min_wait_s: float = 1.0
     max_wait_s: float = 3.0
