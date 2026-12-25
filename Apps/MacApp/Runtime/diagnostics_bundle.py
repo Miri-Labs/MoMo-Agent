@@ -19,6 +19,7 @@ import logging
 import os
 from pathlib import Path
 import platform
+import re
 import sqlite3
 import sys
 import time
@@ -317,6 +318,7 @@ def _read_context_db_stats(data: Path) -> dict[str, Any]:
         return {
             "present": True,
             "db_size_mb": round(db_path.stat().st_size / (1024 * 1024), 2),
+            "active_jobs": sum(states.get(s, 0) for s in ("pending", "running", "waiting_provider")),
             "job_states": states,
             "stale_unadmitted_jobs": int(stale_unadmitted),
         }
@@ -461,6 +463,41 @@ def _sanitize_master_session(raw: Any) -> dict[str, Any] | None:
     return out or None
 
 
+_OPERATIONAL_STOP_REASONS = frozenset({
+    "gateway_restarted",
+    "已停止",
+    "已由新任务替代",
+    "主人要求停止",
+})
+_NOTEBOOK_REL_PATH_RE = re.compile(
+    r"(?:memories|people|projects|journal|events)/[^\s：:）)》\"'<>]+",
+    re.I,
+)
+
+
+def _ticket_outcome_and_reason(ticket: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return `(raw_outcome, sanitized_operational_reason)` without leaking LLM/user text."""
+    ended = ticket.get("ended")
+    raw_outcome = ended.get("outcome") if isinstance(ended, dict) else ticket.get("outcome")
+    norm_outcome = str(raw_outcome or "").strip().lower()
+    if not isinstance(ended, dict):
+        return raw_outcome, None
+    raw_reason = ended.get("reason")
+    if not isinstance(raw_reason, str) or not raw_reason.strip():
+        return raw_outcome, None
+    reason = raw_reason.strip()
+    if reason == "staleAttentionExpired":
+        return raw_outcome, reason
+    if reason.lower().startswith("superseded by "):
+        return raw_outcome, "superseded"
+    if norm_outcome in ("stopped", "cancelled", "canceled"):
+        return raw_outcome, (reason if reason in _OPERATIONAL_STOP_REASONS else None)
+    if norm_outcome in ("failed", "error"):
+        masked = _NOTEBOOK_REL_PATH_RE.sub("<notebook-path>", redact_paths(reason))
+        return raw_outcome, redact_text(masked, max_len=160)
+    return raw_outcome, None
+
+
 def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(gateway_state, dict):
         return None
@@ -509,15 +546,15 @@ def _sanitize_dsh_snapshot(gateway_state: dict[str, Any] | None) -> dict[str, An
     if isinstance(raw_tickets, list):
         tks: list[dict[str, Any]] = []
         for t in _select_newest_records(raw_tickets, limit=20, time_keys=("updatedAt", "createdAt")):
-            ended = t.get("ended")
+            outcome, ended_reason = _ticket_outcome_and_reason(t)
             tks.append({
                 "id": t.get("id"),
                 "state": t.get("state"),
                 "stage": t.get("stage"),
                 "action": t.get("action"),
                 "strength": t.get("strength"),
-                "outcome": ended.get("outcome") if isinstance(ended, dict) else t.get("outcome"),
-                "ended_reason": ended.get("reason") if isinstance(ended, dict) else None,
+                "outcome": outcome,
+                "ended_reason": ended_reason,
                 "resultDelivery": t.get("resultDelivery"),
                 "createdAt": t.get("createdAt"),
                 "updatedAt": t.get("updatedAt"),
@@ -595,6 +632,23 @@ def build_diagnostics_summary(
     dsh_snap = _sanitize_dsh_snapshot(gw)
     if dsh_snap:
         summary["live_orchestrator"] = dsh_snap
+    missing_err_runs = [
+        run for run in (summary["bridge"].get("recent_chat_runs") or ())
+        if run.get("status") == "failed" and not run.get("error") and run.get("ticket_id")
+    ]
+    raw_tickets = gw.get("tickets")
+    if missing_err_runs and isinstance(raw_tickets, list):
+        failed_ticket_reasons: dict[str, str] = {}
+        for t in raw_tickets:
+            if not isinstance(t, dict) or not t.get("id"):
+                continue
+            outcome, reason = _ticket_outcome_and_reason(t)
+            if str(outcome or "").strip().lower() in ("failed", "error") and reason:
+                failed_ticket_reasons[str(t["id"])] = reason
+        for run in missing_err_runs:
+            ticket_err = failed_ticket_reasons.get(str(run["ticket_id"]))
+            if ticket_err:
+                run["ticket_error"] = ticket_err
     clean_client = _sanitize_client_context(client_context)
     if clean_client:
         summary["client_context"] = clean_client
