@@ -164,6 +164,8 @@ final class WatchRuntime {
     @ObservationIgnored private var worker: Task<Int64, any Error>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     private var finalizing = false
+    @ObservationIgnored private var finalizationTask: Task<Void, any Error>?
+    @ObservationIgnored private var activeDeletingSessionID: UUID?
     private var startupFailureCleanup = false
     @ObservationIgnored private var reconciling = false
     @ObservationIgnored private var reconcileAgain = false
@@ -187,7 +189,6 @@ final class WatchRuntime {
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios.watchkitapp", category: "ArchiveRecovery")
     @ObservationIgnored private var completedSeconds: Double = 0
     @ObservationIgnored private var deferredInterruptionResume: UInt64?
-    @ObservationIgnored private var resetEngineAfterFinalization = false
     @ObservationIgnored private var controlCursors: [RecordingControlKind: Int64] = [:]
     @ObservationIgnored private var controlReceivers: [UUID: (deviceID: UUID, libraryInstanceID: UUID)] = [:]
     @ObservationIgnored private var fileScanCursor = PrioritizedFileScanCursor()
@@ -437,7 +438,7 @@ final class WatchRuntime {
             guard requiresStartTap, captureState.activity != .starting, captureState.activity != .recording else { return false }
             try await start()
         case .pause:
-            guard captureState.intent == .recording else { return false }
+            guard captureState.intent == .recording, captureState.activity != .failed else { return false }
             try await pause()
         case .resume:
             guard captureState.intent != .stopped,
@@ -962,13 +963,7 @@ final class WatchRuntime {
         }
     }
 
-    func pause() async throws {
-        guard let sessionID, captureState.intent == .recording else { throw WatchRuntimeError.noActiveSession }
-        guard !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
-        finalizing = true
-        defer { finalizing = false }
-        let event = makeDiagnostic(.paused, trigger: .user)
-        captureState.pause()
+    private func resetCaptureControls() {
         captureRecovery.cancel()
         interruptionHoldExpired = false
         cancelInterruptionHoldTimeout()
@@ -976,29 +971,55 @@ final class WatchRuntime {
         deferredInterruptionResume = nil
         inputLevel = 0
         captureMeter.reset()
-        var firstError: (any Error)?
-        do { try await saveDiagnostic(event) } catch { firstError = error }
-        do { try await store.saveIntent(.paused, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
-        do { try await finishEpoch(reason: .paused, alreadyFinalizing: true) } catch { if firstError == nil { firstError = error } }
-        await continuitySession.stop()
-        publishWidgetStatus()
-        if let firstError { throw firstError }
+    }
+
+    private func runFinalization(_ body: @escaping @MainActor () async throws -> Void) async throws {
+        guard !finalizing else { throw WatchRuntimeError.busy }
+        finalizing = true
+        let task = Task { @MainActor in
+            defer {
+                self.finalizing = false
+                self.finalizationTask = nil
+                self.activeDeletingSessionID = nil
+            }
+            try await body()
+        }
+        finalizationTask = task
+        try await task.value
+    }
+
+    func pause() async throws {
+        guard let sessionID, captureState.intent == .recording, captureState.activity != .failed else {
+            throw WatchRuntimeError.noActiveSession
+        }
+        guard !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
+        let event = makeDiagnostic(.paused, trigger: .user)
+        captureState.pause()
+        let generation = captureState.generation
+        resetCaptureControls()
+        try await runFinalization { [self] in
+            var firstError: (any Error)?
+            do { try await saveDiagnostic(event) } catch { firstError = error }
+            if captureState.generation == generation, captureState.intent == .paused, self.sessionID == sessionID {
+                do { try await store.saveIntent(.paused, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
+            }
+            do { try await finishEpochBody(reason: .paused) } catch { if firstError == nil { firstError = error } }
+            if let firstError { throw firstError }
+        }
     }
 
     func stop() async throws {
         guard let sessionID else { throw WatchRuntimeError.noActiveSession }
         let event = makeDiagnostic(.stopped, trigger: .user)
         captureState.stop()
-        captureRecovery.cancel()
-        interruptionHoldExpired = false
-        cancelInterruptionHoldTimeout()
-        requiresStartTap = true
-        deferredInterruptionResume = nil
-        inputLevel = 0
+        resetCaptureControls()
         var firstError: (any Error)?
         do { try await saveDiagnostic(event) } catch { firstError = error }
         do { try await store.saveIntent(.stopped, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
-        do { if !finalizing { try await finishEpoch(reason: .stopped) } } catch { if firstError == nil { firstError = error } }
+        do {
+            if let existing = finalizationTask { try await existing.value }
+            else { try await finishEpoch(reason: .stopped) }
+        } catch { if firstError == nil { firstError = error } }
         await continuitySession.stop()
         if let firstError { throw firstError }
     }
@@ -1317,20 +1338,21 @@ final class WatchRuntime {
 
     private func finishEpoch(reason: CaptureEndReason, deletingSession: UUID? = nil,
                              allowInputRouteChange: Bool = false,
-                             allowRecoverableStreamEnd: Bool = false,
-                             alreadyFinalizing: Bool = false) async throws {
-        if !alreadyFinalizing {
-            guard !finalizing else { throw WatchRuntimeError.busy }
-            finalizing = true
+                             allowRecoverableStreamEnd: Bool = false) async throws {
+        try await runFinalization { [self] in
+            try await finishEpochBody(reason: reason, deletingSession: deletingSession,
+                                      allowInputRouteChange: allowInputRouteChange,
+                                      allowRecoverableStreamEnd: allowRecoverableStreamEnd)
         }
+    }
+
+    private func finishEpochBody(reason: CaptureEndReason, deletingSession: UUID? = nil,
+                                 allowInputRouteChange: Bool = false,
+                                 allowRecoverableStreamEnd: Bool = false) async throws {
         let beganFinalizing = ProcessInfo.processInfo.systemUptime
         let ending = makeDiagnostic(.finalized, trigger: .lifecycle)
         inputLevel = 0
-        defer {
-            if resetEngineAfterFinalization { engine = AudioCaptureEngine(); resetEngineAfterFinalization = false }
-            if !alreadyFinalizing { finalizing = false }
-            recordEnergyIfDue(force: true)
-        }
+        defer { recordEnergyIfDue(force: true) }
         watchdog?.cancel(); watchdog = nil
         if let startup {
             let generation = startupGeneration
@@ -1348,6 +1370,7 @@ final class WatchRuntime {
         var inputRouteEnded = false
         var recoverableStreamEnded = false
         var frames: Int64 = 0
+        let effectiveDeletingSession = deletingSession ?? activeDeletingSessionID
         if let result {
             switch result {
             case .success(let count):
@@ -1364,7 +1387,7 @@ final class WatchRuntime {
                     recoverableStreamEnded = true
                     break
                 }
-                if let deletingSession, case RecordingError.deletedSession(let id) = error, id == deletingSession { break }
+                if let effectiveDeletingSession, case RecordingError.deletedSession(let id) = error, id == effectiveDeletingSession { break }
                 encodingError = error
             }
         }
@@ -1375,21 +1398,23 @@ final class WatchRuntime {
             do { try await rememberFailure(capacityError, starting: false) }
             catch { persistenceError = error }
         }
+        // Re-check intent after awaiting worker so a stop() preempting pause() seals with .stopped.
+        let effectiveReason: CaptureEndReason = (reason == .paused && captureState.intent == .stopped) ? .stopped : reason
         do {
             if let sessionID, let epochID {
                 if encodingError != nil || inputRouteEnded || recoverableStreamEnded {
                     try await store.recordEpochInterruption(sessionID: sessionID, epochID: epochID,
                         sourceDeviceID: sourceDeviceID, lastObservedFrame: max(observedFrames, frames),
-                        reason: encodingError == nil ? reason : .failed)
+                        reason: encodingError == nil ? effectiveReason : .failed)
                 } else {
                     try await store.recordEpochEnded(CaptureEpochEnded(sessionID: sessionID, epochID: epochID,
-                        sourceDeviceID: sourceDeviceID, endFrame: frames, reason: reason))
+                        sourceDeviceID: sourceDeviceID, endFrame: frames, reason: effectiveReason))
                 }
                 completedSeconds = try await store.sealedDuration(sessionID: sessionID)
             }
             epochID = nil
         } catch { if persistenceError == nil { persistenceError = error } }
-        let keepAudioSessionActive = (reason == .interrupted || reason == .failed)
+        let keepAudioSessionActive = (effectiveReason == .interrupted || effectiveReason == .failed)
             && captureState.intent == .recording && !requiresStartTap
         if keepAudioSessionActive {
             audioSession.microphoneGate.deactivate()
@@ -1430,19 +1455,19 @@ final class WatchRuntime {
             switch result {
             case .failure(let error) where error as? AudioCaptureError == .discontinuousInput:
                 await captureDisrupted(code: .discontinuousInput, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             case .failure(let error) where error as? AudioCaptureError == .bufferOverflow:
                 await captureDisrupted(code: .inputOverflow, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             case .failure(let error) where error as? AudioCaptureError == .notRunning:
                 await captureDisrupted(code: .inputEnded, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             case .success:
                 await captureDisrupted(code: .inputEnded, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             default:
                 break
@@ -1536,7 +1561,6 @@ final class WatchRuntime {
         case .mediaServicesReset:
             audioInterruptionActive = false
             if finalizing {
-                resetEngineAfterFinalization = true
                 if !requiresStartTap, captureState.intent == .recording {
                     deferredInterruptionResume = captureState.generation
                 }
@@ -1546,14 +1570,14 @@ final class WatchRuntime {
                 await recoverCapture(generation: captureState.generation)
                 return
             }
-            guard captureState.intent == .recording else { engine = AudioCaptureEngine(); return }
+            guard captureState.intent == .recording else { return }
             await captureDisrupted(code: .mediaServicesReset, trigger: .audioSession, recover: true,
-                                   replaceEngine: true, allowInputRouteChange: true)
+                                   allowInputRouteChange: true)
         }
     }
 
     private func captureDisrupted(code: CaptureDiagnosticCode, trigger: CaptureDiagnosticTrigger, recover: Bool,
-                                  routeChangeReason: UInt? = nil, replaceEngine: Bool = false,
+                                  routeChangeReason: UInt? = nil,
                                   allowInputRouteChange: Bool = false,
                                   allowRecoverableStreamEnd: Bool = false) async {
         guard captureState.intent == .recording, !finalizing,
@@ -1572,7 +1596,6 @@ final class WatchRuntime {
             }
             catch { if firstError == nil { firstError = error } }
             if let firstError { throw firstError }
-            if replaceEngine { engine = AudioCaptureEngine() }
             if code == .encoderStalled {
                 cancelInterruptionHoldTimeout()
                 await continuitySession.stop()
@@ -1619,7 +1642,6 @@ final class WatchRuntime {
                   self.captureState.generation == generation,
                   !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
                   !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
-            self.engine = AudioCaptureEngine()
             do {
                 try await self.launchEpoch(resuming: true, trigger: .recovery,
                                            recoverInterruptedSession: recoverInterruptedSession)
@@ -2880,7 +2902,8 @@ final class WatchRuntime {
         let receiver = try await store.boundReceiver()
         let sampledAtUptime = ProcessInfo.processInfo.systemUptime
         let sampleUptime = observedSampleUptime
-        let sampled = epochID != nil && sampleUptime != nil
+        let activity = observedCaptureActivity
+        let sampled = (activity == .recording || activity == .preparing) && epochID != nil && sampleUptime != nil
         let device = WKInterfaceDevice.current()
         if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
         let rawBattery = device.batteryLevel
@@ -2949,9 +2972,10 @@ final class WatchRuntime {
     private func publishWidgetStatus() {
         guard let widgetPublisher else { return }
         let uptime = ProcessInfo.processInfo.systemUptime, date = Date()
-        let sampleAt = epochID == nil ? nil : observedSampleUptime.map { date.addingTimeInterval(-max(0, uptime - $0)) }
+        let activity = observedCaptureActivity
+        let sampleAt = (activity == .recording && epochID != nil) ? observedSampleUptime.map { date.addingTimeInterval(-max(0, uptime - $0)) } : nil
         let snapshot = WatchWidgetSnapshot(runtimeID: diagnosticRunID, generation: captureState.generation,
-            observedAt: date, sessionID: sessionID, activity: observedCaptureActivity,
+            observedAt: date, sessionID: sessionID, activity: activity,
             capturedDuration: sessionID == nil ? 0 : max(elapsedSeconds, sealedSeconds),
             pendingChunkCount: widgetHasQueueObservation ? pendingChunkCount : nil,
             lastSampleAt: sampleAt, revision: widgetRevision + 1)
@@ -3029,7 +3053,12 @@ final class WatchRuntime {
         if sessionID == deletion.sessionID {
             captureState.stop()
             captureRecovery.cancel()
-            try await finishEpoch(reason: .stopped, deletingSession: deletion.sessionID)
+            activeDeletingSessionID = deletion.sessionID
+            if let existing = finalizationTask {
+                try await existing.value
+            } else {
+                try await finishEpoch(reason: .stopped, deletingSession: deletion.sessionID)
+            }
             sessionID = nil
         }
         // The deletion and capture stop are durable; bulk file cleanup can wait for foreground recovery.

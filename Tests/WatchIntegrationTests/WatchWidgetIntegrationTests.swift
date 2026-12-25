@@ -108,6 +108,7 @@ final class WatchWidgetIntegrationTests: XCTestCase {
         var iterator = snapshots.makeAsyncIterator()
         let firstLive = await iterator.next()
         let live = try XCTUnwrap(firstLive)
+        XCTAssertEqual(live.activity, .recording)
 
         // Stale runtime ID must be rejected.
         let stale = WatchWidgetRequest(action: .pause, runtimeID: UUID(), generation: live.generation, sessionID: live.sessionID)
@@ -115,15 +116,27 @@ final class WatchWidgetIntegrationTests: XCTestCase {
         XCTAssertFalse(staleHandled)
         XCTAssertEqual(runtime.captureState.intent, .recording)
 
-        // Matching pause pauses the live recording and rejects a duplicate pause.
+        // Matching pause pauses the live recording, publishes a clean .paused snapshot without stale lastSampleAt,
+        // and rejects a duplicate pause.
         let pauseHandled = try await runtime.performWidgetRequest(live.request(.pause))
         XCTAssertTrue(pauseHandled)
         XCTAssertEqual(runtime.captureState.intent, .paused)
         XCTAssertNil(runtime.epochID)
         let nextSnapshot = await iterator.next()
         let pausedSnapshot = try XCTUnwrap(nextSnapshot)
+        XCTAssertEqual(pausedSnapshot.activity, .paused)
+        XCTAssertNil(pausedSnapshot.lastSampleAt, "Paused widget snapshot must not retain a live lastSampleAt.")
         let duplicatePauseHandled = try await runtime.performWidgetRequest(pausedSnapshot.request(.pause))
         XCTAssertFalse(duplicatePauseHandled)
+
+        // Stopped sessions must also reject widget pause requests.
+        try await runtime.stop()
+        let stoppedNext = await iterator.next()
+        let stoppedSnapshot = try XCTUnwrap(stoppedNext)
+        XCTAssertEqual(stoppedSnapshot.activity, .stopped)
+        let stoppedPauseHandled = try await runtime.performWidgetRequest(stoppedSnapshot.request(.pause))
+        XCTAssertFalse(stoppedPauseHandled)
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
     }
 
     func testSuspendedWidgetWriterDoesNotBlockRuntimeBootstrap() async throws {

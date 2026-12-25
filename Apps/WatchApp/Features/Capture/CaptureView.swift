@@ -87,7 +87,7 @@ struct CaptureView: View {
                     .ignoresSafeArea()
                 }
             }
-            .toolbar(shouldHideNavigationBar ? .hidden : .visible, for: .navigationBar)
+            .toolbar(showingWatchFace && (!faceControlsVisible || isLuminanceReduced) ? .hidden : .visible, for: .navigationBar)
             .toolbar {
                 // Reserve the leading slot in standard capture view so watchOS centers its system clock.
                 if !showingWatchFace {
@@ -180,13 +180,6 @@ struct CaptureView: View {
         .tint(MoMoPalette.ink)
     }
 
-    private var shouldHideNavigationBar: Bool {
-        if showingWatchFace {
-            return !faceControlsVisible || isLuminanceReduced
-        }
-        return false
-    }
-
     private var isRecording: Bool { runtime.captureActivity == .recording }
     private var canStopRecording: Bool { runtime.sessionID != nil && runtime.captureIntent != .stopped }
     private var showsCapacityStop: Bool {
@@ -218,7 +211,7 @@ struct CaptureView: View {
     }
     private var peekMode: MoMoPeekMode {
         if isLuminanceReduced { return .aod }
-        if !hasActiveSession { return .idle }
+        if !hasActiveSession || runtime.captureIntent == .stopped { return .idle }
         if showsRecoveryControl { return .interrupted }
         if isPaused { return .muted }
         if isActivelySyncing { return .syncing }
@@ -277,7 +270,7 @@ struct CaptureView: View {
         let bottomInset = max(10, size.height * 0.048)
         let captionSize = min(11.5, scaledMicroCaptionSize)
         let showsActiveChin = !isLuminanceReduced && hasActiveSession && !showsRecoveryControl
-        let cheekSlotSize = max(42, cheekButtonSize)
+        let cheekSlotSize: CGFloat = 42
         let chinWaveform = showsActiveChin ? MoMoChinWaveform(
             caption: microCaption,
             captionColor: microCaptionColor,
@@ -303,7 +296,7 @@ struct CaptureView: View {
                 if !hasActiveSession {
                     VStack(spacing: 4) {
                         if !runtime.captureReady && runtime.failure != nil {
-                            captionText(size: captionSize)
+                            MoMoCaptionText(text: microCaption, color: microCaptionColor, size: captionSize)
                         }
                         startPillControl
                     }
@@ -311,7 +304,7 @@ struct CaptureView: View {
                     .padding(.bottom, bottomInset)
                 } else if showsRecoveryControl {
                     VStack(spacing: 4) {
-                        captionText(size: captionSize)
+                        MoMoCaptionText(text: microCaption, color: microCaptionColor, size: captionSize)
                         recoveryPillControl
                     }
                     .padding(.horizontal, horizontalInset)
@@ -323,15 +316,6 @@ struct CaptureView: View {
                 }
             }
         }
-    }
-
-    private func captionText(size: CGFloat) -> some View {
-        Text(microCaption)
-            .font(.system(size: size, weight: .semibold))
-            .foregroundStyle(microCaptionColor)
-            .lineLimit(1)
-            .minimumScaleFactor(0.68)
-            .accessibilityIdentifier("capture.status")
     }
 
     private var startPillControl: some View {
@@ -378,16 +362,15 @@ struct CaptureView: View {
             ) {
                 WKInterfaceDevice.current().play(.click)
                 faceModeEnabled = true
-                faceControlsVisible = true
-                faceControlsRevealToken &+= 1
+                revealFaceControls()
             }
             .accessibilityIdentifier("capture.watchFaceToggle")
             .opacity(isPaused ? 0.45 : 1)
-            .disabled(busy || isPaused)
+            .disabled(busy || isPaused || runtime.captureActivity == .starting || runtime.isFinalizingCapture)
 
             Spacer(minLength: 0)
 
-            if rightButtonRole == .mute {
+            if isPaused || rightButtonRole == .mute {
                 CheekFrostedCircleButton(
                     systemImage: isPaused ? "mic.slash" : "mic",
                     size: buttonSize,
@@ -418,7 +401,7 @@ struct CaptureView: View {
         if !hasActiveSession {
             guard !(!runtime.captureReady && runtime.isRecoveringArchive), !runtime.isFinalizingCapture else { return }
             startRecordingFromTap()
-        } else if isPaused || showsRecoveryControl {
+        } else if showsRecoveryControl {
             guard runtime.captureReady, runtime.captureActivity != .starting, !runtime.isFinalizingCapture else { return }
             resumeRecordingFromTap()
         } else if isRecording {
@@ -436,7 +419,7 @@ struct CaptureView: View {
     }
 
     private func resumeRecordingFromTap() {
-        triggerReaction(.settled, haptic: .start)
+        triggerReaction(.wink, haptic: .start)
         perform {
             try await runtime.resume()
         }
@@ -444,16 +427,18 @@ struct CaptureView: View {
 
     private func togglePauseMute() {
         if isPaused {
-            triggerReaction(.wink, haptic: .start)
-            perform {
-                try await runtime.resume()
-            }
+            resumeRecordingFromTap()
         } else if isRecording {
             WKInterfaceDevice.current().play(.click)
             perform {
                 try await runtime.pause()
             }
         }
+    }
+
+    private func revealFaceControls() {
+        faceControlsVisible = true
+        faceControlsRevealToken &+= 1
     }
 
     private func triggerReaction(_ reaction: MoMoTapReaction, haptic: WKHapticType) {
@@ -474,10 +459,7 @@ struct CaptureView: View {
                     if hasActiveSession {
                         Button {
                             faceModeEnabled.toggle()
-                            if faceModeEnabled {
-                                faceControlsVisible = true
-                                faceControlsRevealToken &+= 1
-                            }
+                            if faceModeEnabled { revealFaceControls() }
                             presentedSheet = nil
                         } label: {
                             HStack {
@@ -489,6 +471,7 @@ struct CaptureView: View {
                             }
                         }
                         .accessibilityIdentifier("capture.more.toggleFaceMode")
+                        .disabled(isPaused)
                         if faceModeEnabled {
                             faceStyleRow
                         }

@@ -65,18 +65,18 @@ struct MoMoPeekStageView: View {
     @State private var isReacting = false
     @State private var isBlinking = false
     @State private var blinkStartedAt: TimeInterval = -10
-    @State private var rippleScale: CGFloat = 0.72
-    @State private var rippleOpacity: Double = 0.0
 
     private var effectiveMode: MoMoPeekMode { isLuminanceReduced ? .aod : mode }
     private var showsSkyGlow: Bool { !isLuminanceReduced && (effectiveMode == .syncing || effectiveMode == .interrupted) }
+    private var canAnimateTransitions: Bool {
+        visible && isPresented && scenePhase == .active && !isLuminanceReduced && !reduceMotion
+    }
     private var allowsBlink: Bool {
-        visible && isPresented && !isLuminanceReduced && !reduceMotion && scenePhase == .active
-            && (effectiveMode == .listening || effectiveMode == .syncing)
+        canAnimateTransitions && (effectiveMode == .listening || effectiveMode == .syncing)
     }
 
     private var shouldAnimate: Bool {
-        guard visible, isPresented, scenePhase == .active, !isLuminanceReduced, !reduceMotion else { return false }
+        guard canAnimateTransitions else { return false }
         if isRecording && meter.hasSignal { return true }
         if effectiveMode == .syncing { return true }
         return isTransitioning || isReacting || isBlinking
@@ -123,6 +123,7 @@ struct MoMoPeekStageView: View {
                         audioEnergy: Self.audioEnergy(from: history),
                         isAOD: isLuminanceReduced,
                         reduceMotion: reduceMotion,
+                        animated: shouldAnimate,
                         now: now
                     )
                     .ignoresSafeArea()
@@ -139,12 +140,11 @@ struct MoMoPeekStageView: View {
                             )
                             .frame(height: 18)
                             .accessibilityHidden(true)
-                            Text(chinWaveform.caption)
-                                .font(.system(size: chinWaveform.captionSize, weight: .semibold))
-                                .foregroundStyle(chinWaveform.captionColor)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.68)
-                                .accessibilityIdentifier("capture.status")
+                            MoMoCaptionText(
+                                text: chinWaveform.caption,
+                                color: chinWaveform.captionColor,
+                                size: chinWaveform.captionSize
+                            )
                         }
                         .frame(maxWidth: .infinity, minHeight: chinWaveform.minHeight)
                         .padding(.horizontal, chinWaveform.sideInset)
@@ -152,17 +152,6 @@ struct MoMoPeekStageView: View {
                         .allowsHitTesting(false)
                     }
                 }
-            }
-
-            if !isLuminanceReduced && !reduceMotion && rippleOpacity > 0.001 {
-                Circle()
-                    .strokeBorder(MoMoPeekColors.charcoal.opacity(0.26), lineWidth: 1.8)
-                    .frame(width: 112, height: 112)
-                    .scaleEffect(rippleScale)
-                    .opacity(rippleOpacity)
-                    .offset(y: 12)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: showsSkyGlow)
@@ -177,13 +166,15 @@ struct MoMoPeekStageView: View {
             isReacting = false
             isBlinking = false
         }
-        .onChange(of: effectiveMode) { oldValue, _ in
-            previousMode = oldValue
-            modeChangedAt = ProcessInfo.processInfo.systemUptime
-            if !reduceMotion && !isLuminanceReduced {
+        .onChange(of: effectiveMode) { oldValue, newValue in
+            if canAnimateTransitions {
+                previousMode = oldValue
+                modeChangedAt = ProcessInfo.processInfo.systemUptime
                 isTransitioning = true
                 modeTransitionToken &+= 1
             } else {
+                previousMode = newValue
+                modeChangedAt = ProcessInfo.processInfo.systemUptime - 1.0
                 isTransitioning = false
             }
         }
@@ -194,7 +185,7 @@ struct MoMoPeekStageView: View {
             isTransitioning = false
         }
         .task(id: reaction?.id) {
-            guard let reaction, isPresented, !isLuminanceReduced, !reduceMotion else {
+            guard let reaction, canAnimateTransitions else {
                 isReacting = false
                 return
             }
@@ -205,14 +196,6 @@ struct MoMoPeekStageView: View {
                 return
             }
             isReacting = true
-            if elapsed < 0.15 {
-                rippleScale = 0.72
-                rippleOpacity = 0.75
-                withAnimation(.easeOut(duration: 0.52)) {
-                    rippleScale = 1.48
-                    rippleOpacity = 0.0
-                }
-            }
             try? await Task.sleep(for: .milliseconds(Int((remaining * 1_000).rounded(.up)) + 40))
             guard !Task.isCancelled else { return }
             isReacting = false
@@ -234,20 +217,32 @@ struct MoMoPeekStageView: View {
         }
     }
 
-    private static func audioEnergy(from samples: [Float]) -> Double {
+    static func audioEnergy(from samples: [Float]) -> Double {
         guard !samples.isEmpty else { return 0 }
         let recent = samples.suffix(6)
         let recentPeak = recent.max().map(Double.init) ?? 0
         let recentAvg = recent.reduce(0.0) { $0 + Double($1) } / Double(recent.count)
         let tailEnergy = min(1.0, recentPeak * 0.72 + recentAvg * 0.45)
-        if tailEnergy > 0.02 { return tailEnergy }
-        // Support static simulator showcase snapshots where peak sits near the center columns.
-        let overallPeak = samples.max().map(Double.init) ?? 0
-        return overallPeak > 0.02 ? overallPeak * 0.85 : 0
+        return tailEnergy > 0.02 ? tailEnergy : 0
     }
 }
 
-private struct MoMoPeekCanvas: View {
+struct MoMoCaptionText: View {
+    let text: String
+    let color: Color
+    let size: CGFloat
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.68)
+            .accessibilityIdentifier("capture.status")
+    }
+}
+
+struct MoMoPeekCanvas: View {
     let mode: MoMoPeekMode
     let previousMode: MoMoPeekMode
     let modeChangedAt: TimeInterval
@@ -256,7 +251,10 @@ private struct MoMoPeekCanvas: View {
     let audioEnergy: Double
     let isAOD: Bool
     let reduceMotion: Bool
+    let animated: Bool
     let now: TimeInterval
+
+    private static let rippleDuration: TimeInterval = 0.52
 
     var body: some View {
         Canvas { context, size in
@@ -266,10 +264,10 @@ private struct MoMoPeekCanvas: View {
             // Scale head width to ~109% of watch screen width for the signature full-bleed cheek peek.
             let unitScale = (w * 1.09) / MoMoPeekGeometry.headWidth
             let rawT = min(1.0, max(0.0, (now - modeChangedAt) / 0.38))
-            let t = reduceMotion ? 1.0 : 1.0 - pow(1.0 - rawT, 3)
+            let t = (reduceMotion || isAOD || !animated) ? 1.0 : 1.0 - pow(1.0 - rawT, 3)
 
             let activeReaction: (kind: MoMoTapReaction, progress: Double)? = {
-                guard !isAOD, let reaction else { return nil }
+                guard animated, !isAOD, !reduceMotion, let reaction else { return nil }
                 let elapsed = now - reaction.startedAt
                 guard elapsed >= 0, elapsed < reaction.duration else { return nil }
                 return (reaction.kind, elapsed / reaction.duration)
@@ -292,7 +290,7 @@ private struct MoMoPeekCanvas: View {
             let sinkOffset = (previousMode.sinkFraction + (mode.sinkFraction - previousMode.sinkFraction) * t) * h
             var liftUnits = 0.0, scaleY = 1.0, earPerk = 0.0, gazeX = 0.0, gazeY = 0.0
 
-            if !isAOD && !reduceMotion {
+            if animated && !isAOD && !reduceMotion {
                 if let activeReaction {
                     let p = activeReaction.progress
                     let isWink = activeReaction.kind == .wink
@@ -317,7 +315,7 @@ private struct MoMoPeekCanvas: View {
             let scaleX = 1.0 + (1.0 - scaleY) * 0.52
 
             let blinkScale: Double = {
-                guard !isAOD, !reduceMotion, mode != .muted, activeReaction == nil else { return 1.0 }
+                guard animated, !isAOD, !reduceMotion, mode != .muted, activeReaction == nil else { return 1.0 }
                 let dt = now - blinkStartedAt
                 if dt >= 0 && dt < 0.09 { return 1.0 - (dt / 0.09) * 0.86 }
                 if dt >= 0.09 && dt < 0.19 { return 0.14 + ((dt - 0.09) / 0.10) * 0.86 }
@@ -326,7 +324,7 @@ private struct MoMoPeekCanvas: View {
 
             // Anchor head at 62.5% height so top ~25-27% stays pure black sky for clock & ••• menu.
             var root = context
-            root.opacity = mode.bodyOpacity
+            root.opacity = previousMode.bodyOpacity + (mode.bodyOpacity - previousMode.bodyOpacity) * t
             root.translateBy(x: w * 0.5, y: h * 0.625 + sinkOffset)
             root.scaleBy(x: unitScale, y: unitScale)
             root.translateBy(x: 0, y: -liftUnits)
@@ -369,6 +367,27 @@ private struct MoMoPeekCanvas: View {
                     ? .color(.black)
                     : .radialGradient(Self.eyeGlossGradient, center: CGPoint(x: center.x - 3.5, y: center.y - 7.0), startRadius: 1, endRadius: 24)
                 root.fill(path, with: shading)
+            }
+
+            if animated && !isAOD && !reduceMotion, let reaction {
+                let rippleElapsed = now - reaction.startedAt
+                if rippleElapsed >= 0 && rippleElapsed < Self.rippleDuration {
+                    let p = rippleElapsed / Self.rippleDuration
+                    let eased = 1.0 - pow(1.0 - p, 3)
+                    let diameter = 112.0 * (0.72 + (1.48 - 0.72) * eased)
+                    let alpha = 0.26 * 0.75 * (1.0 - eased)
+                    let rect = CGRect(
+                        x: w * 0.5 - diameter * 0.5,
+                        y: h * 0.5 + 12.0 - diameter * 0.5,
+                        width: diameter,
+                        height: diameter
+                    )
+                    context.stroke(
+                        Path(ellipseIn: rect),
+                        with: .color(MoMoPeekColors.charcoal.opacity(alpha)),
+                        lineWidth: 1.8
+                    )
+                }
             }
         }
     }
@@ -421,7 +440,7 @@ struct MoMoCompactWaveformCanvas: View {
             let midY = size.height / 2.0
             let midIndex = Double(count - 1) / 2.0
 
-            let recentPeak = Double(history.suffix(6).max() ?? history.max() ?? 0)
+            let recentPeak = Double(history.suffix(6).max() ?? 0)
             let isVoice = isRecording && recentPeak > 0.02
             let baseColor: Color = (mode == .syncing) ? MoMoPeekColors.syncInk : MoMoPeekColors.charcoal
 

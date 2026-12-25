@@ -1242,6 +1242,8 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         XCTAssertEqual(runtime.captureState.activity, .stopped)
         XCTAssertNil(runtime.epochID)
         XCTAssertEqual(runtime.inputLevel, 0)
+        XCTAssertFalse(runtime.captureMeter.hasSignal)
+        XCTAssertFalse(runtime.captureMeter.isVoiceActive)
         let persistedIntent = try await fixture.store.intent(sessionID: sessionID)
         XCTAssertEqual(persistedIntent, .paused)
 
@@ -1284,6 +1286,40 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         let endings = epochEndings(try await fixture.store.pendingCaptureEvents())
         XCTAssertTrue(endings.contains { $0.epochID == firstEpoch && $0.reason == .paused })
         XCTAssertTrue(endings.contains { $0.epochID == secondEpoch && $0.reason == .stopped })
+    }
+
+    func testStopPreemptingPausePreservesStoppedIntentAndSealsEpoch() async throws {
+        continueAfterFailure = false
+        let fixture = try await makeFixture()
+        let runtime = fixture.runtime
+        try await runtime.start()
+        try await waitForSamples(runtime, store: fixture.store)
+        let sessionID = try XCTUnwrap(runtime.sessionID)
+        let activeEpoch = try XCTUnwrap(runtime.epochID)
+
+        // Start pause() and yield so it enters finalization and suspends before completing.
+        let pauseTask = Task { @MainActor in
+            try await runtime.pause()
+        }
+        await Task.yield()
+        XCTAssertTrue(runtime.isFinalizingCapture, "pause() must hold finalizing across awaits before stop() preempts it.")
+
+        // Preempt pause() with stop() while finalizing is still true; stop() must wait for finalization
+        // to complete and seal the epoch as .stopped before returning (not return early).
+        try await runtime.stop()
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
+        XCTAssertEqual(runtime.captureState.activity, .stopped)
+        XCTAssertNil(runtime.epochID, "stop() must wait for in-flight pause finalization to seal epochID before returning.")
+        XCTAssertFalse(runtime.isFinalizingCapture, "stop() must not return while finalization is still running.")
+        let persistedIntent = try await fixture.store.intent(sessionID: sessionID)
+        XCTAssertEqual(persistedIntent, .stopped, "Preempted pause() must never overwrite .stopped back to .paused.")
+        let endings = epochEndings(try await fixture.store.pendingCaptureEvents())
+        XCTAssertTrue(endings.contains { $0.epochID == activeEpoch && $0.reason == .stopped },
+                      "Preempted pause() must seal the active epoch as .stopped.")
+
+        try await pauseTask.value
+        let intentAfterPauseReturns = try await fixture.store.intent(sessionID: sessionID)
+        XCTAssertEqual(intentAfterPauseReturns, .stopped)
     }
 
     private func attach(_ name: String, fields: [String: Any]) {
