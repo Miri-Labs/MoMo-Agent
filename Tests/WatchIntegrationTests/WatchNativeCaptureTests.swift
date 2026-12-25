@@ -1,6 +1,7 @@
 import AVFAudio
 import Foundation
 import Observation
+import os
 import SwiftUI
 import XCTest
 import MoMoContracts
@@ -1067,9 +1068,18 @@ final class WatchNativeCaptureTests: XCTestCase {
         let captured = meter.history
         var images: [Data] = []
         for (index, time) in [100.0, 100.05, 100.1, 100.15].enumerated() {
-            let renderer = ImageRenderer(content: CaptureDotsFrame(history: meter.displayHistory(at: time))
+            let renderer = ImageRenderer(
+                content: MoMoCompactWaveformCanvas(
+                    history: meter.displayHistory(at: time),
+                    mode: .listening,
+                    isRecording: true,
+                    now: 0,
+                    animated: false
+                )
                 .environment(\.colorScheme, .dark)
-                .frame(width: 184, height: 70).background(.black))
+                .frame(width: 92, height: 18)
+                .background(.white)
+            )
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.uiImage)
             images.append(try XCTUnwrap(image.pngData()))
@@ -1084,12 +1094,17 @@ final class WatchNativeCaptureTests: XCTestCase {
     func testRenderedMeterSpansTheWidthInShortRecordingLayouts() throws {
         let meter = CaptureMeter()
         for index in 0..<40 { meter.record(rms: 0.1, at: 100 + Double(index) / 10) }
-        for size in [CGSize(width: 200, height: 60), CGSize(width: 184, height: 70), CGSize(width: 162, height: 54)] {
-            let view = CaptureDots(meter: meter, isRecording: true)
-                .environment(\.scenePhase, .inactive)
+        for size in [CGSize(width: 104, height: 18), CGSize(width: 88, height: 18), CGSize(width: 72, height: 18)] {
+            let view = MoMoCompactWaveformCanvas(
+                history: meter.history,
+                mode: .listening,
+                isRecording: true,
+                now: 0,
+                animated: false
+            )
                 .environment(\.colorScheme, .dark)
                 .frame(width: size.width, height: size.height)
-                .background(.black)
+                .background(.white)
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.cgImage)
@@ -1105,18 +1120,189 @@ final class WatchNativeCaptureTests: XCTestCase {
                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
                 context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
             }
+            // Dark charcoal bars on bright chin surface have lower RGB luminance than white background.
             let visible = (0..<image.width).filter { x in
                 (0..<image.height).contains { y in
                     let offset = (y * image.width + x) * 4
-                    return Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2]) > 90
+                    return Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2]) < 650
                 }
             }
             let left = try XCTUnwrap(visible.first)
             let right = try XCTUnwrap(visible.last)
-            XCTAssertLessThan(Double(left) / 2, 8, "The dot field must reach the leading edge of its canvas.")
+            XCTAssertLessThan(Double(left) / 2, 8, "The 11-bar compact waveform must span close to the leading edge.")
             XCTAssertLessThan(Double(image.width - 1 - right) / 2, 8,
-                              "A short canvas must not squeeze the waveform into its center.")
+                              "A short chin layout must not collapse the 11-bar waveform into a single center dot.")
         }
+    }
+
+    func testCaptureMeterCoalescesVoiceAndSignalFlagsDuringSustainedSpeech() {
+        let meter = CaptureMeter()
+        XCTAssertFalse(meter.hasSignal)
+        XCTAssertFalse(meter.isVoiceActive)
+
+        // Sub-voice ambient signal (0.02 < strength <= 0.06) activates hasSignal without isVoiceActive.
+        meter.record(rms: 0.0022, at: 9.0)
+        XCTAssertTrue(meter.hasSignal)
+        XCTAssertFalse(meter.isVoiceActive)
+
+        meter.record(rms: 0.15, at: 10.0)
+        XCTAssertTrue(meter.hasSignal)
+        XCTAssertTrue(meter.isVoiceActive)
+
+        let before = meter.history
+        let flagInvalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = meter.hasSignal
+            _ = meter.isVoiceActive
+        } onChange: {
+            flagInvalidations.withLock { $0 += 1 }
+        }
+        // Sustained 10 Hz speech ticks mutate history while NOT invalidating coalesced Bool observers.
+        for tick in 1...10 {
+            meter.record(rms: 0.12 + Float(tick % 3) * 0.05, at: 10.0 + Double(tick) / 10.0)
+        }
+        XCTAssertNotEqual(meter.history, before, "Positive control: meter.history must advance during sustained speech.")
+        XCTAssertEqual(flagInvalidations.withLock { $0 }, 0)
+
+        // Once the rendered 6-column tail decays to quiet (~18 ticks from 1.0), both flags clear
+        // even while older history columns (>6 ticks old) still hold >0.02 values.
+        for tick in 11...28 {
+            meter.record(rms: 0, at: 10.0 + Double(tick) / 10.0)
+        }
+        XCTAssertTrue(meter.history.contains { $0 > 0.02 }, "Positive control: older history columns should still retain signal.")
+        XCTAssertFalse(meter.isVoiceActive)
+        XCTAssertFalse(meter.hasSignal, "hasSignal must clear once the 6-column active tail decays to silence.")
+        XCTAssertGreaterThanOrEqual(flagInvalidations.withLock { $0 }, 1)
+
+        meter.record(rms: 0.15, at: 20.0)
+        XCTAssertTrue(meter.hasSignal)
+        meter.reset()
+        XCTAssertFalse(meter.hasSignal)
+        XCTAssertFalse(meter.isVoiceActive)
+    }
+
+    func testMoMoPeekAODSnapsImmediatelyTapRippleRendersAndAudioEnergyDecaysCleanly() throws {
+        let size = CGSize(width: 198, height: 242)
+
+        func render(_ canvas: MoMoPeekCanvas) throws -> (png: Data, cgImage: CGImage) {
+            let renderer = ImageRenderer(
+                content: canvas
+                    .frame(width: size.width, height: size.height)
+                    .background(.black)
+            )
+            renderer.scale = 2
+            let ui = try XCTUnwrap(renderer.uiImage)
+            let cg = try XCTUnwrap(renderer.cgImage)
+            return (try XCTUnwrap(ui.pngData()), cg)
+        }
+
+        // 1. Entering AOD must immediately render sleeping eyes + sunk head even at now == modeChangedAt.
+        let instantAOD = try render(MoMoPeekCanvas(
+            mode: .aod, previousMode: .listening, modeChangedAt: 100.0,
+            reaction: nil, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: true, reduceMotion: false, animated: false, now: 100.001
+        ))
+        let settledAOD = try render(MoMoPeekCanvas(
+            mode: .aod, previousMode: .aod, modeChangedAt: 99.0,
+            reaction: nil, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: true, reduceMotion: false, animated: false, now: 100.0
+        ))
+        XCTAssertEqual(instantAOD.png, settledAOD.png, "AOD entry must not freeze on previousMode's open eyes or unsunk height.")
+
+        // 1b. Dimmed silhouette modes (.aod and .muted) must composite as one layer without X-ray overlap seams
+        // where leftEar / rightEar / baseSkirt overlap head.
+        func rgbaBuffer(for cgImage: CGImage) -> [UInt8] {
+            var pixels = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+            pixels.withUnsafeMutableBytes { buffer in
+                let ctx = CGContext(
+                    data: buffer.baseAddress, width: cgImage.width, height: cgImage.height,
+                    bitsPerComponent: 8, bytesPerRow: cgImage.width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+            }
+            return pixels
+        }
+        func luma(in pixels: [UInt8], image: CGImage, ptX: CGFloat, ptY: CGFloat) -> Int {
+            let px = min(image.width - 1, max(0, Int((ptX * 2).rounded())))
+            let py = min(image.height - 1, max(0, Int((ptY * 2).rounded())))
+            let offset = (py * image.width + px) * 4
+            return Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2])
+        }
+        let aodPixels = rgbaBuffer(for: settledAOD.cgImage)
+        // In AOD (unitScale ≈ 1.147, head center y ≈ 172pt): (-39, -35) is inside leftEar∩head,
+        // (0, -35) is head-only, and (0, +35) is baseSkirt∩head; all three must be uniform matte color.
+        let aodEarOverlap = luma(in: aodPixels, image: settledAOD.cgImage, ptX: 55, ptY: 132)
+        let aodHeadOnly = luma(in: aodPixels, image: settledAOD.cgImage, ptX: 99, ptY: 132)
+        let aodSkirtOverlap = luma(in: aodPixels, image: settledAOD.cgImage, ptX: 99, ptY: 212)
+        XCTAssertGreaterThan(aodHeadOnly, 40, "Positive control: AOD silhouette body must be visible above black background.")
+        XCTAssertLessThanOrEqual(abs(aodEarOverlap - aodHeadOnly), 3, "AOD must not show an ear-overlap X-ray seam inside the head.")
+        XCTAssertLessThanOrEqual(abs(aodSkirtOverlap - aodHeadOnly), 3, "AOD must not show a skirt-overlap X-ray seam inside the head.")
+
+        let mutedRender = try render(MoMoPeekCanvas(
+            mode: .muted, previousMode: .muted, modeChangedAt: 99.0,
+            reaction: nil, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: false, reduceMotion: false, animated: false, now: 100.0
+        ))
+        let mutedPixels = rgbaBuffer(for: mutedRender.cgImage)
+        // Right across the top boundary of baseSkirt (head center y ≈ 165pt, skirt top y = +6 -> ~172pt),
+        // luminance must vary smoothly with no hard jump from double-alpha compositing.
+        let aboveSkirt = luma(in: mutedPixels, image: mutedRender.cgImage, ptX: 99, ptY: 168)
+        let insideSkirt = luma(in: mutedPixels, image: mutedRender.cgImage, ptX: 99, ptY: 176)
+        XCTAssertGreaterThan(aboveSkirt, 400, "Positive control: muted silhouette must remain bright snow-white.")
+        XCTAssertLessThanOrEqual(abs(insideSkirt - aboveSkirt), 12, "Muted mode must not show a hard skirt-overlap seam.")
+
+        // 2. Reduce Motion or paused TimelineView must not freeze a mid-wink reaction or ripple.
+        let reaction = MoMoReactionEvent(kind: .wink, startedAt: 100.0, id: 1)
+        let calmListening = try render(MoMoPeekCanvas(
+            mode: .listening, previousMode: .listening, modeChangedAt: 99.0,
+            reaction: nil, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: false, reduceMotion: true, animated: false, now: 100.10
+        ))
+        let reducedMotionWithReaction = try render(MoMoPeekCanvas(
+            mode: .listening, previousMode: .listening, modeChangedAt: 99.0,
+            reaction: reaction, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: false, reduceMotion: true, animated: false, now: 100.10
+        ))
+        let pausedTimelineWithReaction = try render(MoMoPeekCanvas(
+            mode: .listening, previousMode: .listening, modeChangedAt: 99.0,
+            reaction: reaction, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: false, reduceMotion: false, animated: false, now: 100.10
+        ))
+        XCTAssertEqual(reducedMotionWithReaction.png, calmListening.png, "Reduce Motion must not freeze a wink reaction.")
+        XCTAssertEqual(pausedTimelineWithReaction.png, calmListening.png, "Paused TimelineView must not freeze a wink or ripple.")
+
+        // 3. Active tap ripple draws a visible charcoal ring at elapsed = 0.10s and disappears after 0.52s.
+        func ringContrast(for cgImage: CGImage, ringY: CGFloat) -> Int {
+            let pixels = rgbaBuffer(for: cgImage)
+            let cx = size.width * 0.5
+            let neighborAvg = (luma(in: pixels, image: cgImage, ptX: cx, ptY: ringY - 5) + luma(in: pixels, image: cgImage, ptX: cx, ptY: ringY + 5)) / 2
+            return neighborAvg - luma(in: pixels, image: cgImage, ptX: cx, ptY: ringY)
+        }
+        let p = 0.10 / 0.52
+        let eased = 1.0 - pow(1.0 - p, 3)
+        let ringY = size.height * 0.5 + 12.0 + 112.0 * (0.72 + (1.48 - 0.72) * eased) * 0.5
+        let withRipple = try render(MoMoPeekCanvas(
+            mode: .listening, previousMode: .listening, modeChangedAt: 99.0,
+            reaction: reaction, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: false, reduceMotion: false, animated: true, now: 100.10
+        )).cgImage
+        let afterRipple = try render(MoMoPeekCanvas(
+            mode: .listening, previousMode: .listening, modeChangedAt: 99.0,
+            reaction: reaction, blinkStartedAt: -10, audioEnergy: 0,
+            isAOD: false, reduceMotion: false, animated: true, now: 100.60
+        )).cgImage
+        XCTAssertGreaterThan(ringContrast(for: withRipple, ringY: ringY), 15, "Tap ripple ring must visibly stroke MoMo's cheek/chin.")
+        XCTAssertLessThan(ringContrast(for: afterRipple, ringY: ringY), 5, "Tap ripple must clear after its 0.52s duration.")
+
+        // 4. audioEnergy must drop to 0 when recent tail is quiet instead of rebounding to stale older columns.
+        let staleHistory = Array(repeating: Float(0.9), count: 23) + Array(repeating: Float(0.0), count: 6)
+        XCTAssertEqual(MoMoPeekStageView.audioEnergy(from: staleHistory), 0)
+        #if DEBUG && targetEnvironment(simulator)
+        let showcaseMeter = CaptureMeter()
+        showcaseMeter.seedShowcaseWaveform()
+        XCTAssertGreaterThan(MoMoPeekStageView.audioEnergy(from: showcaseMeter.history), 0.2)
+        #endif
     }
 
     func testNativeMicrophoneRotatesAACStopsAndReopens() async throws {

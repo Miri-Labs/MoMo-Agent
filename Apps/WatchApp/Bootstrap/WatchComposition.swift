@@ -14,6 +14,7 @@ enum WatchComposition {
                 defaults.set(runID.uuidString, forKey: "momo.watch.lastTestRunID")
                 defaults.removeObject(forKey: "momo.watch.faceModeEnabled")
                 defaults.removeObject(forKey: "momo.watch.faceStyle")
+                defaults.removeObject(forKey: "momo.watch.rightButtonRole")
             }
             return try makeSimulatorTest(runID: runID).runtime
         }

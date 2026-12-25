@@ -4462,6 +4462,20 @@ def _find_watch_test_run_defaults_isolation_violations(
     return violations
 
 
+def _find_watch_capture_observation_isolation_violations(
+    watch_capture_view_src: str,
+) -> list[str]:
+    """Ensure CaptureView never observes 10 Hz `captureMeter.history` / `displayHistory` directly."""
+    stripped = _strip_swift_comments_and_strings(watch_capture_view_src)
+    violations: list[str] = []
+    if re.search(r"\bcaptureMeter\s*\.\s*(?:history|displayHistory)\b", stripped):
+        violations.append(
+            "Apps/WatchApp/Features/Capture/CaptureView.swift must not read captureMeter.history or "
+            "captureMeter.displayHistory directly (use coalesced isVoiceActive/hasSignal)"
+        )
+    return violations
+
+
 def main() -> int:
     # 1. HTTP/1.1 keep-alive & explicit Content-Length on 416 in context_server.py
     ctx = read("Apps/MacApp/Context/context_server.py")
@@ -6869,6 +6883,11 @@ def main() -> int:
     watch_composition_swift = read("Apps/WatchApp/Bootstrap/WatchComposition.swift")
     for violation in _find_watch_test_run_defaults_isolation_violations(watch_sources, watch_composition_swift):
         FAILURES.append(f"Watch UI-test defaults isolation: {violation}")
+
+    # 67. Watch CaptureView observation isolation: never read 10 Hz captureMeter.history directly in CaptureView
+    watch_capture_view = read("Apps/WatchApp/Features/Capture/CaptureView.swift")
+    for violation in _find_watch_capture_observation_isolation_violations(watch_capture_view):
+        FAILURES.append(f"Watch CaptureView observation isolation: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)
