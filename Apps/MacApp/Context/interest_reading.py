@@ -3744,7 +3744,12 @@ def _compute_today_todos_evidence_sha256(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
+def _call_configured_llm_oneshot(
+    data_dir: Path,
+    prompt: str,
+    *,
+    stop: threading.Event | None = None,
+) -> str:
     """Single-turn LLM completion reusing MoMo's configured runtime backend."""
     _ensure_runtime_path()
     from backends import AutoBackend, OneshotRequest
@@ -3756,6 +3761,7 @@ def _call_configured_llm_oneshot(data_dir: Path, prompt: str) -> str:
             instructions="Follow the user prompt accurately and output strict JSON only.",
             max_tokens=2048,
             timeout_seconds=90.0,
+            stop=stop,
             usage_source="today_todos",
         )
     ).text
@@ -3769,6 +3775,7 @@ def generate_today_todos(
     now: float | None = None,
     llm_fn: Callable[[str], str] | None = None,
     force: bool = True,
+    stop: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     """Extract and persist today's structured Work & Life todos with tiered rollover & semantic dedup."""
     import morning_briefing
@@ -3868,7 +3875,7 @@ def generate_today_todos(
         annotated_pack=annotated_pack,
         language=app_lang,
     )
-    raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt)
+    raw = llm_fn(prompt) if llm_fn is not None else _call_configured_llm_oneshot(base, prompt, stop=stop)
     parsed = _parse_json_object(raw)
     if not isinstance(parsed, dict) or (
         not isinstance(parsed.get("work"), list) and not isinstance(parsed.get("life"), list)
