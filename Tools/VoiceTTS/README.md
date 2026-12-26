@@ -62,6 +62,11 @@ it, which makes a long clause start one to two and a half seconds late and gains
 muffled next to `v2ProPlus`. Fine-tuned weights go in
 `gpt-weights` and `sovits-weights`. Those files can run code when loaded, so use only your own.
 
+The reference clip decides how the voice speaks: a lively clip gives lively speech, a flat one flat
+speech. If a lively clip costs likeness, list one or two more clips of the same person in
+`timbre-audio`, separated by `:`. Fine-tuned `gpt-weights` can make speech rushed, so also try
+without them.
+
 ## Voice packs
 
 A pack names the engine and either a built-in speaker (`"mode": "preset"`) or a reference

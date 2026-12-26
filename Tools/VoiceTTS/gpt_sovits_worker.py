@@ -54,6 +54,9 @@ def main() -> int:
     parser.add_argument("--language", default="chinese")
     parser.add_argument("--reference-audio", type=Path, required=True)
     parser.add_argument("--reference-text", required=True)
+    parser.add_argument("--timbre-audio", default="",
+                        help="more clips of the same person, separated by ':'; the voice is averaged over them, the way of speaking "
+                             "still comes from --reference-audio. Each one delays the first sound a little")
     parser.add_argument("--version", choices=tuple(WEIGHTS), default="v2ProPlus",
                         help="'v2' starts a little sooner but sounds muffled")
     parser.add_argument("--device", choices=("cpu", "mps"), default="mps")
@@ -63,6 +66,9 @@ def main() -> int:
     parser.add_argument("--sovits-weights", help="fine-tuned .pth; it can run code, so only load files you made")
     args = parser.parse_args()
     reference = str(args.reference_audio.expanduser().resolve())
+    timbre = [str(Path(path).expanduser().resolve()) for path in args.timbre_audio.split(os.pathsep) if path]
+    if missing := [path for path in timbre if not Path(path).is_file()]:
+        parser.error(f"no such timbre audio: {', '.join(missing)}")  # GPT-SoVITS itself would skip it silently
     install = args.install.expanduser().resolve()
 
     # GPT-SoVITS prints a lot. Keep the protocol on a private copy and send its output to stderr.
@@ -104,7 +110,8 @@ def main() -> int:
     def synthesise(text: str):
         spoken = 0
         for rate, samples in tts.run({
-            "text": text, "text_lang": language, "ref_audio_path": reference, "prompt_text": args.reference_text,
+            "text": text, "text_lang": language, "ref_audio_path": reference,
+            "aux_ref_audio_paths": timbre, "prompt_text": args.reference_text,
             "prompt_lang": language, "text_split_method": "cut0", "batch_size": 1, "fragment_interval": 0.0,
             "parallel_infer": False, "streaming_mode": streaming, "fixed_length_chunk": streaming, "min_chunk_length": CHUNK_TOKENS,
             "overlap_length": OVERLAP_TOKENS, "split_bucket": False, "seed": -1}):
