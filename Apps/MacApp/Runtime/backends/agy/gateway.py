@@ -39,7 +39,11 @@ from .acp_client import (
     AllowAllPolicy,
     McpOnlyPolicy,
     _extract_session_model_id,
+    call_with_optional_stop,
+    is_model_catalog_error,
     is_transient_acp_error,
+    is_transient_resume_error,
+    retry_acp_cold_start,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
 from .dream import AgyDreamRunner, DreamReadGuard
@@ -697,7 +701,12 @@ class AgyGateway(SuperAgentGateway):
         base = self._build_main_chat_system_prompt(memory_snapshot="", chat_mode=chat_mode, include_language=False)
         return hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
 
-    def _ensure_warm_chat_client(self, router_dir: Path) -> tuple[AgyAcpClient, bool]:
+    def _ensure_warm_chat_client(
+        self,
+        router_dir: Path,
+        *,
+        stop: threading.Event | None = None,
+    ) -> tuple[AgyAcpClient, bool]:
         """Return `(client, freshly_started)` reusing one warm restricted ACP process for the Chat Router."""
         router_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self._chat_client_guard:
@@ -710,7 +719,12 @@ class AgyGateway(SuperAgentGateway):
             # Router runs with `dangerously_skip_permissions=False` + `McpOnlyPolicy(CHAT_ROUTER_MCP_TOOLS)`
             # so it structurally cannot execute shell/file/write work directly.
             client = self._make_client(router_dir, dangerously_skip_permissions=False)
-            client.start()
+            try:
+                call_with_optional_stop(client.start, stop=stop)
+            except Exception:
+                with suppress(Exception):
+                    client.close()
+                raise
             self._chat_client = client
             self._chat_client_model = ""
             self._chat_client_last_used_at = time.monotonic()
@@ -728,7 +742,12 @@ class AgyGateway(SuperAgentGateway):
             with suppress(Exception):
                 client.close()
 
-    def _ensure_warm_proactive_client(self, triage_dir: Path) -> tuple[AgyAcpClient, bool]:
+    def _ensure_warm_proactive_client(
+        self,
+        triage_dir: Path,
+        *,
+        stop: threading.Event | None = None,
+    ) -> tuple[AgyAcpClient, bool]:
         """Return `(client, freshly_started)` reusing one warm ACP process for the Proactive Orchestrator."""
         with self._proactive_client_guard:
             self._proactive_client_last_used_at = time.monotonic()
@@ -738,7 +757,12 @@ class AgyGateway(SuperAgentGateway):
                 with suppress(Exception):
                     self._proactive_client.close()
             client = self._make_client(triage_dir)
-            client.start()
+            try:
+                call_with_optional_stop(client.start, stop=stop)
+            except Exception:
+                with suppress(Exception):
+                    client.close()
+                raise
             self._proactive_client = client
             self._proactive_client_model = ""
             self._proactive_client_last_used_at = time.monotonic()
@@ -1649,6 +1673,8 @@ class AgyGateway(SuperAgentGateway):
             return "Antigravity 长时间无响应，已中止本次请求，请重试。"
         if isinstance(exc, (AcpTimeoutError, TimeoutError)):
             return "Antigravity 响应超时，已中止本次请求，请重试。"
+        if is_model_catalog_error(exc):
+            return "Antigravity 模型目录加载失败（多为网络或代理超时，或所选模型不可用），请检查网络/代理或切换模型后重试。"
         return "Antigravity 执行失败，请稍后重试。"
 
     # ── Chat Router Host MCP Tools (momo_dispatch_worker / attach / manage) ────
@@ -2806,45 +2832,82 @@ class AgyGateway(SuperAgentGateway):
 
                 def _run_router_turn() -> tuple[str, bool, str, str]:
                     nonlocal prompt_started
-                    client, freshly_started = self._ensure_warm_chat_client(router_dir)
-                    active_sid = ""
-                    reused = False
-                    if rollover and self._main_chat_session_id:
-                        with suppress(Exception):
-                            client.close_session(self._main_chat_session_id, timeout=3.0)
-                    if target_sid:
-                        if freshly_started:
-                            try:
-                                resumed_info = client.resume_session(target_sid, cwd=router_dir, mcp_servers=mcp_servers)
-                            except Exception as exc:
-                                log.warning(
-                                    "AGY failed resuming chat router session %s (model=%s); resetting to fresh session: %s",
-                                    target_sid,
-                                    desired_model,
-                                    exc,
-                                )
-                                active_sid = ""
+                    rollover_closed = False
+
+                    def _open_router_session(_rem: float | None) -> tuple[AgyAcpClient, str, bool]:
+                        nonlocal rollover_closed
+                        client, freshly_started = call_with_optional_stop(
+                            self._ensure_warm_chat_client,
+                            router_dir,
+                            stop=stop_ev,
+                        )
+                        active_sid = ""
+                        reused = False
+                        if rollover and self._main_chat_session_id and not rollover_closed:
+                            with suppress(Exception):
+                                client.close_session(self._main_chat_session_id, timeout=3.0)
+                            rollover_closed = True
+                        if target_sid:
+                            if freshly_started:
+                                try:
+                                    resumed_info = call_with_optional_stop(
+                                        client.resume_session,
+                                        target_sid,
+                                        cwd=router_dir,
+                                        mcp_servers=mcp_servers,
+                                        stop=stop_ev,
+                                    )
+                                except Exception as exc:
+                                    if is_transient_resume_error(exc):
+                                        raise
+                                    log.warning(
+                                        "AGY failed resuming chat router session %s (model=%s); resetting to fresh session: %s",
+                                        target_sid,
+                                        desired_model,
+                                        exc,
+                                    )
+                                    active_sid = ""
+                                else:
+                                    resumed_model = _extract_session_model_id(resumed_info)
+                                    if desired_model and resumed_model != desired_model:
+                                        client.set_model(target_sid, desired_model, stop=stop_ev)
+                                    self._chat_client_model = desired_model
+                                    active_sid = target_sid
+                                    reused = True
                             else:
-                                resumed_model = _extract_session_model_id(resumed_info)
-                                if desired_model and resumed_model != desired_model:
-                                    client.set_model(target_sid, desired_model, stop=stop_ev)
-                                self._chat_client_model = desired_model
                                 active_sid = target_sid
                                 reused = True
-                        else:
-                            active_sid = target_sid
-                            reused = True
-                            if self._chat_client_model != desired_model:
-                                client.set_model(active_sid, desired_model, stop=stop_ev)
-                                self._chat_client_model = desired_model
-                    if not active_sid:
-                        active_sid = client.new_session(
-                            cwd=router_dir,
-                            system_prompt_append=system_prompt,
-                            model=desired_model,
-                            mcp_servers=mcp_servers,
+                                if self._chat_client_model != desired_model:
+                                    client.set_model(active_sid, desired_model, stop=stop_ev)
+                                    self._chat_client_model = desired_model
+                        if not active_sid:
+                            active_sid = call_with_optional_stop(
+                                client.new_session,
+                                cwd=router_dir,
+                                system_prompt_append=system_prompt,
+                                model=desired_model,
+                                mcp_servers=mcp_servers,
+                                stop=stop_ev,
+                            )
+                            self._chat_client_model = desired_model
+                        return client, active_sid, reused
+
+                    def _on_router_cold_start_retry(att: int, total: int, wait_s: float, exc: Exception) -> None:
+                        log.warning(
+                            "agy.chat_cold_start_retry run_id=%s attempt=%d/%d backoff=%.1fs detail=%s",
+                            run_id,
+                            att,
+                            total,
+                            wait_s,
+                            exc,
                         )
-                        self._chat_client_model = desired_model
+                        self._reset_warm_chat_client(drop_session=False)
+
+                    client, active_sid, reused = retry_acp_cold_start(
+                        _open_router_session,
+                        stop=stop_ev,
+                        on_retry=_on_router_cold_start_retry,
+                    )
                     prompt_started = True
                     turn = client.prompt(
                         active_sid,
@@ -3618,7 +3681,11 @@ class AgyGateway(SuperAgentGateway):
 
                 def _run_orchestrator_turn() -> tuple[str, bool, TriageDecision]:
                     nonlocal prompt_started
-                    client, freshly_started = self._ensure_warm_proactive_client(triage_dir)
+                    client, freshly_started = call_with_optional_stop(
+                        self._ensure_warm_proactive_client,
+                        triage_dir,
+                        stop=triage_stop,
+                    )
                     active_sid = ""
                     reused = False
                     if rollover and self._proactive_session_id:
@@ -3627,8 +3694,16 @@ class AgyGateway(SuperAgentGateway):
                     if target_sid:
                         if freshly_started:
                             try:
-                                resumed_info = client.resume_session(target_sid, cwd=triage_dir, mcp_servers=mcp_servers)
+                                resumed_info = call_with_optional_stop(
+                                    client.resume_session,
+                                    target_sid,
+                                    cwd=triage_dir,
+                                    mcp_servers=mcp_servers,
+                                    stop=triage_stop,
+                                )
                             except Exception as exc:
+                                if is_transient_resume_error(exc):
+                                    raise
                                 log.warning(
                                     "AGY failed resuming proactive session %s; creating fresh session: %s",
                                     target_sid,
@@ -3649,11 +3724,13 @@ class AgyGateway(SuperAgentGateway):
                                 client.set_model(active_sid, desired_model, stop=triage_stop)
                                 self._proactive_client_model = desired_model
                     if not active_sid:
-                        active_sid = client.new_session(
+                        active_sid = call_with_optional_stop(
+                            client.new_session,
                             cwd=triage_dir,
                             system_prompt_append=sys_prompt,
                             model=desired_model,
                             mcp_servers=mcp_servers,
+                            stop=triage_stop,
                         )
                         self._proactive_client_model = desired_model
                     prompt_started = True

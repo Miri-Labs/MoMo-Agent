@@ -49,6 +49,7 @@ from .acp_client import (
     DenyAllPolicy,
     ImageGeneratorOnlyPolicy,
     McpOnlyPolicy,
+    open_acp_session_with_retry,
 )
 from .auth import AgyAuthProvider, record_quota_notice_if_exhausted
 from .mcp_bridge import MOMO_MCP_TOOL_SPECS, EphemeralMcpHttpServer
@@ -1086,21 +1087,22 @@ class AgyIllustrationGenerator:
 
         with tempfile.TemporaryDirectory(prefix="momo-agy-illust-") as tmp:
             work_dir = Path(tmp)
-            client = (
-                self._client_factory(work_dir)
-                if self._client_factory is not None
-                else AgyAcpClient(cwd=work_dir, add_dirs=(), dangerously_skip_permissions=False)
+            client, sid = open_acp_session_with_retry(
+                lambda: (
+                    self._client_factory(work_dir)
+                    if self._client_factory is not None
+                    else AgyAcpClient(cwd=work_dir, add_dirs=(), dangerously_skip_permissions=False)
+                ),
+                cwd=work_dir,
+                system_prompt_append=system_prompt_append,
+                model=model,
+                mcp_servers=mcp_servers,
+                init_timeout=init_timeout,
+                session_timeout=session_timeout,
+                stop=stop,
+                label="AGY illustration",
             )
-            sid = ""
             try:
-                client.start(init_timeout=init_timeout)
-                sid = client.new_session(
-                    cwd=work_dir,
-                    system_prompt_append=system_prompt_append,
-                    model=model,
-                    mcp_servers=mcp_servers,
-                    timeout=session_timeout,
-                )
                 return fn(client, sid)
             finally:
                 if sid and client.alive:
@@ -1206,7 +1208,7 @@ class AgyIllustrationGenerator:
         from recording_summary import chunks
 
         if stop is not None and stop.is_set():
-            raise AcpTimeoutError("AGY illustration scene extraction cancelled")
+            raise AcpTimeoutError("AGY illustration scene extraction cancelled", reason="cancelled")
         require_background_provider(self.data, "agy")
 
         with self._acquire_image_lock(stop=stop):
@@ -1268,12 +1270,12 @@ class AgyIllustrationGenerator:
     def _acquire_image_lock(self, *, stop: threading.Event | None = None):
         while True:
             if stop is not None and stop.is_set():
-                raise AcpTimeoutError("AGY illustration generation cancelled")
+                raise AcpTimeoutError("AGY illustration generation cancelled", reason="cancelled")
             if self._image_lock.acquire(timeout=0.2 if stop is not None else -1):
                 break
         try:
             if stop is not None and stop.is_set():
-                raise AcpTimeoutError("AGY illustration generation cancelled")
+                raise AcpTimeoutError("AGY illustration generation cancelled", reason="cancelled")
             yield
         finally:
             self._image_lock.release()
@@ -1290,7 +1292,7 @@ class AgyIllustrationGenerator:
         from life_illustration_generator import ImageRejected
 
         if stop is not None and stop.is_set():
-            raise AcpTimeoutError("AGY illustration generation cancelled")
+            raise AcpTimeoutError("AGY illustration generation cancelled", reason="cancelled")
         require_background_provider(self.data, "agy")
         model = self._resolve_model()
         policy = ImageGeneratorOnlyPolicy()

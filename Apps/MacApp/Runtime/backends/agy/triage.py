@@ -27,7 +27,13 @@ from typing import Any
 import uuid
 
 from backends.registry import read_configured_model
-from .acp_client import AcpTurnResult, AgyAcpClient, AllowAllPolicy, is_transient_acp_error
+from .acp_client import (
+    AcpTimeoutError,
+    AcpTurnResult,
+    AgyAcpClient,
+    AllowAllPolicy,
+    open_acp_session_with_retry,
+)
 from .oneshot import AgyAcpPool, extract_json_payload, validate_json_schema
 from .segmented_reply import SEGMENTED_REPLY_PROMPT_HINT, sanitize_message_breaks
 
@@ -588,19 +594,20 @@ class AgyTriageRunner:
 
         work_dir = self.data_dir / "agy/triage"
         work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        client = (
-            self._client_factory(work_dir)
-            if self._client_factory
-            else AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs)
+        client, sid = open_acp_session_with_retry(
+            lambda: (
+                self._client_factory(work_dir)
+                if self._client_factory
+                else AgyAcpClient(cwd=work_dir, env=self._env, add_dirs=self._add_dirs)
+            ),
+            cwd=work_dir,
+            system_prompt_append=sys_prompt,
+            model=model,
+            mcp_servers=self._mcp_servers,
+            stop=stop,
+            label="AGY triage",
         )
         try:
-            client.start()
-            sid = client.new_session(
-                cwd=work_dir,
-                system_prompt_append=sys_prompt,
-                model=model,
-                mcp_servers=self._mcp_servers,
-            )
             try:
                 return _run_turn(client, sid)
             finally:
@@ -785,11 +792,21 @@ class AgyWorkerRunner:
             + (f"\n{ego_graph_section}\n" if ego_graph_section else "")
             + "\n请直接动手推进核实，并给出自然精炼、真实可核查的 Momo 管家汇报（如有值得主人一键拍板的下一步，附 `momo-choices` 卡片）。"
         )
-        client: AgyAcpClient | None = None
-        sid = ""
         desired_model = self._resolve_model()
-        for attempt in range(self._cold_start_retries + 1):
-            if stop is not None and stop.is_set():
+        try:
+            client, sid = open_acp_session_with_retry(
+                _make_client,
+                cwd=worktree_root,
+                system_prompt_append=sys_prompt,
+                model=desired_model,
+                mcp_servers=self._mcp_servers,
+                retries=self._cold_start_retries,
+                backoffs=self._cold_start_backoffs,
+                stop=stop,
+                label=f"AGY worker {tid}",
+            )
+        except AcpTimeoutError as exc:
+            if exc.reason == "cancelled" or (stop is not None and stop.is_set()):
                 return WorkerResult(
                     ticket_id=tid,
                     status="cancelled",
@@ -798,49 +815,7 @@ class AgyWorkerRunner:
                     worktree_path=worktree_root,
                     trace=trace,
                 )
-            candidate = _make_client()
-            try:
-                candidate.start()
-                sid = candidate.new_session(
-                    cwd=worktree_root,
-                    system_prompt_append=sys_prompt,
-                    model=desired_model,
-                    mcp_servers=self._mcp_servers,
-                )
-                client = candidate
-                break
-            except Exception as exc:
-                with contextlib.suppress(Exception):
-                    candidate.close()
-                if (
-                    attempt >= self._cold_start_retries
-                    or (stop is not None and stop.is_set())
-                    or not is_transient_acp_error(exc)
-                ):
-                    raise
-                backoff = self._cold_start_backoffs[min(attempt, len(self._cold_start_backoffs) - 1)]
-                log.warning(
-                    "AGY worker %s cold-start transient failure (attempt %d/%d); retrying in %.1fs: %s",
-                    tid,
-                    attempt + 1,
-                    self._cold_start_retries + 1,
-                    backoff,
-                    exc,
-                )
-                if stop is not None:
-                    if stop.wait(timeout=backoff):
-                        return WorkerResult(
-                            ticket_id=tid,
-                            status="cancelled",
-                            summary="已停止",
-                            reply_text="",
-                            worktree_path=worktree_root,
-                            trace=trace,
-                        )
-                else:
-                    time.sleep(backoff)
-
-        assert client is not None
+            raise
         deadline = (time.monotonic() + float(self._timeout)) if self._timeout is not None else None
         try:
             policy = AllowAllPolicy()
