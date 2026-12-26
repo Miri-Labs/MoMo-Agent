@@ -31,11 +31,13 @@ WARM_UP_TEXTS = ("嗯，我在。", "这个 bug 我看了一下，大概是 buff
 CODEC_TOKENS_PER_S = 12.5
 SHORT_WORDS = 6
 SHORT_ATTEMPTS = 3
+WORD_S = 0.55
+TRAINED_WORD_S = 0.4  # a trained voice keeps a steady pace, so its cap can be tighter
 
 
-def longest_s(text: str) -> float:
+def longest_s(text: str, per_word_s: float = WORD_S) -> float:
     """Longest believable speech for `text`; normal readings stay below it."""
-    return 1.5 + 0.55 * word_count(text)
+    return 1.5 + per_word_s * word_count(text)
 
 
 def word_count(text: str) -> int:
@@ -105,8 +107,10 @@ def main() -> int:
                 commands.put(command)
         commands.put(None)
 
+    word_s = TRAINED_WORD_S if args.mode == "trained" else WORD_S
+
     def synthesise(text: str):
-        limit = int(longest_s(text) * CODEC_TOKENS_PER_S)
+        limit = int(longest_s(text, word_s) * CODEC_TOKENS_PER_S)
         for result in model.generate(text=text, stream=True, streaming_interval=args.interval, max_tokens=limit, **voice):
             mx.eval(result.audio)
             samples = np.clip(np.array(result.audio).reshape(-1), -1.0, 1.0)
@@ -126,7 +130,7 @@ def main() -> int:
                 pcm += chunk
             if best is None or len(pcm) < len(best):
                 best = pcm
-            if len(pcm) / 2 / rate < longest_s(text) - 0.2:
+            if len(pcm) / 2 / rate < longest_s(text, word_s) - 0.2:
                 break
         yield best
 
