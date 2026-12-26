@@ -33,8 +33,7 @@ struct CaptureView: View {
     @State private var actionFailure: String?
     @State private var tapReaction: MoMoReactionEvent?
     @State private var tapReactionSeq: UInt64 = 0
-    @State private var showSyncSettledCaption = false
-    @State private var syncSettledToken: UInt64 = 0
+    @State private var nextTapReaction: MoMoTapReaction = .happySquint
 
     private var watchFaceStyle: WatchFaceStyle {
         WatchFaceStyle(rawValue: faceStyleRaw) ?? .companion
@@ -129,23 +128,6 @@ struct CaptureView: View {
                 if showing { tapReaction = nil }
                 runtime.captureMeter.setPresented(presentedSheet == nil && !showing)
             }
-            .onChange(of: isRecording) { _, recording in
-                if !recording { showSyncSettledCaption = false }
-            }
-            .onChange(of: runtime.pendingChunkCount) { oldCount, newCount in
-                if oldCount > 0 && newCount == 0 && isRecording && !isLuminanceReduced
-                    && !showingWatchFace && presentedSheet == nil && scenePhase == .active {
-                    triggerReaction(.settled, haptic: .success)
-                    showSyncSettledCaption = true
-                    syncSettledToken &+= 1
-                }
-            }
-            .task(id: syncSettledToken) {
-                guard showSyncSettledCaption else { return }
-                try? await Task.sleep(for: .milliseconds(1_600))
-                guard !Task.isCancelled else { return }
-                showSyncSettledCaption = false
-            }
             .sheet(item: $presentedSheet) { sheet in
                 switch sheet {
                 case .details: details
@@ -197,15 +179,11 @@ struct CaptureView: View {
     private var showsRecoveryControl: Bool {
         hasActiveSession && !isRecording && !isPaused && runtime.captureActivity != .starting && !runtime.isFinalizingCapture
     }
-    private var isActivelySyncing: Bool {
-        isRecording && runtime.pendingChunkCount > 0 &&
-        (runtime.synchronizationState == .transferring || runtime.synchronizationState == .awaitingConfirmation)
-    }
     private var isVoiceActive: Bool {
         isRecording && runtime.captureMeter.isVoiceActive
     }
     private var showsMoreBadge: Bool {
-        isActivelySyncing || showsRecoveryControl ||
+        showsRecoveryControl ||
         runtime.failure != nil || runtime.syncFailure != nil || runtime.archiveFailure != nil ||
         runtime.pendingReceiver != nil
     }
@@ -214,7 +192,6 @@ struct CaptureView: View {
         if !hasActiveSession || runtime.captureIntent == .stopped { return .idle }
         if showsRecoveryControl { return .interrupted }
         if isPaused { return .muted }
-        if isActivelySyncing { return .syncing }
         return .listening
     }
 
@@ -240,11 +217,9 @@ struct CaptureView: View {
                 ? String(localized: "空间不足，已停止")
                 : String(localized: "无法检查可用空间")
         }
-        if showSyncSettledCaption && isRecording { return String(localized: "已同步到 iPhone") }
         if isPaused { return String(localized: "已静音暂歇") }
         if runtime.captureActivity == .starting { return String(localized: "正在启动") }
         if isRecording {
-            if isActivelySyncing { return String(localized: "↑ 同步 \(runtime.pendingChunkCount) 段") }
             return isVoiceActive ? String(localized: "听见你在说") : String(localized: "一直在听")
         }
         if runtime.captureActivity == .interrupted { return String(localized: "录音暂时中断") }
@@ -252,8 +227,7 @@ struct CaptureView: View {
     }
 
     private var microCaptionColor: Color {
-        if showSyncSettledCaption && isRecording { return MoMoPeekColors.settledGreen }
-        if isActivelySyncing || showsRecoveryControl { return MoMoPeekColors.syncInk }
+        if showsRecoveryControl { return MoMoPeekColors.amberInk }
         return MoMoPeekColors.charcoal.opacity(isVoiceActive ? 0.72 : 0.48)
     }
 
@@ -265,19 +239,13 @@ struct CaptureView: View {
     }
 
     private func captureContent(size: CGSize) -> some View {
-        let cheekButtonSize = min(38, max(32, size.width * 0.175))
-        let horizontalInset = max(10, size.width * 0.055)
-        let bottomInset = max(10, size.height * 0.048)
-        let captionSize = min(11.5, scaledMicroCaptionSize)
+        let layout = MoMoPeekLayout(screenSize: size)
+        let captionSize = layout.captionFontSize(scaledBase: scaledMicroCaptionSize)
         let showsActiveChin = !isLuminanceReduced && hasActiveSession && !showsRecoveryControl
-        let cheekSlotSize: CGFloat = 42
         let chinWaveform = showsActiveChin ? MoMoChinWaveform(
             caption: microCaption,
             captionColor: microCaptionColor,
-            captionSize: captionSize,
-            sideInset: horizontalInset + cheekSlotSize + 4,
-            bottomInset: bottomInset,
-            minHeight: cheekSlotSize
+            captionSize: captionSize
         ) : nil
 
         return ZStack(alignment: .bottom) {
@@ -287,45 +255,53 @@ struct CaptureView: View {
                 isRecording: isRecording,
                 isPresented: presentedSheet == nil,
                 reaction: tapReaction,
-                chinWaveform: chinWaveform
+                chinWaveform: chinWaveform,
+                layout: layout
             )
             .contentShape(Rectangle())
-            .onTapGesture { handleTapMoMo() }
+            .onTapGesture { location in
+                handleTapMoMo(at: location, in: size)
+            }
 
             if !isLuminanceReduced {
                 if !hasActiveSession {
-                    VStack(spacing: 4) {
+                    VStack(spacing: layout.pillCaptionSpacing) {
                         if !runtime.captureReady && runtime.failure != nil {
                             MoMoCaptionText(text: microCaption, color: microCaptionColor, size: captionSize)
                         }
-                        startPillControl
+                        startPillControl(layout: layout)
                     }
-                    .padding(.horizontal, horizontalInset)
-                    .padding(.bottom, bottomInset)
+                    .padding(.horizontal, layout.cheekEdgeInset)
+                    .padding(.bottom, layout.pillBottomInset)
                 } else if showsRecoveryControl {
-                    VStack(spacing: 4) {
+                    VStack(spacing: layout.pillCaptionSpacing) {
                         MoMoCaptionText(text: microCaption, color: microCaptionColor, size: captionSize)
-                        recoveryPillControl
+                        recoveryPillControl(layout: layout)
                     }
-                    .padding(.horizontal, horizontalInset)
-                    .padding(.bottom, bottomInset)
+                    .padding(.horizontal, layout.cheekEdgeInset)
+                    .padding(.bottom, layout.pillBottomInset)
                 } else {
-                    activeCheekControls(buttonSize: cheekButtonSize)
-                        .padding(.horizontal, horizontalInset)
-                        .padding(.bottom, bottomInset)
+                    activeCheekControls(layout: layout)
+                        .padding(.horizontal, layout.cheekTouchHorizontalPadding)
+                        .padding(.bottom, layout.cheekTouchBottomPadding)
                 }
             }
         }
     }
 
-    private var startPillControl: some View {
+    private func startPillControl(layout: MoMoPeekLayout) -> some View {
         Button { startRecordingFromTap() } label: {
             Text(startTitle)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: layout.pillFontSize, weight: .semibold))
                 .foregroundStyle(MoMoPeekColors.cream)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .modifier(CapturePillStyle(fill: MoMoPeekColors.charcoal.opacity(0.84), stroke: MoMoPeekColors.charcoal.opacity(0.14)))
+                .modifier(CapturePillStyle(
+                    fill: MoMoPeekColors.charcoal.opacity(0.84),
+                    stroke: MoMoPeekColors.charcoal.opacity(0.14),
+                    horizontalPadding: layout.pillHorizontalPadding,
+                    minHeight: layout.pillMinHeight
+                ))
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("capture.start")
@@ -333,18 +309,23 @@ struct CaptureView: View {
         .disabled(busy || (!runtime.captureReady && runtime.isRecoveringArchive) || runtime.isFinalizingCapture)
     }
 
-    private var recoveryPillControl: some View {
+    private func recoveryPillControl(layout: MoMoPeekLayout) -> some View {
         Button { resumeRecordingFromTap() } label: {
             HStack(spacing: 5) {
                 Image(systemName: recoveryPresentation.icon)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: layout.pillFontSize - 1, weight: .semibold))
                 Text(recoveryPresentation.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: layout.pillFontSize, weight: .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
             .foregroundStyle(Color(.sRGB, red: 246 / 255, green: 208 / 255, blue: 150 / 255))
-            .modifier(CapturePillStyle(fill: MoMoPeekColors.charcoal, stroke: MoMoPeekColors.amber.opacity(0.6)))
+            .modifier(CapturePillStyle(
+                fill: MoMoPeekColors.charcoal,
+                stroke: MoMoPeekColors.amber.opacity(0.6),
+                horizontalPadding: layout.pillHorizontalPadding,
+                minHeight: layout.pillMinHeight
+            ))
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("capture.primary")
@@ -352,11 +333,12 @@ struct CaptureView: View {
         .disabled(busy || !runtime.captureReady || runtime.captureActivity == .starting || runtime.isFinalizingCapture)
     }
 
-    private func activeCheekControls(buttonSize: CGFloat) -> some View {
+    private func activeCheekControls(layout: MoMoPeekLayout) -> some View {
         HStack(alignment: .center) {
             CheekFrostedCircleButton(
                 systemImage: "clock",
-                size: buttonSize,
+                size: layout.cheekVisualSize,
+                touchSize: MoMoPeekLayout.cheekTouchSize,
                 style: isPaused ? .subdued : .frosted,
                 accessibilityLabel: String(localized: "切换表盘模式")
             ) {
@@ -372,7 +354,8 @@ struct CaptureView: View {
             if isPaused || rightButtonRole == .mute {
                 CheekFrostedCircleButton(
                     systemImage: isPaused ? "mic.slash" : "mic",
-                    size: buttonSize,
+                    size: layout.cheekVisualSize,
+                    touchSize: MoMoPeekLayout.cheekTouchSize,
                     style: isPaused ? .coral : .frosted,
                     accessibilityLabel: isPaused ? String(localized: "恢复聆听") : String(localized: "静音暂歇")
                 ) {
@@ -383,7 +366,8 @@ struct CaptureView: View {
             } else {
                 CheekFrostedCircleButton(
                     systemImage: "text.alignleft",
-                    size: buttonSize,
+                    size: layout.cheekVisualSize,
+                    touchSize: MoMoPeekLayout.cheekTouchSize,
                     style: .frosted,
                     accessibilityLabel: String(localized: "录音信息")
                 ) {
@@ -395,21 +379,26 @@ struct CaptureView: View {
         }
     }
 
-    private func handleTapMoMo() {
+    private func handleTapMoMo(at location: CGPoint, in size: CGSize) {
         guard !isLuminanceReduced, !busy else { return }
+        let normalizedPoint: CGPoint? = (size.width > 1 && size.height > 1)
+            ? CGPoint(x: location.x / size.width, y: location.y / size.height)
+            : nil
         if !hasActiveSession {
             guard !(!runtime.captureReady && runtime.isRecoveringArchive), !runtime.isFinalizingCapture else { return }
-            startRecordingFromTap()
+            startRecordingFromTap(normalizedPoint: normalizedPoint)
         } else if showsRecoveryControl {
             guard runtime.captureReady, runtime.captureActivity != .starting, !runtime.isFinalizingCapture else { return }
-            resumeRecordingFromTap()
+            resumeRecordingFromTap(normalizedPoint: normalizedPoint)
         } else if isRecording {
-            triggerReaction(.wink, haptic: .click)
+            let reaction = nextTapReaction
+            nextTapReaction = reaction.next
+            triggerReaction(reaction, haptic: .click, normalizedPoint: normalizedPoint)
         }
     }
 
-    private func startRecordingFromTap() {
-        triggerReaction(.wink, haptic: .start)
+    private func startRecordingFromTap(normalizedPoint: CGPoint? = nil) {
+        triggerReaction(.wink, haptic: .start, normalizedPoint: normalizedPoint)
         perform {
             if !runtime.captureReady { await runtime.bootstrap() }
             guard runtime.captureReady else { return }
@@ -417,8 +406,8 @@ struct CaptureView: View {
         }
     }
 
-    private func resumeRecordingFromTap() {
-        triggerReaction(.wink, haptic: .start)
+    private func resumeRecordingFromTap(normalizedPoint: CGPoint? = nil) {
+        triggerReaction(.wink, haptic: .start, normalizedPoint: normalizedPoint)
         perform {
             try await runtime.resume()
         }
@@ -428,6 +417,7 @@ struct CaptureView: View {
         if isPaused {
             resumeRecordingFromTap()
         } else if isRecording {
+            tapReaction = nil
             WKInterfaceDevice.current().play(.click)
             perform {
                 try await runtime.pause()
@@ -440,10 +430,15 @@ struct CaptureView: View {
         faceControlsRevealToken &+= 1
     }
 
-    private func triggerReaction(_ reaction: MoMoTapReaction, haptic: WKHapticType) {
+    private func triggerReaction(_ reaction: MoMoTapReaction, haptic: WKHapticType, normalizedPoint: CGPoint? = nil) {
         WKInterfaceDevice.current().play(haptic)
         tapReactionSeq &+= 1
-        tapReaction = MoMoReactionEvent(kind: reaction, startedAt: ProcessInfo.processInfo.systemUptime, id: tapReactionSeq)
+        tapReaction = MoMoReactionEvent(
+            kind: reaction,
+            startedAt: Date.timeIntervalSinceReferenceDate,
+            id: tapReactionSeq,
+            normalizedTapPoint: normalizedPoint
+        )
     }
 
     private var more: some View {
@@ -771,11 +766,13 @@ struct CaptureView: View {
 private struct CapturePillStyle: ViewModifier {
     let fill: Color
     let stroke: Color
+    let horizontalPadding: CGFloat
+    let minHeight: CGFloat
 
     func body(content: Content) -> some View {
         content
-            .padding(.horizontal, 16)
-            .frame(minHeight: 34)
+            .padding(.horizontal, horizontalPadding)
+            .frame(minHeight: minHeight)
             .background(fill, in: Capsule())
             .overlay { Capsule().strokeBorder(stroke, lineWidth: 1) }
             .shadow(color: .black.opacity(0.17), radius: 7, x: 0, y: 3)
@@ -788,6 +785,7 @@ private struct CheekFrostedCircleButton: View {
 
     let systemImage: String
     let size: CGFloat
+    let touchSize: CGFloat
     let style: Style
     let accessibilityLabel: String
     let action: () -> Void
@@ -824,7 +822,7 @@ private struct CheekFrostedCircleButton: View {
                     .foregroundStyle(iconColor)
             }
             .frame(width: size, height: size)
-            .frame(minWidth: 42, minHeight: 42)
+            .frame(minWidth: touchSize, minHeight: touchSize)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

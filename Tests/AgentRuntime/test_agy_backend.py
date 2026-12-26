@@ -3795,7 +3795,7 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     def resume_session(self, sid, **kwargs):
                         raise AcpRpcError(-32000, "Authentication required")
                     def new_session(self, **kwargs):
-                        raise AcpRpcError(-32000, "Authentication required")
+                        raise AssertionError("Transient resume -32000 must not fall back to new_session")
                     def close(self):
                         pass
 
@@ -4979,6 +4979,399 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(seen_direct), 1)
         self.assertEqual(seen_direct[0][0], 120.0)
         self.assertIs(seen_direct[0][1], gw._summary_pool)
+
+    async def test_cold_start_poisoned_process_recovery_across_chat_pool_dream_illustrations_and_probe(self) -> None:
+        from backends.agy.acp_client import AcpProcessExitedError, AcpRpcError, AcpTimeoutError, AcpTurnResult
+        from backends.agy.illustrations import AgyIllustrationGenerator
+        from backends.agy.triage import AgyTriageRunner
+
+        # 1. Foreground Chat Router recovers from cold-start poisoned -32602 (set_model) & -32000 (resume)
+        #    by killing the poisoned ACP process, preserving the continuous session ID, and never replaying prompt().
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env=dict(os.environ),
+            client_factory=self._client_factory,
+            manage_acp=True,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+        server = TestServer(gw.create_app())
+        http_client = TestClient(server)
+        await http_client.start_server()
+        gw.connection["port"] = server.port
+        try:
+            api_key = (self.data / "api-key").read_text(encoding="utf-8").strip()
+            headers = {"Authorization": f"Bearer {api_key}"}
+
+            async def _wait_run(run_id: str, *, timeout: float = 8.0) -> dict:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    row = gw.bridge.db.execute("SELECT * FROM chat_runs WHERE run_id=?", (run_id,)).fetchone()
+                    if row is not None and row["status"] in ("completed", "failed", "cancelled"):
+                        return dict(row)
+                    await asyncio.sleep(0.03)
+                self.fail(f"Timed out waiting for chat run {run_id}")
+
+            with patch("backends.agy.acp_client.DEFAULT_COLD_START_BACKOFFS", (0.01, 0.01)):
+                # 1a. Seed a live continuous chat session, then evict the warm process to force cold start.
+                r0 = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "你好，先打个招呼"},
+                )
+                self.assertEqual(r0.status, 200, await r0.text())
+                run0 = (await r0.json())["run_id"]
+                self.assertEqual((await _wait_run(run0))["status"], "completed")
+                saved_sid = gw._main_chat_session_id
+                self.assertTrue(saved_sid)
+                gw._reset_warm_chat_client(drop_session=False)
+
+                # 1b. Cold-start attempt 1 hits set_model -32602 (loadCodeAssist EOF), attempt 2 hits resume -32000,
+                #     attempt 3 succeeds with a fresh process while keeping saved_sid intact!
+                router_spawns = {"count": 0, "closed": 0, "prompts": 0}
+                real_factory = self._client_factory
+
+                def _flaky_router_factory(cwd: Path):
+                    router_spawns["count"] += 1
+                    n = router_spawns["count"]
+                    if n == 1:
+                        class _PoisonSetModelClient:
+                            alive = True
+                            def start(self):
+                                return {}
+                            def resume_session(self, sid, **kwargs):
+                                return {"sessionId": sid}
+                            def set_model(self, sid, model_id, **kwargs):
+                                raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                            def close(self):
+                                self.alive = False
+                                router_spawns["closed"] += 1
+                        return _PoisonSetModelClient()
+                    if n == 2:
+                        class _PoisonResumeAuthClient:
+                            alive = True
+                            def start(self):
+                                return {}
+                            def resume_session(self, sid, **kwargs):
+                                raise AcpRpcError(-32000, "Authentication required")
+                            def new_session(self, **kwargs):
+                                raise AssertionError("Transient resume failure must retry resume_session, not drop session")
+                            def close(self):
+                                self.alive = False
+                                router_spawns["closed"] += 1
+                        return _PoisonResumeAuthClient()
+                    real_client = real_factory(cwd)
+                    orig_prompt = real_client.prompt
+
+                    def _counting_prompt(*args, **kwargs):
+                        router_spawns["prompts"] += 1
+                        return orig_prompt(*args, **kwargs)
+
+                    real_client.prompt = _counting_prompt  # type: ignore[method-assign]
+                    return real_client
+
+                gw._client_factory = _flaky_router_factory
+                r1 = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "总预算 15 万合理吗？"},
+                )
+                self.assertEqual(r1.status, 200, await r1.text())
+                run1 = (await r1.json())["run_id"]
+                row1 = await _wait_run(run1)
+                self.assertEqual(row1["status"], "completed", f"Expected chat cold-start recovery, got: {row1}")
+                self.assertEqual(router_spawns["count"], 3)
+                self.assertEqual(router_spawns["closed"], 2)
+                self.assertEqual(router_spawns["prompts"], 1)
+                self.assertEqual(gw._main_chat_session_id, saved_sid)
+
+                # 1c. Genuine missing session on resume (even with code -32000) falls back to new_session immediately.
+                gw._reset_warm_chat_client(drop_session=False)
+                missing_spawns = {"count": 0, "new_calls": 0}
+
+                def _missing_session_factory(cwd: Path):
+                    missing_spawns["count"] += 1
+                    real_client = real_factory(cwd)
+
+                    def _missing_resume(sid, **kwargs):
+                        raise AcpRpcError(-32000, f"Session not found: {sid}")
+
+                    orig_new = real_client.new_session
+
+                    def _track_new(**kwargs):
+                        missing_spawns["new_calls"] += 1
+                        return orig_new(**kwargs)
+
+                    real_client.resume_session = _missing_resume  # type: ignore[method-assign]
+                    real_client.new_session = _track_new  # type: ignore[method-assign]
+                    return real_client
+
+                gw._client_factory = _missing_session_factory
+                r_miss = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "旧会话丢失测试"},
+                )
+                self.assertEqual(r_miss.status, 200, await r_miss.text())
+                row_miss = await _wait_run((await r_miss.json())["run_id"])
+                self.assertEqual(row_miss["status"], "completed")
+                self.assertEqual(missing_spawns["count"], 1)
+                self.assertEqual(missing_spawns["new_calls"], 1)
+
+                # 1d. Post-prompt failure MUST NOT replay prompt().
+                gw._reset_warm_chat_client(drop_session=False)
+                post_prompt_calls = {"prompts": 0}
+
+                def _post_prompt_fail_factory(cwd: Path):
+                    class _PostPromptFailClient:
+                        alive = True
+                        def start(self):
+                            return {}
+                        def resume_session(self, sid, **kwargs):
+                            return {"sessionId": sid, "models": {"currentModelId": gw.model_name}}
+                        def new_session(self, **kwargs):
+                            return "sid-post-prompt"
+                        def prompt(self, *args, **kwargs):
+                            post_prompt_calls["prompts"] += 1
+                            raise AcpProcessExitedError("mid-turn crash")
+                        def close(self):
+                            self.alive = False
+                    return _PostPromptFailClient()
+
+                gw._client_factory = _post_prompt_fail_factory
+                r_post = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "中途崩溃不能重放"},
+                )
+                self.assertEqual(r_post.status, 200, await r_post.text())
+                row_post = await _wait_run((await r_post.json())["run_id"])
+                self.assertEqual(row_post["status"], "failed")
+                self.assertEqual(post_prompt_calls["prompts"], 1)
+
+                # 1e. Exhausted cold-start retries surface actionable proxy/network catalog failure message.
+                gw._reset_warm_chat_client(drop_session=False)
+                exhaust_calls = {"count": 0}
+
+                def _always_poison_factory(cwd: Path):
+                    exhaust_calls["count"] += 1
+                    class _AlwaysPoisonClient:
+                        alive = True
+                        def start(self):
+                            return {}
+                        def resume_session(self, sid, **kwargs):
+                            return {"sessionId": sid}
+                        def set_model(self, sid, model_id, **kwargs):
+                            raise AcpRpcError(-32602, f"Unknown model ID: {model_id}")
+                        def new_session(self, **kwargs):
+                            raise AcpRpcError(-32602, "Unknown model ID: gemini-4-neon-high")
+                        def close(self):
+                            self.alive = False
+                    return _AlwaysPoisonClient()
+
+                gw._client_factory = _always_poison_factory
+                r_exh = await http_client.post(
+                    "/momo/v1/conversation/messages",
+                    headers=headers,
+                    json={"operation_id": str(uuid.uuid4()), "content": "持续代理超时"},
+                )
+                self.assertEqual(r_exh.status, 200, await r_exh.text())
+                row_exh = await _wait_run((await r_exh.json())["run_id"])
+                self.assertEqual(row_exh["status"], "failed")
+                self.assertEqual(exhaust_calls["count"], 3)
+                self.assertIn("代理", str(row_exh.get("error") or ""))
+        finally:
+            await http_client.close()
+
+        # 2. AgyAcpPool.run_ephemeral & AgyOneshotRunner recover from cold-start poisoned slots,
+        #    fail fast on permanent errors without leaking semaphore permits, never evict a warm slot
+        #    merely because queue wait approached acquire_timeout, and never replay fn() on post-open errors.
+        pool_state = {"spawns": 0, "closed": 0, "fn_calls": 0}
+
+        def _flaky_pool_factory(cwd: Path):
+            pool_state["spawns"] += 1
+            n = pool_state["spawns"]
+
+            class _FlakyPoolClient:
+                alive = True
+                def start(self):
+                    if n == 2:
+                        raise AcpProcessExitedError("spawn crash")
+                    return {}
+                def new_session(self, **kwargs):
+                    if n == 1:
+                        raise AcpRpcError(-32602, "Unknown model ID: gemini-4-hydrogen-medium")
+                    return f"pool-ok-{n}"
+                def prompt(self, sid, text, **kwargs):
+                    pool_state["fn_calls"] += 1
+                    return AcpTurnResult(text=f"recovered:{sid}")
+                def close_session(self, sid, **kwargs):
+                    pass
+                def close(self):
+                    self.alive = False
+                    pool_state["closed"] += 1
+
+            return _FlakyPoolClient()
+
+        pool = AgyAcpPool(client_factory=_flaky_pool_factory, max_clients=1)
+        self.addCleanup(pool.close)
+        oneshot = AgyOneshotRunner(self.data, pool=pool, model="gemini-4-hydrogen-medium")
+        with patch("backends.agy.acp_client.DEFAULT_COLD_START_BACKOFFS", (0.01, 0.01)):
+            resp = oneshot.complete(OneshotRequest(prompt="today todos", timeout_seconds=30.0))
+            self.assertEqual(resp.text, "recovered:pool-ok-3")
+            self.assertEqual(pool_state["spawns"], 3)
+            self.assertEqual(pool_state["closed"], 2)
+            self.assertEqual(pool_state["fn_calls"], 1)
+
+            # Near-deadline queue wait on a warm slot must succeed WITHOUT killing the warm client!
+            entered_warm = threading.Event()
+            release_warm = threading.Event()
+
+            def _hold_warm(_c, _s):
+                entered_warm.set()
+                release_warm.wait(timeout=2.0)
+                return "held"
+
+            holder = threading.Thread(target=lambda: pool.run_ephemeral(_hold_warm), daemon=True)
+            holder.start()
+            self.assertTrue(entered_warm.wait(timeout=2.0))
+            threading.Timer(0.18, release_warm.set).start()
+            warm_out = pool.run_ephemeral(lambda _c, s: f"reused:{s}", acquire_timeout=0.35)
+            holder.join(timeout=2.0)
+            self.assertEqual(warm_out, "reused:pool-ok-3")
+            self.assertEqual(pool_state["spawns"], 3)
+            self.assertEqual(pool_state["closed"], 2)
+
+            # Post-open error inside fn() must NEVER be replayed by run_ephemeral.
+            fn_fail_calls = [0]
+            with self.assertRaises(AcpProcessExitedError):
+                def _boom(_c, _s):
+                    fn_fail_calls[0] += 1
+                    raise AcpProcessExitedError("prompt died mid-flight")
+                pool.run_ephemeral(_boom)
+            self.assertEqual(fn_fail_calls[0], 1)
+
+            # Permanent error in pool new_session fails immediately without retry AND leaves pool semaphore usable.
+            perm_pool_spawns = [0]
+
+            def _perm_pool_factory(cwd: Path):
+                perm_pool_spawns[0] += 1
+                n = perm_pool_spawns[0]
+                class _PermPoolClient:
+                    alive = True
+                    def start(self):
+                        return {}
+                    def new_session(self, **kwargs):
+                        if n == 1:
+                            raise AcpRpcError(-32000, "quota_exceeded")
+                        return "perm-recovered-later"
+                    def close_session(self, sid, **kwargs):
+                        pass
+                    def close(self):
+                        self.alive = False
+                return _PermPoolClient()
+
+            perm_pool = AgyAcpPool(client_factory=_perm_pool_factory, max_clients=1)
+            self.addCleanup(perm_pool.close)
+            with self.assertRaises(AcpRpcError):
+                perm_pool.run_ephemeral(lambda _c, _s: "never")
+            self.assertEqual(perm_pool_spawns[0], 1)
+            self.assertEqual(perm_pool.run_ephemeral(lambda _c, s: s, acquire_timeout=1.0), "perm-recovered-later")
+            self.assertEqual(perm_pool_spawns[0], 2)
+
+            # 3. Non-pool sibling paths (Dream, Triage, Illustrations, Auth probe) all recover from 1 cold-start -32602.
+            def _once_poison_factory(real_fn):
+                state = {"spawns": 0, "closed": 0}
+
+                def _factory(*args, **kwargs):
+                    state["spawns"] += 1
+                    if state["spawns"] == 1:
+                        class _OncePoisonClient:
+                            alive = True
+                            def start(self, **kw):
+                                return {}
+                            def new_session(self, **kw):
+                                raise AcpRpcError(-32602, "Unknown model ID: gemini-4-hydrogen-medium")
+                            def close(self):
+                                self.alive = False
+                                state["closed"] += 1
+                        return _OncePoisonClient()
+                    return real_fn(*args, **kwargs)
+
+                return _factory, state
+
+            # 3a. Non-pool Dream
+            dream_factory, dream_state = _once_poison_factory(lambda cwd: self._client_factory(cwd))
+            dream_runner = AgyDreamRunner(self.data, client_factory=dream_factory)
+            dream_out = dream_runner.run("momo-review-cold-retry", "MOMO_MEMORY_REVIEW\n整理冷启动重试测试", stop=None)
+            self.assertEqual(json.loads(dream_out)["memory_review"]["outcome"], "updated")
+            self.assertEqual(dream_state["spawns"], 2)
+            self.assertEqual(dream_state["closed"], 1)
+
+            # 3b. Non-pool Triage
+            triage_factory, triage_state = _once_poison_factory(lambda cwd: self._client_factory(cwd))
+            triage_runner = AgyTriageRunner(self.data, client_factory=triage_factory)
+            dec = triage_runner.evaluate(kind="life_signals", text="闲聊测试", title="测试")
+            self.assertIsNotNone(dec)
+            self.assertEqual(triage_state["spawns"], 2)
+            self.assertEqual(triage_state["closed"], 1)
+
+            # 3c. Non-pool Illustrations _run_ephemeral_acp
+            illust_factory, illust_state = _once_poison_factory(lambda cwd: self._client_factory(cwd))
+            illust_gen = AgyIllustrationGenerator(self.data, client_factory=illust_factory)
+            illust_sid = illust_gen._run_ephemeral_acp(
+                lambda _c, sid: sid,
+                system_prompt_append="test",
+                model="gemini-4-hydrogen-medium",
+            )
+            self.assertTrue(illust_sid)
+            self.assertEqual(illust_state["spawns"], 2)
+            self.assertEqual(illust_state["closed"], 1)
+
+            # 3d. Auth probe: recovers on 1st failure, caps at retries=1 (2 total spawns), and maps timeout clearly.
+            fake_bin = self.root / "fake-agy-probe-retry"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)
+
+            class _ProbeOkClient:
+                alive = True
+                def start(self, **kw):
+                    return {}
+                def new_session(self, **kw):
+                    return "probe-sid"
+                def prompt(self, sid, text, **kw):
+                    return AcpTurnResult(text="OK")
+                def close_session(self, sid, **kw):
+                    pass
+                def close(self):
+                    self.alive = False
+
+            probe_factory, probe_state = _once_poison_factory(lambda binary, cwd: _ProbeOkClient())
+            auth_probe = AgyAuthProvider(binary=str(fake_bin), client_factory=probe_factory)
+            auth_probe.probe("gemini-4-neon-high", {"binary": str(fake_bin)})
+            self.assertEqual(probe_state["spawns"], 2)
+            self.assertEqual(probe_state["closed"], 1)
+
+            probe_exh = [0]
+
+            def _probe_timeout_factory(binary, cwd):
+                probe_exh[0] += 1
+                class _ProbeTimeoutClient:
+                    alive = True
+                    def start(self, **kw):
+                        raise AcpTimeoutError("probe init timeout")
+                    def close(self):
+                        self.alive = False
+                return _ProbeTimeoutClient()
+
+            auth_probe_to = AgyAuthProvider(binary=str(fake_bin), client_factory=_probe_timeout_factory)
+            with self.assertRaises(ModelSetupError) as probe_to_ctx:
+                auth_probe_to.probe("gemini-4-neon-high", {"binary": str(fake_bin)})
+            self.assertEqual(probe_exh[0], 2)
+            self.assertIn("超时", str(probe_to_ctx.exception))
 
 
 if __name__ == "__main__":
