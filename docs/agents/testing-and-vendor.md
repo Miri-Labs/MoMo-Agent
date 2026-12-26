@@ -20,12 +20,10 @@ python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_supe
 Run the zero-dependency Node.js tests covering `Apps/iPhoneApp/Features/Assistant/Rendering/Web/` (`vendor/marked.js`, `chat-core.js`, `chat-localization.js`, `brand-motion.js`, and the `chat.js` raw-HTML / `momo-choices` parser boundary) via:
 
 ```sh
-node Tests/Support/chat-renderer-core.test.cjs
-node Tests/Support/chat-localization.test.cjs
-node Tests/Support/brand-motion.test.cjs
+(set -e; for f in Tests/Support/*.test.cjs; do node "$f"; done)
 ```
 
-- Runs in `<0.3s` with no build step or package install, and executes in `.github/workflows/ci.yml` alongside `Vendor/SuperAgent`.
+- Runs in `<0.3s` with no build step or package install; `.github/workflows/ci.yml` auto-discovers every `Tests/Support/*.test.cjs` suite alongside `Vendor/SuperAgent` (enforced by `check-architecture-invariants.py`).
 
 ## Localization Catalogs (`*.xcstrings` & `chat-localization.js`)
 
@@ -37,6 +35,7 @@ python3 -B Tests/Support/sync-chat-localization.py
 ```
 
 - Modes for `check-localization.py`: `--catalog-only` validates all four languages and placeholder parity cross-platform; omitting it on macOS also extracts keys via `xcrun xcstringstool extract`; `--compiled-directory <DerivedData>` verifies exact compiler-emitted `.stringsdata` keys across architectures (including watchOS `arm64_32`).
+- Android `values*/strings.xml` parity runs in `check-architecture-invariants.py` (see `## Android Client`).
 - Pass `--write` to `sync-chat-localization.py` after editing `Chat renderer UI` keys in `Localizable.xcstrings`.
 
 ## `Vendor/SuperAgent` in a Fresh Worktree
