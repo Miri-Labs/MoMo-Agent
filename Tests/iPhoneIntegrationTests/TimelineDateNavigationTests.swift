@@ -686,12 +686,57 @@ final class TimelineDateNavigationTests: XCTestCase {
             paragraphs: [makeParagraph(at: start, text: "已转出的对话正文")],
             speech: 10 * 60
         )
+        let readableWithPendingHoleAndAudio = makeWindow(
+            start: start, span: 37 * 60, state: .waitingForTranscription,
+            paragraphs: [
+                TimelineParagraph(
+                    source: SourceReference(sessionID: UUID(), spanID: UUID(), transcriptVersion: 1, generation: 1),
+                    text: "已转出的对话正文，持续到第 22 分钟。",
+                    recordedAt: start,
+                    audioAvailable: true,
+                    audioSource: TimelineAudioSource(
+                        sessionID: UUID(),
+                        generation: 1,
+                        epochID: UUID(),
+                        frames: try FrameRange(start: 0, count: 22 * 60 * 16_000),
+                        timebaseHz: 16_000,
+                        wallClockAnchor: start
+                    )
+                )
+            ],
+            speech: 10 * 60
+        )
+        let longSpanWithAudio = makeWindow(
+            start: start,
+            span: 329 * 60, // 5h29m
+            paragraphs: [
+                TimelineParagraph(
+                    source: SourceReference(sessionID: UUID(), spanID: UUID(), transcriptVersion: 1, generation: 1),
+                    text: "全程跨度 5h29m，净说话 2h25m。",
+                    recordedAt: start,
+                    audioAvailable: true,
+                    audioSource: TimelineAudioSource(
+                        sessionID: UUID(),
+                        generation: 1,
+                        epochID: UUID(),
+                        frames: try FrameRange(start: 0, count: 329 * 60 * 16_000),
+                        timebaseHz: 16_000,
+                        wallClockAnchor: start
+                    )
+                )
+            ],
+            speech: 145 * 60 // 2h25m net speech
+        )
         let cases: [(TimelineWindow, Bool, String?)] = [
-            (makeWindow(start: start, span: 30 * 60, speech: 7 * 60), false, "7m"),
+            (makeWindow(start: start, span: 30 * 60, speech: 7 * 60), false, "30m"),
             (makeWindow(start: start, span: 31, speech: 31), false, "31s"),
             (makeWindow(start: start, span: 30 * 60), false, nil),
             (partialLong, false, String(localized: "部分未完成")),
+            // Single audio-less paragraph with pending tail must NOT inflate to 37m un-transcribed span; falls back to 10m speech.
             (readableWithPendingHole, false, "10m"),
+            // Readable audio spanning 22m + pending tail to 37m reports readable span 22m (matching left end clock).
+            (readableWithPendingHoleAndAudio, false, "22m"),
+            (longSpanWithAudio, false, "5h29m"),
             (makeWindow(start: start, span: 30 * 60, state: .waitingForTranscription, sources: [shortSource]), true, "2m"),
             (makeWindow(start: start, span: 128 * 60, state: .waitingForTranscription), true, "2h08m"),
             (makeWindow(start: start, span: 0, state: .waitingForTranscription), true, nil),
@@ -702,6 +747,8 @@ final class TimelineDateNavigationTests: XCTestCase {
             XCTAssertEqual(label, expected)
             XCTAssertFalse(label?.contains("至") == true)
         }
+        // Detail view header formats net speech duration (`说话约 2 小时 25 分钟`) independently of list span (`5h29m`).
+        XCTAssertEqual(TimelineDate.duration(longSpanWithAudio.speechDuration), String(localized: "2 小时 25 分钟"))
     }
 
     func testTimelineV2SpanAndL0L2PendingStates() throws {
@@ -1097,7 +1144,7 @@ final class TimelineDateNavigationTests: XCTestCase {
                 let liveObs = try XCTUnwrap(find("整理中").first, "Missing 整理中 in OCR: \(allOCR)")
                 let alertObs = try XCTUnwrap(find("待转录").first, "Missing 待转录 in OCR: \(allOCR)")
                 let titleObs = try XCTUnwrap(find("居家试衣闲聊").first, "Missing title in OCR: \(allOCR)")
-                let completedDurObs = try XCTUnwrap(find("6m").first, "Missing 6m in OCR: \(allOCR)")
+                let completedDurObs = try XCTUnwrap(find("20m").first, "Missing 20m in OCR: \(allOCR)")
                 let shortDurObs = try XCTUnwrap(find("2m").first, "Missing 2m in OCR: \(allOCR)")
                 let longDurObs = try XCTUnwrap(
                     find("2h08m").first ?? find("2ho8m").first ?? find("2hO8m").first,

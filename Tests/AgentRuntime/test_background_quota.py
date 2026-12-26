@@ -116,7 +116,7 @@ class SummaryQuotaTests(unittest.TestCase):
             self.assertTrue(summary.reserve_admission(self.store, second, "next", time.time()))
         before = self.store.db.total_changes
         result = summary.completed_summaries(self.store, self.library, {digest("phone-revision"): digest(text), digest("missing"): digest("missing")})
-        self.assertEqual(result, {digest(text): {"id": job_id, "text": "fixture"}})
+        self.assertEqual(result, {digest(text): {"id": job_id, "text": "fixture", "window_id": "1-0"}})
         self.assertEqual(self.store.db.total_changes, before)
         hold = {"kind": "quota", "until": time.time() + 86400}
         receipt = summary.read(self.store, second["id"], hold=hold)

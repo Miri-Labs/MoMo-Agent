@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MoMoAgentClient
-import MoMoArchive
+@testable import MoMoArchive
 import MoMoContracts
 @testable import MoMoAgent
 
@@ -729,7 +729,7 @@ final class RemoteContextSyncTests: XCTestCase {
         XCTAssertEqual(MemoryResponse.state.requests, requestsAfterEmptySync, "Unchanged empty watermark must not re-poll")
 
         MemoryResponse.state.completedFeedItems = [
-            (id: "feed-sum-1", fingerprint: canonicalFP, text: "## 周五发布计划\n\n团队决定下周五交付第一版。", finished: 1_795_000_000.5)
+            .init(id: "feed-sum-1", fingerprint: canonicalFP, text: "## 周五发布计划\n\n团队决定下周五交付第一版。", finished: 1_795_000_000.5)
         ]
         MemoryResponse.state.summariesWatermark = "1:1795000000.5"
 
@@ -790,6 +790,232 @@ final class RemoteContextSyncTests: XCTestCase {
         await restoredSummaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1795000100.0")
         XCTAssertEqual(MemoryResponse.state.requests, before404 + 2)
     }
+
+    func testEventIDSummaryBindingSurvivesFingerprintMismatchGrowsRejectsSplitAndRecoversLegacy() async throws {
+        let (sync, root, archive, connection) = try fixture()
+        let summaries = try XCTUnwrap(sync.recordingSummaries)
+        let sessionID = UUID()
+        let firstSpanID = UUID()
+        let start = Date(timeIntervalSince1970: 1_798_256_400) // 11:40 +08:00
+        let end1151 = start.addingTimeInterval(11 * 60)
+        let end1304 = start.addingTimeInterval(84 * 60)
+        let end1709 = start.addingTimeInterval(329 * 60)
+
+        func makeEventWindow(end: Date, text: String, macEventKey: TimelineEventKey?) -> TimelineWindow {
+            let src = TimelineAudioSource(
+                sessionID: sessionID,
+                generation: 1,
+                epochID: UUID(),
+                frames: try! FrameRange(start: 0, count: Int64(max(1, end.timeIntervalSince(start)) * 16_000)),
+                timebaseHz: 16_000,
+                wallClockAnchor: start
+            )
+            let para = TimelineParagraph(
+                source: SourceReference(sessionID: sessionID, spanID: firstSpanID, transcriptVersion: 1, generation: 1),
+                text: text,
+                recordedAt: start,
+                audioAvailable: true,
+                audioSource: src
+            )
+            return TimelineWindow(
+                id: TimelineWindowID(start: start, timezoneOffset: 28_800),
+                end: end,
+                sources: [src],
+                paragraphs: [para],
+                state: .complete,
+                isFinal: true,
+                isMarked: false,
+                unavailableAudio: false,
+                revision: UUID().uuidString,
+                configurationFingerprint: nil,
+                speechIntervals: [DateInterval(start: start, end: end)],
+                macEventKey: macEventKey
+            )
+        }
+
+        // 1. Feed delivers v1 (11:51) then v2 (17:09) under stable (session_id, first_span_id),
+        //    with fingerprints that intentionally DO NOT match iPhone's local text (simulating same-ms sort mismatch).
+        let eventKey = TimelineEventKey(sessionID: sessionID, firstSpanID: firstSpanID)
+        MemoryResponse.state.completedFeedItems = [
+            .init(
+                id: "sum-1151",
+                fingerprint: String(repeating: "a", count: 64),
+                text: "## 婚庆初版摘要\n\n上午十一点五十一的旧版总结。",
+                finished: 1_798_257_420,
+                sessionID: sessionID.uuidString.lowercased(),
+                firstSpanID: firstSpanID.uuidString.lowercased(),
+                windowID: "\(Int64(start.timeIntervalSince1970))-28800",
+                windowEndAt: end1151.timeIntervalSince1970
+            ),
+        ]
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1:1798257420.0")
+
+        // Growing live window (now at 13:04 > 11:51): `displaySummary` shows v1, `summary` returns nil so detail can refresh.
+        let growingWindow = makeEventWindow(end: end1304, text: "这是一段因同毫秒排序导致指纹和 Mac 不一致的长录音正文内容。", macEventKey: eventKey)
+        let model = TimelineModel(
+            archive: archive,
+            configurationFingerprint: nil,
+            cachedSummaryForWindow: { win, rev, fp in
+                summaries.cachedSummary(for: win, revision: rev, fingerprint: fp)
+            }
+        )
+        XCTAssertEqual(model.displaySummary(for: growingWindow), "## 婚庆初版摘要\n\n上午十一点五十一的旧版总结。")
+        XCTAssertNil(model.summary(for: growingWindow))
+
+        // Audio-less Mac-synced later paragraphs (`audioSource == nil`) must still detect growth (`isCurrent == false`).
+        let mixedAudioWindow = TimelineWindow(
+            id: TimelineWindowID(start: start, timezoneOffset: 28_800),
+            end: end1304,
+            sources: growingWindow.sources,
+            paragraphs: [
+                TimelineParagraph(
+                    source: SourceReference(sessionID: sessionID, spanID: firstSpanID, transcriptVersion: 1, generation: 1),
+                    text: "上午十一点四十开场第一段有本地音频。",
+                    recordedAt: start,
+                    audioAvailable: true,
+                    audioSource: TimelineAudioSource(
+                        sessionID: sessionID, generation: 1, epochID: UUID(),
+                        frames: try FrameRange(start: 0, count: 60 * 16_000),
+                        timebaseHz: 16_000, wallClockAnchor: start
+                    )
+                ),
+                TimelineParagraph(
+                    source: SourceReference(sessionID: sessionID, spanID: UUID(), transcriptVersion: 1, generation: 1),
+                    text: "下午一点零四分远端同步的后续段落无本地音频。",
+                    recordedAt: end1304,
+                    audioAvailable: false,
+                    audioSource: nil
+                ),
+            ],
+            state: .complete,
+            isFinal: true,
+            isMarked: false,
+            unavailableAudio: false,
+            revision: UUID().uuidString,
+            configurationFingerprint: nil,
+            speechIntervals: [DateInterval(start: start, end: end1304)],
+            macEventKey: eventKey
+        )
+        let mixedHit = summaries.cachedSummary(
+            for: mixedAudioWindow,
+            revision: mixedAudioWindow.summaryRevision,
+            fingerprint: TranscriptText.canonicalContentFingerprint(for: mixedAudioWindow.text)
+        )
+        XCTAssertEqual(mixedHit?.isCurrent, false, "Later audio-less paragraphs must not be ignored by readableEndTimestamp")
+
+        // Exact `byFingerprint` match must beat an older growing `byEvent` entry.
+        let exactGrowingFP = TranscriptText.canonicalContentFingerprint(for: growingWindow.text)
+        MemoryResponse.state.completedFeedItems.append(.init(
+            id: "sum-exact-fp",
+            fingerprint: exactGrowingFP,
+            text: "## 精确指纹命中优先\n\n精确文本总结应优先于旧版事件摘要。",
+            finished: 1_798_260_000
+        ))
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1b:1798260000.0")
+        model.refreshCachedSummaries()
+        XCTAssertEqual(model.summary(for: growingWindow), "## 精确指纹命中优先\n\n精确文本总结应优先于旧版事件摘要。")
+
+        // 2. Newer 17:27 summary arrives covering 17:09 -> seamlessly upgrades to full summary even with mismatched fingerprint!
+        MemoryResponse.state.completedFeedItems.append(.init(
+            id: "sum-1727",
+            fingerprint: String(repeating: "b", count: 64),
+            text: "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。",
+            finished: 1_798_277_248,
+            sessionID: sessionID.uuidString.lowercased(),
+            firstSpanID: firstSpanID.uuidString.lowercased(),
+            windowID: "\(Int64(start.timeIntervalSince1970))-28800",
+            windowEndAt: end1709.timeIntervalSince1970
+        ))
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1798277248.0")
+        model.refreshCachedSummaries()
+
+        let fullWindow = makeEventWindow(end: end1709, text: "这是一段因同毫秒排序导致指纹和 Mac 不一致的完整五小时正文内容。", macEventKey: eventKey)
+        XCTAssertEqual(model.summary(for: fullWindow), "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
+        XCTAssertEqual(model.displaySummary(for: fullWindow), "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
+
+        // 3. Layer 2 splits window back down to 13:04 (with different post-split text) -> anti-shrink guard rejects stale 17:27 summary!
+        let shrunkWindow = makeEventWindow(end: end1304, text: "拆分后的前半场婚庆独立文本内容，长度足够触发摘要。", macEventKey: eventKey)
+        XCTAssertNil(model.summary(for: shrunkWindow), "Shrunk post-split window must never inherit a pre-split summary")
+        XCTAssertNil(model.displaySummary(for: shrunkWindow), "Shrunk post-split window displaySummary must also stay nil")
+
+        // 4. Legacy pre-upgrade summary (no `first_span_id`, only `session_id + window_id + window_end_at`) recovers immediately!
+        let legacySessionID = UUID()
+        let legacyStart = Date(timeIntervalSince1970: 1_798_248_180) // 09:23 +08:00
+        let legacyEnd = legacyStart.addingTimeInterval(92 * 60)
+        MemoryResponse.state.completedFeedItems.append(.init(
+            id: "sum-guitar-legacy",
+            fingerprint: String(repeating: "c", count: 64),
+            text: "## 吉他课手型纠偏与滑音节拍训练\n\n老师纠正左手按弦与滑音节奏。",
+            finished: 1_798_257_060,
+            sessionID: legacySessionID.uuidString.lowercased(),
+            firstSpanID: nil,
+            windowID: "\(Int64(legacyStart.timeIntervalSince1970))-28800",
+            windowEndAt: legacyEnd.timeIntervalSince1970
+        ))
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "3:1798257060.0")
+
+        let guitarSrc = TimelineAudioSource(
+            sessionID: legacySessionID,
+            generation: 1,
+            epochID: UUID(),
+            frames: try FrameRange(start: 0, count: 92 * 60 * 16_000),
+            timebaseHz: 16_000,
+            wallClockAnchor: legacyStart
+        )
+        let guitarWin = TimelineWindow(
+            id: TimelineWindowID(start: legacyStart, timezoneOffset: 28_800),
+            end: legacyEnd,
+            sources: [guitarSrc],
+            paragraphs: [
+                TimelineParagraph(
+                    source: SourceReference(sessionID: legacySessionID, spanID: UUID(), transcriptVersion: 1, generation: 1),
+                    text: "吉他课录音正文，同毫秒三段重叠导致指纹不一致。",
+                    recordedAt: legacyStart,
+                    audioAvailable: true,
+                    audioSource: guitarSrc
+                )
+            ],
+            state: .complete,
+            isFinal: true,
+            isMarked: false,
+            unavailableAudio: false,
+            revision: UUID().uuidString,
+            configurationFingerprint: nil,
+            speechIntervals: [DateInterval(start: legacyStart, duration: 28 * 60)],
+            macEventKey: TimelineEventKey(sessionID: legacySessionID, firstSpanID: UUID())
+        )
+        let legacyHit = summaries.cachedSummary(
+            for: guitarWin,
+            revision: guitarWin.summaryRevision,
+            fingerprint: TranscriptText.canonicalContentFingerprint(for: guitarWin.text)
+        )
+        XCTAssertEqual(legacyHit?.text, "## 吉他课手型纠偏与滑音节拍训练\n\n老师纠正左手按弦与滑音节奏。")
+        XCTAssertEqual(legacyHit?.isCurrent, true)
+
+        // 5. Legacy v1 disk cache without `completedFeedVersion` resets cursor & watermark once on upgrade.
+        sync.background()
+        let fileURL = root.appendingPathComponent("recording-summaries.json")
+        var rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        rawObj.removeValue(forKey: "completedFeedVersion")
+        rawObj["completedCursor"] = "1798257060.0:3"
+        rawObj["completedWatermark"] = "3:1798257060.0"
+        rawObj["byEvent"] = [:]
+        rawObj["byWindow"] = [:]
+        try JSONSerialization.data(withJSONObject: rawObj).write(to: fileURL)
+
+        let upgraded = try PhoneContextSync(
+            directory: root,
+            archive: archive,
+            deviceID: UUID(),
+            connection: connection,
+            key: "fixture",
+            configuration: configuration()
+        )
+        defer { upgraded.background() }
+        let upgradedSummaries = try XCTUnwrap(upgraded.recordingSummaries)
+        XCTAssertFalse(upgradedSummaries.hasCompletedCursor, "Upgrading from v1 feed cache must reset cursor once to backfill event metadata")
+        XCTAssertNil(upgradedSummaries.lastSyncedWatermark)
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }
@@ -833,11 +1059,21 @@ private final class MemoryResponse: URLProtocol, @unchecked Sendable {
     override func stopLoading() { cancellationLock.withLock { stopped = true } }
 }
 private final class MemoryResponses: @unchecked Sendable {
+    struct StubFeedItem: Sendable {
+        let id: String
+        let fingerprint: String
+        let text: String
+        let finished: Double
+        var sessionID: String? = nil
+        var firstSpanID: String? = nil
+        var windowID: String? = nil
+        var windowEndAt: Double? = nil
+    }
     private let lock = NSLock()
     private var workspace = UUID(), count = 0, synced: [String] = []
     private var summaryRevision: String?
     private var completedLookup: [String: String] = [:]
-    private var completedFeed: [(id: String, fingerprint: String, text: String, finished: Double)] = []
+    private var completedFeed: [StubFeedItem] = []
     private var completedFeedStatusCode: Int?
     private var summariesWM: String?
     private var payloads: [SourceEnvelope] = []
@@ -930,7 +1166,7 @@ private final class MemoryResponses: @unchecked Sendable {
         get { lock.withLock { completedLookup } }
         set { lock.withLock { completedLookup = newValue } }
     }
-    var completedFeedItems: [(id: String, fingerprint: String, text: String, finished: Double)] {
+    var completedFeedItems: [StubFeedItem] {
         get { lock.withLock { completedFeed } }
         set { lock.withLock { completedFeed = newValue } }
     }
@@ -981,7 +1217,12 @@ private final class MemoryResponses: @unchecked Sendable {
                     nextCursor = "\(slice.last!.finished):\(endIndex)"
                 }
                 let encodedItems: [[String: Any]] = slice.map { item in
-                    ["id": item.id, "fingerprint": item.fingerprint, "text": item.text, "finished": item.finished]
+                    var dict: [String: Any] = ["id": item.id, "fingerprint": item.fingerprint, "text": item.text, "finished": item.finished]
+                    if let s = item.sessionID { dict["session_id"] = s }
+                    if let f = item.firstSpanID { dict["first_span_id"] = f }
+                    if let w = item.windowID { dict["window_id"] = w }
+                    if let e = item.windowEndAt { dict["window_end_at"] = e }
+                    return dict
                 }
                 let payload: [String: Any] = ["items": encodedItems, "cursor": nextCursor, "has_more": hasMore]
                 let encoded = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
