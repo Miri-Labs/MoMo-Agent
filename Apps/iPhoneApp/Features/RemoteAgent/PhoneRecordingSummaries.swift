@@ -105,13 +105,26 @@ final class PhoneRecordingSummaries {
         }
     }
 
+    private struct CachedEventSummary: Codable, Sendable, Equatable {
+        let id: String
+        let text: String
+        let finished: TimeInterval?
+        let windowEndAt: TimeInterval?
+        let firstSpanID: String?
+    }
+
     private struct State: Codable, Sendable {
+        static let currentCompletedFeedVersion = 2
+
         let libraryID: UUID
         let connection: AgentConnection
         var items: [String: Item] = [:]
         var byFingerprint: [String: CachedFingerprintSummary] = [:]
+        var byEvent: [String: CachedEventSummary] = [:]
+        var byWindow: [String: CachedEventSummary] = [:]
         var completedCursor: String? = nil
         var completedWatermark: String? = nil
+        var completedFeedVersion: Int = State.currentCompletedFeedVersion
 
         init(libraryID: UUID, connection: AgentConnection) {
             self.libraryID = libraryID
@@ -119,7 +132,7 @@ final class PhoneRecordingSummaries {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case libraryID, connection, items, byFingerprint, completedCursor, completedWatermark
+            case libraryID, connection, items, byFingerprint, byEvent, byWindow, completedCursor, completedWatermark, completedFeedVersion
         }
 
         init(from decoder: Decoder) throws {
@@ -128,8 +141,20 @@ final class PhoneRecordingSummaries {
             connection = try container.decode(AgentConnection.self, forKey: .connection)
             items = try container.decodeIfPresent([String: Item].self, forKey: .items) ?? [:]
             byFingerprint = try container.decodeIfPresent([String: CachedFingerprintSummary].self, forKey: .byFingerprint) ?? [:]
-            completedCursor = try container.decodeIfPresent(String.self, forKey: .completedCursor)
-            completedWatermark = try container.decodeIfPresent(String.self, forKey: .completedWatermark)
+            byEvent = try container.decodeIfPresent([String: CachedEventSummary].self, forKey: .byEvent) ?? [:]
+            byWindow = try container.decodeIfPresent([String: CachedEventSummary].self, forKey: .byWindow) ?? [:]
+            let feedVersion = try container.decodeIfPresent(Int.self, forKey: .completedFeedVersion) ?? 1
+            if feedVersion < Self.currentCompletedFeedVersion {
+                // One-time cursor reset on upgrade so existing historical summaries re-populate
+                // `byEvent` / `byWindow` metadata without re-running any Mac LLM jobs.
+                completedCursor = nil
+                completedWatermark = nil
+                completedFeedVersion = Self.currentCompletedFeedVersion
+            } else {
+                completedCursor = try container.decodeIfPresent(String.self, forKey: .completedCursor)
+                completedWatermark = try container.decodeIfPresent(String.self, forKey: .completedWatermark)
+                completedFeedVersion = feedVersion
+            }
         }
     }
     private actor SummaryDiskWriter {
@@ -197,6 +222,16 @@ final class PhoneRecordingSummaries {
                 }
                 for (fingerprint, entry) in self.saved.byFingerprint {
                     merged.byFingerprint[fingerprint] = entry
+                }
+                for (eventKey, entry) in self.saved.byEvent {
+                    if Self.shouldReplace(merged.byEvent[eventKey], with: entry) {
+                        merged.byEvent[eventKey] = entry
+                    }
+                }
+                for (windowKey, entry) in self.saved.byWindow {
+                    if Self.shouldReplace(merged.byWindow[windowKey], with: entry) {
+                        merged.byWindow[windowKey] = entry
+                    }
                 }
                 if let cursor = self.saved.completedCursor {
                     merged.completedCursor = cursor
@@ -276,6 +311,131 @@ final class PhoneRecordingSummaries {
         return result
     }
 
+    nonisolated private static func shouldReplace(_ existing: CachedEventSummary?, with incoming: CachedEventSummary) -> Bool {
+        guard let existing else { return true }
+        switch (existing.finished, incoming.finished) {
+        case let (old?, new?):
+            if new != old { return new > old }
+            return (incoming.windowEndAt ?? 0) >= (existing.windowEndAt ?? 0)
+        case (.none, .some):
+            return true
+        case (.some, .none):
+            return false
+        case (.none, .none):
+            return (incoming.windowEndAt ?? 0) >= (existing.windowEndAt ?? 0)
+        }
+    }
+
+    nonisolated private static func normalizedUUIDString(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let parsed = UUID(uuidString: trimmed) else { return nil }
+        return parsed.uuidString.lowercased()
+    }
+
+    private static func singleSessionID(for window: TimelineWindow) -> UUID? {
+        if let macSession = window.macEventKey?.sessionID { return macSession }
+        let ids = Set(window.sources.map(\.sessionID))
+        return ids.count == 1 ? ids.first : nil
+    }
+
+    private static func readableEndTimestamp(for window: TimelineWindow) -> TimeInterval {
+        let readableEnd = window.paragraphs.compactMap { $0.hasReadableText ? $0.audioSource?.endDate : nil }.max() ?? window.end
+        return readableEnd.timeIntervalSince1970
+    }
+
+    private static func isCoveringWindow(_ windowEndAt: TimeInterval?, window: TimelineWindow) -> Bool {
+        guard let windowEndAt else { return true }
+        return readableEndTimestamp(for: window) <= windowEndAt + 5.0
+    }
+
+    @discardableResult
+    private static func recordEventBinding(
+        into state: inout State,
+        id: String,
+        text: String,
+        finished: TimeInterval?,
+        sessionID: String?,
+        firstSpanID: String?,
+        windowID: String?,
+        windowEndAt: TimeInterval?
+    ) -> Bool {
+        guard !text.isEmpty else { return false }
+        let normSession = normalizedUUIDString(sessionID)
+        let normFirstSpan = normalizedUUIDString(firstSpanID)
+        let entry = CachedEventSummary(
+            id: id,
+            text: text,
+            finished: finished,
+            windowEndAt: windowEndAt,
+            firstSpanID: normFirstSpan
+        )
+        var changed = false
+        if let normSession, let normFirstSpan {
+            let key = "\(normSession)#\(normFirstSpan)"
+            if shouldReplace(state.byEvent[key], with: entry), state.byEvent[key] != entry {
+                state.byEvent[key] = entry
+                changed = true
+            }
+        }
+        if let windowID, !windowID.isEmpty {
+            let key = normSession.map { "\($0)#\(windowID)" } ?? windowID
+            if shouldReplace(state.byWindow[key], with: entry), state.byWindow[key] != entry {
+                state.byWindow[key] = entry
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /// Resolves a summary for `window` using stable Mac event identity first (`(session_id, first_span_id)`
+    /// + `window.end >= window_end_at - 1s` anti-shrink guard), falling back to exact revision/fingerprint
+    /// and legacy `window_id` for pre-upgrade historical summaries.
+    func cachedSummary(for window: TimelineWindow, revision: String, fingerprint: String) -> TimelineCachedSummary? {
+        if let receipt = saved.items[revision]?.receipt,
+           receipt.state == "done",
+           let text = receipt.text, !text.isEmpty {
+            return TimelineCachedSummary(text: text, isCurrent: true)
+        }
+        let windowEnd = window.end.timeIntervalSince1970
+        if let eventKey = window.macEventKey,
+           let entry = saved.byEvent[eventKey.key],
+           !entry.text.isEmpty {
+            if let endAt = entry.windowEndAt, windowEnd < endAt - 1.0 {
+                // Window shrank after a Layer 2 split: reject pre-split summary unless exact post-split text exists.
+                if let exactFP = saved.byFingerprint[fingerprint], !exactFP.text.isEmpty {
+                    return TimelineCachedSummary(text: exactFP.text, isCurrent: true)
+                }
+                return nil
+            }
+            return TimelineCachedSummary(
+                text: entry.text,
+                isCurrent: Self.isCoveringWindow(entry.windowEndAt, window: window)
+            )
+        }
+        if !fingerprint.isEmpty, let exactFP = saved.byFingerprint[fingerprint], !exactFP.text.isEmpty {
+            return TimelineCachedSummary(text: exactFP.text, isCurrent: true)
+        }
+        let sessionPrefix = Self.singleSessionID(for: window)?.uuidString.lowercased()
+        let windowEntry = sessionPrefix.flatMap { saved.byWindow["\($0)#\(window.id.key)"] }
+            ?? saved.byWindow[window.id.key]
+        if let entry = windowEntry, !entry.text.isEmpty {
+            if let entryFirst = entry.firstSpanID,
+               let winFirst = window.macEventKey?.firstSpanID.uuidString.lowercased(),
+               entryFirst != winFirst {
+                return nil
+            }
+            if let endAt = entry.windowEndAt, windowEnd < endAt - 1.0 {
+                return nil
+            }
+            return TimelineCachedSummary(
+                text: entry.text,
+                isCurrent: Self.isCoveringWindow(entry.windowEndAt, window: window)
+            )
+        }
+        return nil
+    }
+
     func loadCompletedSummaries(for windows: [TimelineWindow], prefetch: Bool = false) async throws {
         try await ensureHydrated()
         let completedRevisions = Set(saved.items.compactMap {
@@ -295,6 +455,9 @@ final class PhoneRecordingSummaries {
         var promotedAny = false
         var promotedState = saved
         for (window, revision, fingerprint) in candidates {
+            if let hit = cachedSummary(for: window, revision: revision, fingerprint: fingerprint), hit.isCurrent {
+                continue
+            }
             if let cached = promotedState.byFingerprint[fingerprint], !cached.text.isEmpty {
                 let receipt = RemoteSummaryReceipt(id: cached.id, revision: revision, text: cached.text)
                 promotedState.items[revision] = Item(window: window, receipt: receipt)
@@ -326,6 +489,16 @@ final class PhoneRecordingSummaries {
                 let receipt = RemoteSummaryReceipt(id: match.id, revision: revision, text: match.text)
                 updated.items[revision] = Item(window: window, receipt: receipt)
                 updated.byFingerprint[fingerprint] = CachedFingerprintSummary(id: match.id, text: match.text)
+                Self.recordEventBinding(
+                    into: &updated,
+                    id: match.id,
+                    text: match.text,
+                    finished: nil,
+                    sessionID: match.sessionID ?? Self.singleSessionID(for: window)?.uuidString.lowercased(),
+                    firstSpanID: match.firstSpanID ?? window.macEventKey?.firstSpanID.uuidString.lowercased(),
+                    windowID: match.windowID ?? window.id.key,
+                    windowEndAt: match.windowEndAt ?? Self.readableEndTimestamp(for: window)
+                )
                 matchedAny = true
             }
             guard matchedAny else { continue }
@@ -515,6 +688,19 @@ final class PhoneRecordingSummaries {
                 updated.byFingerprint[item.fingerprint] = entry
                 dirty = true
             }
+            if Self.recordEventBinding(
+                into: &updated,
+                id: item.id,
+                text: item.text,
+                finished: item.finished,
+                sessionID: item.sessionID,
+                firstSpanID: item.firstSpanID,
+                windowID: item.windowID,
+                windowEndAt: item.windowEndAt
+            ) {
+                changedSummaryContent = true
+                dirty = true
+            }
         }
 
         for (revision, fp) in pendingFingerprints {
@@ -568,6 +754,9 @@ final class PhoneRecordingSummaries {
                updated.items[revision]?.receipt?.text?.isEmpty == false {
                 continue
             }
+            if let hit = cachedSummary(for: window, revision: revision, fingerprint: fingerprint), hit.isCurrent {
+                continue
+            }
             if let cached = updated.byFingerprint[fingerprint], !cached.text.isEmpty {
                 let receipt = RemoteSummaryReceipt(id: cached.id, revision: revision, text: cached.text)
                 updated.items[revision] = Item(window: window, receipt: receipt)
@@ -594,10 +783,12 @@ final class PhoneRecordingSummaries {
         }
         if active, hasActiveItems { refresh() }
         var resolved: [String: String] = [:]
-        for (_, revision, fingerprint) in revisionsByWindow where valid.contains(revision) {
-            if let receipt = saved.items[revision]?.receipt,
-               receipt.state == "done",
-               let text = receipt.text, !text.isEmpty {
+        for (window, revision, fingerprint) in revisionsByWindow where valid.contains(revision) {
+            if let hit = cachedSummary(for: window, revision: revision, fingerprint: fingerprint), hit.isCurrent {
+                resolved[revision] = hit.text
+            } else if let receipt = saved.items[revision]?.receipt,
+                      receipt.state == "done",
+                      let text = receipt.text, !text.isEmpty {
                 resolved[revision] = text
             } else if let cached = saved.byFingerprint[fingerprint], !cached.text.isEmpty {
                 resolved[revision] = cached.text
@@ -706,15 +897,36 @@ final class PhoneRecordingSummaries {
                   let window = item.window,
                   !Self.isTerminal(item.receipt?.state) else { continue }
             do {
+                let eventSessionID = Self.singleSessionID(for: window)
+                let eventFirstSpanID = window.macEventKey?.firstSpanID ?? window.paragraphs.first(where: \.hasReadableText)?.id
+                let eventEndAt = Self.readableEndTimestamp(for: window)
                 let receipt: RemoteSummaryReceipt
                 if let id = item.receipt?.id {
                     do {
                         receipt = try await client.recordingSummary(id: id)
                     } catch let AgentClientError.http(status, _, _, _) where status == 404 || status == 409 {
-                        receipt = try await client.summarizeRecording(libraryID: saved.libraryID, windowID: window.id.key, revision: revision, text: window.text, userRequested: item.userRequested)
+                        receipt = try await client.summarizeRecording(
+                            libraryID: saved.libraryID,
+                            windowID: window.id.key,
+                            revision: revision,
+                            text: window.text,
+                            userRequested: item.userRequested,
+                            sessionID: eventSessionID,
+                            firstSpanID: eventFirstSpanID,
+                            windowEndAt: eventEndAt
+                        )
                     }
                 } else {
-                    receipt = try await client.summarizeRecording(libraryID: saved.libraryID, windowID: window.id.key, revision: revision, text: window.text, userRequested: item.userRequested)
+                    receipt = try await client.summarizeRecording(
+                        libraryID: saved.libraryID,
+                        windowID: window.id.key,
+                        revision: revision,
+                        text: window.text,
+                        userRequested: item.userRequested,
+                        sessionID: eventSessionID,
+                        firstSpanID: eventFirstSpanID,
+                        windowEndAt: eventEndAt
+                    )
                 }
                 guard receipt.revision == revision, item.receipt == nil || item.receipt?.id == receipt.id,
                       ["pending", "running", "waiting_provider", "done", "needs_review", "superseded"].contains(receipt.state),
@@ -741,13 +953,24 @@ final class PhoneRecordingSummaries {
                 }
                 if saved.items[revision]?.receipt != receipt {
                     if receipt.state == "done", let text = receipt.text, !text.isEmpty {
+                        let finishedAt = Date().timeIntervalSince1970
                         let fp = await Task.detached(priority: .utility) {
                             TranscriptText.canonicalContentFingerprint(for: window.text)
                         }.value
                         saved.byFingerprint[fp] = CachedFingerprintSummary(
                             id: receipt.id,
                             text: text,
-                            finished: Date().timeIntervalSince1970
+                            finished: finishedAt
+                        )
+                        Self.recordEventBinding(
+                            into: &saved,
+                            id: receipt.id,
+                            text: text,
+                            finished: finishedAt,
+                            sessionID: eventSessionID?.uuidString.lowercased(),
+                            firstSpanID: eventFirstSpanID?.uuidString.lowercased(),
+                            windowID: window.id.key,
+                            windowEndAt: eventEndAt
                         )
                     }
                     saved.items[revision]?.receipt = receipt

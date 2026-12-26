@@ -91,6 +91,9 @@ final class PhoneRuntime {
             cachedSummariesByFingerprint: { [weak remoteAgent] fingerprints in
                 remoteAgent?.cachedRecordingSummariesByFingerprint(fingerprints) ?? [:]
             },
+            cachedSummaryForWindow: { [weak remoteAgent] window, revision, fingerprint in
+                remoteAgent?.cachedRecordingSummary(for: window, revision: revision, fingerprint: fingerprint)
+            },
             summarize: { [weak remoteAgent] windows in
                 try await remoteAgent?.summarizeRecordings(windows) ?? [:]
             }

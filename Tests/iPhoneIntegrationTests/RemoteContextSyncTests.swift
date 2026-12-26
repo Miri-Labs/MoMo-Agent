@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MoMoAgentClient
-import MoMoArchive
+@testable import MoMoArchive
 import MoMoContracts
 @testable import MoMoAgent
 
@@ -790,6 +790,184 @@ final class RemoteContextSyncTests: XCTestCase {
         await restoredSummaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1795000100.0")
         XCTAssertEqual(MemoryResponse.state.requests, before404 + 2)
     }
+
+    func testEventIDSummaryBindingSurvivesFingerprintMismatchGrowsRejectsSplitAndRecoversLegacy() async throws {
+        let (sync, root, archive, connection) = try fixture()
+        let summaries = try XCTUnwrap(sync.recordingSummaries)
+        let sessionID = UUID()
+        let firstSpanID = UUID()
+        let start = Date(timeIntervalSince1970: 1_798_256_400) // 11:40 +08:00
+        let end1151 = start.addingTimeInterval(11 * 60)
+        let end1304 = start.addingTimeInterval(84 * 60)
+        let end1709 = start.addingTimeInterval(329 * 60)
+
+        func makeEventWindow(end: Date, text: String, macEventKey: TimelineEventKey?) -> TimelineWindow {
+            let src = TimelineAudioSource(
+                sessionID: sessionID,
+                generation: 1,
+                epochID: UUID(),
+                frames: try! FrameRange(start: 0, count: Int64(max(1, end.timeIntervalSince(start)) * 16_000)),
+                timebaseHz: 16_000,
+                wallClockAnchor: start
+            )
+            let para = TimelineParagraph(
+                source: SourceReference(sessionID: sessionID, spanID: firstSpanID, transcriptVersion: 1, generation: 1),
+                text: text,
+                recordedAt: start,
+                audioAvailable: true,
+                audioSource: src
+            )
+            return TimelineWindow(
+                id: TimelineWindowID(start: start, timezoneOffset: 28_800),
+                end: end,
+                sources: [src],
+                paragraphs: [para],
+                state: .complete,
+                isFinal: true,
+                isMarked: false,
+                unavailableAudio: false,
+                revision: UUID().uuidString,
+                configurationFingerprint: nil,
+                speechIntervals: [DateInterval(start: start, end: end)],
+                macEventKey: macEventKey
+            )
+        }
+
+        // 1. Feed delivers v1 (11:51) then v2 (17:09) under stable (session_id, first_span_id),
+        //    with fingerprints that intentionally DO NOT match iPhone's local text (simulating same-ms sort mismatch).
+        let eventKey = TimelineEventKey(sessionID: sessionID, firstSpanID: firstSpanID)
+        MemoryResponse.state.completedFeedRichItems = [
+            (
+                id: "sum-1151",
+                fingerprint: String(repeating: "a", count: 64),
+                text: "## 婚庆初版摘要\n\n上午十一点五十一的旧版总结。",
+                finished: 1_798_257_420,
+                sessionID: sessionID.uuidString.lowercased(),
+                firstSpanID: firstSpanID.uuidString.lowercased(),
+                windowID: "\(Int64(start.timeIntervalSince1970))-28800",
+                windowEndAt: end1151.timeIntervalSince1970
+            ),
+        ]
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1:1798257420.0")
+
+        // Growing live window (now at 13:04 > 11:51): `displaySummary` shows v1, `isCurrent` is false so detail can refresh.
+        let growingWindow = makeEventWindow(end: end1304, text: "这是一段因同毫秒排序导致指纹和 Mac 不一致的长录音正文内容。", macEventKey: eventKey)
+        let growingHit = summaries.cachedSummary(
+            for: growingWindow,
+            revision: growingWindow.summaryRevision,
+            fingerprint: TranscriptText.canonicalContentFingerprint(for: growingWindow.text)
+        )
+        XCTAssertEqual(growingHit?.text, "## 婚庆初版摘要\n\n上午十一点五十一的旧版总结。")
+        XCTAssertEqual(growingHit?.isCurrent, false)
+
+        // 2. Newer 17:27 summary arrives covering 17:09 -> seamlessly upgrades to full summary even with mismatched fingerprint!
+        MemoryResponse.state.completedFeedRichItems.append((
+            id: "sum-1727",
+            fingerprint: String(repeating: "b", count: 64),
+            text: "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。",
+            finished: 1_798_277_248,
+            sessionID: sessionID.uuidString.lowercased(),
+            firstSpanID: firstSpanID.uuidString.lowercased(),
+            windowID: "\(Int64(start.timeIntervalSince1970))-28800",
+            windowEndAt: end1709.timeIntervalSince1970
+        ))
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1798277248.0")
+
+        let fullWindow = makeEventWindow(end: end1709, text: "这是一段因同毫秒排序导致指纹和 Mac 不一致的完整五小时正文内容。", macEventKey: eventKey)
+        let fullHit = summaries.cachedSummary(
+            for: fullWindow,
+            revision: fullWindow.summaryRevision,
+            fingerprint: TranscriptText.canonicalContentFingerprint(for: fullWindow.text)
+        )
+        XCTAssertEqual(fullHit?.text, "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
+        XCTAssertEqual(fullHit?.isCurrent, true)
+
+        // 3. Layer 2 splits window back down to 13:04 -> anti-shrink guard (`window.end < windowEndAt - 1s`) rejects stale 17:27 summary!
+        let splitHit = summaries.cachedSummary(
+            for: growingWindow,
+            revision: growingWindow.summaryRevision,
+            fingerprint: TranscriptText.canonicalContentFingerprint(for: growingWindow.text)
+        )
+        XCTAssertNil(splitHit, "Shrunk post-split window must never inherit a pre-split summary")
+
+        // 4. Legacy pre-upgrade summary (no `first_span_id`, only `session_id + window_id + window_end_at`) recovers immediately!
+        let legacySessionID = UUID()
+        let legacyStart = Date(timeIntervalSince1970: 1_798_248_180) // 09:23 +08:00
+        let legacyEnd = legacyStart.addingTimeInterval(92 * 60)
+        MemoryResponse.state.completedFeedRichItems.append((
+            id: "sum-guitar-legacy",
+            fingerprint: String(repeating: "c", count: 64),
+            text: "## 吉他课手型纠偏与滑音节拍训练\n\n老师纠正左手按弦与滑音节奏。",
+            finished: 1_798_257_060,
+            sessionID: legacySessionID.uuidString.lowercased(),
+            firstSpanID: nil,
+            windowID: "\(Int64(legacyStart.timeIntervalSince1970))-28800",
+            windowEndAt: legacyEnd.timeIntervalSince1970
+        ))
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "3:1798257060.0")
+
+        let guitarSrc = TimelineAudioSource(
+            sessionID: legacySessionID,
+            generation: 1,
+            epochID: UUID(),
+            frames: try FrameRange(start: 0, count: 92 * 60 * 16_000),
+            timebaseHz: 16_000,
+            wallClockAnchor: legacyStart
+        )
+        let guitarWin = TimelineWindow(
+            id: TimelineWindowID(start: legacyStart, timezoneOffset: 28_800),
+            end: legacyEnd,
+            sources: [guitarSrc],
+            paragraphs: [
+                TimelineParagraph(
+                    source: SourceReference(sessionID: legacySessionID, spanID: UUID(), transcriptVersion: 1, generation: 1),
+                    text: "吉他课录音正文，同毫秒三段重叠导致指纹不一致。",
+                    recordedAt: legacyStart,
+                    audioAvailable: true,
+                    audioSource: guitarSrc
+                )
+            ],
+            state: .complete,
+            isFinal: true,
+            isMarked: false,
+            unavailableAudio: false,
+            revision: UUID().uuidString,
+            configurationFingerprint: nil,
+            speechIntervals: [DateInterval(start: legacyStart, duration: 28 * 60)],
+            macEventKey: TimelineEventKey(sessionID: legacySessionID, firstSpanID: UUID())
+        )
+        let legacyHit = summaries.cachedSummary(
+            for: guitarWin,
+            revision: guitarWin.summaryRevision,
+            fingerprint: TranscriptText.canonicalContentFingerprint(for: guitarWin.text)
+        )
+        XCTAssertEqual(legacyHit?.text, "## 吉他课手型纠偏与滑音节拍训练\n\n老师纠正左手按弦与滑音节奏。")
+        XCTAssertEqual(legacyHit?.isCurrent, true)
+
+        // 5. Legacy v1 disk cache without `completedFeedVersion` resets cursor & watermark once on upgrade.
+        sync.background()
+        let fileURL = root.appendingPathComponent("recording-summaries.json")
+        var rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        rawObj.removeValue(forKey: "completedFeedVersion")
+        rawObj["completedCursor"] = "1798257060.0:3"
+        rawObj["completedWatermark"] = "3:1798257060.0"
+        rawObj["byEvent"] = [:]
+        rawObj["byWindow"] = [:]
+        try JSONSerialization.data(withJSONObject: rawObj).write(to: fileURL)
+
+        let upgraded = try PhoneContextSync(
+            directory: root,
+            archive: archive,
+            deviceID: UUID(),
+            connection: connection,
+            key: "fixture",
+            configuration: configuration()
+        )
+        defer { upgraded.background() }
+        let upgradedSummaries = try XCTUnwrap(upgraded.recordingSummaries)
+        XCTAssertFalse(upgradedSummaries.hasCompletedCursor, "Upgrading from v1 feed cache must reset cursor once to backfill event metadata")
+        XCTAssertNil(upgradedSummaries.lastSyncedWatermark)
+    }
     private func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [MemoryResponse.self]; return config
     }
@@ -838,6 +1016,7 @@ private final class MemoryResponses: @unchecked Sendable {
     private var summaryRevision: String?
     private var completedLookup: [String: String] = [:]
     private var completedFeed: [(id: String, fingerprint: String, text: String, finished: Double)] = []
+    private var completedFeedRich: [(id: String, fingerprint: String, text: String, finished: Double, sessionID: String?, firstSpanID: String?, windowID: String?, windowEndAt: Double?)] = []
     private var completedFeedStatusCode: Int?
     private var summariesWM: String?
     private var payloads: [SourceEnvelope] = []
@@ -934,6 +1113,10 @@ private final class MemoryResponses: @unchecked Sendable {
         get { lock.withLock { completedFeed } }
         set { lock.withLock { completedFeed = newValue } }
     }
+    var completedFeedRichItems: [(id: String, fingerprint: String, text: String, finished: Double, sessionID: String?, firstSpanID: String?, windowID: String?, windowEndAt: Double?)] {
+        get { lock.withLock { completedFeedRich } }
+        set { lock.withLock { completedFeedRich = newValue } }
+    }
     var completedFeedStatus: Int? {
         get { lock.withLock { completedFeedStatusCode } }
         set { lock.withLock { completedFeedStatusCode = newValue } }
@@ -944,7 +1127,7 @@ private final class MemoryResponses: @unchecked Sendable {
     }
     func reset(_ workspace: UUID) { lock.withLock {
         self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil; completedLookup = [:]
-        completedFeed = []; completedFeedStatusCode = nil; summariesWM = nil
+        completedFeed = []; completedFeedRich = []; completedFeedStatusCode = nil; summariesWM = nil
         rejected = false; memoriesRejected = false; statusRejected = false; forgetAllowed = false; forgotten = false; sourceCount = 0
         graphCount = 0; graphWM = nil
         waitingForSource = nil; heldResponse = nil; waitingForMemory = nil; heldMemory = nil
@@ -963,17 +1146,21 @@ private final class MemoryResponses: @unchecked Sendable {
                 let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
                 let after = queryItems.first(where: { $0.name == "after" })?.value ?? ""
                 let limit = Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "") ?? 100
+                let feedEntries: [(id: String, fingerprint: String, text: String, finished: Double, sessionID: String?, firstSpanID: String?, windowID: String?, windowEndAt: Double?)] =
+                    !completedFeedRich.isEmpty
+                    ? completedFeedRich
+                    : completedFeed.map { ($0.id, $0.fingerprint, $0.text, $0.finished, nil, nil, nil, nil) }
                 let startIndex: Int
                 if after.isEmpty {
                     startIndex = 0
                 } else if let idx = Int(after.split(separator: ":").last ?? "") {
-                    startIndex = min(completedFeed.count, max(0, idx))
+                    startIndex = min(feedEntries.count, max(0, idx))
                 } else {
-                    startIndex = completedFeed.count
+                    startIndex = feedEntries.count
                 }
-                let endIndex = min(completedFeed.count, startIndex + max(1, limit))
-                let slice = startIndex < endIndex ? Array(completedFeed[startIndex..<endIndex]) : []
-                let hasMore = endIndex < completedFeed.count
+                let endIndex = min(feedEntries.count, startIndex + max(1, limit))
+                let slice = startIndex < endIndex ? Array(feedEntries[startIndex..<endIndex]) : []
+                let hasMore = endIndex < feedEntries.count
                 let nextCursor: Any
                 if slice.isEmpty {
                     nextCursor = after.isEmpty ? NSNull() : after
@@ -981,7 +1168,12 @@ private final class MemoryResponses: @unchecked Sendable {
                     nextCursor = "\(slice.last!.finished):\(endIndex)"
                 }
                 let encodedItems: [[String: Any]] = slice.map { item in
-                    ["id": item.id, "fingerprint": item.fingerprint, "text": item.text, "finished": item.finished]
+                    var dict: [String: Any] = ["id": item.id, "fingerprint": item.fingerprint, "text": item.text, "finished": item.finished]
+                    if let s = item.sessionID { dict["session_id"] = s }
+                    if let f = item.firstSpanID { dict["first_span_id"] = f }
+                    if let w = item.windowID { dict["window_id"] = w }
+                    if let e = item.windowEndAt { dict["window_end_at"] = e }
+                    return dict
                 }
                 let payload: [String: Any] = ["items": encodedItems, "cursor": nextCursor, "has_more": hasMore]
                 let encoded = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"

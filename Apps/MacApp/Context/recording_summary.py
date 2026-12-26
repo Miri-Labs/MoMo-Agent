@@ -25,7 +25,16 @@ MAX_JOB_INPUT_CHARS = 3_000_000
 _ORPHAN_PRUNE_LOCK = threading.Lock()
 _ORPHAN_PRUNE_CACHE: dict[tuple, tuple] = {}
 _WINDOW_FALLBACK_LOCK = threading.Lock()
-_WINDOW_FALLBACK_CACHE: dict[tuple, tuple[tuple[int, float], dict[tuple[str, str], tuple[str, float | None]]]] = {}
+_WINDOW_FALLBACK_CACHE: dict[
+    tuple,
+    tuple[
+        tuple[int, float],
+        tuple[
+            dict[tuple[str, str, str], tuple[str, float | None]],
+            dict[tuple[str, str], tuple[str, float | None]],
+        ],
+    ],
+] = {}
 _CANONICAL_FP_MARKER = "summary_canonical_fp_v1"
 POLICY = '''你正在为 MoMo Agent 的录音详情生成总结。只输出简洁的中文 Markdown 总结，直接写内容，不寒暄、不说明正在总结。
 严格按以下固定结构输出（总长尽量在 250–550 字以内）：
@@ -147,9 +156,60 @@ def load_summary_index(store, *, cache=None, cache_lock=None):
     return {fp: res for _, _, fp, res in ordered}, active_fps
 
 
-def load_window_fallback_summaries(store):
-    """Return cached latest `(result, window_end_at)` per `(library_id, window_id)` for SWR UI.
+def _normalize_uuid(value) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return str(uuid.UUID(value.strip()))
+    except (ValueError, AttributeError):
+        return None
 
+
+def _extract_event_meta(input_raw, window_end_at=None) -> tuple[str | None, str | None, str | None, float | None]:
+    """Extract canonical `(session_id, first_span_id, window_id, window_end_at)` from a summary row."""
+    try:
+        inp = json.loads(input_raw) if isinstance(input_raw, str) else input_raw
+        if not isinstance(inp, dict):
+            inp = {}
+    except Exception:
+        inp = {}
+    session_id = _normalize_uuid(inp.get("session_id"))
+    if not session_id:
+        src = inp.get("source_id")
+        if isinstance(src, str) and "/" in src:
+            session_id = _normalize_uuid(src.split("/", 1)[1])
+    first_span_id = _normalize_uuid(inp.get("first_span_id"))
+    raw_win = inp.get("window_id")
+    window_id = str(raw_win) if isinstance(raw_win, str) and raw_win else None
+    end_val = (
+        float(window_end_at)
+        if isinstance(window_end_at, (int, float))
+        and not isinstance(window_end_at, bool)
+        and math.isfinite(window_end_at)
+        else None
+    )
+    return session_id, first_span_id, window_id, end_val
+
+
+def _event_meta_fields(input_raw, window_end_at=None) -> dict:
+    session_id, first_span_id, window_id, end_val = _extract_event_meta(input_raw, window_end_at)
+    out = {}
+    if session_id:
+        out["session_id"] = session_id
+    if first_span_id:
+        out["first_span_id"] = first_span_id
+    if window_id:
+        out["window_id"] = window_id
+    if end_val is not None:
+        out["window_end_at"] = end_val
+    return out
+
+
+def load_event_fallback_summaries(store):
+    """Return cached latest `(by_event, by_window)` maps for SWR & stable event-ID display.
+
+    `by_event`: `(library_id, session_id, first_span_id) -> (result, window_end_at)`
+    `by_window`: `(library_id, window_id) -> (result, window_end_at)`
     Cache invalidates automatically on `(done_count, max_finished)` via covering index
     `recording_summaries_state_finished`, avoiding per-request full scans and temp B-trees.
     """
@@ -158,7 +218,7 @@ def load_window_fallback_summaries(store):
     ).fetchone()
     stamp = (int(done_count or 0), float(done_latest or 0.0))
     if stamp[0] == 0:
-        return {}
+        return {}, {}
     db_id = getattr(store, "_db_id", None)
     if db_id is not None:
         with _WINDOW_FALLBACK_LOCK:
@@ -171,6 +231,7 @@ def load_window_fallback_summaries(store):
            WHERE state='done' AND result IS NOT NULL AND result != ''
            ORDER BY finished ASC, rowid ASC"""
     ).fetchall()
+    by_event: dict[tuple[str, str, str], tuple[str, float | None]] = {}
     by_window: dict[tuple[str, str], tuple[str, float | None]] = {}
     for row in rows:
         res = row["result"]
@@ -181,19 +242,25 @@ def load_window_fallback_summaries(store):
             if not isinstance(inp, dict):
                 continue
             lib = str(uuid.UUID(inp["library_id"]))
-            win = str(inp["window_id"])
         except Exception:
             continue
+        session_id, first_span_id, win, end_val = _extract_event_meta(inp, row["window_end_at"])
+        if session_id and first_span_id:
+            by_event[(lib, session_id, first_span_id)] = (res, end_val)
         if win:
-            raw_end = row["window_end_at"]
-            end_val = float(raw_end) if isinstance(raw_end, (int, float)) and math.isfinite(raw_end) else None
             by_window[(lib, win)] = (res, end_val)
+    result = (by_event, by_window)
     if db_id is not None:
         with _WINDOW_FALLBACK_LOCK:
             if len(_WINDOW_FALLBACK_CACHE) >= 64:
                 _WINDOW_FALLBACK_CACHE.clear()
-            _WINDOW_FALLBACK_CACHE[db_id] = (stamp, by_window)
-    return by_window
+            _WINDOW_FALLBACK_CACHE[db_id] = (stamp, result)
+    return result
+
+
+def load_window_fallback_summaries(store):
+    """Backward-compatible wrapper returning latest `(result, window_end_at)` per `(library_id, window_id)`."""
+    return load_event_fallback_summaries(store)[1]
 
 
 def backfill_canonical_fingerprints(store):
@@ -288,16 +355,19 @@ def completed_summaries(store, library, revisions):
         return {}
 
     requested_fps = list(dict.fromkeys(revisions.values()))
-    matches: dict[str, dict[str, str]] = {}
+    matches: dict[str, dict] = {}
     for row in store.db.execute(
-        """SELECT fingerprint, id, result FROM recording_summaries
+        """SELECT fingerprint, id, input, result, window_end_at FROM recording_summaries
            WHERE state='done'
              AND fingerprint IN (SELECT value FROM json_each(?))
              AND result IS NOT NULL AND result != ''
            ORDER BY COALESCE(finished, 0) DESC, rowid DESC""",
         (canonical(requested_fps),),
     ):
-        matches.setdefault(row["fingerprint"], {"id": row["id"], "text": row["result"]})
+        matches.setdefault(
+            row["fingerprint"],
+            {"id": row["id"], "text": row["result"], **_event_meta_fields(row["input"], row["window_end_at"])},
+        )
 
     unmatched = [(rev, fp) for rev, fp in revisions.items() if fp not in matches]
     if unmatched:
@@ -306,7 +376,7 @@ def completed_summaries(store, library, revisions):
             for key in (rev, fp):
                 id_to_fp.setdefault(summary_id(library, key), fp)
         for row in store.db.execute(
-            """SELECT id, result FROM recording_summaries
+            """SELECT id, input, result, window_end_at FROM recording_summaries
                WHERE state='done'
                  AND id IN (SELECT value FROM json_each(?))
                  AND result IS NOT NULL AND result != ''
@@ -315,7 +385,10 @@ def completed_summaries(store, library, revisions):
         ):
             req_fp = id_to_fp.get(row["id"])
             if req_fp:
-                matches.setdefault(req_fp, {"id": row["id"], "text": row["result"]})
+                matches.setdefault(
+                    req_fp,
+                    {"id": row["id"], "text": row["result"], **_event_meta_fields(row["input"], row["window_end_at"])},
+                )
     return matches
 
 
@@ -350,7 +423,7 @@ def list_completed_summaries(store, after="", limit=100):
         if not math.isfinite(cursor_ts) or cursor_rowid < 0:
             raise ValueError("Invalid summary cursor")
         rows = store.db.execute(
-            """SELECT rowid, id, fingerprint, result, finished
+            """SELECT rowid, id, fingerprint, input, result, finished, window_end_at
                FROM recording_summaries
                WHERE state='done'
                  AND finished IS NOT NULL
@@ -362,7 +435,7 @@ def list_completed_summaries(store, after="", limit=100):
         ).fetchall()
     else:
         rows = store.db.execute(
-            """SELECT rowid, id, fingerprint, result, finished
+            """SELECT rowid, id, fingerprint, input, result, finished, window_end_at
                FROM recording_summaries
                WHERE state='done'
                  AND finished IS NOT NULL
@@ -381,7 +454,7 @@ def list_completed_summaries(store, after="", limit=100):
             "has_more": False,
         }
 
-    # Preserve chronological latest-wins ordering while collapsing duplicate fingerprints within one page.
+    # Preserve chronological latest-wins ordering while collapsing duplicate entries within one page.
     deduped = {}
     for row in page_rows:
         fp = row["fingerprint"]
@@ -391,12 +464,15 @@ def list_completed_summaries(store, after="", limit=100):
         finished_val = float(row["finished"] or 0.0)
         if not math.isfinite(finished_val):
             finished_val = 0.0
-        deduped.pop(fp, None)
-        deduped[fp] = {
+        meta = _event_meta_fields(row["input"], row["window_end_at"])
+        dedupe_key = (fp, meta.get("session_id") or "", meta.get("first_span_id") or "", meta.get("window_id") or "")
+        deduped.pop(dedupe_key, None)
+        deduped[dedupe_key] = {
             "id": row["id"],
             "fingerprint": fp,
             "text": text,
             "finished": finished_val,
+            **meta,
         }
 
     last = page_rows[-1]
@@ -411,7 +487,17 @@ def list_completed_summaries(store, after="", limit=100):
     }
 
 
-def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None, source_id=None):
+def enqueue(
+    store,
+    body,
+    *,
+    auto_background=False,
+    window_end_at=None,
+    hold=None,
+    source_id=None,
+    session_id=None,
+    first_span_id=None,
+):
     library = str(uuid.UUID(body['library_id']))
     revision, text, window = body['revision'], body['text'], body['window_id']
     if not isinstance(window, str) or not re.fullmatch(r'-?\d+-[-\d]+', window):
@@ -424,11 +510,24 @@ def enqueue(store, body, *, auto_background=False, window_end_at=None, hold=None
         raise ValueError('Recording exceeds 2 MB; nothing was truncated or accepted')
     identity = summary_id(library, revision)
     fingerprint = content_fingerprint(text)
-    end_ts = float(window_end_at) if isinstance(window_end_at, (int, float)) else None
+    raw_end = window_end_at if window_end_at is not None else body.get('window_end_at')
+    end_ts = (
+        float(raw_end)
+        if isinstance(raw_end, (int, float)) and not isinstance(raw_end, bool) and math.isfinite(raw_end)
+        else None
+    )
+    resolved_session_id = _normalize_uuid(session_id) or _normalize_uuid(body.get('session_id'))
+    if not resolved_session_id and isinstance(source_id, str) and '/' in source_id:
+        resolved_session_id = _normalize_uuid(source_id.split('/', 1)[1])
+    resolved_first_span_id = _normalize_uuid(first_span_id) or _normalize_uuid(body.get('first_span_id'))
     input_meta = {'library_id': library, 'revision': revision, 'window_id': window,
                   'user_requested': not auto_background}
     if isinstance(source_id, str) and source_id:
         input_meta['source_id'] = source_id
+    if resolved_session_id:
+        input_meta['session_id'] = resolved_session_id
+    if resolved_first_span_id:
+        input_meta['first_span_id'] = resolved_first_span_id
     with store.write():
         previous = store.db.execute('SELECT * FROM recording_summaries WHERE id=?', (identity,)).fetchone()
         if previous and previous['fingerprint'] != fingerprint:

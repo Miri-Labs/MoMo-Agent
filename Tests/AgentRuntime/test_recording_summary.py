@@ -747,5 +747,49 @@ class RecordingSummaryTests(unittest.TestCase):
             service.server.server_close()
             thread.join()
 
+    def test_completed_feed_carries_stable_event_identity_and_legacy_source_id_fallback(self):
+        session_id = str(uuid.uuid4())
+        first_span_id = str(uuid.uuid4())
+        source_id = f"{self.body['library_id']}/{session_id}"
+        rev_new = digest('new-event-summary-body')
+        rev_legacy = digest('legacy-window-summary-body')
+
+        # 1. Modern enqueue with explicit session_id + first_span_id + window_end_at
+        r_new = summary.enqueue(
+            self.store,
+            dict(self.body, revision=rev_new, window_id='1798256400-28800', text='今天去婚庆公司谈了三十人轻婚礼，下午又和朋友网吧五排。'),
+            window_end_at=1798276140.0,
+            source_id=source_id,
+            session_id=session_id,
+            first_span_id=first_span_id,
+        )
+        summary.advance(self.store, summary.next_job(self.store), self.native)
+        self.assertEqual(summary.read(self.store, r_new['id'])['state'], 'done')
+
+        # 2. Legacy enqueue with only source_id + window_id + window_end_at (no first_span_id)
+        r_legacy = summary.enqueue(
+            self.store,
+            dict(self.body, revision=rev_legacy, window_id='1798248180-28800', text='上午吉他课练习滑音节拍与左手按弦手型纠偏。'),
+            window_end_at=1798253700.0,
+            source_id=source_id,
+        )
+        summary.advance(self.store, summary.next_job(self.store), self.native)
+        self.assertEqual(summary.read(self.store, r_legacy['id'])['state'], 'done')
+
+        feed = summary.list_completed_summaries(self.store, limit=50)
+        self.assertEqual(len(feed['items']), 2)
+        by_id = {item['id']: item for item in feed['items']}
+        modern = by_id[r_new['id']]
+        self.assertEqual(modern['session_id'], session_id)
+        self.assertEqual(modern['first_span_id'], first_span_id)
+        self.assertEqual(modern['window_id'], '1798256400-28800')
+        self.assertEqual(modern['window_end_at'], 1798276140.0)
+
+        legacy = by_id[r_legacy['id']]
+        self.assertEqual(legacy['session_id'], session_id)
+        self.assertNotIn('first_span_id', legacy)
+        self.assertEqual(legacy['window_id'], '1798248180-28800')
+        self.assertEqual(legacy['window_end_at'], 1798253700.0)
+
 
 if __name__ == '__main__': unittest.main()

@@ -2441,7 +2441,10 @@ class AudioPipeline:
                     }
 
                 kept_spans = [sp for sp in existing_spans if not _belongs_to_this_window(sp)]
-                merged_spans = sorted(kept_spans + new_spans, key=lambda s: float(s.get("recorded_at") or 0.0))
+                merged_spans = sorted(
+                    kept_spans + new_spans,
+                    key=lambda s: (float(s.get("recorded_at") or 0.0), str(s.get("id") or "").lower()),
+                )
 
                 # Recompute pending ranges from remaining non-done chunks in this source
                 rem_rows = self.db.execute(
