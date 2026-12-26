@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import sys
 import threading
 
@@ -20,6 +21,20 @@ PRESET_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit"
 CLONE_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit"
 # The first sentence after loading is slow, and so is the first one with English in it.
 WARM_UP_TEXTS = ("嗯，我在。", "这个 bug 我看了一下，大概是 buffer 满了。")
+
+# The model sometimes never ends a sentence and keeps babbling; very short ones are the worst.
+CODEC_TOKENS_PER_S = 12.5
+SHORT_WORDS = 6
+SHORT_ATTEMPTS = 3
+
+
+def longest_s(text: str) -> float:
+    """Longest believable speech for `text`; normal readings stay below it."""
+    return 1.5 + 0.55 * word_count(text)
+
+
+def word_count(text: str) -> int:
+    return len(re.findall(r"[A-Za-z']+|[0-9\u3400-\u9fff]", text))
 
 
 def write_message(stream, header: dict, payload: bytes = b"") -> None:
@@ -78,10 +93,29 @@ def main() -> int:
         commands.put(None)
 
     def synthesise(text: str):
-        for result in model.generate(text=text, stream=True, streaming_interval=args.interval, **voice):
+        limit = int(longest_s(text) * CODEC_TOKENS_PER_S)
+        for result in model.generate(text=text, stream=True, streaming_interval=args.interval, max_tokens=limit, **voice):
             mx.eval(result.audio)
             samples = np.clip(np.array(result.audio).reshape(-1), -1.0, 1.0)
             yield result.sample_rate, (samples * 32767.0).astype("<i2").tobytes()
+
+    def speak(text: str, is_cancelled):
+        """Long clauses stream; a short one is finished first, and read again when it ran on."""
+        if word_count(text) > SHORT_WORDS:
+            yield from (pcm for _, pcm in synthesise(text))
+            return
+        best = None
+        for _ in range(SHORT_ATTEMPTS):
+            pcm, rate = b"", 1
+            for rate, chunk in synthesise(text):
+                if is_cancelled():
+                    return
+                pcm += chunk
+            if best is None or len(pcm) < len(best):
+                best = pcm
+            if len(pcm) / 2 / rate < longest_s(text) - 0.2:
+                break
+        yield best
 
     sample_rate = 0
     try:
@@ -100,11 +134,11 @@ def main() -> int:
         cancelled = utterance <= cancelled_up_to
         try:
             if not cancelled:
-                for _, pcm in synthesise(str(command.get("text", ""))):
+                for pcm in speak(str(command.get("text", "")), lambda: utterance <= cancelled_up_to):
                     if utterance <= cancelled_up_to:
-                        cancelled = True
                         break
                     write_message(protocol, {"type": "audio", "id": utterance}, pcm)
+                cancelled = utterance <= cancelled_up_to
             write_message(protocol, {"type": "done", "id": utterance, "cancelled": cancelled})
         except BrokenPipeError:
             return 0

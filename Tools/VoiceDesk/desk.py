@@ -86,7 +86,8 @@ class Desk:
         self.engine_voice: str | None = None
         self.engine_lock = threading.Lock()
         self.speaker: audio.Speaker | None = None
-        self.voice = args.speaker
+        self.voice = args.speaker             # picked for conversations; listening to a sample does not change it
+        self.wanted_voice = args.speaker      # what the worker should be loading now
         self.inbox: queue.Queue[tuple] = queue.Queue()
         self.subscribers: list[queue.Queue] = []
         self.lock = threading.Lock()
@@ -145,11 +146,14 @@ class Desk:
 
     # ---- speech engine and speaker -------------------------------------------------------
 
-    def start_engine(self, speaker_name: str) -> None:
-        """(Re)start the synthesis worker with one built-in voice. Blocks while the model loads."""
+    def start_engine(self, speaker_name: str) -> bool:
+        """(Re)start the synthesis worker with one built-in voice. Blocks while the model loads.
+        False when another voice was asked for in the meantime."""
         with self.engine_lock:
+            if speaker_name != self.wanted_voice:
+                return False
             if self.engine is not None and self.engine_voice == speaker_name and self.engine.alive:
-                return
+                return True
             started = time.monotonic()
             if self.engine is not None:
                 self.engine.close()
@@ -165,6 +169,7 @@ class Desk:
             if self.speaker is None:
                 self.speaker = audio.Speaker(engine.sample_rate, self.args.output_device)
         self.emit("voice_ready", voice=speaker_name, seconds=round(time.monotonic() - started, 2))
+        return True
 
     def voice_gain(self) -> float:
         """Brings the built-in voices to about the same loudness, so they can be compared fairly."""
@@ -178,9 +183,18 @@ class Desk:
         self.speaker.begin()
         self.speaker.write(audio.tones(notes, self.speaker.sample_rate))
 
+    def load_voice_then_converse(self) -> None:
+        try:
+            if self.start_engine(self.voice):
+                self.inbox.put(("command", {"cmd": "conv_start"}))
+        except Exception as exc:
+            LOGGER.exception("voice failed to load")
+            self.emit("error", where="voice", message=str(exc))
+
     def play_voice_sample(self, speaker_name: str) -> None:
         try:
-            self.start_engine(speaker_name)
+            if not self.start_engine(speaker_name):
+                return
             assert self.engine is not None and self.speaker is not None
             self.speaker.begin()
             self.emit("voice_playing", voice=speaker_name)
@@ -191,6 +205,8 @@ class Desk:
                 time.sleep(0.05)
             self.emit("voice_done", voice=speaker_name)
         except Exception as exc:
+            if speaker_name != self.wanted_voice:
+                return  # cut off by the next voice
             LOGGER.exception("voice sample failed")
             self.emit("error", where="voice", message=str(exc))
 
@@ -279,17 +295,20 @@ class Desk:
             self.emit("free_started", seconds=self.free["seconds"])
         elif name == "conv_start":
             self.leave_mode()
-            if self.engine is None:
-                self.emit("error", where="conversation", message="the voice is still loading")
+            if self.engine is None or self.engine_voice != self.voice:
+                self.wanted_voice = self.voice
+                self.emit("voice_loading", voice=self.voice)
+                threading.Thread(target=self.load_voice_then_converse, daemon=True).start()
                 return
             self.mode, self.conv_state = "conv", "waiting"
             self.emit("conv_state", state="waiting")
         elif name == "wake" and self.mode == "conv" and self.conv_state == "waiting":
             self.on_wake("button", None)
         elif name == "voice_sample" and self.mode != "conv":
+            self.wanted_voice = str(body["voice"])
             threading.Thread(target=self.play_voice_sample, args=(str(body["voice"]),), daemon=True).start()
         elif name == "voice_pick" and self.mode != "conv":
-            self.voice = str(body["voice"])
+            self.voice = self.wanted_voice = str(body["voice"])
             self.record({"type": "voice_pick", "voice": self.voice})
             threading.Thread(target=self.start_engine, args=(self.voice,), daemon=True).start()
         elif name == "set":

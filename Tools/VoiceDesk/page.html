@@ -181,7 +181,9 @@ function drawVoices() {
     el('button', {textContent: '听', onclick: () => send({cmd: 'voice_sample', voice: v.id})}),
     el('button', {textContent: '就用这个', id: 'pick-' + v.id, onclick: () => send({cmd: 'voice_pick', voice: v.id}).then(() => markVoice(v.id))}))));
 }
-function markVoice(id) { plan.voices.forEach(v => $('pick-' + v.id).classList.toggle('on', v.id === id)); }
+let talkVoice = '';
+function voiceInfo(text) { $('voiceInfo').textContent = `对话用的音色：${talkVoice}。${text}`; }
+function markVoice(id) { talkVoice = id; voiceInfo(''); plan.voices.forEach(v => $('pick-' + v.id).classList.toggle('on', v.id === id)); }
 function drawTodos() {
   const item = t => el('li', {}, el('b', {textContent: t.say}), el('span', {className: 'watch muted', textContent: t.watch}));
   $('convTodo').replaceChildren(...plan.conversation.map(item));
@@ -222,7 +224,7 @@ function onEvent(e) {
       $('where').textContent = `结果和录音存在：${e.dir}。${e.wake_model ? '唤醒词模型已加载，阈值 ' + e.wake_thresholds.join(' / ') : '没有唤醒词模型：第 1 段不能测，对话用“直接当作已唤醒”的按钮'}。对话模型 ${e.dialogue_model}。`;
       applySettings(e); setConv(e.conv_state); markVoice(e.voice);
       e.done_trials.forEach(markTrial);
-      $('voiceInfo').textContent = e.voice_ready ? `现在的音色：${e.voice_ready}` : '音色还在加载';
+      if (!e.voice_ready) voiceInfo('还在加载');
       break;
     case 'level':
       $('meter').firstElementChild.style.width = Math.max(0, Math.min(100, (e.db + 70) * 1.6)) + '%';
@@ -235,9 +237,10 @@ function onEvent(e) {
     case 'free_started': $('freeInfo').textContent = '在听…'; $('state').textContent = '随便说'; break;
     case 'free_wake': $('freeInfo').textContent += ` 第 ${e.t} 秒响了一次`; break;
     case 'free_done': $('freeInfo').textContent = `听了 ${e.seconds} 秒，响了 ${e.wakes.length} 次`; $('state').textContent = '空闲'; break;
-    case 'voice_ready': $('voiceInfo').textContent = `现在的音色：${e.voice}（加载用了 ${e.seconds} 秒）`; break;
-    case 'voice_playing': $('voiceInfo').textContent = `在念：${e.voice}`; break;
-    case 'voice_done': $('voiceInfo').textContent = `念完了：${e.voice}`; break;
+    case 'voice_ready': voiceInfo(`${e.voice} 加载好了（${e.seconds} 秒）`); break;
+    case 'voice_loading': voiceInfo('正在加载，好了就开始对话'); break;
+    case 'voice_playing': voiceInfo(`在试听：${e.voice}`); break;
+    case 'voice_done': voiceInfo(`试听完了：${e.voice}`); break;
     case 'settings': applySettings(e); break;
     case 'conv_state': setConv(e.state); break;
     case 'wake': $('live').textContent = '唤醒了，请说'; $('liveInfo').textContent = e.how === 'word' ? `分数 ${e.s1} / ${e.s2}` : '按钮唤醒'; card = null; break;

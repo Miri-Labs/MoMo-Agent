@@ -26,7 +26,7 @@ HOLD_PHRASES = (
     "hold on", "wait", "let me think", "one second", "one sec", "give me a second",
 )
 UNFINISHED_TAILS = (
-    "那个", "然后", "就是", "因为", "但是", "嗯", "所以", "还有", "比如", "或者", "而且",
+    "那个", "然后", "就是", "因为", "但是", "嗯", "呃", "所以", "还有", "比如", "或者", "而且",
     "and", "but", "so", "because", "or", "um", "uh", "like",
 )
 FILLERS = frozenset({"嗯", "啊", "呃", "哦", "唔", "哎", "um", "uh", "hmm", "mm", "ah", "oh"})
@@ -55,6 +55,12 @@ def _ends_with(text: str, phrase: str) -> bool:
     return not before or not (before[-1].isascii() and before[-1].isalnum())
 
 
+def _without_trailing_fillers(text: str) -> str:
+    while filler := next((word for word in FILLERS if _ends_with(text, word)), None):
+        text = text[: len(text) - len(filler)].rstrip()
+    return text
+
+
 @dataclass(frozen=True)
 class EndpointConfig:
     """Starting values agreed in design; tune them from use."""
@@ -73,8 +79,9 @@ class EndpointConfig:
 def required_silence(text: str, config: EndpointConfig = EndpointConfig()) -> tuple[float, str]:
     """How long the user must stay silent before `text` counts as a finished turn, and why."""
     spoken = _normalized(text)
+    held = _without_trailing_fillers(spoken)  # "我想一想，呃" still asks for time
     for phrase in HOLD_PHRASES:
-        if _ends_with(spoken, phrase):
+        if _ends_with(held, phrase):
             return config.hold_wait_s, f"hold:{phrase}"
     for tail in UNFINISHED_TAILS:
         if _ends_with(spoken, tail):

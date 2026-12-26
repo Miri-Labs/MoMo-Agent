@@ -35,6 +35,13 @@ python3 Apps/MacApp/Runtime/voice_tts.py --worker-python ~/.momo-voice-tts/bin/p
 `--play` speaks through this Mac; `--out-dir` writes one wav per turn;
 `--interrupt-after 2` barges in two seconds after the first audio of every turn.
 
+## Runaway speech
+
+The model sometimes fails to end a sentence and keeps babbling, most often on very short ones.
+The worker therefore caps each clause at a length no normal reading reaches (`longest_s`). A
+clause of up to six words is finished before it is sent and read again, up to three times, when
+it hits the cap. That delays its first sound by a few tenths of a second.
+
 ## Voice packs
 
 A pack names the engine and either a built-in speaker (`"mode": "preset"`) or a reference

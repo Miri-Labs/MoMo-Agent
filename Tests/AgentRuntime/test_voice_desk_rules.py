@@ -59,6 +59,11 @@ class RequiredSilenceTests(unittest.TestCase):
     def test_asking_for_time_holds_for_a_minute(self) -> None:
         self.assertEqual(rules.required_silence("嗯，我想一想。"), (60.0, "hold:我想一想"))
         self.assertEqual(rules.required_silence("Hold on"), (60.0, "hold:hold on"))
+
+    def test_a_trailing_filler_does_not_end_the_turn(self) -> None:
+        self.assertEqual(rules.required_silence("嘿， 某某我想一想， 呃。"), (60.0, "hold:我想一想"))
+        self.assertEqual(rules.required_silence("我想问一下那个呃。"), (3.0, "unfinished:呃"))
+        self.assertEqual(rules.required_silence("今天星期几啊？"), (1.0, "finished"))
         self.assertEqual(rules.required_silence("等一下，我看看，一公里是多少英里")[1], "finished")
 
 
