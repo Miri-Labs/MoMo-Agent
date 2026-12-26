@@ -7,6 +7,7 @@ file store (`memories/USER.md`, `memories/MEMORY.md`, `memories/BRIEFING.md`,
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager
 from functools import wraps
@@ -80,7 +81,11 @@ _CANONICAL_FOLDER_FOR_KIND = {
 }
 _MAX_NOTEBOOK_DEPTH = 6
 _MEMORY_CACHE_LOCK = threading.Lock()
-_MEMORY_LIST_CACHE: dict[tuple[str, str], tuple[list[dict[str, Any]], int]] = {}
+_MEMORY_PERSIST_LOCK = threading.Lock()
+_MEMORY_CURRENT_CACHE: dict[str, tuple[str, list[dict[str, Any]], int]] = {}
+_MEMORY_REVISION_MANIFESTS: dict[str, OrderedDict[int, dict[str, int]]] = {}
+_MAX_MEMORY_REVISION_HISTORY = 64
+_MAX_PERSISTED_MEMORY_REVISIONS = 32
 _SLUG_RE = re.compile(r"[^\w\u4e00-\u9fff.-]+", re.UNICODE)
 _MATCH_FOLD = str.maketrans({
     **dict.fromkeys("\"`\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f", "'"),
@@ -898,24 +903,90 @@ class MoMoMemory:
             hasher.update(f"{'/'.join(rel_parts)}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}\n".encode("utf-8"))
         return hasher.hexdigest()[:24]
 
+    def _revision_index_path(self) -> Path:
+        return self.home / ".memory-revision-index.json"
+
+    def _load_persisted_revision_manifests(self, root_key: str) -> OrderedDict[int, dict[str, int]]:
+        ring = _MEMORY_REVISION_MANIFESTS.get(root_key)
+        if ring is not None:
+            return ring
+        loaded: OrderedDict[int, dict[str, int]] = OrderedDict()
+        idx_path = self._revision_index_path()
+        try:
+            if idx_path.is_file() and not idx_path.is_symlink():
+                raw = json.loads(idx_path.read_text(encoding="utf-8"))
+                entries = raw.get("revisions") if isinstance(raw, dict) else None
+                if isinstance(entries, list):
+                    for entry in entries[-_MAX_MEMORY_REVISION_HISTORY:]:
+                        if not isinstance(entry, dict):
+                            continue
+                        rev = entry.get("revision")
+                        items_map = entry.get("items")
+                        if type(rev) is int and isinstance(items_map, dict):
+                            clean_map = {str(k): v for k, v in items_map.items() if type(v) is int}
+                            loaded[rev] = clean_map
+        except Exception:
+            pass
+        _MEMORY_REVISION_MANIFESTS[root_key] = loaded
+        return loaded
+
+    def _persist_revision_manifests(self, root_key: str) -> None:
+        idx_path = self._revision_index_path()
+        with _MEMORY_PERSIST_LOCK:
+            with _MEMORY_CACHE_LOCK:
+                ring = _MEMORY_REVISION_MANIFESTS.get(root_key)
+                if not ring:
+                    return
+                recent = list(ring.items())[-_MAX_PERSISTED_MEMORY_REVISIONS:]
+            try:
+                self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+                payload = json.dumps(
+                    {"v": 1, "revisions": [{"revision": rev, "items": m} for rev, m in recent]},
+                    separators=(",", ":"),
+                )
+                tmp = idx_path.with_name(f".{idx_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                    os.replace(tmp, idx_path)
+                except BaseException:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+            except OSError:
+                pass
+
     def list(self, after: str = "", limit: int = 100, expected_revision: int | None = None, since_revision: int | None = None):
         if not 1 <= limit <= 200:
             raise ValueError("limit must be 1...200")
         watermark = self.stat_watermark()
-        cache_key = (str(self.memories_dir.resolve()) if self.memories_dir.exists() else str(self.memories_dir), watermark)
+        root_key = str(self.memories_dir.resolve()) if self.memories_dir.exists() else str(self.memories_dir)
         with _MEMORY_CACHE_LOCK:
-            cached = _MEMORY_LIST_CACHE.get(cache_key)
-        if cached is not None:
-            items, revision = cached
+            cached = _MEMORY_CURRENT_CACHE.get(root_key)
+        if cached is not None and cached[0] == watermark:
+            items, revision = cached[1], cached[2]
         else:
             with self.store() as store:
                 items = self.items(store, self.home)
             manifest = "\n".join(f"{item['id']} {item['revision']}" for item in items)
             revision = int(hashlib.sha256(manifest.encode()).hexdigest()[:15], 16)
+            item_revisions = {item["id"]: item["revision"] for item in items}
+            should_persist = False
             with _MEMORY_CACHE_LOCK:
-                if len(_MEMORY_LIST_CACHE) >= 32:
-                    _MEMORY_LIST_CACHE.clear()
-                _MEMORY_LIST_CACHE[cache_key] = (items, revision)
+                _MEMORY_CURRENT_CACHE[root_key] = (watermark, items, revision)
+                ring = self._load_persisted_revision_manifests(root_key)
+                if revision in ring:
+                    ring.move_to_end(revision)
+                else:
+                    ring[revision] = item_revisions
+                    while len(ring) > _MAX_MEMORY_REVISION_HISTORY:
+                        ring.popitem(last=False)
+                    should_persist = True
+            if should_persist:
+                self._persist_revision_manifests(root_key)
         if expected_revision is not None and revision != expected_revision:
             raise Conflict("Memory changed; refresh the current entries")
         if since_revision == revision:
@@ -923,10 +994,11 @@ class MoMoMemory:
         changes = {}
         if since_revision is not None:
             with _MEMORY_CACHE_LOCK:
-                previous = next((rows for (root, _), (rows, rev) in _MEMORY_LIST_CACHE.items()
-                                 if root == cache_key[0] and rev == since_revision), None)
-            if previous is not None:
-                old = {item["id"]: item["revision"] for item in previous}
+                ring = self._load_persisted_revision_manifests(root_key)
+                old = ring.get(since_revision)
+                if old is not None:
+                    ring.move_to_end(since_revision)
+            if old is not None:
                 live_ids = {item["id"] for item in items}
                 changes = {"base_revision": since_revision, "removed_ids": sorted(old.keys() - live_ids) if not after else []}
                 items = [item for item in items if old.get(item["id"]) != item["revision"]]

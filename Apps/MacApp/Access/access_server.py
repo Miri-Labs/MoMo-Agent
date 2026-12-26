@@ -661,6 +661,7 @@ def public_application(service):
     log.addHandler(sink)
 
     attempt_key = web.RequestKey('phone-link-attempt', str)
+    arrival_mono_key = web.RequestKey('phone-link-arrival-mono', float)
 
     @web.middleware
     async def record_arrival(request, handler):
@@ -673,6 +674,7 @@ def public_application(service):
         )
         if logged_route and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', attempt):
             request[attempt_key] = attempt
+            request[arrival_mono_key] = time.monotonic()
             log.info('%.3f %s received %s', time.time(), attempt, request.path)
         response = await handler(request)
         stage = request.get(UPLOAD_STAGE)
@@ -687,7 +689,15 @@ def public_application(service):
         if 200 <= response.status < 300:
             service.note_tailnet_goodput(request)
         if attempt := request.get(attempt_key):
-            log.info('%.3f %s response %d', time.time(), attempt, response.status)
+            started = request.get(arrival_mono_key)
+            elapsed_ms = int(round((time.monotonic() - started) * 1000)) if started is not None else -1
+            body_bytes = response.content_length
+            if body_bytes is not None and elapsed_ms >= 0:
+                log.info('%.3f %s response %d ms=%d bytes=%d', time.time(), attempt, response.status, elapsed_ms, body_bytes)
+            elif elapsed_ms >= 0:
+                log.info('%.3f %s response %d ms=%d', time.time(), attempt, response.status, elapsed_ms)
+            else:
+                log.info('%.3f %s response %d', time.time(), attempt, response.status)
 
     async def close_log(app):
         sink.close()

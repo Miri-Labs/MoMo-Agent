@@ -191,7 +191,6 @@ class ContextService:
                     limit = int(query.get("limit", ["100"])[0])
                     if url.path.startswith('/v1/life-illustrations/'):
                         illustrations = LifeIllustrations(service.data)
-                        illustrations.reconcile(store)
                         suffix = url.path.removeprefix('/v1/life-illustrations/')
                         if suffix in ('settings', 'retry', 'regenerate'):
                             from life_illustration_generator import create_illustration_generator
@@ -208,11 +207,13 @@ class ContextService:
                             elif suffix == 'retry':
                                 if not isinstance(body, dict) or body:
                                     raise ValueError('retry takes no parameters')
+                                illustrations.reconcile(store)
                                 result = illustrations.retry_incomplete(store, availability)
                                 service.illustration_wake.set()
                             elif suffix == 'regenerate':
                                 if not isinstance(body, dict) or set(body) != {'id'}:
                                     raise ValueError('regenerate requires exact {"id": "<slot_id>"}')
+                                illustrations.reconcile(store)
                                 result = illustrations.regenerate(body['id'], store, availability)
                                 service.illustration_manual.set()
                                 service.illustration_wake.set()
@@ -223,6 +224,7 @@ class ContextService:
                         elif suffix == 'settings':
                             result = illustrations.settings(availability)
                         elif suffix == 'manifest':
+                            # Strict CQRS pure read: never run reconcile(store) on HTTP GET.
                             result = illustrations.manifest(query.get('cursor', ['0'])[0], limit)
                         elif suffix.startswith('assets/'):
                             raw = illustrations.asset(suffix.removeprefix('assets/'))
@@ -481,6 +483,7 @@ class ContextService:
                         body = json.loads(self.rfile.read(size))
                         if url.path == "/v1/sources":
                             result = store.sync_source(body)
+                            service.illustration_wake.set()
                             if body["spans"]:
                                 try:
                                     service.request("/momo/v1/proactive/ingest",
@@ -520,6 +523,8 @@ class ContextService:
                             service.maybe_emit_life_pulse(store)
                         elif url.path == "/v1/phone-sources":
                             result = sync_phone_source(store, body)
+                            if isinstance(body, dict) and body.get("kind") == "visits":
+                                service.illustration_wake.set()
                             service.maybe_emit_life_pulse(store)
                         elif url.path == "/v1/timeline-day-context":
                             result = sync_timeline_day_contexts(store, body)
@@ -1185,11 +1190,15 @@ class ContextService:
             self.illustration_wake.clear()
             if self.stopped.is_set():
                 break
-            if self.background_provider_paused(time.time()):
-                continue
             store = ContextStore(self.directory)
             illustrations = LifeIllustrations(self.data)
             try:
+                # Reconcile deletions, recording clock metadata, and geography asynchronously
+                # even if LLM background generation is paused (zero LLM calls).
+                if illustrations.reconcile(store):
+                    self.notify_domain_changed("illustrations")
+                if self.background_provider_paused(time.time()):
+                    continue
                 from life_illustration_generator import create_illustration_generator
                 generator = create_illustration_generator(self.data)
                 if generator.availability()['supported']:
@@ -1202,8 +1211,6 @@ class ContextService:
                         if not illustrations.advance(generator, store):
                             break
                         self.notify_domain_changed("illustrations")
-                else:
-                    illustrations.reconcile(store)
             except Exception as error:
                 logging.error('MoMo illustration dispatch failed: %s', type(error).__name__)
             finally:

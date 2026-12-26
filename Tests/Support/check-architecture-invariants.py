@@ -3533,16 +3533,16 @@ def _find_chat_outbox_recovery_violations(
         violations.append("PhoneRemoteAgent.swift: missing foreground()")
     else:
         fg_clean = _strip_swift_comments_and_strings(fg_body)
-        wake_pos = fg_clean.find("prepareForLongForegroundWake(")
+        wake_pos = fg_clean.find("resumeForForeground(")
         store_fg_pos = fg_clean.find("store.foreground(")
         if wake_pos == -1 or store_fg_pos == -1 or wake_pos >= store_fg_pos:
             violations.append(
-                "PhoneRemoteAgent.swift: foreground() must call prepareForLongForegroundWake(...) BEFORE store.foreground()"
+                "PhoneRemoteAgent.swift: foreground() must call resumeForForeground(...) BEFORE store.foreground()"
             )
-        if not _has_swift_call_site(fg_body, "noteTransportRecovery"):
-            violations.append(
-                "PhoneRemoteAgent.swift: foreground() must call store?.noteTransportRecovery() when prepareForLongForegroundWake arms a fresh breakDERP"
-            )
+    if not _has_swift_call_site(phone_remote_src, "noteTransportRecovery") or "onTransportReset" not in _strip_swift_comments_and_strings(phone_remote_src):
+        violations.append(
+            "PhoneRemoteAgent.swift: must wire tailnet.onTransportReset to store?.noteTransportRecovery()"
+        )
 
     bg_refresh_body = phone_funcs.get("refreshInboxInBackground")
     if not bg_refresh_body or not _has_swift_call_site(bg_refresh_body, "deliverPendingInBackground"):
@@ -3560,18 +3560,119 @@ def _find_chat_outbox_recovery_violations(
         )
 
     tailnet_funcs = {name: body for name, _, body in _extract_swift_functions(embedded_tailnet_src)}
-    if "prepareForLongForegroundWake" not in tailnet_funcs:
-        violations.append("EmbeddedTailnet.swift: missing prepareForLongForegroundWake(peer:)")
-    ensure_fg_body = tailnet_funcs.get("ensureForegroundReady", "")
-    if not re.search(r"\bwakeBreakDERP\b", _strip_swift_comments_and_strings(ensure_fg_body)):
+    if "resumeForForeground" not in tailnet_funcs or "recoverTransport" not in tailnet_funcs:
+        violations.append("EmbeddedTailnet.swift: missing resumeForForeground(peer:) or recoverTransport(peer:)")
+    recover_body = tailnet_funcs.get("recoverTransport", "")
+    if "activeWake" not in _strip_swift_comments_and_strings(recover_body) or "transportResetEpoch" not in _strip_swift_comments_and_strings(recover_body):
         violations.append(
-            "EmbeddedTailnet.swift: ensureForegroundReady() must coalesce with already-armed pending wakeBreakDERP"
+            "EmbeddedTailnet.swift: recoverTransport() must coalesce concurrent wakes via activeWake and fence retries with transportResetEpoch"
         )
 
     if not _has_swift_call_site(settings_view_src, "outboxDiagnosticsSummary"):
         violations.append("SettingsView.swift: iOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
     if not _has_swift_call_site(desktop_conn_src, "outboxDiagnosticsSummary"):
         violations.append("DesktopModelConnection.swift: macOS diagnostics upload must merge store.outboxDiagnosticsSummary()")
+
+    return violations
+
+
+def _find_mobile_chat_delivery_fundamentals_violations(
+    momo_bridge_go: str,
+    embedded_tailnet_swift: str,
+    tailnet_transport_swift: str,
+    relay_transport_swift: str,
+    priority_gate_swift: str,
+    phone_runtime_swift: str,
+    context_server_py: str,
+    momo_memory_py: str,
+    diagnostics_bundle_py: str,
+    tailnet_diag_swift: str,
+) -> list[str]:
+    """Falsifiable structural checks for fundamental mobile chat delivery architecture."""
+    violations: list[str] = []
+
+    # 1. Go TsnetMoMoWake must dispatch UDP STUN (`restun`) asynchronously, and dead loopback proxy / sync FFI must stay deleted.
+    if "func runMoMoWakeActions(" not in momo_bridge_go or "go func()" not in momo_bridge_go:
+        violations.append(
+            "momo_client_bridge.go: TsnetMoMoWake must delegate to runMoMoWakeActions with async restun goroutine"
+        )
+    for forbidden_go in ("TsnetMoMoEnsureClientProxy", "TsnetMoMoPing", "httputil.ReverseProxy", "TsnetMoMoStreamOpenWithID", "TsnetMoMoResetLane"):
+        if forbidden_go in momo_bridge_go:
+            violations.append(
+                f"momo_client_bridge.go: dead legacy symbol `{forbidden_go}` must remain deleted"
+            )
+
+    # 2. Single direct-FFI EmbeddedTailnet path: no dead legacy URLSession/TailnetChunkStream loopback bridge,
+    #    no external URLSession HomeDERPHealthPolicy poller, and unified wake + idle 1.5s optimistic hedge.
+    clean_tailnet = _strip_swift_comments_and_strings(embedded_tailnet_swift)
+    clean_transport = _strip_swift_comments_and_strings(tailnet_transport_swift)
+    for forbidden in ("connectedSession", "makeFreshProbeRequest", "TailnetChunkStream", "HomeDERPHealthPolicy", "checkHomeDERPHealthOnce"):
+        if re.search(rf"\b{forbidden}\b", clean_tailnet) or re.search(rf"\b{forbidden}\b", clean_transport):
+            violations.append(
+                f"EmbeddedTailnet/Transport: dead legacy symbol `{forbidden}` must remain deleted"
+            )
+    if "openWithHedge(" not in clean_tailnet or "idleHedgeThreshold" not in clean_tailnet:
+        violations.append(
+            "EmbeddedTailnet.swift: must implement unified wake + idle 1.5s optimistic hedge (openWithHedge + idleHedgeThreshold)"
+        )
+
+    # 3. Unbypassable TransportPriorityGate wired into EmbeddedTailnetTransport, RelayTransport, and PhoneRuntime.
+    if "public actor TransportPriorityGate" not in priority_gate_swift:
+        violations.append("TransportPriorityGate.swift: missing public actor TransportPriorityGate")
+    if "waitForBackgroundSlot()" not in clean_transport or "waitForBackgroundSlot()" not in _strip_swift_comments_and_strings(relay_transport_swift):
+        violations.append(
+            "EmbeddedTailnetTransport.swift & RelayTransport.swift: both transports must enforce TransportPriorityGate.waitForBackgroundSlot()"
+        )
+    if "remoteAgent?.active == true && remoteAgent?.store?.hasPendingForegroundChatSync == true" not in _strip_swift_comments_and_strings(phone_runtime_swift):
+        violations.append(
+            "PhoneRuntime.swift: AudioUploadCoordinator shouldYieldForPriorityTransfer must gate hasPendingForegroundChatSync on remoteAgent?.active == true"
+        )
+
+    # 4. Strict CQRS pure-read GET /v1/life-illustrations/*: never run illustrations.reconcile(store) on GET.
+    try:
+        ctx_ast = ast.parse(context_server_py)
+    except SyntaxError as exc:
+        violations.append(f"context_server.py: syntax error: {exc}")
+    else:
+        for node in ast.walk(ctx_ast):
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Call):
+                call = node.test
+                if (
+                    isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "startswith"
+                    and call.args
+                    and isinstance(call.args[0], ast.Constant)
+                    and call.args[0].value == "/v1/life-illustrations/"
+                ):
+                    for stmt in node.body:
+                        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                            if isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == "reconcile":
+                                violations.append(
+                                    "context_server.py: GET /v1/life-illustrations/* must be a pure read without synchronous illustrations.reconcile(store)"
+                                )
+                        if isinstance(stmt, ast.If):
+                            for sub in stmt.orelse:
+                                for inner in ast.walk(sub):
+                                    if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute) and inner.func.attr == "reconcile":
+                                        violations.append(
+                                            "context_server.py: read-only GET branch under /v1/life-illustrations/ must never invoke reconcile()"
+                                        )
+
+    # 5. Persisted memory delta manifests (.memory-revision-index.json) without full-cache .clear() cliff.
+    if ".memory-revision-index.json" not in momo_memory_py or "_MEMORY_LIST_CACHE.clear()" in momo_memory_py:
+        violations.append(
+            "momo_memory.py: must persist bounded memory revision manifests to .memory-revision-index.json without _MEMORY_LIST_CACHE.clear()"
+        )
+
+    # 6. Dual-side Tailnet route/link/wake observability in diagnostics bundles.
+    if '"recent_links"' not in diagnostics_bundle_py or '"recent_routes"' not in diagnostics_bundle_py:
+        violations.append(
+            "diagnostics_bundle.py: network-timing-summary.json must export redacted recent_links and recent_routes"
+        )
+    if "func compactSummary()" not in tailnet_diag_swift:
+        violations.append(
+            "TailnetDiagnostics.swift: must expose compactSummary() for client-diagnostics upload"
+        )
 
     return violations
 
@@ -4283,10 +4384,10 @@ def _find_resumable_attachment_and_fg_delivery_violations(
             violations.append(f"NativeRelayHost.swift: missing allowedRequestHeaders entry {lower!r}")
 
     phone_funcs = {name: body for name, _, body in _extract_swift_functions(phone_remote_swift)}
-    ancillary_body = _strip_swift_comments_and_strings(phone_funcs.get("startAncillaryConnectedServicesNow", ""))
-    if "contextDelivery.request" in ancillary_body:
+    ancillary_body = _strip_swift_comments_and_strings(phone_funcs.get("startConnectedServices", ""))
+    if not ancillary_body or "contextDelivery.request" in ancillary_body:
         violations.append(
-            "PhoneRemoteAgent.swift: startAncillaryConnectedServicesNow() must not invoke 25s background "
+            "PhoneRemoteAgent.swift: startConnectedServices() must exist and must not invoke 25s background "
             "contextDelivery.request() in foreground (use requestForegroundContextSync())"
         )
     fg_body = _strip_swift_comments_and_strings(phone_funcs.get("foreground", ""))
@@ -5080,15 +5181,12 @@ def main() -> int:
           and "CloseAll()" in momo_proxy,
           "momo_proxy.go: must serve h2c via h2c.NewHandler with ResponseHeaderTimeout >= 310s, DisableCompression, and CloseAll()")
     momo_bridge = read("Vendor/TailscaleKit/momo_client_bridge.go")
-    for sym in ("func TsnetMoMoEnsureClientProxy(", "func TsnetMoMoWake(", "func TsnetMoMoPing(", "func TsnetMoMoLoginInteractive("):
+    for sym in ("func TsnetMoMoWake(", "func TsnetMoMoLoginInteractive("):
         check(sym in momo_bridge, f"momo_client_bridge.go: missing {sym}")
     embedded_tailnet = read("Apps/ClientUI/Network/EmbeddedTailnet.swift")
-    check("node.ensureClientProxy(" in embedded_tailnet
-          and "configuration.connectionProxyDictionary = [:]" in embedded_tailnet
-          and "configuration.proxyConfigurations = []" in embedded_tailnet
-          and "X-MoMo-Lane" in embedded_tailnet
-          and "interactiveConsecutiveTimeouts" in embedded_tailnet,
-          "EmbeddedTailnet.swift: must use direct 127.0.0.1 per-lane h2c bridge and preserve interactiveSession on single timeout")
+    check("openDirectByteStream(" in embedded_tailnet
+          and "openWithHedge(" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must route traffic through direct in-memory FFI lanes with unified optimistic wake/idle hedge")
     shared_conv = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/SharedConversation.swift")
     m_submit = re.search(r"public func submitMessage\([\s\S]{0,1400}", shared_conv)
     check(bool(m_submit and "operationID: operationID" in m_submit.group(0) and "32 * 1024" in m_submit.group(0)),
@@ -5144,12 +5242,12 @@ def main() -> int:
 
     # 8b. Dynamic bijection: every exact static route in TailnetDiagnostics.category(_:) must match
     #     access_server.py public_application routes (and vice versa), preventing one-sided observability drift.
-    m_diag_cat = re.search(r"static func category\(_ url: URL\?\) -> String\? \{([\s\S]*?)^\s*default:", diag, re.M)
+    m_diag_cat = re.search(r"exactCategories:\s*\[String:\s*String\]\s*=\s*\[([\s\S]*?)\n\s*\]", diag)
     m_access_routes = re.search(r"routes = \{([\s\S]*?)\}", access)
     check(bool(m_diag_cat and m_access_routes),
           "TailnetDiagnostics.swift / access_server.py: could not locate route observability allowlists")
     if m_diag_cat and m_access_routes:
-        diag_exact = set(re.findall(r'case "(/[^"]+)":', m_diag_cat.group(1)))
+        diag_exact = set(re.findall(r'"(/[^"]+)":', m_diag_cat.group(1)))
         access_exact = set(re.findall(r"""['"](/[^'"]+)['"]""", m_access_routes.group(1)))
         check(len(diag_exact) >= 20 and diag_exact == access_exact,
               f"TailnetDiagnostics.swift vs access_server.py route observability mismatch: "
@@ -5171,20 +5269,20 @@ def main() -> int:
 
     # 10. Connection Manager T3/Orca invariants & persistent multiplexed Relay
     conn_mgr = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneMacConnectionManager.swift")
-    check("case longForeground" in conn_mgr
-          and "func reportUnansweredRequest(" in conn_mgr
-          and "backoffResetAfter" in conn_mgr
+    check("backoffResetAfter" in conn_mgr
           and "isProbingLiveSession" in conn_mgr
-          and "case liveness" in conn_mgr
-          and "func recordRuntimeEpoch(" in conn_mgr,
-          "PhoneMacConnectionManager.swift: must implement long-resume fast probe, silent-socket check, stability window, non-disruptive live probe, liveness lease, and runtime_epoch tracking")
+          and "func recordRuntimeEpoch(" in conn_mgr
+          and "case silentSocket" not in conn_mgr
+          and "case liveness" not in conn_mgr
+          and "case longForeground" not in conn_mgr,
+          "PhoneMacConnectionManager.swift: must keep stability window, non-disruptive live probe, and runtime_epoch tracking while omitting obsolete silentSocket/liveness/longForeground workarounds")
     relay_transport = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayTransport.swift")
     check("private actor RelaySessionPool" in relay_transport
           and "t: \"hcancel\"" in relay_transport
           and "struct RelayPingPolicy" in relay_transport
           and "poolGeneration" in relay_transport
-          and "func probeFresh(" in relay_transport,
-          "RelayTransport.swift: must multiplex concurrent streams with hcancel, 2-strike traffic-aware ping policy, poolGeneration fencing, and probeFresh")
+          and "func markNeedsReset(" in relay_transport,
+          "RelayTransport.swift: must multiplex concurrent streams with hcancel, 2-strike traffic-aware ping policy, poolGeneration fencing, and self-contained markNeedsReset()")
     relay_py = read("Apps/MacApp/Access/relay_access.py")
     check("STABILITY_RESET_SECONDS" in relay_py
           and "IDLE_ROOM_SECONDS" in relay_py
@@ -5220,7 +5318,7 @@ def main() -> int:
     # 12. Connection robustness overhaul invariants (Direct in-memory FFI, smart auto proxy,
     #     chunked 8 MiB E2EE relay + wake, active multi-route failover, silent-recovery grace UI)
     direct_go = read("Vendor/TailscaleKit/momo_direct_http.go")
-    for sym in ("func TsnetMoMoStreamAlloc(", "func TsnetMoMoStreamOpenWithID(", "func TsnetMoMoStreamOpen(", "func TsnetMoMoStreamRead(", "func TsnetMoMoStreamClose(", "func TsnetMoMoResetLane("):
+    for sym in ("func TsnetMoMoStreamAlloc(", "func TsnetMoMoStreamOpenAsync(", "func TsnetMoMoStreamReadAsync(", "func TsnetMoMoStreamClose("):
         check(sym in direct_go, f"momo_direct_http.go: missing {sym}")
     proxy_go = read("Vendor/TailscaleKit/momo_proxy_apple.go")
     check('policy.mode == "auto"' in proxy_go and "clearAutoDirectCache" in proxy_go and "isDirectPublicIP" in proxy_go,
@@ -5228,7 +5326,7 @@ def main() -> int:
     proxy_swift = read("Apps/ClientUI/Network/TailnetProxySettings.swift")
     check("case auto" in proxy_swift and "mode: Mode = .auto" in proxy_swift,
           "TailnetProxySettings.swift: must default to smart direct-first .auto proxy mode")
-    check("openDirectByteStream(" in embedded_tailnet and "usesDirectInMemoryStream" in embedded_tailnet and "controlPlaneHealthy" in embedded_tailnet,
+    check("openDirectByteStream(" in embedded_tailnet and "controlPlaneHealthy" in embedded_tailnet,
           "EmbeddedTailnet.swift: must support direct in-memory FFI streaming and control-plane health self-healing")
     check("openDirectByteStream(" in transport,
           "EmbeddedTailnetTransport.swift: must route production traffic through direct in-memory FFI")
@@ -5266,9 +5364,8 @@ def main() -> int:
           and "handleNetworkPathChange(" in phone_remote,
           "Native Relay stack: Mac must run NativeRelayHost via URLSessionWebSocketTask (--native-relay) and iPhone RelayTransport must reset on NWPathMonitor route changes")
     check("struct NetworkPathChangeEvaluator" in embedded_tailnet
-          and "primaryBypassProxy = (settings.mode == .direct)" in embedded_tailnet
           and '"startup-auto-wake-break-derp"' in embedded_tailnet,
-          "EmbeddedTailnet.swift: must detect VPN/TUN toggles via NetworkPathChangeEvaluator, probe DERP via OS stack in .auto mode, and self-heal NoState control-plane stalls")
+          "EmbeddedTailnet.swift: must detect VPN/TUN toggles via NetworkPathChangeEvaluator and self-heal NoState control-plane stalls")
     routes_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/ConnectionRoutes.swift")
     check("func eligibleFailoverRoutes(" in routes_swift and "func promoting(" in routes_swift,
           "ConnectionRoutes.swift: must provide backoff-aware eligibleFailoverRoutes and history-preserving promoting")
@@ -5618,8 +5715,8 @@ def main() -> int:
           "TailnetDiagnostics.swift: recordChat must use non-blocking queue.async instead of queue.sync on MainActor")
     check("recordParsedStatus(" in diag and "recordParsedStatus(" in embedded_tailnet,
           "EmbeddedTailnet & TailnetDiagnostics: must pass pre-parsed status summary instead of double-parsing statusJSON")
-    check("statusRefreshTask" in embedded_tailnet and "readinessPollTask" in embedded_tailnet,
-          "EmbeddedTailnet.swift: must single-flight refreshStatus and share one readinessPollTask across concurrent waiters")
+    check("statusRefreshTask" in embedded_tailnet and "func pollStatusUntil(" in embedded_tailnet,
+          "EmbeddedTailnet.swift: must single-flight refreshStatus and share one unified pollStatusUntil helper across readiness/login waits")
     check('"context-meta.json"' in phone_ctx_sync
           and "private actor ContextDiskWriter" in phone_ctx_sync
           and "private actor MemoryCacheWriter" in phone_ctx_sync,
@@ -5658,11 +5755,11 @@ def main() -> int:
           and "private struct WordmarkShimmerSweep: View" in personal_brand
           and "case present, listening, thinking, working, speaking, settled, concerned, greeting, connecting" in personal_brand,
           "Mac-as-Backend UI contract: Chat & Local-First tabs must stay calm without transient '正在连接 Mac'/'正在连接中' overlays while keeping actionable outage recovery in RemoteTaskRecoveryView")
-    check("breakDERP: Bool = false" in embedded_tailnet
-          and "breakDERP: trigger == .longForeground || trigger == .manual" in phone_remote
+    check("openWithHedge(" in embedded_tailnet
+          and "resumeForForeground(" in phone_remote
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(mapped)" in embedded_tailnet
           and "!Task.isCancelled && AgentTransportFailure.isCancelled(error)" in phone_remote,
-          "EmbeddedTailnet & PhoneRemoteAgent: must break half-open DERP on long resume/manual and remap uncancelled internal CancellationError to link loss")
+          "EmbeddedTailnet & PhoneRemoteAgent: must use non-blocking resumeForForeground + unified optimistic wake/idle hedge and remap uncancelled internal CancellationError to link loss")
     check("defaultMaxRetryBackoff: TimeInterval = 20.0" in conn_mgr
           and "func wakeIfBackedOff()" in conn_mgr
           and "wakeIfBackedOff()" in phone_remote_view
@@ -6184,10 +6281,10 @@ def main() -> int:
         "PhoneSourcesReader.swift: must execute synchronous EventKit calendar reads and CoreMotion queries strictly off MainActor",
     )
     check(
-        "struct HomeDERPHealthPolicy" in embedded_tailnet
-        and "func checkHomeDERPHealthOnce(" in embedded_tailnet
-        and '"brownout-break-derp"' in embedded_tailnet,
-        "EmbeddedTailnet.swift: must monitor Home DERP silent brownouts on macOS with anti-thrashing HomeDERPHealthPolicy and wake(breakDERP: true)",
+        "HomeDERPHealthPolicy" not in embedded_tailnet
+        and "checkHomeDERPHealthOnce" not in embedded_tailnet
+        and '"auto-wake-break-derp"' in embedded_tailnet,
+        "EmbeddedTailnet.swift: must rely on real tsnet Status.Health instead of an external URLSession HomeDERPHealthPolicy poller",
     )
 
     # 30. Pure UIKit ChatKeyboardDockedContainer, zero toxic IME watchdogs, off-main Swift 6 callbacks, and WC cancel hygiene
@@ -6280,16 +6377,15 @@ def main() -> int:
         "RemoteTaskStore.swift: must allow independent plain-text shared messages to submit concurrently without single-slot isSubmitting head-of-line blocking",
     )
     check(
-        "public func prewarm()" in relay_transport
-        and "func prewarm() async" in relay_transport,
-        "RelayTransport.swift: must expose single-flight prewarm() so launch/foreground/compose can warm E2EE WebSocket ahead of send",
+        "public func markNeedsReset()" in relay_transport
+        and "resetSignal" in relay_transport,
+        "RelayTransport.swift: must handle stale post-background socket reset internally via synchronous markNeedsReset()",
     )
     check(
-        "func prewarmForCompose()" in phone_remote_agent_swift
-        and "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
-        and "relayTransport?.prewarm()" in phone_remote_agent_swift
-        and "agent.prewarmForCompose()" in phone_remote_view,
-        "PhoneRemoteAgent.swift + PhoneRemoteView.swift: must prewarm Relay/Tailnet on launch/compose, start store.foreground() in parallel, and reuse verified transports across switchRoute/connect",
+        "reusedTransport: (any AgentTransport)? = nil" in phone_remote_agent_swift
+        and "relayTransport?.markNeedsReset()" in phone_remote_agent_swift
+        and "scheduleDeferredAncillarySync" not in phone_remote_agent_swift,
+        "PhoneRemoteAgent.swift: must reuse verified transports, delegate Relay reset to RelayTransport.markNeedsReset(), and drop 3s deferred-ancillary sleep hacks",
     )
     check(
         "def publish_ephemeral(" in conv_events
@@ -6335,11 +6431,10 @@ def main() -> int:
     check(
         "func setActiveTabIsChat(_ active: Bool)" in phone_runtime
         and "scheduleDeferredForegroundLibraryWork()" in phone_runtime
-        and "scheduleDeferredAncillaryStart()" in phone_remote_agent_swift
-        and "func ensureAncillaryServicesStarted()" in phone_remote_agent_swift
+        and "TransportPriorityGate" in transport
         and "snapshot.messages.suffix(25)" in chat_renderer
         and "PersonalAgentActorColdMountGate" in brand_swift,
-        "Cold-launch Chat isolation: must defer non-Chat Library/ancillary sync storms, slice transient plainTranscript to 25 tail messages, and defer cold Avatar WKWebView mount behind MoMoStill",
+        "Cold-launch Chat isolation: must defer non-Chat Library work, gate background lanes via TransportPriorityGate, slice transient plainTranscript to 25 tail messages, and defer cold Avatar WKWebView mount behind MoMoStill",
     )
     chat_snapshot = read("Apps/ClientUI/ChatRenderSnapshot.swift")
     desktop_views = read("Apps/MacApp/Desktop/DesktopViews.swift")
@@ -7080,7 +7175,7 @@ def main() -> int:
     ts_ver_match = re.search(r"^\s*tailscale\.com\s+v(\d+)\.(\d+)\.(\d+)", tailscale_go_mod, re.MULTILINE)
     ts_ver = tuple(int(x) for x in ts_ver_match.groups()) if ts_ver_match else (0, 0, 0)
     crash_log_go = read("Vendor/TailscaleKit/momo_crash_log.go")
-    suspend_body = embedded_tailnet.split("func suspendSessions() {", 1)[1].split("func prewarm(", 1)[0]
+    suspend_body = embedded_tailnet.split("func suspendSessions() {", 1)[1].split("func prepareForSystemWake(", 1)[0]
     check(
         ts_ver >= (1, 106, 6)
         and "type momoCallbackQueue struct" in direct_go
@@ -7096,8 +7191,8 @@ def main() -> int:
         and "static func summarizeGoCrashLog(" in diag
         and "isSuspended = true" in suspend_body
         and "statusRefreshTask?.cancel()" in suspend_body
-        and "readinessPollTask?.cancel()" in suspend_body
-        and "path.status == .satisfied && !self.isSuspended" in embedded_tailnet,
+        and "activeWake?.cancel()" in suspend_body
+        and "pendingPathResetOnResume = true" in embedded_tailnet,
         f"TailscaleKit / EmbeddedTailnet: must keep tailscale.com >= v1.106.6 (got v{'.'.join(map(str, ts_ver))}), bounded cgo callback/proxy/DNS concurrency, debug.SetCrashOutput capture, and suspended NWPathMonitor gating",
     )
 
@@ -7142,34 +7237,31 @@ def main() -> int:
     for violation in cursor_format_violations:
         FAILURES.append(f"Timestamp cursor precision: {violation}")
 
-    # 49. iPhone notification-tap fast catch-up: Pass-1 breakDERP/stale-Relay wake hygiene,
-    #     superseding hung pre-wake snapshots on verified recovery without aborting post-recovery
-    #     snapshots or killing fresh SSE #1, bounded self-healing notification retry, non-final
-    #     notification snapshot catch-up, and warm-foreground silent-socket watchdog:
+    # 49. iPhone notification-tap fast catch-up: non-blocking Pass-1 resume with optimistic wake hedge,
+    #     stale-Relay wake hygiene, superseding hung pre-wake snapshots on verified recovery without
+    #     aborting post-recovery snapshots or killing fresh SSE #1, bounded self-healing notification retry,
+    #     and non-final notification snapshot catch-up:
     check(
         "prepareForNotificationOpen()" in phone_notifications
-        and "armNotificationSilentSocketWatchdog()" in phone_notifications
         and "requestNotificationSnapshotCatchUp" in phone_notifications
         and "supersedeInFlight: true" in phone_remote
         and "markCurrentSubscriptionStale()" in phone_remote
         and "noteTransportRecovery()" in phone_remote
         and "onProbeConfirmed:" in phone_remote
-        and "permitsSilentSocketCheck" in conn_mgr
         and "onProbeConfirmed" in conn_mgr
-        and "func prepareForNotificationWake(" in embedded_tailnet
-        and "activeProxyCheckWakeLevel" in embedded_tailnet
-        and "lastBreakDERPCompletedAt" in embedded_tailnet
-        and "pathSnapshotStaleFromSuspension" in embedded_tailnet
-        and "inNotificationSnapshotConfirmation" in remote_store
+        and "func resumeForForeground(" in embedded_tailnet
+        and "func openWithHedge(" in embedded_tailnet
+        and "transportResetEpoch" in embedded_tailnet
+        and "confirmingSnapshot" in remote_store
+        and "activeInboxSync" in remote_store
         and "onNotificationCatchUpLinkFailure" in remote_store
         and "supersedeInFlight: Bool = false" in remote_store
         and "func noteTransportRecovery()" in remote_store
         and "func markCurrentSubscriptionStale()" in remote_store
         and "func requestNotificationSnapshotCatchUp(" in remote_store
         and "schedulePendingNotificationRetry(" in remote_store
-        and "await relayTransport?.resetConnection()" in phone_remote
-        and "breakDERP: true" in phone_remote.split("func refreshInboxInBackground()", 1)[1].split("private func suspendTransportIfIdle()", 1)[0],
-        "Notification-tap chat delivery: must arm Pass-1 breakDERP/stale-Relay wake, coalesce post-suspension breakDERP without racing lane resets, protect fresh post-recovery SSE/snapshots while superseding pre-recovery hangs, auto-retry transient failures, use snapshots for non-final pushes, and cover warm-resume silent sockets",
+        and "await relayTransport?.resetConnection()" in phone_remote,
+        "Notification-tap chat delivery: must arm non-blocking Pass-1 resume with unified wake/idle hedge and Relay markNeedsReset hygiene, unify inbox/notification sync via activeInboxSync, protect fresh post-recovery SSE/snapshots while superseding pre-recovery hangs, auto-retry transient failures, and use snapshots for non-final pushes",
     )
 
     # 50. General multi-provider quota/plan-limit classification & honest app-owned chat failure receipts
@@ -7440,6 +7532,30 @@ def main() -> int:
     # 70. Gateway shutdown lifecycle hygiene (cancel every tracked _*_task, signal _*_stop, lock-guard shared to_thread state)
     for violation in _find_gateway_shutdown_hygiene_violations(gateway_py, agy_gw_py):
         FAILURES.append(f"Gateway shutdown hygiene: {violation}")
+
+    # 71. Fundamental mobile chat delivery invariants:
+    #     - Go TsnetMoMoWake runs STUN (restun) async and never blocks soft wake
+    #     - Single direct-FFI EmbeddedTailnet (no dead TailnetChunkStream/connectedSession loopback bridge,
+    #       no external URLSession HomeDERPHealthPolicy poller), unified 1.5s wake/idle hedge, and TransportPriorityGate
+    #     - Strict CQRS pure-read GET /v1/life-illustrations/manifest (zero synchronous reconcile on GET)
+    #     - Persisted memory delta manifests (.memory-revision-index.json) without full-cache wipe
+    #     - Dual-side Tailnet route/link/wake observability in diagnostics bundles
+    momo_memory_py = read("Apps/MacApp/Context/momo_memory.py")
+    diag_bundle_py = read("Apps/MacApp/Runtime/diagnostics_bundle.py")
+    priority_gate_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/TransportPriorityGate.swift")
+    for violation in _find_mobile_chat_delivery_fundamentals_violations(
+        momo_bridge,
+        embedded_tailnet,
+        tailnet_transport_swift,
+        relay_transport,
+        priority_gate_swift,
+        phone_runtime,
+        ctx,
+        momo_memory_py,
+        diag_bundle_py,
+        diag,
+    ):
+        FAILURES.append(f"Mobile chat delivery fundamentals: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

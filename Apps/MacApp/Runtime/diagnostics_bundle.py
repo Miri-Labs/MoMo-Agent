@@ -327,7 +327,7 @@ def _read_context_db_stats(data: Path) -> dict[str, Any]:
 
 
 def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
-    """Extract strictly allowlisted timing & WebRTC stats (no IPs, addresses, or credentials)."""
+    """Extract strictly allowlisted timing, link transitions, routes & WebRTC stats (no IPs or secrets)."""
     nt_path = data / "tailscale/network-timing.json"
     if not nt_path.is_file() or nt_path.is_symlink():
         return None
@@ -337,10 +337,9 @@ def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(doc, dict):
         return None
-    raw_events = doc.get("requests")
-    if not isinstance(raw_events, list):
-        return None
+
     allowed_scalar_keys = ("at", "category", "event", "stage", "lane", "http", "status", "durationMs", "method")
+    raw_events = doc.get("requests") if isinstance(doc.get("requests"), list) else []
     entries: list[dict[str, Any]] = []
     for item in raw_events[-80:]:
         if not isinstance(item, dict):
@@ -367,7 +366,64 @@ def _read_network_timing_summary(data: Path) -> dict[str, Any] | None:
             }
         if clean:
             entries.append(clean)
-    return {"recent_events": entries, "total_recorded": len(raw_events)}
+
+    allowed_detail_keys = ("lane", "count", "category", "ms", "route", "proxyMode", "primary", "routeChanged", "trigger", "candidate")
+    raw_links = doc.get("link") if isinstance(doc.get("link"), list) else []
+    links: list[dict[str, Any]] = []
+    for item in raw_links[-48:]:
+        if not isinstance(item, dict):
+            continue
+        clean_link: dict[str, Any] = {}
+        for k in ("at", "stage", "outcome"):
+            if k in item and isinstance(item[k], (str, int, float)):
+                clean_link[k] = redact_text(str(item[k]), max_len=80) if isinstance(item[k], str) else item[k]
+        if isinstance(item.get("details"), dict):
+            det = {
+                dk: redact_text(str(item["details"][dk]), max_len=80)
+                for dk in allowed_detail_keys
+                if dk in item["details"] and isinstance(item["details"][dk], (str, int, float, bool))
+            }
+            if det:
+                clean_link["details"] = det
+        if clean_link:
+            links.append(clean_link)
+
+    raw_routes = doc.get("routes") if isinstance(doc.get("routes"), list) else []
+    routes: list[dict[str, Any]] = []
+    for item in raw_routes[-24:]:
+        if not isinstance(item, dict):
+            continue
+        clean_route: dict[str, Any] = {}
+        for k in ("at", "backend", "scope"):
+            if k in item and isinstance(item[k], (str, int, float)):
+                clean_route[k] = redact_text(str(item[k]), max_len=40) if isinstance(item[k], str) else item[k]
+        if isinstance(item.get("health"), list):
+            clean_route["health"] = [redact_text(str(h), max_len=40) for h in item["health"][:8] if isinstance(h, str)]
+        if isinstance(item.get("peers"), list):
+            clean_peers: list[dict[str, str]] = []
+            for p in item["peers"][:8]:
+                if isinstance(p, dict):
+                    cp = {
+                        pk: redact_text(str(p[pk]), max_len=32)
+                        for pk in ("route", "online", "mapped")
+                        if pk in p and isinstance(p[pk], str)
+                    }
+                    if cp:
+                        clean_peers.append(cp)
+            clean_route["peers"] = clean_peers
+        if clean_route:
+            routes.append(clean_route)
+
+    if not entries and not links and not routes:
+        return None
+    return {
+        "recent_events": entries,
+        "total_recorded": len(raw_events),
+        "recent_links": links,
+        "total_links": len(raw_links),
+        "recent_routes": routes,
+        "total_routes": len(raw_routes),
+    }
 
 
 def _select_newest_records(items: list[Any], *, limit: int, time_keys: tuple[str, ...]) -> list[dict[str, Any]]:

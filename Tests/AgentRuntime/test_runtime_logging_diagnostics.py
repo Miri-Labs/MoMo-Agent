@@ -254,6 +254,71 @@ class DiagnosticsBundleTests(unittest.TestCase):
                 self.assertEqual(summary["context_db"]["stale_unadmitted_jobs"], 0)
                 self.assertIn("发消息超时", summary["client_context"]["note"])
 
+    def test_network_timing_summary_exports_redacted_links_and_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = _seed_fake_data_dir(Path(tmp))
+            ts_dir = data / "tailscale"
+            ts_dir.mkdir(parents=True, exist_ok=True)
+            (ts_dir / "network-timing.json").write_text(
+                json.dumps({
+                    "schema": 3,
+                    "requests": [],
+                    "link": [
+                        {
+                            "at": 1_700_000_001.0,
+                            "stage": "wakeToFirstHeader",
+                            "outcome": "ok",
+                            "details": {
+                                "category": "conversation-snapshot",
+                                "ms": "210",
+                                "secret_ip": "100.64.1.99",
+                            },
+                        },
+                        {
+                            "at": 1_700_000_002.0,
+                            "stage": "networkPath",
+                            "outcome": "satisfied",
+                            "details": {"primary": "wifi", "routeChanged": "1", "secret": "drop-me"},
+                        },
+                        {
+                            "at": 1_700_000_003.0,
+                            "stage": "wakeHedge",
+                            "outcome": "stalled-break-derp",
+                            "details": {"lane": "interactive"},
+                        },
+                        {
+                            "at": 1_700_000_004.0,
+                            "stage": "recovery",
+                            "outcome": "started",
+                            "details": {"trigger": "networkPath", "candidate": "LAN"},
+                        },
+                    ],
+                    "routes": [
+                        {
+                            "at": 1_700_000_005.0,
+                            "backend": "Running",
+                            "scope": "pairedPeer",
+                            "health": [],
+                            "peers": [{"route": "derp", "online": "yes", "mapped": "yes", "ip": "100.64.1.99"}],
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            zip_bytes, meta = diagnostics_bundle.build_diagnostics_zip_bytes(data, repo_root=ROOT)
+            self.assertIn("logs/network-timing-summary.json", meta["included_files"])
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                raw = zf.read("logs/network-timing-summary.json").decode("utf-8")
+                self.assertNotIn("100.64.1.99", raw)
+                self.assertNotIn("drop-me", raw)
+                parsed = json.loads(raw)
+                self.assertEqual(len(parsed["recent_links"]), 4)
+                self.assertEqual(parsed["recent_links"][0]["details"], {"category": "conversation-snapshot", "ms": "210"})
+                self.assertEqual(parsed["recent_links"][1]["details"], {"primary": "wifi", "routeChanged": "1"})
+                self.assertEqual(parsed["recent_links"][2]["details"], {"lane": "interactive"})
+                self.assertEqual(parsed["recent_links"][3]["details"], {"trigger": "networkPath", "candidate": "LAN"})
+                self.assertEqual(parsed["recent_routes"][0]["peers"], [{"route": "derp", "online": "yes", "mapped": "yes"}])
+
     def test_export_prunes_old_archives_and_uses_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data = _seed_fake_data_dir(Path(tmp))
