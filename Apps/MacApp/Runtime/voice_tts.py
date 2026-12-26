@@ -173,7 +173,9 @@ class VoicePack:
             raise ValueError(f"voice pack {self.name!r}: a preset voice needs 'speaker'")
         if self.mode == "clone" and not (self.reference_audio and self.reference_text):
             raise ValueError(f"voice pack {self.name!r}: a cloned voice needs 'reference_audio' and 'reference_text'")
-        if self.mode not in {"preset", "clone"}:
+        if self.mode == "trained" and not self.engine_options.get("model"):
+            raise ValueError(f"voice pack {self.name!r}: a trained voice needs the engine option 'model'")
+        if self.mode not in {"preset", "clone", "trained"}:
             raise ValueError(f"voice pack {self.name!r}: unknown mode {self.mode!r}")
 
     @classmethod

@@ -173,6 +173,14 @@ class VoicePackTests(unittest.TestCase):
         self.assertTrue(command[2].endswith("gpt_sovits_worker.py"))
         self.assertEqual(command[-4:], ["--version", "v2", "--device", "cpu"])
 
+    def test_trained_pack_needs_a_model_and_no_reference(self) -> None:
+        pack = vt.VoicePack(name="v", mode="trained", language="chinese", engine_options={"model": "/m"})
+        command = vt.build_worker_command(Path("python"), pack)
+        self.assertTrue(command[2].endswith("qwen3_tts_worker.py"))
+        self.assertEqual(command[3:], ["--mode", "trained", "--language", "chinese", "--model", "/m"])
+        with self.assertRaises(ValueError):
+            vt.VoicePack(name="v", mode="trained")
+
     def test_incomplete_packs_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
             vt.VoicePack(name="v")

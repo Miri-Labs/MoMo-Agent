@@ -6,6 +6,10 @@ has `requirements.txt` installed; the MoMo runtime itself never imports MLX.
 
   python qwen3_tts_worker.py --mode preset --speaker Vivian --language chinese
   python qwen3_tts_worker.py --mode clone --reference-audio ref.wav --reference-text "..."
+  python qwen3_tts_worker.py --mode trained --model DIR
+
+A trained voice is a fine-tuned Base model in MLX form. `DIR/voice.npy` holds the speaker
+vector it was trained with, so it needs no reference clip.
 """
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ import queue
 import re
 import sys
 import threading
+from pathlib import Path
 
 PRESET_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit"
 CLONE_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit"
@@ -44,16 +49,19 @@ def write_message(stream, header: dict, payload: bytes = b"") -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--mode", choices=("preset", "clone"), default="preset")
+    parser.add_argument("--mode", choices=("preset", "clone", "trained"), default="preset")
     parser.add_argument("--speaker", default="Vivian")
     parser.add_argument("--language", default="chinese")
     parser.add_argument("--reference-audio")
     parser.add_argument("--reference-text")
     parser.add_argument("--model", help="override the model id for the chosen mode")
+    parser.add_argument("--temperature", type=float, default=0.9, help="lower is steadier, higher is livelier")
     parser.add_argument("--interval", type=float, default=0.5, help="seconds of audio per chunk")
     args = parser.parse_args()
     if args.mode == "clone" and not (args.reference_audio and args.reference_text):
         parser.error("--mode clone needs --reference-audio and --reference-text")
+    if args.mode == "trained" and not args.model:
+        parser.error("--mode trained needs --model")
 
     # Libraries print to stdout; keep the protocol on a private copy and send their output to stderr.
     protocol = os.fdopen(os.dup(1), "wb")
@@ -65,14 +73,19 @@ def main() -> int:
         from mlx_audio.tts.utils import load_model
 
         model_id = args.model or (CLONE_MODEL if args.mode == "clone" else PRESET_MODEL)
-        model = load_model(model_id)
+        model = load_model(Path(model_id) if args.mode == "trained" else model_id)
+        if args.mode == "trained":
+            trained_voice = mx.array(np.load(Path(model_id) / "voice.npy"))[None]
+            model.extract_speaker_embedding = lambda *_, **__: trained_voice
     except Exception as exc:  # report through the protocol so the runtime can show a reason
         write_message(protocol, {"type": "error", "message": f"could not load the model: {exc}"})
         return 1
 
-    voice: dict = {"lang_code": args.language}
+    voice: dict = {"lang_code": args.language, "temperature": args.temperature}
     if args.mode == "clone":
         voice.update(ref_audio=args.reference_audio, ref_text=args.reference_text)
+    elif args.mode == "trained":
+        voice["ref_audio"] = mx.zeros(24000)  # only asks for a speaker vector, which is the trained one
     else:
         voice["voice"] = args.speaker
 
@@ -126,7 +139,7 @@ def main() -> int:
         write_message(protocol, {"type": "error", "message": f"warm-up failed: {exc}"})
         return 1
     write_message(protocol, {"type": "ready", "sample_rate": sample_rate, "engine": "qwen3-tts", "model": model_id,
-                             "voice": args.speaker if args.mode == "preset" else "clone"})
+                             "voice": args.speaker if args.mode == "preset" else args.mode})
     threading.Thread(target=read_commands, daemon=True).start()
 
     while (command := commands.get()) is not None:

@@ -8,7 +8,7 @@ top of `voice_tts.py`.
 
 | File | What it is |
 |---|---|
-| `qwen3_tts_worker.py` | Qwen3-TTS 0.6B on Apple Silicon (MLX): built-in speakers and cloned voices |
+| `qwen3_tts_worker.py` | Qwen3-TTS 0.6B on Apple Silicon (MLX): built-in speakers, cloned voices and your own fine-tuned voice |
 | `gpt_sovits_worker.py` | GPT-SoVITS (PyTorch, runs on the Mac's GPU): zero-shot voices from a reference clip, or your own fine-tuned weights |
 | `play_pcm.py` | Plays the audio on this Mac, for listening tests |
 | `voices/` | Voice packs: one JSON file per voice |
@@ -43,6 +43,19 @@ The worker therefore caps each clause at a length no normal reading reaches (`lo
 clause of up to six words is finished before it is sent and read again, up to three times, when
 it hits the cap. That delays its first sound by a few tenths of a second.
 
+## A fine-tuned Qwen3-TTS voice
+
+A Base model fine-tuned on one person speaks in that person's voice without a reference clip:
+
+```json
+{
+  "engine": "qwen3-tts", "mode": "trained", "language": "chinese",
+  "engine_options": {"model": "/path/to/model", "temperature": "0.9"}
+}
+```
+
+The folder holds the model converted for MLX plus `voice.npy`, the speaker vector used in training.
+
 ## GPT-SoVITS
 
 The worker runs with the Python of a separate GPT-SoVITS installation and needs `v2` or
@@ -71,8 +84,8 @@ word firmly. `speed` below 1 slows the voice down.
 
 ## Voice packs
 
-A pack names the engine and either a built-in speaker (`"mode": "preset"`) or a reference
-clip with its exact transcript (`"mode": "clone"`). `source` and `license` say where the
+A pack names the engine and either a built-in speaker (`"mode": "preset"`), a reference
+clip with its exact transcript (`"mode": "clone"`) or a fine-tuned model (`"mode": "trained"`). `source` and `license` say where the
 voice came from and what you may do with it.
 
 Only voices that may be redistributed belong in this folder. Keep any other pack, and its
