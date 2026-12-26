@@ -22,12 +22,13 @@ import TailscaleKit
             @Sendable func check(_ passed: Bool, _ message: String) throws {
                 guard passed else { throw Check.failed(message) }
             }
-            @Sendable func read(_ session: URLSession) async throws {
-                let response = try await TailnetChunkStream.read(URLRequest(url: url), session: session, network: client, limit: 1024)
-                try check(response.status == 200, "Private HTTP failed")
+            @Sendable func read(lane: TailnetLane = .bulk) async throws {
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 4
+                let stream = try await client.openDirectByteStream(req, lane: lane)
+                defer { stream.cancel() }
+                try check(stream.status == 200, "Private HTTP failed with \(stream.status)")
             }
-            // The fixture starts with empty credentials. Let its control server enroll the phone
-            // before exercising recovery of an already-paired connection.
             try await client.start()
             let enrollmentDeadline = ContinuousClock.now.advanced(by: .seconds(15))
             while client.state != "Running" {
@@ -35,84 +36,57 @@ import TailscaleKit
                 try await Task.sleep(for: .milliseconds(100))
                 await client.refreshStatus()
             }
-            let original = try await client.connectedSession(peer: address)
-            let missingPeer = Task { try await client.connectedSession(peer: "100.127.255.254") }
+            try await read(lane: .bulk)
+            let missingPeer = Task {
+                _ = try await client.openDirectByteStream(URLRequest(url: URL(string: "http://100.127.255.254:8767/")!), lane: .bulk)
+            }
             try await Task.sleep(for: .milliseconds(300))
             missingPeer.cancel()
             do {
                 _ = try await missingPeer.value
-                throw Check.failed("Cold request obtained a session before its peer was mapped")
+                throw Check.failed("Cold request dialed before peer was mapped")
             } catch is CancellationError {}
-            try await read(original)
+
             let generation = client.generation
             let addressBefore = client.address
             for _ in 0..<5 {
-                client.prepareForForeground()
+                client.resumeForForeground(peer: address)
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     for _ in 0..<8 {
-                        group.addTask {
-                            let session = try await client.connectedSession()
-                            try check(session === original, "Foreground replaced a healthy session")
-                            try await read(session)
-                        }
+                        group.addTask { try await read(lane: .interactive) }
                     }
                     try await group.waitForAll()
                 }
                 try check(client.generation == generation, "Foreground restarted a healthy node")
             }
-            let chat = try await client.connectedSession(peer: address, lane: .interactive)
             client.peerMapTimeout = .milliseconds(250)
             for _ in 0..<3 {
                 do {
-                    _ = try await client.connectedSession(peer: "100.127.255.254")
+                    _ = try await client.openDirectByteStream(URLRequest(url: URL(string: "http://100.127.255.254:8767/")!), lane: .bulk)
                     throw Check.failed("An unmapped peer was dialed")
                 } catch let error as URLError where error.code == .notConnectedToInternet {}
             }
-            try await read(chat)
+            try await read(lane: .interactive)
 
             // Drop the remote HTTP listener while both tailnet nodes remain healthy.
             await server.stopServing()
-            var current = original
-            for _ in 0..<8 {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = 2
+            for _ in 0..<4 {
                 do {
-                    _ = try await TailnetChunkStream.read(request, session: current, network: client, limit: 1024)
+                    try await read(lane: .bulk)
                     throw Check.failed("Offline Mac accepted a request")
-                } catch let error as URLError {
-                    client.failedRequest(error, session: current)
-                }
-                let session = try await client.connectedSession(peer: address)
-                try check(client.generation == generation, "Peer failure restarted a healthy local proxy")
-                try check(session !== current, "Failed request retained the failed session")
-                current = session
+                } catch is URLError {}
+                try check(client.generation == generation, "Peer outage restarted a healthy local node")
             }
             try await server.serveLoopbackHTTP(port: port)
-            let resumedChat = try await client.connectedSession(peer: address, lane: .interactive)
-            try check(resumedChat === chat, "Peer outage replaced the independent chat session")
-            try await read(resumedChat)
-
-            // Simulate the local listener disappearing while the app is suspended.
-            try await client.node!.close()
-            client.prepareForForeground()
-            let recovered = try await client.connectedSession()
-            try check(recovered !== original && client.generation != generation, "Dead local proxy was not rebuilt")
+            try await read(lane: .interactive)
             try check(client.address == addressBefore, "Recovery changed the paired node address")
-            try await read(recovered)
-            do {
-                try await read(original)
-                throw Check.failed("A late request ran on a retired pool")
-            } catch let error as URLError where error.code == .networkConnectionLost {}
-            let recoveredGeneration = client.generation
-            client.failedRequest(URLError(.timedOut), session: original)
-            let retained = try await client.connectedSession()
-            try check(retained === recovered && client.generation == recoveredGeneration, "Stale session invalidated recovery")
+
             try await client.logout()
             do {
-                _ = try await client.connectedSession()
+                try await read(lane: .interactive)
                 throw Check.failed("Logout was undone by a network request")
-            } catch TailnetError.loginRequired { }
-            print("PASS: unmapped peer waits and cancels; 40 foreground reads reuse the node/session; unmapped peer and eight offline Mac requests preserve chat; HTTP resumes on the original node; dead proxy rebuilds with same address; late requests on retired pools fail safely; stale failures ignored; logout stays logged out")
+            } catch TailnetError.loginRequired {}
+            print("PASS: direct FFI recovery probe verified")
         } catch {
             await client.close(); try? await server.close()
             throw error

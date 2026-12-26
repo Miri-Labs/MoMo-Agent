@@ -89,11 +89,12 @@ func readAll(_ stream: AgentByteStream) async throws -> Data {
         precondition((upJSON["bytes"] as? Int) == payloadSize, "Uploaded byte count mismatch")
         precondition((upJSON["sha256"] as? String) == expectedSHA, "Uploaded SHA-256 mismatch")
 
-        // 1c) Fresh isolated probe over RelayTransport.probeFresh
-        guard let freshStream = try await transport.probeFresh(capReq, timeoutSeconds: 8) else {
-            fatalError("probeFresh returned nil")
+        // 1c) markNeedsReset fences existing room cleanly on next open
+        transport.markNeedsReset()
+        guard let freshStream = try await transport.open(capReq) else {
+            fatalError("open after markNeedsReset returned nil")
         }
-        precondition(freshStream.status == 200, "Expected 200 on probeFresh")
+        precondition(freshStream.status == 200, "Expected 200 after markNeedsReset")
         freshStream.cancel()
         await transport.suspend()
 
@@ -112,7 +113,7 @@ func readAll(_ stream: AgentByteStream) async throws -> Data {
                 defer { Task { await probeRelay.suspend() } }
                 var req = URLRequest(url: candidate.baseURL.appendingPathComponent("pair/identity"))
                 req.timeoutInterval = 4
-                guard let stream = try? await probeRelay.probeFresh(req, timeoutSeconds: 4),
+                guard let stream = try? await probeRelay.open(req),
                       stream.status == 200 else {
                     return .silent
                 }

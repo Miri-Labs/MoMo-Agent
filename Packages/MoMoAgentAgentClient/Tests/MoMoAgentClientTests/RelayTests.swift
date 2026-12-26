@@ -44,15 +44,6 @@ final class RelayTests: XCTestCase {
         do { _ = try await route.open(request); XCTFail() }
         catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
 
-        // probeFresh must enforce the same origin and body size boundaries before opening any socket.
-        var badOriginProbe = URLRequest(url: URL(string: "https://other.invalid/v1/capabilities")!)
-        do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
-        catch { XCTAssertEqual(error as? RelayError, .invalidConfiguration) }
-        badOriginProbe.url = URL(string: "https://relay.invalid/v1/capabilities")!
-        badOriginProbe.httpBody = Data(repeating: 0, count: RelayTransport.maxRequestBodyBytes + 1)
-        do { _ = try await route.probeFresh(badOriginProbe, timeoutSeconds: 1); XCTFail() }
-        catch { XCTAssertEqual(error as? RelayError, .requestTooLarge) }
-
         // Chunked request framing: small bodies stay single-frame `hreq`, large bodies (>256 KiB) stream as hreq_start/hreq_chunk/hreq_end.
         var smallReq = URLRequest(url: URL(string: "https://relay.invalid/context/v1/audio/chunks")!)
         smallReq.httpMethod = "POST"
@@ -418,19 +409,9 @@ final class RelayTests: XCTestCase {
             return try XCTUnwrap(opened)
         }
 
-        // 0. Proactive prewarm establishes the persistent E2EE WebSocket session ahead of the first request.
+        // A. Simple GET through NativeRelayHost -> backend establishes the persistent E2EE session.
         let warmBefore = await client.hasWarmSession
         XCTAssertFalse(warmBefore)
-        client.prewarm()
-        let prewarmDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while !(await client.hasWarmSession) {
-            XCTAssertLessThan(ContinuousClock.now, prewarmDeadline, "RelayTransport.prewarm() must establish a warm E2EE session")
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        let warmAfterPrewarm = await client.hasWarmSession
-        XCTAssertTrue(warmAfterPrewarm)
-
-        // A. Simple GET through NativeRelayHost -> backend reuses the prewarmed E2EE session.
         let capReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
         let capStream = try await openStream(capReq)
         XCTAssertEqual(capStream.status, 200)
@@ -438,6 +419,14 @@ final class RelayTests: XCTestCase {
         for try await chunk in capStream.chunks { capData.append(chunk) }
         let capJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: capData) as? [String: Any])
         XCTAssertEqual(capJSON["host"] as? String, "native-swift")
+        let warmAfterOpen = await client.hasWarmSession
+        XCTAssertTrue(warmAfterOpen)
+
+        // A2. Synchronous markNeedsReset() fences the stale room immediately on the very next open() (no sleep needed).
+        client.markNeedsReset()
+        let afterResetStream = try await openStream(capReq)
+        XCTAssertEqual(afterResetStream.status, 200)
+        afterResetStream.cancel()
 
         // B. 700 KiB chunked E2EE POST upload through NativeRelayHost -> backend.
         let payload = Data((0..<(700 * 1024 + 13)).map { UInt8($0 & 0xFF) })

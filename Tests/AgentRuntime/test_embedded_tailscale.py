@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,10 @@ from tunnel import TunnelLifecycle, EmbeddedTailscale
 from access_server import AccessService, errors, public_application
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+
+
+def _strip_timing_suffix(entry: str) -> str:
+    return re.sub(r' ms=\d+(?: bytes=\d+)?$', '', entry)
 
 
 class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
@@ -29,9 +34,12 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                 await client.get('/private-path', headers=headers)
                 await client.get('/v1/capabilities', headers={'X-MoMo-Connection-Attempt': 'private-id'})
             lines = (root / 'access/phone-link.log').read_text().splitlines()
-            self.assertEqual([line.split(' ', 1)[1] for line in lines],
+            entries = [line.split(' ', 1)[1] for line in lines]
+            self.assertEqual([_strip_timing_suffix(e) for e in entries],
                              [f'{trace} received /v1/capabilities', f'{trace} response 401',
                               f'{trace} received /momo/v1/conversation/works', f'{trace} response 401'])
+            for resp_line in (entries[1], entries[3]):
+                self.assertRegex(resp_line, r'response 401 ms=\d+ bytes=\d+$')
 
     async def test_audio_failure_log_identifies_the_stage_without_request_data(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -62,7 +70,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                     response = await client.post(path, data=b'private audio', headers=headers)
                     self.assertEqual(503, response.status)
             lines = (root / 'access/phone-link.log').read_text().splitlines()
-            self.assertEqual([line.split(' ', 2)[2] for line in lines], [
+            self.assertEqual([_strip_timing_suffix(line.split(' ', 2)[2]) for line in lines], [
                 'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
                 'received ' + path, 'upload-failure await-mac-headers TimeoutError', 'response 503',
                 'received ' + path, 'upload-failure read-mac-response ConnectionResetError', 'response 503',
@@ -94,7 +102,7 @@ class EmbeddedTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(408, r_sse.status)
             lines = (root / 'access/phone-link.log').read_text().splitlines()
-            self.assertEqual([line.split(' ', 2)[2] for line in lines], [
+            self.assertEqual([_strip_timing_suffix(line.split(' ', 2)[2]) for line in lines], [
                 'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
                 'received ' + path, 'upload-failure receive-body ConnectionResetError', 'response 408',
             ])
