@@ -418,8 +418,8 @@ final class WatchCaptureJourneyTests: XCTestCase {
     private func waitListeningStatus(in app: XCUIApplication, timeout: TimeInterval = 20,
                                      file: StaticString = #filePath, line: UInt = #line) {
         let status = app.staticTexts["capture.status"]
-        let predicate = NSPredicate(format: "exists == true AND (label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS %@)",
-                                    "一直在听", "听见你在说", "↑ 同步")
+        let predicate = NSPredicate(format: "exists == true AND (label CONTAINS %@ OR label CONTAINS %@)",
+                                    "一直在听", "听见你在说")
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: status)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
                        "Watch UI did not reach active listening state (got: \(status.exists ? status.label : "<missing>"))",
