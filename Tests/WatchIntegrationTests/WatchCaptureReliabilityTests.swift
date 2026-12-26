@@ -433,11 +433,38 @@ final class WatchCaptureReliabilityTests: XCTestCase {
             interactive: false, pendingChunkCount: 1, phonePendingReceiptCount: 40, hasLocalPendingReceipts: false
         ))
 
-        // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn).
+        // Unattended reconciliation stays on 300s cadence and background transferUserInfo (no interactive 7007 churn),
+        // switching to interactive only when iPhone pending receipts exceed normal <5 deferred batching.
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: false), .init(roundInterval: 300, graceInterval: 300))
         XCTAssertEqual(WatchTransportPolicy.reconciliationTiming(interactive: true), .init(roundInterval: 90, graceInterval: 90))
         XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false))
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 4, isReachable: true))
+        XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 6, isReachable: true))
+        XCTAssertFalse(WatchTransportPolicy.shouldAllowInteractiveControl(interactive: false, phonePendingReceiptCount: 12, isReachable: false))
+
+        // Backlog with stale/missing phone status refreshes status passively to discover fresh LocalSync URLs & receipt counts.
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 1, phoneStatusAge: nil, hasLocalSync: false, isReachable: false
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 5, phoneStatusAge: 600, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 60, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 120, hasLocalSync: false, isReachable: true
+        ))
+        XCTAssertFalse(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 150, hasLocalSync: true, isReachable: true
+        ))
+        XCTAssertTrue(WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: 10, phoneStatusAge: 180, hasLocalSync: true, isReachable: true
+        ))
 
         // Matured receipt batches confirm interactively when reachable (outside connectivity grants) so delivered=1 closes ledger pruning.
         XCTAssertTrue(WatchTransportPolicy.shouldAllowInteractiveReceiptBatch(interactive: false, connectivityGrant: false, isReachable: true))
@@ -1198,6 +1225,101 @@ final class WatchCaptureReliabilityTests: XCTestCase {
         sqlite3_busy_timeout(connection, 5_000)
         let result = sqlite3_exec(connection, sql, nil, nil, nil)
         guard result == SQLITE_OK else { throw ReliabilityTestError.sqlite(result) }
+    }
+
+    func testUserPauseSealsEpochBlocksAutoResumeAndResumesSameSession() async throws {
+        continueAfterFailure = false
+        let fixture = try await makeFixture()
+        let runtime = fixture.runtime
+        try await runtime.start()
+        try await waitForSamples(runtime, store: fixture.store)
+        let sessionID = try XCTUnwrap(runtime.sessionID)
+        let firstEpoch = try XCTUnwrap(runtime.epochID)
+
+        try await runtime.pause()
+        XCTAssertEqual(runtime.sessionID, sessionID)
+        XCTAssertEqual(runtime.captureState.intent, .paused)
+        XCTAssertEqual(runtime.captureState.activity, .stopped)
+        XCTAssertNil(runtime.epochID)
+        XCTAssertEqual(runtime.inputLevel, 0)
+        XCTAssertFalse(runtime.captureMeter.hasSignal)
+        XCTAssertFalse(runtime.captureMeter.isVoiceActive)
+        let persistedIntent = try await fixture.store.intent(sessionID: sessionID)
+        XCTAssertEqual(persistedIntent, .paused)
+
+        // Late system interruption/reset events and foregrounding must never undo an explicit user pause.
+        let pausedState = runtime.captureState
+        await runtime.handleAudioEvent(.interruptionEnded(shouldResume: true))
+        await runtime.handleAudioEvent(.mediaServicesReset)
+        await runtime.foreground()
+        XCTAssertEqual(runtime.captureState, pausedState)
+        XCTAssertNil(runtime.epochID)
+
+        // Pausing an already-paused session must be rejected without mutating state.
+        do {
+            try await runtime.pause()
+            XCTFail("Expected pause() while already paused to throw noActiveSession.")
+        } catch WatchRuntimeError.noActiveSession {}
+
+        // Resuming starts a new epoch in the same session and preserves all audio.
+        try await runtime.resume()
+        try await waitForSamples(runtime, store: fixture.store)
+        XCTAssertEqual(runtime.sessionID, sessionID)
+        let secondEpoch = try XCTUnwrap(runtime.epochID)
+        XCTAssertNotEqual(secondEpoch, firstEpoch)
+        XCTAssertEqual(runtime.captureState.intent, .recording)
+        XCTAssertEqual(runtime.captureState.activity, .recording)
+
+        try await runtime.stop()
+        // Pausing after stop() must fail and must never resurrect a stopped session.
+        do {
+            try await runtime.pause()
+            XCTFail("Expected pause() after stop() to throw noActiveSession.")
+        } catch WatchRuntimeError.noActiveSession {}
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
+        let stoppedIntent = try await fixture.store.intent(sessionID: sessionID)
+        XCTAssertEqual(stoppedIntent, .stopped)
+
+        let chunks = try await fixture.store.pendingChunks()
+        XCTAssertTrue(chunks.contains { $0.envelope.manifest.epochID == firstEpoch })
+        XCTAssertTrue(chunks.contains { $0.envelope.manifest.epochID == secondEpoch })
+        let endings = epochEndings(try await fixture.store.pendingCaptureEvents())
+        XCTAssertTrue(endings.contains { $0.epochID == firstEpoch && $0.reason == .paused })
+        XCTAssertTrue(endings.contains { $0.epochID == secondEpoch && $0.reason == .stopped })
+    }
+
+    func testStopPreemptingPausePreservesStoppedIntentAndSealsEpoch() async throws {
+        continueAfterFailure = false
+        let fixture = try await makeFixture()
+        let runtime = fixture.runtime
+        try await runtime.start()
+        try await waitForSamples(runtime, store: fixture.store)
+        let sessionID = try XCTUnwrap(runtime.sessionID)
+        let activeEpoch = try XCTUnwrap(runtime.epochID)
+
+        // Start pause() and yield so it enters finalization and suspends before completing.
+        let pauseTask = Task { @MainActor in
+            try await runtime.pause()
+        }
+        await Task.yield()
+        XCTAssertTrue(runtime.isFinalizingCapture, "pause() must hold finalizing across awaits before stop() preempts it.")
+
+        // Preempt pause() with stop() while finalizing is still true; stop() must wait for finalization
+        // to complete and seal the epoch as .stopped before returning (not return early).
+        try await runtime.stop()
+        XCTAssertEqual(runtime.captureState.intent, .stopped)
+        XCTAssertEqual(runtime.captureState.activity, .stopped)
+        XCTAssertNil(runtime.epochID, "stop() must wait for in-flight pause finalization to seal epochID before returning.")
+        XCTAssertFalse(runtime.isFinalizingCapture, "stop() must not return while finalization is still running.")
+        let persistedIntent = try await fixture.store.intent(sessionID: sessionID)
+        XCTAssertEqual(persistedIntent, .stopped, "Preempted pause() must never overwrite .stopped back to .paused.")
+        let endings = epochEndings(try await fixture.store.pendingCaptureEvents())
+        XCTAssertTrue(endings.contains { $0.epochID == activeEpoch && $0.reason == .stopped },
+                      "Preempted pause() must seal the active epoch as .stopped.")
+
+        try await pauseTask.value
+        let intentAfterPauseReturns = try await fixture.store.intent(sessionID: sessionID)
+        XCTAssertEqual(intentAfterPauseReturns, .stopped)
     }
 
     private func attach(_ name: String, fields: [String: Any]) {

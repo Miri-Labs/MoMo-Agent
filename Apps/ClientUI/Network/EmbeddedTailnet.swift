@@ -125,6 +125,7 @@ final class EmbeddedTailnet {
     @ObservationIgnored private var proxyCheckID: UUID?
     @ObservationIgnored private var activeProxyCheckWakeLevel: RecoveryState.WakeLevel = .none
     @ObservationIgnored private var lastBreakDERPCompletedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var lastSuspendedAt: ContinuousClock.Instant?
     @ObservationIgnored private var lastProxyCheckRefreshedStatus = false
     @ObservationIgnored private var pathSnapshotStaleFromSuspension = false
     @ObservationIgnored private var proxyCheckWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
@@ -1334,6 +1335,7 @@ final class EmbeddedTailnet {
 
     func suspendSessions() {
         isSuspended = true
+        lastSuspendedAt = .now
         lastBreakDERPCompletedAt = nil
         pathSnapshotStaleFromSuspension = true
         diagnostics.recordLink("activity", "suspended")
@@ -1379,6 +1381,17 @@ final class EmbeddedTailnet {
                 _ = try? await self.connectedSession(peer: peer, lane: .interactive)
             }
         }
+    }
+
+    /// Returns `true` only when waking from a genuinely long suspension (`>= minimumSuspension`)
+    /// where NAT/DERP sockets may be silently half-open; short back-to-back background wakes and
+    /// already-awake passes keep healthy DERP sockets warm instead of thrashing `break-derp-conns`.
+    func shouldBreakDERPForBackgroundWake(
+        minimumSuspension: Duration = .seconds(60),
+        now: ContinuousClock.Instant = .now
+    ) -> Bool {
+        guard node != nil, isSuspended, let lastSuspendedAt else { return false }
+        return lastSuspendedAt.duration(to: now) >= minimumSuspension
     }
 
     /// Arms a fresh DERP + Go h2c lane reset before a notification-tap snapshot opens so the
@@ -2003,6 +2016,7 @@ final class EmbeddedTailnet {
         proxyCheck?.cancel(); proxyCheck = nil; proxyCheckID = nil
         activeProxyCheckWakeLevel = .none
         lastBreakDERPCompletedAt = nil
+        lastSuspendedAt = nil
         lastProxyCheckRefreshedStatus = false
         pathSnapshotStaleFromSuspension = false
         resumeAllProxyCheckWaiters()

@@ -27,6 +27,18 @@ node Tests/Support/brand-motion.test.cjs
 
 - Runs in `<0.3s` with no build step or package install, and executes in `.github/workflows/ci.yml` alongside `Vendor/SuperAgent`.
 
+## Localization Catalogs (`*.xcstrings` & `chat-localization.js`)
+
+Run the zero-dependency catalog and WebKit dictionary parity gates (also run by `.githooks/pre-push` and `.github/workflows/ci.yml`):
+
+```sh
+python3 -B Tests/Support/check-localization.py --catalog-only
+python3 -B Tests/Support/sync-chat-localization.py
+```
+
+- Modes for `check-localization.py`: `--catalog-only` validates all four languages and placeholder parity cross-platform; omitting it on macOS also extracts keys via `xcrun xcstringstool extract`; `--compiled-directory <DerivedData>` verifies exact compiler-emitted `.stringsdata` keys across architectures (including watchOS `arm64_32`).
+- Pass `--write` to `sync-chat-localization.py` after editing `Chat renderer UI` keys in `Localizable.xcstrings`.
+
 ## `Vendor/SuperAgent` in a Fresh Worktree
 
 1. **Install dependencies offline** (avoids network fetches and finishes in ~1s from the local pnpm store):
@@ -49,7 +61,7 @@ node Tests/Support/brand-motion.test.cjs
   ```sh
   swift test --package-path Packages/MoMoAgentAgentClient --cache-path ~/Library/Caches/org.swift.swiftpm
   ```
-- **`Packages/MoMoAgentKit`** (`MoMoRecordingTests`, `MoMoLinkTests`, `MoMoArchiveTests`, `MoMoContractsTests`) depends on local gitignored XCFrameworks in `Vendor/SherpaOnnx/Binaries` (`ios.xcframework`, `macos.xcframework`). Symlink them from the primary checkout before running `swift test`:
+- **`Packages/MoMoAgentKit`** (`MoMoRecordingTests`, `MoMoLinkTests`, `MoMoArchiveTests`, `MoMoContractsTests`) and **`MoMoAgentWatch`** Xcode builds depend on local gitignored XCFrameworks in `Vendor/SherpaOnnx/Binaries` (`ios.xcframework`, `macos.xcframework`) because `MoMoAgentKit/Package.swift` declares `SherpaOnnx` at package scope. Symlink them from the primary checkout before running `swift test` or watchOS `xcodebuild`:
   ```sh
   ln -s <primary-checkout>/Vendor/SherpaOnnx/Binaries Vendor/SherpaOnnx/Binaries
   swift test --package-path Packages/MoMoAgentKit --filter MoMoRecordingTests

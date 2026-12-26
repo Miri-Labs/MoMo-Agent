@@ -1431,7 +1431,9 @@ class AgyIllustrationGenerator:
         stop: threading.Event | None = None,
     ) -> bytes:
         from life_illustration_generator import ART_POLICY
+        from content_safety import enforce_content_safety
 
+        enforce_content_safety(brief, has_image_attachments=False, data_dir=self.data)
         _ = request_id  # Preserved for IllustrationGenerator protocol parity.
         ref_bytes = _character_reference_path().read_bytes()
         ref_b64 = base64.b64encode(ref_bytes).decode("ascii")
@@ -1497,6 +1499,8 @@ class AgyIllustrationGenerator:
             lines.append(f"Publication context: {str(source).strip()[:80]}")
         lines.append("Compose one quiet, text-free conceptual magazine cover plate capturing this theme.")
         brief = "\n".join(lines)
+        from content_safety import enforce_content_safety
+        enforce_content_safety(brief, has_image_attachments=False, data_dir=self.data)
         slug = f"momo_cover_{secrets.token_hex(6)}"
 
         system_append = (

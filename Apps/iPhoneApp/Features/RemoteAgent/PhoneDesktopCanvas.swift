@@ -36,7 +36,7 @@ struct PhoneDesktopCanvas: UIViewRepresentable {
         picture.contentMode = .scaleAspectFit
         picture.isUserInteractionEnabled = true
         picture.accessibilityIdentifier = "desktop.preview"
-        picture.accessibilityLabel = "电脑桌面，轻点点击，长按右键，放大后单指拖动画布，双指滚动，捏合缩放"
+        picture.accessibilityLabel = String(localized: "电脑桌面，轻点点击，长按右键，放大后单指拖动画布，双指滚动，捏合缩放")
         picture.isAccessibilityElement = true
         picture.accessibilityTraits = .image
         picture.onTap = { [weak coordinator = context.coordinator] point, count in

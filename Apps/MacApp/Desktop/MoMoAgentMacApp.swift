@@ -57,6 +57,30 @@ struct MoMoAgentMacApp: App {
                 Button("检查更新…") { model.updater.checkForUpdates(userInitiated: true) }
                     .disabled(model.isLivePreviewClient)
             }
+            CommandGroup(replacing: .pasteboard) {
+                Button("剪切") {
+                    NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("x", modifiers: .command)
+                Button("拷贝") {
+                    NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("c", modifiers: .command)
+                Button("粘贴") {
+                    if !MacComposerPasteRegistry.performPasteInKeyWindow() {
+                        NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+                    }
+                }
+                .keyboardShortcut("v", modifiers: .command)
+                Button("删除") {
+                    NSApp.sendAction(#selector(NSText.delete(_:)), to: nil, from: nil)
+                }
+                Divider()
+                Button("全选") {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("a", modifiers: .command)
+            }
             CommandGroup(after: .sidebar) {
                 Button("聊天") { model.selection = "chat" }
                     .keyboardShortcut("1", modifiers: .command)
@@ -86,7 +110,15 @@ struct MoMoAgentMacApp: App {
         try? await Task.sleep(for: .seconds(5))
         guard let window = NSApp.windows.first(where: { $0.frame.width > 400 }),
               let content = window.contentView else { return }
-        let targetSize = NSSize(width: 1060, height: 752)
+        var targetSize = NSSize(width: 1060, height: 752)
+        if let raw = ProcessInfo.processInfo.environment["MOMO_PREVIEW_SIZE"] {
+            let parts = raw.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "x" || $0 == "X" })
+            if parts.count == 2,
+               let w = Double(parts[0]), let h = Double(parts[1]),
+               w.isFinite, h.isFinite, (400...8192).contains(w), (400...8192).contains(h) {
+                targetSize = NSSize(width: w, height: h)
+            }
+        }
         window.setContentSize(targetSize)
         window.appearance = NSAppearance(named: .aqua)
         NSApp.activate(ignoringOtherApps: true)

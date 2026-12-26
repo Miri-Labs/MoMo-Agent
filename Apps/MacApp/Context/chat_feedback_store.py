@@ -1002,6 +1002,7 @@ def mark_feedback_distilled(
     status: str = "done",
     summary: dict[str, Any] | None = None,
     now_ts: float | None = None,
+    allow_zero_seq: bool = False,
 ) -> int:
     """Advance chat_feedback_events.distilled_at up to through_seq and record a distill run."""
     base = Path(data_dir)
@@ -1019,20 +1020,22 @@ def mark_feedback_distilled(
             target_seq = int(row[0] or 0) if row else 0
         else:
             target_seq = int(through_seq)
-        if target_seq <= 0:
+        if target_seq <= 0 and not allow_zero_seq:
             return 0
         with conn:
-            updated = conn.execute(
-                "UPDATE chat_feedback_events SET distilled_at=? WHERE distilled_at IS NULL AND seq <= ?",
-                (ts, target_seq),
-            ).rowcount
+            updated = 0
+            if target_seq > 0:
+                updated = conn.execute(
+                    "UPDATE chat_feedback_events SET distilled_at=? WHERE distilled_at IS NULL AND seq <= ?",
+                    (ts, target_seq),
+                ).rowcount
             rid = str(run_id or f"distill-{uuid.uuid4().hex[:12]}")
             conn.execute(
                 """INSERT OR REPLACE INTO feedback_distill_runs(id, through_seq, event_count, status, summary_json, created_at)
                    VALUES(?,?,?,?,?,?)""",
                 (
                     rid,
-                    target_seq,
+                    max(0, target_seq),
                     int(updated),
                     str(status or "done"),
                     json.dumps(summary or {}, ensure_ascii=False, separators=(",", ":")),

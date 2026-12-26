@@ -442,7 +442,6 @@ class AgyOneshotRunner:
         pool = self._pool or shared_oneshot_pool(self.data_dir)
         policy = DenyAllPolicy()
         total_timeout = float(request.timeout_seconds or 90.0)
-        deadline = time.monotonic() + total_timeout
 
         sys_parts = [
             "You are running in non-interactive oneshot completion mode. Do NOT call any tools.",
@@ -466,12 +465,14 @@ class AgyOneshotRunner:
         )
 
         def _exec(client: AgyAcpClient, sid: str) -> OneshotResponse:
-            rem_timeout = max(1.0, deadline - time.monotonic())
+            # Start the execution deadline after acquiring the pool slot so queue wait
+            # on a max_clients=1 pool never starves `session/prompt` into premature timeouts.
+            exec_deadline = time.monotonic() + total_timeout
             turn = client.prompt(
                 sid,
                 request.prompt,
                 policy=policy,
-                timeout=rem_timeout,
+                timeout=total_timeout,
                 stop=request.stop,
             )
             if request.json_schema is None:
@@ -495,7 +496,7 @@ class AgyOneshotRunner:
                 except ValueError as exc:
                     last_err = str(exc)
                 if attempt == 0 and (request.stop is None or not request.stop.is_set()):
-                    repair_rem = deadline - time.monotonic()
+                    repair_rem = exec_deadline - time.monotonic()
                     if repair_rem <= 0.0:
                         raise AcpTimeoutError(f"AGY oneshot deadline exhausted before JSON repair ({total_timeout:.1f}s)")
                     repair = client.prompt(

@@ -716,17 +716,20 @@ DREAM_INSTRUCTION = f"""
 - **人物盘点必做项**：结合 `people` 上下文中的 `direct_dms`（真 1v1 私聊）、`recent_speakers`、`focused_group_collaborators`、`co_occurring_peers` 与 `alias_clues`，完成三件事：① 为新晋高频核心人物补建 `people/<姓名>.md`；② 用 `mode='replace'` 瘦身重写近期活跃但臃肿或停滞的人物页，补齐 `[[people/...]]` 与 `[[projects/...]]` 双链；③ 对有独立硬证据的跨模态重复档案执行合并清理。
 - **生活与主线维护**：同步更新 `USER.md`（家庭与同住成员、宠物与节律）、`MEMORY.md`、`MIND.md`（增量维护第一人称未闭环等待、待决假设、迟滞意图与隐性张力：新增带起始日期与 `[[...]]` 双链指针，已确认闭环的立即删除，不被同联系人的新无关话题静默覆盖）、`journal/YYYY-MM/YYYY-MM-DD.md`、`projects/`（已完结、取消或暂停的项目及时把首行状态更新为 `状态：已完成` / `状态：暂停`，离职或已结束合作的人物改标历史状态）、`LEARNINGS.md`（显式纠偏与高频流程，命中 ≥2 次自动晋升）与 `PROACTIVE_PREFERENCES.md`（结合 `proactive_feedback` 与 `chat_feedback`）。
 - **对话反馈只读语境与托管区块保护（`chat_feedback`）**：`final_synthesis_context.chat_feedback` 仅供只读语境参考（反馈游标、提案审批、规则侧表与托管区块由独立反馈整理器统一维护）。使用 `write_memory_notebook(mode='replace')` 整理 `LEARNINGS.md` / `PROACTIVE_PREFERENCES.md` 时，**必须完整保留既有 `<!-- momo-fb:start -->` 至 `<!-- momo-fb:end -->`（以及 `<!-- momo-fb-archive:start -->` 至 `<!-- momo-fb-archive:end -->` 和 `<!-- momo-fb:... -->` 标记行）托管区块，严禁删除、改写或移除其中的规则与标记**；同时绝不复活 `revoked_rules` 中已被用户删除/忽略的规则，`LEARNINGS.md` 活跃段控在 {LEARNINGS_HOT_MAX_CHARS} 字内、`PROACTIVE_PREFERENCES.md` 控在 {PROACTIVE_PREFERENCES_HOT_MAX_CHARS} 字内。
-- **晨报昼夜分工**：`00:00–07:59` 睡前整理不提前写死次日 `BRIEFING.md`；白天（`08:00` 及之后）结合健康节律、近期原音、日志、日程与待回应外部实质来信等全源动态更新当日 `BRIEFING.md`，仅写 `## 状态与节律` 与 `## 昨日原音与推进脉络`（2–5 条，不再重复生成 `## 今日焦点与必办` 或 `## 卡片：`）。若全部内容已最新整洁且无需修改，返回 `no_change`。"""
+- **晨报职责分离**：`BRIEFING.md` 由独立的强思考晨报管线统一生成与更新，Dream 专注沉淀 `MIND.md`、`journal/`、`projects/`、`people/`、`MEMORY.md` 与 `USER.md`，**不要改写 `BRIEFING.md`**，也严禁输出旧版 `## 状态与节律`、`## 今日焦点与必办` 或 `## 卡片：`。若全部记忆已最新整洁且无需修改，返回 `no_change`。"""
 
 
-def prompt(job, dream_instruction=DREAM_INSTRUCTION):
+def prompt(job, dream_instruction=DREAM_INSTRUCTION, *, language: str | None = None):
+    from app_language import prompt_language_directive
+
     kind = job["kind"]
     instruction = (
         "整理这批真实聊天。用户本人明确表达可作为个人偏好、事实订正或说话人纠偏的最高优依据（例如用户指出某场会议/某段内容实际是某人说的，应回查 `search_recordings`/`read_recording`，订正理解，并通过 `relabel_speakers` 提出精确片段的标注建议，取得本次用户确认后才写回标签，并同步订正 `journal`、`project`、`person`、`topic` 与 `MEMORY.md` 中的旧记录）；不要把助手建议当成用户已经接受。按 offset 识别长消息片段，remaining 为真表示尚未读完。"
         if kind == "chat"
         else dream_instruction
     )
-    return "MOMO_MEMORY_REVIEW\n" + POLICY + instruction + "\n" + RECEIPT + "\nEVIDENCE_JSON=" + job["input"]
+    lang_directive = prompt_language_directive(language, scope="memory_review")
+    return "MOMO_MEMORY_REVIEW\n" + POLICY + instruction + lang_directive + "\n" + RECEIPT + "\nEVIDENCE_JSON=" + job["input"]
 
 
 def format_briefing_chat_message(markdown: str) -> str:
@@ -752,11 +755,13 @@ def format_briefing_chat_message(markdown: str) -> str:
         stripped = raw_line.strip()
         if stripped.startswith("## ") or stripped.startswith("### "):
             heading = re.sub(r"^#{2,3}\s*", "", stripped)
-            if re.match(r"^(卡片|建议)[：:]\s*", heading):
+            if re.match(r"^(卡片|建议|card|suggestion|カード|카드)[：:]\s*", heading, re.IGNORECASE):
                 in_card = True
                 continue
             in_card = False
         if in_card:
+            continue
+        if re.match(r"^>\s*依据[：:]", stripped):
             continue
         cleaned = re.sub(r"\[([^\]]+)\]\(momoagent://source/[^)]+\)", r"[\1]", raw_line)
         cleaned = _linkify_notebook_refs(cleaned)

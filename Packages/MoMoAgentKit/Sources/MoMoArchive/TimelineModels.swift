@@ -73,6 +73,10 @@ public struct TimelineAudioSource: Codable, Equatable, Sendable {
     public let timebaseHz: Double
     public let wallClockAnchor: Date
     public var recordedAt: Date { wallClockAnchor.addingTimeInterval(Double(frames.start) / timebaseHz) }
+    public var endDate: Date {
+        guard timebaseHz > 0 else { return recordedAt }
+        return wallClockAnchor.addingTimeInterval(Double(frames.end) / timebaseHz)
+    }
 }
 
 public struct TimelineParagraph: Codable, Equatable, Sendable, Identifiable {
@@ -210,6 +214,16 @@ public struct TimelineDaySnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public struct TimelineChapter: Codable, Hashable, Sendable, Identifiable {
+    public let at: Date
+    public let title: String
+    public var id: String { "\(Int64(at.timeIntervalSince1970))-\(title)" }
+    public init(at: Date, title: String) {
+        self.at = at
+        self.title = title
+    }
+}
+
 public struct TimelineWindow: Codable, Equatable, Sendable, Identifiable {
     public static let inactivityGap: TimeInterval = 300
     public let id: TimelineWindowID
@@ -227,6 +241,10 @@ public struct TimelineWindow: Codable, Equatable, Sendable, Identifiable {
     public var issues: [TimelineIssue] = []
     public var hasUnknownTail = false
     public var marks: [TimelineMark] = []
+    public var scene: String? = nil
+    public var chapters: [TimelineChapter]? = nil
+    public var isLikelySilentPending: Bool? = nil
+    public var resolvedChapters: [TimelineChapter] { chapters ?? [] }
     public var speechDuration: TimeInterval { speechIntervals.reduce(0) { $0 + $1.duration } }
     public func sharesSource(with previous: [TimelineAudioSource]) -> Bool {
         sources.contains { source in previous.contains {

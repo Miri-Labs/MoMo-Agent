@@ -328,6 +328,194 @@ public struct FileBatchScanOutcome: Sendable, Equatable {
     public let deferred: Bool
 }
 
+public struct PrioritizedFileScanCursor: Sendable, Equatable {
+    public var submissionsSinceOldest: Int
+    public var newestByPriority: [Int: Int64]
+    public var oldestByPriority: [Int: Int64]
+    public var hadDueRetries: Bool
+
+    public init(
+        submissionsSinceOldest: Int = 0,
+        newestByPriority: [Int: Int64] = [:],
+        oldestByPriority: [Int: Int64] = [:],
+        hadDueRetries: Bool = false
+    ) {
+        self.submissionsSinceOldest = max(0, submissionsSinceOldest)
+        self.newestByPriority = newestByPriority
+        self.oldestByPriority = oldestByPriority
+        self.hadDueRetries = hadDueRetries
+    }
+
+    /// Resets newest tip cursors when fresh chunks seal so live speech preempts deep backlog scans.
+    public mutating func noteNewAdmission() {
+        newestByPriority.removeAll()
+    }
+
+    public mutating func clearPositions() {
+        newestByPriority.removeAll()
+        oldestByPriority.removeAll()
+        hadDueRetries = false
+    }
+
+    public mutating func reset() {
+        submissionsSinceOldest = 0
+        clearPositions()
+    }
+}
+
+public struct PrioritizedFileBatchScanOutcome: Sendable, Equatable {
+    public let cursor: PrioritizedFileScanCursor
+    public let scanned: Int
+    public let submittedAny: Bool
+    public let deferred: Bool
+    public let wrapped: Bool
+
+    public var submissionsSinceOldest: Int { cursor.submissionsSinceOldest }
+}
+
+private struct PrioritizedDirectionCursor<Entry> {
+    var buffer: [Entry] = []
+    var index = 0
+    var boundary: Int64?
+    var noMorePages = false
+    var exhausted = false
+}
+
+/// Scans speech chunks (`priority == 0`) strictly before likely-silent chunks (`priority == 1`),
+/// interleaving 2 newest : 1 oldest within each tier while persisting scan progress across bounded
+/// grants so `>= maximumScanned` awaiting-receipt/backed-off chunks can never starve live speech
+/// or older backlog entries.
+public func scanPrioritizedFileBatch<Entry>(
+    isolation: isolated (any Actor)? = #isolation,
+    cursor initialCursor: PrioritizedFileScanCursor = .init(),
+    maximumScanned: Int,
+    pageSize: Int = 16,
+    hasDueRetries: () -> Bool = { false },
+    sequenceOf: (Entry) -> Int64,
+    loadPage: (_ priority: Int, _ newestFirst: Bool, _ cursor: Int64?) async throws -> [Entry]?,
+    submit: (Entry) async throws -> FileSubmissionResult?
+) async throws -> PrioritizedFileBatchScanOutcome? {
+    var cursor = initialCursor
+    if hasDueRetries(), !cursor.hadDueRetries {
+        // Rising edge: a backed-off chunk or receipt timeout just matured, so clear saved tier
+        // positions before pass 0 so a matured priority-0 speech chunk preempts priority-1 backlog.
+        cursor.clearPositions()
+    }
+    let startedWithProgress = !cursor.newestByPriority.isEmpty || !cursor.oldestByPriority.isEmpty
+    var scanned = 0
+    var submittedAny = false
+    var deferred = false
+    var wrapped = false
+    var seenSequences = Set<Int64>()
+
+    passLoop: for pass in 0..<2 {
+        if pass == 1 {
+            guard !deferred, scanned < maximumScanned, startedWithProgress, hasDueRetries() else { break }
+            cursor.newestByPriority.removeAll()
+            cursor.oldestByPriority.removeAll()
+            wrapped = true
+        }
+
+        priorityLoop: for priority in [0, 1] {
+            var newest = PrioritizedDirectionCursor<Entry>(boundary: cursor.newestByPriority[priority])
+            var oldest = PrioritizedDirectionCursor<Entry>(boundary: cursor.oldestByPriority[priority])
+            if let nb = newest.boundary, let oa = oldest.boundary, nb <= oa + 1 {
+                newest.exhausted = true
+                oldest.exhausted = true
+            }
+            var yieldOldestToNewest = false
+
+            func takeNext(newestFirst: Bool) async throws -> (entry: Entry?, cancelled: Bool) {
+                var dir = newestFirst ? newest : oldest
+                let opposite = newestFirst ? oldest.boundary : newest.boundary
+                defer {
+                    if newestFirst { newest = dir } else { oldest = dir }
+                }
+                while true {
+                    while dir.index < dir.buffer.count {
+                        let candidate = dir.buffer[dir.index]
+                        dir.index += 1
+                        if seenSequences.insert(sequenceOf(candidate)).inserted {
+                            return (candidate, false)
+                        }
+                    }
+                    if dir.noMorePages {
+                        dir.exhausted = true
+                        return (nil, false)
+                    }
+                    if let current = dir.boundary, let other = opposite,
+                       (newestFirst ? current <= other + 1 : current + 1 >= other) {
+                        dir.exhausted = true
+                        return (nil, false)
+                    }
+                    guard let page = try await loadPage(priority, newestFirst, dir.boundary) else {
+                        return (nil, true)
+                    }
+                    guard !page.isEmpty else {
+                        dir.exhausted = true
+                        return (nil, false)
+                    }
+                    dir.buffer = page
+                    dir.index = 0
+                    dir.boundary = sequenceOf(page[page.count - 1])
+                    if page.count < pageSize {
+                        dir.noMorePages = true
+                    }
+                }
+            }
+
+            while scanned < maximumScanned && !deferred && !(newest.exhausted && oldest.exhausted) {
+                let preferOldest = cursor.submissionsSinceOldest >= 2 && !yieldOldestToNewest
+                let useOldest = (preferOldest && !oldest.exhausted) || newest.exhausted
+                let next = try await takeNext(newestFirst: !useOldest)
+                if next.cancelled { return nil }
+                guard let entry = next.entry else { continue }
+                guard let result = try await submit(entry) else { return nil }
+                switch result {
+                case .submitted:
+                    let seq = sequenceOf(entry)
+                    if useOldest { cursor.oldestByPriority[priority] = seq } else { cursor.newestByPriority[priority] = seq }
+                    scanned += 1
+                    submittedAny = true
+                    cursor.submissionsSinceOldest = useOldest ? 0 : (cursor.submissionsSinceOldest + 1)
+                    yieldOldestToNewest = false
+                case .alreadySubmitted, .retryLater:
+                    let seq = sequenceOf(entry)
+                    if useOldest { cursor.oldestByPriority[priority] = seq } else { cursor.newestByPriority[priority] = seq }
+                    scanned += 1
+                    // Never burn the entire grant skipping awaiting-receipt oldest chunks while fresh
+                    // newest speech is waiting at the tip; yield immediately back to newest.
+                    if useOldest && !newest.exhausted {
+                        yieldOldestToNewest = true
+                    }
+                case .deferred:
+                    deferred = true
+                    break passLoop
+                }
+            }
+            if scanned >= maximumScanned {
+                break passLoop
+            }
+        }
+
+        // Full sweep of both priority tiers completed without exhausting scan budget or deferring;
+        // clear saved positions so the next scan starts cleanly from both outer ends.
+        if pass == 0 {
+            cursor.newestByPriority.removeAll()
+            cursor.oldestByPriority.removeAll()
+        }
+    }
+
+    cursor.hadDueRetries = hasDueRetries()
+    return PrioritizedFileBatchScanOutcome(
+        cursor: cursor,
+        scanned: scanned,
+        submittedAny: submittedAny,
+        deferred: deferred,
+        wrapped: wrapped
+    )
+}
+
 /// Scans forward from `initialCursor` before wrapping once to `0` for due retries, preventing head-of-line starvation.
 public func scanFileBatch<Entry>(
     isolation: isolated (any Actor)? = #isolation,

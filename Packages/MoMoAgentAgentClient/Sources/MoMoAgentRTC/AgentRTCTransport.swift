@@ -13,8 +13,8 @@ public final class AgentRTCTransport: NSObject, AgentTransport {
         switch route {
         case .https, .negotiating: "HTTPS"
         case .webrtc: "WebRTC"
-        case .direct: "WebRTC 直连"
-        case .relay: "WebRTC 中继"
+        case .direct: String(localized: "WebRTC 直连")
+        case .relay: String(localized: "WebRTC 中继")
         }
     }
     @ObservationIgnored private let connection: AgentConnection

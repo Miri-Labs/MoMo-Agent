@@ -527,3 +527,16 @@ func TestMoMoCallbackQueueBoundsConcurrencyAndValidatesFFILengths(t *testing.T) 
 		t.Fatal("expected valid bodyLen combinations to be accepted")
 	}
 }
+
+func TestClassifyDirectErrorHTTP2ConnectionLost(t *testing.T) {
+	cases := []string{
+		"http2: client connection lost",
+		"http2: server sent GOAWAY and closed the connection",
+		"stream error: stream ID 7; CANCEL",
+	}
+	for _, msg := range cases {
+		if got := classifyDirectError(fmt.Errorf("%s", msg), false); got != momoDirectErrLink {
+			t.Fatalf("classifyDirectError(%q) = %d, want momoDirectErrLink (%d)", msg, got, momoDirectErrLink)
+		}
+	}
+}

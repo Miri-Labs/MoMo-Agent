@@ -13,7 +13,7 @@ public enum TranscriptReadingBoundary {
     }
 
     public static func label(for hour: Int) -> String {
-        hour == 0 ? String(localized: "全部展开") : String(format: "%02d:00", hour)
+        hour == 0 ? String(localized: "全部展开", bundle: AppLanguage.resourceBundle) : String(format: "%02d:00", hour)
     }
 
     public static func isEarly(_ date: Date, offset: Int, hour: Int) -> Bool {

@@ -137,14 +137,35 @@ def cmd_fetch(base_url: str, secret: str, bundle_id: str, out_dir: Path | None) 
             print(f"Note:     [{client.get('platform', '-')}] {client['note']}")
         if notice:
             print(f"Notice:   kind={notice.get('kind')} provider={notice.get('provider')} msg={notice.get('short_error')}")
+        ctx_db = summary.get("context_db") or {}
+        if ctx_db.get("present"):
+            if ctx_db.get("sqlite_error"):
+                print(f"Jobs:     sqlite_error={ctx_db['sqlite_error']}")
+            else:
+                js = ctx_db.get("job_states") or {}
+                active = ctx_db.get("active_jobs")
+                if active is None:
+                    active = sum(int(js.get(s, 0) or 0) for s in ("pending", "running", "waiting_provider"))
+                print(
+                    f"Jobs:     active={active} needs_review={js.get('needs_review', 0)} "
+                    f"done={js.get('done', 0)} retried_history={js.get('retrying', 0)} "
+                    f"stale={ctx_db.get('stale_unadmitted_jobs', 0)}"
+                )
         runs = (summary.get("bridge") or {}).get("recent_chat_runs") or []
         failed = [r for r in runs if r.get("status") == "failed"]
         print(f"Runs:     {len(runs)} recent ({len(failed)} failed)")
         for r in failed[:5]:
+            err = r.get("error") or r.get("ticket_error")
             print(
                 f"  - {r.get('run_id')} gen={r.get('generation')} polled={r.get('polled')} "
-                f"dur={r.get('duration_s')}s err={r.get('error')}"
+                f"dur={r.get('duration_s')}s err={err}"
             )
+        api_runs = (summary.get("bridge") or {}).get("recent_api_runs") or []
+        failed_api = [r for r in api_runs if r.get("status") == "failed"]
+        if api_runs:
+            print(f"API Runs: {len(api_runs)} recent ({len(failed_api)} failed)")
+            for r in failed_api[:5]:
+                print(f"  - {r.get('run_id')} err={r.get('error')}")
     return 0
 
 

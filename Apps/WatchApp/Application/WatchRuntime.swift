@@ -164,6 +164,8 @@ final class WatchRuntime {
     @ObservationIgnored private var worker: Task<Int64, any Error>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     private var finalizing = false
+    @ObservationIgnored private var finalizationTask: Task<Void, any Error>?
+    @ObservationIgnored private var activeDeletingSessionID: UUID?
     private var startupFailureCleanup = false
     @ObservationIgnored private var reconciling = false
     @ObservationIgnored private var reconcileAgain = false
@@ -179,7 +181,6 @@ final class WatchRuntime {
     @ObservationIgnored private var grantStatusPublished = false
     @ObservationIgnored private var grantStatusAttempted = false
     @ObservationIgnored private var statusBindingGeneration: UInt64 = 0
-    @ObservationIgnored private var fileCursorLoaded = false
     @ObservationIgnored private var pendingLocalSyncWork = false
     @ObservationIgnored private var linkActivated = false
     @ObservationIgnored private var hasBoundReceiver = false
@@ -188,12 +189,12 @@ final class WatchRuntime {
     @ObservationIgnored private let logger = Logger(subsystem: "com.momoagent.ios.watchkitapp", category: "ArchiveRecovery")
     @ObservationIgnored private var completedSeconds: Double = 0
     @ObservationIgnored private var deferredInterruptionResume: UInt64?
-    @ObservationIgnored private var resetEngineAfterFinalization = false
     @ObservationIgnored private var controlCursors: [RecordingControlKind: Int64] = [:]
     @ObservationIgnored private var controlReceivers: [UUID: (deviceID: UUID, libraryInstanceID: UUID)] = [:]
-    @ObservationIgnored private var fileCursor: Int64 = 0
-    @ObservationIgnored private var audioBlockCursor: Int64 = 0
-    @ObservationIgnored private var needsPostActivationWrap = false
+    @ObservationIgnored private var fileScanCursor = PrioritizedFileScanCursor()
+    @ObservationIgnored private var lastScannedAdmittedBatch: Int64 = 0
+    @ObservationIgnored private var audioBlockCursors: [Int: Int64] = [:]
+    @ObservationIgnored private var lastAudioBlockAdmittedBatch: Int64 = 0
     @ObservationIgnored private var interruptedEpochsRecovered = false
     @ObservationIgnored private var flushAudioBatch = false
     @ObservationIgnored private var waitingForAudioBatch = false
@@ -208,6 +209,7 @@ final class WatchRuntime {
     @ObservationIgnored private var localSyncRetryAt: TimeInterval = 0
     @ObservationIgnored private var localSyncBackoff = LinkRetryBackoff()
     @ObservationIgnored private var lastObservedLocalSyncEndpoint: LocalSyncEndpoint?
+    @ObservationIgnored private var lastPhoneStatusReceivedUptime: TimeInterval?
     private static let reconciliationGraceInterval: TimeInterval = 90
     private static let storageCompactionInterval: TimeInterval = 3_600
     @ObservationIgnored private var reconciliationRequested = true
@@ -436,7 +438,8 @@ final class WatchRuntime {
             guard requiresStartTap, captureState.activity != .starting, captureState.activity != .recording else { return false }
             try await start()
         case .pause:
-            return false
+            guard captureState.intent == .recording, captureState.activity != .failed else { return false }
+            try await pause()
         case .resume:
             guard captureState.intent != .stopped,
                   captureState.activity != .recording, captureState.activity != .starting else { return false }
@@ -960,20 +963,63 @@ final class WatchRuntime {
         }
     }
 
-    func stop() async throws {
-        guard let sessionID else { throw WatchRuntimeError.noActiveSession }
-        let event = makeDiagnostic(.stopped, trigger: .user)
-        captureState.stop()
+    private func resetCaptureControls() {
         captureRecovery.cancel()
         interruptionHoldExpired = false
         cancelInterruptionHoldTimeout()
         requiresStartTap = true
         deferredInterruptionResume = nil
         inputLevel = 0
+        captureMeter.reset()
+    }
+
+    private func runFinalization(_ body: @escaping @MainActor () async throws -> Void) async throws {
+        guard !finalizing else { throw WatchRuntimeError.busy }
+        finalizing = true
+        let task = Task { @MainActor in
+            defer {
+                self.finalizing = false
+                self.finalizationTask = nil
+                self.activeDeletingSessionID = nil
+            }
+            try await body()
+        }
+        finalizationTask = task
+        try await task.value
+    }
+
+    func pause() async throws {
+        guard let sessionID, captureState.intent == .recording, captureState.activity != .failed else {
+            throw WatchRuntimeError.noActiveSession
+        }
+        guard !finalizing, !startupFailureCleanup else { throw WatchRuntimeError.busy }
+        let event = makeDiagnostic(.paused, trigger: .user)
+        captureState.pause()
+        let generation = captureState.generation
+        resetCaptureControls()
+        try await runFinalization { [self] in
+            var firstError: (any Error)?
+            do { try await saveDiagnostic(event) } catch { firstError = error }
+            if captureState.generation == generation, captureState.intent == .paused, self.sessionID == sessionID {
+                do { try await store.saveIntent(.paused, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
+            }
+            do { try await finishEpochBody(reason: .paused) } catch { if firstError == nil { firstError = error } }
+            if let firstError { throw firstError }
+        }
+    }
+
+    func stop() async throws {
+        guard let sessionID else { throw WatchRuntimeError.noActiveSession }
+        let event = makeDiagnostic(.stopped, trigger: .user)
+        captureState.stop()
+        resetCaptureControls()
         var firstError: (any Error)?
         do { try await saveDiagnostic(event) } catch { firstError = error }
         do { try await store.saveIntent(.stopped, sessionID: sessionID) } catch { if firstError == nil { firstError = error } }
-        do { if !finalizing { try await finishEpoch(reason: .stopped) } } catch { if firstError == nil { firstError = error } }
+        do {
+            if let existing = finalizationTask { try await existing.value }
+            else { try await finishEpoch(reason: .stopped) }
+        } catch { if firstError == nil { firstError = error } }
         await continuitySession.stop()
         if let firstError { throw firstError }
     }
@@ -999,13 +1045,12 @@ final class WatchRuntime {
         statusDirty = true
         transport.allowFileReplay()
         controlCursors.removeAll()
-        fileCursor = 0
-        fileCursorLoaded = true
-        audioBlockCursor = 0
+        fileScanCursor.reset()
+        lastScannedAdmittedBatch = 0
+        audioBlockCursors.removeAll()
+        lastAudioBlockAdmittedBatch = 0
         lastAdmittedAudioBatchPosition = nil
         pendingAudioSubmissionTimes.removeAll()
-        needsPostActivationWrap = false
-        try await store.saveFileTransferPosition(0)
         reconciliationRequested = true
         await reconcile()
     }
@@ -1019,7 +1064,8 @@ final class WatchRuntime {
             linkActivated = activation == .activated
             if linkActivated {
                 controlCursors.removeAll()
-                needsPostActivationWrap = true
+                fileScanCursor.clearPositions()
+                audioBlockCursors.removeAll()
                 reconciliationRequested = true
                 statusDirty = true
                 requestStatusPublication(force: true)
@@ -1080,7 +1126,7 @@ final class WatchRuntime {
             scheduleAutomaticRecovery()
         case .controlSubmissionChanged: break
         case .selectedWatchChanged, .selectedWatchStatusReceived, .selectedWatchStatusFailed: return // iPhone-local selection events.
-        case .statusReceived(let snapshot, _):
+        case .statusReceived(let snapshot, let origin):
             guard case .phone = snapshot.payload else { return }
             var unlockedAudioBlockRecovery = false
             do {
@@ -1097,6 +1143,9 @@ final class WatchRuntime {
                 }()
                 try phoneStatuses.receive(snapshot)
                 phoneStatus = phoneStatuses.boundStatus
+                if origin != .restoredApplicationContext, phoneStatus != nil {
+                    lastPhoneStatusReceivedUptime = ProcessInfo.processInfo.systemUptime
+                }
                 if case .phone(let currentPayload) = phoneStatus?.payload,
                    currentPayload.localSync != lastObservedLocalSyncEndpoint {
                     lastObservedLocalSyncEndpoint = currentPayload.localSync
@@ -1290,16 +1339,20 @@ final class WatchRuntime {
     private func finishEpoch(reason: CaptureEndReason, deletingSession: UUID? = nil,
                              allowInputRouteChange: Bool = false,
                              allowRecoverableStreamEnd: Bool = false) async throws {
-        guard !finalizing else { throw WatchRuntimeError.busy }
-        finalizing = true
+        try await runFinalization { [self] in
+            try await finishEpochBody(reason: reason, deletingSession: deletingSession,
+                                      allowInputRouteChange: allowInputRouteChange,
+                                      allowRecoverableStreamEnd: allowRecoverableStreamEnd)
+        }
+    }
+
+    private func finishEpochBody(reason: CaptureEndReason, deletingSession: UUID? = nil,
+                                 allowInputRouteChange: Bool = false,
+                                 allowRecoverableStreamEnd: Bool = false) async throws {
         let beganFinalizing = ProcessInfo.processInfo.systemUptime
         let ending = makeDiagnostic(.finalized, trigger: .lifecycle)
         inputLevel = 0
-        defer {
-            if resetEngineAfterFinalization { engine = AudioCaptureEngine(); resetEngineAfterFinalization = false }
-            finalizing = false
-            recordEnergyIfDue(force: true)
-        }
+        defer { recordEnergyIfDue(force: true) }
         watchdog?.cancel(); watchdog = nil
         if let startup {
             let generation = startupGeneration
@@ -1317,6 +1370,7 @@ final class WatchRuntime {
         var inputRouteEnded = false
         var recoverableStreamEnded = false
         var frames: Int64 = 0
+        let effectiveDeletingSession = deletingSession ?? activeDeletingSessionID
         if let result {
             switch result {
             case .success(let count):
@@ -1333,7 +1387,7 @@ final class WatchRuntime {
                     recoverableStreamEnded = true
                     break
                 }
-                if let deletingSession, case RecordingError.deletedSession(let id) = error, id == deletingSession { break }
+                if let effectiveDeletingSession, case RecordingError.deletedSession(let id) = error, id == effectiveDeletingSession { break }
                 encodingError = error
             }
         }
@@ -1344,21 +1398,23 @@ final class WatchRuntime {
             do { try await rememberFailure(capacityError, starting: false) }
             catch { persistenceError = error }
         }
+        // Re-check intent after awaiting worker so a stop() preempting pause() seals with .stopped.
+        let effectiveReason: CaptureEndReason = (reason == .paused && captureState.intent == .stopped) ? .stopped : reason
         do {
             if let sessionID, let epochID {
                 if encodingError != nil || inputRouteEnded || recoverableStreamEnded {
                     try await store.recordEpochInterruption(sessionID: sessionID, epochID: epochID,
                         sourceDeviceID: sourceDeviceID, lastObservedFrame: max(observedFrames, frames),
-                        reason: encodingError == nil ? reason : .failed)
+                        reason: encodingError == nil ? effectiveReason : .failed)
                 } else {
                     try await store.recordEpochEnded(CaptureEpochEnded(sessionID: sessionID, epochID: epochID,
-                        sourceDeviceID: sourceDeviceID, endFrame: frames, reason: reason))
+                        sourceDeviceID: sourceDeviceID, endFrame: frames, reason: effectiveReason))
                 }
                 completedSeconds = try await store.sealedDuration(sessionID: sessionID)
             }
             epochID = nil
         } catch { if persistenceError == nil { persistenceError = error } }
-        let keepAudioSessionActive = (reason == .interrupted || reason == .failed)
+        let keepAudioSessionActive = (effectiveReason == .interrupted || effectiveReason == .failed)
             && captureState.intent == .recording && !requiresStartTap
         if keepAudioSessionActive {
             audioSession.microphoneGate.deactivate()
@@ -1399,19 +1455,19 @@ final class WatchRuntime {
             switch result {
             case .failure(let error) where error as? AudioCaptureError == .discontinuousInput:
                 await captureDisrupted(code: .discontinuousInput, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             case .failure(let error) where error as? AudioCaptureError == .bufferOverflow:
                 await captureDisrupted(code: .inputOverflow, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             case .failure(let error) where error as? AudioCaptureError == .notRunning:
                 await captureDisrupted(code: .inputEnded, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             case .success:
                 await captureDisrupted(code: .inputEnded, trigger: .worker, recover: true,
-                                       replaceEngine: true, allowRecoverableStreamEnd: true)
+                                       allowRecoverableStreamEnd: true)
                 return
             default:
                 break
@@ -1505,7 +1561,6 @@ final class WatchRuntime {
         case .mediaServicesReset:
             audioInterruptionActive = false
             if finalizing {
-                resetEngineAfterFinalization = true
                 if !requiresStartTap, captureState.intent == .recording {
                     deferredInterruptionResume = captureState.generation
                 }
@@ -1515,14 +1570,14 @@ final class WatchRuntime {
                 await recoverCapture(generation: captureState.generation)
                 return
             }
-            guard captureState.intent == .recording else { engine = AudioCaptureEngine(); return }
+            guard captureState.intent == .recording else { return }
             await captureDisrupted(code: .mediaServicesReset, trigger: .audioSession, recover: true,
-                                   replaceEngine: true, allowInputRouteChange: true)
+                                   allowInputRouteChange: true)
         }
     }
 
     private func captureDisrupted(code: CaptureDiagnosticCode, trigger: CaptureDiagnosticTrigger, recover: Bool,
-                                  routeChangeReason: UInt? = nil, replaceEngine: Bool = false,
+                                  routeChangeReason: UInt? = nil,
                                   allowInputRouteChange: Bool = false,
                                   allowRecoverableStreamEnd: Bool = false) async {
         guard captureState.intent == .recording, !finalizing,
@@ -1541,7 +1596,6 @@ final class WatchRuntime {
             }
             catch { if firstError == nil { firstError = error } }
             if let firstError { throw firstError }
-            if replaceEngine { engine = AudioCaptureEngine() }
             if code == .encoderStalled {
                 cancelInterruptionHoldTimeout()
                 await continuitySession.stop()
@@ -1588,7 +1642,6 @@ final class WatchRuntime {
                   self.captureState.generation == generation,
                   !self.audioInterruptionActive, (recoverInterruptedSession || !self.audioSession.microphoneGate.interruptionActive),
                   !self.finalizing, !self.startupFailureCleanup, self.startup == nil, self.worker == nil else { return }
-            self.engine = AudioCaptureEngine()
             do {
                 try await self.launchEpoch(resuming: true, trigger: .recovery,
                                            recoverInterruptedSession: recoverInterruptedSession)
@@ -1801,6 +1854,8 @@ final class WatchRuntime {
                                 let outcome = try await store.applyReconciliationResponse(response, pruneHistory: !connectivityGrant)
                                 if !outcome.retryChunkIDs.isEmpty {
                                     transport.allowFileReplay(chunkIDs: outcome.retryChunkIDs)
+                                    fileScanCursor.clearPositions()
+                                    audioBlockCursors.removeAll()
                                 }
                                 for deletion in outcome.deletions { try await applyDeletion(deletion) }
                                 for applied in outcome.receiptApplications {
@@ -1899,9 +1954,10 @@ final class WatchRuntime {
                        compactionUptime - lastStorageCompactionAt >= Self.storageCompactionInterval {
                         lastStorageCompactionAt = compactionUptime
                         if (try? await store.compactStorageIfNeeded()) == true {
-                            fileCursorLoaded = false
-                            fileCursor = 0
-                            audioBlockCursor = 0
+                            fileScanCursor.reset()
+                            lastScannedAdmittedBatch = 0
+                            audioBlockCursors.removeAll()
+                            lastAudioBlockAdmittedBatch = 0
                             controlCursors.removeAll()
                             lastAdmittedAudioBatchPosition = nil
                         }
@@ -1928,8 +1984,8 @@ final class WatchRuntime {
                 guard grantID == startingGrant else { return }
                 if linkActivated, pendingReceiver == nil, !connectivityGrant || !grantSubmitted {
                     if connectivityGrant { grantSubmitted = true }
-                    if !connectivityGrant, transport.isReachable, phoneStatus == nil, pendingChunkCount > 0 {
-                        transport.requestPeerStatus(viewing: false, passive: true)
+                    if !connectivityGrant {
+                        refreshPeerStatusForBacklogIfNeeded()
                     }
                     // Single-channel discipline: launch Wi-Fi bulk sync BEFORE handing chunks to BLE
                     // WCSession.transferFile so both channels never race on the same chunks and cancel each other.
@@ -1970,6 +2026,29 @@ final class WatchRuntime {
                 refreshSyncFailure()
             }
         } while reconcileAgain && (!connectivityGrant || grantControlsRemaining > 0 || (linkActivated && (!grantSubmitted || !grantStatusAttempted))) && grantID == startingGrant
+    }
+
+    private func refreshPeerStatusForBacklogIfNeeded() {
+        let statusAge: TimeInterval? = {
+            if let lastUptime = lastPhoneStatusReceivedUptime {
+                return max(0, ProcessInfo.processInfo.systemUptime - lastUptime)
+            }
+            return phoneStatus.map { max(0, Date().timeIntervalSince($0.sampledAt)) }
+        }()
+        let hasLocalSync: Bool = {
+            if case .phone(let payload) = phoneStatus?.payload {
+                return payload.localSync != nil
+            }
+            return false
+        }()
+        if WatchTransportPolicy.shouldRefreshPeerStatusForBacklog(
+            pendingChunkCount: pendingChunkCount,
+            phoneStatusAge: statusAge,
+            hasLocalSync: hasLocalSync,
+            isReachable: transport.isReachable
+        ) {
+            transport.requestPeerStatus(viewing: false, passive: true)
+        }
     }
 
     private func updateSynchronizationState() {
@@ -2033,6 +2112,12 @@ final class WatchRuntime {
         let startingRound = try await store.reconciliationRoundIsComplete()
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let interactive = presentationActive || statusBudget.isPeerViewing(now: nowUptime)
+        let phonePendingReceiptCount: Int = {
+            if case .phone(let payload) = phoneStatus?.payload {
+                return payload.pendingReceiptCount
+            }
+            return 0
+        }()
         let timing = WatchTransportPolicy.reconciliationTiming(
             interactive: interactive,
             baseGraceInterval: Self.reconciliationGraceInterval
@@ -2067,7 +2152,11 @@ final class WatchRuntime {
             }
             let routes = try transport.transferControlRoutes(
                 message,
-                allowInteractive: WatchTransportPolicy.shouldAllowInteractiveControl(interactive: interactive)
+                allowInteractive: WatchTransportPolicy.shouldAllowInteractiveControl(
+                    interactive: interactive,
+                    phonePendingReceiptCount: phonePendingReceiptCount,
+                    isReachable: !connectivityGrant && transport.isReachable
+                )
             )
             if routes.interactive == .submitted { sentInteractiveControl = true }
             if routes.background == .deferred && routes.interactive != .submitted && routes.interactive != .alreadySubmitted {
@@ -2241,26 +2330,28 @@ final class WatchRuntime {
     private func submitFileBatch(maximumScanned: Int = 512) async throws {
         let startingGrant = grantID
         let admittedThrough = try await admitAudioBatch()
-        if !fileCursorLoaded {
-            fileCursor = try await store.fileTransferPosition()
-            fileCursorLoaded = true
+        if admittedThrough > lastScannedAdmittedBatch {
+            // New chunks sealed at the high tip; reset newest cursors so live speech preempts immediately.
+            fileScanCursor.noteNewAdmission()
+            lastScannedAdmittedBatch = admittedThrough
         }
         try transport.refreshFileQueue()
         guard !transport.isFileChannelCoolingDown, transport.canAdmitMoreFiles else { return }
         let pageSize = connectivityGrant ? 16 : 32
-        let startingCursor = fileCursor
-        guard let outcome = try await scanFileBatch(
-            after: startingCursor,
+        guard let outcome = try await scanPrioritizedFileBatch(
+            cursor: fileScanCursor,
             maximumScanned: maximumScanned,
             pageSize: pageSize,
-            hasDueRetries: {
-                let due = transport.hasDueFileRetries || needsPostActivationWrap
-                needsPostActivationWrap = false
-                return due
-            },
+            hasDueRetries: { transport.hasDueFileRetries },
             sequenceOf: \.sequence,
-            loadPage: { cursor in
-                let entries = try await store.pendingChunkPage(after: cursor, through: admittedThrough, limit: pageSize)
+            loadPage: { priority, newestFirst, cursor in
+                let entries = try await store.prioritizedPendingChunkPage(
+                    priority: priority,
+                    through: admittedThrough,
+                    cursor: cursor,
+                    newestFirst: newestFirst,
+                    limit: pageSize
+                )
                 return grantID == startingGrant ? entries : nil
             },
             submit: { [self] entry in
@@ -2279,12 +2370,10 @@ final class WatchRuntime {
                 return result
             }
         ) else { return }
-        fileCursor = outcome.cursor
-        if fileCursor != startingCursor {
-            try await store.saveFileTransferPosition(fileCursor)
-        }
-        if outcome.scanned == maximumScanned, !outcome.deferred,
-           outcome.submittedAny || (!outcome.wrapped && transport.outstandingFileCount < LinkSubmissionState.bulkMaximumOutstandingFiles) {
+        fileScanCursor = outcome.cursor
+        // Only schedule another scan pass when forward progress was actually made; rescanning
+        // `>= maximumScanned` already-submitted/backed-off chunks without submitting would livelock.
+        if outcome.scanned == maximumScanned, !outcome.deferred, outcome.submittedAny {
             reconcileAgain = true
         }
     }
@@ -2313,42 +2402,48 @@ final class WatchRuntime {
         }
         if orderedCandidates.count < LinkSubmissionState.maximumOutstandingFiles {
             let admittedThrough = try await admitAudioBatch()
-            var cursor = audioBlockCursor
-            var wrapped = cursor == 0
-            var pages = 0
+            if admittedThrough > lastAudioBlockAdmittedBatch {
+                audioBlockCursors.removeAll()
+                lastAudioBlockAdmittedBatch = admittedThrough
+            }
             let pageSize = 32
-            while pages < 8, orderedCandidates.count < LinkSubmissionState.maximumOutstandingFiles {
-                pages += 1
-                let batch = try await store.pendingChunkPage(
-                    after: cursor,
-                    through: admittedThrough,
-                    limit: pageSize)
-                if batch.isEmpty {
-                    if !wrapped {
-                        cursor = 0
-                        wrapped = true
-                        continue
+            var exhaustedAll = true
+            for priority in [0, 1] where orderedCandidates.count < LinkSubmissionState.maximumOutstandingFiles {
+                var cursor = audioBlockCursors[priority]
+                var pages = 0
+                var priorityExhausted = false
+                while pages < 4, orderedCandidates.count < LinkSubmissionState.maximumOutstandingFiles {
+                    pages += 1
+                    let batch = try await store.prioritizedPendingChunkPage(
+                        priority: priority,
+                        through: admittedThrough,
+                        cursor: cursor,
+                        newestFirst: true,
+                        limit: pageSize)
+                    if batch.isEmpty {
+                        priorityExhausted = true
+                        break
                     }
-                    break
-                }
-                for entry in batch {
-                    cursor = entry.sequence
-                    let id = entry.chunk.envelope.manifest.chunkID
-                    guard !localSyncInFlightChunkIDs.contains(id),
-                          !invalidAudioBlockSources.contains(id) else { continue }
-                    if !transport.hasOutstandingFileTransfer(chunkID: id) && !transport.isAwaitingFileReceipt(chunkID: id) {
-                        appendCandidate(id, sequence: entry.sequence)
+                    for entry in batch {
+                        cursor = entry.sequence
+                        let id = entry.chunk.envelope.manifest.chunkID
+                        guard !localSyncInFlightChunkIDs.contains(id),
+                              !invalidAudioBlockSources.contains(id) else { continue }
+                        if !transport.hasOutstandingFileTransfer(chunkID: id) && !transport.isAwaitingFileReceipt(chunkID: id) {
+                            appendCandidate(id, sequence: entry.sequence)
+                        }
+                        if orderedCandidates.count >= LinkSubmissionState.maximumOutstandingFiles { break }
                     }
-                    if orderedCandidates.count >= LinkSubmissionState.maximumOutstandingFiles { break }
-                }
-                if batch.count < pageSize {
-                    if !wrapped, orderedCandidates.isEmpty {
-                        cursor = 0
-                        wrapped = true
-                        continue
+                    if batch.count < pageSize {
+                        priorityExhausted = true
+                        break
                     }
-                    break
                 }
+                if let cursor { audioBlockCursors[priority] = cursor }
+                if !priorityExhausted { exhaustedAll = false }
+            }
+            if exhaustedAll && orderedCandidates.isEmpty {
+                audioBlockCursors.removeAll()
             }
         }
         for candidate in orderedCandidates {
@@ -2363,7 +2458,6 @@ final class WatchRuntime {
                 receiverDeviceID: receiver.deviceID, libraryInstanceID: receiver.libraryInstanceID,
                 binaryFraming: payload.binaryAudioBlocks == true) {
                 noteFreshAudioSubmission(chunkID: candidate.id)
-                if let sequence = candidate.sequence { audioBlockCursor = sequence }
                 return
             }
         }
@@ -2462,27 +2556,27 @@ final class WatchRuntime {
         logger.notice("Local bulk sync connected via \(route.transport.rawValue, privacy: .public)")
         localSyncRetryAt = 0
         localSyncBackoff.reset()
-        var cursor: Int64 = 0
         var encounteredNetworkError = false
 
         // Reconcile metadata first so chunks already stored on the phone clear without re-uploading audio.
         await reconcileLocalBulk(route: route, receiver: bound, networkFailed: &encounteredNetworkError)
 
+        var attemptedSequences = Set<Int64>()
+        var bulkCursor = PrioritizedFileScanCursor()
+        var lastAdmittedThrough: Int64 = 0
         while !encounteredNetworkError, !Task.isCancelled, !connectivityGrant, pendingReceiver == nil {
-            let admittedThrough: Int64
-            do {
-                admittedThrough = try await store.audioTransferBatchEnd(force: true)
-            } catch {
-                break
+            guard let admittedThrough = try? await store.audioTransferBatchEnd(force: true) else { break }
+            if admittedThrough > lastAdmittedThrough {
+                bulkCursor.newestByPriority.removeValue(forKey: 0)
+                lastAdmittedThrough = admittedThrough
             }
-            let page: [RecordingChunkEntry]
-            do {
-                page = try await store.pendingChunkPage(after: cursor, through: admittedThrough, limit: 16)
-            } catch {
-                break
-            }
-            guard let last = page.last else { break }
-            cursor = last.sequence
+            guard let (page, usedOldest) = try? await nextLocalBulkPage(
+                through: admittedThrough,
+                cursor: &bulkCursor,
+                attempted: attemptedSequences
+            ), !page.isEmpty else { break }
+            for entry in page { attemptedSequences.insert(entry.sequence) }
+            bulkCursor.submissionsSinceOldest = usedOldest ? 0 : (bulkCursor.submissionsSinceOldest + 1)
             await uploadLocalBulkPage(page, route: route, receiver: bound, networkFailed: &encounteredNetworkError)
             if encounteredNetworkError { break }
         }
@@ -2494,6 +2588,34 @@ final class WatchRuntime {
             localSyncRetryAt = ProcessInfo.processInfo.systemUptime + localSyncBackoff.nextDelay()
         }
         return true
+    }
+
+    private func nextLocalBulkPage(
+        through admittedThrough: Int64,
+        cursor: inout PrioritizedFileScanCursor,
+        attempted: Set<Int64>
+    ) async throws -> (page: [RecordingChunkEntry], usedOldest: Bool)? {
+        let preferOldest = cursor.submissionsSinceOldest >= 2
+        for priority in [0, 1] {
+            for oldestDir in [preferOldest, !preferOldest] {
+                while true {
+                    let pos = oldestDir ? cursor.oldestByPriority[priority] : cursor.newestByPriority[priority]
+                    let fetched = try await store.prioritizedPendingChunkPage(
+                        priority: priority,
+                        through: admittedThrough,
+                        cursor: pos,
+                        newestFirst: !oldestDir,
+                        limit: 16
+                    )
+                    guard let lastSeq = fetched.last?.sequence else { break }
+                    if oldestDir { cursor.oldestByPriority[priority] = lastSeq } else { cursor.newestByPriority[priority] = lastSeq }
+                    let unseen = fetched.filter { !attempted.contains($0.sequence) }
+                    if !unseen.isEmpty { return (unseen, oldestDir) }
+                    if fetched.count < 16 { break }
+                }
+            }
+        }
+        return nil
     }
 
     private func reconcileLocalBulk(
@@ -2533,6 +2655,8 @@ final class WatchRuntime {
                 let outcome = try await store.applyReconciliationResponse(response)
                 if !outcome.retryChunkIDs.isEmpty {
                     transport.allowFileReplay(chunkIDs: outcome.retryChunkIDs)
+                    fileScanCursor.clearPositions()
+                    audioBlockCursors.removeAll()
                 }
                 for deletion in outcome.deletions { try? await applyDeletion(deletion) }
                 for applied in outcome.receiptApplications {
@@ -2778,7 +2902,8 @@ final class WatchRuntime {
         let receiver = try await store.boundReceiver()
         let sampledAtUptime = ProcessInfo.processInfo.systemUptime
         let sampleUptime = observedSampleUptime
-        let sampled = epochID != nil && sampleUptime != nil
+        let activity = observedCaptureActivity
+        let sampled = (activity == .recording || activity == .preparing) && epochID != nil && sampleUptime != nil
         let device = WKInterfaceDevice.current()
         if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
         let rawBattery = device.batteryLevel
@@ -2847,9 +2972,10 @@ final class WatchRuntime {
     private func publishWidgetStatus() {
         guard let widgetPublisher else { return }
         let uptime = ProcessInfo.processInfo.systemUptime, date = Date()
-        let sampleAt = epochID == nil ? nil : observedSampleUptime.map { date.addingTimeInterval(-max(0, uptime - $0)) }
+        let activity = observedCaptureActivity
+        let sampleAt = (activity == .recording && epochID != nil) ? observedSampleUptime.map { date.addingTimeInterval(-max(0, uptime - $0)) } : nil
         let snapshot = WatchWidgetSnapshot(runtimeID: diagnosticRunID, generation: captureState.generation,
-            observedAt: date, sessionID: sessionID, activity: observedCaptureActivity,
+            observedAt: date, sessionID: sessionID, activity: activity,
             capturedDuration: sessionID == nil ? 0 : max(elapsedSeconds, sealedSeconds),
             pendingChunkCount: widgetHasQueueObservation ? pendingChunkCount : nil,
             lastSampleAt: sampleAt, revision: widgetRevision + 1)
@@ -2927,7 +3053,12 @@ final class WatchRuntime {
         if sessionID == deletion.sessionID {
             captureState.stop()
             captureRecovery.cancel()
-            try await finishEpoch(reason: .stopped, deletingSession: deletion.sessionID)
+            activeDeletingSessionID = deletion.sessionID
+            if let existing = finalizationTask {
+                try await existing.value
+            } else {
+                try await finishEpoch(reason: .stopped, deletingSession: deletion.sessionID)
+            }
             sessionID = nil
         }
         // The deletion and capture stop are durable; bulk file cleanup can wait for foreground recovery.
@@ -2984,6 +3115,21 @@ enum WatchTransportPolicy {
         return interactive ? FileAttemptLedger.interactiveStallLease : 300
     }
 
+    static func shouldRefreshPeerStatusForBacklog(
+        pendingChunkCount: Int,
+        phoneStatusAge: TimeInterval?,
+        hasLocalSync: Bool,
+        isReachable: Bool
+    ) -> Bool {
+        guard isReachable, pendingChunkCount > 0 else { return false }
+        guard let phoneStatusAge else { return true }
+        // When WCSession.updateApplicationContext is blocked during a staged companion update,
+        // passively pull status via sendMessage replyHandler so Watch discovers fresh LocalSync URLs
+        // and live pendingReceiptCount without waiting for user foreground interaction.
+        let stalenessThreshold: TimeInterval = hasLocalSync ? 180 : 120
+        return pendingChunkCount >= 6 && phoneStatusAge >= stalenessThreshold
+    }
+
     static func reconciliationTiming(
         interactive: Bool,
         baseGraceInterval: TimeInterval = 90
@@ -2994,8 +3140,14 @@ enum WatchTransportPolicy {
         return ReconciliationTiming(roundInterval: 300, graceInterval: max(baseGraceInterval, 300))
     }
 
-    static func shouldAllowInteractiveControl(interactive: Bool) -> Bool {
-        interactive
+    static func shouldAllowInteractiveControl(
+        interactive: Bool,
+        phonePendingReceiptCount: Int = 0,
+        isReachable: Bool = false
+    ) -> Bool {
+        // Above the <5 deferred receiptApplied batching threshold, allow one interactive reconcileRequest
+        // when reachable so blocked outbound transferUserInfo (e.g. staged companion update) drains via replyHandler.
+        interactive || (isReachable && phonePendingReceiptCount >= 6)
     }
 
     /// Once a receipt-applied batch has matured (5+ items or 300s old, or interactive/stopped/charging),

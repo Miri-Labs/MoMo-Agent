@@ -45,6 +45,7 @@
   };
   let jumpMotion = null;
   const jump = document.querySelector('#jump');
+  let nativeJumpEnabled = false, lastPostedJumpSig = null;
   let lastJumpHidden = jump.hidden, lastJumpText = jump.textContent, lastJumpHasNew = false, lastJumpAria = jump.getAttribute('aria-label') || '';
   let cachedScrollHeight = 0;
   let bubbleSyncFrame = null, bubbleSyncTimer = null, lastBubbleRegionsSig = null;
@@ -75,6 +76,7 @@
   const SVG_PENCIL = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.1 2.1L5.6 12.4 2.5 13.5l1.1-3.1 7.7-7.9Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const SVG_COPY = '<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><rect x="7" y="7" width="9" height="9" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M5 13H4.5A1.5 1.5 0 0 1 3 11.5v-7A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5V5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
   const SVG_COPY_DONE = '<svg aria-hidden="true" viewBox="0 0 20 20" fill="none"><path d="m5 10 3.2 3.2L15 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SVG_REPLY = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none"><path d="M6.2 4.2 2.4 8l3.8 3.8M2.8 8H9a4.2 4.2 0 0 1 4.2 4.2v.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const isAndroidPlatform = () => document.documentElement.dataset.platform === 'android';
   const post = (type, value) => window.webkit?.messageHandlers?.chat?.postMessage({ type, value });
   const escape = text => text.replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
@@ -407,17 +409,49 @@
     });
     if (payload && ctx.messageID) post('choiceDecision', payload);
   }
-  function isFeedbackEligiblePart(turn, part) {
+  function hasReplyableProse(text) {
+    if (!text) return false;
+    const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+    const kept = [];
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].replace(/^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*/, '').trim();
+      const fenceMatch = /^(`{3,}|~{3,})[ \t]*(.*)$/.exec(trimmed);
+      if (fenceMatch) {
+        const fenceChar = fenceMatch[1][0];
+        const fenceLen = fenceMatch[1].length;
+        const lang = fenceMatch[2].trim().split(/\s+/)[0].replace(/\\(.)/g, '$1').toLowerCase();
+        if (lang === 'momo-choices' || lang === 'language-momo-choices') {
+          i += 1;
+          while (i < lines.length) {
+            const end = lines[i].replace(/^(?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*/, '').trim();
+            if (end.length >= fenceLen && end.split('').every(ch => ch === fenceChar)) break;
+            i += 1;
+          }
+          continue;
+        }
+      }
+      kept.push(lines[i]);
+    }
+    return kept.join(' ').trim().length > 0;
+  }
+  function isSettledAssistantPart(turn, part) {
     const mid = String(part?.messageID || turn?.messageID || '');
     const state = String(part?.messageState || turn?.state || '');
-    return latest?.chatFeedbackSupported !== false
-      && turn?.role === 'assistant'
+    return turn?.role === 'assistant'
       && state === 'complete'
       && Boolean(part?.text && part.text.trim())
       && Boolean(mid)
       && !mid.startsWith('outgoing-')
       && !mid.startsWith('local-')
       && !mid.endsWith(':streaming');
+  }
+  function isFeedbackEligiblePart(turn, part) {
+    return latest?.chatFeedbackSupported !== false && isSettledAssistantPart(turn, part);
+  }
+  function isActionTriggerEligiblePart(turn, part) {
+    if (!isSettledAssistantPart(turn, part)) return false;
+    if (latest?.chatFeedbackSupported !== false) return true;
+    return !isAndroidPlatform() && hasReplyableProse(part?.text || '');
   }
   function reactionLabel(rid) {
     return ({
@@ -493,35 +527,51 @@
     });
   }
   function openReactionPopoverFor(messageID, row, wrap, turnNode, copyText) {
-    if (!messageID || !row || !wrap || latest?.chatFeedbackSupported === false) return;
+    const supportsFeedback = latest?.chatFeedbackSupported !== false;
+    const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);
+    if (!messageID || !row || !wrap || (!supportsFeedback && !canShowReply)) return;
     closeReactionPopover();
     const currentReaction = resolvedReactionForMessageID(messageID);
     const stack = element('div', 'momo-float-stack anim-pop');
     stack.dataset.reactionPopover = 'true';
     stack.dataset.messageId = messageID;
     stack.setAttribute('data-markdown-copy', 'exclude');
-    const pill = element('div', 'momo-pill-bar');
-    pill.setAttribute('role', 'toolbar');
-    pill.setAttribute('aria-label', t('表态'));
-    for (const rid of REACTION_ORDER) {
-      const slot = element('button', currentReaction === rid ? 'react-slot selected' : 'react-slot');
-      slot.type = 'button';
-      slot.dataset.action = 'pickReaction';
-      slot.dataset.messageId = messageID;
-      slot.dataset.reaction = rid;
-      slot.dataset.rid = rid;
-      const label = reactionLabel(rid);
-      slot.setAttribute('aria-label', label);
-      slot.setAttribute('aria-pressed', String(currentReaction === rid));
-      slot.title = label;
-      // Bundled static icon, never model HTML.
-      slot.innerHTML = PILL_ICONS[rid];
-      pill.append(slot);
+    if (supportsFeedback) {
+      const pill = element('div', 'momo-pill-bar');
+      pill.setAttribute('role', 'toolbar');
+      pill.setAttribute('aria-label', t('表态'));
+      for (const rid of REACTION_ORDER) {
+        const slot = element('button', currentReaction === rid ? 'react-slot selected' : 'react-slot');
+        slot.type = 'button';
+        slot.dataset.action = 'pickReaction';
+        slot.dataset.messageId = messageID;
+        slot.dataset.reaction = rid;
+        slot.dataset.rid = rid;
+        const label = reactionLabel(rid);
+        slot.setAttribute('aria-label', label);
+        slot.setAttribute('aria-pressed', String(currentReaction === rid));
+        slot.title = label;
+        // Bundled static icon, never model HTML.
+        slot.innerHTML = PILL_ICONS[rid];
+        pill.append(slot);
+      }
+      stack.append(pill);
     }
-    stack.append(pill);
     if (copyText) {
       const card = element('div', 'momo-action-card');
       card.setAttribute('role', 'menu');
+      if (canShowReply) {
+        const replyItem = element('button', 'menu-item');
+        replyItem.type = 'button';
+        replyItem.dataset.action = 'popoverReply';
+        replyItem.dataset.messageId = messageID;
+        replyItem.dataset.copyText = copyText;
+        replyItem.setAttribute('role', 'menuitem');
+        const replyIconWrap = element('span');
+        replyIconWrap.innerHTML = SVG_REPLY;
+        replyItem.append(replyIconWrap.firstChild, element('span', '', t('回复')));
+        card.append(replyItem);
+      }
       const copyItem = element('button', 'menu-item');
       copyItem.type = 'button';
       copyItem.dataset.action = 'popoverCopy';
@@ -547,6 +597,7 @@
         piece.chip.remove();
         piece.chip = null;
       }
+      piece.row?.classList.remove('has-chip');
       turnNode?.classList.toggle('has-reaction', Boolean(turnNode?.querySelector('.momo-tapback-chip')));
       return;
     }
@@ -558,6 +609,7 @@
       piece.wrap.append(chip);
       piece.chip = chip;
     }
+    piece.row?.classList.add('has-chip');
     piece.chip.dataset.messageId = messageID;
     if (piece.chip.dataset.rid !== valid) {
       piece.chip.dataset.rid = valid;
@@ -938,18 +990,40 @@
       const busy = currentBusy && !completed;
       if (turn.role === 'user') {
         const showReceipt = ['delivered','read'].includes(turn.delivery) && index === receiptIndex && !items.slice(index + 1).some(item => item.role === 'assistant');
-        const signature = JSON.stringify([turn.text, turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size])]);
+        const replySig = turn.replyTo ? [turn.replyTo.message_id || turn.replyTo.messageID || '', turn.replyTo.role || '', turn.replyTo.excerpt || ''] : null;
+        const signature = JSON.stringify([turn.text, replySig, turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size])]);
         if (view.userSignature !== signature) {
           const firstBubble = view.userSignature === undefined;
           view.userSignature = signature;
           const nodes = [];
+          const replyRef = turn.replyTo;
+          const replyTargetID = replyRef?.message_id || replyRef?.messageID || '';
+          const replyExcerpt = replyRef?.excerpt || '';
+          if (replyTargetID && replyExcerpt) {
+            const quoteBtn = element('button', 'reply-quote');
+            quoteBtn.type = 'button';
+            quoteBtn.dataset.action = 'jumpToReply';
+            quoteBtn.dataset.replyTarget = replyTargetID;
+            quoteBtn.setAttribute('data-markdown-copy', 'exclude');
+            const senderName = replyRef.role === 'user' ? t('你') : 'MoMo';
+            quoteBtn.setAttribute('aria-label', `${t('回复')} ${senderName}：${replyExcerpt}`);
+            const bar = element('span', 'reply-quote-bar');
+            const body = element('span', 'reply-quote-body');
+            const head = element('span', 'reply-quote-head');
+            const icon = element('span', 'reply-quote-icon');
+            icon.innerHTML = SVG_REPLY;
+            head.append(icon, element('span', 'reply-quote-sender', senderName));
+            body.append(head, element('span', 'reply-quote-excerpt', replyExcerpt));
+            quoteBtn.append(bar, body);
+            nodes.push(quoteBtn);
+          }
           if (turn.attachments.length) {
             const attachments = element('div','message-attachments');
             for (const item of turn.attachments) {
               const card = element('button','message-attachment');
               card.type = 'button'; card.setAttribute('aria-label',t("预览{0}", item.name || t("附件")));
               card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
-              if (typeof item.preview === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(item.preview)) {
+              if (isSafeImageDataURL(item.preview)) {
                 card.classList.add('is-image');
                 const image = element('img','attachment-preview'); image.src = item.preview; image.alt = ''; image.decoding = 'async'; card.append(image);
               } else {
@@ -962,6 +1036,8 @@
           }
           const bubble = element('div','user-bubble',turn.text);
           bubble.dataset.bubbleId = `${turn.id}:user`;
+          bubble.dataset.messageId = turn.messageID || turn.id;
+          bubble.dataset.canonicalMessageId = turn.canonicalMessageID || turn.messageID || turn.id;
           bubble.dataset.copyText = turn.text;
           if (!hydrated && !prepending && firstBubble && !replacingOutgoing) bubble.classList.add('user-enter');
           if (turn.text) {
@@ -1018,6 +1094,7 @@
       view.node.remove();
       views.delete(id);
     }
+    syncBubbleSpineGroups();
     cachedScrollHeight = 0;
     if ((collapsed || prepending || loaderWillChange) && anchor?.isConnected) {
       const top = scrollY + anchor.getBoundingClientRect().top - anchorTop;
@@ -1028,6 +1105,74 @@
       }
     }
     syncResponseFooter(items.at(-1), core.responseActivity(items,latest.busy && !latest.stopped,latest.stopped ? 'idle' : latest.contextState));
+  }
+  function syncBubbleSpineGroups() {
+    const entries = [];
+    const turnNodes = [...root.children];
+    for (let tIdx = 0; tIdx < turnNodes.length; tIdx++) {
+      const turnNode = turnNodes[tIdx];
+      if (!turnNode.classList.contains('turn')) continue;
+      turnNode.removeAttribute('data-group-cont');
+      if (turnNode.dataset.hasTimestamp === 'true') {
+        entries.push({ kind: 'break' });
+      }
+      if (turnNode.classList.contains('system')) {
+        entries.push({ kind: 'break' });
+        continue;
+      }
+      if (turnNode.classList.contains('user')) {
+        if (turnNode.querySelector('.message-attachments, .reply-quote')) {
+          entries.push({ kind: 'break' });
+        }
+        const bubble = turnNode.querySelector('.user-bubble');
+        if (bubble) {
+          entries.push({ kind: 'bubble', role: 'user', node: bubble, turnNode, turnKey: tIdx });
+        } else {
+          entries.push({ kind: 'break' });
+        }
+        if (turnNode.querySelector('.delivery-failure')) {
+          entries.push({ kind: 'break' });
+        }
+        continue;
+      }
+      if (turnNode.classList.contains('assistant')) {
+        const parts = turnNode.querySelector(':scope > .parts');
+        if (parts) {
+          for (const child of parts.children) {
+            if (child.classList.contains('assistant-bubble-row')) {
+              const prose = child.querySelector(':scope > .assistant-bubble-wrap > section.prose');
+              if (prose) {
+                entries.push({ kind: 'bubble', role: 'assistant', node: prose, turnNode, turnKey: tIdx });
+                continue;
+              }
+            }
+            entries.push({ kind: 'break' });
+          }
+        }
+        const attachments = turnNode.querySelector(':scope > .assistant-attachments');
+        if (attachments) {
+          for (const card of attachments.children) {
+            if (card.classList.contains('assistant-card')) {
+              entries.push({ kind: 'bubble', role: 'assistant', node: card, turnNode, turnKey: tIdx });
+            } else {
+              entries.push({ kind: 'break' });
+            }
+          }
+        }
+        const actions = turnNode.querySelector(':scope > .actions');
+        if (actions && !actions.hidden) {
+          entries.push({ kind: 'break' });
+        }
+      }
+    }
+    const positions = core.computeBubblePositions(entries);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const info = positions[i];
+      if (!info || entry.kind !== 'bubble') continue;
+      if (entry.node.dataset.pos !== info.pos) entry.node.dataset.pos = info.pos;
+      if (info.continuesToNextTurn) entry.turnNode.dataset.groupCont = 'true';
+    }
   }
   function desiredHistoryLoaderState() {
     if (!latest || !latest.hasOlderMessages) return { kind: 'hidden', text: '' };
@@ -1080,6 +1225,7 @@
         piece.messageID = partMessageID;
         piece.node.dataset.bubbleId = `${turn.id}:${part.id}`;
         piece.node.dataset.messageId = partMessageID;
+        piece.node.dataset.canonicalMessageId = partMessageID;
         piece.node.dataset.copyText = part.text;
         patchMarkdown(piece,piece.shown,piece.streaming,!hydrated);
       } else {
@@ -1096,20 +1242,27 @@
       view.pieces.delete(id);
     }
     syncChoiceCardsForTurn(view, turn);
-    // Bind reactions per distinct assistant message ID so multi-message turns (e.g. interim m1 + final m2)
+    // Bind reactions & hover actions per distinct assistant message ID so multi-message turns
     // keep each message's Tapback chip, side trigger, and bubble attribution independent (NB2).
-    const feedbackEntryByMessage = new Map();
+    const actionEntryByMessage = new Map();
     for (const part of turn.parts) {
-      if (part.type !== 'text' || !isFeedbackEligiblePart(turn, part)) continue;
+      if (part.type !== 'text' || !isActionTriggerEligiblePart(turn, part)) continue;
       const partMid = String(part.messageID || turn.messageID || '');
       const piece = view.pieces.get(part.id);
-      if (piece && partMid) feedbackEntryByMessage.set(partMid, { piece, part, messageID: partMid });
+      if (piece && partMid) {
+        actionEntryByMessage.set(partMid, {
+          piece,
+          part,
+          messageID: partMid,
+          canFeedback: isFeedbackEligiblePart(turn, part)
+        });
+      }
     }
     const activePieceToEntry = new Map();
     const feedbackPieces = new Map();
-    for (const entry of feedbackEntryByMessage.values()) {
+    for (const entry of actionEntryByMessage.values()) {
       activePieceToEntry.set(entry.piece, entry);
-      feedbackPieces.set(entry.messageID, entry.piece);
+      if (entry.canFeedback) feedbackPieces.set(entry.messageID, entry.piece);
     }
     view.feedbackPieces = feedbackPieces;
     let turnHasReaction = false;
@@ -1117,11 +1270,11 @@
       if (piece.type !== 'text') continue;
       const entry = activePieceToEntry.get(piece);
       if (entry) {
-        const activeReaction = resolvedReactionForMessageID(entry.messageID, entry.part.reaction || null);
+        const activeReaction = entry.canFeedback ? resolvedReactionForMessageID(entry.messageID, entry.part.reaction || null) : null;
         if (activeReaction) turnHasReaction = true;
-        syncTapbackChip(piece, view.node, entry.messageID, true, activeReaction, false);
+        syncTapbackChip(piece, view.node, entry.messageID, entry.canFeedback, activeReaction, false);
         syncSideTrigger(piece, entry.messageID, true, entry.part.text);
-        if (openReactionPopover?.messageID === entry.messageID) {
+        if (openReactionPopover?.messageID === entry.messageID && entry.canFeedback) {
           syncOpenPopoverSelection(entry.messageID, activeReaction);
         }
       } else {
@@ -1130,11 +1283,15 @@
       }
     }
     view.node.classList.toggle('has-reaction', turnHasReaction);
-    if (openReactionPopover?.turnNode === view.node && !feedbackPieces.has(openReactionPopover.messageID)) {
+    if (openReactionPopover?.turnNode === view.node && !actionEntryByMessage.has(openReactionPopover.messageID)) {
       closeReactionPopover();
     }
     if (turn.attachments.length) {
-      const attachmentSignature = JSON.stringify(turn.attachments.map(item => [item.attachmentID,item.name,item.preview,item.format,item.size]));
+      const attachmentSignature = JSON.stringify(turn.attachments.map(item => [
+        item.attachmentID, item.name, item.title, item.preview, item.kind, item.cardKind,
+        item.format, item.size, item.duration, item.aspectRatio, item.excerpt,
+        item.isGenerating, item.htmlPreview
+      ]));
       if (view.attachmentSignature !== attachmentSignature) {
         view.attachmentSignature = attachmentSignature;
         if (!view.assistantAttachments) {
@@ -1142,30 +1299,11 @@
           view.assistantAttachments.setAttribute('data-markdown-copy','exclude');
           view.node.insertBefore(view.assistantAttachments, view.actions || null);
         }
-        const cards = [];
-        for (const item of turn.attachments) {
-          const card = element('button','assistant-attachment');
-          card.type = 'button';
-          const nameText = item.name || t("附件");
-          const fmtRaw = String(item.format || '').trim();
-          const fmtLower = fmtRaw.toLowerCase();
-          if (fmtLower) card.dataset.format = fmtLower;
-          card.setAttribute('aria-label',t("预览{0}", nameText));
-          card.addEventListener('click',() => post('attachment',{attachmentID:item.attachmentID,sessionID:latest.sessionID}));
-          const badge = element('span','assistant-attachment-badge',fmtRaw || t("文件"));
-          const info = element('span','assistant-attachment-info');
-          info.append(
-            element('span','assistant-attachment-name',nameText),
-            element('span','assistant-attachment-meta',item.size ? `${item.size} · ${t("点击查看")}` : t("点击查看"))
-          );
-          const chevron = element('span','assistant-attachment-chevron','›');
-          chevron.setAttribute('aria-hidden','true');
-          card.append(badge, info, chevron);
-          cards.push(card);
-        }
+        const cards = turn.attachments.map(item => buildAssistantAttachmentCard(item, view.node));
         view.assistantAttachments.replaceChildren(...cards);
       }
     } else if (view.assistantAttachments) {
+      closeCardMenus();
       view.assistantAttachments.remove();
       view.assistantAttachments = null;
       view.attachmentSignature = null;
@@ -1205,6 +1343,18 @@
     responseSlot.dataset.reserved = String(!latest.stopped && last?.role === 'user' && last.delivery !== 'failed');
     working.hidden = !waiting && !contextLabel;
     working.dataset.phase = waiting ? 'waiting' : activity;
+    const lastTurnEl = root.lastElementChild;
+    const waitingFollowsAssistant = Boolean(
+      waiting
+      && lastTurnEl?.classList.contains('assistant')
+      && !(lastTurnEl.querySelector(':scope > .actions') && !lastTurnEl.querySelector(':scope > .actions').hidden)
+      && Boolean(
+        lastTurnEl.querySelector(':scope > .assistant-attachments > .assistant-card:last-child')
+        || lastTurnEl.querySelector(':scope > .parts > .assistant-bubble-row:last-child')
+      )
+    );
+    if (waitingFollowsAssistant) root.dataset.waitingFollowsAssistant = 'true';
+    else root.removeAttribute('data-waiting-follows-assistant');
     updateWaiting(waiting ? `${session}:${last?.id || 'new'}` : null,last?.role === 'assistant');
     if (contextLabel) working.querySelector('.working-label').textContent = contextLabel;
     working.querySelector('.working-label').classList.toggle('activity-shimmer',activity !== 'contextFailed');
@@ -1243,6 +1393,7 @@
     const currentBusy = latest.busy;
     const completed = core.replyFinished(turn, currentBusy);
     patchAssistantTurn(view, turn, currentBusy && !completed, completed, false);
+    syncBubbleSpineGroups();
     cachedScrollHeight = 0;
     syncResponseFooter(turn, core.responseActivity([turn], latest.busy && !latest.stopped, latest.stopped ? 'idle' : latest.contextState));
     return true;
@@ -1413,9 +1564,87 @@
       updateJump();
     }
   }
+  function canonicalMessageID(raw) {
+    const trimmed = String(raw || '').trim();
+    if (trimmed.endsWith(':user')) {
+      const prefix = trimmed.slice(0, -5);
+      if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(prefix)) {
+        return 'user-' + prefix.toLowerCase();
+      }
+    }
+    return trimmed;
+  }
   function messageAnchor(id) {
-    const row = [...root.children].find(node => JSON.parse(node.dataset.sourceIds || '[]').includes(id));
-    return row && ([...row.querySelectorAll('[data-source-message]')].find(node => node.dataset.sourceMessage === id) || row);
+    const targetCanonical = canonicalMessageID(id);
+    const row = [...root.children].find(node =>
+      JSON.parse(node.dataset.sourceIds || '[]').some(candidate => candidate === id || canonicalMessageID(candidate) === targetCanonical)
+    );
+    if (!row) return null;
+    const partMatch = [...row.querySelectorAll('[data-source-message]')].find(node =>
+      node.dataset.sourceMessage === id || canonicalMessageID(node.dataset.sourceMessage) === targetCanonical
+    );
+    return partMatch || row.querySelector('.user-bubble, section.prose') || row;
+  }
+  let pendingQuoteJumpID = null;
+  let pendingQuoteJumpRemainingPages = 0;
+  let quoteHighlightTimer = null;
+  let quoteScrollEndCleanup = null;
+  function cancelPendingQuoteHighlight() {
+    if (quoteHighlightTimer !== null) { clearTimeout(quoteHighlightTimer); quoteHighlightTimer = null; }
+    if (quoteScrollEndCleanup) { quoteScrollEndCleanup(); quoteScrollEndCleanup = null; }
+  }
+  function flashQuoteHighlight(anchor) {
+    if (!anchor) return;
+    const target = anchor.matches('.user-bubble, section.prose') ? anchor : (anchor.querySelector('.user-bubble, section.prose') || anchor);
+    target.classList.remove('quote-highlight');
+    void target.offsetWidth;
+    target.classList.add('quote-highlight');
+    setTimeout(() => { target.classList.remove('quote-highlight'); }, 950);
+  }
+  function jumpToQuotedMessage(id, allowLoadOlder = true) {
+    const anchor = messageAnchor(id);
+    if (!anchor) {
+      if (allowLoadOlder && latest?.hasOlderMessages && !latest.olderMessagesError) {
+        pendingQuoteJumpID = id;
+        pendingQuoteJumpRemainingPages = 3;
+        if (!latest.loadingOlderMessages && !loadingOlder) requestOlderMessages();
+      }
+      return false;
+    }
+    pendingQuoteJumpID = null;
+    pendingQuoteJumpRemainingPages = 0;
+    cancelPendingQuoteHighlight();
+    const rect = anchor.getBoundingClientRect();
+    const alreadyVisible = rect.top >= headerInset() + 8 && rect.bottom <= window.innerHeight - 8;
+    if (alreadyVisible) {
+      flashQuoteHighlight(anchor);
+      return true;
+    }
+    hasUserScrolled = true;
+    cancelScrollIntent(); pin.pinned = false;
+    const desiredTop = Math.max(0, Math.min(maximumScrollTop(true), scrollY + rect.top - (window.innerHeight - rect.height) * 0.42));
+    const instant = reduced || motionPreference.matches;
+    nativeScrollTo({ top: desiredTop, behavior: instant ? 'auto' : 'smooth' });
+    pin.top = desiredTop;
+    if (maximumScrollTop() - desiredTop <= 8) pin.pinned = true;
+    if (instant || Math.abs(desiredTop - scrollY) <= 4) {
+      flashQuoteHighlight(anchor);
+    } else {
+      let fired = false;
+      const fire = () => {
+        if (fired) return;
+        fired = true;
+        cancelPendingQuoteHighlight();
+        flashQuoteHighlight(messageAnchor(id) || anchor);
+      };
+      const onScrollEnd = () => fire();
+      window.addEventListener('scrollend', onScrollEnd, { once: true });
+      quoteScrollEndCleanup = () => window.removeEventListener('scrollend', onScrollEnd);
+      quoteHighlightTimer = setTimeout(fire, 380);
+    }
+    updateJump();
+    scheduleReadingPosition();
+    return true;
   }
   function showMessage(id, guardEntry = false) {
     const anchor = messageAnchor(id);
@@ -1455,6 +1684,18 @@
       openingChat = false;
     }
   }
+  function postNativeJumpState(visible, hasNew, label, ariaLabel) {
+    if (!nativeJumpEnabled) return;
+    const sig = `${visible ? 1 : 0}|${hasNew ? 1 : 0}|${label}|${ariaLabel}`;
+    if (sig === lastPostedJumpSig) return;
+    lastPostedJumpSig = sig;
+    post('jumpState', {
+      visible,
+      hasNew,
+      label,
+      accessibilityLabel: ariaLabel
+    });
+  }
   function updateJump() {
     const nextHidden = pin.pinned || maximumScrollTop() - scrollY <= 8;
     if (nextHidden !== lastJumpHidden) {
@@ -1479,6 +1720,7 @@
       jump.setAttribute('aria-label', nextAria);
       lastJumpAria = nextAria;
     }
+    postNativeJumpState(!nextHidden, hasNew, label, nextAria);
   }
   function firstVisibleTurnIndex(children, minBottom) {
     let lo = 0, hi = children.length;
@@ -1533,6 +1775,7 @@
       root.setAttribute('aria-label', t('聊天记录'));
       lastJumpAria = t('回到最新消息');
       jump.setAttribute('aria-label', lastJumpAria);
+      lastPostedJumpSig = null;
       closeReactionPopover();
       views.clear(); root.replaceChildren();
       choiceSpecs.clear(); choiceCardContext.clear();
@@ -1587,14 +1830,42 @@
     const isDesktop = !!snapshot.appearance.desktopHeader;
     document.documentElement.toggleAttribute('data-desktop', isDesktop);
     document.documentElement.toggleAttribute('data-desktop-edge', isDesktop && nextInset > 0);
+    const nextNativeJump = !!snapshot.appearance.nativeJump;
+    const nativeJumpChanged = nextNativeJump !== nativeJumpEnabled;
+    nativeJumpEnabled = nextNativeJump;
+    document.documentElement.dataset.nativeJump = String(nextNativeJump);
+    if (nextNativeJump) {
+      jump.setAttribute('aria-hidden', 'true');
+      jump.tabIndex = -1;
+    } else {
+      jump.removeAttribute('aria-hidden');
+      jump.removeAttribute('tabindex');
+    }
+    if (nativeJumpChanged) lastPostedJumpSig = null;
     document.documentElement.style.setProperty('--header-inset', nextInset + 'px');
     document.documentElement.style.setProperty('--scale',Math.max(.8,Math.min(3.2,snapshot.appearance.scale)));
     const wasFirst = first;
     renderTurns(first); first = false;
+    if (nativeJumpChanged) updateJump();
     const prependedOlderPage = previousFirstID !== null && snapshot.messages.length > previousMessageCount && snapshot.messages[0]?.id !== previousFirstID;
     if (prependedOlderPage || !snapshot.hasOlderMessages || (!snapshot.loadingOlderMessages && snapshot.olderMessagesError)) {
       loadingOlder = false;
       clearTimeout(loadingOlderTimer); loadingOlderTimer = null;
+    }
+    if (sessionChanged) {
+      pendingQuoteJumpID = null;
+      pendingQuoteJumpRemainingPages = 0;
+      cancelPendingQuoteHighlight();
+    } else if (pendingQuoteJumpID) {
+      if (messageAnchor(pendingQuoteJumpID)) {
+        jumpToQuotedMessage(pendingQuoteJumpID, false);
+      } else if (prependedOlderPage && pendingQuoteJumpRemainingPages > 1 && snapshot.hasOlderMessages && !snapshot.loadingOlderMessages && !snapshot.olderMessagesError) {
+        pendingQuoteJumpRemainingPages -= 1;
+        requestOlderMessages();
+      } else if (!snapshot.hasOlderMessages || snapshot.olderMessagesError || (prependedOlderPage && pendingQuoteJumpRemainingPages <= 1)) {
+        pendingQuoteJumpID = null;
+        pendingQuoteJumpRemainingPages = 0;
+      }
     }
     if (snapshot.focus) {
       focusNotification(snapshot.focus);
@@ -1671,7 +1942,9 @@
         regions.push({
           id: node.dataset.bubbleId || '',
           messageID: node.dataset.messageId || '',
+          canonicalMessageID: node.dataset.canonicalMessageId || node.dataset.messageId || '',
           isUser: node.classList.contains('user-bubble'),
+          pos: node.dataset.pos || 'single',
           x: r.left - ox,
           y: r.top - oy,
           vpX: r.left,
@@ -1843,7 +2116,9 @@
       hit: true,
       id: bubble.dataset.bubbleId || '',
       messageID: bubble.dataset.messageId || '',
+      canonicalMessageID: bubble.dataset.canonicalMessageId || bubble.dataset.messageId || '',
       isUser: bubble.classList.contains('user-bubble'),
+      pos: bubble.dataset.pos || 'single',
       isLink: Boolean(target.closest('a,button,summary,input,.momo-choice-card')),
       docX: r.left - docRect.left,
       docY: r.top - docRect.top,
@@ -1859,6 +2134,235 @@
       selectedText: (window.getSelection()?.toString() || '').trim()
     });
   }, { passive: true });
+  let openCardMenuState = null;
+  function closeCardMenus() {
+    if (!openCardMenuState) return;
+    openCardMenuState.popover.classList.remove('open');
+    openCardMenuState.card.classList.remove('card-menu-open');
+    openCardMenuState.trigger.setAttribute('aria-expanded', 'false');
+    if (openCardMenuState.turnNode && openReactionPopover?.turnNode !== openCardMenuState.turnNode) {
+      openCardMenuState.turnNode.classList.remove('popover-open');
+    }
+    openCardMenuState = null;
+  }
+  function isSafeImageDataURL(value) {
+    return typeof value === 'string' && /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(value);
+  }
+  function clampedMediaRatio(raw, fallback) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return Math.min(1.85, Math.max(0.62, raw));
+    }
+    return fallback;
+  }
+  function openAttachmentAction(attachmentID, action) {
+    closeCardMenus();
+    if (!attachmentID) return;
+    const payload = { attachmentID, sessionID: latest.sessionID };
+    if (action && action !== 'preview') payload.action = action;
+    post('attachment', payload);
+  }
+  function makeCardFileIconSVG(kind) {
+    if (kind === 'html' || kind === 'story') {
+      return '<svg viewBox="0 0 32 36" width="32" height="36" fill="none" aria-hidden="true"><path d="M4 5a4 4 0 0 1 4-4h12l8 8v22a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V5Z" fill="var(--surface-hover)" stroke="var(--line-strong)" stroke-width="0.75"/><path d="M20 1v6a2 2 0 0 0 2 2h6l-8-8Z" fill="var(--line-strong)"/><rect x="9.5" y="15.5" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.78"/><rect x="17" y="15.5" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.45"/><rect x="9.5" y="23" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.45"/><rect x="17" y="23" width="5.5" height="5.5" rx="1.4" fill="var(--ink)" opacity="0.78"/></svg>';
+    }
+    return '<svg viewBox="0 0 32 36" width="32" height="36" fill="none" aria-hidden="true"><path d="M4 5a4 4 0 0 1 4-4h12l8 8v22a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V5Z" fill="var(--surface-hover)" stroke="var(--line-strong)" stroke-width="0.75"/><path d="M20 1v6a2 2 0 0 0 2 2h6l-8-8Z" fill="var(--line-strong)"/><path d="M9.5 17.5h13M9.5 22h13M9.5 26.5h8.5" stroke="var(--ink)" stroke-width="1.5" stroke-linecap="round" opacity="0.72"/></svg>';
+  }
+  function makeCardMenuItem(iconSVG, label, onSelect) {
+    const item = element('button', 'card-menu-item');
+    item.type = 'button';
+    item.setAttribute('role', 'menuitem');
+    item.innerHTML = iconSVG;
+    item.append(document.createTextNode(label));
+    item.addEventListener('click', event => {
+      event.stopPropagation();
+      onSelect();
+    });
+    return item;
+  }
+  function buildAssistantAttachmentCard(item, turnNode) {
+    const cardKind = core.classifyAttachmentCard(item);
+    const nameText = item.name || t("附件");
+    const cleanTitle = item.title || core.stripFileExtension(nameText) || nameText;
+    const fmtRaw = String(item.format || '').trim();
+    const fmtLabel = fmtRaw || (cardKind === 'html' ? 'HTML' : cardKind === 'markdown' ? 'Markdown' : cardKind === 'video' ? 'MP4' : t("文件"));
+    const subMeta = [fmtLabel, item.size].filter(Boolean).join(' · ');
+
+    if (cardKind === 'generating') {
+      const gen = element('div', 'assistant-card assistant-gen-card');
+      gen.dataset.cardKind = 'generating';
+      const prev = element('div', 'momo-gen-preview');
+      prev.append(element('span', '', cleanTitle || t("正在生成文件…")));
+      const bar = element('div', 'momo-gen-bar');
+      bar.append(element('span'));
+      const row = element('div', 'momo-gen-row');
+      row.append(element('span', '', subMeta || t("正在生成文件…")));
+      gen.append(prev, bar, row);
+      return gen;
+    }
+
+    if (cardKind === 'image') {
+      const btn = element('button', 'assistant-card assistant-media-photo');
+      btn.type = 'button';
+      btn.dataset.cardKind = 'image';
+      btn.setAttribute('aria-label', t("预览{0}", nameText));
+      const ratio = clampedMediaRatio(item.aspectRatio, 0);
+      if (ratio > 0) btn.style.setProperty('--media-ratio', String(ratio));
+      btn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      if (isSafeImageDataURL(item.preview)) {
+        const img = element('img', 'assistant-media-photo-img');
+        img.src = item.preview;
+        img.alt = cleanTitle;
+        img.decoding = 'async';
+        btn.append(img);
+      } else {
+        const ph = element('div', 'assistant-media-photo-placeholder');
+        ph.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="m21 16-5-5-6 6-2.5-2.5L3 19"/></svg>';
+        ph.append(element('span', '', cleanTitle || t("查看图片")));
+        btn.append(ph);
+      }
+      return btn;
+    }
+
+    if (cardKind === 'video') {
+      const btn = element('button', 'assistant-card assistant-media-video');
+      btn.type = 'button';
+      btn.dataset.cardKind = 'video';
+      btn.setAttribute('aria-label', `${t("播放视频")} ${cleanTitle}`);
+      const ratio = clampedMediaRatio(item.aspectRatio, 1.6);
+      btn.style.setProperty('--media-ratio', String(ratio));
+      btn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      if (isSafeImageDataURL(item.preview)) {
+        const poster = element('img', 'assistant-media-video-poster');
+        poster.src = item.preview;
+        poster.alt = cleanTitle;
+        poster.decoding = 'async';
+        btn.append(poster);
+      } else {
+        btn.append(element('div', 'assistant-media-video-fallback'));
+      }
+      btn.append(element('div', 'video-scrim'));
+      const orb = element('div', 'video-play-orb');
+      orb.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7.5 5.2v13.6L19 12 7.5 5.2Z"/></svg>';
+      btn.append(orb);
+      if (item.duration) {
+        btn.append(element('span', 'video-duration', item.duration));
+      }
+      return btn;
+    }
+
+    const isHtml = cardKind === 'html' || cardKind === 'story';
+    const card = element('div', `assistant-card ${isHtml ? 'assistant-stage-card' : 'assistant-doc-card'}`);
+    card.dataset.cardKind = cardKind;
+    if (fmtRaw) card.dataset.format = fmtRaw.toLowerCase();
+    const inner = element('div', 'momo-stage-inner');
+
+    if (isHtml) {
+      const stageBtn = element('button', 'momo-stage-viewport-btn');
+      stageBtn.type = 'button';
+      stageBtn.setAttribute('aria-label', t("预览{0}", nameText));
+      stageBtn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      const viewport = element('div', 'momo-stage-viewport');
+      const safeSrcdoc = item.htmlPreview?.inlineHTML ? core.sanitizeHtmlPreviewSrcdoc(item.htmlPreview.inlineHTML) : '';
+      if (isSafeImageDataURL(item.preview)) {
+        viewport.classList.add('is-snapshot');
+        const snap = element('img', 'momo-stage-snapshot-img');
+        snap.src = item.preview;
+        snap.alt = cleanTitle;
+        snap.decoding = 'async';
+        viewport.append(snap);
+      } else if (safeSrcdoc) {
+        viewport.classList.add('is-iframe');
+        const iframe = document.createElement('iframe');
+        iframe.className = 'momo-stage-iframe';
+        iframe.setAttribute('sandbox', '');
+        iframe.setAttribute('loading', 'lazy');
+        iframe.setAttribute('tabindex', '-1');
+        iframe.setAttribute('aria-hidden', 'true');
+        iframe.title = cleanTitle;
+        iframe.srcdoc = safeSrcdoc;
+        viewport.append(iframe);
+      } else {
+        viewport.classList.add('is-mock');
+        const badgeRow = element('div', 'momo-mini-badge-row');
+        badgeRow.append(element('span', 'momo-mini-pill', item.htmlPreview?.badge || t("交互页面预览")));
+        viewport.append(badgeRow);
+        viewport.append(element('div', 'momo-mini-h', item.htmlPreview?.heading || cleanTitle));
+        if (item.htmlPreview?.summary) {
+          viewport.append(element('div', 'momo-mini-p', item.htmlPreview.summary));
+        }
+        const actions = Array.isArray(item.htmlPreview?.actions) ? item.htmlPreview.actions.filter(Boolean).slice(0, 2) : [];
+        if (actions.length) {
+          const miniCard = element('div', 'momo-mini-card');
+          const actRow = element('div', 'momo-mini-actions');
+          actions.forEach((label, idx) => actRow.append(element('span', idx === 0 ? 'momo-mini-cta' : 'momo-mini-ghost', label)));
+          miniCard.append(actRow);
+          viewport.append(miniCard);
+        }
+      }
+      stageBtn.append(viewport);
+      inner.append(stageBtn);
+    } else if (item.excerpt) {
+      const exBtn = element('button', 'momo-doc-excerpt-btn');
+      exBtn.type = 'button';
+      exBtn.setAttribute('aria-label', t("预览{0}", nameText));
+      exBtn.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+      const box = element('div', 'momo-doc-excerpt-box');
+      box.append(element('div', 'momo-doc-excerpt', item.excerpt));
+      exBtn.append(box);
+      inner.append(exBtn);
+    }
+
+    const foot = element('div', 'momo-card-foot');
+    const footMain = element('button', 'momo-card-foot-main');
+    footMain.type = 'button';
+    footMain.setAttribute('aria-label', t("预览{0}", nameText));
+    footMain.addEventListener('click', () => openAttachmentAction(item.attachmentID, 'preview'));
+    const iconWrap = element('span', 'momo-file-icon');
+    iconWrap.innerHTML = makeCardFileIconSVG(cardKind);
+    const metaWrap = element('span', 'momo-file-meta');
+    metaWrap.append(
+      element('span', 'momo-file-title', cleanTitle),
+      element('span', 'momo-file-sub', subMeta || fmtLabel)
+    );
+    footMain.append(iconWrap, metaWrap);
+
+    const moreBtn = element('button', 'momo-more-trigger', '···');
+    moreBtn.type = 'button';
+    moreBtn.setAttribute('aria-label', t("更多操作"));
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.setAttribute('aria-expanded', 'false');
+
+    const popover = element('div', 'card-menu-popover');
+    popover.setAttribute('role', 'menu');
+    const iconExpand = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>';
+    const iconCode = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/></svg>';
+    const iconShare = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M8 10V2.5M5 5.5 8 2.5l3 3M3 9.5v3a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3"/></svg>';
+    popover.append(makeCardMenuItem(iconExpand, isHtml ? t("全屏交互预览") : t("阅读全文"), () => openAttachmentAction(item.attachmentID, 'preview')));
+    if (isHtml || cardKind === 'markdown') {
+      popover.append(makeCardMenuItem(iconCode, t("查看源码"), () => openAttachmentAction(item.attachmentID, 'source')));
+    }
+    popover.append(makeCardMenuItem(iconShare, t("分享 / 导出"), () => openAttachmentAction(item.attachmentID, 'export')));
+
+    moreBtn.addEventListener('click', event => {
+      event.stopPropagation();
+      const wasOpen = openCardMenuState?.popover === popover;
+      closeReactionPopover();
+      closeCardMenus();
+      if (!wasOpen) {
+        popover.classList.add('open');
+        card.classList.add('card-menu-open');
+        moreBtn.setAttribute('aria-expanded', 'true');
+        if (turnNode) turnNode.classList.add('popover-open');
+        openCardMenuState = { popover, card, trigger: moreBtn, turnNode };
+      }
+    });
+
+    foot.append(footMain, moreBtn);
+    inner.append(foot);
+    card.append(inner, popover);
+    return card;
+  }
+
   document.addEventListener('click',event => {
     const target = event.target;
     const activeInput = activeDeclineReasonInput();
@@ -1867,6 +2371,9 @@
     }
     if (openReactionPopover && (!(target instanceof Element) || (!target.closest('[data-reaction-popover]') && !target.closest('[data-action="openReactionPopover"]')))) {
       closeReactionPopover();
+    }
+    if (openCardMenuState && (!(target instanceof Element) || (!target.closest('.card-menu-popover') && !target.closest('.momo-more-trigger')))) {
+      closeCardMenus();
     }
     if (!(target instanceof Element)) return;
     const anchor = target.closest('a');
@@ -1911,7 +2418,6 @@
       return;
     }
     if (action.dataset.action === 'openReactionPopover') {
-      if (latest?.chatFeedbackSupported === false) return;
       const messageID = action.dataset.messageId || '';
       if (!messageID) return;
       if (openReactionPopover?.messageID === messageID) {
@@ -1937,6 +2443,20 @@
       const messageID = action.dataset.messageId || '';
       if (!messageID) return;
       applyMessageReaction(messageID, null, false);
+      return;
+    }
+    if (action.dataset.action === 'popoverReply') {
+      const messageID = action.dataset.messageId || '';
+      const value = action.dataset.copyText || '';
+      if (messageID && value) {
+        post('replyToMessage', { sessionID: session, messageID, role: 'assistant', text: value });
+      }
+      closeReactionPopover();
+      return;
+    }
+    if (action.dataset.action === 'jumpToReply') {
+      const targetID = action.dataset.replyTarget || '';
+      if (targetID) jumpToQuotedMessage(targetID);
       return;
     }
     if (action.dataset.action === 'popoverCopy') {
@@ -2048,6 +2568,11 @@
     if (saveBtn) saveBtn.disabled = !target.value.trim();
   });
   document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && openCardMenuState) {
+      event.preventDefault();
+      closeCardMenus();
+      return;
+    }
     if (event.key === 'Escape' && openReactionPopover) {
       event.preventDefault();
       closeReactionPopover();
@@ -2120,7 +2645,11 @@
     }
     follow();
   }
-  jump.addEventListener('click',() => { hasUserScrolled = true; scrollToBottom(true); });
+  function jumpToBottom() {
+    hasUserScrolled = true;
+    scrollToBottom(true);
+  }
+  jump.addEventListener('click', jumpToBottom);
   function requestOlderMessages() {
     if (!latest || !latest.hasOlderMessages || latest.loadingOlderMessages || loadingOlder) return;
     loadingOlder = true;
@@ -2163,7 +2692,7 @@
     scheduleLoadOlderIfNeeded();
   },{ passive:true });
   window.addEventListener('scrollend',() => { cachedScrollHeight = document.documentElement.scrollHeight; saveReadingPosition(); syncBubbleRegions(); },{ passive:true });
-  window.addEventListener('wheel',() => { closeReactionPopover(); pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
+  window.addEventListener('wheel',() => { closeReactionPopover(); closeCardMenus(); pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); wheelScrolling = true; clearTimeout(wheelTimer); wheelTimer = setTimeout(() => { wheelScrolling = false; },300); },{ passive:true });
   window.addEventListener('touchstart',() => { pendingPrependAnchor = null; hasUserScrolled = true; openingChat = false; cancelScrollIntent(); userScrolling = true; },{ passive:true });
   window.addEventListener('keydown',event => {
     if (event.target instanceof HTMLElement && event.target.closest('input,textarea,[contenteditable]')) return;
@@ -2235,6 +2764,8 @@
       pageSuspended = false;
       brandMotion.resume();
       syncActivityMotion();
+      lastPostedJumpSig = null;
+      updateJump();
     }
   }
   window.addEventListener('pagehide',suspend);
@@ -2242,6 +2773,6 @@
     pageSuspended = false; brandMotion.resume();
     if (latest) renderTurns(false); else syncActivityMotion();
   });
-  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
+  window.MoMoChat = { render, patchTailMessage, openChat, scrollToBottom, jumpToBottom, setBottomInset, saveReadingPosition, suspend, setSuspended, setBubbleHidden, extractBubbleSelectionLayout };
   post('ready',true);
 })();

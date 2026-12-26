@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import MoMoAgentClient
 import MoMoContracts
 
@@ -18,6 +19,14 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 let output: String?
                 let state: String
             }
+            struct HTMLPreview: Encodable, Equatable, Sendable {
+                let badge: String?
+                let heading: String?
+                let summary: String?
+                let actions: [String]?
+                let isStory: Bool?
+                let inlineHTML: String?
+            }
             let id: String
             let type: String
             var text: String?
@@ -29,17 +38,75 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             var format: String?
             var size: String?
             var attachmentID: String?
+            var mediaType: String?
+            var cardKind: String?
+            var title: String?
+            var excerpt: String?
+            var duration: String?
+            var aspectRatio: Double?
+            var htmlPreview: HTMLPreview?
+            var isGenerating: Bool?
+
+            static func attachmentBlock(id: String, item: AgentAttachment) -> Self {
+                let previewAsset = AttachmentPreviewDataURLCache.resolve(for: item)
+                let htmlMeta: HTMLPreview? = if item.isHTMLDocument, let stage = item.htmlStageMeta {
+                    HTMLPreview(
+                        badge: stage.badge,
+                        heading: stage.heading,
+                        summary: stage.summary,
+                        actions: stage.actions.isEmpty ? nil : stage.actions,
+                        isStory: item.isImmersiveStory ? true : nil,
+                        inlineHTML: item.inlineHTMLPreviewSnippet
+                    )
+                } else {
+                    nil
+                }
+                return .init(
+                    id: id,
+                    type: "attachment",
+                    name: item.name,
+                    preview: previewAsset.dataURL,
+                    kind: item.kind.rawValue,
+                    format: item.displayCardFormatLabel,
+                    size: item.displaySize,
+                    attachmentID: item.id.uuidString,
+                    mediaType: item.mediaType,
+                    cardKind: item.cardKind,
+                    title: item.displayTitleWithoutExtension,
+                    excerpt: item.boundedSummaryExcerpt,
+                    duration: item.displayDuration,
+                    aspectRatio: previewAsset.aspectRatio,
+                    htmlPreview: htmlMeta
+                )
+            }
         }
         let id: String
         let turnID: String
         let role: String
         let state: String
         let blocks: [Block]
+        var canonicalMessageID: String? = nil
+        var replyTo: ChatReplyReference? = nil
         var sentAtMs: Double? = nil
         var delivery: String? = nil
         var deliveryError: String? = nil
         var deliveryAction: String? = nil
         var reaction: String? = nil
+
+        var resolvedCanonicalMessageID: String {
+            ChatReplyReference.canonicalMessageID(canonicalMessageID ?? id)
+        }
+
+        /// Single source of truth across iOS UIKit and macOS WebKit for whether a message
+        /// can be quote-replied (settled user/assistant message with non-empty visible excerpt).
+        var canReply: Bool {
+            guard role == "assistant" || role == "user" else { return false }
+            guard state != "streaming", delivery != "failed" else { return false }
+            let cid = resolvedCanonicalMessageID
+            guard !cid.isEmpty, !cid.hasSuffix(":streaming") else { return false }
+            let prose = blocks.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")
+            return ChatReplyReference.hasReplyableExcerpt(prose)
+        }
     }
     let sessionID: String
     let locale: String
@@ -230,15 +297,16 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 case nil: nil
                 }
                 var blocks: [Message.Block] = (task.attachments ?? []).map { item in
-                    .init(id: turn + ":attachment:\(item.id.uuidString)", type: "attachment", name: item.name,
-                        preview: AttachmentPreviewDataURLCache.dataURL(for: item.id, preview: item.preview), kind: item.kind.rawValue,
-                        format: item.displayFormat, size: item.displaySize, attachmentID: item.id.uuidString)
+                    .attachmentBlock(id: turn + ":attachment:\(item.id.uuidString)", item: item)
                 }
                 if !task.input.isEmpty || blocks.isEmpty {
                     blocks.append(.init(id: turn + ":input", type: "text", text: task.input))
                 }
                 rows.append((task.createdAt, Message(id: turn + ":user", turnID: turn, role: "user", state: "complete",
-                blocks: blocks, sentAtMs: taskCreatedAtMs,
+                blocks: blocks,
+                canonicalMessageID: "user-" + task.id.uuidString.lowercased(),
+                replyTo: task.replyTo,
+                sentAtMs: taskCreatedAtMs,
                 delivery: task.deliveryFailed ? "failed" : receipt(runID: task.run?.runID, operationID: task.id), deliveryError: task.lastError, deliveryAction: deliveryAction)))
             }
             for (index, text) in (task.reply?.messages ?? []).enumerated() {
@@ -290,6 +358,8 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
             if let opID = row.operationID, let localTask = tasksByID[opID] {
                 receiptHasher.combine(localTask.createdAt)
                 receiptHasher.combine(localTask.attachments?.count ?? 0)
+                receiptHasher.combine(localTask.replyTo?.messageID)
+                receiptHasher.combine(localTask.replyTo?.excerpt)
             }
         }
         let cacheKey = CommittedHistoryCache.Key(
@@ -318,9 +388,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 let outgoing = row.role == "user" ? row.operationID?.uuidString : nil
                 let attachments = row.attachments ?? (row.operationID.flatMap { tasksByID[$0]?.attachments }) ?? []
                 var blocks: [Message.Block] = attachments.map { item in
-                    .init(id: row.id + ":attachment:\(item.id.uuidString)", type: "attachment", name: item.name,
-                        preview: AttachmentPreviewDataURLCache.dataURL(for: item.id, preview: item.preview), kind: item.kind.rawValue,
-                        format: item.displayFormat, size: item.displaySize, attachmentID: item.id.uuidString)
+                    .attachmentBlock(id: row.id + ":attachment:\(item.id.uuidString)", item: item)
                 }
                 if !row.content.isEmpty || blocks.isEmpty {
                     blocks.append(.init(id: row.id + ":text", type: "text", text: row.content))
@@ -335,8 +403,17 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                 }
                 let effectiveSentAtMs = rowSentAtMs ?? Self.epochMilliseconds(seconds: row.createdAt) ?? lastEffectiveSentAtMs
                 if let effectiveSentAtMs { lastEffectiveSentAtMs = effectiveSentAtMs }
+                let resolvedReplyTo: ChatReplyReference? = row.role == "user"
+                    ? (row.replyTo ?? row.operationID.flatMap { opID in
+                        guard let task = tasksByID[opID], row.content == task.input else { return nil }
+                        return task.replyTo
+                    })
+                    : nil
                 committed.append(Message(id: outgoing.map { $0 + ":user" } ?? row.id, turnID: outgoing ?? (row.role == "system" ? row.id : row.runID ?? row.id),
-                    role: row.role, state: "complete", blocks: blocks, sentAtMs: rowSentAtMs,
+                    role: row.role, state: "complete", blocks: blocks,
+                    canonicalMessageID: row.id,
+                    replyTo: resolvedReplyTo,
+                    sentAtMs: rowSentAtMs,
                     delivery: row.role == "user" ? receipt(runID: row.runID, operationID: row.operationID,
                         messageState: row.deliveryState, serverConfirmed: true) : nil))
                 rowAnchors.append(.init(
@@ -475,9 +552,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                     switch block.content {
                     case .text(let text): return .init(id: block.id, type: "text", text: text)
                     case .attachment(let item):
-                        return .init(id: block.id, type: "attachment", name: item.name,
-                            preview: AttachmentPreviewDataURLCache.dataURL(for: item.id, preview: item.preview), kind: item.kind.rawValue,
-                            format: item.displayFormat, size: item.displaySize, attachmentID: item.id.uuidString)
+                        return .attachmentBlock(id: block.id, item: item)
                     case .reasoning(let text, let redacted):
                         return .init(id: block.id, type: "reasoning", text: text, redacted: redacted)
                     case .tool(let tool):
@@ -485,6 +560,7 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
                             input: tool.input, output: tool.output, state: tool.state.rawValue))
                     }
                 },
+                canonicalMessageID: message.id,
                 sentAtMs: Self.epochMilliseconds(message.sentAt))
         }
     }
@@ -512,32 +588,102 @@ struct ChatRenderSnapshot: Encodable, Equatable, Sendable {
 }
 
 private enum AttachmentPreviewDataURLCache {
+    struct ResolvedPreview: Sendable {
+        let dataURL: String?
+        let aspectRatio: Double?
+    }
     private struct Key: Hashable {
         let id: UUID
         let byteCount: Int
         let sampleHash: Int
     }
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var entries: [Key: String] = [:]
+    nonisolated(unsafe) private static var entries: [Key: ResolvedPreview] = [:]
     nonisolated(unsafe) private static var order: [Key] = []
     private static let capacity = 128
 
-    static func dataURL(for id: UUID, preview: Data?) -> String? {
-        guard let preview else { return nil }
+    static func resolve(for item: AgentAttachment) -> ResolvedPreview {
+        let sourceBytes: Data? = item.preview ?? (item.kind == .image ? item.data : nil)
+        guard let bytes = sourceBytes, !bytes.isEmpty else {
+            return ResolvedPreview(dataURL: nil, aspectRatio: nil)
+        }
         var hasher = Hasher()
-        hasher.combine(preview.prefix(64))
-        hasher.combine(preview.suffix(64))
-        let key = Key(id: id, byteCount: preview.count, sampleHash: hasher.finalize())
+        hasher.combine(bytes.prefix(64))
+        hasher.combine(bytes.suffix(64))
+        let key = Key(id: item.id, byteCount: bytes.count, sampleHash: hasher.finalize())
+        if let cached = lock.withLock({ entries[key] }) {
+            return cached
+        }
+        let ratio = imageAspectRatio(from: bytes)
+        let previewData: Data?
+        if let existingPreview = item.preview, !existingPreview.isEmpty {
+            previewData = existingPreview
+        } else if item.kind == .image, let raw = item.data {
+            if raw.count <= 64_000 {
+                previewData = raw
+            } else if let cgSource = CGImageSourceCreateWithData(raw as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+                      let thumb = try? ClientAttachmentImporter.makePreviewThumbnail(from: cgSource) {
+                previewData = thumb
+            } else {
+                previewData = nil
+            }
+        } else {
+            previewData = nil
+        }
+        let encoded: String? = previewData.map { data in
+            let mime = imageMimeType(for: data)
+            return "data:\(mime);base64," + data.base64EncodedString()
+        }
+        let resolved = ResolvedPreview(dataURL: encoded, aspectRatio: ratio)
         return lock.withLock {
-            if let cached = entries[key] { return cached }
-            let encoded = "data:image/jpeg;base64," + preview.base64EncodedString()
             if entries.count >= capacity, !order.isEmpty {
                 let evicted = order.removeFirst()
                 entries.removeValue(forKey: evicted)
             }
-            entries[key] = encoded
+            entries[key] = resolved
             order.append(key)
-            return encoded
+            return resolved
         }
+    }
+
+    private static func imageMimeType(for data: Data) -> String {
+        if data.count >= 8, data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return "image/png"
+        }
+        if data.count >= 12,
+           data.starts(with: [0x52, 0x49, 0x46, 0x46]),
+           data[8] == 0x57, data[9] == 0x45, data[10] == 0x42, data[11] == 0x50 {
+            return "image/webp"
+        }
+        if data.count >= 6, data.starts(with: [0x47, 0x49, 0x46, 0x38]) {
+            return "image/gif"
+        }
+        return "image/jpeg"
+    }
+
+    private static func imageAspectRatio(from data: Data) -> Double? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Double,
+              let h = props[kCGImagePropertyPixelHeight] as? Double,
+              w > 0, h > 0 else { return nil }
+        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        let swapped = (5...8).contains(orientation)
+        let ratio = swapped ? (h / w) : (w / h)
+        return ratio.isFinite && ratio > 0 ? (ratio * 1000).rounded() / 1000 : nil
+    }
+}
+
+extension ChatReplyReference {
+    var senderDisplayName: String {
+        role == .user
+            ? String(localized: "你", bundle: AppLanguage.resourceBundle)
+            : "MoMo"
+    }
+
+    var composerBannerTitle: String {
+        role == .user
+            ? String(localized: "回复自己", bundle: AppLanguage.resourceBundle)
+            : String(localized: "回复 MoMo", bundle: AppLanguage.resourceBundle)
     }
 }

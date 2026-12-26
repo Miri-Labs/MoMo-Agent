@@ -1606,7 +1606,12 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         [message] = gw.store.page()["data"]
         self.assertEqual(message["run_id"], "current")
-        self.assertEqual([item["text"] for item in message["attachments"]], ["new"])
+        self.assertEqual(len(message["attachments"]), 1)
+        self.assertNotIn("text", message["attachments"][0])
+        self.assertEqual(
+            (gw.attachment_assets / message["attachments"][0]["asset_sha256"]).read_text(encoding="utf-8"),
+            "new",
+        )
         self.assertEqual(gw.bridge.db.execute("SELECT status FROM chat_runs WHERE run_id='first'").fetchone()[0], "started")
 
     async def test_agy_direct_chat_delivers_only_workspace_references(self) -> None:
@@ -1648,7 +1653,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             [pdf] = message.get("attachments", [])
             self.assertEqual(pdf["name"], "报告 终稿.pdf")
             self.assertEqual(pdf["media_type"], "application/pdf")
-            self.assertEqual(base64.b64decode(pdf["data"]), b"%PDF-1.7\nAGY chat result")
+            self.assertNotIn("data", pdf)
+            self.assertEqual(
+                (gw.attachment_assets / pdf["asset_sha256"]).read_bytes(),
+                b"%PDF-1.7\nAGY chat result",
+            )
             self.assertIn("未发送", message["content"])
             self.assertNotIn(str(other_worktree), message["content"])
             stored = gw.store.db.execute("SELECT * FROM messages WHERE id=?", (message["id"],)).fetchone()
@@ -1662,7 +1671,11 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 previous = await send("MENTION_PREVIOUS_CHAT_FILE")
             [notes] = legacy.get("attachments", [])
             self.assertEqual(notes["name"], "legacy.md")
-            self.assertEqual(notes["text"], "# AGY updated notes")
+            self.assertNotIn("text", notes)
+            self.assertEqual(
+                (gw.attachment_assets / notes["asset_sha256"]).read_text(encoding="utf-8"),
+                "# AGY updated notes",
+            )
             self.assertNotIn(str(workspace), legacy["content"])
 
             self.assertFalse(previous.get("attachments"))
@@ -4841,6 +4854,131 @@ class AgyEndToEndTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(res3.status, "completed")
         self.assertNotIn("相关实体局部图谱", captured[-1]["user"][0])
+
+    async def test_oneshot_queue_wait_does_not_starve_prompt_timeout_and_direct_run_budget(self) -> None:
+        from backends.agy.acp_client import AcpTurnResult
+        from backends.protocols import OneshotRequest
+
+        recorded_timeouts: list[tuple[str, float]] = []
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_started_at: list[float] = []
+        spawn_count = 0
+        repair_seen = 0
+
+        class _ContendedClient:
+            alive = True
+
+            def start(self) -> dict:
+                return {}
+
+            def new_session(self, **kw) -> str:
+                return "sid-contended"
+
+            def prompt(self, sid, text, **kw):
+                nonlocal repair_seen
+                recorded_timeouts.append((str(text), float(kw["timeout"])))
+                if text == "first":
+                    first_entered.set()
+                    release_first.wait(timeout=2.0)
+                    return AcpTurnResult(text="ok:first", stop_reason="end_turn")
+                if text == "second":
+                    second_started_at.append(time.monotonic())
+                    return AcpTurnResult(text="not json", stop_reason="end_turn")
+                repair_seen += 1
+                return AcpTurnResult(text='{"ok": true}', stop_reason="end_turn")
+
+            def close_session(self, sid: str, *, timeout: float = 5.0) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        def _factory(_cwd: Path):
+            nonlocal spawn_count
+            spawn_count += 1
+            return _ContendedClient()
+
+        pool = AgyAcpPool(client_factory=_factory, max_clients=1)
+        self.addCleanup(pool.close)
+        runner = AgyOneshotRunner(self.data, pool=pool, model="gemini-4-neon-high")
+
+        results: dict[str, str] = {}
+        errors: list[Exception] = []
+
+        def _run_first() -> None:
+            try:
+                results["first"] = runner.complete(OneshotRequest(prompt="first", timeout_seconds=3.0)).text
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_run_first)
+        t1.start()
+        self.assertTrue(first_entered.wait(timeout=2.0))
+
+        # Queue caller #2 behind caller #1 for >=0.25s with timeout_seconds=2.5 (> old 1.0s floor):
+        # pre-fix, caller #2 entered prompt() with ~2.25s left instead of full 2.5s;
+        # post-fix, caller #2 gets full 2.5s AND its JSON repair turn retains exec_deadline headroom.
+        def _release_later() -> None:
+            time.sleep(0.25)
+            release_first.set()
+
+        t_rel = threading.Thread(target=_release_later)
+        t_rel.start()
+        t_queued = time.monotonic()
+        res2 = runner.complete(
+            OneshotRequest(
+                prompt="second",
+                json_schema={"type": "object", "required": ["ok"]},
+                timeout_seconds=2.5,
+            )
+        )
+        t1.join(timeout=2.0)
+        t_rel.join(timeout=2.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(results.get("first"), "ok:first")
+        self.assertEqual(res2.structured, {"ok": True})
+        self.assertEqual(repair_seen, 1)
+        self.assertEqual(spawn_count, 1)
+        self.assertEqual(len(second_started_at), 1)
+        self.assertGreaterEqual(second_started_at[0] - t_queued, 0.2)
+        by_prompt = dict(recorded_timeouts)
+        self.assertAlmostEqual(by_prompt["second"], 2.5, places=3)
+        repair_timeouts = [t for p, t in recorded_timeouts if p not in ("first", "second")]
+        self.assertEqual(len(repair_timeouts), 1)
+        self.assertGreater(repair_timeouts[0], 2.0)
+
+        # Direct /v1/runs passes explicit timeout=120.0 (staying on _summary_pool with headroom inside 300s).
+        gw = AgyGateway(
+            self.data,
+            self.connection,
+            python_executable=Path(sys.executable),
+            base_env={},
+            client_factory=self._client_factory,
+            manage_acp=False,
+        )
+        self.addCleanup(gw._close_acp_resources)
+        self.addCleanup(gw.bridge.db.close)
+        self.addCleanup(gw.store.db.close)
+        now = time.time()
+        with gw.bridge.db:
+            gw.bridge.db.execute(
+                "INSERT INTO api_runs(run_id, session_id, input_text, status, created_at, updated_at) VALUES(?,?,?,?,?,?)",
+                ("run_sa_timeout_check", "momo-summary-test", "summarize this", "started", now, now),
+            )
+        seen_direct: list[tuple[float, object]] = []
+
+        def _capture_direct(runner_self, req):
+            seen_direct.append((float(req.timeout_seconds), runner_self._pool))
+            return SimpleNamespace(text="summary ok")
+
+        with patch.object(AgyOneshotRunner, "complete", _capture_direct):
+            await gw._execute_direct_api_run("run_sa_timeout_check", "summarize this", session_id="momo-summary-test")
+
+        self.assertEqual(len(seen_direct), 1)
+        self.assertEqual(seen_direct[0][0], 120.0)
+        self.assertIs(seen_direct[0][1], gw._summary_pool)
 
 
 if __name__ == "__main__":

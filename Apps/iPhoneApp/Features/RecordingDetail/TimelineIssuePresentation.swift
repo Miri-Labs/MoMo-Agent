@@ -2,19 +2,16 @@ import Foundation
 import MoMoArchive
 import MoMoContracts
 
-/// Presentation keeps the authoritative issue ID when a native failure narrows its range.
 struct TimelineIssuePresentation: Identifiable {
     let issue: TimelineIssue
-    let frames: FrameRange
-    let failure: TimelineIssue.FailureReason?
     let mergedEnd: Date?
 
-    init(issue: TimelineIssue, frames: FrameRange, failure: TimelineIssue.FailureReason?, mergedEnd: Date? = nil) {
+    init(issue: TimelineIssue, mergedEnd: Date? = nil) {
         self.issue = issue
-        self.frames = frames
-        self.failure = failure
         self.mergedEnd = mergedEnd
     }
+
+    private var frames: FrameRange { issue.source.frames }
 
     var id: String {
         if let mergedEnd {
@@ -25,10 +22,9 @@ struct TimelineIssuePresentation: Identifiable {
     var start: Date { issue.source.wallClockAnchor.addingTimeInterval(Double(frames.start) / issue.source.timebaseHz) }
     var end: Date { mergedEnd ?? issue.source.wallClockAnchor.addingTimeInterval(Double(frames.end) / issue.source.timebaseHz) }
     var isPendingWaiting: Bool {
-        failure == nil && (issue.kind == .waitingForAnalysis || issue.kind == .waitingForTranscription || issue.kind == .waitingForSync)
+        issue.kind == .waitingForAnalysis || issue.kind == .waitingForTranscription || issue.kind == .waitingForSync
     }
     var title: String {
-        if failure != nil { return String(localized: "这一段未能整理") }
         switch issue.kind {
         case .waitingForSync: return String(localized: "等待同步")
         case .waitingForAnalysis: return String(localized: "等待转录")
@@ -39,24 +35,23 @@ struct TimelineIssuePresentation: Identifiable {
         }
     }
     var explanation: String {
-        if let reason = failure ?? issue.failureReason {
+        if let reason = issue.failureReason {
             switch reason {
-            case .speechProcessing: return String(localized: "语音处理未完成；已有文字和原音保留。")
-            case .audioRead: return String(localized: "访问这部分音频文件时未完成处理；已有文字保留。")
-            case .archiveStorage: return String(localized: "这部分本地档案处理未完成；已有内容保留。")
-            case .unspecified: return String(localized: "这部分处理未完成；已有内容保留。")
+            case .speechProcessing: return String(localized: "语音处理未能完成")
+            case .audioRead: return String(localized: "无法读取这段原音")
+            case .archiveStorage: return String(localized: "本地存档写入未完成")
+            case .unspecified: return String(localized: "转录未能完成")
             }
         }
         switch issue.kind {
-        case .waitingForSync: return String(localized: "原音同步后会自动转录。")
-        case .waitingForAnalysis: return String(localized: "转录完成后，文字会显示在这里。")
-        case .waitingForTranscription: return String(localized: "转录完成后，文字会显示在这里。")
-        case .transcriptionFailed: return String(localized: "这部分处理未完成；已有文字和原音保留。")
-        case .audioUnavailable: return String(localized: "这部分原音文件目前不可用；已有文字仍可阅读。")
-        case .transcriptUnavailable: return String(localized: "这段录音的本地导出文件与记录不一致，恢复或确认文件版本后即可继续显示文字。")
+        case .waitingForSync: return String(localized: "同步后自动转录")
+        case .waitingForAnalysis, .waitingForTranscription: return String(localized: "转录完成后，文字会显示在这里。")
+        case .transcriptionFailed: return String(localized: "转录未能完成")
+        case .audioUnavailable: return String(localized: "原音未同步或已清理")
+        case .transcriptUnavailable: return String(localized: "本地导出文件与记录不一致，恢复后可继续查看。")
         }
     }
-    var retryTitle: String { failure != nil || issue.kind == .transcriptionFailed ? String(localized: "重试这一段") : String(localized: "整理这一段") }
+    var retryTitle: String { String(localized: "重试这一段") }
 
     static func rows(for window: TimelineWindow) -> [Self] {
         // Coalesce adjacent same-kind waiting issues (including across epoch boundaries within one window)
@@ -65,7 +60,7 @@ struct TimelineIssuePresentation: Identifiable {
         var coalesced: [Self] = []
         coalesced.reserveCapacity(sorted.count)
         for issue in sorted {
-            let candidate = Self(issue: issue, frames: issue.source.frames, failure: nil)
+            let candidate = Self(issue: issue)
             if let last = coalesced.last,
                last.issue.kind == candidate.issue.kind,
                (last.isPendingWaiting && candidate.isPendingWaiting
@@ -75,8 +70,6 @@ struct TimelineIssuePresentation: Identifiable {
                 let extendedEnd = max(last.end, candidate.end)
                 coalesced[coalesced.count - 1] = Self(
                     issue: last.issue,
-                    frames: last.frames,
-                    failure: last.failure,
                     mergedEnd: extendedEnd
                 )
             } else {

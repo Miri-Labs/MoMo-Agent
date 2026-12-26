@@ -414,9 +414,18 @@ test('dual-form momo-choices supports binary decision cards, stable cardKey, and
   assert.ok(chatJS.includes("scrollIntoView({ block: 'center', behavior })"), 'focusing decline input must smoothly scroll into center view');
   assert.ok(chatJS.includes('blurDeclineReasonInput('), 'outside tap/click must blur focused decline reason input');
 
-  // v9 MoMo Pebble Paper & Ink iMessage Tapback Redesign + Mac Bug #1/#3 contracts:
+  // v9 MoMo Pebble Paper & Ink iMessage Tapback Redesign + real iMessage Quote-Reply contracts:
   assert.ok(!chatJS.includes('feedbackThumbUp'), 'v9: legacy bottom AI-toolbar thumbs-up button must be removed');
-  assert.ok(!chatJS.includes('data-reply') && !chatJS.includes("t('回复')"), 'v9: floating action card must not render a fake reply button');
+  assert.ok(chatJS.includes("action.dataset.action === 'popoverReply'") && chatJS.includes("post('replyToMessage'"), 'quote-reply: popoverReply must wire to real replyToMessage bridge');
+  assert.ok(chatJS.includes("action.dataset.action === 'jumpToReply'") && chatJS.includes('jumpToQuotedMessage('), 'quote-reply: clicking quoted chip must jump & highlight target message');
+  assert.ok(chatCSS.includes('.reply-quote') && chatCSS.includes('.quote-highlight'), 'quote-reply: chat.css must style quoted chips and jump highlight pulse');
+  const quotedTurns = core.turns([
+    { id: 'assistant-orig', canonicalMessageID: 'assistant-orig', turnID: 'r1', role: 'assistant', state: 'complete', blocks: [{ id: 'b1', type: 'text', text: '周三下午三点见' }] },
+    { id: 'OP-1:user', canonicalMessageID: 'user-op-1', turnID: 'OP-1', role: 'user', state: 'complete', replyTo: { message_id: 'assistant-orig', role: 'assistant', excerpt: '周三下午三点见' }, blocks: [{ id: 'b2', type: 'text', text: '改成周四吧' }] }
+  ]);
+  assert.equal(quotedTurns[1].canonicalMessageID, 'user-op-1');
+  assert.deepEqual(quotedTurns[1].replyTo, { message_id: 'assistant-orig', role: 'assistant', excerpt: '周三下午三点见' });
+  assert.ok(quotedTurns[1].messageIDs.includes('user-op-1'), 'quote-reply: canonicalMessageID must be indexed in sourceIds for jump targeting');
   for (const rid of ['thumbs_up', 'heart', 'thumbs_down', 'spark', 'smile']) {
     assert.ok(chatJS.includes(`'${rid}'`) || chatJS.includes(`${rid}:`), `v9: reaction ${rid} must be registered in chat.js`);
     assert.ok(chatCSS.includes(`[data-rid="${rid}"]`), `v9: reaction ${rid} duotone tint must be styled in chat.css`);
@@ -791,5 +800,197 @@ test('focusNotification arms guarded message entry scroll on iOS and Android cha
     assert.equal(immediateScrolls.length, 0,
       `${filePath}: focusNotification must delegate scroll placement to armEntryGuard instead of one-shot unguarded internalScrollTo`);
   }
+});
+
+test('nativeJump bridge hides Web #jump, exports jumpToBottom, and guards jumpState IPC on iOS and Android', () => {
+  const pairs = [
+    [
+      path.join(web, 'chat.js'),
+      path.join(web, 'chat.css')
+    ],
+    [
+      path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.js'),
+      path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.css')
+    ]
+  ];
+  for (const [jsPath, cssPath] of pairs) {
+    const js = fs.readFileSync(jsPath, 'utf8');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.ok(css.includes(':root[data-native-jump=true] #jump {'), `${cssPath}: missing nativeJump hide rule`);
+    assert.ok(js.includes('if (!nativeJumpEnabled) return;'), `${jsPath}: postNativeJumpState must stay silent when nativeJump is disabled`);
+    assert.ok(js.includes("post('jumpState',"), `${jsPath}: missing jumpState native bridge post`);
+    assert.ok(js.includes('function jumpToBottom()'), `${jsPath}: missing jumpToBottom helper`);
+    assert.ok(js.includes('scrollToBottom, jumpToBottom,'), `${jsPath}: window.MoMoChat must export jumpToBottom`);
+  }
+});
+
+test('computeBubblePositions assigns spine positions across intra-turn and cross-turn groups and breaks on dividers', () => {
+  const b = (role, turnKey) => ({ kind: 'bubble', role, turnKey });
+  const brk = { kind: 'break' };
+
+  // Single user + 3-bubble assistant stack (2 intra-turn + 1 cross-turn) + break (timestamp) + single assistant
+  const entries = [
+    b('user', 0),
+    b('assistant', 1),
+    b('assistant', 1),
+    b('assistant', 2),
+    brk,
+    b('assistant', 3)
+  ];
+  const positions = JSON.parse(JSON.stringify(core.computeBubblePositions(entries)));
+  assert.deepEqual(positions, [
+    { pos: 'single', continuesToNextTurn: false },
+    { pos: 'first', continuesToNextTurn: false },
+    { pos: 'middle', continuesToNextTurn: true },
+    { pos: 'last', continuesToNextTurn: false },
+    null,
+    { pos: 'single', continuesToNextTurn: false }
+  ]);
+
+  // Consecutive user turns split by attachment/failure break
+  const userEntries = [
+    b('user', 0),
+    b('user', 1),
+    brk,
+    b('user', 2),
+    b('user', 3),
+    b('user', 4)
+  ];
+  const userPos = JSON.parse(JSON.stringify(core.computeBubblePositions(userEntries)));
+  assert.deepEqual(userPos, [
+    { pos: 'first', continuesToNextTurn: true },
+    { pos: 'last', continuesToNextTurn: false },
+    null,
+    { pos: 'first', continuesToNextTurn: true },
+    { pos: 'middle', continuesToNextTurn: true },
+    { pos: 'last', continuesToNextTurn: false }
+  ]);
+});
+
+test('chat.css defines Muse spine corners and refined centered three-dot wave across iOS/Mac and Android', () => {
+  const files = [
+    path.join(web, 'chat.css'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/chat.css')
+  ];
+  for (const cssPath of files) {
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.ok(css.includes('--bubble-r-outer: 21px;'), `${cssPath}: missing 21px outer radius token`);
+    assert.ok(css.includes('--bubble-r-spine: 6px;'), `${cssPath}: missing 6px spine radius token`);
+    assert.ok(css.includes('--bubble-r-single: 7px;'), `${cssPath}: missing 7px single anchor token`);
+    assert.ok(css.includes('--bubble-group-gap: 4px;'), `${cssPath}: missing 4px group gap token`);
+    assert.ok(css.includes('.assistant .prose[data-pos="middle"]'), `${cssPath}: missing assistant spine rules`);
+    assert.ok(css.includes('.user-bubble[data-pos="middle"]'), `${cssPath}: missing user spine rules`);
+    assert.ok(css.includes('--typing-width: 56px;') && css.includes('--typing-height: 38px;'), `${cssPath}: missing refined 56x38 typing pill tokens`);
+    assert.ok(css.includes('--typing-dot-size: 6px;') && css.includes('--typing-dot-gap: 4.5px;'), `${cssPath}: missing refined 6px dot / 4.5px gap tokens`);
+    assert.ok(css.includes('@keyframes typing-wave'), `${cssPath}: missing typing-wave keyframes`);
+    assert.ok(css.includes('transform: translateY(0) scale(.96)'), `${cssPath}: typing-wave resting baseline must center on y=0`);
+  }
+});
+
+test('mobile chat locks pinch-to-zoom on native iOS and Android/Web while preserving horizontal scrollers', () => {
+  for (const htmlPath of [
+    path.join(web, 'index.html'),
+    path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat/index.html')
+  ]) {
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    assert.match(html, /maximum-scale=1(?:\.0)?\b/, `${htmlPath}: must lock maximum-scale=1`);
+    assert.ok(html.includes('user-scalable=no'), `${htmlPath}: must set user-scalable=no`);
+  }
+  const css = fs.readFileSync(path.join(web, 'chat.css'), 'utf8');
+  assert.ok(css.includes('touch-action: pan-y;'), 'chat.css: must lock coarse-pointer touch-action to pan-y');
+  assert.ok(css.includes('.table-scroll') && css.includes('.katex-display'), 'chat.css: must keep horizontal scrollers');
+  const nativeSurface = fs.readFileSync(path.join(__dirname, '../../Apps/ClientUI/NativeChatSurface.swift'), 'utf8');
+  assert.ok(!nativeSurface.includes('WKWebView'), 'NativeChatSurface.swift: iOS chat must not use WKWebView');
+  assert.ok(nativeSurface.includes('bouncesZoom = false'), 'NativeChatSurface.swift: must disable bouncesZoom');
+  assert.ok(nativeSurface.includes('pinchGestureRecognizer?.isEnabled = false'), 'NativeChatSurface.swift: must disable pinchGestureRecognizer');
+});
+
+test('Muse file transfer card classification, extension stripping, HTML sandbox sanitization, and 21/6 spine CSS', () => {
+  assert.equal(core.stripFileExtension('Hello-From-MoMo.html'), 'Hello-From-MoMo');
+  assert.equal(core.stripFileExtension('文件传输UI升级备忘.md'), '文件传输UI升级备忘');
+  assert.equal(core.stripFileExtension('starry-night-cat.mp4'), 'starry-night-cat');
+  assert.equal(core.stripFileExtension('report.v2'), 'report.v2');
+
+  assert.equal(core.classifyAttachmentCard({ kind: 'image', name: 'cat.jpg' }), 'image');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'video/mp4', name: 'clip.mp4' }), 'video');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'text/html', name: 'demo.html' }), 'html');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'text/html', name: 'story.html', htmlPreview: { isStory: true } }), 'story');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', mediaType: 'text/markdown', name: 'notes.md' }), 'markdown');
+  assert.equal(core.classifyAttachmentCard({ kind: 'document', name: 'spec.pdf' }), 'document');
+  assert.equal(core.classifyAttachmentCard({ isGenerating: true, name: 'clip.mp4' }), 'generating');
+
+  const sanitized = core.sanitizeHtmlPreviewSrcdoc(
+    '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://evil.example"><script>alert(1)</script></head><body><h1>Hi</h1><iframe src="https://evil.example"></iframe></body></html>'
+  );
+  assert.ok(sanitized.includes("Content-Security-Policy"));
+  assert.ok(sanitized.includes("default-src 'none'"));
+  assert.ok(!sanitized.toLowerCase().includes('<script'));
+  assert.ok(!sanitized.toLowerCase().includes('<iframe'));
+  assert.ok(!sanitized.toLowerCase().includes('http-equiv="refresh"'));
+  assert.ok(sanitized.includes('<h1>Hi</h1>'));
+
+  // Text bubble + photo card + text bubble + video card form one continuous 21/6 spine
+  const mixedEntries = [
+    { kind: 'bubble', role: 'assistant', turnKey: 0 },
+    { kind: 'bubble', role: 'assistant', turnKey: 0 },
+    { kind: 'bubble', role: 'assistant', turnKey: 1 },
+    { kind: 'bubble', role: 'assistant', turnKey: 1 }
+  ];
+  const mixedPos = JSON.parse(JSON.stringify(core.computeBubblePositions(mixedEntries)));
+  assert.deepEqual(mixedPos, [
+    { pos: 'first', continuesToNextTurn: false },
+    { pos: 'middle', continuesToNextTurn: true },
+    { pos: 'middle', continuesToNextTurn: false },
+    { pos: 'last', continuesToNextTurn: false }
+  ]);
+
+  for (const baseDir of [web, path.join(__dirname, '../../Apps/AndroidApp/app/src/main/assets/chat')]) {
+    const css = fs.readFileSync(path.join(baseDir, 'chat.css'), 'utf8');
+    const js = fs.readFileSync(path.join(baseDir, 'chat.js'), 'utf8');
+    for (const token of [
+      '.assistant-card[data-pos="first"]',
+      '.assistant-card[data-pos="middle"]',
+      '.assistant-card[data-pos="last"]',
+      '.assistant-media-photo',
+      '.assistant-media-video',
+      '.video-play-orb',
+      '.video-duration',
+      '.assistant-stage-card',
+      '.assistant-doc-card',
+      '.card-menu-popover',
+      '.assistant-gen-card'
+    ]) {
+      assert.ok(css.includes(token), `${baseDir}/chat.css: missing ${token}`);
+    }
+    assert.ok(js.includes("iframe.setAttribute('sandbox', '')"), `${baseDir}/chat.js: HTML live card must use strict sandbox=''`);
+    assert.ok(js.includes("card.classList.contains('assistant-card')"), `${baseDir}/chat.js: syncBubbleSpineGroups must include assistant-card`);
+  }
+});
+
+test('segmented bubbles sharing turnID keep earlier attachments in chronological order before trailing bubbles', () => {
+  const messages = [
+    { id: 'u1', turnID: 'run1', role: 'user', state: 'complete', blocks: [{ id: 'u1:t', type: 'text', text: '做个页面' }] },
+    { id: 'a0', turnID: 'run1', role: 'assistant', state: 'complete', blocks: [{ id: 'a0:t', type: 'text', text: '好嘞，马上做～' }] },
+    {
+      id: 'a1', turnID: 'run1', role: 'assistant', state: 'complete',
+      blocks: [
+        { id: 'a1:t', type: 'text', text: '页面做好啦。' },
+        { id: 'a1:att', type: 'attachment', attachmentID: 'sha-html', name: 'weekend_coffee.html', cardKind: 'html' }
+      ]
+    },
+    {
+      id: 'a2', turnID: 'run1', role: 'assistant', state: 'complete',
+      blocks: [{ id: 'a2:t', type: 'text', text: '要顺手加地图跳转吗？\n\n```momo-choices\n{"kind":"decision","title":"加地图？","reply":"加地图"}\n```' }]
+    }
+  ];
+  const turns = core.turns(messages);
+  // a0 + a1 (with attachment) form turn[1]; a2 starts turn[2] so a1's HTML card renders right after a1, NOT below a2's choice card.
+  assert.equal(turns.length, 3);
+  assert.equal(turns[1].parts.length, 2);
+  assert.equal(turns[1].attachments.length, 1);
+  assert.equal(turns[1].attachments[0].name, 'weekend_coffee.html');
+  assert.equal(turns[2].parts.length, 1);
+  assert.equal(turns[2].attachments.length, 0);
+  assert.ok(turns[2].parts[0].text.includes('momo-choices'));
 });
 console.log(`${passed} renderer core tests passed`);

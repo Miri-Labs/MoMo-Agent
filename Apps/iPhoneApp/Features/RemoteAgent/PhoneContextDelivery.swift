@@ -21,6 +21,7 @@ import UIKit
     private var requested = false
     private var systemCompletions: [UUID: (Bool) -> Void] = [:]
     private(set) var isActive = false
+    private(set) var currentPassDeadline: ContinuousClock.Instant?
 
     convenience init(needsDelivery: @escaping @MainActor () -> Bool,
                      deliver: @escaping @MainActor () async throws -> Void,
@@ -75,6 +76,7 @@ import UIKit
         requested = true
         guard !isActive else { return }
         let owner = UUID(); generation = owner; isActive = true
+        currentPassDeadline = ContinuousClock.now.advanced(by: budget)
         if systemID == nil {
             let id = begin { [weak self] in
                 guard let self, self.generation == owner else { return }
@@ -114,9 +116,30 @@ import UIKit
         finish(owner: generation, success: false)
     }
 
+    /// Releases an in-flight background execution grant when the app returns to the foreground,
+    /// cancelling the 25s background deadline without cancelling an in-flight upload chunk or
+    /// suspending the shared Tailscale/Relay transport. Rotating `generation` ensures that when
+    /// any detached background `deliver()` task finishes winding down, it cannot call `suspend()`.
+    func handOffToForeground() {
+        guard isActive else { return }
+        generation = UUID()
+        isActive = false
+        requested = false
+        currentPassDeadline = nil
+        task = nil
+        timeout?.cancel(); timeout = nil
+        let id = identifier; identifier = .invalid
+        if id != .invalid { end(id) }
+        let completions = Array(systemCompletions.values)
+        systemCompletions = [:]
+        schedule(needsDelivery())
+        for completion in completions { completion(true) }
+    }
+
     private func finish(owner: UUID, success: Bool) {
         guard isActive, generation == owner else { return }
         isActive = false
+        currentPassDeadline = nil
         task = nil; timeout?.cancel(); timeout = nil
         let id = identifier; identifier = .invalid
         if id != .invalid { end(id) }

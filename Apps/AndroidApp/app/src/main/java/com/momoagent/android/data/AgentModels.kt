@@ -51,6 +51,8 @@ data class AgentAttachment(
     val preview: String? = null,
     val recording: RecordingReference? = null,
     @SerialName("asset_sha256") val assetSha256: String? = null,
+    @SerialName("duration_seconds") val durationSeconds: Double? = null,
+    val presentation: String? = null,
 ) {
     companion object {
         const val MAX_ATTACHMENT_COUNT: Int = 9
@@ -91,6 +93,13 @@ data class RecordingReference(
 }
 
 @Serializable
+data class ChatReplyReference(
+    @SerialName("message_id") val messageID: String,
+    val role: String = "assistant",
+    val excerpt: String = "",
+)
+
+@Serializable
 data class ConversationMessage(
     val id: String,
     val seq: Int,
@@ -102,6 +111,7 @@ data class ConversationMessage(
     @SerialName("source_session") val sourceSession: String? = null,
     @SerialName("delivery_state") val deliveryState: String? = null,
     val attachments: List<AgentAttachment>? = null,
+    @SerialName("reply_to") val replyTo: ChatReplyReference? = null,
 )
 
 @Serializable
@@ -432,6 +442,12 @@ data class MemoryPage(
 )
 
 @Serializable
+data class ContextEventChapter(
+    val at: Double = 0.0,
+    val title: String = "",
+)
+
+@Serializable
 data class ContextWindow(
     val id: String,
     @SerialName("source_id") val sourceID: String = "",
@@ -443,12 +459,15 @@ data class ContextWindow(
     @SerialName("total_characters") val totalCharacters: Int = 0,
     val preview: String? = null,
     val summary: String? = null,
+    val scene: String? = null,
+    val chapters: List<ContextEventChapter> = emptyList(),
 )
 
 @Serializable
 data class ContextSource(
     val id: String,
     val revision: String = "",
+    @SerialName("events_hash") val eventsHash: String? = null,
     @SerialName("recorded_at") val recordedAt: Double? = null,
     @SerialName("total_characters") val totalCharacters: Int = 0,
     val summary: String? = null,

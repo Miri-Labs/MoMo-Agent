@@ -133,7 +133,11 @@ def permitted_route(method, path):
             and ('limit' not in query or (len(query['limit']) == 1 and query['limit'][0].isascii() and query['limit'][0].isdigit() and 1 <= int(query['limit'][0]) <= 1000))
         ):
             return path, False, False
-        if method == 'GET' and suffix == '/snapshot' and (not parts.query or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())): return path, False, False
+        if method == 'GET' and suffix == '/snapshot' and (
+            not parts.query
+            or (set(query) == {'runs_before'} and len(query['runs_before']) == 1 and query['runs_before'][0].isascii() and query['runs_before'][0].isdigit())
+            or (set(query) == {'after_seq'} and len(query['after_seq']) == 1 and query['after_seq'][0].isascii() and query['after_seq'][0].isdigit())
+        ): return path, False, False
         if method == 'GET' and suffix == '/works' and set(query) <= {'limit'} and all(len(v) == 1 and v[0].isdigit() for v in query.values()): return path, False, False
         if (
             method == 'GET'
@@ -214,7 +218,7 @@ def permitted_route(method, path):
     stream = method == 'GET' and re.fullmatch(r'/v1/runs/[A-Za-z0-9_-]+/events', target) is not None and not context
     allowed = (method == 'GET' and re.fullmatch(r'/v1/(capabilities|runs/[A-Za-z0-9_-]+)', target) is not None or
                method == 'POST' and re.fullmatch(r'/v1/runs(?:/[A-Za-z0-9_-]+/(?:stop|approval|clarify|resolve-unknown))?', target) is not None) if not context else (
-               method == 'GET' and target in ('/v1/status', '/v1/sources', '/v1/source', '/v1/memories', '/v1/memories/graph', '/v1/health', '/v1/phone-sources', '/v1/summaries', '/v1/device-telemetry', '/v1/situation') or
+               method == 'GET' and target in ('/v1/status', '/v1/sources', '/v1/source', '/v1/source/delta', '/v1/memories', '/v1/memories/graph', '/v1/health', '/v1/phone-sources', '/v1/summaries', '/v1/summaries/completed', '/v1/device-telemetry', '/v1/situation') or
                method == 'POST' and target in ('/v1/recordings/search', '/v1/summaries/lookup', '/v1/sources', '/v1/memories/forget', '/v1/memories/dream', '/v1/speakers/ack', '/v1/health', '/v1/phone-sources', '/v1/summaries', '/v1/device-telemetry', '/v1/keyboard-diag'))
     if not (allowed or stream): return None
     return target + ('?' + parts.query if parts.query else ''), context, stream
@@ -395,7 +399,7 @@ class Peer:
             if route is None: raise ValueError('Route not allowed')
             target, context, stream = route
             headers = value.get('headers', {})
-            if not isinstance(headers, dict) or set(headers) - {'Idempotency-Key', 'Last-Event-ID', 'Accept'}:
+            if not isinstance(headers, dict) or set(headers) - {'Idempotency-Key', 'Last-Event-ID', 'Accept', 'X-MoMo-Language'}:
                 raise ValueError('Headers not allowed')
             if any(not isinstance(v, str) or len(v) > 4096 or any(ord(c) < 32 for c in v) for v in headers.values()):
                 raise ValueError('Invalid headers')

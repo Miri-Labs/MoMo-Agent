@@ -80,7 +80,9 @@ public struct ContextStatus: Codable, Sendable {
     public let workspaceId: UUID
     public let revision: Int64?
     public let memoriesWatermark: String?
+    public var memoryGraphWatermark: String? = nil
     public let sourcesWatermark: String?
+    public var summariesWatermark: String? = nil
     public let sourceSync: Bool
     public let memoryWriter: String
     public let memoryPending: Int?
@@ -145,10 +147,13 @@ extension AgentClient {
         if let sinceRevision { query.append(URLQueryItem(name: "since_revision", value: String(sinceRevision))) }
         return try decodeContext(await request(path: ["v1", "memories"], query: query))
     }
-    public func memoryGraph(sinceWatermark: String? = nil) async throws -> MemoryGraphResponse {
+    public func memoryGraph(sinceWatermark: String? = nil, forceRefresh: Bool = false) async throws -> MemoryGraphResponse {
         var query: [URLQueryItem] = []
         if let sinceWatermark, !sinceWatermark.isEmpty {
             query.append(URLQueryItem(name: "since_watermark", value: sinceWatermark))
+        }
+        if forceRefresh {
+            query.append(URLQueryItem(name: "refresh", value: "1"))
         }
         return try decodeContext(await request(path: ["v1", "memories", "graph"], query: query))
     }
@@ -227,6 +232,43 @@ extension AgentClient {
     }
 }
 
+public struct ContextEventChapter: Codable, Sendable, Equatable, Hashable {
+    public let at: Double
+    public let title: String
+    public init(at: Double, title: String) {
+        self.at = at
+        self.title = title
+    }
+}
+
+public struct ContextEventWindow: Codable, Sendable, Equatable {
+    public let startAt: Double
+    public let endAt: Double
+    public let firstSpanId: String
+    public let lastSpanId: String
+    public let timezoneOffset: Int
+    public let scene: String?
+    public let chapters: [ContextEventChapter]?
+
+    public init(
+        startAt: Double,
+        endAt: Double,
+        firstSpanId: String,
+        lastSpanId: String,
+        timezoneOffset: Int,
+        scene: String? = nil,
+        chapters: [ContextEventChapter]? = nil
+    ) {
+        self.startAt = startAt
+        self.endAt = endAt
+        self.firstSpanId = firstSpanId
+        self.lastSpanId = lastSpanId
+        self.timezoneOffset = timezoneOffset
+        self.scene = scene
+        self.chapters = chapters
+    }
+}
+
 public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable {
     public let id: String
     public let sourceId: String
@@ -241,6 +283,8 @@ public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable 
     public let naturalDay: String?
     public let timezoneOffset: Int?
     public let dateEvidence: String?
+    public let scene: String?
+    public let chapters: [ContextEventChapter]?
 
     public init(
         id: String,
@@ -253,7 +297,8 @@ public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable 
         totalCharacters: Int,
         summary: String?,
         preview: String?,
-        naturalDay: String? = nil, timezoneOffset: Int? = nil, dateEvidence: String? = nil
+        naturalDay: String? = nil, timezoneOffset: Int? = nil, dateEvidence: String? = nil,
+        scene: String? = nil, chapters: [ContextEventChapter]? = nil
     ) {
         self.id = id
         self.sourceId = sourceId
@@ -268,12 +313,15 @@ public struct ContextSourceWindow: Decodable, Sendable, Identifiable, Equatable 
         self.naturalDay = naturalDay
         self.timezoneOffset = timezoneOffset
         self.dateEvidence = dateEvidence
+        self.scene = scene
+        self.chapters = chapters
     }
 }
 public struct ContextSource: Decodable, Sendable, Identifiable, Equatable {
     public struct Organization: Decodable, Sendable, Equatable { public let state: String; public let error: String? }
     public let id: String
     public let revision: String
+    public let eventsHash: String?
     public let recordedAt: Double?
     public let totalCharacters: Int
     public let summary: String?
@@ -326,6 +374,21 @@ public struct SourceTextPage: Decodable, Sendable {
     public let totalCharacters: Int
     public let nextOffset: Int?
     public let spans: [SourceTextSpan]?
+    public let eventWindows: [ContextEventWindow]?
+    public let eventsHash: String?
+    public let earlyHour: Int?
+}
+public struct SourceDeltaPage: Decodable, Sendable {
+    public let sourceId: String
+    public let sourceRevision: String
+    public let generation: Int64
+    public let version: Int64
+    public let afterSeq: Int64
+    public let nextSeq: Int64
+    public let hasMore: Bool
+    public let resetRequired: Bool
+    public let spans: [SourceTextSpan]
+    public let deletedSpanIds: [String]
 }
 extension AgentClient {
     public func readSearchMatch(_ hit: RecordingSearchMatch) async throws -> String {
@@ -367,6 +430,7 @@ extension AgentClient {
         offset: Int = 0,
         limit: Int? = nil,
         compact: Bool = false,
+        eventsOnly: Bool = false,
         timeout: TimeInterval? = nil
     ) async throws -> SourceTextPage {
         var query = [
@@ -376,6 +440,23 @@ extension AgentClient {
         ]
         if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
         if compact { query.append(URLQueryItem(name: "compact", value: "1")) }
+        if eventsOnly { query.append(URLQueryItem(name: "events_only", value: "1")) }
         return try decodeContext(await request(path: ["v1", "source"], query: query, timeout: timeout))
+    }
+
+    public func sourceDelta(
+        sourceID: String,
+        afterSeq: Int64 = 0,
+        generation: Int64? = nil,
+        limit: Int? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> SourceDeltaPage {
+        var query = [
+            URLQueryItem(name: "source_id", value: sourceID),
+            URLQueryItem(name: "after_seq", value: String(max(0, afterSeq)))
+        ]
+        if let generation { query.append(URLQueryItem(name: "generation", value: String(generation))) }
+        if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
+        return try decodeContext(await request(path: ["v1", "source", "delta"], query: query, timeout: timeout))
     }
 }

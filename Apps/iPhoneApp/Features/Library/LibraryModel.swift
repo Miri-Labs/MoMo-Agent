@@ -251,11 +251,14 @@ final class LibraryModel {
 
     init(archive: ArchiveStore, configurationFingerprint: String? = nil,
          cachedSummaries: (@MainActor ([String]) -> [String: String])? = nil,
+         cachedSummariesByFingerprint: (@MainActor ([String]) -> [String: String])? = nil,
          summarize: (@Sendable ([TimelineWindow]) async throws -> [String: String])? = nil) {
         self.archive = archive
         self.configurationFingerprint = configurationFingerprint
         timeline = TimelineModel(archive: archive, configurationFingerprint: configurationFingerprint,
-                                 cachedSummaries: cachedSummaries, summarize: summarize)
+                                 cachedSummaries: cachedSummaries,
+                                 cachedSummariesByFingerprint: cachedSummariesByFingerprint,
+                                 summarize: summarize)
     }
 
     func updateCurrentWatchStatus(_ observation: WatchStatusObservation?) {
@@ -701,34 +704,8 @@ struct RecordingTranscriptionPresentation {
         switch activity {
         case .processing: String(localized: "正在转录")
         case .queued: String(localized: "等待转录")
-        case .failed: String(localized: "转录暂未完成，原音已保留")
+        case .failed: String(localized: "转录未能完成")
         case .finished: nil
-        }
-    }
-}
-
-extension RecordingTranscriptionState {
-    var title: String {
-        switch self {
-        case .pending: String(localized: "等待转录")
-        case .processing: String(localized: "正在处理")
-        case .noSpeech: String(localized: "未检测到语音")
-        case .completedWithoutText: String(localized: "已处理，无正文")
-        case .transcribed: String(localized: "已有转录")
-        case .failed: String(localized: "处理未完成")
-        }
-    }
-}
-
-extension RecordingAudioState {
-    var title: String {
-        switch self {
-        case .available: String(localized: "原音保存在本机")
-        case .partiallyExpired: String(localized: "部分原音已按保留设置清理")
-        case .expired: String(localized: "原音已按保留设置清理")
-        case .expiryPending: String(localized: "正在清理到期原音")
-        case .missingUnexpected: String(localized: "部分原音文件意外缺失")
-        case .unavailable: String(localized: "尚未收到原音")
         }
     }
 }

@@ -268,20 +268,21 @@ class MemoryGraphTests(unittest.TestCase):
     def test_dual_graph_excludes_meta_prevents_momo_pollution_and_preserves_holistic_life(self) -> None:
         snap = memory_graph.read_memory_graph(self.data, now=self.now_ts, include_prompt=True)
 
-        self.assertEqual(snap["version"], 1)
+        self.assertEqual(snap["version"], 2)
         nodes = snap["nodes"]
         # Meta / index / journal docs must never become entity nodes.
         for excluded in ("MEMORY.md", "projects/overview.md", "projects/external-leads-and-samples.md"):
             self.assertNotIn(excluded, nodes)
         self.assertFalse(any(nid.startswith("journal/") for nid in nodes))
 
-        # Project hubs and People hubs are cleanly separated.
-        proj_hubs = snap["hubs"]["projects"]["7d"]
+        # Thread hubs (projects, life, topics, matters) and People hubs are cleanly separated.
+        thread_hubs = snap["hubs"]["threads"]["7d"]
         people_hubs = snap["hubs"]["people"]["7d"]
-        self.assertTrue(all(nodes[nid]["kind"] != "person" for nid in proj_hubs))
+        self.assertNotIn("projects", snap["hubs"])
+        self.assertTrue(all(nodes[nid]["kind"] != "person" for nid in thread_hubs))
         self.assertTrue(all(nodes[nid]["kind"] == "person" for nid in people_hubs))
-        self.assertIn("projects/alpha/poc.md", proj_hubs)
-        self.assertIn("projects/momo-agent.md", proj_hubs)
+        self.assertIn("projects/alpha/poc.md", thread_hubs)
+        self.assertIn("projects/momo-agent.md", thread_hubs)
         self.assertIn("people/林青.md", people_hubs)
         # Holistic family guarantee: 小满 (40 voice spans + life trip) must appear in 7d People hubs.
         self.assertIn("people/小满.md", people_hubs)
@@ -390,8 +391,10 @@ class MemoryGraphTests(unittest.TestCase):
 
         full = fetch()
         self.assertFalse(full.get("unchanged", False))
-        self.assertEqual(full.get("version"), 1)
+        self.assertEqual(full.get("version"), 2)
         self.assertTrue(full.get("watermark"))
+        self.assertIn("threads", full.get("hubs") or {})
+        self.assertIn("people", full.get("hubs") or {})
         self.assertIn("projects/alpha/poc.md", full.get("nodes") or {})
         self.assertIn("people/林青.md", full.get("nodes") or {})
 
@@ -400,6 +403,40 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertTrue(fast.get("unchanged"))
         self.assertEqual(fast.get("watermark"), full["watermark"])
         self.assertNotIn("nodes", fast)
+
+        # `/v1/status` exposes the materialized graph watermark in O(1).
+        status_req = urllib.request.Request(
+            f"http://127.0.0.1:{service.server.server_port}/v1/status",
+            headers={"Authorization": "Bearer fixture-graph-token"},
+        )
+        with opener.open(status_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            status_doc = json.load(resp)
+        self.assertEqual(status_doc.get("memory_graph_watermark"), full["watermark"])
+
+        # Editing a note after materialization must NOT trigger a synchronous rebuild on normal HTTP GET.
+        _write_note(
+            self.data,
+            "projects/alpha/poc.md",
+            "# 星火 POC · 行业定制\n2026-12-22：新增 [[people/周明.md|周明]] 压测结论。",
+        )
+        from unittest.mock import patch
+
+        with patch.object(
+            memory_graph, "_build_graph_uncached", side_effect=AssertionError("HTTP GET must not rebuild synchronously")
+        ):
+            stale_ok = fetch()
+            self.assertEqual(stale_ok.get("watermark"), full["watermark"])
+
+        # Explicit `?refresh=1` rebuilds cleanly without leaking internal fields.
+        refreshed = fetch("?refresh=1")
+        self.assertFalse(refreshed.get("unchanged", False))
+        self.assertNotEqual(refreshed.get("watermark"), full["watermark"])
+        self.assertNotIn("_input_sig", refreshed)
+        self.assertNotIn("_entity_terms", refreshed)
+        self.assertNotIn("active_focus_prompt", refreshed)
+        pairs = {(e["a"], e["b"]) for e in refreshed.get("edges") or []}
+        self.assertIn(tuple(sorted(("people/周明.md", "projects/alpha/poc.md"))), pairs)
 
     def test_access_route_permits_context_memory_graph(self) -> None:
         access_dir = str(ROOT / "Apps/MacApp/Access")
@@ -467,12 +504,12 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertEqual(nodes["projects/completed-sprint.md"]["label"], "旧版结案")
         self.assertEqual(nodes["projects/completed-sprint.md"].get("status"), "done")
 
-        # Done project must be demoted behind active projects in 7d hubs.
-        proj_hubs = snap["hubs"]["projects"]["7d"]
-        if "projects/completed-sprint.md" in proj_hubs:
+        # Done thread must be demoted behind active threads in 7d hubs.
+        thread_hubs = snap["hubs"]["threads"]["7d"]
+        if "projects/completed-sprint.md" in thread_hubs:
             self.assertLess(
-                proj_hubs.index("projects/alpha/poc.md"),
-                proj_hubs.index("projects/completed-sprint.md"),
+                thread_hubs.index("projects/alpha/poc.md"),
+                thread_hubs.index("projects/completed-sprint.md"),
             )
 
         edge_pairs = {(e["a"], e["b"]): e for e in snap["edges"]}
@@ -808,6 +845,71 @@ class MemoryGraphTests(unittest.TestCase):
         self.assertNotIn("林青", probe)
         self.assertNotIn("星火 POC", probe)
         self.assertEqual(memory_graph.format_entity_ego_context(self.data, probe, now=self.now_ts), "")
+
+    def test_threads_scope_includes_custom_folders_excludes_archive_and_stabilizes_content_watermark(self) -> None:
+        _write_note(
+            self.data,
+            "travel/kyoto-autumn.md",
+            """
+            # 京都红叶行程 · 家庭出行
+            2026-12-22：与 [[people/小满.md|小满]] 一起敲定京都红叶行程酒店与机票。
+            """,
+        )
+        _write_note(
+            self.data,
+            "travel/kyoto-autumn/dining.md",
+            """
+            # 京都餐厅清单
+            2026-12-22：整理 [[people/小满.md|小满]] 喜欢的怀石与咖啡店。
+            """,
+        )
+        _write_note(
+            self.data,
+            "archive/deprecated-experiment.md",
+            """
+            # 废弃实验
+            2026-12-22：已归档冷数据，关联 [[people/林青.md]]。
+            """,
+        )
+
+        snap1, changed1 = memory_graph.refresh_memory_graph(self.data, now=self.now_ts)
+        self.assertTrue(changed1)
+        self.assertIn("travel/kyoto-autumn.md", snap1["nodes"])
+        self.assertEqual(snap1["nodes"]["travel/kyoto-autumn.md"]["kind"], "matter")
+        self.assertIn("travel/kyoto-autumn/dining.md", snap1["nodes"])
+        self.assertNotIn("archive/deprecated-experiment.md", snap1["nodes"])
+        self.assertIn("travel/kyoto-autumn.md", snap1["hubs"]["threads"]["7d"])
+
+        # Parent-child edge works for custom folders too with non-project relation label.
+        edge_pairs = {(e["a"], e["b"]): e for e in snap1["edges"]}
+        hier = edge_pairs[tuple(sorted(("travel/kyoto-autumn.md", "travel/kyoto-autumn/dining.md")))]
+        self.assertEqual(hier["rel"], "细分脉络")
+
+        # Irrelevant SQLite churn (Feishu message mentioning unknown person) must NOT change content watermark!
+        db_path = self.data / "context" / "context.sqlite"
+        with closing(sqlite3.connect(db_path)) as con:
+            con.execute(
+                "INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "dm-noise-1",
+                    "feishu",
+                    "feishu_message",
+                    "dm-stranger",
+                    "飞书私聊 · 陌生快递员",
+                    "陌生快递员",
+                    "飞书私聊 · 陌生快递员",
+                    "您的快递已放门口",
+                    self.now_ts - 60,
+                    self.now_ts - 60,
+                    json.dumps({"chat_type": "p2p", "is_self": False}),
+                ),
+            )
+            con.commit()
+
+        snap2, changed2 = memory_graph.refresh_memory_graph(self.data, now=self.now_ts)
+        self.assertFalse(changed2)
+        self.assertEqual(snap1["watermark"], snap2["watermark"])
+        self.assertEqual(memory_graph.peek_memory_graph_watermark(self.data), snap1["watermark"])
 
 
 if __name__ == "__main__":

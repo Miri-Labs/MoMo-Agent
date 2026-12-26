@@ -6,6 +6,7 @@ struct ConversationSnapshot: Decodable, Sendable {
     let messages: ConversationPage
     let runs: [AgentRun]
     let runsBefore: Int?
+    let messagesAfterSeq: Int?
     let backgroundWork: [ConversationWork]
     let messageStates: [String: String]
     let providerNotice: ProviderServiceNotice?
@@ -15,6 +16,7 @@ struct ConversationSnapshot: Decodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case cursor, messages, runs
         case runsBefore = "runs_before"
+        case messagesAfterSeq = "messages_after_seq"
         case conversationID = "conversation_id", backgroundWork = "background_work", messageStates = "message_states"
         case providerNotice = "provider_notice"
         case messageFeedback = "message_feedback"
@@ -45,8 +47,13 @@ struct ConversationEvent: Decodable, Sendable {
 }
 
 extension AgentClient {
-    func conversationSnapshot(runsBefore: Int? = nil, timeout: TimeInterval? = nil) async throws -> ConversationSnapshot {
-        let query = runsBefore.map { [URLQueryItem(name: "runs_before", value: String($0))] } ?? []
+    func conversationSnapshot(runsBefore: Int? = nil, afterSeq: Int? = nil, timeout: TimeInterval? = nil) async throws -> ConversationSnapshot {
+        var query: [URLQueryItem] = []
+        if let runsBefore {
+            query.append(.init(name: "runs_before", value: String(runsBefore)))
+        } else if let afterSeq, afterSeq >= 0 {
+            query.append(.init(name: "after_seq", value: String(afterSeq)))
+        }
         let page = try JSONDecoder().decode(ConversationSnapshot.self, from: await request(
             path: ["momo", "v1", "conversation", "snapshot"], query: query, timeout: timeout))
         if let next = page.runsBefore {
@@ -64,6 +71,7 @@ extension AgentClient {
     private(set) var isBackingOff = false
     private(set) var isConnected = false
     init(client: AgentClient, includeDomains: Bool = false, cursor: @escaping @MainActor () -> Int?,
+         deltaAfterSeq: @escaping @MainActor () -> Int? = { nil },
          snapshot: @escaping @MainActor (ConversationSnapshot) throws -> Void,
          event: @escaping @MainActor (ConversationEvent) throws -> Void,
          failed: @escaping @MainActor (Error) -> Void) {
@@ -104,9 +112,11 @@ extension AgentClient {
                 var snapshotRecovered = false
                 if attemptedStream && Self.canUseSnapshot(after: failure) {
                     // Losing the stream alone does not establish whether the Mac is reachable.
+                    // Use an incremental delta snapshot when supported so reconnect probes stay tiny.
                     do {
                         let before = cursor()
-                        let value = try await client.conversationSnapshot()
+                        let afterSeq = deltaAfterSeq()
+                        let value = try await client.conversationSnapshot(afterSeq: afterSeq)
                         try Task.checkCancellation()
                         if cursor() == before { try snapshot(value) }
                         snapshotRecovered = true

@@ -4,12 +4,17 @@ DeepSeek Harness owns execution sessions.
 """
 import base64
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import io
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -25,6 +30,7 @@ from momo_choices_parser import (
     is_action_confirm_card_key as _is_action_confirm_card_key,
     is_action_confirm_text as _is_action_confirm_text,
     redact_grant_tokens as _redact_grant_tokens,
+    sanitize_prompt_grant_text as _sanitize_prompt_grant_text,
     strip_momo_choices_blocks as _strip_momo_choices_blocks,
     value_contains_action_confirm as _value_contains_action_confirm,
 )
@@ -76,10 +82,17 @@ _EXPLICIT_ONLY = _DELIVERABLE_EXTENSIONS - _AUTO_SCAN_PRIORITY.keys() - {'.json'
 # Leave room below the client's 8 MiB ceiling for JSON and snapshot metadata.
 _MESSAGE_PAGE_BYTES = 6 * 1024 * 1024
 _DELIVERABLE_WIRE_BYTES = _MESSAGE_PAGE_BYTES - 256 * 1024
-# Raw binaries up to 4 MiB (~5.33 MiB base64) stay inline for 0-RTT & older-client compatibility;
-# larger deliverables up to 50 MiB (100 MiB total per message) offload to content-addressed
-# /momo/v1/conversation/attachments/<sha256>.
+# Legacy callers without an asset_directory may inline binaries up to 4 MiB (~5.33 MiB base64).
+# Whenever an asset_directory is configured (all production Mac runtimes), ALL text/HTML/Story
+# AND binary/image deliverables offload to content-addressed /momo/v1/conversation/attachments/<sha256>
+# (images and videos keep a bounded <=64 KB JPEG preview inline for 0-RTT chat rendering) so
+# snapshots, SSE streams, and SQLite never carry multi-megabyte inline blobs over DERP.
 _INLINE_FILE_BYTES = 4 * 1024 * 1024
+_STORY_PRESENTATION_META = re.compile(
+    r"""<meta\b[^>]*name\s*=\s*["']?momo-presentation["']?[^>]*content\s*=\s*["']?story["']?"""
+    r"""|<meta\b[^>]*content\s*=\s*["']?story["']?[^>]*name\s*=\s*["']?momo-presentation["']?""",
+    re.IGNORECASE,
+)
 _BINARY_FILE_BYTES = 50 * 1024 * 1024
 _IMAGE_FILE_BYTES = _BINARY_FILE_BYTES
 _MESSAGE_TOTAL_ATTACHMENT_BYTES = 100 * 1024 * 1024
@@ -99,6 +112,8 @@ _DELIVERY_LINE = re.compile(
     _DELIVERY_PREFIX + r"[ \t]*(?:`([^`\r\n]+)`|\[[^\[\]\r\n]+\]\((?:<([^<>\r\n]+)>|([^\s()<>]+))\))[ \t]*"
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_REPLY_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\((?:https?://|momoagent://)[^)\s]+\)")
+_REPLY_SOURCE_URL_RE = re.compile(r"momoagent://source/[^\s<>\"'`，。；！？、（）【】\[\]()]+", re.IGNORECASE)
 _FEEDBACK_CONTEXT_MAX_CHARS = 400
 _FEEDBACK_SINCE_DEFAULT_LIMIT = 500
 _FEEDBACK_SINCE_MAX_LIMIT = 1000
@@ -251,6 +266,29 @@ def _resolve_conn_db_identity(
     except sqlite3.Error:
         return None
     return None
+
+
+def _compact_reply_excerpt(text: str | None, *, strip_choices: bool = True, limit: int = 200) -> str:
+    """Clean and bound a quote-reply excerpt in exact parity with Swift `ChatReplyReference.compactExcerpt`."""
+    raw = str(text or "").replace("\r\n", "\n")
+    if strip_choices:
+        raw = _strip_momo_choices_blocks(raw)
+    raw = _sanitize_prompt_grant_text(raw)
+    raw = _REPLY_MARKDOWN_LINK_RE.sub(r"\1", raw)
+    raw = _REPLY_SOURCE_URL_RE.sub("", raw)
+    compact = " ".join(raw.split()).strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _sanitize_reply_prompt_body(text: str | None, *, strip_choices: bool = True, limit: int = 1200) -> str:
+    """Sanitize quoted message text for LLM prompt injection while preserving multi-line readability."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if strip_choices:
+        raw = _strip_momo_choices_blocks(raw)
+    cleaned = _redact_grant_tokens(raw).replace(_CONFIRM_PREFIX_LITERAL, "").strip()
+    return cleaned[:limit].strip()
 
 
 def _compact_excerpt(text: str | None, *, strip_choices: bool = False, limit: int = _FEEDBACK_CONTEXT_MAX_CHARS) -> str:
@@ -428,6 +466,225 @@ def _store_deliverable_asset(asset_directory: Path, payload: bytes) -> str:
     return digest
 
 
+def _find_media_binary(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    for prefix in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+        candidate = os.path.join(prefix, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _generate_image_preview_jpeg(source_path: Path, max_bytes: int = 64_000) -> bytes | None:
+    sips = _find_media_binary("sips")
+    if sips:
+        try:
+            with tempfile.TemporaryDirectory(prefix="momo-img-thumb-") as tmp_dir:
+                out_path = Path(tmp_dir) / "thumb.jpg"
+                for max_side, quality in ((640, 78), (480, 68), (320, 58)):
+                    proc = subprocess.run(
+                        [
+                            sips,
+                            "-s", "format", "jpeg",
+                            "-s", "formatOptions", str(quality),
+                            "-Z", str(max_side),
+                            str(source_path),
+                            "--out", str(out_path),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=False,
+                    )
+                    if proc.returncode != 0 or not out_path.is_file():
+                        break
+                    data = out_path.read_bytes()
+                    if 0 < len(data) <= max_bytes:
+                        return data
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+    try:
+        with Image.open(source_path) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            for max_side, quality in ((640, 78), (480, 68), (320, 58)):
+                resized = img.copy()
+                resized.thumbnail((max_side, max_side))
+                buf = io.BytesIO()
+                resized.save(buf, format="JPEG", quality=quality, optimize=True)
+                data = buf.getvalue()
+                if 0 < len(data) <= max_bytes:
+                    return data
+    except Exception:
+        return None
+    return None
+
+
+def _generate_video_preview_and_duration(source_path: Path, max_bytes: int = 64_000) -> tuple[bytes | None, float | None]:
+    duration_seconds: float | None = None
+    preview_bytes: bytes | None = None
+    ffprobe = _find_media_binary("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(source_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raw_dur = (proc.stdout or "").strip()
+                parsed = float(raw_dur)
+                if math.isfinite(parsed) and 0 < parsed <= 86_400:
+                    duration_seconds = round(parsed, 1)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            duration_seconds = None
+
+    ffmpeg = _find_media_binary("ffmpeg")
+    if ffmpeg:
+        try:
+            with tempfile.TemporaryDirectory(prefix="momo-vid-thumb-") as tmp_dir:
+                out_path = Path(tmp_dir) / "poster.jpg"
+                seek_sec = "0.2" if (duration_seconds is not None and duration_seconds >= 0.4) else "0"
+                for max_side, qscale in ((640, "5"), (480, "8"), (320, "12")):
+                    proc = subprocess.run(
+                        [
+                            ffmpeg,
+                            "-y",
+                            "-v", "error",
+                            "-ss", seek_sec,
+                            "-i", str(source_path),
+                            "-frames:v", "1",
+                            "-vf", f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease",
+                            "-q:v", qscale,
+                            str(out_path),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=False,
+                    )
+                    if proc.returncode != 0 or not out_path.is_file():
+                        break
+                    data = out_path.read_bytes()
+                    if 0 < len(data) <= max_bytes:
+                        preview_bytes = data
+                        break
+        except (OSError, subprocess.SubprocessError):
+            preview_bytes = None
+
+    return preview_bytes, duration_seconds
+
+
+def is_immersive_story_html(name: str, media_type: str, text: str) -> bool:
+    mime = str(media_type or "").lower()
+    ext = Path(str(name or "")).suffix.lower()
+    if "html" not in mime and ext not in {".html", ".htm"}:
+        return False
+    return bool(_STORY_PRESENTATION_META.search(text[:4096]))
+
+
+def is_text_document_attachment(item: dict) -> bool:
+    """Match client AgentAttachment.isTextDocumentMediaType so resolved bytes decode back to text."""
+    if item.get("kind") != "document":
+        return False
+    mime = str(item.get("media_type") or "").lower()
+    if mime.startswith("text/") or mime == "application/json" or "html" in mime or "markdown" in mime:
+        return True
+    ext = Path(str(item.get("name") or "")).suffix.lower()
+    return ext in {".html", ".htm", ".md", ".markdown"}
+
+
+def externalize_attachments(
+    attachments: list[dict],
+    asset_directory: Path,
+    *,
+    include_binary: bool = True,
+    preview_cache: dict[str, str | None] | None = None,
+) -> tuple[list[dict], bool]:
+    """Move inline text/HTML/Story and (optionally) binary/image payloads into content-addressed asset files.
+
+    Preserves (or generates via `sips`/Pillow) a bounded <=64 KB inline `preview` for images so chat cards
+    render at 0 RTT while snapshots and SSE streams stay tiny over high-RTT/DERP links.
+    """
+    updated: list[dict] = []
+    changed = False
+    for item in attachments:
+        if not isinstance(item, dict) or item.get("asset_sha256") is not None or item.get("recording") is not None:
+            updated.append(item)
+            continue
+        if (
+            item.get("data") is None
+            and isinstance(item.get("text"), str)
+            and item["text"]
+            and is_text_document_attachment(item)
+        ):
+            raw = item["text"].encode("utf-8")
+            digest = _store_deliverable_asset(asset_directory, raw)
+            rewritten = {k: v for k, v in item.items() if k != "text"}
+            rewritten["byte_count"] = len(raw)
+            rewritten["asset_sha256"] = digest
+            if not rewritten.get("presentation") and is_immersive_story_html(
+                str(item.get("name") or ""),
+                str(item.get("media_type") or ""),
+                item["text"],
+            ):
+                rewritten["presentation"] = "story"
+            updated.append(rewritten)
+            changed = True
+        elif (
+            include_binary
+            and item.get("text") is None
+            and isinstance(item.get("data"), str)
+            and item["data"]
+        ):
+            try:
+                raw = base64.b64decode(item["data"], validate=True)
+            except (ValueError, TypeError):
+                updated.append(item)
+                continue
+            if not raw:
+                updated.append(item)
+                continue
+            digest = _store_deliverable_asset(asset_directory, raw)
+            rewritten = {k: v for k, v in item.items() if k != "data"}
+            rewritten["byte_count"] = len(raw)
+            rewritten["asset_sha256"] = digest
+            if rewritten.get("kind") == "image" and not rewritten.get("preview"):
+                if preview_cache is not None and digest in preview_cache:
+                    generated_preview = preview_cache[digest]
+                else:
+                    mime = str(rewritten.get("media_type") or "").lower()
+                    if mime in {"image/png", "image/jpeg"} and len(raw) <= 64_000:
+                        generated_preview = item["data"]
+                    else:
+                        thumb = _generate_image_preview_jpeg(asset_directory / digest)
+                        generated_preview = base64.b64encode(thumb).decode("ascii") if thumb is not None else None
+                    if preview_cache is not None:
+                        preview_cache[digest] = generated_preview
+                if generated_preview is not None:
+                    rewritten["preview"] = generated_preview
+            updated.append(rewritten)
+            changed = True
+        else:
+            updated.append(item)
+    return updated, changed
+
+
 def collect_deliverable_attachments(
     text: str | None,
     *,
@@ -444,6 +701,7 @@ def collect_deliverable_attachments(
     delivery_errors: list[str] | None = None,
     delivery_cwd: Path | None = None,
     legacy_since_ns: int | None = None,
+    allow_legacy_scan: bool = True,
 ) -> list[dict] | None:
     """Resolve exact declarations; auto-discover legacy artifacts only absent explicit intent."""
     resolved_roots: list[Path] = []
@@ -595,7 +853,11 @@ def collect_deliverable_attachments(
 
     # Scan ticket-specific directories (depth <= 2) for legacy deliverables.
     extra_candidates: list[tuple[int, float, Path]] = []
-    for ed in (() if declared or legacy_reference or delivery_cwd is not None else explicit_dirs):
+    for ed in (
+        ()
+        if (not allow_legacy_scan or declared or legacy_reference or delivery_cwd is not None)
+        else explicit_dirs
+    ):
         try:
             entries = [ed, *[child for child in ed.iterdir() if child.is_dir() and not child.name.startswith('.') and child.name.lower() not in _IGNORED_DIRNAMES]]
         except OSError:
@@ -713,87 +975,79 @@ def collect_deliverable_attachments(
                 _file_failure(rp, "文件为空。")
                 continue
             encoded_bytes = len(raw_bytes)
-            can_inline_text = encoded_bytes <= max_text_bytes and total_text_bytes + encoded_bytes <= max_text_bytes * 2
-            if can_inline_text:
-                item = {
-                    "id": att_id,
-                    "name": rp.name,
-                    "kind": "document",
-                    "media_type": _DELIVERABLE_DOC_TYPES[ext],
-                    "byte_count": encoded_bytes,
-                    "text": decoded,
-                }
-                if _append(item):
-                    total_text_bytes += encoded_bytes
-                    total_attachment_bytes += encoded_bytes
-                    continue
+            item = {
+                "id": att_id,
+                "name": rp.name,
+                "kind": "document",
+                "media_type": _DELIVERABLE_DOC_TYPES[ext],
+                "byte_count": encoded_bytes,
+            }
+            if is_immersive_story_html(rp.name, _DELIVERABLE_DOC_TYPES[ext], decoded):
+                item["presentation"] = "story"
             if asset_directory is not None:
                 try:
-                    digest = _store_deliverable_asset(asset_directory, raw_bytes)
+                    item["asset_sha256"] = _store_deliverable_asset(asset_directory, raw_bytes)
                 except OSError:
                     _file_failure(rp, "附件暂存失败。")
                     continue
-                item = {
-                    "id": att_id,
-                    "name": rp.name,
-                    "kind": "document",
-                    "media_type": _DELIVERABLE_DOC_TYPES[ext],
-                    "byte_count": encoded_bytes,
-                    "asset_sha256": digest,
-                }
-                if _append(item):
-                    total_attachment_bytes += encoded_bytes
-                else:
-                    _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
-            elif not can_inline_text:
+            elif encoded_bytes <= max_text_bytes and total_text_bytes + encoded_bytes <= max_text_bytes * 2:
+                item["text"] = decoded
+            else:
                 _file_failure(rp, too_large)
+                continue
+            if _append(item):
+                if "text" in item:
+                    total_text_bytes += encoded_bytes
+                total_attachment_bytes += encoded_bytes
             else:
                 _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
         else:
             media_type = image_type or _DELIVERABLE_BINARY_TYPES[ext]
             kind = "image" if image_type else "document"
             preview_b64 = None
+            duration_seconds = None
             if image_type in {"image/png", "image/jpeg"} and len(raw_bytes) <= 64_000:
                 preview_b64 = base64.b64encode(raw_bytes).decode("ascii")
-            inlined = False
-            if len(raw_bytes) <= max_inline_bytes:
-                b64 = preview_b64 if preview_b64 is not None else base64.b64encode(raw_bytes).decode("ascii")
-                item = {
-                    "id": att_id,
-                    "name": rp.name,
-                    "kind": kind,
-                    "media_type": media_type,
-                    "byte_count": len(raw_bytes),
-                    "data": b64,
-                }
-                if preview_b64 is not None:
-                    item["preview"] = preview_b64
-                inlined = _append(item)
-                if inlined:
-                    total_attachment_bytes += len(raw_bytes)
-            if not inlined:
-                if asset_directory is not None:
-                    try:
-                        digest = _store_deliverable_asset(asset_directory, raw_bytes)
-                    except OSError:
-                        _file_failure(rp, "附件暂存失败。")
-                        continue
-                    item = {
-                        "id": att_id,
-                        "name": rp.name,
-                        "kind": kind,
-                        "media_type": media_type,
-                        "byte_count": len(raw_bytes),
-                        "asset_sha256": digest,
-                    }
-                    if preview_b64 is not None:
-                        item["preview"] = preview_b64
-                    if _append(item):
-                        total_attachment_bytes += len(raw_bytes)
-                    else:
-                        _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
-                else:
-                    _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
+            elif image_type:
+                thumb = _generate_image_preview_jpeg(rp)
+                if thumb is not None:
+                    preview_b64 = base64.b64encode(thumb).decode("ascii")
+            elif media_type.startswith("video/"):
+                poster, dur = _generate_video_preview_and_duration(rp)
+                if poster is not None:
+                    preview_b64 = base64.b64encode(poster).decode("ascii")
+                if dur is not None:
+                    duration_seconds = dur
+            item = {
+                "id": att_id,
+                "name": rp.name,
+                "kind": kind,
+                "media_type": media_type,
+                "byte_count": len(raw_bytes),
+            }
+            if preview_b64 is not None:
+                item["preview"] = preview_b64
+            if duration_seconds is not None:
+                item["duration_seconds"] = duration_seconds
+            if asset_directory is not None:
+                try:
+                    item["asset_sha256"] = _store_deliverable_asset(asset_directory, raw_bytes)
+                except OSError:
+                    _file_failure(rp, "附件暂存失败。")
+                    continue
+            elif len(raw_bytes) <= max_inline_bytes:
+                item["data"] = (
+                    preview_b64
+                    if (preview_b64 is not None and image_type in {"image/png", "image/jpeg"} and len(raw_bytes) <= 64_000)
+                    else base64.b64encode(raw_bytes).decode("ascii")
+                )
+            else:
+                _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
+                continue
+            if _append(item):
+                total_attachment_bytes += len(raw_bytes)
+            else:
+                _file_failure(rp, "本条消息的附件总量超限，请拆开发送。")
 
     return attachments or None
 
@@ -802,8 +1056,9 @@ class ProductStore:
     # stable for the lifetime of the paired instance, including across upgrades.
     MESSAGE_RETENTION_SECONDS = 86400
 
-    def __init__(self, path, connection):
+    def __init__(self, path, connection, *, asset_directory=None):
         self.notification_available = False
+        self.asset_directory = Path(asset_directory) if asset_directory is not None else None
         db_path = Path(path)
         self.db = sqlite3.connect(db_path)
         self.db.row_factory = sqlite3.Row
@@ -841,12 +1096,12 @@ class ProductStore:
         self.events = ConversationEvents(self.db, self.identity['id'])
         if not schema_ready:
             self.db.executescript("CREATE TABLE IF NOT EXISTS works(id TEXT PRIMARY KEY,native_root TEXT UNIQUE NOT NULL,origin_run_id TEXT,title TEXT NOT NULL,created_at REAL NOT NULL,context_through_seq INTEGER NOT NULL,context_json TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_children(id TEXT PRIMARY KEY,work_id TEXT NOT NULL,origin_run_id TEXT,kind TEXT NOT NULL,native_id TEXT NOT NULL,incarnation REAL NOT NULL,generation INTEGER NOT NULL,title TEXT NOT NULL,state TEXT NOT NULL,cancel_requested INTEGER NOT NULL DEFAULT 0);\nCREATE TABLE IF NOT EXISTS work_cancels(operation_id TEXT PRIMARY KEY,target TEXT NOT NULL,generation INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending');\nCREATE TABLE IF NOT EXISTS computer_waits(run_id TEXT PRIMARY KEY,work_id TEXT NOT NULL,generation INTEGER NOT NULL,tool_call_id TEXT,lease_epoch INTEGER,state TEXT NOT NULL);")
-            for name, declaration in [('work_id','TEXT'),('intent',"TEXT NOT NULL DEFAULT 'legacy'"),('delivery_state',"TEXT NOT NULL DEFAULT 'pending'"),('attachments_json','TEXT')]:
+            for name, declaration in [('work_id','TEXT'),('intent',"TEXT NOT NULL DEFAULT 'legacy'"),('delivery_state',"TEXT NOT NULL DEFAULT 'pending'"),('attachments_json','TEXT'),('reply_to_json','TEXT')]:
                 if name not in {row[1] for row in self.db.execute('PRAGMA table_info(inputs)')}:
                     self.db.execute(f'ALTER TABLE inputs ADD COLUMN {name} {declaration}')
             for table, name, declaration in [('works','active_context',"TEXT NOT NULL DEFAULT '[]'"),
                     ('work_cancels','target_run_id','TEXT'),('completions','report_attempt','INTEGER NOT NULL DEFAULT 0'),
-                    ('messages','attachments_json','TEXT'), ('messages','confirmation_json','TEXT')]:
+                    ('messages','attachments_json','TEXT'), ('messages','confirmation_json','TEXT'), ('messages','reply_to_json','TEXT')]:
                 if name not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
                     self.db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}')
             self.db.executescript('''
@@ -869,17 +1124,291 @@ class ProductStore:
             with _CONVERSATION_SCHEMA_LOCK:
                 _CONVERSATION_SCHEMA_READY_KEYS.add(final_ident)
 
-    def accept(self, operation, content, scope, target=None, generation=None, work_id=None, active_context=None, attachments=None):
+    def _prepare_message_attachments(self, attachments):
+        if not attachments or self.asset_directory is None:
+            return attachments or None
+        externalized, _ = externalize_attachments(attachments, self.asset_directory)
+        return externalized
+
+    _EXTERNALIZE_WATERMARK_KEY = "externalize_inline_attachments_v2"
+
+    def externalize_inline_attachments(self, asset_directory=None, *, include_binary: bool = True) -> int:
+        """Externalize historical inline text and binary attachment payloads across `messages`
+        and `conversation_events` (`message.created` and `run.event`) in one atomic transaction.
+
+        Records a `(max_seq, max_cursor)` watermark in `conversation_event_state` when
+        `include_binary=True` so subsequent boots use PK range scans (`< 0.5 ms` no-op).
+        Returns the number of historical `messages` rows rewritten.
+        """
+        target_dir = Path(asset_directory) if asset_directory is not None else self.asset_directory
+        if target_dir is None:
+            return 0
+        resolved_dir = str(target_dir.resolve())
+        max_seq = int(self.db.execute("SELECT coalesce(max(seq), 0) FROM messages").fetchone()[0])
+        max_cursor = int(self.db.execute("SELECT coalesce(max(cursor), 0) FROM conversation_events").fetchone()[0])
+        after_seq, after_cursor = 0, 0
+        if include_binary:
+            wm_row = self.db.execute(
+                "SELECT payload FROM conversation_event_state WHERE key=?",
+                (self._EXTERNALIZE_WATERMARK_KEY,),
+            ).fetchone()
+            if wm_row is not None:
+                try:
+                    wm = json.loads(wm_row["payload"])
+                    if isinstance(wm, dict) and wm.get("asset_dir") == resolved_dir:
+                        after_seq = int(wm.get("max_seq", 0))
+                        after_cursor = int(wm.get("max_cursor", 0))
+                except (ValueError, TypeError):
+                    pass
+            if after_seq >= max_seq and after_cursor >= max_cursor:
+                return 0
+
+        if include_binary:
+            msg_where = """seq > ? AND attachments_json IS NOT NULL
+                           AND (instr(attachments_json, '"text"') > 0 OR instr(attachments_json, '"data"') > 0)"""
+            ev_where = """cursor > ? AND kind IN ('message.created', 'run.event')
+                          AND (instr(payload, '"text"') > 0 OR instr(payload, '"data"') > 0
+                               OR (kind = 'run.event' AND instr(payload, '"attachments"') > 0))"""
+        else:
+            msg_where = """seq > ? AND attachments_json IS NOT NULL AND instr(attachments_json, '"text"') > 0"""
+            ev_where = """cursor > ? AND kind IN ('message.created', 'run.event') AND instr(payload, '"text"') > 0"""
+
+        msg_candidates: list[tuple[str, list[dict]]] = []
+        for row in self.db.execute(f"SELECT id, attachments_json FROM messages WHERE {msg_where}", (after_seq,)).fetchall():
+            try:
+                parsed = json.loads(row["attachments_json"])
+            except ValueError:
+                continue
+            if isinstance(parsed, list):
+                msg_candidates.append((row["id"], parsed))
+
+        known_message_ids: set[str] | None = None
+        ev_candidates: list[tuple[int, str, dict, bool]] = []
+        for row in self.db.execute(f"SELECT cursor, kind, payload FROM conversation_events WHERE {ev_where}", (after_cursor,)).fetchall():
+            try:
+                payload = json.loads(row["payload"])
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            kind = row["kind"]
+            stripped = False
+            # Drop redundant `run.event` `message.committed` attachments BEFORE externalizing so we never
+            # decode/write/thumbnail payloads that are about to be deleted.
+            if include_binary and kind == "run.event":
+                run_event = payload.get("run_event")
+                if (
+                    isinstance(run_event, dict)
+                    and run_event.get("event") == "message.committed"
+                    and isinstance(run_event.get("message"), dict)
+                    and "attachments" in run_event["message"]
+                ):
+                    msg_id = run_event["message"].get("id")
+                    if isinstance(msg_id, str) and msg_id:
+                        if known_message_ids is None:
+                            known_message_ids = {r[0] for r in self.db.execute("SELECT id FROM messages").fetchall()}
+                        if msg_id in known_message_ids:
+                            del run_event["message"]["attachments"]
+                            stripped = True
+            ev_candidates.append((row["cursor"], kind, payload, stripped))
+
+        def _attachment_lists() -> Iterator[list[dict]]:
+            for _, atts in msg_candidates:
+                yield atts
+            for _, kind, payload, _ in ev_candidates:
+                if kind == "message.created":
+                    msg = payload.get("message")
+                    if isinstance(msg, dict) and isinstance(msg.get("attachments"), list):
+                        yield msg["attachments"]
+                elif kind == "run.event":
+                    run_event = payload.get("run_event")
+                    if isinstance(run_event, dict):
+                        for key in ("message", "input"):
+                            msg = run_event.get(key)
+                            if isinstance(msg, dict) and isinstance(msg.get("attachments"), list):
+                                yield msg["attachments"]
+
+        preview_cache: dict[str, str | None] = {}
+        if include_binary:
+            need_thumbs: set[str] = set()
+            for atts in _attachment_lists():
+                for item in atts:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("kind") == "image"
+                        and not item.get("preview")
+                        and item.get("asset_sha256") is None
+                        and item.get("recording") is None
+                        and item.get("text") is None
+                        and isinstance(item.get("data"), str)
+                        and item["data"]
+                    ):
+                        try:
+                            raw = base64.b64decode(item["data"], validate=True)
+                        except (ValueError, TypeError):
+                            continue
+                        if not raw:
+                            continue
+                        digest = _store_deliverable_asset(target_dir, raw)
+                        mime = str(item.get("media_type") or "").lower()
+                        if mime in {"image/png", "image/jpeg"} and len(raw) <= 64_000:
+                            preview_cache[digest] = item["data"]
+                        elif digest not in preview_cache:
+                            need_thumbs.add(digest)
+            if len(need_thumbs) > 1:
+                def _render_thumb(digest: str) -> tuple[str, str | None]:
+                    thumb = _generate_image_preview_jpeg(target_dir / digest)
+                    return digest, (base64.b64encode(thumb).decode("ascii") if thumb is not None else None)
+                with ThreadPoolExecutor(max_workers=min(6, len(need_thumbs))) as pool:
+                    for digest, preview_b64 in pool.map(_render_thumb, sorted(need_thumbs)):
+                        preview_cache[digest] = preview_b64
+
+        def _rewrite_field(container: dict, field: str = "attachments") -> bool:
+            atts = container.get(field)
+            if not isinstance(atts, list):
+                return False
+            rewritten, changed = externalize_attachments(
+                atts, target_dir, include_binary=include_binary, preview_cache=preview_cache
+            )
+            if changed:
+                container[field] = rewritten
+            return changed
+
+        updates: list[tuple[str, str]] = []
+        for msg_id, parsed in msg_candidates:
+            rewritten, changed = externalize_attachments(
+                parsed, target_dir, include_binary=include_binary, preview_cache=preview_cache
+            )
+            if changed:
+                updates.append((json.dumps(rewritten, ensure_ascii=False), msg_id))
+
+        event_updates: list[tuple[str, int]] = []
+        for cursor, kind, payload, ev_changed in ev_candidates:
+            if kind == "message.created" and isinstance(payload.get("message"), dict):
+                ev_changed = _rewrite_field(payload["message"]) or ev_changed
+            elif kind == "run.event" and isinstance(payload.get("run_event"), dict):
+                run_event = payload["run_event"]
+                for key in ("message", "input"):
+                    if isinstance(run_event.get(key), dict):
+                        ev_changed = _rewrite_field(run_event[key]) or ev_changed
+            if ev_changed:
+                event_updates.append((json.dumps(payload, ensure_ascii=False, separators=(",", ":")), cursor))
+
+        if updates or event_updates or include_binary:
+            with self.db:
+                if updates:
+                    self.db.executemany("UPDATE messages SET attachments_json=? WHERE id=?", updates)
+                if event_updates:
+                    self.db.executemany("UPDATE conversation_events SET payload=? WHERE cursor=?", event_updates)
+                if include_binary:
+                    wm_payload = json.dumps(
+                        {"asset_dir": resolved_dir, "max_seq": max_seq, "max_cursor": max_cursor},
+                        separators=(",", ":"),
+                    )
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO conversation_event_state(key, payload) VALUES(?, ?)",
+                        (self._EXTERNALIZE_WATERMARK_KEY, wm_payload),
+                    )
+        return len(updates)
+
+    def externalize_inline_text_attachments(self, asset_directory=None) -> int:
+        return self.externalize_inline_attachments(asset_directory=asset_directory, include_binary=False)
+
+    @staticmethod
+    def _canonical_reply_message_id(raw_id: str) -> str:
+        trimmed = raw_id.strip()
+        if trimmed.endswith(':user'):
+            prefix = trimmed[:-len(':user')]
+            try:
+                return 'user-' + str(uuid.UUID(prefix))
+            except ValueError:
+                pass
+        return trimmed
+
+    def resolve_reply_to(self, raw) -> tuple[dict | None, str | None, bool]:
+        """Validate and canonically resolve an optional quote-reply target against persisted messages.
+
+        Returns `(reply_to_dict, prompt_body, verified_from_db)`.
+        """
+        if raw is None:
+            return None, None, False
+        if not isinstance(raw, dict):
+            raise ValueError('Invalid reply_to')
+        if set(raw) - {'message_id', 'role', 'excerpt'}:
+            raise ValueError('Invalid reply_to fields')
+        raw_id = raw.get('message_id')
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id.strip()
+            or len(raw_id.encode('utf-8')) > 256
+            or any(c in raw_id for c in ('\n', '\r', '\0'))
+        ):
+            raise ValueError('Invalid reply_to message_id')
+        raw_role = raw.get('role', 'assistant')
+        if raw_role not in ('assistant', 'user'):
+            raise ValueError('Invalid reply_to role')
+        raw_excerpt = raw.get('excerpt', '')
+        if not isinstance(raw_excerpt, str) or len(raw_excerpt.encode('utf-8')) > 2048:
+            raise ValueError('Invalid reply_to excerpt')
+
+        canonical_id = self._canonical_reply_message_id(raw_id)
+        row = self.db.execute(
+            'SELECT id, role, content, attachments_json FROM messages WHERE id=?',
+            (canonical_id,),
+        ).fetchone()
+        if row is None and canonical_id != raw_id.strip():
+            row = self.db.execute(
+                'SELECT id, role, content, attachments_json FROM messages WHERE id=?',
+                (raw_id.strip(),),
+            ).fetchone()
+
+        if row is not None:
+            if row['role'] not in ('assistant', 'user'):
+                raise ValueError('Cannot reply to system message')
+            resolved_id = str(row['id'])
+            resolved_role = str(row['role'])
+            prompt_body = _sanitize_reply_prompt_body(row['content'] or '', strip_choices=True, limit=1200)
+            if not prompt_body and row['attachments_json']:
+                try:
+                    atts = json.loads(row['attachments_json'])
+                    if isinstance(atts, list):
+                        names = [str(a.get('name', '')).strip() for a in atts if isinstance(a, dict) and a.get('name')]
+                        prompt_body = ', '.join(names)[:1200].strip()
+                except ValueError:
+                    pass
+            excerpt = _compact_reply_excerpt(prompt_body, strip_choices=False, limit=200)
+            if not excerpt:
+                raise ValueError('Referenced message has no replyable content')
+            return {'message_id': resolved_id, 'role': resolved_role, 'excerpt': excerpt}, prompt_body, True
+
+        excerpt = _compact_reply_excerpt(raw_excerpt, strip_choices=True, limit=200)
+        if not excerpt:
+            raise ValueError('Invalid reply_to excerpt')
+        return {'message_id': canonical_id, 'role': raw_role, 'excerpt': excerpt}, excerpt, False
+
+    def accept(self, operation, content, scope, target=None, generation=None, work_id=None, active_context=None, attachments=None, reply_to=None):
+        reply_to_json = json.dumps(reply_to, ensure_ascii=False, separators=(',', ':')) if reply_to else None
+
+        def _check_existing():
+            row = self.db.execute('SELECT * FROM inputs WHERE operation_id=?', (operation,)).fetchone()
+            if not row:
+                return None
+            existing_reply_to_json = row['reply_to_json'] if 'reply_to_json' in row.keys() else None
+            if (row['content'], row['target_run_id'], row['target_generation'], existing_reply_to_json) != (content, target, generation, reply_to_json) or (work_id and row['work_id'] != work_id):
+                raise web.HTTPConflict(reason='operation_conflict')
+            return dict(row)
+
+        if (found := _check_existing()) is not None:
+            return found
+        # Offload inline attachments and generate any missing previews BEFORE acquiring the SQLite write lock.
+        msg_attachments = [{k: v for k, v in item.items() if k != 'data' or not item.get('preview')} for item in attachments] if attachments else None
+        msg_attachments = self._prepare_message_attachments(msg_attachments)
+        msg_attachments_json = json.dumps(msg_attachments, ensure_ascii=False) if msg_attachments else None
         with self.db:
-            existing = self.db.execute('SELECT * FROM inputs WHERE operation_id=?', (operation,)).fetchone()
-            if existing:
-                if (existing['content'],existing['target_run_id'],existing['target_generation']) != (content,target,generation) or (work_id and existing['work_id'] != work_id):
-                    raise web.HTTPConflict(reason='operation_conflict')
-                return dict(existing)
+            if (found := _check_existing()) is not None:
+                return found
             run = 'run_momo_' + operation.replace('-', '')
             attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
-            msg_attachments = [{k: v for k, v in item.items() if k != 'data' or not item.get('preview')} for item in attachments] if attachments else None
-            msg_attachments_json = json.dumps(msg_attachments, ensure_ascii=False) if msg_attachments else None
             if target is None:
                 work_id = 'work-' + operation
                 rows = self.db.execute("""SELECT m.seq,m.role,m.content FROM messages m LEFT JOIN inputs i ON i.operation_id=m.operation_id
@@ -895,10 +1424,10 @@ class ProductStore:
                 self.db.execute('INSERT INTO works(id,native_root,origin_run_id,title,created_at,context_through_seq,context_json) VALUES(?,?,?,?,?,?,?)',
                     (work_id,'momo-work-' + operation,run,title,time.time(), rows[0]['seq'] if rows else 0,json.dumps(history[::-1],ensure_ascii=False)))
                 self.db.execute('UPDATE works SET active_context=? WHERE id=?',(json.dumps(active_context or [],ensure_ascii=False),work_id))
-            self.db.execute('INSERT INTO inputs(operation_id,content,run_id,owner_scope,target_run_id,target_generation,work_id,intent,attachments_json) VALUES(?,?,?,?,?,?,?,?,?)',
-                            (operation,content,run,scope,target,generation,work_id,'steer' if target else 'new',attachments_json))
-            self.db.execute('INSERT INTO messages(id,role,content,created_at,operation_id,run_id,attachments_json) VALUES(?,?,?,?,?,?,?)',
-                            ('user-' + operation, 'user', content, time.time(), operation, run, msg_attachments_json))
+            self.db.execute('INSERT INTO inputs(operation_id,content,run_id,owner_scope,target_run_id,target_generation,work_id,intent,attachments_json,reply_to_json) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                            (operation,content,run,scope,target,generation,work_id,'steer' if target else 'new',attachments_json,reply_to_json))
+            self.db.execute('INSERT INTO messages(id,role,content,created_at,operation_id,run_id,attachments_json,reply_to_json) VALUES(?,?,?,?,?,?,?,?)',
+                            ('user-' + operation, 'user', content, time.time(), operation, run, msg_attachments_json, reply_to_json))
             self.message_event('user-' + operation)
         return dict(self.db.execute('SELECT * FROM inputs WHERE operation_id=?', (operation,)).fetchone())
 
@@ -912,6 +1441,14 @@ class ProductStore:
         confirmation = item.pop('confirmation_json', None)
         if confirmation:
             item['confirmation'] = json.loads(confirmation)
+        raw_reply_to = item.pop('reply_to_json', None)
+        if raw_reply_to:
+            try:
+                parsed_reply_to = json.loads(raw_reply_to)
+                if isinstance(parsed_reply_to, dict):
+                    item['reply_to'] = parsed_reply_to
+            except ValueError:
+                pass
         return item
 
     def message_states(self, operation_ids=None):
@@ -1616,7 +2153,8 @@ class ProductStore:
             }
 
     def append_assistant(self, key, content, created, run_id=None, attachments=None, confirmation=None):
-        attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
+        prepared = self._prepare_message_attachments(attachments)
+        attachments_json = json.dumps(prepared, ensure_ascii=False) if prepared else None
         with self.db:
             found = self.db.execute('SELECT id, attachments_json FROM messages WHERE source_key=?', (key,)).fetchone()
             if found:
@@ -1645,7 +2183,8 @@ class ProductStore:
         # Interim callbacks and native persisted messages have independent ordinals.
         # Never let the first acknowledgement consume the final answer's identity.
         key = f'native-turn:{admission}:{ordinal}'
-        attachments_json = json.dumps(attachments, ensure_ascii=False) if attachments else None
+        prepared = self._prepare_message_attachments(attachments)
+        attachments_json = json.dumps(prepared, ensure_ascii=False) if prepared else None
         with self.db:
             found = self.db.execute('SELECT id, attachments_json FROM messages WHERE source_key=?', (key,)).fetchone()
             if found:

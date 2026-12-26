@@ -174,7 +174,7 @@ struct WatchFaceView: View {
             let hourAngle = ((hour.truncatingRemainder(dividingBy: 12)) + minute / 60.0) * 30.0
             let minuteAngle = (minute + (isLuminanceReduced ? 0 : second / 60.0)) * 6.0
             let secondAngle = second * 6.0
-            let amber = Color(.sRGB, red: 217.0 / 255, green: 160.0 / 255, blue: 91.0 / 255)
+            let amber = MoMoPeekColors.amber
 
             ZStack {
                 Color.black.ignoresSafeArea()

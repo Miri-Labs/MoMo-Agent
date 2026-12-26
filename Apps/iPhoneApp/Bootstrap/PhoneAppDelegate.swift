@@ -34,6 +34,7 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         let target = (userInfo["momo"] as? [AnyHashable: Any]).flatMap(AgentNotificationTarget.parse)
+        let apnsBadge = (userInfo["aps"] as? [AnyHashable: Any])?["badge"] as? Int
         nonisolated(unsafe) let finish = completionHandler
         Task { @MainActor in
             guard let target else {
@@ -47,6 +48,7 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
                 return
             }
             let result = await PhoneInboxRefresh.fetch(agent)
+            await agent.notifications.handleBackgroundPush(target: target, fetchResult: result, apnsBadge: apnsBadge)
             finish(result)
         }
     }
@@ -72,6 +74,8 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
                 finish([])
                 return
             }
+            // Foreground badge is owned authoritatively by PhoneNotifications + RemoteTaskStore;
+            // never let an in-flight APNs alert mutate the OS badge behind local read state.
             let options: UNNotificationPresentationOptions =
                 bootstrap.runtime?.remoteAgent.notifications.shouldSuppress(target) == true
                 ? [] : [.banner, .sound, .list]
@@ -113,6 +117,9 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
                 }
                 schedule()
                 let result = await fetch(agent)
+                if result == .newData {
+                    await agent.notifications.syncAppBadgeNow(force: true)
+                }
                 log.info("Scheduled chat refresh finished (fetch result \(result.rawValue))")
                 grant.setTaskCompleted(success: result != .failed)
             }

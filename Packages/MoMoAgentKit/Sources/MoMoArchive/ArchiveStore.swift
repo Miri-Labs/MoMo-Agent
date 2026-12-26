@@ -430,17 +430,18 @@ public actor ArchiveStore {
                 throw ArchiveError.conflictingChunk(manifest.chunkID)
             }
             let generation = try sessionGeneration(manifest.sessionID)
+            let speechPriority: Int64 = manifest.isLikelySilent ? 1 : 0
             try database.execute("""
                 INSERT INTO chunks(
                   id,session_id,epoch_id,manifest,manifest_hash,audio_hash,relative_path,
-                  start_frame,end_frame,byte_count,sealed_at,wall_clock_anchor,timezone_offset,timebase_hz
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                  start_frame,end_frame,byte_count,sealed_at,wall_clock_anchor,timezone_offset,timebase_hz,speech_priority
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, [
                     .text(manifest.chunkID.uuidString), .text(manifest.sessionID.uuidString), .text(manifest.epochID.uuidString),
                     .blob(envelope.manifestData), .text(envelope.manifestSHA256), .text(manifest.audioSHA256), .text(relative),
                     .integer(manifest.frames.start), .integer(manifest.frames.end), .integer(manifest.byteCount),
                     .double(sealedAtSeconds), .double(wallClockSeconds),
-                    .integer(Int64(manifest.timezoneOffset)), .double(manifest.timebaseHz)
+                    .integer(Int64(manifest.timezoneOffset)), .double(manifest.timebaseHz), .integer(speechPriority)
                 ])
             try database.execute("""
                 UPDATE epochs SET

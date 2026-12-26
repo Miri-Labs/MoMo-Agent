@@ -103,7 +103,8 @@ public actor NativeRelayHost {
 
     static let allowedRequestHeaders: Set<String> = [
         "authorization", "content-type", "accept", "last-event-id", "idempotency-key",
-        "range", "x-momo-chunk-meta", "x-momo-filename", "x-momo-device-kind",
+        "range", "x-momo-chunk-meta", "x-momo-filename", "x-momo-device-kind", "x-momo-language",
+        "x-momo-upload-sha256", "x-momo-upload-offset", "x-momo-upload-total",
     ]
     static let allowedResponseHeaders: Set<String> = [
         "content-type", "retry-after", "cache-control",
@@ -380,7 +381,7 @@ public actor NativeRelayHost {
                 guard case .string(let regText) = regMsg,
                       let regFrame = try? JSONDecoder().decode(OuterFrame.self, from: Data(regText.utf8)),
                       regFrame.t == "registered" else {
-                    permanentFailureMessage = "中继拒绝连接，请检查地址与注册密钥。"
+                    permanentFailureMessage = String(localized: "中继拒绝连接，请检查地址与注册密钥。")
                     throw RelayError.authentication
                 }
 
@@ -401,9 +402,9 @@ public actor NativeRelayHost {
                     let httpStatus = (conn.socket.response as? HTTPURLResponse)?.statusCode
                     if Self.permanentCloseCodes.contains(closeCode) || httpStatus == 401 || httpStatus == 403 {
                         if connectedAt == nil {
-                            permanentFailureMessage = "中继拒绝连接，请检查地址与注册密钥。"
+                            permanentFailureMessage = String(localized: "中继拒绝连接，请检查地址与注册密钥。")
                         } else {
-                            permanentFailureMessage = "中继身份被替换或拒绝，请检查配置后重新连接。"
+                            permanentFailureMessage = String(localized: "中继身份被替换或拒绝，请检查配置后重新连接。")
                         }
                     }
                 }
@@ -449,7 +450,7 @@ public actor NativeRelayHost {
             updateSnapshot(
                 state: "reconnecting",
                 endpoint: configuration.endpoint.absoluteString,
-                error: "中继连接中断，正在重试。",
+                error: String(localized: "中继连接中断，正在重试。"),
                 reconnectCount: snapshot.reconnectCount + 1,
                 connectedSince: nil,
                 activeRooms: 0

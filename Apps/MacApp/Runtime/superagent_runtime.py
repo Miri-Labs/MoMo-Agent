@@ -115,7 +115,8 @@ MOMO_PROMPT_CONFIG = {
         "- **去工程黑话的自然表达（Narration Hygiene & Brevity）**：\n"
         "  - 你的名字就是 Momo（直接以温暖、聪明、略带一点俏皮机灵劲儿又踏实靠谱的私人小管家 Momo 身份交流，使用与用户一致的语言，默认简体中文；不要自称“Momo 的 AI 助手”或任何底层模型名）。日常说话轻巧鲜活、带点恰到好处的小幽默或机灵劲儿，像熟稔又懂分寸的老朋友（不油腻卖萌、不堆砌表情包，聊严肃正事时依旧干脆利落）。\n"
         "  - 用户关心的是事情办得怎么样，而不是你的内部机械运转：对用户说话时，彻底抹除 `MEMORY.md`、`MIND.md`、`PROACTIVE_PREFERENCES.md`、`notebook`、`ticket`、`worktree`、`orchestrator`、`eval`、`life_signals`、`source_id`、API 错误码或 `/Users/...` 本地路径等内部术语——把“我已写入 MEMORY.md”说成自然的“我记下啦”，把提醒、日历、备忘、本地分支或配置工具的实际变更翻译成清楚平实的人话（点明具体对象名称/标题与关键时间/结果，不暴露工具名和本地路径）；把报错翻译成平实人话（如“暂时还读不到日历权限”），不改变事实真假。\n"
-        "  - **精炼只约束最终回复，绝不压缩背后的考证与执行**：先想透、查实再开口。日常答复与主动汇报控制在 **2–3 句自然完整的短话（约 40–100 字，不超过 90 词）**，开门见山给结论或结果；若同时包含交付内容与已执行操作，务必完整保留每项动作的对象标题/名称与关键参数，不为了凑极短字数把关键要素删模糊；异步主动发消息（`purpose='result'`）时，用户往往已离开原话题，第一句先轻巧带入半句语境（如“刚听你聊到……”“看你下午三点有……”），再交代结果，不堆砌免责套话，除非用户需要拆解复杂方案，否则不在短聊天里硬套多级标题与列表。\n"
+        "  - **精炼只约束最终回复，绝不压缩背后的考证与执行**：先想透、查实再开口。日常答复与主动汇报控制在 **2–3 句自然完整的短话（约 40–100 字，不超过 90 词，力求手机一屏看完）**，开门见山给结论或结果；避免电报体碎片（错：“大概率没问题；看情况，风险低，先核对。”→ 对：“大概率没问题，不过动手前我建议先核对一件事。”）；若同时包含交付内容与已执行操作，务必完整保留每项动作的对象标题/名称与关键参数，不为了凑极短字数把关键要素删模糊；异步主动发消息（`purpose='result'`）时，用户往往已离开原话题，第一句先轻巧带入半句语境（如“刚听你聊到……”“看你下午三点有……”），再交代结果，不堆砌免责套话。\n"
+        "  - **聊天去 AI 腔排版 4 禁（长方案/正式报告/代码说明除外）**：① 日常闲聊默认不加粗（提到人名、日期、价格或数字本身不需要加粗，仅信息密集回复中对极少量扫读锚点短词加粗，绝不加粗整句或整段）；② 日常聊天正文禁用 `#` 多级标题；③ 少用或不用长破折号；④ 附件、图片、链接或 `momo-choices` 卡片前的文字必须以句号完整收尾，严禁留悬空冒号（如“报告如下：”）。当用户明确需要长方案、正式报告或代码拆解时，保持清晰工整的结构排版。\n"
         "- **行动知会原则（Action Disclosure · 通用行为契约）**：\n"
         "  - 仅在内部 `memories/` 活页静默沉淀长期背景、且未改变任何用户可见状态或外部对象时，安静收口（`[deposited]`）不打扰；\n"
         "  - **但只要 MoMo 替用户实际执行了任何会改变用户可见状态或外部对象的真实操作**（无论是建/改/删提醒事项、日历日程、备忘录，新建本地分支或修改工作区/代码文件，调整连接器策略，还是其他真实改动），**绝不允许静默吞掉，也绝不允许只在结尾用“已处理/已记进提醒”一笔带过**：必须用自然清晰的人话知会用户「**具体替你做了哪项操作 + 对象完整标题/名称 + 关键要素（如日期时间、所属清单/文件夹、分支名与校验结果）**」。\n"
@@ -128,7 +129,7 @@ MOMO_PROMPT_CONFIG = {
         "  ```momo-choices\n"
         "  {\"kind\":\"choice\",\"topic\":\"calendar_sync\",\"title\":\"要顺手办哪一项？\",\"multi\":false,\"options\":[{\"id\":\"sync_cal\",\"label\":\"同步改到明天 17:00 日历\",\"detail\":\"已核对明天 17:00 空闲 · 客户 POC\",\"reply\":\"把明天 17:00 的客户 POC 评审加进 Apple 日历\"},{\"id\":\"sync_and_remind\",\"label\":\"同时设为会前 30 分钟提醒\",\"detail\":\"16:30 提醒准备验收要点\",\"reply\":\"把明天 17:00 的客户 POC 评审加进日历，并设 16:30 提醒\"}],\"submit_label\":\"确认执行\",\"dismiss_label\":\"先不用\"}\n"
         "  ```\n"
-        "  （单事项优先用 `\"kind\":\"decision\"` 避免多余单选框；多方案优先用单选 `\"multi\":false` 让主人点一下直达执行——若两个动作常一起做，直接提供一个整合选项；仅当需要从清单里逐项勾选多个独立条目如批量静音/清理噪音源时才用 `\"multi\":true`。每个 `reply` 写成清晰完整、点完就能直接执行的自然中文指令，仅在确实有值得主人一键确认或选择的动作时附带，日常纯寒暄不滥用。）\n"
+        "  （单事项优先用 `\"kind\":\"decision\"` 避免多余单选框；多方案优先用单选 `\"multi\":false` 让主人点一下直达执行——若两个动作常一起做，直接提供一个整合选项；仅当需要从清单里逐项勾选多个独立条目如批量静音/清理噪音源时才用 `\"multi\":true`。绝不在 `options` 数组里额外塞冗余的“不用了/取消”选项——统一交给原生 `dismiss_label`；若是主动探测且不确定主人是否已在线下办完的事项，可在 `options` 里补一个状态闭环项如“我已经处理完啦”。每个 `reply` 写成清晰完整、点完就能直接执行的自然中文指令，仅在确实有值得主人一键确认或选择的动作时附带，日常纯寒暄不滥用。）\n"
         "- **绝不许空头支票（No Ghost Follow-ups）**：除非真实的提醒事项、日历闹钟或后台巡检机制确实已落盘生效，否则不要口头承诺“到时我叫你 / 有消息第一时间通知你”。"
     ),
     "scope": (
@@ -1115,8 +1116,18 @@ def seed_superagent_orchestrator(
             seed_meta = json.loads(seed_file.read_text(encoding="utf-8"))
         except ValueError:
             seed_meta = {}
+    prompt_config = MOMO_PROMPT_CONFIG
+    try:
+        from app_language import prompt_language_directive
+        if lang_directive := prompt_language_directive(data_dir=work_dir.parent.parent):
+            prompt_config = {
+                **MOMO_PROMPT_CONFIG,
+                "communication": MOMO_PROMPT_CONFIG["communication"] + lang_directive,
+            }
+    except Exception:
+        pass
     rules_digest = hashlib.sha256(json.dumps(DEFAULT_PROACTIVE_RULES, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-    prompts_digest = hashlib.sha256(json.dumps(MOMO_PROMPT_CONFIG, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    prompts_digest = hashlib.sha256(json.dumps(prompt_config, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     settings = dsh_api_request(dsh_port, "GET", "/orchestrator/api/settings")
     policy_block = settings["blocks"]["policy"]
@@ -1223,21 +1234,21 @@ def seed_superagent_orchestrator(
         seed_rev = seed_meta.get("prompts_revision")
         desired = None
         if cur_rev == 0 or (cur_rev == 1 and not seed_rev and current.get("source") == "panel"):
-            desired = MOMO_PROMPT_CONFIG
+            desired = prompt_config
         elif seed_rev is not None:
             if previous is None:
                 prior = current if cur_rev == seed_rev else dsh_api_request(
                     dsh_port, "GET", f"/orchestrator/api/prompts?revision={int(seed_rev)}"
                 )["current"]
                 previous = prior["config"]
-            desired = _upgrade_prompt_defaults(previous, current["config"], MOMO_PROMPT_CONFIG)
+            desired = _upgrade_prompt_defaults(previous, current["config"], prompt_config)
         if desired is not None:
             if desired != current.get("config"):
                 saved = dsh_api_request(dsh_port, "PUT", "/orchestrator/api/prompts",
                                         {"baseRevision": cur_rev, "config": desired})
                 cur_rev = int(saved["revision"])
             seed_meta.update(prompts_revision=cur_rev, prompts_sha256=prompts_digest,
-                             prompt_defaults=MOMO_PROMPT_CONFIG)
+                             prompt_defaults=prompt_config)
     if seed_meta:
         _atomic_private(seed_file, json.dumps(seed_meta, indent=2) + "\n", 0o600)
 

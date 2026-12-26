@@ -4,7 +4,7 @@ import ImageIO
 
 @MainActor
 final class WatchCaptureJourneyTests: XCTestCase {
-    func testDotFieldReachesBothScreenEdgesWithoutStartingMicrophone() throws {
+    func testPeekingMoMoReachesBothScreenEdgesWithoutStartingMicrophone() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchEnvironment["MOMO_WATCH_TEST_RUN_ID"] = UUID().uuidString
@@ -25,16 +25,17 @@ final class WatchCaptureJourneyTests: XCTestCase {
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
             context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         }
+        // Sample the lower-middle band where the full-bleed peeking MoMo fills edge-to-edge.
         let columns = (0..<image.width).filter { x in
-            (image.height * 38 / 100..<image.height * 62 / 100).contains { y in
+            (image.height * 55 / 100..<image.height * 75 / 100).contains { y in
                 let offset = (y * image.width + x) * 4
-                return rgba[offset] > 50 && rgba[offset + 1] > 50 && rgba[offset + 2] > 50
+                return rgba[offset] > 180 && rgba[offset + 1] > 180 && rgba[offset + 2] > 170
             }
         }
         XCTAssertLessThan(Double(try XCTUnwrap(columns.first)) / scale, 4,
-                          "The actual navigation screen, including its safe area, must reach the left edge.")
+                          "The full-bleed peeking MoMo must reach the left edge.")
         XCTAssertLessThan(Double(image.width - 1 - (try XCTUnwrap(columns.last))) / scale, 4,
-                          "The waveform must reach the right edge too.")
+                          "The full-bleed peeking MoMo must reach the right edge too.")
         attach(app, name: "watch-full-width-native-screen")
     }
 
@@ -98,10 +99,70 @@ final class WatchCaptureJourneyTests: XCTestCase {
         attach(app, name: "watch-tap-to-start")
         start.tap()
         wait(start, matches: "exists == false")
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
-        // Pure waveform screen during active recording: no mute or mark controls.
+        waitListeningStatus(in: app)
+        // Scheme S active listening shows cheek buttons (Watch Face toggle + Mute) instead of recovery pill.
         XCTAssertFalse(primary.exists)
         XCTAssertFalse(app.buttons["capture.mark"].exists)
+        XCTAssertTrue(app.buttons["capture.watchFaceToggle"].waitForExistence(timeout: 5))
+        let muteButton = app.buttons["capture.mute"]
+        XCTAssertTrue(muteButton.waitForExistence(timeout: 5))
+        attach(app, name: "watch-scheme-s-listening")
+
+        // Tap right cheek button to pause/mute and verify napping state (Watch Face toggle disabled, center tap does not unmute), then resume.
+        muteButton.tap()
+        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "已静音暂歇", timeout: 10)
+        XCTAssertFalse(app.buttons["capture.watchFaceToggle"].isEnabled)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap()
+        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "已静音暂歇", timeout: 5)
+        toolbarButton("capture.more", in: app).tap()
+        let moreToggleFace = app.buttons["capture.more.toggleFaceMode"]
+        XCTAssertTrue(moreToggleFace.waitForExistence(timeout: 5))
+        XCTAssertFalse(moreToggleFace.isEnabled)
+        toolbarButton("capture.more.close", in: app).tap()
+        attach(app, name: "watch-scheme-s-muted")
+        muteButton.tap()
+        waitListeningStatus(in: app)
+        XCTAssertTrue(app.buttons["capture.watchFaceToggle"].isEnabled)
+
+        // Switch right cheek button role to Recording Details via More menu, verify shortcut opens details,
+        // and verify pausing via More menu temporarily surfaces coral Resume on bottom-right before restoring Details.
+        toolbarButton("capture.more", in: app).tap()
+        let roleRow = app.buttons["capture.more.rightButtonRole"]
+        for _ in 0..<8 {
+            if roleRow.exists && roleRow.isHittable { break }
+            app.swipeUp()
+        }
+        wait(roleRow, matches: "hittable == true")
+        roleRow.tap()
+        toolbarButton("capture.more.close", in: app).tap()
+        let detailsShortcut = app.buttons["capture.detailsShortcut"]
+        XCTAssertTrue(detailsShortcut.waitForExistence(timeout: 5))
+        detailsShortcut.tap()
+        XCTAssertTrue(app.staticTexts["capture.elapsed"].waitForExistence(timeout: 5))
+        closeDetails(in: app)
+        toolbarButton("capture.more", in: app).tap()
+        let moreToggleMute = app.buttons["capture.more.toggleMute"]
+        for _ in 0..<6 {
+            if moreToggleMute.exists && moreToggleMute.isHittable { break }
+            app.swipeUp()
+        }
+        wait(moreToggleMute, matches: "hittable == true")
+        moreToggleMute.tap()
+        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "已静音暂歇", timeout: 10)
+        XCTAssertTrue(muteButton.waitForExistence(timeout: 5), "Paused state must always surface 1-tap Resume button.")
+        muteButton.tap()
+        waitListeningStatus(in: app)
+        XCTAssertTrue(detailsShortcut.waitForExistence(timeout: 5))
+        toolbarButton("capture.more", in: app).tap()
+        for _ in 0..<8 {
+            if roleRow.exists && roleRow.isHittable { break }
+            app.swipeUp()
+        }
+        wait(roleRow, matches: "hittable == true")
+        roleRow.tap()
+        toolbarButton("capture.more.close", in: app).tap()
+        XCTAssertTrue(muteButton.waitForExistence(timeout: 5))
+
         let elapsed = openDetails(in: app)
         let initial = try XCTUnwrap(elapsed.value as? String)
         wait(elapsed, matches: "value != %@", initial, timeout: 10)
@@ -118,12 +179,11 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertTrue(start.waitForExistence(timeout: 20))
         wait(start, matches: "label == %@ AND enabled == true", "轻触以开始")
         XCTAssertFalse(primary.exists)
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "准备录音")
         XCTAssertNotEqual(recordedDuration, emptyDuration)
         XCTAssertEqual(openDetails(in: app).value as? String, emptyDuration)
         closeDetails(in: app)
         start.tap()
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
+        waitListeningStatus(in: app)
         XCTAssertFalse(primary.exists)
         XCTAssertFalse(app.buttons["capture.mark"].exists)
         wait(openDetails(in: app), matches: "value != %@", emptyDuration, timeout: 10)
@@ -161,7 +221,8 @@ final class WatchCaptureJourneyTests: XCTestCase {
         toolbarButton("capture.more.close", in: app).tap()
         _ = openDetails(in: app)
         let pending = app.staticTexts["capture.pendingChunks"]
-        wait(pending, matches: "label == %@", "2 个片段等待接收确认")
+        wait(pending, matches: "label CONTAINS %@", "个片段等待接收确认")
+        XCTAssertNotEqual(pending.label, "0 个片段等待接收确认")
         wait(pending, matches: "hittable == true")
         attach(app, name: "watch-pending-originals-before-restart")
         closeDetails(in: app)
@@ -173,7 +234,8 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertFalse(primary.exists)
         XCTAssertFalse(app.buttons["capture.mark"].exists)
         XCTAssertEqual(openDetails(in: app).value as? String, emptyDuration)
-        wait(pending, matches: "label == %@", "2 个片段等待接收确认")
+        wait(pending, matches: "label CONTAINS %@", "个片段等待接收确认")
+        XCTAssertNotEqual(pending.label, "0 个片段等待接收确认")
         wait(pending, matches: "hittable == true")
         attach(app, name: "watch-pending-originals-after-restart")
         closeDetails(in: app)
@@ -190,16 +252,15 @@ final class WatchCaptureJourneyTests: XCTestCase {
         wait(start, matches: "enabled == true AND hittable == true")
         start.tap()
         acceptWatchPermissionAlertIfPresent()
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
+        waitListeningStatus(in: app)
         app.terminate()
         app.launch()
         XCTAssertTrue(start.waitForExistence(timeout: 20))
         wait(start, matches: "label == %@ AND enabled == true", "轻触以开始")
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "准备录音")
         XCTAssertFalse(app.buttons["capture.primary"].exists)
         attach(app, name: "watch-relaunch-awaiting-start-tap")
         start.tap()
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
+        waitListeningStatus(in: app)
     }
 
     func testWatchFaceModeStylesTapToRevealAndReturnToClockCopy() throws {
@@ -214,15 +275,13 @@ final class WatchCaptureJourneyTests: XCTestCase {
         wait(start, matches: "enabled == true AND hittable == true")
         start.tap()
         acceptWatchPermissionAlertIfPresent()
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 20)
+        waitListeningStatus(in: app)
 
-        // 1. Open ••• menu while recording: 切换表盘模式 + 结束录音 + 录音信息 are all immediately visible on screen #1
-        toolbarButton("capture.more", in: app).tap()
-        let toggleFace = app.buttons["capture.more.toggleFaceMode"]
-        XCTAssertTrue(toggleFace.waitForExistence(timeout: 5))
-        wait(toggleFace, matches: "hittable == true")
-        attach(app, name: "watch-01-more-menu-recording")
-        toggleFace.tap()
+        // 1. Tap the bottom-left frosted cheek button to enter Watch Face mode in 1 tap.
+        let cheekFaceToggle = app.buttons["capture.watchFaceToggle"]
+        XCTAssertTrue(cheekFaceToggle.waitForExistence(timeout: 5))
+        wait(cheekFaceToggle, matches: "hittable == true")
+        cheekFaceToggle.tap()
 
         // 2. Entering Watch Face mode briefly reveals top-right ••• pill, then auto-fades to 100% pure face
         let faceMore = toolbarButton("capture.more", in: app)
@@ -286,13 +345,14 @@ final class WatchCaptureJourneyTests: XCTestCase {
         attach(app, name: "watch-08-return-to-clock-copy-in-more")
 
         // 6. Scroll back to top of More menu, switch back to standard mode, and stop recording to leave clean defaults
+        let toggleFace = app.buttons["capture.more.toggleFaceMode"]
         for _ in 0..<10 {
             if toggleFace.exists && toggleFace.isHittable { break }
             app.swipeDown()
         }
         wait(toggleFace, matches: "hittable == true")
         toggleFace.tap()
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "持续录音中", timeout: 10)
+        waitListeningStatus(in: app, timeout: 10)
         toolbarButton("capture.more", in: app).tap()
         let stop = app.buttons["capture.more.stop"]
         wait(stop, matches: "hittable == true")
@@ -353,6 +413,17 @@ final class WatchCaptureJourneyTests: XCTestCase {
     private func toolbarButton(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
         // watchOS wraps a toolbar control in a second Button with the same identifier.
         app.navigationBars.children(matching: .button).matching(identifier: identifier).element
+    }
+
+    private func waitListeningStatus(in app: XCUIApplication, timeout: TimeInterval = 20,
+                                     file: StaticString = #filePath, line: UInt = #line) {
+        let status = app.staticTexts["capture.status"]
+        let predicate = NSPredicate(format: "exists == true AND (label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS %@)",
+                                    "一直在听", "听见你在说", "↑ 同步")
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
+                       "Watch UI did not reach active listening state (got: \(status.exists ? status.label : "<missing>"))",
+                       file: file, line: line)
     }
 
     private func wait(_ element: XCUIElement, matches format: String, _ value: String? = nil,

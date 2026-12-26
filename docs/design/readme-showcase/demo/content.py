@@ -98,6 +98,26 @@ ZH = {
         "埋点": "埋点方案等数据组回复，先记为待办。",
         "围巾": "妈妈想要一条灰色羊绒围巾；生日午饭定在梅园靠窗位。",
     },
+    "lunch_pr": [(14.8, "assistant",
+        "**听见你中午答应阿哲回来改注册流程，我顺手先把草稿 PR 写好了。**\n\n"
+        "按你说的缩到了邮箱和验证码两步，也记住了最后那句「模板得留着」，挪到首次建项目时再弹。你只需看一眼，决定要不要发出去。\n\n"
+        "```momo-choices\n"
+        '{"id": "open-pr", "kind": "decision", "title": "要在 GitHub 上开这个草稿 PR 吗？", '
+        '"detail": "studio/web · signup/two-steps → main", "reply": "开草稿 PR", '
+        '"submit_label": "开草稿 PR", "dismiss_label": "稍后"}\n'
+        "```")],
+    "lunch_pr_opened": (14.82, "assistant",
+        "草稿 PR 已开好：**`studio/web#142`** —— 两步注册，模板保留在首次建项目。"),
+    "lunch_followup": [(14.8, "assistant",
+        "**听见你中午答应陈总回来发报价单，我顺手把邮件和会议邀请都备好了。**\n\n"
+        "报价单 PDF 已附上，也记住了他临时改到周四上午 10:00 并抄送林总监。你确认一眼就能发出去。\n\n"
+        "```momo-choices\n"
+        '{"id": "send-followup", "kind": "decision", "title": "要发送邮件并约好周四会议吗？", '
+        '"detail": "收件人：陈总 · 抄送：林总监 · 日历：周四 10:00", "reply": "发送并预约", '
+        '"submit_label": "发送并预约", "dismiss_label": "稍后"}\n'
+        "```")],
+    "lunch_followup_opened": (14.82, "assistant",
+        "已全部发出：报价邮件已发送（已抄送林总监），周四 10:00 会议已加入**日历**。"),
     "stickers": [
         # (file, hour_start, hour_end, place, summary, lat, lon)
         ("sticker-morning.png", 8.15, 8.5, "家", "早上在书桌前过发布说明", 39.9925, 116.4740),
@@ -206,6 +226,26 @@ EN = {
         "analytics": "Analytics plan waits on the data team; kept as a to-do.",
         "scarf": "Mom wants a gray cashmere scarf; birthday lunch at Plum Garden by the window.",
     },
+    "lunch_pr": [(14.8, "assistant",
+        "**Heard you promise Sam the signup fix at lunch — I drafted the PR.**\n\n"
+        "Cut it to two steps (email + code), and caught your last note to keep the template picker for a user’s first project. All that’s left is your call.\n\n"
+        "```momo-choices\n"
+        '{"id": "open-pr", "kind": "decision", "title": "Open this draft PR on GitHub?", '
+        '"detail": "studio/web · signup/two-steps → main", "reply": "Open draft PR", '
+        '"submit_label": "Open draft PR", "dismiss_label": "Later"}\n'
+        "```")],
+    "lunch_pr_opened": (14.82, "assistant",
+        "Draft PR opened: **`studio/web#142`** — two-step signup with the template picker on a user’s first project."),
+    "lunch_followup": [(14.8, "assistant",
+        "**Heard you promise Alex the Q4 proposal over coffee — I prepared the email.**\n\n"
+        "Attached the PDF, moved the meeting to Thursday at 10 AM as he asked, and added Claire on CC. Ready whenever you are.\n\n"
+        "```momo-choices\n"
+        '{"id": "send-followup", "kind": "decision", "title": "Send this email and Thursday’s invite?", '
+        '"detail": "To: Alex · CC: Claire · Calendar: Thu 10:00 AM", "reply": "Send & invite", '
+        '"submit_label": "Send & invite", "dismiss_label": "Later"}\n'
+        "```")],
+    "lunch_followup_opened": (14.82, "assistant",
+        "Sent: Proposal email is out (CC Claire) and Thursday’s 10 AM meeting is on **Calendar**."),
     "stickers": [
         ("sticker-morning.png", 8.15, 8.5, "Home", "Reviewing release notes at the desk", 37.7793, -122.4193),
         ("sticker-meeting.png", 8.8, 9.1, "Office", "Stand-up on analytics and design review", 37.7890, -122.4010),

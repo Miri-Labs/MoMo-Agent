@@ -114,6 +114,24 @@ public final class LocalSyncServer: @unchecked Sendable {
         restartListenerOrScheduleRetry(resetBackoff: true)
     }
 
+    /// Ensures the listener is running and waits briefly for `NWListener` to reach `.ready`
+    /// so `status_request` replies after background suspension carry a live endpoint immediately.
+    public func awaitCurrentEndpoint(timeout: TimeInterval = 0.5) async -> LocalSyncEndpoint? {
+        ensureListening()
+        if let endpoint = currentEndpoint() {
+            return endpoint
+        }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(max(0, timeout * 1000))))
+        while ContinuousClock.now < deadline {
+            guard lock.withLock({ !stopped && (wifiAvailable || includeLoopback) }) else { return nil }
+            try? await Task.sleep(for: .milliseconds(15))
+            if let endpoint = currentEndpoint() {
+                return endpoint
+            }
+        }
+        return currentEndpoint()
+    }
+
     public func stop() {
         lock.lock()
         stopped = true

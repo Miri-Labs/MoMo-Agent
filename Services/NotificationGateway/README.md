@@ -56,14 +56,14 @@ Reissuing rotates its credential. Mac pairing revocation stops local sending imm
 ## Contract and behavior
 
 - Bearer credential is bound to one instance in the gateway SQLite store.
-- `GET /v1/status`: configured flag, instance, configured app topic and environment. A valid local provider object alone does not enable the Mac capability; an authenticated, matching gateway response is required.
+- `GET /v1/status`: configured flag, instance, configured app topic, environment, and `badge: true` capability. A valid local provider object alone does not enable the Mac capability; an authenticated, matching gateway response is required.
 - `PUT /v1/devices/{uuid}`: token, monotonic revision, registration timestamp, fixed topic/environment. The Mac advances revision per iOS APNs registration callback; network retries reuse its registration ID.
 - `DELETE /v1/devices/{uuid}`: revision tombstone, idempotent. A stale PUT cannot resurrect a revoked device.
-- `POST /v1/notifications`: `{device_id,revision,payload}`. Payload permits only `v,kind,instance_id,assistant_id,conversation_id,run_id,delivery_id,message_id?,control_id?,execution_generation?`. No arbitrary body, URL, command, token or topic.
+- `POST /v1/notifications`: `{device_id,revision,payload,preview?,badge?}`. Payload permits only `v,kind,instance_id,assistant_id,conversation_id,run_id,delivery_id,message_id?,control_id?,execution_generation?`; optional `badge` is an integer `0..999` excluded from the `delivery_id` fingerprint so retries carry fresh unread counts. No arbitrary URL, command, token or topic.
 - Delivery receipts are keyed by `(instance, delivery_id)`; differing payloads conflict. Accepted receipts can be reread. Retry uses the same APNs ID, including after restart/token rotation. Apple acceptance followed by a crash before persistence can duplicate delivery; this is not an exactly-once guarantee.
 - Expired provider JWT refreshes once. HTTP/2 is mandatory. 429 respects delay, 5xx waits at least 15 minutes. Permanent rejection does not retry indefinitely. A stale 410 cannot invalidate a newer registration or poison its delivery retry.
 - Each notification event is persisted before delivery. Interim acknowledgements, successful background handoffs and historical backfill do not push. Final model results, final failure and exact approval/clarification generation do.
-- Device reads/visible controls suppress pending notifications; no badge is fabricated. APNs `200` is only **accepted**, never read or proven visible on the phone.
+- Device reads/visible controls suppress pending notifications; when the gateway advertises `badge: true`, Mac computes the per-device unread badge strictly from persisted `reads` and unread assistant messages (never fabricated). APNs `200` is only **accepted**, never read or proven visible on the phone.
 - No configuration means `system_push=false`. Missing service never prevents chat. A configured gateway temporarily offline retains events for retry; each event expires after 24 hours.
 
 No real APNs key, deployment, Apple acceptance, lock-screen appearance, or device tap has been validated by unit tests. Those need a signed Beta and an operator-supplied private deployment.

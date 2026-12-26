@@ -1,9 +1,9 @@
-"""Pure derived Project & People Memory Graph + Active-Focus context engine.
+"""Pure derived Threads & People Memory Graph + Active-Focus context engine.
 
 Strictly read-only over Markdown memory notebooks (`memories/**/*.md`) and existing
 behavioral evidence in `context.sqlite` (`voice_profiles`, `sources`, `connector_items`).
-Never writes inferred facts into SQLite — stores only rebuildable derived caches under
-`runtime/` keyed by content watermarks. Zero LLM tokens used.
+Never writes inferred facts into SQLite — materializes rebuildable derived snapshots under
+`runtime/memory-graph-cache.json` keyed by content-addressed watermarks. Zero LLM tokens used.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from momo_memory import _page_id, memory_home
 
 log = logging.getLogger("momo.memory_graph")
 
-GRAPH_SCHEMA_VERSION = 1
+GRAPH_SCHEMA_VERSION = 2
 
 INDEX_OR_EXCLUDED_PATHS = frozenset({
     "MEMORY.md",
@@ -42,10 +42,10 @@ INDEX_OR_EXCLUDED_PATHS = frozenset({
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+?)(?:\|([^\]]+))?\]\]")
 _BACKTICK_PATH_RE = re.compile(
-    r"`((?:projects|people|topics|life|journal)/[A-Za-z0-9_\-\u4e00-\u9fff/]+\.md)`"
+    r"`([A-Za-z0-9_\-\u4e00-\u9fff]+/[A-Za-z0-9_\-\u4e00-\u9fff/]+\.md)`"
 )
 _BARE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_/\[\(`])((?:projects|people|topics|life|journal)/[A-Za-z0-9_\-\u4e00-\u9fff/]+\.md)"
+    r"(?<![A-Za-z0-9_/\[\(`])([A-Za-z0-9_\-\u4e00-\u9fff]+/[A-Za-z0-9_\-\u4e00-\u9fff/]+\.md)"
 )
 _DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 _JOURNAL_DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})\.md$")
@@ -137,7 +137,8 @@ _SECTION_HEADING_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 _MEM_CACHE_LOCK = threading.Lock()
-_MEM_GRAPH_CACHE: dict[str, tuple[str, dict[str, Any], tuple[Any, ...]]] = {}
+_MEM_GRAPH_CACHE: dict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]] = {}
+_BUILD_LOCKS: dict[str, threading.Lock] = {}
 
 
 def _clean_markdown_inline(text: str, path_labels: dict[str, str] | None = None) -> str:
@@ -595,8 +596,10 @@ def _infer_rel_label(context_text: str, fallback: str) -> str:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     try:
+        if not path.parent.parent.is_dir():
+            return
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
@@ -643,45 +646,6 @@ def _stat_sqlite_with_wal(path: Path, *, bucket_seconds: int = 0) -> str | None:
     if bucket_seconds > 0:
         return str(int((max_mtime_ns // 1_000_000_000) // bucket_seconds))
     return f"{total_size}:{max_mtime_ns}"
-
-
-def _read_sqlite_watermark(
-    con: sqlite3.Connection | None,
-    tables: set[str],
-    data_dir: Path,
-    now_ts: float,
-) -> str:
-    parts: list[str] = []
-    if con is not None:
-        if "sources" in tables:
-            row = con.execute("SELECT COUNT(*), COALESCE(MAX(updated), 0) FROM sources WHERE deleted=0").fetchone()
-            parts.append(f"s:{row[0]}:{int(row[1])}")
-        if "span_speaker_overrides" in tables:
-            row = con.execute("SELECT COUNT(*) FROM span_speaker_overrides").fetchone()
-            parts.append(f"ov:{row[0]}")
-        if "voice_profiles" in tables:
-            row = con.execute("SELECT COUNT(*) FROM voice_profiles").fetchone()
-            parts.append(f"vp:{row[0]}")
-        if "connector_items" in tables:
-            row = con.execute(
-                "SELECT COUNT(*), COALESCE(MAX(occurred_at), 0) FROM connector_items WHERE connector='feishu'"
-            ).fetchone()
-            parts.append(f"c:{row[0]}:{int(row[1])}")
-        if "phone_source_snapshots" in tables:
-            row = con.execute(
-                "SELECT COUNT(*), COALESCE(MAX(synced_at), 0) FROM phone_source_snapshots WHERE kind IN ('calendar','reminders')"
-            ).fetchone()
-            parts.append(f"ps:{row[0]}:{int(row[1])}")
-            if row[0] > 0:
-                # Hourly bucket so elapsed 48h calendar events age out without waiting until midnight.
-                parts.append(f"hr:{int(now_ts // 3600)}")
-    td_stamp = _stat_sqlite_with_wal(data_dir / "runtime" / "interest_reading.sqlite")
-    if td_stamp is not None:
-        parts.append(f"td:{td_stamp}")
-    cv_stamp = _stat_sqlite_with_wal(data_dir / "runtime" / "conversation.sqlite", bucket_seconds=300)
-    if cv_stamp is not None:
-        parts.append(f"cv:{cv_stamp}")
-    return "|".join(parts) or "nosql"
 
 
 def _load_open_todos_readonly(data_dir: Path, today: dt.date, now_ts: float) -> list[dict[str, Any]]:
@@ -1125,7 +1089,7 @@ def _build_graph_uncached(
     data_dir: Path,
     *,
     entries: list[tuple[str, Path, float]],
-    watermark: str,
+    input_sig: str,
     today: dt.date,
     now_ts: float,
     con: sqlite3.Connection | None,
@@ -1153,9 +1117,9 @@ def _build_graph_uncached(
                 vp_aliases_by_path[mf].add(a)
 
     for rel, (path, txt, mt) in all_md.items():
-        if rel in INDEX_OR_EXCLUDED_PATHS or rel.startswith(("journal/", "projects/meeting-briefs/")):
+        if rel in INDEX_OR_EXCLUDED_PATHS or rel.startswith(("journal/", "archive/", "projects/meeting-briefs/")):
             continue
-        top = rel.split("/")[0]
+        top = rel.split("/")[0] if "/" in rel else ""
         if top == "people":
             meta = _extract_person_meta(txt, path.stem)
             all_al = set(meta["aliases"]) | vp_aliases_by_path.get(rel, set())
@@ -1175,17 +1139,22 @@ def _build_graph_uncached(
             meta = _extract_non_person_meta(rel, txt)
             kind = "life"
         else:
-            continue
+            meta = _extract_non_person_meta(rel, txt)
+            kind = "matter"
 
         inline_date = _extract_latest_inline_date(txt, today)
         mtime_date = dt.date.fromtimestamp(mt).isoformat()
         parts = Path(rel).parts
-        parent_project = f"projects/{parts[1]}.md" if (len(parts) >= 3 and parts[0] == "projects") else None
+        parent_node = (
+            f"{parts[0]}/{parts[1]}.md"
+            if (len(parts) >= 3 and kind != "person")
+            else None
+        )
         nodes[rel] = {
             "id": rel,
             "memory_id": _page_id(rel),
             "kind": kind,
-            "parent_project": parent_project if (parent_project in valid_paths and parent_project != rel) else None,
+            "parent_node": parent_node if (parent_node in valid_paths and parent_node != rel) else None,
             "label": meta["short_label"],
             "full_title": meta["full_title"],
             "display_name": meta["display_name"],
@@ -1311,9 +1280,9 @@ def _build_graph_uncached(
         if signal in ("journal_co", "brief_co"):
             e["co_count"] += 1
 
-    # Signal A: Directory parent-child inside projects/
+    # Signal A: Directory parent-child inside multi-level thread folders
     for nid, nd in nodes.items():
-        parent = nd["parent_project"]
+        parent = nd["parent_node"]
         if parent and parent in nodes:
             d_age = _parse_date_to_days(nd["last_evidence_date"], today)
             w7 = 2.6 if (d_age is not None and d_age <= 7) else 0.4
@@ -1325,7 +1294,7 @@ def _build_graph_uncached(
                 w_30d=w30,
                 w_7d=w7,
                 signal="hierarchy",
-                rel_hint="子线项目",
+                rel_hint="子线项目" if nd["kind"] == "project" else "细分脉络",
                 rel_priority=3,
                 ev_date=nd["last_evidence_date"],
                 ev_snippet=f"「{nd['label']}」隶属于「{nodes[parent]['label']}」主线",
@@ -1483,11 +1452,13 @@ def _build_graph_uncached(
                     person_alias_pairs.append((al, pid))
     person_alias_pairs.sort(key=lambda x: -len(x[0]))
 
-    # High-precision unambiguous life-note title hints (only for life/*.md titles >= 3 chars)
+    # High-precision unambiguous title hints for life & custom matter notes (>= 3 chars)
     safe_life_hints: list[tuple[str, str]] = [
         (nd["display_name"].lower(), lid)
         for lid, nd in nodes.items()
-        if nd["kind"] == "life" and len(nd["display_name"]) >= 3
+        if nd["kind"] in ("life", "matter")
+        and len(nd["display_name"]) >= 3
+        and nd["display_name"] not in _GENERIC_ENTITY_STOPWORDS
     ]
 
     def match_people_in_text(text: str) -> set[str]:
@@ -1730,9 +1701,9 @@ def _build_graph_uncached(
         touch_date=False,
     )
 
-    # Roll up recent activity from child project files into parent project
+    # Roll up recent activity from child thread files into parent thread
     for nid, nd in nodes.items():
-        parent = nd["parent_project"]
+        parent = nd["parent_node"]
         if parent and parent in nodes:
             pnd = nodes[parent]
             pnd["direct_7d"] += nd["direct_7d"] * 0.22
@@ -1824,23 +1795,22 @@ def _build_graph_uncached(
 
     def rank_hubs(scope: str, window: str, limit: int = 7) -> list[str]:
         s_key = f"score_{window}"
-        if scope == "projects":
+        if scope == "threads":
             cands: list[tuple[float, str]] = []
             for nid, nd in nodes.items():
-                if nd["kind"] not in ("project", "life", "topic"):
+                if nd["kind"] == "person":
                     continue
                 if window == "7d" and nd["days_since_active"] > 10:
                     continue
                 if window == "30d" and nd["days_since_active"] > 35:
                     continue
                 nbs = build_orbit(nid, window, limit=6)
-                min_nb = 1 if (nd["kind"] == "life" or nd["parent_project"] is None) else 2
+                min_nb = 1 if nd["parent_node"] is None else 2
                 if len(nbs) < min_nb:
                     continue
-                bonus = (
-                    1.35 if (nd["kind"] == "project" and nd["parent_project"] is None)
-                    else (1.15 if nd["kind"] == "project" else (1.2 if nd["kind"] == "life" else 0.72))
-                )
+                # Rank all non-person threads (projects, life, topics, custom matters) fairly by salience;
+                # only give a modest preference to top-level threads over nested sub-notes.
+                bonus = 1.15 if nd["parent_node"] is None else 1.0
                 cands.append((nd[s_key] * bonus * _lifecycle_factor(nd, window), nid))
             cands.sort(key=lambda x: (-x[0], x[1]))
             selected: list[str] = []
@@ -1848,7 +1818,7 @@ def _build_graph_uncached(
             for _, nid in cands:
                 if len(selected) >= limit:
                     break
-                parent = nodes[nid]["parent_project"]
+                parent = nodes[nid]["parent_node"]
                 if parent and per_parent[parent] >= 2:
                     continue
                 selected.append(nid)
@@ -1875,11 +1845,11 @@ def _build_graph_uncached(
         return chosen
 
     hubs = {
-        "projects": {w: rank_hubs("projects", w, 7) for w in ("7d", "30d", "all")},
+        "threads": {w: rank_hubs("threads", w, 7) for w in ("7d", "30d", "all")},
         "people": {w: rank_hubs("people", w, 7) for w in ("7d", "30d", "all")},
     }
     # Graceful fallback: if a narrower window has zero hubs, fall back to wider window's hubs.
-    for scope in ("projects", "people"):
+    for scope in ("threads", "people"):
         if not hubs[scope]["30d"]:
             hubs[scope]["30d"] = hubs[scope]["all"][:5]
         if not hubs[scope]["7d"]:
@@ -1898,10 +1868,10 @@ def _build_graph_uncached(
 
     # Compact Active-Focus block for Master / Morning Briefing injection
     focus_lines = [f"## 近期关注脉络（近 7 天，截至 {today.isoformat()}）"]
-    proj_hubs_7 = hubs["projects"]["7d"][:5]
-    if proj_hubs_7:
-        focus_lines.append("### 活跃项目与生活主线")
-        for pid in proj_hubs_7:
+    thread_hubs_7 = hubs["threads"]["7d"][:5]
+    if thread_hubs_7:
+        focus_lines.append("### 活跃主线")
+        for pid in thread_hubs_7:
             nd = nodes[pid]
             nbs = build_orbit(pid, "7d", limit=4)
             peeps = [x["label"] for x in nbs if x["kind"] == "person"][:3]
@@ -1927,7 +1897,7 @@ def _build_graph_uncached(
         for pid in peep_hubs_7:
             nd = nodes[pid]
             nbs = build_orbit(pid, "7d", limit=4)
-            projs = [x["label"] for x in nbs if x["kind"] in ("project", "life", "topic")][:2]
+            threads_lbl = [x["label"] for x in nbs if x["kind"] != "person"][:2]
             b = nd["behavioral"]
             sig_parts = list(_format_live_cue(nd))
             if b.get("dm_msgs_7d"):
@@ -1937,10 +1907,10 @@ def _build_graph_uncached(
             if b.get("grp_msgs_7d"):
                 sig_parts.append(f"群聊{b['grp_msgs_7d']}条")
             sig_str = f"（{'/'.join(sig_parts)}）" if sig_parts else ""
-            proj_str = f" · 交集：{'/'.join(projs)}" if projs else ""
-            focus_lines.append(f"- **{nd['display_name']}**（{nd['role_tag'] or '联系人'}）{sig_str}{proj_str} [`{pid}`]")
+            thread_str = f" · 交集：{'/'.join(threads_lbl)}" if threads_lbl else ""
+            focus_lines.append(f"- **{nd['display_name']}**（{nd['role_tag'] or '联系人'}）{sig_str}{thread_str} [`{pid}`]")
 
-    active_focus_prompt = "\n".join(focus_lines) if (proj_hubs_7 or peep_hubs_7) else ""
+    active_focus_prompt = "\n".join(focus_lines) if (thread_hubs_7 or peep_hubs_7) else ""
 
     # Wire-compact nodes & edges for iOS client
     wire_nodes: dict[str, dict[str, Any]] = {}
@@ -1999,6 +1969,25 @@ def _build_graph_uncached(
                 edge_obj["last_date"] = _format_date_label(e["last_date"], ed_days)
         wire_edges.append(edge_obj)
 
+    wire_edges.sort(key=lambda e: (e["a"], e["b"]))
+    stats = {
+        "entity_nodes": len(wire_nodes),
+        "total_edges": len(wire_edges),
+        "active_edges_7d": sum(1 for e in wire_edges if e["w_7d"] >= 0.8),
+    }
+    wire_digest_payload = {
+        "version": GRAPH_SCHEMA_VERSION,
+        "generated_at": today.isoformat(),
+        "hubs": hubs,
+        "nodes": wire_nodes,
+        "edges": wire_edges,
+        "stats": stats,
+    }
+    content_hash = hashlib.sha256(
+        json.dumps(wire_digest_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:20]
+    watermark = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{content_hash}"
+
     return {
         "version": GRAPH_SCHEMA_VERSION,
         "generated_at": today.isoformat(),
@@ -2008,12 +1997,120 @@ def _build_graph_uncached(
         "edges": wire_edges,
         "active_focus_prompt": active_focus_prompt,
         "_entity_terms": entity_match_terms,
-        "stats": {
-            "entity_nodes": len(wire_nodes),
-            "total_edges": len(wire_edges),
-            "active_edges_7d": sum(1 for e in wire_edges if e["w_7d"] >= 0.8),
-        },
+        "_input_sig": input_sig,
+        "stats": stats,
     }
+
+
+def _stat_disk_cache(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _load_cached(base: Path) -> dict[str, Any] | None:
+    """O(1) multi-process-coherent read of `runtime/memory-graph-cache.json` (zero SQLite)."""
+    cache_key = str(base.resolve())
+    cache_path = base / "runtime" / "memory-graph-cache.json"
+    disk_sig = _stat_disk_cache(cache_path)
+
+    with _MEM_CACHE_LOCK:
+        hit = _MEM_GRAPH_CACHE.get(cache_key)
+        if hit is not None and hit[0] == disk_sig:
+            return hit[1]
+    if disk_sig is None:
+        return None
+
+    try:
+        loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        log.warning("memory_graph: ignoring unreadable disk cache: %s", exc)
+        return None
+    if (
+        not isinstance(loaded, dict)
+        or loaded.get("version") != GRAPH_SCHEMA_VERSION
+        or not isinstance(loaded.get("watermark"), str)
+        or not isinstance(loaded.get("nodes"), dict)
+        or not isinstance(loaded.get("hubs"), dict)
+        or "threads" not in loaded["hubs"]
+    ):
+        return None
+
+    with _MEM_CACHE_LOCK:
+        _MEM_GRAPH_CACHE[cache_key] = (disk_sig, loaded)
+    return loaded
+
+
+def peek_memory_graph_watermark(data_dir: str | Path) -> str | None:
+    """Return the materialized graph's content watermark in O(1) without rebuilding."""
+    snap = _load_cached(Path(data_dir))
+    return str(snap["watermark"]) if snap else None
+
+
+def refresh_memory_graph(
+    data_dir: str | Path,
+    *,
+    store: Any = None,
+    now: float | None = None,
+    force: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Single-flight materializer for `runtime/memory-graph-cache.json`.
+
+    Rebuilds only when stat-level inputs changed (or `force=True`).
+    Returns `(snapshot, content_watermark_changed)`.
+    """
+    base = Path(data_dir)
+    cache_key = str(base.resolve())
+    with _MEM_CACHE_LOCK:
+        build_lock = _BUILD_LOCKS.setdefault(cache_key, threading.Lock())
+
+    with build_lock:
+        now_ts = time.time() if now is None else float(now)
+        today = dt.date.fromtimestamp(now_ts)
+        md_wm, entries = _compute_vault_watermark(memory_home(base) / "memories")
+        db_path = base / "context" / "context.sqlite"
+        ctx_stat = _stat_sqlite_with_wal(db_path)
+        td_stat = _stat_sqlite_with_wal(base / "runtime" / "interest_reading.sqlite")
+        cv_stat = _stat_sqlite_with_wal(base / "runtime" / "conversation.sqlite", bucket_seconds=300)
+        input_sig = f"v{GRAPH_SCHEMA_VERSION}:{today.isoformat()}:{md_wm}:{ctx_stat}:{td_stat}:{cv_stat}:{int(now_ts // 3600)}"
+
+        existing = _load_cached(base)
+        if not force and existing is not None and (store is None or ctx_stat is not None) and existing.get("_input_sig") == input_sig:
+            return existing, False
+
+        prev_watermark = existing.get("watermark") if existing else None
+        con: sqlite3.Connection | None = None
+        owns_con = False
+        tables: set[str] = set()
+        try:
+            if store is not None and getattr(store, "db", None) is not None:
+                con = store.db
+            elif db_path.is_file():
+                con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+                con.row_factory = sqlite3.Row
+                owns_con = True
+            if con is not None:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+            built = _build_graph_uncached(
+                base,
+                entries=entries,
+                input_sig=input_sig,
+                today=today,
+                now_ts=now_ts,
+                con=con,
+                tables=tables,
+            )
+            cache_path = base / "runtime" / "memory-graph-cache.json"
+            _atomic_write_json(cache_path, built)
+            with _MEM_CACHE_LOCK:
+                _MEM_GRAPH_CACHE[cache_key] = (_stat_disk_cache(cache_path), built)
+            return built, (built["watermark"] != prev_watermark)
+        finally:
+            if owns_con and con is not None:
+                con.close()
 
 
 def read_memory_graph(
@@ -2023,76 +2120,23 @@ def read_memory_graph(
     now: float | None = None,
     include_prompt: bool = False,
     include_internal: bool = False,
+    allow_stale: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Return watermark-cached Project & People memory graph snapshot (0 LLM tokens)."""
+    """Return materialized Threads & People memory graph snapshot (0 LLM tokens).
+
+    When `allow_stale=True`, serves the cached `runtime/memory-graph-cache.json` directly
+    without rebuilding (cold-building once only if missing); background materialization is
+    owned by `ContextService.dispatch()`.
+    """
     base = Path(data_dir)
-    now_ts = time.time() if now is None else float(now)
-    today = dt.date.fromtimestamp(now_ts)
-    mem_dir = memory_home(base) / "memories"
-    md_wm, entries = _compute_vault_watermark(mem_dir)
-    cache_key = str(base.resolve())
-    db_path = base / "context" / "context.sqlite"
-    ctx_stat = _stat_sqlite_with_wal(db_path)
-    td_stat = _stat_sqlite_with_wal(base / "runtime" / "interest_reading.sqlite")
-    cv_stat = _stat_sqlite_with_wal(base / "runtime" / "conversation.sqlite", bucket_seconds=300)
-    fast_key: tuple[Any, ...] = (today.isoformat(), md_wm, ctx_stat, td_stat, cv_stat, int(now_ts // 3600))
+    if allow_stale and not force:
+        cached = _load_cached(base)
+        if cached is not None:
+            return _filter_snapshot_fields(cached, include_prompt=include_prompt, include_internal=include_internal)
 
-    # Fast warm-hit path: avoid reopening SQLite & scanning connector_items when neither vault nor DB/WAL changed.
-    if store is None or ctx_stat is not None:
-        with _MEM_CACHE_LOCK:
-            hit = _MEM_GRAPH_CACHE.get(cache_key)
-            if hit and hit[2] == fast_key:
-                return _filter_snapshot_fields(hit[1], include_prompt=include_prompt, include_internal=include_internal)
-
-    con: sqlite3.Connection | None = None
-    owns_con = False
-    tables: set[str] = set()
-    try:
-        if store is not None and getattr(store, "db", None) is not None:
-            con = store.db
-        else:
-            if db_path.is_file():
-                con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-                con.row_factory = sqlite3.Row
-                owns_con = True
-        if con is not None:
-            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        sql_wm = _read_sqlite_watermark(con, tables, data_dir=base, now_ts=now_ts)
-
-        watermark = f"v{GRAPH_SCHEMA_VERSION}p2:{today.isoformat()}:{md_wm}:{sql_wm}"
-        with _MEM_CACHE_LOCK:
-            hit = _MEM_GRAPH_CACHE.get(cache_key)
-            if hit and hit[0] == watermark:
-                _MEM_GRAPH_CACHE[cache_key] = (watermark, hit[1], fast_key)
-                return _filter_snapshot_fields(hit[1], include_prompt=include_prompt, include_internal=include_internal)
-
-        disk_cache_path = base / "runtime" / "memory-graph-cache.json"
-        if disk_cache_path.is_file():
-            try:
-                loaded = json.loads(disk_cache_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and loaded.get("watermark") == watermark and loaded.get("version") == GRAPH_SCHEMA_VERSION:
-                    with _MEM_CACHE_LOCK:
-                        _MEM_GRAPH_CACHE[cache_key] = (watermark, loaded, fast_key)
-                    return _filter_snapshot_fields(loaded, include_prompt=include_prompt, include_internal=include_internal)
-            except (json.JSONDecodeError, OSError, ValueError) as exc:
-                log.warning("memory_graph: ignoring unreadable disk cache: %s", exc)
-
-        built = _build_graph_uncached(
-            base,
-            entries=entries,
-            watermark=watermark,
-            today=today,
-            now_ts=now_ts,
-            con=con,
-            tables=tables,
-        )
-        with _MEM_CACHE_LOCK:
-            _MEM_GRAPH_CACHE[cache_key] = (watermark, built, fast_key)
-        _atomic_write_json(disk_cache_path, built)
-        return _filter_snapshot_fields(built, include_prompt=include_prompt, include_internal=include_internal)
-    finally:
-        if owns_con and con is not None:
-            con.close()
+    snap, _ = refresh_memory_graph(base, store=store, now=now, force=force)
+    return _filter_snapshot_fields(snap, include_prompt=include_prompt, include_internal=include_internal)
 
 
 def _filter_snapshot_fields(
@@ -2121,7 +2165,13 @@ def format_active_focus_prompt(
     max_chars: int = 1400,
 ) -> tuple[str, str]:
     """Return `(active_focus_markdown, daily_stable_fingerprint)` for LLM prompt injection."""
-    snap = read_memory_graph(data_dir, store=store, now=now, include_prompt=True)
+    snap = read_memory_graph(
+        data_dir,
+        store=store,
+        now=now,
+        include_prompt=True,
+        allow_stale=(now is None),
+    )
     text = str(snap.get("active_focus_prompt") or "").strip()
     if max_chars > 0 and len(text) > max_chars:
         text = text[: max_chars - 1].rstrip() + "…"
@@ -2149,7 +2199,13 @@ def format_entity_ego_context_with_ids(
     if len(q) < 2:
         return "", []
     try:
-        snap = read_memory_graph(data_dir, now=now, include_prompt=False, include_internal=True)
+        snap = read_memory_graph(
+            data_dir,
+            now=now,
+            include_prompt=False,
+            include_internal=True,
+            allow_stale=(now is None),
+        )
     except (sqlite3.Error, json.JSONDecodeError, OSError, ValueError) as exc:
         log.warning("memory_graph: ego subgraph recall failed: %s", exc)
         return "", []
@@ -2241,7 +2297,12 @@ def related_nodes_for_path(
         rel = str(relative_path or "").strip().lstrip("/")
         if not rel:
             return []
-        snap = read_memory_graph(data_dir, now=now, include_prompt=False)
+        snap = read_memory_graph(
+            data_dir,
+            now=now,
+            include_prompt=False,
+            allow_stale=(now is None),
+        )
         nodes = snap.get("nodes") or {}
         if rel not in nodes:
             return []

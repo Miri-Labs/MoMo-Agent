@@ -20,6 +20,199 @@ INV = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(INV)
 
 
+_ITER_WRAPPERS = frozenset({"sorted", "reversed", "list", "tuple", "set", "enumerate", "iter"})
+
+
+def _inspect_main_inline_invariants(
+    tree: ast.Module,
+    allowed_helpers: frozenset[str] | None = None,
+) -> tuple[int, int, list[int]]:
+    """Return `(raw_substring_checks, total_check_refs, non_helper_failure_lines)` inside `main()`."""
+    main_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    local_defs = {
+        n.name
+        for n in ast.walk(main_fn)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not main_fn
+    }
+
+    def is_helper_call(expr: ast.AST) -> bool:
+        if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)):
+            return False
+        name = expr.func.id
+        if name in local_defs:
+            return False
+        if allowed_helpers is not None:
+            return name in allowed_helpers
+        return name.startswith("_find_") and name.endswith("_violations")
+
+    def is_derived(expr: ast.AST, hvars: frozenset[str]) -> bool:
+        if is_helper_call(expr) or (isinstance(expr, ast.Name) and expr.id in hvars):
+            return True
+        if isinstance(expr, ast.NamedExpr):
+            return is_derived(expr.value, hvars)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return is_derived(expr.left, hvars) and is_derived(expr.right, hvars)
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in _ITER_WRAPPERS
+            and expr.args
+        ):
+            return is_derived(expr.args[0], hvars)
+        if isinstance(expr, (ast.GeneratorExp, ast.ListComp)) and len(expr.generators) == 1:
+            return is_derived(expr.generators[0].iter, hvars)
+        return False
+
+    def is_empty_list(expr: ast.AST | None) -> bool:
+        return (isinstance(expr, ast.List) and not expr.elts) or (
+            isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "list" and not expr.args
+        )
+
+    helper_fed: set[str] = set()
+    tainted: set[str] = set()
+    for node in ast.walk(main_fn):
+        if isinstance(node, ast.Assign):
+            if isinstance(node.value, ast.Name):
+                tainted.add(node.value.id)
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    (helper_fed if is_derived(node.value, frozenset()) else (set() if is_empty_list(node.value) else tainted)).add(tgt.id)
+                elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                    tainted.add(tgt.value.id)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.value, ast.Name):
+                tainted.add(node.value.id)
+            if isinstance(node.target, ast.Name):
+                (helper_fed if is_derived(node.value, frozenset()) else (set() if is_empty_list(node.value) else tainted)).add(node.target.id)
+        elif isinstance(node, ast.NamedExpr):
+            (helper_fed if is_derived(node.value, frozenset()) else tainted).add(node.target.id)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id != "FAILURES":
+            (helper_fed if is_derived(node.value, frozenset()) else tainted).add(node.target.id)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id != "FAILURES"
+            and node.func.attr in {"append", "extend", "insert"}
+        ):
+            if node.func.attr == "extend" and node.args and is_derived(node.args[0], frozenset()):
+                helper_fed.add(node.func.value.id)
+            else:
+                tainted.add(node.func.value.id)
+    helper_vars = frozenset(helper_fed - tainted)
+
+    raw_substring_checks = 0
+    total_check_refs = 0
+    non_helper_failure_lines: list[int] = []
+    allowed_failure_nodes: set[int] = set()
+
+    def _is_syntax_handler(handler: ast.ExceptHandler) -> bool:
+        t = handler.type
+        if isinstance(t, ast.Name):
+            return t.id == "SyntaxError"
+        if isinstance(t, ast.Tuple) and t.elts:
+            return all(isinstance(e, ast.Name) and e.id in {"SyntaxError", "ValueError"} for e in t.elts)
+        return False
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.in_helper_loop = False
+            self.in_syntax_except = False
+
+        def visit_For(self, node: ast.For) -> None:
+            if isinstance(node.iter, ast.Name) and node.iter.id == "FAILURES":
+                allowed_failure_nodes.add(id(node.iter))
+            self.visit(node.iter)
+            prev = self.in_helper_loop
+            self.in_helper_loop = prev or is_derived(node.iter, helper_vars)
+            for s in node.body:
+                self.visit(s)
+            self.in_helper_loop = prev
+            for s in node.orelse:
+                self.visit(s)
+
+        visit_AsyncFor = visit_For
+
+        def visit_If(self, node: ast.If) -> None:
+            if isinstance(node.test, ast.Name) and node.test.id == "FAILURES":
+                allowed_failure_nodes.add(id(node.test))
+            self.generic_visit(node)
+
+        def visit_Try(self, node: ast.Try) -> None:
+            for s in node.body:
+                self.visit(s)
+            for h in node.handlers:
+                prev = self.in_syntax_except
+                self.in_syntax_except = prev or _is_syntax_handler(h)
+                for s in h.body:
+                    self.visit(s)
+                self.in_syntax_except = prev
+            for s in (*node.orelse, *node.finalbody):
+                self.visit(s)
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            prev_l, prev_s = self.in_helper_loop, self.in_syntax_except
+            self.in_helper_loop = self.in_syntax_except = False
+            for s in node.body:
+                self.visit(s)
+            self.in_helper_loop, self.in_syntax_except = prev_l, prev_s
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_AugAssign(self, node: ast.AugAssign) -> None:
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id == "FAILURES"
+                and (self.in_syntax_except or is_derived(node.value, helper_vars))
+            ):
+                allowed_failure_nodes.add(id(node.target))
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            nonlocal raw_substring_checks
+            if isinstance(node.func, ast.Name) and node.func.id == "check":
+                if node.args and any(
+                    isinstance(c, ast.Compare)
+                    and any(isinstance(op, (ast.In, ast.NotIn)) for op in c.ops)
+                    and isinstance(c.left, ast.Constant)
+                    and isinstance(c.left.value, str)
+                    for c in ast.walk(node.args[0])
+                ):
+                    raw_substring_checks += 1
+            elif (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "len"
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "FAILURES"
+            ):
+                allowed_failure_nodes.add(id(node.args[0]))
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "FAILURES"
+                and (
+                    (self.in_syntax_except and node.func.attr in {"append", "extend"})
+                    or (node.func.attr == "append" and self.in_helper_loop)
+                    or (node.func.attr == "extend" and node.args and is_derived(node.args[0], helper_vars))
+                )
+            ):
+                allowed_failure_nodes.add(id(node.func.value))
+            self.generic_visit(node)
+
+        def visit_Name(self, node: ast.Name) -> None:
+            nonlocal total_check_refs
+            if node.id == "check":
+                total_check_refs += 1
+            elif node.id == "FAILURES" and id(node) not in allowed_failure_nodes:
+                non_helper_failure_lines.append(node.lineno)
+
+    visitor = _Visitor()
+    for stmt in main_fn.body:
+        visitor.visit(stmt)
+    return raw_substring_checks, total_check_refs, non_helper_failure_lines
+
+
 class TestArchitectureInvariantHelpers(unittest.TestCase):
     def test_extract_python_function_survives_reordering_and_nested_helpers(self) -> None:
         source = """
@@ -967,10 +1160,11 @@ jobs:
 
         # Mutation 5: passing delivery_cwd inside _run_chat_worker breaks worktree scoping and fails.
         m5 = gw_src.replace(
-            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        direct_run_id=target_run_id,',
-            '"result_outcome": "completed",\n                            "channel": {\n                                "id": str(target["thread_id"]),\n                                "address": {"messageId": str(target["message_id"])},\n                            },\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
+            'result_outcome="completed",\n                        channel={\n                            "id": str(target["thread_id"]),\n                            "address": {"messageId": str(target["message_id"])},\n                        },\n                        direct_run_id=target_run_id,',
+            'result_outcome="completed",\n                        channel={\n                            "id": str(target["thread_id"]),\n                            "address": {"messageId": str(target["message_id"])},\n                        },\n                        delivery_cwd=worktree_dir,\n                        direct_run_id=target_run_id,',
             1,
         )
+        self.assertNotEqual(m5, gw_src, "Mutation 5 target must match _run_chat_worker")
         v5 = INV._find_agy_chat_router_isolation_violations(m5, pol_src, mcp_src)
         self.assertTrue(any("delivery_cwd" in v for v in v5), v5)
 
@@ -1857,6 +2051,236 @@ TOOLS = [
         v4 = INV._find_dream_location_timeline_parity_violations(dr_src, pc_src, bad_rt)
         self.assertTrue(any("superagent_runtime.py" in v for v in v4), v4)
 
+    def test_recording_summary_identity_guard_is_falsifiable(self) -> None:
+        rs_src = (ROOT / "Apps/MacApp/Context/recording_summary.py").read_text(encoding="utf-8")
+        cs_src = (ROOT / "Apps/MacApp/Context/context_store.py").read_text(encoding="utf-8")
+        li_src = (ROOT / "Apps/MacApp/Context/life_illustrations.py").read_text(encoding="utf-8")
+        self.assertEqual(INV._find_recording_summary_identity_violations(rs_src, cs_src, li_src), [])
+
+        bad_rs = rs_src.replace("fingerprint = content_fingerprint(text)", "fingerprint = digest(text)", 1)
+        self.assertTrue(any("enqueue" in v for v in INV._find_recording_summary_identity_violations(bad_rs, cs_src, li_src)))
+
+        bad_cs = cs_src.replace('SELECT revision, payload FROM sources', 'SELECT payload FROM sources', 1)
+        self.assertTrue(any("list_sources" in v for v in INV._find_recording_summary_identity_violations(rs_src, bad_cs, li_src)))
+
+        bad_li = li_src.replace("recording_summary.content_fingerprint(w_text)", "digest(w_text)", 1)
+        self.assertTrue(any("life_illustrations.py" in v for v in INV._find_recording_summary_identity_violations(rs_src, cs_src, bad_li)))
+
+    def test_mobile_summary_cache_sync_guard_is_falsifiable(self) -> None:
+        args = [
+            (ROOT / "Apps/MacApp/Context/recording_summary.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/MacApp/Context/context_server.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/MacApp/Access/access_server.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/MacApp/Access/rtc_transport.py").read_text(encoding="utf-8"),
+            (ROOT / "Apps/ClientUI/Network/TailnetDiagnostics.swift").read_text(encoding="utf-8"),
+            (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RecordingSummaryClient.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRecordingSummaries.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/iPhoneApp/Features/Library/TimelineModel.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8"),
+            (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/remote/ContextStore.kt").read_text(encoding="utf-8"),
+            (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/AppViewModel.kt").read_text(encoding="utf-8"),
+        ]
+        self.assertEqual(INV._find_mobile_summary_cache_sync_violations(*args), [])
+
+        bad_rs = list(args)
+        bad_rs[0] = bad_rs[0].replace("math.isfinite(cursor_ts)", "True", 1)
+        self.assertTrue(any("list_completed_summaries" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_rs)))
+
+        bad_phone = list(args)
+        bad_phone[6] = bad_phone[6].replace("byFingerprint", "legacyOnly")
+        self.assertTrue(any("PhoneRecordingSummaries.swift" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_phone)))
+
+        bad_timeline = list(args)
+        bad_timeline[7] = bad_timeline[7].replace("let summaries: [String: String]?", "")
+        self.assertTrue(any("TimelineModel.swift" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_timeline)))
+
+        bad_android = list(args)
+        bad_android[9] = bad_android[9].replace('"sources-cache-v1.json"', '"none"')
+        self.assertTrue(any("Android ContextStore.kt" in v for v in INV._find_mobile_summary_cache_sync_violations(*bad_android)))
+
+    def test_conversation_events_migration_parity_guard_is_falsifiable(self) -> None:
+        conv_src = (ROOT / "Apps/MacApp/Runtime/conversation_store.py").read_text(encoding="utf-8")
+        # Positive control: current origin/main conversation_store.py has only single-row upserts.
+        self.assertEqual(INV._find_conversation_events_migration_parity_violations(conv_src), [])
+
+        # Mutation 1 (real PR #447 bug shape): bulk migration loop updating messages.attachments_json
+        # without reconciling conversation_events (even if a docstring mentions conversation_events).
+        buggy_loop = """
+class ProductStore:
+    def externalize_inline_text_attachments(self):
+        \"\"\"Docstring mentioning UPDATE conversation_events must not satisfy the check.\"\"\"
+        rows = self.db.execute("SELECT id, attachments_json FROM messages WHERE attachments_json IS NOT NULL").fetchall()
+        with self.db:
+            for row in rows:
+                self.db.execute("UPDATE messages SET attachments_json=? WHERE id=?", ("[]", row["id"]))
+"""
+        v1 = INV._find_conversation_events_migration_parity_violations(buggy_loop)
+        self.assertTrue(any("externalize_inline_text_attachments" in v for v in v1), v1)
+
+        # Mutation 2: indirect SQL variable + executemany bulk update without conversation_events.
+        buggy_many = """
+class ProductStore:
+    def rewrite_all(self, pairs):
+        sql = "UPDATE messages SET content=? WHERE id=?"
+        self.db.executemany(sql, pairs)
+"""
+        v2 = INV._find_conversation_events_migration_parity_violations(buggy_many)
+        self.assertTrue(any("rewrite_all" in v for v in v2), v2)
+
+        # Mutation 3: multi-row UPDATE messages without WHERE id=/source_key=/seq= and no loop.
+        buggy_multirow = """
+class ProductStore:
+    def clear_old_attachments(self):
+        self.db.execute("UPDATE messages SET attachments_json=NULL WHERE role='assistant'")
+"""
+        v3 = INV._find_conversation_events_migration_parity_violations(buggy_multirow)
+        self.assertTrue(any("clear_old_attachments" in v for v in v3), v3)
+
+        # Positive control 2: direct UPDATE conversation_events inside the migration passes.
+        fixed_direct = """
+class ProductStore:
+    def externalize_inline_text_attachments(self):
+        rows = self.db.execute("SELECT id, attachments_json FROM messages WHERE attachments_json IS NOT NULL").fetchall()
+        with self.db:
+            for row in rows:
+                self.db.execute("UPDATE messages SET attachments_json=? WHERE id=?", ("[]", row["id"]))
+            for ev in self.db.execute("SELECT cursor, payload FROM conversation_events WHERE kind='message.created'"):
+                self.db.execute("UPDATE conversation_events SET payload=? WHERE cursor=?", ("{}", ev["cursor"]))
+"""
+        self.assertEqual(INV._find_conversation_events_migration_parity_violations(fixed_direct), [])
+
+        # Positive control 3: delegating conversation_events reconciliation to a same-class helper passes.
+        fixed_helper = """
+class ProductStore:
+    def externalize_inline_text_attachments(self):
+        with self.db:
+            for row in self.db.execute("SELECT id FROM messages"):
+                self.db.execute("UPDATE messages SET attachments_json=? WHERE id=?", ("[]", row["id"]))
+            self._reconcile_event_payloads()
+
+    def _reconcile_event_payloads(self):
+        self.db.execute("UPDATE conversation_events SET payload=? WHERE cursor=?", ("{}", 1))
+"""
+        self.assertEqual(INV._find_conversation_events_migration_parity_violations(fixed_helper), [])
+
+    def test_attachment_preview_hygiene_guard_is_falsifiable(self) -> None:
+        att_src = (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift").read_text(encoding="utf-8")
+        pres_src = (ROOT / "Apps/ClientUI/AttachmentPresentation.swift").read_text(encoding="utf-8")
+        # Positive control: current origin/main passes cleanly.
+        self.assertEqual(INV._find_attachment_preview_hygiene_violations(att_src, pres_src), [])
+
+        # Mutation 1: full-string text.lowercased() scan in isImmersiveStory (missing .prefix()).
+        bad_att = att_src.replace("String(text.prefix(4_096)).lowercased()", "text.lowercased()", 1)
+        v1 = INV._find_attachment_preview_hygiene_violations(bad_att, pres_src)
+        self.assertTrue(any("isImmersiveStory" in v for v in v1), v1)
+
+        # Mutation 2: synchronous writeTemporaryExportFile() on MainActor (Task.detached removed).
+        bad_export = pres_src.replace(
+            "guard let url = await Task.detached(priority: .utility, operation: {\n            item.writeTemporaryExportFile()\n        }).value else {",
+            "guard let url = item.writeTemporaryExportFile() else {",
+            1,
+        )
+        v2 = INV._find_attachment_preview_hygiene_violations(att_src, bad_export)
+        self.assertTrue(any("prepareExportFile" in v for v in v2), v2)
+
+        # Mutation 3: bare .task { await loadAndPrepareAttachment() } without identity key.
+        bad_task = pres_src.replace(".task(id: loadTaskID)", ".task")
+        v3 = INV._find_attachment_preview_hygiene_violations(att_src, bad_task)
+        self.assertTrue(any(".task(id:)" in v for v in v3), v3)
+
+        # Mutation 4 (real PR #447 bug shape): Story loading helper renders ProgressView in unconditional
+        # `if remoteLoadFailed { ... } else { ProgressView() }` without gating on `loadingRemote`,
+        # AND macOS charcoal Story container renders native loading chrome without `.preferredColorScheme(.dark)`.
+        story_bug_snippet = """
+    @ViewBuilder
+    private func immersiveStoryContainer(html: String?) -> some View {
+        #if os(macOS)
+        ZStack {
+            if let html {
+                Text(html)
+            } else {
+                immersiveStoryLoadingContent
+            }
+        }
+        #else
+        ZStack {
+            if let html {
+                Text(html)
+            } else {
+                immersiveStoryLoadingContent
+            }
+        }
+        .preferredColorScheme(.dark)
+        #endif
+    }
+
+    @ViewBuilder
+    private var immersiveStoryLoadingContent: some View {
+        if remoteLoadFailed {
+            Button("重试") { loadNonce &+= 1 }.buttonStyle(.bordered)
+        } else {
+            ProgressView()
+        }
+    }
+"""
+        bad_story_pres = pres_src.replace("    private func handleStoryURL(", story_bug_snippet + "\n    private func handleStoryURL(", 1)
+        v4 = INV._find_attachment_preview_hygiene_violations(att_src, bad_story_pres)
+        self.assertTrue(any("immersiveStoryLoadingContent" in v and "loadingRemote" in v for v in v4), v4)
+        self.assertTrue(any("immersiveStoryContainer" in v and "preferredColorScheme(.dark)" in v for v in v4), v4)
+
+        # Positive control 2: gating ProgressView on loadingRemote + adding macOS .preferredColorScheme(.dark) passes.
+        fixed_story_snippet = story_bug_snippet.replace(
+            "        #else",
+            "        .preferredColorScheme(.dark)\n        #else",
+            1,
+        ).replace(
+            """        if remoteLoadFailed {
+            Button("重试") { loadNonce &+= 1 }.buttonStyle(.bordered)
+        } else {
+            ProgressView()
+        }""",
+            """        if loadingRemote || (!remoteLoadFailed && activeAttachment.needsRemotePayload) {
+            ProgressView()
+        } else {
+            Button("重试") { loadNonce &+= 1 }.buttonStyle(.bordered)
+        }""",
+            1,
+        )
+        good_story_pres = pres_src.replace("    private func handleStoryURL(", fixed_story_snippet + "\n    private func handleStoryURL(", 1)
+        self.assertEqual(INV._find_attachment_preview_hygiene_violations(att_src, good_story_pres), [])
+
+        # Mutation 5 (Android AttachmentViewer.kt): positive control + export preview fallback, paren-in-string,
+        # and loadFailed preview-null variants (including reversed null ==, grouped parens, and isNullOrBlank).
+        good_android_viewer = """
+        @Composable
+        fun RichAttachmentPreview(attachment: AgentAttachment, action: String) {
+            if (attachment.name != "(" && action == "export" && !exportedOnce) {
+                Log.d("att", "hasPreview=${attachment.preview != null}")
+                val payload = remoteBytes ?: attachment.data?.let(::decodeBase64)
+                if (payload != null) { shareAttachmentBytes(context, payload, attachment.name, attachment.mediaType) }
+            }
+            val hasImagePreviewFallback = attachment.kind == "image" && !attachment.isVideoDocument && attachment.preview != null
+            if (loadFailed && remoteText.isNullOrBlank() && remoteBytes == null && !hasImagePreviewFallback) {
+                GlassDialog(onDismiss = onClose, onConfirm = { reloadNonce += 1 }) { Text(stringResource(R.string.chat_load_failed)) }
+                return
+            }
+        }
+        """
+        self.assertEqual(INV._find_attachment_preview_hygiene_violations(att_src, pres_src, good_android_viewer), [])
+        bad_export_and_retry = good_android_viewer.replace(
+            "attachment.data?.let(::decodeBase64)",
+            "attachment.data?.let(::decodeBase64) ?: attachment.preview?.let(::decodeBase64)",
+            1,
+        ).replace("!hasImagePreviewFallback", "attachment.preview == null", 1)
+        v5 = INV._find_attachment_preview_hygiene_violations(att_src, pres_src, bad_export_and_retry)
+        self.assertTrue(any("export path" in v and "attachment.preview" in v for v in v5), v5)
+        self.assertTrue(any("loadFailed" in v and "attachment.preview == null" in v for v in v5), v5)
+        for bad_clause in ("null == attachment.preview", "(remoteBytes == null && attachment.preview == null)", "attachment.preview.isNullOrBlank()"):
+            v_variant = INV._find_attachment_preview_hygiene_violations(
+                att_src, pres_src, good_android_viewer.replace("!hasImagePreviewFallback", bad_clause, 1)
+            )
+            self.assertTrue(any("loadFailed" in v for v in v_variant), (bad_clause, v_variant))
+
     def test_architecture_invariant_helpers_are_wired_tested_and_ratcheted(self) -> None:
         """Enforce CODING_STANDARDS.md §6 mechanically: every `_find_*_violations` helper must be
         wired into `main()` and exercised in this test module, and inline raw-substring `check("..." in ...)`
@@ -1900,25 +2324,34 @@ TOOLS = [
             f"Invariant helper(s) missing falsifiable mutation tests in test_architecture_invariants.py: {untested}",
         )
 
-        # Ratchet legacy whole-file substring `check("..." in ...)` calls in `main()`:
-        # new invariants must be implemented as testable `_find_*_violations(...)` helpers (CODING_STANDARDS.md §6).
-        raw_substring_checks = 0
-        for node in ast.walk(main_fn):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "check"
-                and node.args
-            ):
-                has_str_in = any(
-                    isinstance(cmp_node, ast.Compare)
-                    and any(isinstance(op, (ast.In, ast.NotIn)) for op in cmp_node.ops)
-                    and isinstance(cmp_node.left, ast.Constant)
-                    and isinstance(cmp_node.left.value, str)
-                    for cmp_node in ast.walk(node.args[0])
-                )
-                if has_str_in:
-                    raw_substring_checks += 1
+        # Prevent bypassing the ratchet by calling check() or mutating FAILURES in side helpers outside main().
+        stray_global_checkers = [
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name not in {"read", "check", "main"}
+            and any(isinstance(n, ast.Name) and n.id in {"FAILURES", "check"} for n in ast.walk(node))
+        ]
+        self.assertEqual(
+            stray_global_checkers,
+            [],
+            f"Only read/check/main may reference FAILURES or check(): found {stray_global_checkers}",
+        )
+
+        # Ratchet legacy inline checks in `main()` across ALL forms (`check(...)` and direct
+        # non-helper `FAILURES` mutations): new invariants must live in testable
+        # `_find_*_violations(...)` helpers with mutation tests (CODING_STANDARDS.md §6).
+        tested_find_helpers = frozenset(
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name.startswith("_find_")
+            and node.name in tested_attrs
+        )
+        raw_substring_checks, total_check_calls, non_helper_failure_lines = _inspect_main_inline_invariants(
+            tree,
+            allowed_helpers=tested_find_helpers,
+        )
         self.assertLessEqual(
             raw_substring_checks,
             192,
@@ -1926,6 +2359,455 @@ TOOLS = [
             "Write new architecture invariants as testable `_find_*_violations(...)` helpers with mutation tests "
             "per CODING_STANDARDS.md §6 instead of appending whole-file substring checks.",
         )
+        self.assertLessEqual(
+            total_check_calls,
+            226,
+            f"main() has {total_check_calls} inline check() references (frozen baseline: 226). "
+            "Write new architecture invariants as testable `_find_*_violations(...)` helpers with mutation tests "
+            "per CODING_STANDARDS.md §6 instead of adding ad-hoc inline check() calls.",
+        )
+        self.assertLessEqual(
+            len(non_helper_failure_lines),
+            3,
+            f"main() has {len(non_helper_failure_lines)} non-helper FAILURES mutation(s) at line(s) "
+            f"{non_helper_failure_lines} (frozen baseline: 3). Write new architecture invariants as testable "
+            "`_find_*_violations(...)` helpers with mutation tests per CODING_STANDARDS.md §6 instead of "
+            "appending directly to FAILURES inside main().",
+        )
+
+    def test_main_inline_invariant_ratchet_is_falsifiable(self) -> None:
+        compliant = """
+def main() -> int:
+    for v in sorted(_find_demo_violations(src)):
+        FAILURES.append(f"demo: {v}")
+    if (extra := _find_other_violations(src)):
+        FAILURES.extend(extra)
+    acc: list[str] = list()
+    for item in items:
+        acc.extend(_find_sweep_violations(item))
+    for i, v in enumerate(acc):
+        FAILURES.append(f"{i}: {v}")
+    FAILURES.extend(f"p: {v}" for v in _find_third_violations(src))
+    FAILURES += _find_a_violations(src) + _find_b_violations(src)
+    try:
+        ast.parse(src)
+    except SyntaxError as exc:
+        FAILURES.append(f"syntax: {exc}")
+    if FAILURES:
+        return len(FAILURES)
+    return 0
+"""
+        self.assertEqual(_inspect_main_inline_invariants(ast.parse(compliant)), (0, 0, []))
+
+        for label, snippet in (
+            ("raw substring append", '    if "captureMeter.history" in src:\n        FAILURES.append("bypass")'),
+            ("ad-hoc extend", '    FAILURES.extend(["ad-hoc"])'),
+            ("ad-hoc slice assign", '    FAILURES[0:0] = ["ad-hoc"]'),
+            ("FAILURES alias", '    errs = FAILURES\n    errs.append("ad-hoc")'),
+            ("bound append method", '    f = FAILURES.append\n    f("ad-hoc")'),
+            ("local helper shadowing", '    def _find_demo_violations(x):\n        return ["ad-hoc"]\n    FAILURES.extend(_find_demo_violations(src))'),
+            ("spoofed accumulator", '    bad = _find_demo_violations(src)\n    bad.append("spoof")\n    FAILURES.extend(bad)'),
+            ("aliased accumulator", '    bad = _find_demo_violations(src)\n    alias = bad\n    alias.append("spoof")\n    FAILURES.extend(bad)'),
+            ("broad except smuggling", '    try:\n        ast.parse(src)\n    except (SyntaxError, Exception):\n        FAILURES.append("smuggled")'),
+        ):
+            mutated = compliant.replace("    return 0", f"{snippet}\n    return 0")
+            _, _, lines = _inspect_main_inline_invariants(ast.parse(mutated))
+            self.assertGreaterEqual(len(lines), 1, f"Ratchet failed to catch {label}")
+
+        # Non-literal inline check() and aliased `c = check` must increment total_check_refs.
+        for snippet in ('    check(re.search(r"foo", src) is None, "re")', '    c = check\n    c("foo" in src, "alias")'):
+            mutated = compliant.replace("    return 0", f"{snippet}\n    return 0")
+            _, total_checks, _ = _inspect_main_inline_invariants(ast.parse(mutated))
+            self.assertGreaterEqual(total_checks, 1)
+
+
+    def test_todo_learning_provenance_guard_is_falsifiable(self) -> None:
+        tl_src = (ROOT / "Apps/MacApp/Context/todo_learning.py").read_text(encoding="utf-8")
+        cf_src = (ROOT / "Apps/MacApp/Context/chat_feedback.py").read_text(encoding="utf-8")
+        conn_src = (ROOT / "Apps/MacApp/Context/connectors.py").read_text(encoding="utf-8")
+
+        self.assertEqual(INV._find_todo_learning_provenance_violations(tl_src, cf_src, conn_src), [])
+
+        # Mutation 1: dropping proactive_preferences from build_today_todos_prompt fails.
+        m1 = tl_src.replace('"proactive_preferences"', '"dropped_prefs"', 1)
+        self.assertTrue(
+            any("proactive_preferences" in v for v in INV._find_todo_learning_provenance_violations(m1, cf_src, conn_src))
+        )
+
+        # Mutation 2: replacing PROACTIVE_PREFERENCES_HOT_MAX_CHARS with hardcoded int fails.
+        m2 = tl_src.replace("prefs_budget = PROACTIVE_PREFERENCES_HOT_MAX_CHARS", "prefs_budget = 1500", 1)
+        self.assertTrue(
+            any("PROACTIVE_PREFERENCES_HOT_MAX_CHARS" in v for v in INV._find_todo_learning_provenance_violations(m2, cf_src, conn_src))
+        )
+
+        # Mutation 3: removing is_structured_todo_decline_bucket scoping in _apply_add_proposal fails.
+        m3 = cf_src.replace("is_structured_todo_decline_bucket(bucket)", 'bucket.source == "reading_todo"', 1)
+        self.assertTrue(
+            any("is_structured_todo_decline_bucket" in v for v in INV._find_todo_learning_provenance_violations(tl_src, m3, conn_src))
+        )
+
+        # Mutation 4: dropping owner_participated from recent_connector_digest fails.
+        m4 = conn_src.replace('"owner_participated"', '"_dropped_part"')
+        self.assertTrue(
+            any("owner_participated" in v for v in INV._find_todo_learning_provenance_violations(tl_src, cf_src, m4))
+        )
+
+    def test_resumable_attachment_and_fg_delivery_guard_is_falsifiable(self) -> None:
+        gw_src = (ROOT / "Apps/MacApp/Runtime/superagent_gateway.py").read_text(encoding="utf-8")
+        access_src = (ROOT / "Apps/MacApp/Access/access_server.py").read_text(encoding="utf-8")
+        relay_py_src = (ROOT / "Apps/MacApp/Access/relay_access.py").read_text(encoding="utf-8")
+        native_relay_src = (ROOT / "Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift").read_text(encoding="utf-8")
+        phone_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift").read_text(encoding="utf-8")
+        pcd_src = (ROOT / "Apps/iPhoneApp/Features/RemoteAgent/PhoneContextDelivery.swift").read_text(encoding="utf-8")
+        tt_src = (ROOT / "Apps/ClientUI/Network/EmbeddedTailnetTransport.swift").read_text(encoding="utf-8")
+
+        self.assertEqual(
+            INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, phone_src, pcd_src, tt_src
+            ),
+            [],
+        )
+
+        # Mutation 1: foreground startAncillaryConnectedServicesNow calls contextDelivery.request() again.
+        m1 = phone_src.replace("lifeIllustrations.startPolling()\n            requestForegroundContextSync()",
+                               "lifeIllustrations.startPolling()\n            contextDelivery.request()", 1)
+        self.assertTrue(
+            any("startAncillaryConnectedServicesNow" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, m1, pcd_src, tt_src
+            ))
+        )
+
+        # Mutation 2: removing `guard !self.active else { return }` in PhoneContextDelivery cancel closure.
+        m2 = phone_src.replace(
+            "guard !self.active else { return }\n                self.onAudioRelayCancel?()",
+            "self.onAudioRelayCancel?()",
+            1,
+        )
+        self.assertTrue(
+            any("cancel closure" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, m2, pcd_src, tt_src
+            ))
+        )
+
+        # Mutation 3: dropping X-MoMo-Upload-Offset from access_server.py and relay_access.py.
+        m3 = access_src.replace("'X-MoMo-Upload-Offset'", "'X-MoMo-Dropped'")
+        self.assertTrue(
+            any("X-MoMo-Upload-Offset" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, m3, relay_py_src, native_relay_src, phone_src, pcd_src, tt_src
+            ))
+        )
+        m3b = relay_py_src.replace("'x-momo-upload-sha256'", "'x-momo-dropped'")
+        self.assertTrue(
+            any("relay_access.py" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, m3b, native_relay_src, phone_src, pcd_src, tt_src
+            ))
+        )
+
+        # Mutation 4: reverting >32 KiB retry block in EmbeddedTailnetTransport.swift.
+        m4 = tt_src.replace("if isLargeBody, code != .badURL {", "if (code == .timedOut || code == .networkConnectionLost), isLargeBody {", 1)
+        self.assertTrue(
+            any("canRetryBeforeResponse" in v for v in INV._find_resumable_attachment_and_fg_delivery_violations(
+                gw_src, access_src, relay_py_src, native_relay_src, phone_src, pcd_src, m4
+            ))
+        )
+
+    def test_watch_test_run_defaults_isolation_guard_is_falsifiable(self) -> None:
+        watch_app_root = ROOT / "Apps/WatchApp"
+        watch_sources = {
+            p.relative_to(ROOT).as_posix(): p.read_text(encoding="utf-8")
+            for p in sorted(watch_app_root.rglob("*.swift"))
+            if ".build" not in p.parts and "Tests" not in p.parts
+        }
+        comp_rel = "Apps/WatchApp/Bootstrap/WatchComposition.swift"
+        capture_rel = "Apps/WatchApp/Features/Capture/CaptureView.swift"
+        comp_src = watch_sources[comp_rel]
+
+        # Positive control: current WatchApp passes cleanly.
+        self.assertEqual(INV._find_watch_test_run_defaults_isolation_violations(watch_sources, comp_src), [])
+
+        # Mutation 1: multiline @AppStorage, wrappedValue:, .setValue, and non-prefixed @AppStorage all fail when unreset.
+        m1_sources = dict(watch_sources)
+        m1_sources[capture_rel] = (
+            m1_sources[capture_rel]
+            + '\n@AppStorage(\n    wrappedValue: "mute",\n    "momo.watch.unresetPref"\n) private var unresetPrefRaw: String\n'
+            + 'UserDefaults.standard.setValue(true, forKey: "momo.watch.kvcPref")\n'
+            + '@AppStorage("watchExtraFlag") private var extraFlag = false\n'
+        )
+        m1_violations = INV._find_watch_test_run_defaults_isolation_violations(m1_sources, comp_src)
+        for expected in ("momo.watch.unresetPref", "momo.watch.kvcPref", "watchExtraFlag"):
+            self.assertTrue(any(expected in v for v in m1_violations), f"Missing violation for {expected}: {m1_violations}")
+
+        # Mutation 2: comment-only, string-literal, and raw-string mentions do not trigger false positives.
+        m2_sources = dict(watch_sources)
+        m2_sources[capture_rel] = (
+            m2_sources[capture_rel]
+            + '\n// @AppStorage("momo.watch.commentOnly") private var ignored = false\n'
+            + '/* @AppStorage("momo.watch.blockComment") private var ignored2 = false */\n'
+            + 'let doc1 = "@AppStorage(\\"momo.watch.inString\\")"\n'
+            + 'let doc2 = """\n@AppStorage("momo.watch.inMultiline")\ndefaults.set(true, forKey: "momo.watch.setInStr")\n"""\n'
+            + 'let doc3 = #"prefix "q" @AppStorage("momo.watch.inRawString")"#\n'
+        )
+        self.assertEqual(INV._find_watch_test_run_defaults_isolation_violations(m2_sources, comp_src), [])
+
+        # Mutation 3: removing an explicit removeObject(forKey:) OR deleting sentinel persistence fails.
+        m3_comp = comp_src.replace('defaults.removeObject(forKey: "momo.watch.faceStyle")', "", 1)
+        self.assertTrue(any("momo.watch.faceStyle" in v for v in INV._find_watch_test_run_defaults_isolation_violations(watch_sources, m3_comp)))
+        m3b_comp = comp_src.replace('defaults.set(runID.uuidString, forKey: "momo.watch.lastTestRunID")', "", 1)
+        self.assertTrue(any("lastTestRunID" in v for v in INV._find_watch_test_run_defaults_isolation_violations(watch_sources, m3b_comp)))
+
+        # Mutation 4: dynamic momo.watch.* prefix sweep (using sentinel local const + continue guard) passes for momo.watch.* keys,
+        # but still flags non-prefixed @AppStorage keys that escape the sweep.
+        m4_sources = dict(watch_sources)
+        m4_sources[capture_rel] = (
+            m4_sources[capture_rel]
+            + '\n@AppStorage("momo.watch.extraPref") private var extraPrefRaw = "mute"\n'
+        )
+        m4_comp = comp_src.replace(
+            'if defaults.string(forKey: "momo.watch.lastTestRunID") != runID.uuidString {\n'
+            '                defaults.set(runID.uuidString, forKey: "momo.watch.lastTestRunID")\n'
+            '                defaults.removeObject(forKey: "momo.watch.faceModeEnabled")\n'
+            '                defaults.removeObject(forKey: "momo.watch.faceStyle")\n'
+            '                defaults.removeObject(forKey: "momo.watch.rightButtonRole")\n'
+            '            }',
+            'let sentinel = "momo.watch.lastTestRunID"\n'
+            '            if defaults.string(forKey: sentinel) != runID.uuidString {\n'
+            '                defaults.set(runID.uuidString, forKey: sentinel)\n'
+            '                for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("momo.watch.") {\n'
+            '                    if key == sentinel { continue }\n'
+            '                    defaults.removeObject(forKey: key)\n'
+            '                }\n'
+            '            }',
+            1,
+        )
+        self.assertNotEqual(m4_comp, comp_src)
+        self.assertEqual(INV._find_watch_test_run_defaults_isolation_violations(m4_sources, m4_comp), [])
+        self.assertTrue(any("watchExtraFlag" in v for v in INV._find_watch_test_run_defaults_isolation_violations(m1_sources, m4_comp)))
+
+        # Mutation 5: bogus `.hasPrefix("momo.watch.")` + literal removeObject OR sentinel-wiping sweep fails.
+        m5a_comp = comp_src.replace(
+            'defaults.removeObject(forKey: "momo.watch.faceStyle")',
+            'let _ = "x".hasPrefix("momo.watch.")',
+            1,
+        )
+        self.assertTrue(any("momo.watch.faceStyle" in v for v in INV._find_watch_test_run_defaults_isolation_violations(watch_sources, m5a_comp)))
+        m5b_comp = comp_src.replace(
+            'defaults.removeObject(forKey: "momo.watch.faceModeEnabled")\n'
+            '                defaults.removeObject(forKey: "momo.watch.faceStyle")\n'
+            '                defaults.removeObject(forKey: "momo.watch.rightButtonRole")',
+            'for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("momo.watch.") {\n'
+            '                    defaults.removeObject(forKey: key)\n'
+            '                }',
+            1,
+        )
+        self.assertNotEqual(m5b_comp, comp_src)
+        self.assertTrue(any("momo.watch.lastTestRunID" in v for v in INV._find_watch_test_run_defaults_isolation_violations(m4_sources, m5b_comp)))
+
+    def test_watch_capture_observation_isolation_guard_is_falsifiable(self) -> None:
+        capture_src = (ROOT / "Apps/WatchApp/Features/Capture/CaptureView.swift").read_text(encoding="utf-8")
+
+        # Positive control: current CaptureView passes cleanly.
+        self.assertEqual(INV._find_watch_capture_observation_isolation_violations(capture_src), [])
+
+        # Mutation 1: reading 10 Hz captureMeter.history or displayHistory directly triggers violation.
+        m1_history = capture_src + "\nprivate var leaked: [Float] { runtime.captureMeter.history }\n"
+        self.assertTrue(INV._find_watch_capture_observation_isolation_violations(m1_history))
+        m1_display = capture_src + "\nprivate var leakedDisplay: [Float] { runtime.captureMeter.displayHistory(at: 0) }\n"
+        self.assertTrue(INV._find_watch_capture_observation_isolation_violations(m1_display))
+
+        # Mutation 2: comments and string literals mentioning captureMeter.history must not false-positive.
+        m2_benign = (
+            capture_src
+            + '\n// Avoid reading captureMeter.history or captureMeter.displayHistory here.\n'
+            + 'private let docNote = "captureMeter.history"\n'
+        )
+        self.assertEqual(INV._find_watch_capture_observation_isolation_violations(m2_benign), [])
+
+    def test_mac_composer_attachment_guard_is_falsifiable(self) -> None:
+        controls = (ROOT / "Apps/ClientUI/ClientControls.swift").read_text(encoding="utf-8")
+        surface = (ROOT / "Apps/ClientUI/ComposerSurface.swift").read_text(encoding="utf-8")
+        renderer = (ROOT / "Apps/ClientUI/ChatRendererView.swift").read_text(encoding="utf-8")
+        desktop = (ROOT / "Apps/MacApp/Desktop/DesktopViews.swift").read_text(encoding="utf-8")
+        mac_app = (ROOT / "Apps/MacApp/Desktop/MoMoAgentMacApp.swift").read_text(encoding="utf-8")
+
+        # Positive control: current implementation passes cleanly.
+        self.assertEqual(
+            INV._find_mac_composer_attachment_violations(controls, surface, renderer, desktop, mac_app),
+            [],
+        )
+
+        # Mutation 1: regressing to SwiftUI .onDrop(of: [.fileURL]) fails, while a comment mentioning it does not.
+        self.assertTrue(
+            INV._find_mac_composer_attachment_violations(
+                controls + "\n.onDrop(of: [.fileURL], isTargeted: $isDragOver) { _ in true }\n",
+                surface,
+                renderer,
+                desktop,
+                mac_app,
+            )
+        )
+        self.assertEqual(
+            INV._find_mac_composer_attachment_violations(
+                controls + "\n// Never use .onDrop(of: [.fileURL]) here.\n",
+                surface,
+                renderer,
+                desktop,
+                mac_app,
+            ),
+            [],
+        )
+
+        # Mutation 2: dropping WKWebView unregisterDraggedTypes or Edit -> Paste hook fails.
+        self.assertTrue(
+            INV._find_mac_composer_attachment_violations(
+                controls,
+                surface,
+                renderer.replace("unregisterDraggedTypes()", "noop()"),
+                desktop,
+                mac_app,
+            )
+        )
+        self.assertTrue(
+            INV._find_mac_composer_attachment_violations(
+                controls,
+                surface,
+                renderer,
+                desktop,
+                mac_app.replace("performPasteInKeyWindow()", "false"),
+            )
+        )
+
+    def test_android_chat_bridge_feature_parity_guard_is_falsifiable(self) -> None:
+        chat_js = (ROOT / "Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js").read_text(encoding="utf-8")
+        bridge_js = (ROOT / "Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js").read_text(encoding="utf-8")
+        chat_screen_kt = (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt").read_text(encoding="utf-8")
+
+        # Positive control 1: current origin/main passes cleanly.
+        self.assertEqual(INV._find_android_chat_bridge_feature_parity_violations(chat_js, bridge_js, chat_screen_kt), [])
+
+        # Mutation 1 (PR #317 Blocking #1, plus multi-line comma case & char literal inside when(type)):
+        kt_with_reply = chat_screen_kt.replace(
+            '"copy" ->',
+            '"quoteAlias",\n                "replyToMessage"\n                -> { val q = \'"\'; val b = \'{\'; }\n                "copy" ->',
+            1,
+        )
+        v1 = INV._find_android_chat_bridge_feature_parity_violations(chat_js, bridge_js, kt_with_reply)
+        self.assertTrue(any("isActionTriggerEligiblePart" in v for v in v1), v1)
+        self.assertTrue(any("openReactionPopoverFor" in v for v in v1), v1)
+
+        # Positive control 2: enabling Reply in chat.js alongside ChatScreen.kt handler passes, even with
+        # an unrelated !isAndroidPlatform() conditional elsewhere in openReactionPopoverFor.
+        js_with_android_reply = chat_js.replace(
+            "return !isAndroidPlatform() && hasReplyableProse(part?.text || '');",
+            "return hasReplyableProse(part?.text || '');",
+            1,
+        ).replace(
+            "const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);",
+            "const canShowReply = hasReplyableProse(copyText);\n    const hoverHint = !isAndroidPlatform();",
+            1,
+        )
+        self.assertEqual(
+            INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, kt_with_reply),
+            [],
+        )
+
+        # Mutation 2 (reverse drift): chat.js enables Reply on Android without a ChatScreen.kt handler.
+        v2 = INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, chat_screen_kt)
+        self.assertTrue(any("without a 'replyToMessage' handler" in v for v in v2), v2)
+
+        # Mutation 3: android-bridge.js drops an event that ChatScreen.kt handles.
+        bad_bridge = bridge_js.replace("'bubbleRegions'", "'bubbleRegions', 'messageFeedback'", 1)
+        v3 = INV._find_android_chat_bridge_feature_parity_violations(chat_js, bad_bridge, chat_screen_kt)
+        self.assertTrue(any("messageFeedback" in v and "IGNORED_EVENTS" in v for v in v3), v3)
+
+    def test_gateway_shutdown_hygiene_guard_is_falsifiable(self) -> None:
+        gateway_src = (ROOT / "Apps/MacApp/Runtime/superagent_gateway.py").read_text(encoding="utf-8")
+        agy_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/gateway.py").read_text(encoding="utf-8")
+
+        # Positive control 1: current repo passes cleanly.
+        self.assertEqual(INV._find_gateway_shutdown_hygiene_violations(gateway_src, agy_src), [])
+
+        # Mutation 1: replacing cancellation with `= None` (still referencing attr) fails on SuperAgentGateway.
+        v1 = INV._find_gateway_shutdown_hygiene_violations(
+            gateway_src.replace(
+                "        if self._today_lazy_probe_task is not None and not self._today_lazy_probe_task.done():\n"
+                "            self._today_lazy_probe_task.cancel()\n"
+                "            with suppress(asyncio.CancelledError, Exception):\n"
+                "                await self._today_lazy_probe_task\n",
+                "        self._today_lazy_probe_task = None\n",
+                1,
+            ),
+            agy_src,
+        )
+        self.assertTrue(any("_today_lazy_probe_task" in v for v in v1), v1)
+
+        # Mutation 2: forgetting AgyGateway plural task sets & _active_stops fails.
+        v2 = INV._find_gateway_shutdown_hygiene_violations(
+            gateway_src,
+            agy_src.replace(
+                "        for ev in list(self._active_stops.values()):\n            ev.set()\n"
+                "        tracked = list(self._chat_tasks | self._proactive_tasks | self._worker_tasks)\n",
+                "        tracked = []\n",
+                1,
+            ),
+        )
+        for missing in ("_active_stops", "_chat_tasks", "_proactive_tasks", "_worker_tasks"):
+            self.assertTrue(any(missing in v for v in v2), (missing, v2))
+
+        # Mutation 3 (PR #317 ca4cc212 & lock/ordering bugs): single positive control + derived bad mutations.
+        good_bg = """
+import asyncio, threading
+class SuperAgentGateway:
+    def __init__(self):
+        self._stopping = False
+        self._bg_thread_lock = threading.Lock()
+        self._bg_thread_events = set()
+    def _bg_thread_call(self, fn, *args, **kwargs):
+        done = threading.Event()
+        with self._bg_thread_lock:
+            if self._stopping:
+                return None
+            self._bg_thread_events.add(done)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            done.set()
+            with self._bg_thread_lock:
+                self._bg_thread_events.discard(done)
+    async def _loop(self):
+        await asyncio.to_thread(self._bg_thread_call, lambda: None)
+    async def on_cleanup(self, _):
+        with self._bg_thread_lock:
+            self._stopping = True
+            pending = list(self._bg_thread_events)
+        return pending
+"""
+        self.assertEqual(INV._find_gateway_shutdown_hygiene_violations(good_bg, agy_src), [])
+
+        # 3a: unlocked worker & on_cleanup + missing _stopping guard.
+        unlocked_bg = good_bg.replace("with self._bg_thread_lock:", "if True:").replace("if self._stopping:\n                return None\n", "")
+        v3a = INV._find_gateway_shutdown_hygiene_violations(unlocked_bg, agy_src)
+        self.assertTrue(any("_bg_thread_call" in v and "lock" in v for v in v3a), v3a)
+        self.assertTrue(any("_stopping" in v for v in v3a), v3a)
+        self.assertTrue(any("on_cleanup" in v and "_bg_thread_events" in v for v in v3a), v3a)
+
+        # 3b: mismatched locks across worker vs on_cleanup.
+        mismatched_bg = good_bg.replace("with self._bg_thread_lock:\n            self._stopping = True", "with self._other_lock:\n            self._stopping = True", 1)
+        v3b = INV._find_gateway_shutdown_hygiene_violations(mismatched_bg, agy_src)
+        self.assertTrue(any("different lock" in v for v in v3b), v3b)
+
+        # 3c: _stopping checked only AFTER fn() (in finally) and set AFTER reading pending in on_cleanup.
+        late_stop_bg = good_bg.replace(
+            "if self._stopping:\n                return None\n            ", "", 1
+        ).replace(
+            "self._bg_thread_events.discard(done)", "self._bg_thread_events.discard(done)\n                if self._stopping:\n                    return None", 1
+        ).replace(
+            "self._stopping = True\n            pending = list(self._bg_thread_events)",
+            "pending = list(self._bg_thread_events)\n            self._stopping = True",
+            1,
+        )
+        v3c = INV._find_gateway_shutdown_hygiene_violations(late_stop_bg, agy_src)
+        self.assertTrue(any("_bg_thread_call" in v and "_stopping" in v for v in v3c), v3c)
+        self.assertTrue(any("on_cleanup" in v and "_stopping" in v for v in v3c), v3c)
 
 
 if __name__ == "__main__":

@@ -128,7 +128,6 @@ struct PhoneRootView: View {
                     PhoneTranscriptsTabHost(
                         runtime: runtime,
                         isTabSelected: selectedTab == .transcripts,
-                        openSettings: { showingSettings = true },
                         discuss: { discuss([$0]) },
                         discussSources: { sources, window in discuss(sources, window: window) }
                     )
@@ -243,9 +242,23 @@ private struct PhoneProviderNoticeHost: View {
 private struct PhoneTranscriptsTabHost: View {
     let runtime: PhoneRuntime
     let isTabSelected: Bool
-    let openSettings: () -> Void
     let discuss: (SourceReference) -> Void
     let discussSources: ([SourceReference], TimelineWindow) -> Void
+
+    private var isMacDisconnected: Bool {
+        guard runtime.remoteAgent.store != nil else { return false }
+        let conn = runtime.remoteAgent.connectionManager
+        if conn.isSilentRecovering { return false }
+        switch conn.state {
+        case .unavailable, .waitingForNetwork, .authenticationRequired, .retrying:
+            return true
+        case .idle, .checking, .ready:
+            if let probe = runtime.remoteAgent.speechStatus, case .failed = probe.state {
+                return true
+            }
+            return false
+        }
+    }
 
     var body: some View {
         LibraryView(
@@ -257,10 +270,10 @@ private struct PhoneTranscriptsTabHost: View {
             refresh: { await runtime.refresh(reconcileFiles: true, awaitRemoteSync: true) },
             onAppearRefresh: { await runtime.refreshLibraryOnAppear() },
             canDiscuss: runtime.remoteAgent.store != nil,
+            isMacDisconnected: isMacDisconnected,
             discuss: discuss,
             illustrations: runtime.lifeIllustrations,
             dayContext: runtime.dayContext,
-            openSettings: openSettings,
             discussSources: discussSources,
             requestWatchStatus: runtime.requestWatchStatus(viewing:),
             onSpeakersChanged: { await runtime.didCommitTargetedSpeakerFeedback() },

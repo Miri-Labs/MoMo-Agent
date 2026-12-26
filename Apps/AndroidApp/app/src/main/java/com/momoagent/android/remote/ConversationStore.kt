@@ -928,6 +928,8 @@ class ConversationStore(
                 role = message.role,
                 state = "complete",
                 blocks = blocks,
+                canonicalMessageID = message.id,
+                replyTo = message.replyTo,
                 sentAtMs = sentAtMs,
                 delivery = if (message.role == "user") receipt(message) else null,
                 reaction = if (message.role == "assistant") current.messageFeedback[message.id] else null,
@@ -1028,7 +1030,22 @@ class ConversationStore(
     }
 
     private fun attachmentBlock(id: String, item: AgentAttachment): RenderBlock {
-        val preview = item.preview?.let { "data:image/jpeg;base64,$it" }
+        val preview = item.preview?.let { "data:${detectPreviewMime(it)};base64,$it" }
+        val cardKind = attachmentCardKind(item)
+        val cleanTitle = stripKnownExtension(item.name)
+        val htmlPreview = if (cardKind == "html" || cardKind == "story") {
+            val snippet = item.text?.takeIf { it.toByteArray(Charsets.UTF_8).size <= 32_768 }
+            RenderHtmlPreview(
+                badge = if (cardKind == "story") "STORY" else null,
+                heading = cleanTitle,
+                summary = null,
+                actions = null,
+                isStory = if (cardKind == "story") true else null,
+                inlineHTML = if (cardKind == "story") null else snippet,
+            )
+        } else {
+            null
+        }
         return RenderBlock(
             id = id,
             type = "attachment",
@@ -1038,10 +1055,92 @@ class ConversationStore(
             format = displayFormat(item),
             size = displaySize(item.byteCount),
             attachmentID = item.id,
+            mediaType = item.mediaType,
+            cardKind = cardKind,
+            title = cleanTitle,
+            excerpt = extractDocumentExcerpt(item, cardKind),
+            duration = formatDuration(item.durationSeconds),
+            htmlPreview = htmlPreview,
         )
     }
 
+    private fun detectPreviewMime(base64Payload: String): String = when {
+        base64Payload.startsWith("iVBORw0KGgo") -> "image/png"
+        base64Payload.startsWith("UklGR") -> "image/webp"
+        base64Payload.startsWith("R0lGOD") -> "image/gif"
+        else -> "image/jpeg"
+    }
+
+    private fun attachmentCardKind(item: AgentAttachment): String {
+        if (item.recording != null) return "recording"
+        val mime = item.mediaType.lowercase(Locale.ROOT)
+        val ext = item.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (item.kind == "image" || mime.startsWith("image/")) return "image"
+        if (mime.startsWith("video/") || ext in setOf("mp4", "mov", "m4v", "webm")) return "video"
+        if (mime.contains("html") || ext in setOf("html", "htm")) {
+            val head = item.text?.take(4_096)?.lowercase(Locale.ROOT).orEmpty()
+            return if (head.contains("momo-presentation") && head.contains("story")) "story" else "html"
+        }
+        if (mime.contains("markdown") || ext in setOf("md", "markdown")) return "markdown"
+        return "document"
+    }
+
+    private fun stripKnownExtension(name: String): String {
+        val trimmed = name.trim()
+        val dot = trimmed.lastIndexOf('.')
+        if (dot <= 0 || dot == trimmed.length - 1) return trimmed
+        val ext = trimmed.substring(dot + 1).lowercase(Locale.ROOT)
+        val known = setOf(
+            "html", "htm", "md", "markdown", "pdf", "txt", "csv", "tsv", "json",
+            "docx", "xlsx", "pptx", "zip", "mp4", "mov", "m4v", "webm", "mp3", "m4a", "wav",
+            "png", "jpg", "jpeg", "webp", "heic", "heif", "gif",
+        )
+        return if (ext in known) trimmed.substring(0, dot).trim().ifEmpty { trimmed } else trimmed
+    }
+
+    private fun formatDuration(seconds: Double?): String? {
+        if (seconds == null || !seconds.isFinite() || seconds <= 0.0) return null
+        val total = kotlin.math.max(1, kotlin.math.round(seconds).toInt())
+        val hrs = total / 3600
+        val mins = (total % 3600) / 60
+        val secs = total % 60
+        return if (hrs > 0) String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+        else String.format(Locale.US, "%d:%02d", mins, secs)
+    }
+
+    private fun extractDocumentExcerpt(item: AgentAttachment, cardKind: String): String? {
+        if (cardKind != "markdown" && cardKind != "document") return null
+        val text = item.text?.take(4_096) ?: return null
+        val lines = mutableListOf<String>()
+        var inFence = false
+        for (raw in text.lineSequence()) {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                inFence = !inFence
+                continue
+            }
+            if (inFence || trimmed.isEmpty() || trimmed.startsWith("---") || trimmed.startsWith("|")) continue
+            val cleaned = trimmed.trimStart('#', '>', '-', '*', ' ')
+                .replace(Regex("""\[([^\]]+)]\([^)]+\)"""), "$1")
+                .replace(Regex("""[*_`~]"""), "")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (cleaned.length >= 4) {
+                lines += cleaned
+                if (lines.joinToString(" · ").length >= 150) break
+            }
+        }
+        return lines.joinToString(" · ").take(160).ifEmpty { null }
+    }
+
     private fun displayFormat(item: AgentAttachment): String {
+        val mime = item.mediaType.lowercase(Locale.ROOT)
+        val ext = item.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (mime.contains("markdown") || ext == "md" || ext == "markdown") return "Markdown"
+        if (mime.contains("html") || ext == "html" || ext == "htm") return "HTML"
+        if (mime.startsWith("video/") || ext in setOf("mp4", "mov", "m4v", "webm")) {
+            return ext.ifEmpty { "mp4" }.uppercase(Locale.ROOT)
+        }
         val subtype = item.mediaType.substringAfter('/', "").uppercase(Locale.ROOT)
         if (subtype.isNotEmpty()) return subtype
         return item.name.substringAfterLast('.', "").uppercase(Locale.ROOT)

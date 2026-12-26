@@ -77,6 +77,7 @@ class GatewayProvider:
         if self.environment not in ('development', 'production'): raise ValueError('Invalid push environment')
         self.instance_id = instance_id
         self.ready = False
+        self.supports_badge = False
         self._config_path = Path(config_path) if config_path else None
         self._enroll_backoff_until = 0.0
 
@@ -89,6 +90,7 @@ class GatewayProvider:
         provider.topic = PUBLIC_TOPIC
         provider.instance_id = instance_id
         provider.ready = False
+        provider.supports_badge = False
         provider._config_path = Path(config_path)
         provider._enroll_backoff_until = 0.0
         return provider
@@ -147,7 +149,7 @@ class GatewayProvider:
                     headers={'Authorization': 'Bearer ' + self.credential}, allow_redirects=False) as response:
                 if response.status == 429 or response.status >= 500:
                     return {'state': 'retry', 'retry_after': min(3600, max(1, int(response.headers.get('Retry-After', '30'))))}
-                if response.status in (401,403): self.ready = False; return {'state':'disabled'}
+                if response.status in (401,403): self.ready = False; self.supports_badge = False; return {'state':'disabled'}
                 if response.status not in (200,201): return {'state':'disabled'}
                 return await response.json()
 
@@ -155,10 +157,12 @@ class GatewayProvider:
         if self.credential is None:
             if not await self._enroll():
                 self.ready = False
+                self.supports_badge = False
                 return False
         value = await self.request('GET', '/v1/status')
         self.ready = (value.get('configured') is True and value.get('instance_id') == self.instance_id and
             value.get('topic') == self.topic and value.get('environment') == self.environment)
+        self.supports_badge = self.ready and (value.get('badge') is True)
         return self.ready
 
     async def register(self, device):
@@ -185,10 +189,13 @@ def load_provider(data, connection, *, default_url=None):
 
 
 class PushOutbox:
-    def __init__(self, store, connection, pairing_path, provider=None, now=time.time):
+    def __init__(self, store, connection, pairing_path, provider=None, now=time.time, *, data_dir=None):
         self.store = store; self.db = store.db; self.connection = connection
         self.pairing_path = Path(pairing_path); self.provider = provider; self.now = now
+        self.data_dir = Path(data_dir) if data_dir is not None else None
         self.next_check = 0
+        self._wake = None
+        self._wake_loop = None
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS push_seen(device TEXT NOT NULL,event_key TEXT NOT NULL,PRIMARY KEY(device,event_key));
         CREATE TABLE IF NOT EXISTS push_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -201,10 +208,22 @@ class PushOutbox:
         CREATE TABLE IF NOT EXISTS notification_deliveries(delivery_id TEXT PRIMARY KEY, event_key TEXT NOT NULL,
           device_id TEXT NOT NULL, token_revision INTEGER NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
           next_attempt REAL NOT NULL DEFAULT 0, last_reason TEXT, UNIQUE(event_key,device_id));
+        CREATE INDEX IF NOT EXISTS idx_notification_deliveries_device_state ON notification_deliveries(device_id, state);
         ''')
         cols = {row[1] for row in self.db.execute('PRAGMA table_info(push_events)').fetchall()}
         if 'preview' not in cols:
             self.db.execute('ALTER TABLE push_events ADD COLUMN preview TEXT')
+
+    def _signal_wake(self):
+        wake = self._wake
+        loop = self._wake_loop
+        if wake is None or loop is None:
+            return
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            pass
 
     def paired(self, ident):
         if not self.pairing_path.exists(): return False
@@ -240,12 +259,14 @@ class PushOutbox:
               registered_at=excluded.registered_at,registration_id=excluded.registration_id,enabled=1,gateway_state='pending',attempts=0,next_attempt=0''',
               (device,token,value['topic'],value['environment'],revision,self.now(),value['registration_id']))
             self.db.execute("UPDATE notification_deliveries SET token_revision=? WHERE device_id=? AND state IN ('pending','retry')",(revision,device))
+        self._signal_wake()
         return self.status(device)
 
     def revoke(self, device):
         with self.db:
             self.db.execute("UPDATE push_devices SET enabled=0,revision=revision+1,gateway_state='revoke_pending',next_attempt=0,attempts=0 WHERE device_id=? AND enabled=1",(device,))
             self.db.execute("UPDATE notification_deliveries SET state='disabled' WHERE device_id=? AND state IN ('pending','retry')",(device,))
+        self._signal_wake()
 
     def briefing_alerts_enabled(self):
         preference = self.db.execute("SELECT value FROM push_meta WHERE key='briefing_alerts'").fetchone()
@@ -261,6 +282,14 @@ class PushOutbox:
             (message.get('content') or message.get('text')) if isinstance(message, dict) else None
         )
         clean_preview = build_push_preview(raw_preview)
+        if clean_preview is None:
+            try:
+                from app_language import localized_push_fallback, resolve_app_language
+                lang = resolve_app_language(data_dir=self.data_dir)
+                if lang != "zh-Hans":
+                    clean_preview = localized_push_fallback(kind, lang)
+            except Exception:
+                pass
         now = self.now()
         with self.db:
             created = self.db.execute(
@@ -274,6 +303,7 @@ class PushOutbox:
                 state = 'pending' if self.provider else 'disabled'
                 self.db.execute('INSERT OR IGNORE INTO notification_deliveries(delivery_id,event_key,device_id,token_revision,state) VALUES(?,?,?,?,?)',
                     (delivery,key,device['device_id'],device['revision'],state))
+        self._signal_wake()
 
     def read(self, device, seq):
         with self.db:
@@ -296,6 +326,29 @@ class PushOutbox:
                 self.db.execute('INSERT OR IGNORE INTO push_seen VALUES(?,?)',(device,key))
 
 
+    def unread_badge_count(self, device):
+        seen = self.db.execute('SELECT through_seq FROM reads WHERE device=?', (device,)).fetchone()
+        if seen is not None:
+            unread_messages = self.db.execute(
+                "SELECT count(*) FROM messages WHERE seq > ? AND role = 'assistant' AND source_session IS NULL",
+                (seen[0],),
+            ).fetchone()[0]
+        else:
+            # Before a device posts its first /read watermark, count active non-expired message pushes
+            # queued for this device instead of counting all historical conversation messages.
+            unread_messages = self.db.execute(
+                """SELECT count(*)
+                   FROM notification_deliveries d
+                   JOIN push_events e ON e.event_key = d.event_key
+                   WHERE d.device_id = ?
+                     AND d.state IN ('pending', 'retry', 'accepted')
+                     AND e.active = 1
+                     AND e.expires > ?
+                     AND e.message_seq IS NOT NULL""",
+                (device, self.now()),
+            ).fetchone()[0]
+        return min(999, max(1, int(unread_messages)))
+
     def suppress(self, delivery):
         event = self.db.execute('SELECT * FROM push_events WHERE event_key=?',(delivery['event_key'],)).fetchone()
         payload=json.loads(event['payload'])
@@ -315,7 +368,10 @@ class PushOutbox:
         if self.now() >= self.next_check:
             self.next_check = self.now()+60
             try: await self.provider.check()
-            except Exception: self.provider.ready = False
+            except Exception:
+                self.provider.ready = False
+                if hasattr(self.provider, 'supports_badge'):
+                    self.provider.supports_badge = False
         if not self.provider.ready: return
         devices = self.db.execute("SELECT * FROM push_devices WHERE gateway_state IN ('pending','revoke_pending') AND next_attempt<=? LIMIT 8",(self.now(),)).fetchall()
         for saved in devices:
@@ -344,6 +400,8 @@ class PushOutbox:
             request = dict(device_id=delivery['device_id'],revision=delivery['token_revision'],payload=payload)
             if event[1]:
                 request['preview'] = event[1]
+            if getattr(self.provider, 'supports_badge', False):
+                request['badge'] = self.unread_badge_count(delivery['device_id'])
             try: result = await asyncio.wait_for(self.provider.send(request),15)
             except Exception: result = {'state':'retry'}
             state = result.get('state')
@@ -359,8 +417,18 @@ class PushOutbox:
                     self.db.execute("UPDATE push_devices SET enabled=0,gateway_state='invalid_token' WHERE device_id=? AND revision=?",(delivery['device_id'],delivery['token_revision']))
 
     async def run(self):
-        while True:
-            try: await self.tick()
-            except asyncio.CancelledError: raise
-            except Exception: pass  # Bounded retry; tokens/credentials are never logged.
-            await asyncio.sleep(2)
+        self._wake_loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
+        try:
+            while True:
+                self._wake.clear()
+                try: await self.tick()
+                except asyncio.CancelledError: raise
+                except Exception: pass  # Bounded retry; tokens/credentials are never logged.
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=2)
+                except TimeoutError:
+                    pass
+        finally:
+            self._wake = None
+            self._wake_loop = None

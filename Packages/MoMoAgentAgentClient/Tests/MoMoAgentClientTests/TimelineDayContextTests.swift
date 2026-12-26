@@ -67,7 +67,7 @@ final class TimelineDayContextTests: XCTestCase {
         XCTAssertNil(arctic.sunset)
 
         // DST spring-forward transition day in America/Los_Angeles (2026-03-08):
-        // sunset must be ~19:10 PDT (1150m), NOT shifted +60m to 20:10 PDT.
+        // sunrise must be ~07:31 PDT (451m) and sunset must be ~19:10 PDT (1150m), NOT shifted ±60m.
         let laTZ = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
         var laCalendar = Calendar(identifier: .gregorian)
         laCalendar.timeZone = laTZ
@@ -77,7 +77,9 @@ final class TimelineDayContextTests: XCTestCase {
             longitude: -122.42,
             timeZone: laTZ
         ))
+        let dstSunrise = try XCTUnwrap(dstDay.sunrise)
         let dstSunset = try XCTUnwrap(dstDay.sunset)
+        XCTAssertEqual(Double(minutesSinceMidnight(dstSunrise, in: laCalendar)), 451, accuracy: 6)
         XCTAssertEqual(Double(minutesSinceMidnight(dstSunset, in: laCalendar)), 1150, accuracy: 6)
 
         // Invalid coordinates and non-existent calendar dates return nil safely.
@@ -189,6 +191,142 @@ final class TimelineDayContextTests: XCTestCase {
             DayWeatherSummary(symbolName: "cloud.fill", conditionCode: "cloudy", highCelsius: 18, lowCelsius: 11).accentTone,
             .neutral
         )
+    }
+
+    func testContextEventWindowsAndLegacyPayloadDecoding() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        // 1. New Mac payload with events_hash, event_windows, scene, and chapters decodes completely.
+        let modernSourceJSON = Data("""
+        {
+          "id": "lib/sess",
+          "revision": "1:5:abc:0",
+          "events_hash": "deadbeef01234567",
+          "total_characters": 1200,
+          "windows": [
+            {
+              "id": "lib/sess#sp1",
+              "source_id": "lib/sess",
+              "source_revision": "1:5:abc:0",
+              "recorded_at": 1797930000,
+              "end_at": 1797937200,
+              "offset": 0,
+              "end": 1200,
+              "total_characters": 1200,
+              "scene": "office",
+              "chapters": [
+                {"at": 1797930000, "title": "需求背景"},
+                {"at": 1797933600, "title": "技术架构"}
+              ]
+            }
+          ]
+        }
+        """.utf8)
+        let modernSource = try decoder.decode(ContextSource.self, from: modernSourceJSON)
+        XCTAssertEqual(modernSource.eventsHash, "deadbeef01234567")
+        XCTAssertEqual(modernSource.windows?.first?.scene, "office")
+        XCTAssertEqual(modernSource.windows?.first?.chapters?.map(\.title), ["需求背景", "技术架构"])
+
+        let eventsOnlyJSON = Data("""
+        {
+          "source_revision": "1:5:abc:0",
+          "text": "",
+          "offset": 0,
+          "end": 0,
+          "total_characters": 1200,
+          "spans": [],
+          "events_hash": "deadbeef01234567",
+          "early_hour": 8,
+          "event_windows": [
+            {
+              "start_at": 1797930000,
+              "end_at": 1797937200,
+              "first_span_id": "11111111-1111-4111-8111-111111111111",
+              "last_span_id": "22222222-2222-4222-8222-222222222222",
+              "timezone_offset": 28800,
+              "scene": "office",
+              "chapters": [{"at": 1797930000, "title": "需求背景"}]
+            }
+          ]
+        }
+        """.utf8)
+        let page = try decoder.decode(SourceTextPage.self, from: eventsOnlyJSON)
+        XCTAssertEqual(page.eventsHash, "deadbeef01234567")
+        XCTAssertEqual(page.earlyHour, 8)
+        XCTAssertEqual(page.eventWindows?.count, 1)
+        XCTAssertEqual(page.eventWindows?.first?.scene, "office")
+        XCTAssertEqual(page.eventWindows?.first?.chapters?.first?.title, "需求背景")
+
+        // 2. Legacy Mac payload omitting all new fields still decodes cleanly.
+        let legacyPageJSON = Data("""
+        {
+          "source_revision": "1:2:def:0",
+          "text": "legacy",
+          "offset": 0,
+          "end": 6,
+          "total_characters": 6,
+          "spans": []
+        }
+        """.utf8)
+        let legacyPage = try decoder.decode(SourceTextPage.self, from: legacyPageJSON)
+        XCTAssertNil(legacyPage.eventWindows)
+        XCTAssertNil(legacyPage.eventsHash)
+        XCTAssertNil(legacyPage.earlyHour)
+    }
+
+    func testDaySunSummaryOccurredEventsAndMetadata() {
+        let sunrise = Date(timeIntervalSince1970: 1_797_893_280) // 06:48
+        let sunset = Date(timeIntervalSince1970: 1_797_929_760)  // 16:56
+        let fullSun = DaySunSummary(
+            sunrise: sunrise,
+            sunset: sunset,
+            timezoneOffsetSeconds: 28_800,
+            source: "weatherkit"
+        )
+
+        XCTAssertEqual(DaySunSummary.EventKind.sunrise.symbolName, "sunrise.fill")
+        XCTAssertEqual(DaySunSummary.EventKind.sunset.symbolName, "sunset.fill")
+        XCTAssertEqual(DaySunSummary.EventKind.sunrise.accessibilityID, "timeline.ambient.sunrise")
+        XCTAssertEqual(DaySunSummary.EventKind.sunset.accessibilityID, "timeline.ambient.sunset")
+        XCTAssertFalse(DaySunSummary.EventKind.sunrise.displayTitle.isEmpty)
+        XCTAssertFalse(DaySunSummary.EventKind.sunset.displayTitle.isEmpty)
+        XCTAssertNotEqual(DaySunSummary.EventKind.sunrise.displayTitle, DaySunSummary.EventKind.sunset.displayTitle)
+        XCTAssertEqual(fullSun.orderedTimestamps, [sunrise, sunset])
+
+        // Before sunrise: nothing occurred yet.
+        let beforeSunrise = sunrise.addingTimeInterval(-60)
+        XCTAssertTrue(fullSun.occurredEvents(by: beforeSunrise).isEmpty)
+
+        // At exact sunrise and midday: only sunrise occurred.
+        XCTAssertEqual(fullSun.occurredEvents(by: sunrise).map(\.kind), [.sunrise])
+        let midday = sunrise.addingTimeInterval(4 * 3600)
+        XCTAssertEqual(fullSun.occurredEvents(by: midday).map(\.kind), [.sunrise])
+
+        // At and after sunset: both sunrise and sunset in chronological order.
+        XCTAssertEqual(fullSun.occurredEvents(by: sunset).map(\.kind), [.sunrise, .sunset])
+        XCTAssertEqual(fullSun.occurredEvents(by: sunset.addingTimeInterval(3600)).map(\.timestamp), [sunrise, sunset])
+
+        // Partial (sunrise-only, sunset-only), high-latitude inverted (sunset < sunrise), identical timestamp tie-breaker, and polar nil/nil.
+        let sunriseOnly = DaySunSummary(sunrise: sunrise, sunset: nil, timezoneOffsetSeconds: 28_800, source: "local_noaa")
+        XCTAssertEqual(sunriseOnly.occurredEvents(by: sunset).map(\.kind), [.sunrise])
+        XCTAssertEqual(sunriseOnly.orderedTimestamps, [sunrise])
+
+        let sunsetOnly = DaySunSummary(sunrise: nil, sunset: sunset, timezoneOffsetSeconds: 28_800, source: "weatherkit")
+        XCTAssertEqual(sunsetOnly.occurredEvents(by: sunset).map(\.kind), [.sunset])
+        XCTAssertEqual(sunsetOnly.orderedTimestamps, [sunset])
+
+        let earlyMidnightSunset = sunrise.addingTimeInterval(-3 * 3600)
+        let invertedSun = DaySunSummary(sunrise: sunrise, sunset: earlyMidnightSunset, timezoneOffsetSeconds: 0, source: "weatherkit")
+        XCTAssertEqual(invertedSun.occurredEvents(by: sunset).map(\.kind), [.sunset, .sunrise])
+        XCTAssertEqual(invertedSun.orderedTimestamps, [earlyMidnightSunset, sunrise])
+
+        let sameMoment = DaySunSummary(sunrise: sunrise, sunset: sunrise, timezoneOffsetSeconds: 0, source: "local_noaa")
+        XCTAssertEqual(sameMoment.occurredEvents(by: sunrise).map(\.kind), [.sunrise, .sunset])
+
+        let polarSun = DaySunSummary(sunrise: nil, sunset: nil, timezoneOffsetSeconds: 0, source: "local_noaa")
+        XCTAssertTrue(polarSun.occurredEvents(by: sunset).isEmpty)
+        XCTAssertTrue(polarSun.orderedTimestamps.isEmpty)
     }
 
     private func minutesSinceMidnight(_ date: Date, in calendar: Calendar) -> Int {

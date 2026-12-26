@@ -292,6 +292,31 @@ class IllustrationTests(unittest.TestCase):
             self.assertEqual(1, len(self.generator.generated))
         finally: other.close()
 
+    def test_life_illustrations_matches_recording_summary_after_speaker_relabel(self):
+        import recording_summary
+        relabeled = copy.deepcopy(self.payload)
+        relabeled['version'] = 2
+        relabeled['spans'][0]['text'] = '[我] ' + TEXT
+        relabeled['spans'][0]['speaker'] = '我'
+        relabeled['spans'][0]['is_owner'] = True
+        relabeled['text_sha256'] = digest(relabeled['spans'][0]['text'])
+        self.context.sync_source(relabeled)
+
+        job = recording_summary.enqueue(
+            self.context,
+            dict(
+                library_id=self.payload['library_id'],
+                window_id=f'{int(self.start)}-0',
+                revision=recording_summary.content_fingerprint('[说话人 1] ' + TEXT),
+                text='[说话人 1] ' + TEXT,
+            ),
+            auto_background=True,
+        )
+        with self.context.write():
+            self.context.db.execute("UPDATE recording_summaries SET state='done',result='改名后仍可命中的总结' WHERE id=?", (job['id'],))
+        ev, _, _, _ = evidence_for(self.context, self.start, self.start + 600)
+        self.assertEqual('改名后仍可命中的总结', ev['passages'][0]['summary'])
+
     def test_pending_and_running_recording_summaries_do_not_block_illustrations(self):
         import recording_summary
         job = recording_summary.enqueue(

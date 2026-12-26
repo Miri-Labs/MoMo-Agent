@@ -655,9 +655,9 @@ extension ArchiveStore {
             let meta = try storeDocument(
                 updated,
                 invalidatesExistingSources: (regrouped || restoredAnchors) && !previousSpansUnchanged,
-                appendingSpans: effectiveAppendingSpans,
                 knownPrevious: .some(previous),
-                trustedPreviousBlockPrefix: trustedPrefix
+                trustedPreviousBlockPrefix: trustedPrefix,
+                searchDelta: effectiveAppendingSpans.map { (upserted: $0, deletedIDs: []) }
             )
             for (idx, item) in commits.enumerated() {
                 let ticket = item.ticket

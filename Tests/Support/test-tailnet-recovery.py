@@ -1377,7 +1377,26 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.configureState("Running", peers: [], health: [])
         await directNet.refreshStatus()
 
-        print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, and NoState stall self-healing verified")
+        // 5. Background wake DERP break guard: already-awake nodes and short back-to-back suspensions (<60s)
+        //    keep warm DERP instead of tearing down the socket every 25s, while genuine long suspensions (>=60s) break DERP.
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(),
+                     "Already-awake node (isSuspended == false) must NOT breakDERP")
+        directNet.suspendSessions()
+        let suspendedAt = ContinuousClock.now
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(1))),
+                     "1s after suspendSessions must NOT breakDERP on consecutive background wakes")
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(30))),
+                     "30s after suspendSessions must NOT breakDERP")
+        precondition(directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(61))),
+                     "61s after suspendSessions MUST breakDERP to replace half-open DERP sockets")
+        await directNet.ensureForegroundReady(peer: nil, breakDERP: false)
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(minimumSuspension: .seconds(60), now: suspendedAt.advanced(by: .seconds(120))),
+                     "Woken node (isSuspended == false) must NOT breakDERP again on follow-up loop iterations")
+        await directNet.close()
+        precondition(!directNet.shouldBreakDERPForBackgroundWake(),
+                     "Closed node (node == nil) must return false since start() creates a fresh node")
+
+        print("PASS: Mac Home DERP silent brownout, VPN/TUN path-change detection, NoState stall self-healing, and background DERP wake guard verified")
     }
 
     @MainActor private static func verifyLargeChatAttachmentLaneIsolation() {
@@ -1577,6 +1596,33 @@ final class PolicyFailureProtocol: URLProtocol, @unchecked Sendable {
         Probe.setWakeDelay(nil)
         await fgNet.close()
         print("PASS: Long-foreground breakDERP coalescing (immediate + in-flight before .attachments upload) verified")
+
+        // 19. Large (>32 KiB) idempotent upload must NOT be silently retried locally on `.cannotConnectToHost`
+        //     (which Go's h2c layer previously emitted for "http2: client connection lost" mid-body).
+        let largeDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: largeDir) }
+        try FileManager.default.createDirectory(at: largeDir, withIntermediateDirectories: true)
+        Probe.configureState("Running", peers: ["100.118.16.18"])
+        Probe.resetDirectStats(failNext: 5, error: URLError(.cannotConnectToHost))
+        let largeUploadNet = EmbeddedTailnet(directory: largeDir, device: "phone")
+        let largeUploadTransport = EmbeddedTailnetTransport(
+            network: largeUploadNet,
+            endpoint: URL(string: "http://100.118.16.18:8767")!
+        )
+        var largePost = URLRequest(url: URL(string: "http://100.118.16.18:8767/context/v1/audio/chunks/batch")!)
+        largePost.httpMethod = "POST"
+        largePost.httpBody = Data(repeating: 0xAB, count: 64 * 1024)
+        largePost.setValue("batch-no-blind-retry", forHTTPHeaderField: "Idempotency-Key")
+        do {
+            _ = try await largeUploadTransport.open(largePost)
+            preconditionFailure("Expected .cannotConnectToHost failure")
+        } catch let error as URLError where error.code == .cannotConnectToHost {}
+        precondition(
+            Probe.directOpens.count == 1,
+            "Large (>32 KiB) POST failing with .cannotConnectToHost must NOT silently retry in transport; opens=\(Probe.directOpens.count)"
+        )
+        await largeUploadNet.close()
+        print("PASS: Large (>32 KiB) idempotent POST does not blindly retry on .cannotConnectToHost")
     }
 }
 

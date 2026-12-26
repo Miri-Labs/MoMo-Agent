@@ -2306,10 +2306,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 plan = gateway.bridge.db.execute("EXPLAIN QUERY PLAN SELECT * FROM chat_runs WHERE status IN ('queued','started','waiting_for_input') ORDER BY seq DESC")
                 self.assertIn('USING INDEX chat_runs_active_seq', ' '.join(row[3] for row in plan))
 
-            archive = base64.b64encode(b'x' * (3 * 1024**2)).decode()
+            archive_bytes = b'x' * (3 * 1024**2)
+            archive = base64.b64encode(archive_bytes).decode()
             attachment = {'kind': 'file', 'id': 'archive', 'name': 'report.zip', 'data': archive}
             image = {'kind': 'image', 'id': 'image', 'name': 'chart.png', 'data': base64.b64encode(b'x' * 1024**2).decode()}
-            ids = [gateway.store.append_assistant(str(n), 'delivery', n, attachments=attachments)
+            large_body = 'd' * (4 * 1024**2)
+            ids = [gateway.store.append_assistant(str(n), large_body, n, attachments=attachments)
                    for n, attachments in enumerate(([attachment], [attachment, image]))]
             path = '/momo/v1/conversation'
             auth = {'Authorization': f'Bearer {gateway.api_key}'}
@@ -2325,14 +2327,23 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 initial = await get('/snapshot')
                 self.assertEqual(initial['cursor'], anchor)
                 self.assertEqual(gateway.store.events.cursor, anchor, 'Reading a snapshot must not publish historic runs')
-                self.assertEqual(initial['runs'][0]['run_id'], 'run-0', 'Legacy cold clients still see older active work')
-                self.assertEqual(initial['runs'][-1]['run_id'], 'run-6999')
+                self.assertNotIn('runs_before', initial, 'Initial snapshot must bound historic runs instead of paging all 7000')
+                initial_ids = {r['run_id'] for r in initial['runs']}
+                self.assertIn('run-0', initial_ids, 'Legacy cold clients still see older active work')
+                self.assertIn('run-6999', initial_ids)
+                self.assertLessEqual(len(initial['runs']), 40)
                 message_page = initial['messages']
                 self.assertTrue(message_page['has_more'])
                 self.assertEqual([r['id'] for r in message_page['data']], ids[-1:])
-                self.assertEqual(message_page['data'][0]['attachments'][0]['data'], archive)
-                continuation = initial['runs_before']
-                recovered = {r['run_id'] for r in initial['runs']}
+                self.assertEqual(message_page['data'][0]['content'], large_body)
+                self.assertNotIn('data', message_page['data'][0]['attachments'][0])
+                self.assertEqual(
+                    message_page['data'][0]['attachments'][0]['asset_sha256'],
+                    hashlib.sha256(archive_bytes).hexdigest(),
+                )
+                # Explicit ?runs_before= continuation still pages older history without advancing the anchor.
+                continuation = 7001
+                recovered = set(initial_ids)
                 # Mutations in between independent HTTP pages must replay after the first response's anchor.
                 appended = gateway.store.append_assistant('raced', 'written during pagination', 3)
                 states = dict(initial['message_states'])
@@ -2354,9 +2365,17 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 older = await get(f"/messages?before={message_page['next_cursor']}")
                 self.assertEqual([r['id'] for r in older['data']], ['user-' + old_operation, ids[0]])
                 self.assertEqual(older['data'][0]['delivery_state'], 'not_applied')
-                self.assertEqual(older['data'][1]['attachments'][0]['data'], archive)
+                self.assertEqual(older['data'][1]['content'], large_body)
+                self.assertNotIn('data', older['data'][1]['attachments'][0])
+                self.assertEqual(
+                    older['data'][1]['attachments'][0]['asset_sha256'],
+                    hashlib.sha256(archive_bytes).hexdigest(),
+                )
                 self.assertFalse(older['has_more'])
                 self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&runs_before=2'))
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?runs_before=1&after_seq=1'))
+                self.assertIsNone(permitted_route('GET', path + '/snapshot?after_seq=1&after_seq=2'))
+                self.assertIsNotNone(permitted_route('GET', path + '/snapshot?after_seq=0'))
                 # A legacy single message past the soft page limit is still readable
                 # losslessly when its actual UTF-8 representation fits the transport.
                 text = '归' * (2200 * 1024)
@@ -2366,6 +2385,67 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(message['content']), len(text))
                 self.assertEqual(message['content'], text)
                 self.assertTrue(legacy['messages']['has_more'])
+
+    async def test_snapshot_after_seq_returns_incremental_delta_and_falls_back_on_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            conn = momo_agent.initialize(data, 19830)
+            gateway = SuperAgentGateway(data, conn, python_executable=Path(sys.executable),
+                                        base_env=momo_agent.child_environment(data), manage_dsh=False)
+            session = gateway.store.identity['root']
+            with gateway.bridge.db:
+                gateway.bridge.db.executemany(
+                    '''INSERT INTO chat_runs(run_id,session_id,work_id,title,status,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?)''',
+                    [(f'run-{n}', session, f'work-{n}', f'Task {n}', 'started' if n == 0 else 'completed', n, n)
+                     for n in range(120)],
+                )
+            for i in range(60):
+                gateway.store.append_assistant(f'msg-{i}', f'body {i}', i + 1, run_id=f'run-{i}')
+            path = '/momo/v1/conversation'
+            auth = {'Authorization': f'Bearer {gateway.api_key}'}
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                conv = await (await client.get(path, headers=auth)).json()
+                self.assertTrue(conv['capabilities']['snapshot_delta'])
+
+                # 1. Already caught up (after_seq == 60): 0 messages, active + recent runs only.
+                resp = await client.get(path + '/snapshot?after_seq=60', headers=auth)
+                self.assertEqual(resp.status, 200)
+                up_to_date = await resp.json()
+                self.assertEqual(up_to_date['messages']['data'], [])
+                self.assertFalse(up_to_date['messages']['has_more'])
+                self.assertEqual(up_to_date['messages_after_seq'], 60)
+                self.assertNotIn('runs_before', up_to_date)
+                up_run_ids = {r['run_id'] for r in up_to_date['runs']}
+                self.assertIn('run-0', up_run_ids)
+                self.assertIn('run-119', up_run_ids)
+                self.assertLessEqual(len(up_to_date['runs']), 35)
+
+                # 2. Small delta (after_seq == 58): only seq 59 and 60 plus their referenced runs.
+                delta = await (await client.get(path + '/snapshot?after_seq=58', headers=auth)).json()
+                self.assertEqual([m['seq'] for m in delta['messages']['data']], [59, 60])
+                self.assertFalse(delta['messages']['has_more'])
+                self.assertEqual(delta['messages_after_seq'], 58)
+                delta_run_ids = {r['run_id'] for r in delta['runs']}
+                self.assertTrue({'run-0', 'run-58', 'run-59', 'run-119'} <= delta_run_ids)
+
+                # 3. Gap > 50 messages (after_seq == 5): falls back to 50-message tail without messages_after_seq.
+                gap = await (await client.get(path + '/snapshot?after_seq=5', headers=auth)).json()
+                self.assertEqual(len(gap['messages']['data']), 50)
+                self.assertEqual(gap['messages']['data'][0]['seq'], 11)
+                self.assertTrue(gap['messages']['has_more'])
+                self.assertNotIn('messages_after_seq', gap)
+
+                # 4. Cursor ahead of server (e.g. DB reset): falls back cleanly to tail.
+                ahead = await (await client.get(path + '/snapshot?after_seq=9999', headers=auth)).json()
+                self.assertEqual(len(ahead['messages']['data']), 50)
+                self.assertNotIn('messages_after_seq', ahead)
+
+                # 5. Invalid combinations rejected.
+                bad = await client.get(path + '/snapshot?runs_before=10&after_seq=5', headers=auth)
+                self.assertEqual(bad.status, 400)
+                bad_neg = await client.get(path + '/snapshot?after_seq=-1', headers=auth)
+                self.assertEqual(bad_neg.status, 400)
 
     async def test_long_recording_reference_preserves_exact_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3985,8 +4065,14 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                     ["startup-roadmap.html", "market-research.md"],
                 )
                 self.assertEqual(latest_assistant["attachments"][0]["media_type"], "text/html")
-                self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", latest_assistant["attachments"][0]["text"])
+                self.assertNotIn("text", latest_assistant["attachments"][0])
+                html_sha = latest_assistant["attachments"][0]["asset_sha256"]
+                async with client.get(f"/momo/v1/conversation/attachments/{html_sha}", headers=auth) as html_resp:
+                    self.assertEqual(html_resp.status, 200)
+                    self.assertIn("<h1>合同审阅 Agent 方案对比</h1>", (await html_resp.read()).decode("utf-8"))
                 self.assertEqual(latest_assistant["attachments"][1]["media_type"], "text/markdown")
+                self.assertNotIn("text", latest_assistant["attachments"][1])
+                self.assertTrue(latest_assistant["attachments"][1].get("asset_sha256"))
 
                 dream_png = b"\x89PNG\r\n\x1a\n" + (b"d" * (1_800_000 - 8))
                 poster_png = b"\x89PNG\r\n\x1a\n" + (b"p" * (5 * 1024 * 1024 - 8))
@@ -4012,7 +4098,12 @@ class SuperAgentGatewayBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('clip.mp4', delivery['content'])
                 self.assertNotIn('附件：[下载]', delivery['content'])
                 self.assertEqual([item['name'] for item in delivery['attachments']], ['notes.pdf', 'dream.png', 'poster.png'])
-                self.assertIn('data', delivery['attachments'][1])
+                dream_att = delivery['attachments'][1]
+                self.assertNotIn('data', dream_att)
+                dream_sha = dream_att['asset_sha256']
+                async with client.get(f"/momo/v1/conversation/attachments/{dream_sha}", headers=auth) as dream_resp:
+                    self.assertEqual(dream_resp.status, 200)
+                    self.assertEqual(await dream_resp.read(), dream_png)
                 poster_att = delivery['attachments'][2]
                 self.assertNotIn('data', poster_att)
                 poster_sha = poster_att['asset_sha256']
@@ -6013,6 +6104,408 @@ class CodexAuthAutoRefreshTests(unittest.IsolatedAsyncioTestCase):
             invalidate_quota.assert_called_once()
             self.assertIsNone(pn.read_provider_notice(data))
             self.assertIsNone(pn.background_provider_hold(data, "openai-codex"))
+
+
+class ResumableAttachmentUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resumable_chunked_upload_survives_interrupts_and_dedups(self) -> None:
+        import hashlib
+        import os
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import superagent_gateway as sg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "agent"
+            connection = runtime.initialize(data, 8794)
+            gateway = sg.SuperAgentGateway(
+                data,
+                connection,
+                python_executable=Path(sys.executable),
+                base_env=dict(os.environ),
+                manage_dsh=False,
+            )
+            self.addCleanup(gateway.store.db.close)
+            self.addCleanup(gateway.bridge.close)
+
+            auth = {"Authorization": f"Bearer {gateway.api_key}"}
+            async with TestClient(TestServer(gateway.create_app())) as client:
+                conv_meta = await (await client.get("/momo/v1/conversation", headers=auth)).json()
+                self.assertTrue(conv_meta["capabilities"].get("resumable_attachment_upload"))
+
+                payload = b"\x89PNG\r\n\x1a\n" + bytes(i % 251 for i in range(600 * 1024 - 8))
+                expected_sha = hashlib.sha256(payload).hexdigest()
+                total = len(payload)
+                chunk_size = 200 * 1024
+
+                base_headers = {
+                    **auth,
+                    "Content-Type": "image/png",
+                    "X-MoMo-Filename": "retina.png",
+                    "X-MoMo-Upload-SHA256": expected_sha,
+                    "X-MoMo-Upload-Total": str(total),
+                }
+
+                # 1. Chunk 0 -> 202 Accepted with received_bytes == 200 KiB.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=payload[:chunk_size],
+                ) as r0:
+                    self.assertEqual(r0.status, 202)
+                    b0 = await r0.json()
+                    self.assertEqual(b0["received_bytes"], chunk_size)
+                    self.assertEqual(b0["total_bytes"], total)
+                    self.assertFalse(b0["complete"])
+
+                # 2. Duplicate retry of chunk 0 -> 409 Conflict returning authoritative received_bytes.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=payload[:chunk_size],
+                ) as r_dup:
+                    self.assertEqual(r_dup.status, 409)
+                    b_dup = await r_dup.json()
+                    self.assertEqual(b_dup["received_bytes"], chunk_size)
+
+                # 3. Chunk 1 -> 202 Accepted with received_bytes == 400 KiB.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": str(chunk_size)},
+                    data=payload[chunk_size : 2 * chunk_size],
+                ) as r1:
+                    self.assertEqual(r1.status, 202)
+                    b1 = await r1.json()
+                    self.assertEqual(b1["received_bytes"], 2 * chunk_size)
+
+                # 4. 0-byte cold-restart probe -> 202 Accepted reporting exact server offset.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=b"",
+                ) as r_probe:
+                    self.assertEqual(r_probe.status, 202)
+                    b_probe = await r_probe.json()
+                    self.assertEqual(b_probe["received_bytes"], 2 * chunk_size)
+
+                # 5. Final chunk -> 200 OK, final asset matches bytes, partial file cleaned up.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": str(2 * chunk_size)},
+                    data=payload[2 * chunk_size :],
+                ) as r2:
+                    self.assertEqual(r2.status, 200)
+                    b2 = await r2.json()
+                    self.assertEqual(b2["asset_sha256"], expected_sha)
+                    self.assertEqual(b2["byte_count"], total)
+                    self.assertEqual(b2["media_type"], "image/png")
+
+                self.assertEqual((gateway.attachment_assets / expected_sha).read_bytes(), payload)
+                self.assertFalse((gateway.attachment_assets / ".partial" / f"{expected_sha}.part").exists())
+
+                # 6. Instant deduplication on 0-byte probe or chunk re-upload once finalized.
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                    data=b"",
+                ) as r_dedup:
+                    self.assertEqual(r_dedup.status, 200)
+                    b_dedup = await r_dedup.json()
+                    self.assertEqual(b_dedup["asset_sha256"], expected_sha)
+                    self.assertEqual(b_dedup["byte_count"], total)
+
+                # 7. Digest mismatch on final chunk -> 400 and .part deleted so retry starts clean.
+                bad_sha = "a" * 64
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={
+                        **auth,
+                        "Content-Type": "image/png",
+                        "X-MoMo-Upload-SHA256": bad_sha,
+                        "X-MoMo-Upload-Offset": "0",
+                        "X-MoMo-Upload-Total": "16",
+                    },
+                    data=b"0123456789abcdef",
+                ) as r_bad:
+                    self.assertEqual(r_bad.status, 400)
+                self.assertFalse((gateway.attachment_assets / ".partial" / f"{bad_sha}.part").exists())
+
+    async def test_access_server_proxies_resumable_upload_headers_and_mid_chunk_disconnect(self) -> None:
+        import asyncio
+        import hashlib
+        import os
+        from aiohttp import ClientSession, web
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import superagent_gateway as sg
+        sys.path.insert(0, str(REPOSITORY / "Apps/MacApp/Access"))
+        from access_server import AccessService, public_application
+
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        data = Path(tmp_dir.name) / "agent"
+        connection = runtime.initialize(data, 8795)
+        gateway = sg.SuperAgentGateway(
+            data,
+            connection,
+            python_executable=Path(sys.executable),
+            base_env=dict(os.environ),
+            manage_dsh=False,
+        )
+        self.addCleanup(gateway.store.db.close)
+        self.addCleanup(gateway.bridge.close)
+
+        gw_server = TestServer(gateway.create_app())
+        await gw_server.start_server()
+        self.addAsyncCleanup(gw_server.close)
+
+        connection["port"] = gw_server.port
+        connection["base_url"] = f"http://127.0.0.1:{gw_server.port}"
+        (data / "connection.json").write_text(json.dumps(connection), encoding="utf-8")
+
+        svc = AccessService(data)
+        svc.tunnel.enabled = True
+        svc.session = ClientSession()
+        self.addAsyncCleanup(svc.session.close)
+        self.addCleanup(svc.store.db.close)
+        self.addAsyncCleanup(svc.tunnel.stop)
+        token = "b" * 64
+        invite = svc.store.invite("https://example.test")
+        req = svc.store.request(invite["id"], "iPhone Test", token)
+        svc.store.decide(req["id"], True)
+        auth = {"Authorization": f"Bearer {token}"}
+
+        payload = b"\x89PNG\r\n\x1a\n" + bytes((i * 13) % 251 for i in range(420 * 1024 - 8))
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        total = len(payload)
+        base_headers = {
+            **auth,
+            "Content-Type": "image/png",
+            "X-MoMo-Filename": "screen.png",
+            "X-MoMo-Upload-SHA256": expected_sha,
+            "X-MoMo-Upload-Total": str(total),
+        }
+
+        async with TestClient(TestServer(public_application(svc))) as client:
+            # 1. Chunk 0 through AccessService streaming proxy (Transfer-Encoding: chunked to gateway).
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                data=payload[: 192 * 1024],
+            ) as r0:
+                self.assertEqual(r0.status, 202)
+                b0 = await r0.json()
+                self.assertEqual(b0["received_bytes"], 192 * 1024)
+
+            # 2. Simulated mid-chunk disconnect: write 64 KiB of chunk 1 directly into gateway stream,
+            #    wait until the gateway has deterministically flushed those 64 KiB into `.part`,
+            #    then abort — the exact 256 KiB prefix must be preserved!
+            part_file = gateway.attachment_assets / ".partial" / f"{expected_sha}.part"
+
+            async def _aborted_stream():
+                yield payload[192 * 1024 : 256 * 1024]
+                for _ in range(100):
+                    if part_file.is_file() and part_file.stat().st_size >= 256 * 1024:
+                        break
+                    await asyncio.sleep(0.02)
+                raise RuntimeError("simulated iOS 25s background expire")
+
+            with self.assertRaises(Exception):
+                async with client.post(
+                    "/momo/v1/conversation/attachments",
+                    headers={**base_headers, "X-MoMo-Upload-Offset": str(192 * 1024)},
+                    data=_aborted_stream(),
+                ) as _:
+                    pass
+
+            # 3. 0-byte probe through AccessService streaming proxy reports exact persisted offset (256 KiB).
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**base_headers, "X-MoMo-Upload-Offset": "0"},
+                data=b"",
+            ) as r_probe:
+                self.assertEqual(r_probe.status, 202)
+                probe_body = await r_probe.json()
+                resume_offset = probe_body["received_bytes"]
+                self.assertEqual(resume_offset, 256 * 1024)
+
+            # 4. Upload remaining tail from probed offset -> 200 OK with exact lossless bytes on Mac!
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**base_headers, "X-MoMo-Upload-Offset": str(resume_offset)},
+                data=payload[resume_offset:],
+            ) as r_final:
+                self.assertEqual(r_final.status, 200)
+                final_body = await r_final.json()
+                self.assertEqual(final_body["asset_sha256"], expected_sha)
+                self.assertEqual(final_body["byte_count"], total)
+            self.assertEqual((gateway.attachment_assets / expected_sha).read_bytes(), payload)
+
+    async def test_resumable_upload_edge_cases_locks_cleanup_and_limits(self) -> None:
+        import asyncio
+        import hashlib
+        import os
+        from aiohttp.test_utils import TestClient, TestServer
+        import momo_agent as runtime
+        import superagent_gateway as sg
+
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        data = Path(tmp_dir.name) / "agent"
+        connection = runtime.initialize(data, 8796)
+        gateway = sg.SuperAgentGateway(
+            data,
+            connection,
+            python_executable=Path(sys.executable),
+            base_env=dict(os.environ),
+            manage_dsh=False,
+        )
+        gateway.ATTACHMENT_CHUNK_READ_IDLE_TIMEOUT_SECONDS = 0.08
+        self.addCleanup(gateway.store.db.close)
+        self.addCleanup(gateway.bridge.close)
+        auth = {"Authorization": f"Bearer {gateway.api_key}"}
+
+        async with TestClient(TestServer(gateway.create_app())) as client:
+            # 1. Malformed SHA / path traversal rejected with 400.
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={
+                    **auth,
+                    "Content-Type": "image/png",
+                    "X-MoMo-Upload-SHA256": "../etc/passwd",
+                    "X-MoMo-Upload-Offset": "0",
+                    "X-MoMo-Upload-Total": "16",
+                },
+                data=b"0" * 16,
+            ) as r_bad_sha:
+                self.assertEqual(r_bad_sha.status, 400)
+
+            # 2. Declared total > 50 MiB rejected with 413.
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={
+                    **auth,
+                    "Content-Type": "image/png",
+                    "X-MoMo-Upload-SHA256": "a" * 64,
+                    "X-MoMo-Upload-Offset": "0",
+                    "X-MoMo-Upload-Total": str(sg.MAX_ATTACHMENT_ASSET_BYTES + 1),
+                },
+                data=b"0" * 16,
+            ) as r_too_big:
+                self.assertEqual(r_too_big.status, 413)
+
+            # 3. Active lock protects an in-flight `.part` from TTL cleanup (P0-3).
+            partial_dir = gateway.attachment_assets / ".partial"
+            partial_dir.mkdir(parents=True, exist_ok=True)
+            locked_sha = "c" * 64
+            stale_sha = "d" * 64
+            locked_part = partial_dir / f"{locked_sha}.part"
+            stale_part = partial_dir / f"{stale_sha}.part"
+            locked_part.write_bytes(b"active")
+            stale_part.write_bytes(b"stale")
+            old_ts = 1000.0
+            os.utime(locked_part, (old_ts, old_ts))
+            os.utime(stale_part, (old_ts, old_ts))
+            gateway._attachment_upload_locks[locked_sha] = [asyncio.Lock(), 1]
+            gateway._last_partial_cleanup_at = 0.0
+            gateway._cleanup_partial_attachments(partial_dir, keep_name=None)
+            gateway._attachment_upload_locks.pop(locked_sha, None)
+            self.assertTrue(locked_part.exists(), "Active locked .part must never be unlinked by cleanup")
+            self.assertFalse(stale_part.exists(), "Unlocked expired .part must be evicted by cleanup")
+
+            # 4. Already-complete `.part` (e.g., lost 200 receipt) promotes atomically on 0-byte probe.
+            full_bytes = b"complete-part-payload-" + (b"x" * 1024)
+            full_sha = hashlib.sha256(full_bytes).hexdigest()
+            (partial_dir / f"{full_sha}.part").write_bytes(full_bytes)
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={
+                    **auth,
+                    "Content-Type": "application/octet-stream",
+                    "X-MoMo-Upload-SHA256": full_sha,
+                    "X-MoMo-Upload-Offset": "0",
+                    "X-MoMo-Upload-Total": str(len(full_bytes)),
+                },
+                data=b"",
+            ) as r_promote:
+                self.assertEqual(r_promote.status, 200)
+                body = await r_promote.json()
+                self.assertEqual(body["asset_sha256"], full_sha)
+            self.assertEqual((gateway.attachment_assets / full_sha).read_bytes(), full_bytes)
+            self.assertFalse((partial_dir / f"{full_sha}.part").exists())
+
+            # 5. Chunk overflow rolls back `.part` to existing_size (without leaving oversized garbage).
+            ov_bytes = b"0123456789abcdef" * 4
+            ov_sha = hashlib.sha256(ov_bytes).hexdigest()
+            ov_headers = {
+                **auth,
+                "Content-Type": "application/octet-stream",
+                "X-MoMo-Upload-SHA256": ov_sha,
+                "X-MoMo-Upload-Total": str(len(ov_bytes)),
+            }
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**ov_headers, "X-MoMo-Upload-Offset": "0"},
+                data=ov_bytes[:32],
+            ) as r_ok:
+                self.assertEqual(r_ok.status, 202)
+            async def _overflow_stream():
+                yield ov_bytes[32:48]
+                yield b"OVERFLOW" * 8
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**ov_headers, "X-MoMo-Upload-Offset": "32"},
+                data=_overflow_stream(),
+            ) as r_ov:
+                self.assertEqual(r_ov.status, 400)
+            self.assertEqual((partial_dir / f"{ov_sha}.part").stat().st_size, 32)
+
+            # 6. Idle stalled stream times out promptly (408), preserves prefix, and releases per-SHA lock (P1-1).
+            stall_bytes = b"S" * 4096
+            stall_sha = hashlib.sha256(stall_bytes).hexdigest()
+            stall_headers = {
+                **auth,
+                "Content-Type": "application/octet-stream",
+                "X-MoMo-Upload-SHA256": stall_sha,
+                "X-MoMo-Upload-Total": str(len(stall_bytes)),
+            }
+            async def _stalled_stream():
+                yield stall_bytes[:1024]
+                await asyncio.sleep(0.5)
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**stall_headers, "X-MoMo-Upload-Offset": "0"},
+                data=_stalled_stream(),
+            ) as r_stall:
+                self.assertEqual(r_stall.status, 408)
+                stall_body = await r_stall.json()
+                self.assertEqual(stall_body["received_bytes"], 1024)
+            # Lock must be released and 0-byte probe succeeds immediately with 1024 bytes.
+            async with client.post(
+                "/momo/v1/conversation/attachments",
+                headers={**stall_headers, "X-MoMo-Upload-Offset": "0"},
+                data=b"",
+            ) as r_after_stall:
+                self.assertEqual(r_after_stall.status, 202)
+                self.assertEqual((await r_after_stall.json())["received_bytes"], 1024)
+
+            # 7. Concurrent uploads of the same SHA serialize cleanly without corruption.
+            conc_bytes = b"CONCURRENT" * 500
+            conc_sha = hashlib.sha256(conc_bytes).hexdigest()
+            conc_headers = {
+                **auth,
+                "Content-Type": "application/octet-stream",
+                "X-MoMo-Upload-SHA256": conc_sha,
+                "X-MoMo-Upload-Offset": "0",
+                "X-MoMo-Upload-Total": str(len(conc_bytes)),
+            }
+            async def _send_full():
+                async with client.post("/momo/v1/conversation/attachments", headers=conc_headers, data=conc_bytes) as resp:
+                    return resp.status, await resp.json()
+            (s1, b1), (s2, b2) = await asyncio.gather(_send_full(), _send_full())
+            self.assertEqual((s1, s2), (200, 200))
+            self.assertEqual(b1["asset_sha256"], conc_sha)
+            self.assertEqual(b2["asset_sha256"], conc_sha)
+            self.assertEqual((gateway.attachment_assets / conc_sha).read_bytes(), conc_bytes)
 
 
 if __name__ == "__main__":
