@@ -3,42 +3,27 @@ package main
 
 /*
 #include <errno.h>
-#include <stdlib.h>
 */
 import "C"
 import (
 	"context"
-	crand "crypto/rand"
-	"crypto/subtle"
 	"crypto/tls"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/netip"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"golang.org/x/net/http2"
-	"tailscale.com/tailcfg"
 )
 
 const (
-	momoLocalProxyAuthHeader = "X-MoMo-Local-Proxy-Auth"
-	momoTailnetPeerHeader    = "X-MoMo-Tailnet-Peer"
-	momoLaneHeader           = "X-MoMo-Lane"
-	momoResetLaneHeader      = "X-MoMo-Reset-Lane"
-	momoProbeLane            = "probe"
-	momoTailnetPort          = 8767
-	momoDefaultDialTimeout   = 10 * time.Second
-	momoProbeDialTimeout     = 5 * time.Second
+	momoTailnetPort        = 8767
+	momoDefaultDialTimeout = 10 * time.Second
 )
 
 var (
@@ -76,7 +61,7 @@ type momoLaneState struct {
 	conns  map[*momoTrackedUpstreamConn]struct{}
 }
 
-func newMoMoLaneState(baseDial momoDialFunc, dialTimeout time.Duration, ephemeral bool) *momoLaneState {
+func newMoMoLaneState(baseDial momoDialFunc, dialTimeout time.Duration) *momoLaneState {
 	st := &momoLaneState{
 		conns: make(map[*momoTrackedUpstreamConn]struct{}),
 	}
@@ -109,7 +94,7 @@ func newMoMoLaneState(baseDial momoDialFunc, dialTimeout time.Duration, ephemera
 		DialTLSContext: func(ctx context.Context, _ string, addr string, _ *tls.Config) (net.Conn, error) {
 			return trackedDial(ctx, "tcp", addr)
 		},
-		ReadIdleTimeout:            30 * time.Second,
+		ReadIdleTimeout:            25 * time.Second,
 		PingTimeout:                15 * time.Second,
 		MaxReadFrameSize:           16 << 10, // Keep 16 KiB frames so large responses never block PING/interactive streams over slow DERP
 		DisableCompression:         true,
@@ -121,7 +106,6 @@ func newMoMoLaneState(baseDial momoDialFunc, dialTimeout time.Duration, ephemera
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     120 * time.Second,
-		DisableKeepAlives:   ephemeral,
 		DisableCompression:  true,
 		ForceAttemptHTTP2:   false,
 	}
@@ -149,26 +133,23 @@ func (s *momoLaneState) closeAll() {
 	s.h1.CloseIdleConnections()
 }
 
-// momoLaneTransport multiplexes all requests in one traffic lane over a
-// persistent HTTP/2 (h2c) TCP connection dialed directly through tsnet.Server.Dial, with
-// automatic sticky fallback to persistent HTTP/1.1 keep-alive for older HTTP/1.1-only Macs,
-// and atomic lane reset to forcibly evict half-open/blackholed connections even with active streams.
+// momoLaneTransport multiplexes all requests in one traffic lane over a persistent HTTP/2 (h2c)
+// connection dialed directly through tsnet.Server.Dial, with automatic sticky fallback to HTTP/1.1
+// for older HTTP/1.1-only Macs and atomic non-blocking lane reset to evict half-open sockets.
 type momoLaneTransport struct {
 	dial          momoDialFunc
 	fallbackPeers *sync.Map // peer host:port -> HTTP/1 preference expiry
 	dialTimeout   time.Duration
-	ephemeral     bool
 	mu            sync.RWMutex
 	state         *momoLaneState
 }
 
-func newMoMoLaneTransport(dial momoDialFunc, legacyPeers *sync.Map, dialTimeout time.Duration, ephemeral bool) *momoLaneTransport {
+func newMoMoLaneTransport(dial momoDialFunc, legacyPeers *sync.Map, dialTimeout time.Duration) *momoLaneTransport {
 	return &momoLaneTransport{
 		dial:          dial,
 		fallbackPeers: legacyPeers,
 		dialTimeout:   dialTimeout,
-		ephemeral:     ephemeral,
-		state:         newMoMoLaneState(dial, dialTimeout, ephemeral),
+		state:         newMoMoLaneState(dial, dialTimeout),
 	}
 }
 
@@ -207,9 +188,6 @@ func (t *momoLaneTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if rejected {
 		t.fallbackPeers.Store(peer, time.Now().Add(10*time.Minute))
 	}
-	// Some HTTP/1-only peers close on the h2 preface before returning a parseable header.
-	// A transient h2c reset/EOF on a warm socket must first retry h2c once on a fresh dial
-	// before falling back to HTTP/1.1, and ONLY true protocol rejection pins fallbackPeers.
 	closed := err.Error() == "http2: client conn could not be established" || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 	safeRead := (req.Method == http.MethodGet || req.Method == http.MethodHead) && (req.Body == nil || req.Body == http.NoBody)
@@ -242,11 +220,13 @@ func (t *momoLaneTransport) CloseIdleConnections() {
 func (t *momoLaneTransport) reset() {
 	t.mu.Lock()
 	old := t.state
-	t.state = newMoMoLaneState(t.dial, t.dialTimeout, t.ephemeral)
-	t.mu.Unlock()
-	if old != nil {
-		old.closeAll()
+	if old == nil {
+		t.mu.Unlock()
+		return
 	}
+	t.state = newMoMoLaneState(t.dial, t.dialTimeout)
+	t.mu.Unlock()
+	go old.closeAll()
 }
 
 func (t *momoLaneTransport) close() {
@@ -259,23 +239,15 @@ func (t *momoLaneTransport) close() {
 	}
 }
 
-// momoClientBridge exposes a rebindable 127.0.0.1 HTTP forwarder that feeds directly into
-// tsnet.Server.Dial via independent h2c transports for each traffic lane.
-//
-// When iOS suspends the process and reclaims the loopback listening socket, ensureListener
-// rebinds 127.0.0.1:0 in <1ms without tearing down or cold-restarting the tsnet.Server.
+// momoClientBridge owns per-lane in-memory h2c/h1 transports dialed directly through tsnet.Server.Dial.
 type momoClientBridge struct {
 	mu           sync.Mutex
-	token        string
 	dial         momoDialFunc
 	legacyPeers  *sync.Map
 	validatePeer func(string) (string, error)
 	lanes        map[string]*momoLaneTransport
 	baseCtx      context.Context
 	cancel       context.CancelFunc
-	ln           net.Listener
-	srv          *http.Server
-	addr         string
 	closed       bool
 }
 
@@ -288,10 +260,6 @@ func defaultValidateTailnetPeer(raw string) (string, error) {
 }
 
 func newMoMoClientBridge(dial momoDialFunc, validatePeer func(string) (string, error)) (*momoClientBridge, error) {
-	var raw [16]byte
-	if _, err := crand.Read(raw[:]); err != nil {
-		return nil, err
-	}
 	if validatePeer == nil {
 		validatePeer = defaultValidateTailnetPeer
 	}
@@ -299,10 +267,9 @@ func newMoMoClientBridge(dial momoDialFunc, validatePeer func(string) (string, e
 	legacyPeers := new(sync.Map)
 	lanes := make(map[string]*momoLaneTransport)
 	for _, name := range []string{"interactive", "attachments", "events", "playback", "stickers", "bulk", "context", "desktop-control", "desktop-media"} {
-		lanes[name] = newMoMoLaneTransport(dial, legacyPeers, momoDefaultDialTimeout, false)
+		lanes[name] = newMoMoLaneTransport(dial, legacyPeers, momoDefaultDialTimeout)
 	}
 	return &momoClientBridge{
-		token:        hex.EncodeToString(raw[:]),
 		dial:         dial,
 		legacyPeers:  legacyPeers,
 		validatePeer: validatePeer,
@@ -310,127 +277,6 @@ func newMoMoClientBridge(dial momoDialFunc, validatePeer func(string) (string, e
 		baseCtx:      ctx,
 		cancel:       cancel,
 	}, nil
-}
-
-func (b *momoClientBridge) newReverseProxy(lane *momoLaneTransport) *httputil.ReverseProxy {
-	rp := &httputil.ReverseProxy{
-		Transport:     lane,
-		FlushInterval: -1,
-		Director: func(req *http.Request) {
-			peer := req.Header.Get(momoTailnetPeerHeader)
-			req.Header.Del(momoLocalProxyAuthHeader)
-			req.Header.Del(momoTailnetPeerHeader)
-			req.Header.Del(momoLaneHeader)
-			req.Header.Del(momoResetLaneHeader)
-			req.URL.Scheme = "http"
-			req.URL.Host = peer
-			req.Host = peer
-		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			// On pre-header transport failures (peer offline / reset / timeout), close the
-			// local connection cleanly instead of synthesizing a 502 HTML page so URLSession
-			// observes a real URLError and transport retry/recovery policies behave accurately.
-			if hj, ok := w.(http.Hijacker); ok {
-				if conn, _, hijackErr := hj.Hijack(); hijackErr == nil {
-					_ = conn.Close()
-					return
-				}
-			}
-			w.WriteHeader(http.StatusBadGateway)
-		},
-	}
-	return rp
-}
-
-func (b *momoClientBridge) handler() http.Handler {
-	proxies := make(map[string]*httputil.ReverseProxy, len(b.lanes))
-	for name, lane := range b.lanes {
-		proxies[name] = b.newReverseProxy(lane)
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get(momoLocalProxyAuthHeader)
-		if subtle.ConstantTimeCompare([]byte(auth), []byte(b.token)) != 1 {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		peer, err := b.validatePeer(r.Header.Get(momoTailnetPeerHeader))
-		if err != nil {
-			http.Error(w, "invalid peer", http.StatusBadRequest)
-			return
-		}
-		r.Header.Set(momoTailnetPeerHeader, peer)
-		laneName := strings.ToLower(strings.TrimSpace(r.Header.Get(momoLaneHeader)))
-		resetRequested := strings.TrimSpace(r.Header.Get(momoResetLaneHeader)) == "1"
-		if laneName == momoProbeLane {
-			// Dedicated unpooled probe lane: always dials a brand-new TCP/h2c connection
-			// bypassing all cached lane pools so silent-socket detection never piles onto a dead socket.
-			probeLane := newMoMoLaneTransport(b.dial, b.legacyPeers, momoProbeDialTimeout, true)
-			defer probeLane.close()
-			b.newReverseProxy(probeLane).ServeHTTP(w, r)
-			return
-		}
-		resolved := laneName
-		proxy := proxies[resolved]
-		if proxy == nil {
-			resolved = "bulk"
-			proxy = proxies[resolved]
-		}
-		if resetRequested {
-			b.lanes[resolved].reset()
-		}
-		proxy.ServeHTTP(w, r)
-	})
-}
-
-func (b *momoClientBridge) listenerAliveLocked() bool {
-	if b.ln == nil || b.addr == "" {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", b.addr, 150*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-func (b *momoClientBridge) ensureListener(forceRebind bool) (string, string, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return "", "", errors.New("client bridge closed")
-	}
-	if !forceRebind && b.listenerAliveLocked() {
-		return b.addr, b.token, nil
-	}
-	oldSrv := b.srv
-	oldLn := b.ln
-	b.srv = nil
-	b.ln = nil
-	b.addr = ""
-	if oldSrv != nil {
-		_ = oldSrv.Close()
-	} else if oldLn != nil {
-		_ = oldLn.Close()
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", "", err
-	}
-	srv := &http.Server{
-		Handler:           b.handler(),
-		BaseContext:       func(net.Listener) context.Context { return b.baseCtx },
-		ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    32768,
-	}
-	b.ln = ln
-	b.srv = srv
-	b.addr = ln.Addr().String()
-	go func(s *http.Server, l net.Listener) {
-		_ = s.Serve(l)
-	}(srv, ln)
-	return b.addr, b.token, nil
 }
 
 func (b *momoClientBridge) closeIdleUpstream() {
@@ -452,18 +298,8 @@ func (b *momoClientBridge) close() {
 		return
 	}
 	b.closed = true
-	srv := b.srv
-	ln := b.ln
-	b.srv = nil
-	b.ln = nil
-	b.addr = ""
 	b.mu.Unlock()
 	b.cancel()
-	if srv != nil {
-		_ = srv.Close()
-	} else if ln != nil {
-		_ = ln.Close()
-	}
 	for _, lane := range b.lanes {
 		lane.close()
 	}
@@ -486,7 +322,40 @@ func getOrCreateClientBridge(sd C.int, s *server) (*momoClientBridge, error) {
 	return bridge, nil
 }
 
+type momoWakeState struct {
+	mu             sync.Mutex
+	ctx            context.Context
+	cancel         context.CancelFunc
+	asyncRunning   bool
+	pendingActions []string
+	pendingFn      func(ctx context.Context, action string) error
+}
+
+var momoWakeStates = struct {
+	sync.Mutex
+	m map[C.int]*momoWakeState
+}{m: make(map[C.int]*momoWakeState)}
+
+func getOrCreateWakeState(sd C.int) *momoWakeState {
+	momoWakeStates.Lock()
+	defer momoWakeStates.Unlock()
+	if st := momoWakeStates.m[sd]; st != nil {
+		return st
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	st := &momoWakeState{ctx: ctx, cancel: cancel}
+	momoWakeStates.m[sd] = st
+	return st
+}
+
 func closeMoMoClientBridge(sd C.int) {
+	momoWakeStates.Lock()
+	ws := momoWakeStates.m[sd]
+	delete(momoWakeStates.m, sd)
+	momoWakeStates.Unlock()
+	if ws != nil {
+		ws.cancel()
+	}
 	momoClientBridges.Lock()
 	bridge := momoClientBridges.m[sd]
 	delete(momoClientBridges.m, sd)
@@ -496,39 +365,87 @@ func closeMoMoClientBridge(sd C.int) {
 	}
 }
 
-//export TsnetMoMoEnsureClientProxy
-func TsnetMoMoEnsureClientProxy(sd C.int, forceRebind C.int, addrOut *C.char, addrLen C.size_t, tokenOut *C.char) C.int {
-	if addrOut == nil || addrLen == 0 || tokenOut == nil {
-		return -1
+func (ws *momoWakeState) launchAsync(actions []string, runAction func(ctx context.Context, action string) error, queueIfRunning bool) {
+	ws.mu.Lock()
+	if ws.ctx.Err() != nil {
+		ws.mu.Unlock()
+		return
 	}
-	*addrOut = '\x00'
-	*tokenOut = '\x00'
-	s := getServer(sd)
-	if s == nil {
-		return C.EBADF
+	if ws.asyncRunning {
+		if queueIfRunning {
+			ws.pendingActions = append([]string(nil), actions...)
+			ws.pendingFn = runAction
+		}
+		ws.mu.Unlock()
+		return
 	}
-	bridge, err := getOrCreateClientBridge(sd, s)
-	if err != nil {
-		return s.recErr(err)
+	ws.asyncRunning = true
+	baseCtx := ws.ctx
+	ws.mu.Unlock()
+
+	go func() {
+		curActions, curFn := actions, runAction
+		for {
+			for _, action := range curActions {
+				if baseCtx.Err() != nil {
+					break
+				}
+				ctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+				_ = curFn(ctx, action)
+				cancel()
+			}
+			ws.mu.Lock()
+			if baseCtx.Err() != nil || len(ws.pendingActions) == 0 {
+				ws.pendingActions = nil
+				ws.pendingFn = nil
+				ws.asyncRunning = false
+				ws.mu.Unlock()
+				return
+			}
+			curActions, curFn = ws.pendingActions, ws.pendingFn
+			ws.pendingActions, ws.pendingFn = nil, nil
+			ws.mu.Unlock()
+		}
+	}()
+}
+
+func runMoMoWakeActions(
+	baseCtx context.Context,
+	runAction func(ctx context.Context, action string) error,
+	breakDERP bool,
+	bridge *momoClientBridge,
+	ws *momoWakeState,
+) error {
+	if baseCtx == nil {
+		baseCtx = ws.ctx
 	}
-	addr, token, err := bridge.ensureListener(forceRebind != 0)
-	if err != nil {
-		return s.recErr(err)
+	// Never block HTTP delivery on UDP STUN discovery (`restun`): DERP works without STUN
+	// completing, while UDP STUN routinely burns its full 3s timeout across mobile NAT/firewalls.
+	if !breakDERP {
+		if bridge != nil {
+			bridge.closeIdleUpstream()
+		}
+		ws.launchAsync([]string{"rebind", "restun"}, runAction, false)
+		return nil
 	}
-	if len(token) != 32 {
-		return s.recErr(fmt.Errorf("libtailscale: unexpected bridge token length %d", len(token)))
+	// Hard wake (stalled socket, interface switch, system sleep wake, or manual reconnect):
+	// rebind local interfaces FIRST so freshly dialed DERP sockets use updated routes, then
+	// break dead DERP sockets under a tight 1.5s budget each, reset h2c pools synchronously,
+	// and queue STUN asynchronously in background (even if a prior soft wake is still running).
+	var firstErr error
+	for _, action := range []string{"rebind", "break-derp-conns"} {
+		ctx, cancel := context.WithTimeout(baseCtx, 1500*time.Millisecond)
+		err := runAction(ctx, action)
+		cancel()
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	out := unsafe.Slice((*byte)(unsafe.Pointer(addrOut)), addrLen)
-	n := copy(out, addr)
-	if n >= len(out) {
-		out[len(out)-1] = '\x00'
-		return C.ERANGE
+	if bridge != nil {
+		bridge.resetUpstream()
 	}
-	out[n] = '\x00'
-	tok := unsafe.Slice((*byte)(unsafe.Pointer(tokenOut)), 33)
-	copy(tok, token)
-	tok[32] = '\x00'
-	return 0
+	ws.launchAsync([]string{"restun"}, runAction, true)
+	return firstErr
 }
 
 //export TsnetMoMoWake
@@ -540,83 +457,13 @@ func TsnetMoMoWake(sd C.int, breakDERP C.int) C.int {
 	momoClientBridges.Lock()
 	bridge := momoClientBridges.m[sd]
 	momoClientBridges.Unlock()
+	ws := getOrCreateWakeState(sd)
 	clearAutoDirectCache()
 	lc, err := s.s.LocalClient()
 	if err != nil {
 		return s.recErr(err)
 	}
-	// Run Tailscale's official mobile foreground resume sequence over in-memory LocalClient FIRST
-	// (rebind local UDP sockets -> trigger fresh STUN -> optionally recycle stale DERP sockets),
-	// then flush/reset upstream client lanes AFTER so fresh retries never dial over a dying DERP socket.
-	actions := []string{"rebind", "restun"}
-	if breakDERP != 0 {
-		actions = append(actions, "break-derp-conns")
-	}
-	var firstErr error
-	for _, action := range actions {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := lc.DebugAction(ctx, action)
-		cancel()
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if bridge != nil {
-		if breakDERP != 0 {
-			bridge.resetUpstream()
-		} else {
-			bridge.closeIdleUpstream()
-		}
-	}
-	return s.recErr(firstErr)
-}
-
-//export TsnetMoMoPing
-func TsnetMoMoPing(sd C.int, peerIP *C.char, kind *C.char, timeoutMs C.int, jsonOut **C.char) C.int {
-	if peerIP == nil || kind == nil || jsonOut == nil {
-		return -1
-	}
-	*jsonOut = nil
-	s := getServer(sd)
-	if s == nil {
-		return C.EBADF
-	}
-	ip, err := netip.ParseAddr(strings.TrimSpace(C.GoString(peerIP)))
-	if err != nil || !ip.Is4() || !momoTailnetCgnatPrefix.Contains(ip) {
-		return s.recErr(errors.New("invalid tailnet peer IP"))
-	}
-	var pingType tailcfg.PingType
-	switch strings.ToLower(strings.TrimSpace(C.GoString(kind))) {
-	case "disco":
-		pingType = tailcfg.PingDisco
-	case "tsmp":
-		pingType = tailcfg.PingTSMP
-	default:
-		return s.recErr(errors.New("unsupported ping type"))
-	}
-	lc, err := s.s.LocalClient()
-	if err != nil {
-		return s.recErr(err)
-	}
-	timeout := time.Duration(timeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	if timeout > 15*time.Second {
-		timeout = 15 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	res, err := lc.Ping(ctx, ip, pingType)
-	if err != nil {
-		return s.recErr(err)
-	}
-	payload, err := json.Marshal(res)
-	if err != nil {
-		return s.recErr(err)
-	}
-	*jsonOut = C.CString(string(payload))
-	return 0
+	return s.recErr(runMoMoWakeActions(ws.ctx, lc.DebugAction, breakDERP != 0, bridge, ws))
 }
 
 //export TsnetMoMoLoginInteractive

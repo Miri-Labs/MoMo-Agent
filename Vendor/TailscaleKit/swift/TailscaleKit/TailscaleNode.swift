@@ -222,54 +222,11 @@ public actor TailscaleNode {
         guard result == 0 else { throw TailscaleError.fromPosixErrCode(result, errMsg) }
     }
 
-    public struct ClientProxyConfig: Sendable, Equatable {
-        public let address: String
-        public let token: String
-        public init(address: String, token: String) {
-            self.address = address
-            self.token = token
-        }
-    }
-
-    /// Ensures a rebindable 127.0.0.1 HTTP-to-h2c multiplexing bridge for this node.
-    /// Rebinds only the loopback listener in <1ms if iOS reclaimed it in background,
-    /// without restarting the underlying tsnet.Server.
-    public func ensureClientProxy(forceRebind: Bool = false) async throws -> ClientProxyConfig {
-        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
-        return try await Self.runBlockingFFI(qos: .userInitiated) {
-            let addrBuf = UnsafeMutablePointer<Int8>.allocate(capacity: 64)
-            let tokBuf = UnsafeMutablePointer<Int8>.allocate(capacity: 33)
-            defer {
-                addrBuf.deallocate()
-                tokBuf.deallocate()
-            }
-            let res = TsnetMoMoEnsureClientProxy(handle, forceRebind ? 1 : 0, addrBuf, 64, tokBuf)
-            guard res == 0 else {
-                throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
-            }
-            return ClientProxyConfig(address: String(cString: addrBuf), token: String(cString: tokBuf))
-        }
-    }
-
-    /// Triggers Tailscale's in-memory foreground wake sequence (rebind + restun + optional DERP break)
-    /// and flushes idle upstream connections without tearing down the node.
+    /// Triggers Tailscale's in-memory foreground wake sequence (rebind + async restun + optional DERP break)
+    /// without tearing down the node.
     public func wake(breakDERP: Bool = false) async {
         guard let handle = tailscale else { return }
         _ = await Self.runBlockingFFI { TsnetMoMoWake(handle, breakDERP ? 1 : 0) }
-    }
-
-    /// Runs a LocalAPI ping (`disco` or `TSMP`) through tsnet's in-memory LocalClient.
-    public func ping(peer: String, kind: String, timeoutMs: Int32 = 3000) async throws -> Data {
-        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
-        return try await Self.runBlockingFFI {
-            var out: UnsafeMutablePointer<CChar>?
-            let res = TsnetMoMoPing(handle, peer, kind, timeoutMs, &out)
-            guard res == 0, let out else {
-                throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage())
-            }
-            defer { free(out) }
-            return Data(bytes: out, count: strlen(out))
-        }
     }
 
     /// Starts interactive login through tsnet's in-memory LocalClient (no loopback TCP socket).
@@ -478,13 +435,6 @@ public actor TailscaleNode {
         return stream
     }
 
-    /// Immediately resets a single lane's (or all lanes' if nil/"*") Go upstream h2c/h1 transport.
-    public func resetLane(_ lane: String? = nil) async {
-        guard let handle = tailscale else { return }
-        let target = lane ?? "*"
-        _ = await Self.runBlockingFFI { TsnetMoMoResetLane(handle, target) }
-    }
-
     /// Brings up the Tailscale server
     ///
     /// @See tailscale_up in Tailscale.h
@@ -529,25 +479,6 @@ public actor TailscaleNode {
             defer { free(out) }
             return Data(bytes: out, count: strlen(out))
         }
-    }
-
-    /// Tears down the Tailscale server.
-    ///
-    /// @See tailscale_down in Tailscale.h
-    ///
-    /// @throws TailscaleError on failure
-    public func down() throws {
-        guard let tailscale else {
-            throw TailscaleError.badInterfaceHandle
-        }
-        logger?.log("Taking Tailscale down :\(tailscale)")
-
-        let res = tailscale_up(tailscale)
-
-        guard res == 0 else {
-            throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
-        }
-        logger?.log("Took Tailscale down:\(tailscale)")
     }
 
     /// Returns the addresses on the Tailscale server
