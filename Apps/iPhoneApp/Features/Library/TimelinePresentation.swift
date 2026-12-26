@@ -559,23 +559,36 @@ enum TimelinePresentation {
         }
     }
 
+    static func spanDuration(for window: TimelineWindow) -> TimeInterval {
+        let readableEnd = latestReadableEnd(in: window)
+        let span: TimeInterval
+        if let readableEnd, readableEnd > window.id.start {
+            span = readableEnd.timeIntervalSince(window.id.start)
+        } else {
+            span = max(0, window.end.timeIntervalSince(window.id.start))
+        }
+        if span >= 60 { return span }
+        return max(span, window.speechDuration)
+    }
+
     static func trailingLabel(for window: TimelineWindow, status: String?, isStatusOnly: Bool) -> String? {
         if isStatusOnly {
             let compact = TimelineDate.compactDuration(effectiveDuration(for: window))
             return compact.isEmpty ? nil : compact
         }
-        // Bug 3 fix: windows with readable text keep their speech duration instead of being
-        // overwritten by an orange "等待转录" tag when internal backfill holes are still pending.
+        // List rows report event span duration so left `start–end` and right duration obey `end - start = duration`.
+        // Net speech duration stays in `TimelineDetailView`'s header (`说话约 XX 分钟`).
         let hasReadable = window.paragraphs.contains(where: \.hasReadableText)
         if hasReadable && window.state != .failed {
-            guard window.speechDuration > 0 else { return nil }
-            return TimelineDate.compactDuration(window.speechDuration)
+            let duration = spanDuration(for: window)
+            guard duration > 0 else { return nil }
+            return TimelineDate.compactDuration(duration)
         }
         if let status {
             return status
         }
         guard window.state == .complete, window.speechDuration > 0 else { return nil }
-        return TimelineDate.compactDuration(window.speechDuration)
+        return TimelineDate.compactDuration(spanDuration(for: window))
     }
 
     static func liveTailStatusLabel(for window: TimelineWindow) -> String {
