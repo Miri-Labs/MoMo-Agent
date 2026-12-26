@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
@@ -111,7 +111,7 @@ fun PageHeader(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (onBack != null) GlassIconButton(Icons.Filled.ArrowBack, stringResource(R.string.transcripts_back), onBack)
+        if (onBack != null) GlassIconButton(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.transcripts_back), onBack)
         Text(title, style = if (onBack == null) MoMoType.title else MoMoType.subheading,
             color = palette.ink, modifier = Modifier.weight(1f))
         if (onRefresh != null) GlassIconButton(Icons.Filled.Refresh, stringResource(R.string.memory_refresh), onRefresh)

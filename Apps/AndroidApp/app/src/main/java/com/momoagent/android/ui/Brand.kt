@@ -8,9 +8,7 @@ import android.content.IntentFilter
 import android.graphics.Color as AndroidColor
 import android.os.PowerManager
 import android.view.View
-import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -49,6 +47,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import com.momoagent.android.R
+import java.util.Collections
+import java.util.WeakHashMap
 import org.json.JSONObject
 
 /**
@@ -160,10 +160,7 @@ fun AvatarView(
                         overScrollMode = View.OVER_SCROLL_NEVER
                         isClickable = false
                         isFocusable = false
-                        settings.javaScriptEnabled = true
-                        settings.allowFileAccess = true
-                        settings.allowContentAccess = false
-                        settings.blockNetworkLoads = true
+                        configureSandbox(enableScripts = true)
                         settings.mediaPlaybackRequiresUserGesture = false
                         settings.setSupportZoom(false)
                         settings.builtInZoomControls = false
@@ -171,23 +168,13 @@ fun AvatarView(
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
                         setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView, url: String) {
-                                if (controller.web !== view) return
+                        controller.web = this
+                        loadChatAsset("agent-avatar.html", onLoaded = { view ->
+                            if (controller.web === view) {
                                 controller.attach(view)
                                 controller.applyPending()
                             }
-
-                            override fun onRenderProcessGone(
-                                view: WebView,
-                                detail: RenderProcessGoneDetail,
-                            ): Boolean {
-                                controller.markUnavailable(view)
-                                return true
-                            }
-                        }
-                        controller.web = this
-                        loadUrl("file:///android_asset/chat/agent-avatar.html")
+                        }) { controller.markUnavailable(this) }
                     }
                 },
                 update = { controller.render(appearance) },
@@ -212,9 +199,6 @@ fun AvatarView(
                     role = Role.Button
                 },
         )
-    }
-    DisposableEffect(controller) {
-        onDispose { controller.destroy() }
     }
 }
 
@@ -251,6 +235,7 @@ private class AvatarWebController {
         private set
     private var pending: String? = null
     private var callbackToken = 0
+    private val releasedViews = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
 
     fun attach(view: WebView) {
         if (web === view) ready = true
@@ -268,7 +253,7 @@ private class AvatarWebController {
         // A WebView that loaded but never drew the avatar must keep the still silhouette.
         view.evaluateJavascript(
             "Boolean(window.agentAvatar && document.querySelector('svg.life-avatar path[d]') && " +
-                "(window.agentAvatar.update($value), true))",
+                "(window.agentAvatar.update(${jsJsonArgument(value)}), true))",
         ) { rendered ->
             if (token == callbackToken && web === view && rendered == "true") painted = true
         }
@@ -289,11 +274,9 @@ private class AvatarWebController {
             ready = false
             web = null
         }
-        view.stopLoading()
-        view.destroy()
-    }
-
-    fun destroy() {
-        web?.let(::release)
+        if (releasedViews.add(view)) {
+            view.stopLoading()
+            view.destroy()
+        }
     }
 }

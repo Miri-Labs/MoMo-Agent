@@ -2681,37 +2681,56 @@ def main() -> int:
         bridge_js = (ROOT / "Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js").read_text(encoding="utf-8")
         chat_screen_kt = (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt").read_text(encoding="utf-8")
 
-        # Positive control 1: current origin/main passes cleanly.
+        # Positive control 1: current repo passes cleanly.
         self.assertEqual(INV._find_android_chat_bridge_feature_parity_violations(chat_js, bridge_js, chat_screen_kt), [])
 
-        # Mutation 1 (PR #317 Blocking #1, plus multi-line comma case & char literal inside when(type)):
-        kt_with_reply = chat_screen_kt.replace(
-            '"copy" ->',
-            '"quoteAlias",\n                "replyToMessage"\n                -> { val q = \'"\'; val b = \'{\'; }\n                "copy" ->',
-            1,
-        )
-        v1 = INV._find_android_chat_bridge_feature_parity_violations(chat_js, bridge_js, kt_with_reply)
-        self.assertTrue(any("isActionTriggerEligiblePart" in v for v in v1), v1)
-        self.assertTrue(any("openReactionPopoverFor" in v for v in v1), v1)
-
-        # Positive control 2: enabling Reply in chat.js alongside ChatScreen.kt handler passes, even with
-        # an unrelated !isAndroidPlatform() conditional elsewhere in openReactionPopoverFor.
+        # Canonical enabled & gated variants so mutations stay falsifiable whether repo enables Android Reply or not.
         js_with_android_reply = chat_js.replace(
             "return !isAndroidPlatform() && hasReplyableProse(part?.text || '');",
             "return hasReplyableProse(part?.text || '');",
             1,
         ).replace(
             "const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);",
+            "const canShowReply = hasReplyableProse(copyText);",
+            1,
+        )
+        js_gated_off = js_with_android_reply.replace(
+            "return hasReplyableProse(part?.text || '');",
+            "return !isAndroidPlatform() && hasReplyableProse(part?.text || '');",
+            1,
+        ).replace(
+            "const canShowReply = hasReplyableProse(copyText);",
+            "const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);",
+            1,
+        )
+        kt_without_reply = chat_screen_kt.replace('"replyToMessage"', '"replyToMessageDisabled"')
+
+        # Mutation 1 (PR #317 Blocking #1, plus multi-line comma case & char literal inside when(type)):
+        kt_with_reply = kt_without_reply.replace(
+            '"copy" ->',
+            '"quoteAlias",\n                "replyToMessage"\n                -> { val q = \'"\'; val b = \'{\'; }\n                "copy" ->',
+            1,
+        )
+        v1 = INV._find_android_chat_bridge_feature_parity_violations(js_gated_off, bridge_js, kt_with_reply)
+        self.assertTrue(any("isActionTriggerEligiblePart" in v for v in v1), v1)
+        self.assertTrue(any("openReactionPopoverFor" in v for v in v1), v1)
+
+        # Positive control 2: enabling Reply in chat.js alongside ChatScreen.kt handler passes, even with
+        # an unrelated !isAndroidPlatform() conditional elsewhere in openReactionPopoverFor.
+        js_with_unrelated_platform_check = js_with_android_reply.replace(
+            "const canShowReply = hasReplyableProse(copyText);",
             "const canShowReply = hasReplyableProse(copyText);\n    const hoverHint = !isAndroidPlatform();",
             1,
         )
         self.assertEqual(
-            INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, kt_with_reply),
+            INV._find_android_chat_bridge_feature_parity_violations(
+                js_with_unrelated_platform_check, bridge_js, kt_with_reply
+            ),
             [],
         )
 
         # Mutation 2 (reverse drift): chat.js enables Reply on Android without a ChatScreen.kt handler.
-        v2 = INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, chat_screen_kt)
+        v2 = INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, kt_without_reply)
         self.assertTrue(any("without a 'replyToMessage' handler" in v for v in v2), v2)
 
         # Mutation 3: android-bridge.js drops an event that ChatScreen.kt handles.

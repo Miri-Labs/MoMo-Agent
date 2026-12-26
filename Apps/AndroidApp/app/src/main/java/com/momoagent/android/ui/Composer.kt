@@ -38,7 +38,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.momoagent.android.remote.ConversationStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,22 +53,28 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.momoagent.android.R
 import com.momoagent.android.data.AgentAttachment
+import com.momoagent.android.data.ChatReplyReference
 
 @Composable
 fun Composer(
-    draft: String,
+    store: ConversationStore,
     attachments: List<AgentAttachment>,
+    replyTo: ChatReplyReference? = null,
+    onClearReplyTo: () -> Unit = {},
     onDraftChange: (String) -> Unit,
     onAdd: () -> Unit,
     onRemove: (String) -> Unit,
+    onPreview: (AgentAttachment) -> Unit = {},
     onSend: () -> Unit,
     onMic: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalMoMoPalette.current
+    val draft = store.draft.collectAsStateWithLifecycle(initialValue = "").value
     val canSend = draft.isNotBlank() || attachments.isNotEmpty()
     GlassSurface(
         modifier = modifier
@@ -73,13 +85,50 @@ fun Composer(
         contentPadding = PaddingValues(4.dp),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            if (replyTo != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(2.5.dp)
+                            .height(22.dp)
+                            .clip(CircleShape)
+                            .background(palette.ink.copy(alpha = 0.45f)),
+                    )
+                    Text(
+                        text = replyTo.excerpt,
+                        style = MoMoType.caption,
+                        color = palette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onClearReplyTo, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.chat_dismiss),
+                            tint = palette.muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
             if (attachments.isNotEmpty()) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
                 ) {
                     items(attachments, key = { it.id }) { item ->
-                        AttachmentChip(item = item, onRemove = { onRemove(item.id) })
+                        AttachmentChip(
+                            item = item,
+                            onPreview = { onPreview(item) },
+                            onRemove = { onRemove(item.id) },
+                        )
                     }
                 }
             }
@@ -112,16 +161,19 @@ fun Composer(
                         }
                     },
                 )
+                IconButton(onClick = onMic) {
+                    Icon(
+                        Icons.Filled.Mic,
+                        contentDescription = stringResource(R.string.chat_voice),
+                        tint = palette.muted,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
                 if (canSend) {
                     IconButton(onClick = onSend) {
                         Icon(Icons.Filled.ArrowUpward, contentDescription = stringResource(R.string.chat_send),
                             tint = palette.canvas,
                             modifier = Modifier.background(palette.ink, CircleShape).padding(9.dp).size(20.dp))
-                    }
-                } else {
-                    IconButton(onClick = onMic) {
-                        Icon(Icons.Filled.Mic, contentDescription = stringResource(R.string.chat_voice),
-                            tint = palette.muted, modifier = Modifier.size(22.dp))
                     }
                 }
             }
@@ -130,9 +182,17 @@ fun Composer(
 }
 
 @Composable
-private fun AttachmentChip(item: AgentAttachment, onRemove: () -> Unit) {
+private fun AttachmentChip(
+    item: AgentAttachment,
+    onPreview: () -> Unit,
+    onRemove: () -> Unit,
+) {
     val palette = LocalMoMoPalette.current
-    val image = remember(item.preview) { decodePreview(item.preview) }
+    val image = key(item.preview) {
+        produceState<Bitmap?>(initialValue = null) {
+            value = withContext(Dispatchers.Default) { decodePreview(item.preview) }
+        }.value
+    }
     if (image != null) {
         Box(modifier = Modifier.size(56.dp)) {
             Image(
@@ -141,7 +201,8 @@ private fun AttachmentChip(item: AgentAttachment, onRemove: () -> Unit) {
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(56.dp)
-                    .clip(RoundedCornerShape(12.dp)),
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onPreview),
             )
             Box(
                 modifier = Modifier
@@ -171,6 +232,7 @@ private fun AttachmentChip(item: AgentAttachment, onRemove: () -> Unit) {
                 .clip(RoundedCornerShape(12.dp))
                 .background(palette.surface.copy(alpha = 0.65f))
                 .border(0.75.dp, palette.line.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
+                .clickable(onClick = onPreview)
                 .padding(start = 10.dp, end = 4.dp),
         ) {
             Icon(
