@@ -907,6 +907,14 @@ final class EmbeddedTailnet {
         }
     }
 
+    /// A raw TCP connection to a peer. The caller owns the descriptor.
+    func dial(host: String, port: UInt16) async throws -> Int32 {
+        guard TailnetEndpoint.isAddress(host) else { throw TailnetError.invalidEndpoint }
+        let node = try await ensureReadyNode(peer: host, awaitWarmup: true)
+        do { return try await node.dial("\(host):\(port)") }
+        catch { throw Self.mapTailscaleError(error) }
+    }
+
     func connectedSession(peer: String? = nil, lane: TailnetLane = .bulk) async throws -> URLSession {
         let node = try await ensureReadyNode(peer: peer, awaitWarmup: true)
         let attempt = generation

@@ -1636,6 +1636,9 @@ final class PhoneRemoteAgent {
         return refreshed
     }
 
+    /// A voice conversation in the background may have woken the tailnet node.
+    func voiceCallEnded() { suspendTransportIfIdle() }
+
     private func suspendTransportIfIdle() {
         let openingFromNotification = notificationOpeningUntil.map { .now < $0 } ?? false
         guard !active, !openingFromNotification, backgroundInboxReads == 0, !replyContinuation.isActive, !contextDelivery.isActive else { return }

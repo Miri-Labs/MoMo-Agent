@@ -258,6 +258,18 @@ public actor TailscaleNode {
         _ = await Self.runBlockingFFI { TsnetMoMoWake(handle, breakDERP ? 1 : 0) }
     }
 
+    /// Opens a TCP connection to `address` ("ip:port") and returns its descriptor, which the caller
+    /// closes. There is no time limit.
+    public func dial(_ address: String) async throws -> Int32 {
+        guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }
+        return try await Self.runBlockingFFI(qos: .userInitiated) {
+            var connection: TailscaleConnection = 0
+            let res = tailscale_dial(handle, NetProtocol.tcp.rawValue, address, &connection)
+            guard res == 0 else { throw TailscaleError.fromPosixErrCode(res, handle.getErrorMessage()) }
+            return connection
+        }
+    }
+
     /// Runs a LocalAPI ping (`disco` or `TSMP`) through tsnet's in-memory LocalClient.
     public func ping(peer: String, kind: String, timeoutMs: Int32 = 3000) async throws -> Data {
         guard let handle = tailscale else { throw TailscaleError.badInterfaceHandle }

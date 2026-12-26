@@ -2,13 +2,20 @@
 import AVFAudio
 import Foundation
 
-/// Two short rising notes that tell the wearer a wake was heard. It plays into the audio session capture
+/// Short notes that tell the wearer a wake was heard, or how a conversation ended. It plays into the audio session capture
 /// already holds and never configures one, so the microphone keeps running.
 @MainActor public final class WakeWordChime {
+    /// Two rising notes: a wake was heard.
+    public nonisolated static let wake = [660.0, 880.0]
+    /// Two falling notes: the conversation is over.
+    public nonisolated static let end = [880.0, 660.0]
+    /// Three low notes: the conversation could not start, or broke off.
+    public nonisolated static let failure = [330.0, 330.0, 330.0]
+
     private let player: AVAudioPlayer
 
-    public init() throws {
-        player = try AVAudioPlayer(data: Self.wav())
+    public init(notes: [Double] = wake) throws {
+        player = try AVAudioPlayer(data: Self.wav(notes))
         player.volume = 0.5
     }
 
@@ -18,11 +25,11 @@ import Foundation
         return player.play()
     }
 
-    /// 0.24 s of 16 kHz mono 16-bit PCM, the most a headset's voice link carries.
-    nonisolated static func wav() -> Data {
+    /// 0.12 s a note, as 16 kHz mono 16-bit PCM, the most a headset's voice link carries.
+    nonisolated static func wav(_ notes: [Double] = wake) -> Data {
         let rate = 16_000, note = 1_920
         var samples: [Int16] = []
-        for frequency in [660.0, 880.0] {
+        for frequency in notes {
             for index in 0..<note {
                 let time = Double(index) / Double(rate)
                 // Fades at both ends keep the notes free of clicks.

@@ -1,0 +1,140 @@
+#if os(iOS) || os(macOS)
+import Foundation
+import MoMoRecording
+
+public enum VoiceLinkError: Error, Equatable {
+    case unreachable, busy, connectionLost, microphoneStopped
+}
+
+/// One conversation: from the wake until either side ends it, sends the live microphone to the
+/// voice desk and plays what it says.
+@MainActor public final class VoiceLinkCall {
+    /// Opens a TCP connection and hands over its descriptor.
+    public typealias Dial = @Sendable (_ host: String, _ port: UInt16) async throws -> Int32
+
+    struct Limits {
+        var answer: Duration = .seconds(8)
+        /// The desk sends something at least once a second.
+        var silentLink: TimeInterval = 10
+        /// Capture left the headset, for example because another app started playing.
+        var silentMicrophone: TimeInterval = 3
+    }
+
+    private struct Ready: Decodable { let rate: Double }
+    private struct Control: Decodable { let `do`: String; let volume: Float? }
+    private struct End: Decodable { let reason: String }
+
+    private let configuration: VoiceLinkConfiguration
+    private let player: any VoiceLinkPlaying
+    private let dial: Dial
+    private let limits: Limits
+    /// Subscribed on creation, so what is said before the desk answers is kept.
+    private let microphone: AsyncStream<LiveAudioFrame>
+    private var heardDesk = ProcessInfo.processInfo.systemUptime
+    private var heardMicrophone = ProcessInfo.processInfo.systemUptime
+    private var failure: VoiceLinkError?
+
+    public convenience init(hub: LiveAudioHub, configuration: VoiceLinkConfiguration,
+                            player: any VoiceLinkPlaying, dial: @escaping Dial) {
+        self.init(hub: hub, configuration: configuration, player: player, limits: Limits(), dial: dial)
+    }
+
+    init(hub: LiveAudioHub, configuration: VoiceLinkConfiguration, player: any VoiceLinkPlaying,
+         limits: Limits, dial: @escaping Dial) {
+        self.configuration = configuration
+        self.player = player
+        self.limits = limits
+        self.dial = dial
+        // Twice the time the desk has to answer.
+        microphone = hub.frames(buffering: 800)
+    }
+
+    /// Returns the desk's reason once its last words were heard.
+    public func run() async throws -> String {
+        let connection = try await connect()
+        defer {
+            connection.close()
+            player.close()
+        }
+        connection.send(VoiceLinkMessage(kind: "H", payload: try JSONEncoder().encode(["token": configuration.token])))
+        heardDesk = ProcessInfo.processInfo.systemUptime
+        heardMicrophone = heardDesk
+        let sending = Task { [microphone] in
+            for await frame in microphone {
+                heardMicrophone = ProcessInfo.processInfo.systemUptime
+                connection.send(VoiceLinkMessage(kind: "A", payload: Self.pcm(frame.samples)))
+            }
+        }
+        let watching = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - heardDesk > limits.silentLink { failure = .connectionLost }
+                else if now - heardMicrophone > limits.silentMicrophone { failure = .microphoneStopped }
+                if failure != nil { return connection.close() }
+            }
+        }
+        defer {
+            sending.cancel()
+            watching.cancel()
+        }
+        for await message in connection.messages {
+            heardDesk = ProcessInfo.processInfo.systemUptime
+            switch message.kind {
+            case "R": try player.start(sampleRate: JSONDecoder().decode(Ready.self, from: message.payload).rate)
+            case "A": player.play(message.payload)
+            case "C": control(try JSONDecoder().decode(Control.self, from: message.payload))
+            case "E":
+                let reason = try JSONDecoder().decode(End.self, from: message.payload).reason
+                if reason == "busy" { throw VoiceLinkError.busy }
+                sending.cancel()
+                watching.cancel()
+                try? await Task.sleep(for: .seconds(player.remaining))
+                return reason
+            default: break
+            }
+        }
+        try Task.checkCancellation()
+        throw failure ?? .connectionLost
+    }
+
+    private func control(_ control: Control) {
+        switch control.do {
+        case "volume": player.setVolume(control.volume ?? 1)
+        case "pause": player.pause()
+        case "resume": player.resume()
+        case "stop": player.stop()
+        default: break
+        }
+    }
+
+    /// The dial itself has no time limit; a connection that comes too late is closed.
+    private func connect() async throws -> VoiceLinkConnection {
+        let dialing = Task { [dial, configuration] in try await dial(configuration.host, configuration.port) }
+        let pair = AsyncStream<Int32?>.makeStream()
+        Task {
+            let descriptor = try? await dialing.value
+            if case .terminated = pair.continuation.yield(descriptor), let descriptor { Darwin.close(descriptor) }
+        }
+        let timeout = Task { [limits] in
+            try await Task.sleep(for: limits.answer)
+            pair.continuation.finish()
+        }
+        defer { timeout.cancel() }
+        for await descriptor in pair.stream {
+            pair.continuation.finish()
+            guard let descriptor else { break }
+            return VoiceLinkConnection(descriptor: descriptor)
+        }
+        throw VoiceLinkError.unreachable
+    }
+
+    nonisolated static func pcm(_ samples: [Float]) -> Data {
+        var data = Data(capacity: samples.count * 2)
+        for sample in samples {
+            withUnsafeBytes(of: Int16(max(-1, min(1, sample)) * 32_767).littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+}
+#endif

@@ -45,6 +45,7 @@ import numpy as np
 
 import audio
 import models
+import phone
 import rules
 import voice_dialogue as vd
 import voice_tts as vt
@@ -194,7 +195,11 @@ class Desk:
                 self.speaker.close()
                 self.speaker = None
             if self.speaker is None:
-                self.speaker = audio.Speaker(engine.sample_rate, self.args.output_device)
+                if isinstance(self.source, phone.PhoneSource):
+                    self.source.rate = engine.sample_rate
+                    self.speaker = phone.PhoneSpeaker(engine.sample_rate, self.source)
+                else:
+                    self.speaker = audio.Speaker(engine.sample_rate, self.args.output_device)
         self.emit("voice_ready", voice=speaker_name, seconds=round(time.monotonic() - started, 2))
         return True
 
@@ -236,8 +241,8 @@ class Desk:
         return 10 ** (voice.get("gain_db", 0) / 20)
 
     def chime(self, kind: str) -> None:
-        if self.speaker is None:
-            return
+        if self.speaker is None or isinstance(self.source, phone.PhoneSource):
+            return  # the phone plays its own
         notes = {"wake": (660.0, 880.0), "end": (880.0, 660.0)}[kind]
         self.speaker.begin()
         self.speaker.write(audio.tones(notes, self.speaker.sample_rate))
@@ -289,6 +294,8 @@ class Desk:
                     self.emit("error", where=str(message[0]), message=str(exc))
             if self.stopping:
                 break
+            if frame is None:
+                continue
             try:
                 self.step(frame)
             except Exception as exc:
@@ -365,6 +372,9 @@ class Desk:
                 return
             self.mode, self.conv_state = "conv", "waiting"
             self.emit("conv_state", state="waiting")
+            self.await_phone()
+        elif name == "hang_up" and self.conv is not None:
+            self.end_conversation("phone_lost")
         elif name == "wake" and self.mode == "conv" and self.conv_state == "waiting":
             self.on_wake("button", None)
         elif name == "voice_sample" and self.mode != "conv":
@@ -392,7 +402,14 @@ class Desk:
             self.leave_mode()
             self.stopping = True
 
+    def await_phone(self) -> None:
+        if isinstance(self.source, phone.PhoneSource):
+            self.source.ready.set()
+
     def leave_mode(self) -> None:
+        if isinstance(self.source, phone.PhoneSource):
+            self.source.ready.clear()
+            self.source.end("stopped")
         if self.mode == "free" and self.free is not None:
             self.finish_free()
         if self.mode == "conv":
@@ -737,6 +754,10 @@ class Desk:
         self.emit("conversation_end", reason=reason)
         self.emit("conv_state", state=self.conv_state)
         self.source.notify("conversation_end")
+        if isinstance(self.source, phone.PhoneSource):
+            self.source.end(reason)
+        if self.conv_state == "waiting":
+            self.await_phone()
 
     # ---- summary -------------------------------------------------------------------------
 
@@ -859,6 +880,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--input-device", help="name or index; default is the system input")
     parser.add_argument("--output-device", help="name or index; 'none' plays nothing")
+    parser.add_argument("--phone", type=Path, metavar="CONFIG",
+                        help="talk through the phone instead: JSON with host, port and token, the same file the phone has")
     parser.add_argument("--script", type=Path, help="JSON list of steps to use instead of a microphone (tests)")
     parser.add_argument("--exit-after-script", action="store_true")
     args = parser.parse_args(argv)
@@ -881,6 +904,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.script:
         steps = json.loads(args.script.read_text(encoding="utf-8"))
         source: Any = audio.ScriptSource(steps, on_command=lambda body: desk_box[0].inbox.put(("command", body)))
+    elif args.phone:
+        source = phone.PhoneSource.from_config(args.phone, on_command=lambda body: desk_box[0].inbox.put(("command", body)))
     else:
         source = audio.MicSource(as_device(args.input_device))
     desk = Desk(args, source)
@@ -892,6 +917,9 @@ def main(argv: list[str] | None = None) -> int:
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="voice-desk-http", daemon=True).start()
     print(f"open http://127.0.0.1:{args.port}", flush=True)
+    if args.phone:
+        print("waiting for the phone at %s:%d" % source.address, flush=True)
+        desk.inbox.put(("command", {"cmd": "conv_start"}))
     if args.script and args.exit_after_script:
         def stop_when_done() -> None:
             source.finished.wait()

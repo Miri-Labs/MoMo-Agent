@@ -159,6 +159,11 @@ enum PhoneComposition {
             store: try RecordingStore(rootURL: earphoneDirectory.appendingPathComponent("Ledger", isDirectory: true)),
             archive: archive, deviceID: deviceID, sourceBuild: phoneBuild, directory: earphoneDirectory,
             settings: CaptureDeviceSettings())
+        earphone.dialVoiceDesk = { [weak remoteAgent] host, port in
+            guard let tailnet = await remoteAgent?.tailnet else { throw CancellationError() }
+            return try await tailnet.dial(host: host, port: port)
+        }
+        earphone.onVoiceCallEnded = { [weak remoteAgent] in remoteAgent?.voiceCallEnded() }
         let automaticUpdateChecksEnabled: Bool
 #if DEBUG
         automaticUpdateChecksEnabled = (testConfiguration == nil)

@@ -3,6 +3,7 @@ import Observation
 import MoMoArchive
 import MoMoContracts
 import MoMoRecording
+import MoMoVoiceLink
 import MoMoWakeWord
 
 enum EarphoneCaptureStatus: Equatable {
@@ -51,6 +52,13 @@ final class EarphoneCaptureRuntime {
     /// Runs only when a model package was copied into the data container; no build carries one.
     @ObservationIgnored private var wakeWord: WakeWordListener?
     @ObservationIgnored private var wakeChime: WakeWordChime?
+    /// A wake opens a conversation with the voice desk on a Mac, but only when `VoiceLink.json` was
+    /// copied into the data container.
+    @ObservationIgnored var dialVoiceDesk: VoiceLinkCall.Dial?
+    @ObservationIgnored var onVoiceCallEnded: (@MainActor () -> Void)?
+    @ObservationIgnored private var voiceLink: VoiceLinkConfiguration?
+    @ObservationIgnored private var voiceCall: Task<Void, Never>?
+    @ObservationIgnored private var closingChime: WakeWordChime?
 
     @ObservationIgnored private let store: RecordingStore
     @ObservationIgnored private let delivery: EarphoneLocalDelivery
@@ -116,6 +124,8 @@ final class EarphoneCaptureRuntime {
         guard FileManager.default.fileExists(atPath: model.appendingPathComponent("spec.json").path) else { return }
         do { wakeChime = try WakeWordChime() }
         catch { log.record("wakeword.chime", ["error": EarphoneCaptureLog.describe(error)]) }
+        do { voiceLink = try VoiceLinkConfiguration.load(from: directory.appendingPathComponent("VoiceLink.json")) }
+        catch { log.record("voicelink.configuration", ["error": EarphoneCaptureLog.describe(error)]) }
         wakeWord = WakeWordListener(hub: liveAudio, model: model,
                                     clips: directory.appendingPathComponent("WakeWordClips", isDirectory: true)) { [weak self, log] event in
             Task { @MainActor in
@@ -124,11 +134,36 @@ final class EarphoneCaptureRuntime {
                 case .candidate(let score, let clip):
                     log.record(score.wake ? "wakeword.wake" : "wakeword.candidate",
                                ["stage1": "\(score.stage1)", "stage2": score.stage2.map { "\($0)" } ?? "", "clip": clip ?? ""])
-                    if score.wake { await self?.playWakeChime() }
+                    if score.wake { await self?.wokeUp() }
                 case .failed(let error): log.record("wakeword.failed", ["error": "\(error)"])
                 }
             }
         }
+    }
+
+    /// During a conversation another wake is only speech.
+    private func wokeUp() async {
+        guard voiceCall == nil else { return }
+        if let voiceLink, let dialVoiceDesk {
+            let call = VoiceLinkCall(hub: liveAudio, configuration: voiceLink, player: VoiceLinkPlayer(), dial: dialVoiceDesk)
+            voiceCall = Task { @MainActor in
+                let began = ProcessInfo.processInfo.systemUptime
+                var notes = WakeWordChime.end
+                var outcome: [String: String]
+                do { outcome = ["reason": try await call.run()] }
+                catch {
+                    notes = WakeWordChime.failure
+                    outcome = ["error": "\(error)"]
+                }
+                outcome["seconds"] = "\(Int(ProcessInfo.processInfo.systemUptime - began))"
+                log.record("voicelink.ended", outcome)
+                closingChime = try? WakeWordChime(notes: notes)
+                closingChime?.play()
+                voiceCall = nil
+                onVoiceCallEnded?()
+            }
+        }
+        await playWakeChime()
     }
 
     /// Logs the live frames of the second after the chime started: about 50 with no discontinuity

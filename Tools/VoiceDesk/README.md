@@ -1,7 +1,7 @@
 # Voice desk bench
 
-One local web page for trying the earphone voice assistant end to end before the phone can
-do it: the earphone is connected to this Mac, and this Mac stands in for the phone.
+One local web page for trying the earphone voice assistant end to end. The earphone is connected
+to this Mac, which stands in for the phone, or to the phone, which uses this Mac for the conversation.
 
     microphone -> wake word -> voice activity + whole-utterance recognition
                -> "has the user finished?" rules -> dialogue layer -> speech -> earphone
@@ -38,6 +38,21 @@ packs of another engine, `--engine-python gpt-sovits=PATH/TO/its/python`.
 Open <http://127.0.0.1:8765>. `--input-device` and `--output-device` take a device name or
 index when the earphone is not the system default.
 
+## Through the phone
+
+`--phone CONFIG` makes the iPhone the microphone and speaker. The phone hears the wake word itself,
+connects to this Mac over the tailnet, and hangs up when the conversation ends; the bench then waits
+for the next one. The page still shows the conversation and changes the voice. Leave
+`--wakeword-model` out.
+
+`CONFIG` is a JSON file the two sides share. Keep it out of any repository:
+
+    {"host": "<this Mac's tailnet address>", "port": 8770, "token": "<a long random string>"}
+
+Copy the same file to the App's container as `EarphoneCapture/VoiceLink.json`. Without it, the phone
+only plays its chime on the wake word. The Mac has to be awake and online: when it cannot be reached,
+the phone plays the failure tone within 8 seconds. The messages are described at the top of `phone.py`.
+
 ## Turn-taking
 
 - **Is the turn over?** After 0.3 s of silence the audio so far is recognised, and the turn model hears whether it sounded finished. Surely finished waits 0.7 s, in between 1.0 s, sounding unfinished 2.0 s, a trailing "那个" or "and" 3.0 s. "等一下" and "我想一想" hold for up to a minute.
@@ -48,7 +63,8 @@ index when the earphone is not the system default.
 
 Everything the bench hears is written under `--data-dir`, one folder per run: the audio of
 every trial and turn, the recognised text, and the results. Keep that folder outside any
-repository. The server listens on 127.0.0.1 only. The only data that leaves the machine is
+repository. The page is served on 127.0.0.1 only; with `--phone`, one more port listens on the address in
+`CONFIG` and refuses any connection without its token. The only data that leaves the machine is
 the recognised text sent to the dialogue model, and web searches the model makes.
 
 ## Files
@@ -58,6 +74,7 @@ the recognised text sent to the dialogue model, and web searches the model makes
 | `rules.py` | When the user has finished speaking (`TurnListener`) and when sound during an answer is a barge-in (`BargeInMonitor`). No audio or model code; counted in frames so a recording replays the same way. Unit tests: `Tests/AgentRuntime/test_voice_desk_rules.py`. |
 | `models.py` | The wake word detector (a Python port of the reference streaming detector, "and" rule only), Silero voice activity, X-ASR, TurnSense. |
 | `audio.py` | Microphone, speaker with volume / pause / cut, and `ScriptSource`, a stand-in microphone that plays wav files on cue. |
+| `phone.py` | The phone as microphone and speaker: `PhoneSource`, `PhoneSpeaker`. The other end is `MoMoVoiceLink` in `Packages/MoMoAgentKit`. Unit tests: `Tests/AgentRuntime/test_voice_desk_phone.py`. |
 | `desk.py` | State machine, web server, results. |
 | `plan.json` | The phrases and steps shown on the page. |
 | `page.html` | The page. |

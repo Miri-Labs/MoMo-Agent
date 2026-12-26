@@ -13,6 +13,7 @@ let package = Package(
         .library(name: "MoMoSpeech", targets: ["MoMoSpeech"]),
         .library(name: "MoMoAudioDSP", targets: ["MoMoAudioDSP"]),
         .library(name: "MoMoWakeWord", targets: ["MoMoWakeWord"]),
+        .library(name: "MoMoVoiceLink", targets: ["MoMoVoiceLink"]),
     ],
     dependencies: [
         .package(path: "../MoMoAgentWeb"),
@@ -32,6 +33,7 @@ let package = Package(
             .product(name: "onnxruntime-ios", package: "onnxruntime-libs", condition: .when(platforms: [.iOS])),
             .product(name: "onnxruntime-macos", package: "onnxruntime-libs", condition: .when(platforms: [.macOS]))],
             linkerSettings: [.linkedFramework("CoreML", .when(platforms: [.iOS, .macOS])), .linkedLibrary("c++")]),
+        .target(name: "MoMoVoiceLink", dependencies: ["MoMoRecording"]),
         .testTarget(name: "MoMoContractsTests", dependencies: ["MoMoContracts"]),
         .testTarget(name: "MoMoRecordingTests", dependencies: ["MoMoContracts", "MoMoRecording", "MoMoArchive"]),
         .testTarget(name: "MoMoLinkTests", dependencies: ["MoMoContracts", "MoMoLink"]),
@@ -39,5 +41,6 @@ let package = Package(
         .testTarget(name: "MoMoSpeechTests", dependencies: ["MoMoContracts", "MoMoSpeech", "MoMoRecording"]),
         .testTarget(name: "MoMoAudioDSPTests", dependencies: ["MoMoAudioDSP"]),
         .testTarget(name: "MoMoWakeWordTests", dependencies: ["MoMoWakeWord", "MoMoRecording"]),
+        .testTarget(name: "MoMoVoiceLinkTests", dependencies: ["MoMoVoiceLink", "MoMoRecording"]),
     ]
 )
