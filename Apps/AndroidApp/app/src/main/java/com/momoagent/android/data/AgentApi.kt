@@ -429,7 +429,7 @@ class AgentApi(
         val safeFilename = URLEncoder.encode(
             filename.replace("\r", "").replace("\n", "").take(256).ifBlank { "attachment" },
             "UTF-8",
-        )
+        ).replace("+", "%20")
         val contentMediaType = runCatching { mediaType.toMediaType().toString() }
             .getOrDefault("application/octet-stream")
         val receipt: UploadedAttachmentReceipt = executeJson(
@@ -1938,8 +1938,13 @@ class AgentApi(
         if (!isSuccessful) {
             val errBody = body?.byteStream()?.use { stream ->
                 val buf = ByteArray(512)
-                val n = stream.read(buf)
-                if (n > 0) String(buf, 0, n, Charsets.UTF_8) else ""
+                var total = 0
+                while (total < buf.size) {
+                    val n = stream.read(buf, total, buf.size - total)
+                    if (n < 0) break
+                    total += n
+                }
+                if (total > 0) String(buf, 0, total, Charsets.UTF_8) else ""
             }.orEmpty()
             throw AgentHttpException(code, errBody)
         }

@@ -131,20 +131,21 @@ fun RichAttachmentPreview(
         }
         if (action == "export" && !exportedOnce) {
             exportedOnce = true
-            val payload = remoteBytes
-                ?: attachment.data?.let(::decodeBase64)
-                ?: remoteText?.toByteArray(Charsets.UTF_8)
-                ?: attachment.preview?.let(::decodeBase64)
+            val payload = resolveExportPayload(attachment, remoteBytes, remoteText)
             if (payload != null && payload.isNotEmpty()) {
                 shareAttachmentBytes(context, payload, attachment.name, attachment.mediaType)
             } else {
-                Toast.makeText(context, R.string.chat_attachment_invalid, Toast.LENGTH_SHORT).show()
+                val errorMessage = if (loadFailed) R.string.chat_load_failed else R.string.chat_attachment_invalid
+                Toast.makeText(context, errorMessage, Toast.LENGTH_SHORT).show()
             }
             onClose()
         }
     }
 
-    if (action == "export" || (loadingRemote && remoteText.isNullOrBlank() && attachment.preview == null)) {
+    if (
+        action == "export" ||
+        (loadingRemote && remoteText.isNullOrBlank() && remoteBytes == null && attachment.data == null && !hasUsablePreviewFallback(attachment))
+    ) {
         GlassDialog(
             onDismiss = onClose,
             title = attachment.name.ifBlank { stringResource(R.string.attachment_preview) },
@@ -159,7 +160,13 @@ fun RichAttachmentPreview(
         return
     }
 
-    if (loadFailed && remoteText.isNullOrBlank() && remoteBytes == null && attachment.preview == null) {
+    if (
+        loadFailed &&
+        remoteText.isNullOrBlank() &&
+        remoteBytes == null &&
+        attachment.data == null &&
+        !hasUsablePreviewFallback(attachment)
+    ) {
         GlassDialog(
             onDismiss = onClose,
             title = attachment.name.ifBlank { stringResource(R.string.attachment_preview) },
@@ -208,6 +215,19 @@ fun RichAttachmentPreview(
         else -> BasicAttachmentDialog(resolved, remoteBytes, onClose)
     }
 }
+
+internal fun hasUsablePreviewFallback(attachment: AgentAttachment): Boolean =
+    attachment.kind == "image" && !attachment.isVideoDocument && !attachment.preview.isNullOrBlank()
+
+internal fun resolveExportPayload(
+    attachment: AgentAttachment,
+    remoteBytes: ByteArray?,
+    remoteText: String?,
+    decodeInlineData: (String) -> ByteArray? = ::decodeBase64,
+): ByteArray? =
+    remoteBytes?.takeIf { it.isNotEmpty() }
+        ?: attachment.data?.let(decodeInlineData)?.takeIf { it.isNotEmpty() }
+        ?: remoteText?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
 
 private fun isTextLikeAttachment(item: AgentAttachment): Boolean {
     if (item.isHTMLDocument || item.isMarkdownDocument) return true

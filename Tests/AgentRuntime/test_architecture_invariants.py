@@ -2249,6 +2249,38 @@ class ProductStore:
         good_story_pres = pres_src.replace("    private func handleStoryURL(", fixed_story_snippet + "\n    private func handleStoryURL(", 1)
         self.assertEqual(INV._find_attachment_preview_hygiene_violations(att_src, good_story_pres), [])
 
+        # Mutation 5 (Android AttachmentViewer.kt): positive control + export preview fallback, paren-in-string,
+        # and loadFailed preview-null variants (including reversed null ==, grouped parens, and isNullOrBlank).
+        good_android_viewer = """
+        @Composable
+        fun RichAttachmentPreview(attachment: AgentAttachment, action: String) {
+            if (attachment.name != "(" && action == "export" && !exportedOnce) {
+                Log.d("att", "hasPreview=${attachment.preview != null}")
+                val payload = remoteBytes ?: attachment.data?.let(::decodeBase64)
+                if (payload != null) { shareAttachmentBytes(context, payload, attachment.name, attachment.mediaType) }
+            }
+            val hasImagePreviewFallback = attachment.kind == "image" && !attachment.isVideoDocument && attachment.preview != null
+            if (loadFailed && remoteText.isNullOrBlank() && remoteBytes == null && !hasImagePreviewFallback) {
+                GlassDialog(onDismiss = onClose, onConfirm = { reloadNonce += 1 }) { Text(stringResource(R.string.chat_load_failed)) }
+                return
+            }
+        }
+        """
+        self.assertEqual(INV._find_attachment_preview_hygiene_violations(att_src, pres_src, good_android_viewer), [])
+        bad_export_and_retry = good_android_viewer.replace(
+            "attachment.data?.let(::decodeBase64)",
+            "attachment.data?.let(::decodeBase64) ?: attachment.preview?.let(::decodeBase64)",
+            1,
+        ).replace("!hasImagePreviewFallback", "attachment.preview == null", 1)
+        v5 = INV._find_attachment_preview_hygiene_violations(att_src, pres_src, bad_export_and_retry)
+        self.assertTrue(any("export path" in v and "attachment.preview" in v for v in v5), v5)
+        self.assertTrue(any("loadFailed" in v and "attachment.preview == null" in v for v in v5), v5)
+        for bad_clause in ("null == attachment.preview", "(remoteBytes == null && attachment.preview == null)", "attachment.preview.isNullOrBlank()"):
+            v_variant = INV._find_attachment_preview_hygiene_violations(
+                att_src, pres_src, good_android_viewer.replace("!hasImagePreviewFallback", bad_clause, 1)
+            )
+            self.assertTrue(any("loadFailed" in v for v in v_variant), (bad_clause, v_variant))
+
     def test_architecture_invariant_helpers_are_wired_tested_and_ratcheted(self) -> None:
         """Enforce CODING_STANDARDS.md §6 mechanically: every `_find_*_violations` helper must be
         wired into `main()` and exercised in this test module, and inline raw-substring `check("..." in ...)`
@@ -2643,6 +2675,158 @@ def main() -> int:
                 mac_app.replace("performPasteInKeyWindow()", "false"),
             )
         )
+
+    def test_android_chat_bridge_feature_parity_guard_is_falsifiable(self) -> None:
+        chat_js = (ROOT / "Apps/iPhoneApp/Features/Assistant/Rendering/Web/chat.js").read_text(encoding="utf-8")
+        bridge_js = (ROOT / "Apps/AndroidApp/app/src/main/assets/chat/android-bridge.js").read_text(encoding="utf-8")
+        chat_screen_kt = (ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt").read_text(encoding="utf-8")
+
+        # Positive control 1: current repo passes cleanly.
+        self.assertEqual(INV._find_android_chat_bridge_feature_parity_violations(chat_js, bridge_js, chat_screen_kt), [])
+
+        # Canonical enabled & gated variants so mutations stay falsifiable whether repo enables Android Reply or not.
+        js_with_android_reply = chat_js.replace(
+            "return !isAndroidPlatform() && hasReplyableProse(part?.text || '');",
+            "return hasReplyableProse(part?.text || '');",
+            1,
+        ).replace(
+            "const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);",
+            "const canShowReply = hasReplyableProse(copyText);",
+            1,
+        )
+        js_gated_off = js_with_android_reply.replace(
+            "return hasReplyableProse(part?.text || '');",
+            "return !isAndroidPlatform() && hasReplyableProse(part?.text || '');",
+            1,
+        ).replace(
+            "const canShowReply = hasReplyableProse(copyText);",
+            "const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);",
+            1,
+        )
+        kt_without_reply = chat_screen_kt.replace('"replyToMessage"', '"replyToMessageDisabled"')
+
+        # Mutation 1 (PR #317 Blocking #1, plus multi-line comma case & char literal inside when(type)):
+        kt_with_reply = kt_without_reply.replace(
+            '"copy" ->',
+            '"quoteAlias",\n                "replyToMessage"\n                -> { val q = \'"\'; val b = \'{\'; }\n                "copy" ->',
+            1,
+        )
+        v1 = INV._find_android_chat_bridge_feature_parity_violations(js_gated_off, bridge_js, kt_with_reply)
+        self.assertTrue(any("isActionTriggerEligiblePart" in v for v in v1), v1)
+        self.assertTrue(any("openReactionPopoverFor" in v for v in v1), v1)
+
+        # Positive control 2: enabling Reply in chat.js alongside ChatScreen.kt handler passes, even with
+        # an unrelated !isAndroidPlatform() conditional elsewhere in openReactionPopoverFor.
+        js_with_unrelated_platform_check = js_with_android_reply.replace(
+            "const canShowReply = hasReplyableProse(copyText);",
+            "const canShowReply = hasReplyableProse(copyText);\n    const hoverHint = !isAndroidPlatform();",
+            1,
+        )
+        self.assertEqual(
+            INV._find_android_chat_bridge_feature_parity_violations(
+                js_with_unrelated_platform_check, bridge_js, kt_with_reply
+            ),
+            [],
+        )
+
+        # Mutation 2 (reverse drift): chat.js enables Reply on Android without a ChatScreen.kt handler.
+        v2 = INV._find_android_chat_bridge_feature_parity_violations(js_with_android_reply, bridge_js, kt_without_reply)
+        self.assertTrue(any("without a 'replyToMessage' handler" in v for v in v2), v2)
+
+        # Mutation 3: android-bridge.js drops an event that ChatScreen.kt handles.
+        bad_bridge = bridge_js.replace("'bubbleRegions'", "'bubbleRegions', 'messageFeedback'", 1)
+        v3 = INV._find_android_chat_bridge_feature_parity_violations(chat_js, bad_bridge, chat_screen_kt)
+        self.assertTrue(any("messageFeedback" in v and "IGNORED_EVENTS" in v for v in v3), v3)
+
+    def test_gateway_shutdown_hygiene_guard_is_falsifiable(self) -> None:
+        gateway_src = (ROOT / "Apps/MacApp/Runtime/superagent_gateway.py").read_text(encoding="utf-8")
+        agy_src = (ROOT / "Apps/MacApp/Runtime/backends/agy/gateway.py").read_text(encoding="utf-8")
+
+        # Positive control 1: current repo passes cleanly.
+        self.assertEqual(INV._find_gateway_shutdown_hygiene_violations(gateway_src, agy_src), [])
+
+        # Mutation 1: replacing cancellation with `= None` (still referencing attr) fails on SuperAgentGateway.
+        v1 = INV._find_gateway_shutdown_hygiene_violations(
+            gateway_src.replace(
+                "        if self._today_lazy_probe_task is not None and not self._today_lazy_probe_task.done():\n"
+                "            self._today_lazy_probe_task.cancel()\n"
+                "            with suppress(asyncio.CancelledError, Exception):\n"
+                "                await self._today_lazy_probe_task\n",
+                "        self._today_lazy_probe_task = None\n",
+                1,
+            ),
+            agy_src,
+        )
+        self.assertTrue(any("_today_lazy_probe_task" in v for v in v1), v1)
+
+        # Mutation 2: forgetting AgyGateway plural task sets & _active_stops fails.
+        v2 = INV._find_gateway_shutdown_hygiene_violations(
+            gateway_src,
+            agy_src.replace(
+                "        for ev in list(self._active_stops.values()):\n            ev.set()\n"
+                "        tracked = list(self._chat_tasks | self._proactive_tasks | self._worker_tasks)\n",
+                "        tracked = []\n",
+                1,
+            ),
+        )
+        for missing in ("_active_stops", "_chat_tasks", "_proactive_tasks", "_worker_tasks"):
+            self.assertTrue(any(missing in v for v in v2), (missing, v2))
+
+        # Mutation 3 (PR #317 ca4cc212 & lock/ordering bugs): single positive control + derived bad mutations.
+        good_bg = """
+import asyncio, threading
+class SuperAgentGateway:
+    def __init__(self):
+        self._stopping = False
+        self._bg_thread_lock = threading.Lock()
+        self._bg_thread_events = set()
+    def _bg_thread_call(self, fn, *args, **kwargs):
+        done = threading.Event()
+        with self._bg_thread_lock:
+            if self._stopping:
+                return None
+            self._bg_thread_events.add(done)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            done.set()
+            with self._bg_thread_lock:
+                self._bg_thread_events.discard(done)
+    async def _loop(self):
+        await asyncio.to_thread(self._bg_thread_call, lambda: None)
+    async def on_cleanup(self, _):
+        with self._bg_thread_lock:
+            self._stopping = True
+            pending = list(self._bg_thread_events)
+        return pending
+"""
+        self.assertEqual(INV._find_gateway_shutdown_hygiene_violations(good_bg, agy_src), [])
+
+        # 3a: unlocked worker & on_cleanup + missing _stopping guard.
+        unlocked_bg = good_bg.replace("with self._bg_thread_lock:", "if True:").replace("if self._stopping:\n                return None\n", "")
+        v3a = INV._find_gateway_shutdown_hygiene_violations(unlocked_bg, agy_src)
+        self.assertTrue(any("_bg_thread_call" in v and "lock" in v for v in v3a), v3a)
+        self.assertTrue(any("_stopping" in v for v in v3a), v3a)
+        self.assertTrue(any("on_cleanup" in v and "_bg_thread_events" in v for v in v3a), v3a)
+
+        # 3b: mismatched locks across worker vs on_cleanup.
+        mismatched_bg = good_bg.replace("with self._bg_thread_lock:\n            self._stopping = True", "with self._other_lock:\n            self._stopping = True", 1)
+        v3b = INV._find_gateway_shutdown_hygiene_violations(mismatched_bg, agy_src)
+        self.assertTrue(any("different lock" in v for v in v3b), v3b)
+
+        # 3c: _stopping checked only AFTER fn() (in finally) and set AFTER reading pending in on_cleanup.
+        late_stop_bg = good_bg.replace(
+            "if self._stopping:\n                return None\n            ", "", 1
+        ).replace(
+            "self._bg_thread_events.discard(done)", "self._bg_thread_events.discard(done)\n                if self._stopping:\n                    return None", 1
+        ).replace(
+            "self._stopping = True\n            pending = list(self._bg_thread_events)",
+            "pending = list(self._bg_thread_events)\n            self._stopping = True",
+            1,
+        )
+        v3c = INV._find_gateway_shutdown_hygiene_violations(late_stop_bg, agy_src)
+        self.assertTrue(any("_bg_thread_call" in v and "_stopping" in v for v in v3c), v3c)
+        self.assertTrue(any("on_cleanup" in v and "_stopping" in v for v in v3c), v3c)
 
 
 if __name__ == "__main__":

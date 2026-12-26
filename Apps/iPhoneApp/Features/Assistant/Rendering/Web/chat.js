@@ -451,7 +451,7 @@
   function isActionTriggerEligiblePart(turn, part) {
     if (!isSettledAssistantPart(turn, part)) return false;
     if (latest?.chatFeedbackSupported !== false) return true;
-    return !isAndroidPlatform() && hasReplyableProse(part?.text || '');
+    return hasReplyableProse(part?.text || '');
   }
   function reactionLabel(rid) {
     return ({
@@ -528,7 +528,7 @@
   }
   function openReactionPopoverFor(messageID, row, wrap, turnNode, copyText) {
     const supportsFeedback = latest?.chatFeedbackSupported !== false;
-    const canShowReply = !isAndroidPlatform() && hasReplyableProse(copyText);
+    const canShowReply = hasReplyableProse(copyText);
     if (!messageID || !row || !wrap || (!supportsFeedback && !canShowReply)) return;
     closeReactionPopover();
     const currentReaction = resolvedReactionForMessageID(messageID);

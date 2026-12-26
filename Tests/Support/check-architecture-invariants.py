@@ -26,8 +26,34 @@ def read(rel: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+_CHAR_LITERAL_RE = re.compile(r"'(?:\\u[0-9a-fA-F]{4}|\\.|[^'\\\n])'")
+
+
+def _skip_c_string_or_char(source: str, idx: int) -> int:
+    """If `source[idx]` begins a raw `\"\"\"...\"\"\"`, `\"...\"`, or char `'...'` literal, return index after it; else `idx`."""
+    n = len(source)
+    if source.startswith('"""', idx):
+        end = source.find('"""', idx + 3)
+        return n if end == -1 else end + 3
+    if source[idx] == '"':
+        i = idx + 1
+        while i < n:
+            if source[i] == "\\":
+                i += 2
+                continue
+            if source[i] == '"':
+                return i + 1
+            i += 1
+        return n
+    if source[idx] == "'":
+        m = _CHAR_LITERAL_RE.match(source, idx)
+        if m:
+            return m.end()
+    return idx
+
+
 def _extract_brace_block(source: str, open_brace_idx: int) -> tuple[str, int] | None:
-    """Return `(block_text, close_brace_idx)` starting at `{`, skipping comments and strings."""
+    """Return `(block_text, close_brace_idx)` starting at `{`, skipping comments and string/char literals."""
     if open_brace_idx < 0 or open_brace_idx >= len(source) or source[open_brace_idx] != "{":
         return None
     depth = 0
@@ -43,17 +69,11 @@ def _extract_brace_block(source: str, open_brace_idx: int) -> tuple[str, int] | 
             end = source.find("*/", i + 2)
             i = n if end == -1 else end + 2
             continue
-        if ch == '"':
-            i += 1
-            while i < n:
-                if source[i] == "\\":
-                    i += 2
-                    continue
-                if source[i] == '"':
-                    i += 1
-                    break
-                i += 1
-            continue
+        if ch in "\"'":
+            nxt = _skip_c_string_or_char(source, i)
+            if nxt != i:
+                i = nxt
+                continue
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -2973,23 +2993,31 @@ def _strip_c_style_comments(source: str) -> str:
 
 
 def _extract_balanced_parens(source: str, open_paren_idx: int) -> tuple[str, int] | None:
-    """Return `(paren_text, close_paren_idx)` starting at `(`, assuming comments/strings stripped."""
+    """Return `(paren_text, close_paren_idx)` starting at `(`, skipping quoted string/char literals."""
     if open_paren_idx < 0 or open_paren_idx >= len(source) or source[open_paren_idx] != "(":
         return None
     depth = 0
-    for i in range(open_paren_idx, len(source)):
+    i = open_paren_idx
+    n = len(source)
+    while i < n:
         ch = source[i]
+        if ch in "\"'":
+            nxt = _skip_c_string_or_char(source, i)
+            if nxt != i:
+                i = nxt
+                continue
         if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
             if depth == 0:
                 return source[open_paren_idx : i + 1], i
+        i += 1
     return None
 
 
-def _split_top_level_or_clauses(expr: str) -> list[str]:
-    """Split a Swift boolean expression on top-level `||` outside nested parens/braces/brackets."""
+def _split_top_level_or_clauses(expr: str, op: str = "||") -> list[str]:
+    """Split a Swift/Kotlin boolean expression on top-level `op` (`||` or `&&`) outside nested parens/braces/brackets/strings."""
     clauses: list[str] = []
     start = 0
     paren = 0
@@ -2999,6 +3027,11 @@ def _split_top_level_or_clauses(expr: str) -> list[str]:
     n = len(expr)
     while i < n:
         ch = expr[i]
+        if ch in "\"'":
+            nxt = _skip_c_string_or_char(expr, i)
+            if nxt != i:
+                i = nxt
+                continue
         if ch == "(":
             paren += 1
         elif ch == ")":
@@ -3011,14 +3044,32 @@ def _split_top_level_or_clauses(expr: str) -> list[str]:
             bracket += 1
         elif ch == "]":
             bracket = max(0, bracket - 1)
-        elif paren == 0 and brace == 0 and bracket == 0 and expr.startswith("||", i):
+        elif paren == 0 and brace == 0 and bracket == 0 and expr.startswith(op, i):
             clauses.append(expr[start:i])
-            i += 2
+            i += len(op)
             start = i
             continue
         i += 1
     clauses.append(expr[start:])
     return [c.strip() for c in clauses if c.strip()]
+
+
+def _flatten_top_level_and_clauses(expr: str) -> list[str]:
+    """Recursively unwrap balanced outer parens and split on top-level `&&`."""
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        ex = _extract_balanced_parens(s, 0)
+        if ex and ex[1] == len(s) - 1:
+            s = s[1:-1].strip()
+        else:
+            break
+    parts = _split_top_level_or_clauses(s, op="&&")
+    if len(parts) == 1:
+        return parts
+    out: list[str] = []
+    for part in parts:
+        out.extend(_flatten_top_level_and_clauses(part))
+    return out
 
 
 def _extract_swift_top_level_returns(block: str) -> list[str]:
@@ -4020,6 +4071,7 @@ def _find_conversation_events_migration_parity_violations(conv_store_src: str) -
 def _find_attachment_preview_hygiene_violations(
     attachment_swift: str,
     presentation_swift: str,
+    android_attachment_viewer_kt: str | None = None,
 ) -> list[str]:
     """Enforce CODING_STANDARDS.md §5 Large-Payload Attachment Preview & §3 Honest Loading UI:
     1. `AgentAttachment.isImmersiveStory` scans only a bounded header `.prefix(...)`, never full `text.lowercased()`.
@@ -4029,6 +4081,8 @@ def _find_attachment_preview_hygiene_violations(
        the spinner on `loadingRemote` rather than an unconditional `else` fallback.
     5. Any `#if os(macOS)` Story container rendering native loading/retry UI on a dark charcoal surface
        must set `.preferredColorScheme(.dark)`.
+    6. Android `AttachmentViewer.kt` (when present) must not fall back to `attachment.preview` on `action == "export"`,
+       and must not suppress `loadFailed` retry UI via an unguarded top-level `&& attachment.preview == null`.
     """
     violations: list[str] = []
 
@@ -4148,6 +4202,49 @@ def _find_attachment_preview_hygiene_violations(
                         f"AttachmentPresentation.swift:ClientAttachmentPreview.{member_name}: "
                         "`#if os(macOS)` dark charcoal Story container rendering native loading/retry chrome "
                         "must set `.preferredColorScheme(.dark)`"
+                    )
+
+    # 6. Android sibling parity (AttachmentViewer.kt when present): never export thumbnail `preview` bytes
+    #    under the full attachment filename/MIME and never hide retryable `loadFailed` UI behind an
+    #    unguarded `&& attachment.preview == null` (Mac video deliverables always include a JPEG poster).
+    if android_attachment_viewer_kt is not None:
+        kt_code = _strip_c_comments(android_attachment_viewer_kt)
+        export_preview_fallback_re = re.compile(
+            r"(?:(?:\?:|\bpayload\s*=|\bbytes\s*=)\s*(?:resolved|attachment)\s*\.\s*preview\b"
+            r"|\b(?:resolved|attachment)\s*\.\s*preview\s*\??\.\s*(?:let\s*[({][^\n;]*decodeBase64|toByteArray)"
+            r"|decodeBase64\s*\(\s*(?:resolved|attachment)\s*\.\s*preview\b)"
+        )
+        preview_null_conjunct_re = re.compile(
+            r"^(?:(?:resolved|attachment)\s*\.\s*preview\s*==\s*null"
+            r"|null\s*==\s*(?:resolved|attachment)\s*\.\s*preview"
+            r"|(?:resolved|attachment)\s*\.\s*preview\s*\.\s*isNullOr(?:Blank|Empty)\s*\(\s*\))$"
+        )
+        for if_match in re.finditer(r"\bif\s*\(", kt_code):
+            cond_ex = _extract_balanced_parens(kt_code, if_match.end() - 1)
+            if not cond_ex:
+                continue
+            cond_text, cond_end = cond_ex
+            after_cond = kt_code[cond_end + 1 :]
+            brace_m = re.match(r"\s*\{", after_cond)
+            if not brace_m:
+                continue
+            body_ex = _extract_brace_block(after_cond, brace_m.end() - 1)
+            if not body_ex:
+                continue
+            body_text = body_ex[0]
+            if re.search(r'\baction\s*==\s*"export"|"export"\s*==\s*action\b', cond_text):
+                if "shareAttachmentBytes(" in body_text and export_preview_fallback_re.search(body_text):
+                    violations.append(
+                        "AttachmentViewer.kt: export path must not fall back to `attachment.preview` "
+                        "(failed remote video/document fetches would export JPEG thumbnail bytes under the original filename/MIME)"
+                    )
+            if "loadFailed" in cond_text and (
+                "reloadNonce" in body_text or "chat_load_failed" in body_text or "chat_retry" in body_text
+            ):
+                if any(preview_null_conjunct_re.fullmatch(c) for c in _flatten_top_level_and_clauses(cond_text)):
+                    violations.append(
+                        "AttachmentViewer.kt: `loadFailed` retry dialog must not gate on unguarded "
+                        "`&& attachment.preview == null` (Mac videos always carry a JPEG poster in `preview` and silently lose retry UI)"
                     )
 
     return violations
@@ -4511,6 +4608,397 @@ def _find_mac_composer_attachment_violations(
         violations.append("ChatRendererView.swift must call unregisterDraggedTypes() on ChatWKWebView")
     if not re.search(r"\bperformPasteInKeyWindow\s*\(\s*\)", mac_app):
         violations.append("MoMoAgentMacApp.swift must route Edit -> Paste through MacComposerPasteRegistry.performPasteInKeyWindow()")
+    return violations
+
+
+def _extract_kotlin_when_string_cases(when_body: str) -> set[str]:
+    """Extract top-level string-literal case labels preceding `->` inside a Kotlin `when (type) { ... }` block."""
+    if when_body.startswith("{") and when_body.endswith("}"):
+        when_body = when_body[1:-1]
+    tokens: list[tuple[str, str]] = []
+    depth = 0
+    i = 0
+    n = len(when_body)
+    while i < n:
+        ch = when_body[i]
+        if ch in "\"'":
+            nxt = _skip_c_string_or_char(when_body, i)
+            if nxt != i:
+                if depth == 0 and ch == '"':
+                    raw = when_body[i:nxt]
+                    val = raw[3:-3] if raw.startswith('"""') else raw[1:-1]
+                    tokens.append(("STR", val))
+                i = nxt
+                continue
+        if ch in "{([":
+            depth += 1
+            if depth == 1:
+                tokens.append(("OTHER", ch))
+        elif ch in "})]":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if when_body.startswith("->", i):
+                tokens.append(("ARROW", "->"))
+                i += 2
+                continue
+            if ch == ",":
+                tokens.append(("COMMA", ","))
+            elif not ch.isspace():
+                j = i + 1
+                while j < n and not when_body[j].isspace() and when_body[j] not in "\"'{([})]," and not when_body.startswith("->", j):
+                    j += 1
+                tokens.append(("OTHER", when_body[i:j]))
+                i = j
+                continue
+        i += 1
+    events: set[str] = set()
+    for idx, (kind, _) in enumerate(tokens):
+        if kind != "ARROW":
+            continue
+        k = idx - 1
+        while k >= 0 and tokens[k][0] == "STR":
+            label = tokens[k][1]
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", label):
+                events.add(label)
+            if k >= 2 and tokens[k - 1][0] == "COMMA":
+                k -= 2
+            else:
+                break
+    return events
+
+
+def _find_android_chat_bridge_feature_parity_violations(
+    chat_js: str,
+    android_bridge_js: str,
+    android_chat_screen_kt: str,
+) -> list[str]:
+    """Enforce bidirectional WebView emitter <-> Android consumer parity across chat.js, android-bridge.js, and ChatScreen.kt."""
+    violations: list[str] = []
+    cleaned_kt = _strip_c_comments(android_chat_screen_kt)
+    anchor_events = {"readingPosition", "copy", "link", "retryMessage", "messageFeedback", "choiceDecision", "replyToMessage"}
+    handled_events: set[str] | None = None
+    first_cases: set[str] | None = None
+    for when_match in re.finditer(r"\bwhen\s*\(\s*type\s*\)\s*\{", cleaned_kt):
+        when_block = _extract_brace_block(cleaned_kt, when_match.end() - 1)
+        if not when_block:
+            continue
+        cases = _extract_kotlin_when_string_cases(when_block[0])
+        if first_cases is None:
+            first_cases = cases
+        if cases & anchor_events:
+            handled_events = cases
+            break
+    if handled_events is None:
+        handled_events = first_cases
+    if handled_events is None:
+        return ["ChatScreen.kt: missing `when (type)` WebView bridge dispatcher"]
+
+    ignored_events, _ = _extract_js_ignored_events(android_bridge_js)
+    for event_name in sorted(handled_events & ignored_events):
+        violations.append(
+            f"android-bridge.js drops '{event_name}' in IGNORED_EVENTS even though Android ChatScreen.kt handles it"
+        )
+
+    cleaned_js = _strip_js_comments(chat_js)
+    fn_bodies: dict[str, str] = {}
+    for fn_name in ("isActionTriggerEligiblePart", "openReactionPopoverFor"):
+        fn_match = re.search(rf"\bfunction\s+{fn_name}\s*\([^)]*\)\s*\{{", cleaned_js)
+        fn_block = _extract_brace_block(cleaned_js, fn_match.end() - 1) if fn_match else None
+        if not fn_block:
+            violations.append(f"chat.js: missing `function {fn_name}(...)`")
+            return violations
+        fn_bodies[fn_name] = fn_block[0]
+
+    # Scope `!isAndroidPlatform()` checks to the reply-eligibility statement itself to avoid false positives
+    # from unrelated platform conditionals elsewhere in openReactionPopoverFor.
+    trigger_body = fn_bodies["isActionTriggerEligiblePart"]
+    trigger_tail = trigger_body.split("chatFeedbackSupported", 1)[-1]
+    trigger_excludes_android = bool(
+        re.search(r"!\s*isAndroidPlatform\s*\(\s*\)|if\s*\(\s*isAndroidPlatform\s*\(\s*\)\s*\)\s*return\s+false", trigger_tail)
+    )
+    can_show_m = re.search(r"\b(?:const|let|var)\s+canShowReply\s*=([^;]+);", fn_bodies["openReactionPopoverFor"])
+    if not can_show_m:
+        violations.append("chat.js:openReactionPopoverFor: missing `canShowReply` declaration")
+        return violations
+    popover_excludes_android = bool(re.search(r"!\s*isAndroidPlatform\s*\(\s*\)", can_show_m.group(1)))
+
+    android_handles_reply = "replyToMessage" in handled_events
+    for fn_name, excludes_android, label in (
+        ("isActionTriggerEligiblePart", trigger_excludes_android, "reply trigger"),
+        ("openReactionPopoverFor", popover_excludes_android, "`canShowReply` / `popoverReply`"),
+    ):
+        if android_handles_reply and excludes_android:
+            violations.append(
+                f"chat.js:{fn_name} still gates {label} behind `!isAndroidPlatform()` "
+                "even though Android ChatScreen.kt handles 'replyToMessage'"
+            )
+        elif not android_handles_reply and not excludes_android:
+            violations.append(
+                f"chat.js:{fn_name} exposes {label} on Android without a 'replyToMessage' handler in ChatScreen.kt"
+            )
+
+    return violations
+
+
+_SHUTDOWN_MUT_OPS = frozenset({"add", "discard", "remove", "append", "pop", "clear", "update"})
+
+
+def _find_gateway_shutdown_hygiene_violations(
+    gateway_src: str,
+    agy_gateway_src: str,
+) -> list[str]:
+    """Verify gateway on_cleanup cancels every tracked task/task-set, sets every stop Event/dict,
+    and shares one lock + pre-call `_stopping` ordering for any collection shared with asyncio.to_thread workers."""
+    violations: list[str] = []
+
+    def _self_attr(node: ast.AST, attr: str | None = None) -> str | None:
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+            and (attr is None or node.attr == attr)
+        ):
+            return node.attr
+        return None
+
+    def _expr_uses_attr_or_var(node: ast.AST, target_attr: str, derived: set[str]) -> bool:
+        return any(
+            _self_attr(n, target_attr) is not None or (isinstance(n, ast.Name) and n.id in derived)
+            for n in ast.walk(node)
+        )
+
+    def _method_invokes_on_self_attr(fn: ast.AST, target_attr: str, method_name: str) -> bool:
+        derived: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Assign) and _expr_uses_attr_or_var(n.value, target_attr, derived):
+                    for tgt in n.targets:
+                        for name in _extract_assigned_names(tgt):
+                            if name not in derived:
+                                derived.add(name)
+                                changed = True
+                elif isinstance(n, ast.For) and _expr_uses_attr_or_var(n.iter, target_attr, derived):
+                    for name in _extract_assigned_names(n.target):
+                        if name not in derived:
+                            derived.add(name)
+                            changed = True
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == method_name:
+                recv = n.func.value
+                if _self_attr(recv, target_attr) is not None or (isinstance(recv, ast.Name) and recv.id in derived):
+                    return True
+        return False
+
+    def _analyze_method_locks(fn: ast.AST, param_names: set[str]) -> dict[str, object]:
+        mut_locks: dict[str, list[frozenset[str]]] = {}
+        read_locks: dict[str, list[tuple[int, frozenset[str]]]] = {}
+        stopping_guards: list[tuple[int, frozenset[str]]] = []
+        stopping_sets: list[tuple[int, frozenset[str]]] = []
+        param_call_lines: list[int] = []
+
+        def visit(node: ast.AST, locks: frozenset[str]) -> None:
+            if isinstance(node, (ast.With, ast.AsyncWith)):
+                added = frozenset(
+                    name
+                    for item in node.items
+                    if (name := _self_attr(item.context_expr)) is not None
+                )
+                for item in node.items:
+                    visit(item.context_expr, locks)
+                next_locks = locks | added
+                for stmt in node.body:
+                    visit(stmt, next_locks)
+                return
+            if isinstance(node, ast.If):
+                if any(_self_attr(n, "_stopping") is not None for n in ast.walk(node.test)) and any(
+                    isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(ast.Module(body=node.body, type_ignores=[]))
+                ):
+                    stopping_guards.append((node.lineno, locks))
+            elif isinstance(node, ast.Assign):
+                if (
+                    isinstance(node.value, ast.Constant)
+                    and node.value.value is True
+                    and any(_self_attr(t, "_stopping") is not None for t in node.targets)
+                ):
+                    stopping_sets.append((node.lineno, locks))
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in param_names:
+                    param_call_lines.append(node.lineno)
+                if isinstance(node.func, ast.Attribute) and node.func.attr in _SHUTDOWN_MUT_OPS:
+                    col = _self_attr(node.func.value)
+                    if col:
+                        mut_locks.setdefault(col, []).append(locks)
+                        for arg in node.args:
+                            visit(arg, locks)
+                        for kw in node.keywords:
+                            visit(kw.value, locks)
+                        return
+            attr = _self_attr(node)
+            if attr and isinstance(getattr(node, "ctx", None), ast.Load):
+                read_locks.setdefault(attr, []).append((node.lineno, locks))
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child, locks)
+
+        visit(fn, frozenset())
+        return {
+            "mut_locks": mut_locks,
+            "read_locks": read_locks,
+            "stopping_guards": stopping_guards,
+            "stopping_sets": stopping_sets,
+            "param_call_lines": param_call_lines,
+        }
+
+    for rel_name, src, class_name in (
+        ("superagent_gateway.py", gateway_src, "SuperAgentGateway"),
+        ("backends/agy/gateway.py", agy_gateway_src, "AgyGateway"),
+    ):
+        try:
+            tree = ast.parse(src, filename=rel_name)
+        except SyntaxError as exc:
+            violations.append(f"{rel_name}: syntax error while checking shutdown hygiene ({exc})")
+            continue
+        cls = _find_class_ast(tree, class_name)
+        if cls is None:
+            violations.append(f"{rel_name}: missing class {class_name}")
+            continue
+        methods = {
+            n.name: n
+            for n in cls.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        if "on_cleanup" not in methods:
+            violations.append(f"{rel_name}:{class_name}: missing on_cleanup method")
+            continue
+
+        # Transitive closure of self.<helper>() methods reachable from on_cleanup.
+        cleanup_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        seen_methods: set[str] = set()
+        queue = ["on_cleanup"]
+        while queue:
+            mname = queue.pop()
+            if mname in seen_methods or mname not in methods:
+                continue
+            seen_methods.add(mname)
+            mnode = methods[mname]
+            cleanup_nodes.append(mnode)
+            for n in ast.walk(mnode):
+                if isinstance(n, ast.Call):
+                    callee = _self_attr(n.func)
+                    if callee in methods and callee not in seen_methods:
+                        queue.append(callee)
+
+        # Single pass over class AST: discover tracked tasks/task-sets, stop events/dicts, and to_thread helpers.
+        task_attrs: set[str] = set()
+        stop_attrs: set[str] = set()
+        to_thread_helpers: set[str] = set()
+        for node in ast.walk(cls):
+            if isinstance(node, ast.AnnAssign):
+                attr = _self_attr(node.target)
+                ann_src = ast.unparse(node.annotation) if node.annotation is not None else ""
+                if attr and "Task" in ann_src and (
+                    attr.endswith(("_task", "_tasks")) or attr in {"_tasks", "_reading_cover_backfill_draining"}
+                ):
+                    task_attrs.add(attr)
+                if attr and "Event" in ann_src and attr.endswith(("_stop", "_stops")):
+                    stop_attrs.add(attr)
+            elif isinstance(node, ast.Assign):
+                call_attr = (
+                    node.value.func.attr
+                    if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute)
+                    else None
+                )
+                for tgt in node.targets:
+                    attr = _self_attr(tgt)
+                    if not attr:
+                        continue
+                    if call_attr == "create_task" and attr.endswith("_task"):
+                        task_attrs.add(attr)
+                    elif call_attr == "Event" and attr.endswith(("_stop", "_stops")):
+                        stop_attrs.add(attr)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "to_thread"
+                and node.args
+            ):
+                target_name = _self_attr(node.args[0])
+                if target_name in methods:
+                    to_thread_helpers.add(target_name)
+
+        for attr in sorted(task_attrs):
+            if not any(_method_invokes_on_self_attr(m, attr, "cancel") for m in cleanup_nodes):
+                violations.append(
+                    f"{rel_name}:{class_name}: tracked task `self.{attr}` is never cancelled in on_cleanup"
+                )
+        for attr in sorted(stop_attrs):
+            if not any(_method_invokes_on_self_attr(m, attr, "set") for m in cleanup_nodes):
+                violations.append(
+                    f"{rel_name}:{class_name}: stop event `self.{attr}` is never `.set()` in on_cleanup"
+                )
+
+        # Shared cross-thread collections between asyncio.to_thread(self.<helper>, ...) and on_cleanup.
+        cleanup_analyses = {m.name: _analyze_method_locks(m, set()) for m in cleanup_nodes}
+        for helper_name in sorted(to_thread_helpers):
+            helper_node = methods[helper_name]
+            param_names = {a.arg for a in helper_node.args.args[1:]}
+            h_info = _analyze_method_locks(helper_node, param_names)
+            mut_locks_map: dict[str, list[frozenset[str]]] = h_info["mut_locks"]  # type: ignore[assignment]
+            param_call_lines: list[int] = h_info["param_call_lines"]  # type: ignore[assignment]
+            stopping_guards: list[tuple[int, frozenset[str]]] = h_info["stopping_guards"]  # type: ignore[assignment]
+            for col_attr, h_lock_sets in sorted(mut_locks_map.items()):
+                readers = [
+                    (cname, analysis["read_locks"][col_attr], analysis["stopping_sets"])  # type: ignore[index]
+                    for cname, analysis in cleanup_analyses.items()
+                    if col_attr in analysis["read_locks"]  # type: ignore[operator]
+                ]
+                if not readers:
+                    continue
+                if any(not ls for ls in h_lock_sets):
+                    violations.append(
+                        f"{rel_name}:{class_name}.{helper_name}: mutates `self.{col_attr}` from a to_thread worker "
+                        "without holding a `with self.<lock>:` guard (races on_cleanup)"
+                    )
+                common_locks = set.intersection(*(set(ls) for ls in h_lock_sets)) if all(h_lock_sets) else set()
+                for cname, c_reads, c_stopping_sets in readers:
+                    if any(not ls for _, ls in c_reads):
+                        violations.append(
+                            f"{rel_name}:{class_name}.{cname}: reads `self.{col_attr}` without holding "
+                            "`with self.<lock>:` while to_thread workers mutate it"
+                        )
+                    elif common_locks:
+                        c_common = set.intersection(*(set(ls) for _, ls in c_reads))
+                        shared = common_locks & c_common
+                        if not shared:
+                            violations.append(
+                                f"{rel_name}:{class_name}.{cname}: locks a different lock than `{helper_name}` "
+                                f"when accessing shared `self.{col_attr}`"
+                            )
+                        else:
+                            first_read_line = min(ln for ln, _ in c_reads)
+                            has_locked_stop_before = any(
+                                ln <= first_read_line and bool(ls & shared) for ln, ls in c_stopping_sets
+                            )
+                            if not has_locked_stop_before:
+                                violations.append(
+                                    f"{rel_name}:{class_name}.{cname}: must set `self._stopping = True` under the "
+                                    f"shared lock before reading `self.{col_attr}` (prevents TOCTOU race)"
+                                )
+                        common_locks &= c_common
+                if param_call_lines:
+                    first_call_line = min(param_call_lines)
+                    guard_ok = any(
+                        ln < first_call_line and (bool(ls & common_locks) if common_locks else bool(ls))
+                        for ln, ls in stopping_guards
+                    )
+                    if not guard_ok:
+                        violations.append(
+                            f"{rel_name}:{class_name}.{helper_name}: to_thread wrapper sharing `self.{col_attr}` with "
+                            "on_cleanup must check `self._stopping` and return/raise inside the shared lock before invoking the target callable"
+                        )
+
     return violations
 
 
@@ -6867,8 +7355,10 @@ def main() -> int:
     # 62. Attachment preview large-payload hygiene, honest loading/failure UI, and macOS Story dark-mode chrome
     agent_attachment_swift = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/AgentAttachment.swift")
     attachment_presentation_swift = read("Apps/ClientUI/AttachmentPresentation.swift")
+    android_viewer_path = ROOT / "Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/AttachmentViewer.kt"
+    android_attachment_viewer_kt = android_viewer_path.read_text(encoding="utf-8") if android_viewer_path.is_file() else None
     for violation in _find_attachment_preview_hygiene_violations(
-        agent_attachment_swift, attachment_presentation_swift
+        agent_attachment_swift, attachment_presentation_swift, android_attachment_viewer_kt
     ):
         FAILURES.append(f"Attachment preview hygiene: {violation}")
 
@@ -6939,6 +7429,17 @@ def main() -> int:
         mac_app_swift,
     ):
         FAILURES.append(f"macOS composer attachments: {violation}")
+
+    # 69. Cross-platform Android chat WebView bridge emitter <-> consumer parity (prevents dead !isAndroidPlatform() gates)
+    android_chat_screen_kt = read("Apps/AndroidApp/app/src/main/java/com/momoagent/android/ui/ChatScreen.kt")
+    for violation in _find_android_chat_bridge_feature_parity_violations(
+        chat_js, android_bridge_js, android_chat_screen_kt
+    ):
+        FAILURES.append(f"Android chat bridge parity: {violation}")
+
+    # 70. Gateway shutdown lifecycle hygiene (cancel every tracked _*_task, signal _*_stop, lock-guard shared to_thread state)
+    for violation in _find_gateway_shutdown_hygiene_violations(gateway_py, agy_gw_py):
+        FAILURES.append(f"Gateway shutdown hygiene: {violation}")
 
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} architecture invariant(s) violated:", file=sys.stderr)

@@ -159,6 +159,7 @@ class CaptureForegroundService : Service() {
     private lateinit var libraryID: String
     private lateinit var deviceID: String
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private val audioManager by lazy { checkNotNull(getSystemService(AudioManager::class.java)) }
 
@@ -221,9 +222,9 @@ class CaptureForegroundService : Service() {
                     } catch (error: Exception) {
                         if (isActive) CaptureController.failed(this@CaptureForegroundService, error)
                     } finally {
-                        unregisterRecordingMonitor()
                         withContext(NonCancellable + Dispatchers.Main.immediate) {
                             if (session == token) {
+                                unregisterRecordingMonitor()
                                 stopCapture()
                                 stopSelf(startId)
                             }

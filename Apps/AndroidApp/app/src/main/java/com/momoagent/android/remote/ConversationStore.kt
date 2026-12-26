@@ -165,8 +165,8 @@ class ConversationStore(
     private var chatModeMutationSeq = 0L
     private val chatModeMutex = Mutex()
     private val mutationLockGuard = Any()
-    private val feedbackLocks = mutableMapOf<String, Mutex>()
-    private val choiceLocks = mutableMapOf<String, Mutex>()
+    private val feedbackLocks = Array(MUTATION_LOCK_STRIPES) { Mutex() }
+    private val choiceLocks = Array(MUTATION_LOCK_STRIPES) { Mutex() }
     private var snapshotSeq = 0L
     private var subscriptionStarted = false
     private var restoredOutbox = false
@@ -445,7 +445,8 @@ class ConversationStore(
         val cleaned = reference?.let {
             val id = it.messageID.trim()
             val excerpt = it.excerpt.trim().replace(Regex("\\s+"), " ").take(240)
-            if (id.isEmpty() || excerpt.isEmpty()) null else it.copy(messageID = id, excerpt = excerpt)
+            val role = if (it.role in ALLOWED_REPLY_ROLES) it.role else "assistant"
+            if (id.isEmpty() || excerpt.isEmpty()) null else it.copy(messageID = id, role = role, excerpt = excerpt)
         }
         _state.update { it.copy(replyTo = cleaned) }
     }
@@ -541,10 +542,10 @@ class ConversationStore(
     fun loadOlderMessages() = loadOlderPage()
 
     private fun feedbackMutexFor(id: String): Mutex =
-        synchronized(mutationLockGuard) { feedbackLocks.getOrPut(id) { Mutex() } }
+        feedbackLocks[Math.floorMod(id.hashCode(), feedbackLocks.size)]
 
     private fun choiceMutexFor(key: String): Mutex =
-        synchronized(mutationLockGuard) { choiceLocks.getOrPut(key) { Mutex() } }
+        choiceLocks[Math.floorMod(key.hashCode(), choiceLocks.size)]
 
     fun setMessageFeedback(messageID: String, reaction: String?) {
         val trimmedID = messageID.trim()
@@ -1531,17 +1532,17 @@ class ConversationStore(
         val updatedTools = when (event.event) {
             "tool.started", "tool.call" -> if (toolName != null) {
                 val id = event.toolCallID?.takeIf { it.isNotBlank() } ?: "$runID:${existingTools.size}"
-                val entry = RenderTool(id = id, name = toolName, state = "running", output = event.text)
+                val entry = RenderTool(id = id, name = toolName, state = TOOL_STATE_RUNNING, output = event.text)
                 existingTools.filterNot { it.id == id } + entry
             } else {
                 existingTools
             }
             "tool.completed", "tool.finished", "tool.result" -> if (toolName != null || !event.toolCallID.isNullOrBlank()) {
                 val id = event.toolCallID?.takeIf { it.isNotBlank() }
-                val idx = existingTools.indexOfLast { (id != null && it.id == id) || (id == null && it.name == toolName && it.state == "running") }
+                val idx = existingTools.indexOfLast { (id != null && it.id == id) || (id == null && it.name == toolName && it.state == TOOL_STATE_RUNNING) }
                 if (idx >= 0) {
                     existingTools.toMutableList().apply {
-                        this[idx] = this[idx].copy(state = "succeeded", output = event.text ?: this[idx].output)
+                        this[idx] = this[idx].copy(state = TOOL_STATE_SUCCEEDED, output = event.text ?: this[idx].output)
                     }
                 } else {
                     existingTools
@@ -1551,10 +1552,10 @@ class ConversationStore(
             }
             "tool.failed", "tool.error" -> if (toolName != null || !event.toolCallID.isNullOrBlank()) {
                 val id = event.toolCallID?.takeIf { it.isNotBlank() }
-                val idx = existingTools.indexOfLast { (id != null && it.id == id) || (id == null && it.name == toolName && it.state == "running") }
+                val idx = existingTools.indexOfLast { (id != null && it.id == id) || (id == null && it.name == toolName && it.state == TOOL_STATE_RUNNING) }
                 if (idx >= 0) {
                     existingTools.toMutableList().apply {
-                        this[idx] = this[idx].copy(state = "failed", output = event.text ?: this[idx].output)
+                        this[idx] = this[idx].copy(state = TOOL_STATE_FAILED, output = event.text ?: this[idx].output)
                     }
                 } else {
                     existingTools
@@ -1987,5 +1988,13 @@ class ConversationStore(
         "ja" -> "ja"
         "ko" -> "ko"
         else -> "en"
+    }
+
+    private companion object {
+        const val MUTATION_LOCK_STRIPES = 32
+        const val TOOL_STATE_RUNNING = "running"
+        const val TOOL_STATE_SUCCEEDED = "succeeded"
+        const val TOOL_STATE_FAILED = "failed"
+        val ALLOWED_REPLY_ROLES = setOf("assistant", "user")
     }
 }

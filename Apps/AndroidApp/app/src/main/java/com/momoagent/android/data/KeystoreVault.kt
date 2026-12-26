@@ -137,6 +137,7 @@ class KeystoreVault(context: Context) : VaultStorage {
                 check(prefs.edit().clear().commit())
             }) {
                 val editor = prefs.edit()
+                val obsoleteBlobs = mutableListOf<File>()
                 for ((key, value) in values) {
                     val blobName = blobNameFor(key)
                     val blobFile = File(blobDir(), blobName)
@@ -151,11 +152,15 @@ class KeystoreVault(context: Context) : VaultStorage {
                         }
                         editor.putString(key, "$BLOB_MARKER$blobName")
                     } else {
-                        runCatching { blobFile.delete() }
+                        if (blobFile.exists()) obsoleteBlobs.add(blobFile)
                         editor.putString(key, seal(key, value))
                     }
                 }
-                editor.finish(commitSync)
+                val committed = editor.finish(commitSync)
+                if (committed) {
+                    obsoleteBlobs.forEach { file -> runCatching { file.delete() } }
+                }
+                committed
             }
         } catch (error: Exception) {
             Log.w("KeystoreVault", "Vault write failed: ${error.javaClass.simpleName}")
@@ -172,8 +177,11 @@ class KeystoreVault(context: Context) : VaultStorage {
     }
 
     override fun remove(key: String, commitSync: Boolean): Boolean = synchronized(lock) {
-        runCatching { File(blobDir(), blobNameFor(key)).delete() }
-        prefs.edit().remove(key).finish(commitSync)
+        val removed = prefs.edit().remove(key).finish(commitSync)
+        if (removed) {
+            runCatching { File(blobDir(), blobNameFor(key)).delete() }
+        }
+        removed
     }
 
     private fun SharedPreferences.Editor.finish(sync: Boolean): Boolean {

@@ -428,5 +428,48 @@ class GatewayMessageRepliesIntegrationTests(unittest.IsolatedAsyncioTestCase):
             agy_gw.bridge.db.close()
 
 
+class GatewayShutdownBgThreadHygieneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bg_thread_call_drains_in_flight_worker_and_rejects_late_entry_after_cleanup(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            started = threading.Event()
+            release = threading.Event()
+            invocations: list[str] = []
+
+            def _blocking_worker() -> str:
+                invocations.append("in_flight")
+                started.set()
+                release.wait(timeout=5.0)
+                return "done"
+
+            def _late_worker() -> str:
+                invocations.append("late")
+                return "should_not_run"
+
+            worker_task = asyncio.create_task(asyncio.to_thread(gw._bg_thread_call, _blocking_worker))
+            await asyncio.to_thread(started.wait, 5.0)
+            self.assertTrue(started.is_set())
+
+            cleanup_task = asyncio.create_task(gw.on_cleanup(app))
+            # Allow on_cleanup to acquire _bg_thread_lock, set _stopping=True, and begin draining.
+            await asyncio.sleep(0.05)
+            self.assertFalse(cleanup_task.done(), "on_cleanup must wait for in-flight _bg_thread_call worker")
+
+            # A late worker entering _bg_thread_call after on_cleanup started must short-circuit without calling fn.
+            late_result = await asyncio.to_thread(gw._bg_thread_call, _late_worker)
+            self.assertIsNone(late_result)
+            self.assertEqual(invocations, ["in_flight"])
+
+            release.set()
+            worker_result = await worker_task
+            self.assertEqual(worker_result, "done")
+            await cleanup_task
+            self.assertEqual(len(gw._bg_thread_events), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
