@@ -4,7 +4,7 @@ Speaks the worker protocol described in `Apps/MacApp/Runtime/voice_tts.py`: JSON
 on stdin, framed 16-bit mono PCM on stdout. Run it with the Python of a GPT-SoVITS
 installation; `--install` is the folder of its checkout, with the pretrained models in place.
 
-  python gpt_sovits_worker.py --install ~/GPT-SoVITS --version v2 --device cpu \
+  python gpt_sovits_worker.py --install ~/GPT-SoVITS --version v2ProPlus --device mps \
     --reference-audio ref.wav --reference-text "..."
 
 The reference clip must be 3 to 10 seconds long.
@@ -28,6 +28,9 @@ WEIGHTS = {  # versions that can stream on a Mac
     ),
     "v2ProPlus": (PRETRAINED + "s1v3.ckpt", PRETRAINED + "v2Pro/s2Gv2ProPlus.pth"),
 }
+# Semantic tokens (25 a second) per streamed chunk, and how many two chunks share. Upstream's 16 and 2
+# start 0.2 s sooner, but slur more words.
+CHUNK_TOKENS, OVERLAP_TOKENS = 32, 4
 LANGUAGES = {"chinese": "zh", "english": "en"}  # "zh" also reads English words inside Chinese
 # The first sentence after loading is slow, and so is the first one with English in it.
 WARM_UP_TEXTS = ("嗯，我在。", "这个 bug 我看了一下，大概是 buffer 满了。")
@@ -51,10 +54,11 @@ def main() -> int:
     parser.add_argument("--language", default="chinese")
     parser.add_argument("--reference-audio", type=Path, required=True)
     parser.add_argument("--reference-text", required=True)
-    parser.add_argument("--version", choices=tuple(WEIGHTS), default="v2")
-    parser.add_argument("--device", choices=("cpu", "mps"), default="cpu")
+    parser.add_argument("--version", choices=tuple(WEIGHTS), default="v2ProPlus",
+                        help="'v2' starts a little sooner but sounds muffled")
+    parser.add_argument("--device", choices=("cpu", "mps"), default="mps")
     parser.add_argument("--streaming", choices=("yes", "no"), default="yes",
-                        help="'no' finishes each clause before sending it: clearer words, later first sound")
+                        help="'no' finishes each clause before sending it: later first sound")
     parser.add_argument("--gpt-weights", help="fine-tuned .ckpt; it can run code, so only load files you made")
     parser.add_argument("--sovits-weights", help="fine-tuned .pth; it can run code, so only load files you made")
     args = parser.parse_args()
@@ -102,8 +106,8 @@ def main() -> int:
         for rate, samples in tts.run({
             "text": text, "text_lang": language, "ref_audio_path": reference, "prompt_text": args.reference_text,
             "prompt_lang": language, "text_split_method": "cut0", "batch_size": 1, "fragment_interval": 0.0,
-            "parallel_infer": False, "streaming_mode": streaming, "fixed_length_chunk": streaming, "min_chunk_length": 16,
-            "overlap_length": 2, "split_bucket": False, "seed": -1}):
+            "parallel_infer": False, "streaming_mode": streaming, "fixed_length_chunk": streaming, "min_chunk_length": CHUNK_TOKENS,
+            "overlap_length": OVERLAP_TOKENS, "split_bucket": False, "seed": -1}):
             samples = np.asarray(samples).reshape(-1)
             if len(samples):
                 yield rate, samples.astype("<i2").tobytes()

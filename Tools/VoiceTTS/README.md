@@ -9,7 +9,7 @@ top of `voice_tts.py`.
 | File | What it is |
 |---|---|
 | `qwen3_tts_worker.py` | Qwen3-TTS 0.6B on Apple Silicon (MLX): built-in speakers and cloned voices |
-| `gpt_sovits_worker.py` | GPT-SoVITS (PyTorch, runs on the CPU): zero-shot voices from a reference clip, or your own fine-tuned weights |
+| `gpt_sovits_worker.py` | GPT-SoVITS (PyTorch, runs on the Mac's GPU): zero-shot voices from a reference clip, or your own fine-tuned weights |
 | `play_pcm.py` | Plays the audio on this Mac, for listening tests |
 | `voices/` | Voice packs: one JSON file per voice |
 | `requirements.txt` | The worker environment |
@@ -53,12 +53,13 @@ point a voice pack at the checkout:
 {
   "engine": "gpt-sovits", "mode": "clone", "language": "chinese",
   "reference_audio": "reference.wav", "reference_text": "The exact words spoken in it.",
-  "engine_options": {"install": "/path/to/GPT-SoVITS", "version": "v2", "device": "cpu"}
+  "engine_options": {"install": "/path/to/GPT-SoVITS", "version": "v2ProPlus", "device": "mps"}
 }
 ```
 
 `engine_options` become worker arguments. `"streaming": "no"` finishes each clause before sending
-it: words are clearer, but a long clause starts one to two and a half seconds late. Fine-tuned weights go in
+it, which makes a long clause start one to two and a half seconds late and gains little. `v2` sounds
+muffled next to `v2ProPlus`. Fine-tuned weights go in
 `gpt-weights` and `sovits-weights`. Those files can run code when loaded, so use only your own.
 
 ## Voice packs
