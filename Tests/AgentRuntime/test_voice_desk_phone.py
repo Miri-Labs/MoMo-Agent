@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import socket
 import sys
+import tempfile
 import time
 import unittest
 
@@ -83,6 +84,16 @@ class PhoneLinkTests(unittest.TestCase):
         connection.close()
         time.sleep(0.1)
         self.assertTrue(self.commands.empty())
+
+    def test_only_a_tailnet_or_loopback_address_is_listened_on(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "link.json"
+            for host in ("0.0.0.0", "192.168.1.5", "::"):
+                config.write_text(json.dumps({"host": host, "port": 0, "token": "secret"}))
+                with self.assertRaisesRegex(ValueError, "tailnet"):
+                    phone.PhoneSource.from_config(config, on_command=self.commands.put)
+            config.write_text(json.dumps({"host": "127.0.0.1", "port": 0, "token": "secret"}))
+            phone.PhoneSource.from_config(config, on_command=self.commands.put).close()
 
 
 class Recorder:

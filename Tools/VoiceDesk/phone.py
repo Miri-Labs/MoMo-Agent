@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 import hmac
+import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -36,6 +37,7 @@ HEADER = struct.Struct(">cI")
 MAX_PAYLOAD = 1 << 20
 HELLO_TIMEOUT_S = 5.0
 SILENT_LINK_S = 10.0   # the phone sends 50 frames a second; nothing at all for this long is a lost link
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
 LEAD_S = 0.4           # speech sent ahead of its time, to ride out the network
 
 
@@ -91,6 +93,10 @@ class PhoneSource:
     def from_config(cls, path: Path, *, on_command: Callable[[dict], None]) -> PhoneSource:
         """The same file the phone has: {"host": this Mac's tailnet address, "port", "token"}."""
         config = json.loads(path.expanduser().read_text(encoding="utf-8"))
+        address = ipaddress.ip_address(config["host"])
+        # The link is not encrypted by itself; the tailnet is what protects it.
+        if not (address in TAILNET or address.is_loopback):
+            raise ValueError(f"{path}: host must be this Mac's tailnet address (100.64.0.0/10), not {address}")
         return cls(config["host"], int(config["port"]), config["token"], on_command=on_command)
 
     def frames(self) -> Iterator[np.ndarray | None]:
