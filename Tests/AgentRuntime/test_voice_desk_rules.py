@@ -5,6 +5,7 @@ No audio and no model: frames are integers and `transcribe` is a scripted functi
 from __future__ import annotations
 
 from pathlib import Path
+import random
 import sys
 import unittest
 
@@ -65,6 +66,46 @@ class RequiredSilenceTests(unittest.TestCase):
         self.assertEqual(rules.required_silence("我想问一下那个呃。"), (3.0, "unfinished:呃"))
         self.assertEqual(rules.required_silence("今天星期几啊？"), (1.0, "finished"))
         self.assertEqual(rules.required_silence("等一下，我看看，一公里是多少英里")[1], "finished")
+
+
+class TurnModelTests(unittest.TestCase):
+    def wait(self, text: str, finished: float | None) -> tuple[float, str]:
+        return rules.required_silence(text, finished=finished)
+
+    def test_the_voice_shortens_or_lengthens_the_wait(self) -> None:
+        self.assertEqual(self.wait("今天星期几？", 0.95), (0.7, "finished:voice"))
+        self.assertEqual(self.wait("今天星期几？", 0.5), (1.0, "finished"))
+        self.assertEqual(self.wait("我觉得这个方案", 0.05), (2.0, "unfinished:voice"))
+
+    def test_a_trailing_word_gives_way_only_to_a_voice_that_surely_ended(self) -> None:
+        self.assertEqual(self.wait("我要那个。", 0.9), (1.0, "finished"))
+        self.assertEqual(self.wait("我想问一下那个", 0.5), (3.0, "unfinished:那个"))
+
+    def test_asking_for_time_holds_whatever_the_voice_says(self) -> None:
+        self.assertEqual(self.wait("等一下。", 0.99), (60.0, "hold:等一下"))
+
+    def test_the_listener_judges_the_voice_once_per_pause(self) -> None:
+        heard: list[int] = []
+
+        def sounds_finished(piece) -> float:
+            heard.append(len(piece))
+            return 0.9
+
+        feed = Feeder(rules.TurnListener(
+            lambda piece: "今天星期几", rules.EndpointConfig(vad_lag_s=0.1, pre_roll_s=0.3), sounds_finished))
+        feed.run(1.0, True)
+        done = feed.run(0.7, False)[-1]
+        self.assertEqual((done.kind, done.reason, done.finished), ("done", "finished:voice", 0.9))
+        self.assertEqual(len(heard), 1)
+
+
+class PhrasePickerTests(unittest.TestCase):
+    def test_every_phrase_is_used_and_none_twice_in_a_row(self) -> None:
+        for seed in range(20):
+            picker = rules.PhrasePicker(rules.WAIT_PHRASES, random.Random(seed))
+            said = [picker.next() for _ in range(40)]
+            self.assertEqual(set(said[:4]), set(rules.WAIT_PHRASES))
+            self.assertTrue(all(first != second for first, second in zip(said, said[1:])))
 
 
 class TurnListenerTests(unittest.TestCase):
@@ -210,7 +251,23 @@ class BargeInTests(unittest.TestCase):
         feed.run(0.7, True)
         feed.run(0.3, False)
         self.assertEqual(feed.kinds(), ["duck", "pause", "resume"])
-        self.assertEqual(feed.events[-1].reason, "no_words")
+        self.assertEqual(feed.events[-1].reason, "backchannel")
+
+    def test_showing_that_one_listens_does_not_interrupt(self) -> None:
+        for heard in ("嗯嗯，对，是的", "原来是这样", "Yeah, okay."):
+            self.assertTrue(rules.is_backchannel(heard), heard)
+        for heard in ("好了好了", "对了，明天呢", "不对", "可以了", ""):
+            self.assertFalse(rules.is_backchannel(heard), heard)
+        feed = self.monitor("对对，是的")
+        feed.run(0.8, True)
+        feed.run(0.3, False)
+        self.assertEqual((feed.events[-1].kind, feed.events[-1].reason), ("resume", "backchannel"))
+
+    def test_a_lone_stop_interrupts(self) -> None:
+        feed = self.monitor("停。")
+        feed.run(0.6, True)
+        feed.run(0.3, False)
+        self.assertEqual(feed.kinds()[-1], "interrupt")
 
     def test_echo_needs_most_of_the_words_to_match(self) -> None:
         self.assertTrue(rules.is_echo("明天上午有小雨", "好，我查了一下，明天上午有小雨，出门记得带伞。"))

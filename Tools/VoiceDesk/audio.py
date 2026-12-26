@@ -38,6 +38,17 @@ def resample(audio: np.ndarray, source_rate: int, target_rate: int = SAMPLE_RATE
     return np.interp(positions, np.arange(len(audio)), audio).astype(np.float32)
 
 
+def trim(pcm: bytes, sample_rate: int, *, keep_s: float = 0.05) -> bytes:
+    """Cut the silence around one spoken phrase (16-bit mono PCM)."""
+    samples = np.frombuffer(pcm, "<i2")
+    level = np.abs(samples.astype(np.float32))
+    loud = np.flatnonzero(level > 0.03 * level.max(initial=0))
+    if not len(loud):
+        return b""
+    keep = round(keep_s * sample_rate)
+    return samples[max(0, loud[0] - keep):loud[-1] + keep].tobytes()
+
+
 def read_wav(path: Path) -> np.ndarray:
     with wave.open(str(path)) as reader:
         if reader.getsampwidth() != 2:

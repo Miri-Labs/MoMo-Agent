@@ -41,6 +41,7 @@ import uuid
 log = logging.getLogger("momo.voice_dialogue")
 
 DEFAULT_MODEL = "claude-sonnet-5-6"
+DEFAULT_EFFORT = "medium"  # 0.03 to 0.07 s slower to the first clause than "low" (2026-12-25)
 END_MARKER = "<end/>"
 WARM_UP_TEXT = "（预热，不是用户说的话。只回复一个字：好）"
 
@@ -57,9 +58,11 @@ BASE_SYSTEM_PROMPT = (
     "不知道就直接说不知道。工具用不了或者文件读不到时，直接说做不到，不要让用户去改权限或者跑命令。\n"
     "结束对话：如果用户这句话的意思是这次对话可以结束了（比如说好了、没事了、先这样），"
     f"就简短回一句，并在回答的最后加上 {END_MARKER}。"
-    "用户只是在想、在接着问、或者说等一下，都不算结束，不要加。"
+    "用户只是在想、在接着问、或者说等一下，都不算结束，不要加。\n"
+    "被用户打断之后，直接接用户的新话，不用道歉，也不用把刚才没说完的补完。"
 )
-WEB_SEARCH_PROMPT = "需要最新信息时用 WebSearch 查。查之前先说一句“我查一下”。"
+# The program says "我查一下哦" itself when a search starts: at once, in varying words, every time.
+WEB_SEARCH_PROMPT = "问到会变的事（天气、新闻、价格、营业时间）或者你拿不准的事实，用 WebSearch 查了再答。直接查，不用先说“我查一下”。"
 PROJECT_PROMPT_HEAD = (
     "项目状态文件在当前目录下。用户问到某个项目时，先说一句“我看一下”，再用 Read 读对应文件，然后回答；"
     "别的问题不用读。你只是读记录，不是实时查看，回答时别说成是刚查到的现状。\n"
@@ -204,7 +207,7 @@ class DialogueConfig:
     workspace: Path
     claude_bin: str = "claude"
     model: str = DEFAULT_MODEL
-    effort: str | None = "low"
+    effort: str | None = DEFAULT_EFFORT
     system_prompt: str = BASE_SYSTEM_PROMPT
     tools: tuple[str, ...] = ()
     pre_approved_tools: tuple[str, ...] = ()
@@ -528,7 +531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Type what the user would say; see the clauses the earphone would speak, with timings."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--effort", default="low")
+    parser.add_argument("--effort", default=DEFAULT_EFFORT)
     parser.add_argument("--web-search", action="store_true")
     parser.add_argument("--project", action="append", type=_parse_project, default=[], metavar="NAME=FILE[,FILE]")
     parser.add_argument("--cheat-sheet", type=Path, help="local text file with facts about the user")

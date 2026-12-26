@@ -12,12 +12,13 @@ minutes of free talk), the built-in voices, a whole conversation, and barge-in.
 
 ## What you need
 
-- A Python 3.12 environment with `numpy`, `sherpa-onnx`, `onnxruntime` and `sounddevice` for the bench.
+- A Python 3.12 environment with `numpy`, `sherpa-onnx`, `onnxruntime` and `sounddevice` for the bench, plus `kaldi-native-fbank` for the turn model.
 - A Python environment with `mlx-audio` and `numpy` for the speech worker (`--worker-python`).
 - `claude` (Claude Code) on `PATH`, signed in with a subscription. The dialogue layer runs it unmodified.
 - Model files, all kept outside the repository:
   - the offline X-ASR export the phone app pins (`--asr-model`, a folder with `encoder*.int8.onnx`, `decoder*.onnx`, `joiner*.int8.onnx`, `tokens.txt`);
   - `silero_vad.onnx` (`--vad-model`);
+  - a TurnSense folder with `am.mvn` and `model_int8.onnx` (`--turn-model`, optional; [brgroup/TurnSense](https://huggingface.co/brgroup/TurnSense) 1.1, Apache-2.0). Without one, only the words decide when a turn is over;
   - a wake word package (`--wakeword-model`, optional). Without one, the wake word part is skipped and a button on the page starts a conversation.
 
 ## Run
@@ -32,8 +33,16 @@ To offer other voices beside the built-in ones, add `--voice-packs DIR` (one fol
 `Tools/VoiceTTS/README.md`; `note` and `gain_db` in `voice.json` are shown and applied here) and, for
 packs of another engine, `--engine-python gpt-sovits=PATH/TO/its/python`.
 
+`--model` and `--effort` choose the dialogue model and how hard it thinks (default: Sonnet 5.6, medium).
+
 Open <http://127.0.0.1:8765>. `--input-device` and `--output-device` take a device name or
 index when the earphone is not the system default.
+
+## Turn-taking
+
+- **Is the turn over?** After 0.3 s of silence the audio so far is recognised, and the turn model hears whether it sounded finished. Surely finished waits 0.7 s, in between 1.0 s, sounding unfinished 2.0 s, a trailing "那个" or "and" 3.0 s. "等一下" and "我想一想" hold for up to a minute.
+- **A wait before the answer.** One short phrase, at most one per turn, then silence: "我查一下哦" as soon as a search starts, or "稍等一下哦" when nothing has come after 1.5 s. It is skipped when the answer has already begun. The program says it, not the model, so it starts at once. The phrases are in `rules.py`; they are spoken once per voice and kept in `phrases/` under `--data-dir`.
+- **Barge-in.** Half a second of voice pauses the answer, real words end it, "嗯，对" lets it go on. After a bare "等一下" and a moment of quiet it says "你说" once, and waits.
 
 ## Privacy
 
@@ -47,7 +56,7 @@ the recognised text sent to the dialogue model, and web searches the model makes
 | File | What it is |
 |---|---|
 | `rules.py` | When the user has finished speaking (`TurnListener`) and when sound during an answer is a barge-in (`BargeInMonitor`). No audio or model code; counted in frames so a recording replays the same way. Unit tests: `Tests/AgentRuntime/test_voice_desk_rules.py`. |
-| `models.py` | The wake word detector (a Python port of the reference streaming detector, "and" rule only), Silero voice activity, X-ASR. |
+| `models.py` | The wake word detector (a Python port of the reference streaming detector, "and" rule only), Silero voice activity, X-ASR, TurnSense. |
 | `audio.py` | Microphone, speaker with volume / pause / cut, and `ScriptSource`, a stand-in microphone that plays wav files on cue. |
 | `desk.py` | State machine, web server, results. |
 | `plan.json` | The phrases and steps shown on the page. |

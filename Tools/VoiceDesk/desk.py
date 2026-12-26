@@ -20,6 +20,7 @@ import argparse
 from collections import deque
 from dataclasses import asdict, replace
 from datetime import datetime
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -54,6 +55,9 @@ DUCKED_VOLUME = 0.3
 MIN_TRIAL_SPEECH_S = 0.3
 WAKE_GAP_FRAMES = 110        # a trial opens no sooner than 2.2 s after the last wake
 SKIP_AFTER_WAKE_FRAMES = 8   # the tail of "MoMo" is not part of the request
+WAIT_PHRASE_AFTER_S = 1.5    # no answer this long after the turn ended: say one short phrase, then stay silent
+AFTER_PHRASE_S = 0.3         # an answer that comes right behind the phrase must not run into it
+YIELD_AFTER_S = 0.4          # "等一下" and then quiet: answer "你说" only if the user really stopped
 
 
 def frames_of(seconds: float) -> int:
@@ -87,6 +91,7 @@ class Desk:
         ]
         self.flag = models.SpeechFlag(args.vad_model.expanduser())
         self.asr = models.Recognizer(args.asr_model.expanduser())
+        self.turn_model = models.TurnModel(args.turn_model.expanduser()) if args.turn_model else None
         self.wake = models.WakeDetector(args.wakeword_model.expanduser()) if args.wakeword_model else None
         self.endpoint = rules.EndpointConfig()
         self.barge = rules.BargeInConfig()
@@ -97,6 +102,10 @@ class Desk:
         self.speaker: audio.Speaker | None = None
         self.voice = args.speaker             # picked for conversations; listening to a sample does not change it
         self.wanted_voice = args.speaker      # what the worker should be loading now
+        self.phrases: dict[str, bytes] = {}   # the program's own short phrases, spoken by `phrases_voice`
+        self.phrases_voice: str | None = None
+        self.pickers = {"wait": rules.PhrasePicker(rules.WAIT_PHRASES), "lookup": rules.PhrasePicker(rules.LOOKUP_PHRASES),
+                        "yield": rules.PhrasePicker(rules.YIELD_PHRASES)}
         self.inbox: queue.Queue[tuple] = queue.Queue()
         self.subscribers: list[queue.Queue] = []
         self.lock = threading.Lock()
@@ -119,8 +128,12 @@ class Desk:
         self.session_ready = threading.Event()
         self.reply: vt.SpokenReply | None = None
         self.reply_state: dict = {}
+        self.reply_lock = threading.Lock()    # an answer that begins and a waiting phrase must not both win
         self.heard: str | None = None
         self.skip = 0
+        self.may_yield = False                # the user has just interrupted and not finished a turn since
+        self.yield_in: int | None = None      # frames of quiet left before "你说"
+        self.deaf_until = 0                   # frame until which sound is our own "你说"
         self.stopping = False
 
     # ---- output to the page and to disk -------------------------------------------------
@@ -148,7 +161,8 @@ class Desk:
             "kind": "hello", "mode": self.mode, "conv_state": self.conv_state, "dir": str(self.dir),
             "microphone": self.source.description, "wake_model": bool(self.wake),
             "wake_thresholds": [self.wake.stage1_threshold, self.wake.stage2_threshold] if self.wake else None,
-            "voice": self.voice, "voice_ready": self.engine_voice, "dialogue_model": self.args.model,
+            "voice": self.voice, "voice_ready": self.engine_voice, 
+            "dialogue_model": f"{self.args.model}（思考力度 {self.args.effort}）", "turn_model": bool(self.turn_model),
             "endpoint": asdict(self.endpoint), "barge": asdict(self.barge), "barge_enabled": self.barge_enabled,
             "done_trials": [r for r in self.results if r.get("type") == "trial"],
         }
@@ -184,6 +198,38 @@ class Desk:
         self.emit("voice_ready", voice=speaker_name, seconds=round(time.monotonic() - started, 2))
         return True
 
+    def prepare_phrases(self) -> None:
+        """Speak the short phrases once per voice, so that they can later start without delay.
+
+        A voice can slip on something this short, so each is recognised again; one that comes
+        out wrong three times is left out.
+        """
+        def words(text: str) -> list[str]:
+            return [token for token in rules.tokens(text) if token not in rules.FILLERS]
+
+        voice, engine = self.engine_voice, self.engine
+        assert voice is not None and engine is not None
+        folder = self.args.data_dir.expanduser() / "phrases"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        spoken: dict[str, bytes] = {}
+        for phrase in (*rules.WAIT_PHRASES, *rules.LOOKUP_PHRASES, *rules.YIELD_PHRASES):
+            key = hashlib.sha256(repr((voice, self.packs.get(voice), engine.sample_rate, phrase)).encode()).hexdigest()
+            path = folder / f"{key[:24]}.pcm"
+            if not path.exists():
+                for _ in range(3):
+                    pcm = audio.trim(b"".join(engine.speak(phrase)), engine.sample_rate)
+                    samples = np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
+                    if words(self.asr.transcribe([audio.resample(samples, engine.sample_rate)])) == words(phrase):
+                        break
+                else:
+                    LOGGER.warning("phrase left out voice=%s phrase=%s", voice, phrase)
+                    continue
+                partial = path.with_suffix(".partial")
+                partial.write_bytes(pcm)
+                partial.replace(path)
+            spoken[phrase] = path.read_bytes()
+        self.phrases, self.phrases_voice = spoken, voice
+
     def voice_gain(self) -> float:
         """Brings the voices to about the same loudness, so they can be compared fairly."""
         voice = next((v for v in self.plan["voices"] if v["id"] == self.engine_voice), {})
@@ -197,10 +243,14 @@ class Desk:
         self.speaker.write(audio.tones(notes, self.speaker.sample_rate))
 
     def load_voice_then_converse(self) -> None:
+        voice = self.voice
         try:
-            if self.start_engine(self.voice):
+            if self.start_engine(voice):
+                self.prepare_phrases()
                 self.inbox.put(("command", {"cmd": "conv_start"}))
         except Exception as exc:
+            if voice != self.wanted_voice:
+                return  # cut off by the next voice
             LOGGER.exception("voice failed to load")
             self.emit("error", where="voice", message=str(exc))
 
@@ -308,7 +358,7 @@ class Desk:
             self.emit("free_started", seconds=self.free["seconds"])
         elif name == "conv_start":
             self.leave_mode()
-            if self.engine is None or self.engine_voice != self.voice:
+            if self.engine is None or self.engine_voice != self.voice or self.phrases_voice != self.voice:
                 self.wanted_voice = self.voice
                 self.emit("voice_loading", voice=self.voice)
                 threading.Thread(target=self.load_voice_then_converse, daemon=True).start()
@@ -450,6 +500,8 @@ class Desk:
                 self.skip -= 1
                 return
             assert self.listener is not None
+            speech = speech and self.frame_index >= self.deaf_until
+            self.step_yield(speech)
             for event in self.listener.feed(frame, speech):
                 self.on_turn_event(event)
         elif self.conv_state == "replying" and self.barge_enabled and self.monitor is not None:
@@ -464,6 +516,7 @@ class Desk:
             workspace=self.dir / "workspace",
             claude_bin=self.args.claude_bin,
             model=self.args.model,
+            effort=self.args.effort,
             system_prompt=vd.build_system_prompt(web_search=self.args.web_search),
             tools=("WebSearch",) if self.args.web_search else (),
             pre_approved_tools=("WebSearch",) if self.args.web_search else (),
@@ -492,13 +545,32 @@ class Desk:
         self.source.notify("wake")
 
     def listen(self, *, skip: int = 0, seed: rules.BargeInEvent | None = None) -> None:
-        self.listener = rules.TurnListener(self.asr.transcribe, self.endpoint)
+        self.listener = rules.TurnListener(
+            self.asr.transcribe, self.endpoint, self.turn_model.sounds_finished if self.turn_model else None)
+        self.may_yield, self.yield_in = seed is not None, None
         if seed is not None:
             self.listener.seed(seed.frames, in_speech=seed.in_speech)
         self.skip = skip
         self.monitor = None
         self.conv_state = "listening"
         self.emit("conv_state", state="listening")
+
+    def step_yield(self, speech: bool) -> None:
+        """The user cut in with "等一下" and then went quiet: tell them to go ahead, once."""
+        if self.yield_in is None:
+            return
+        self.yield_in = None if speech else self.yield_in - 1
+        if self.yield_in != 0:
+            return
+        self.yield_in, self.may_yield = None, False
+        phrase = self.pickers["yield"].next()
+        pcm = self.phrases.get(phrase)
+        if pcm is None or self.speaker is None:
+            return
+        self.speaker.begin()
+        self.speaker.write(pcm, self.voice_gain())
+        self.deaf_until = self.frame_index + frames_of(len(pcm) / 2 / self.speaker.sample_rate + 0.2)
+        self.emit("yielded", text=phrase)
 
     def on_turn_event(self, event: rules.TurnEvent) -> None:
         if event.kind == "no_speech":
@@ -510,7 +582,10 @@ class Desk:
         assert self.conv is not None
         self.emit("turn", event=event.kind, conversation=self.conv["id"], index=self.conv["turn"],
                   text=event.text, reason=event.reason,
-                  required_s=event.required_s, silence_s=round(event.silence_s, 2), asr_ms=round(self.asr.last_ms))
+                  required_s=event.required_s, silence_s=round(event.silence_s, 2), asr_ms=round(self.asr.last_ms),
+                  sounds_finished=event.finished and round(event.finished, 3))
+        if event.kind == "paused" and event.reason.startswith("hold") and self.may_yield:
+            self.yield_in = frames_of(YIELD_AFTER_S)
         if event.kind == "done":
             self.start_reply(event)
 
@@ -522,16 +597,36 @@ class Desk:
         audio.write_wav(self.dir / name, event.frames)
         turn = {"type": "turn", "conversation": conversation, "index": index, "heard": event.text,
                 "end_reason": event.reason, "waited_s": round(event.silence_s, 2),
-                "speech_s": round(event.speech_s, 2), "asr_ms": round(self.asr.last_ms), "file": name}
+                "speech_s": round(event.speech_s, 2), "asr_ms": round(self.asr.last_ms), "file": name,
+                "sounds_finished": event.finished and round(event.finished, 3)}
         state = self.reply_state = {"text": "", "finished": False, "interrupted": False, "first_audio": None,
-                                    "first_clause": None, "endpoint_at": time.monotonic(), "turn": turn}
+                                    "first_clause": None, "endpoint_at": time.monotonic(), "turn": turn,
+                                    "phrase": None, "phrase_at": None, "phrase_s": 0.0}
         reply = self.reply = vt.SpokenReply(self.session, self.engine)
-        self.monitor = rules.BargeInMonitor(self.asr.transcribe, lambda: state["text"], self.barge)
+        self.monitor = rules.BargeInMonitor(self.asr.transcribe, lambda: (state["phrase"] or "") + state["text"], self.barge)
         self.speaker.begin()
         heard, self.heard = self.heard, None
         session_ready, speaker, text, gain = self.session_ready, self.speaker, event.text, self.voice_gain()
 
+        def cover_wait(kind: str) -> None:
+            """Say one short phrase if the answer has not begun; the rest of the wait is silent."""
+            with self.reply_lock:
+                if (state["phrase"] or state["finished"] or state["interrupted"] or state["first_clause"] is not None):
+                    return
+                phrase = self.pickers[kind].next()
+                pcm = self.phrases.get(phrase)
+                if pcm is None:
+                    return
+                pcm += bytes(2 * round(AFTER_PHRASE_S * speaker.sample_rate))
+                state["phrase"], state["phrase_s"] = phrase, len(pcm) / 2 / speaker.sample_rate
+                state["phrase_at"] = round(time.monotonic() - state["endpoint_at"], 2)
+                speaker.write(pcm, gain)
+            self.emit("wait_phrase", text=phrase, at_s=state["phrase_at"])
+
         def speak() -> None:
+            timer = threading.Timer(WAIT_PHRASE_AFTER_S, cover_wait, ("wait",))
+            timer.daemon = True
+            timer.start()
             session_ready.wait(timeout=90)
             finished = None
             for item in reply.run(text, heard_text=heard):
@@ -539,11 +634,13 @@ class Desk:
                 if state["interrupted"] and not isinstance(item, vt.ReplyFinished):
                     continue  # nothing after a barge-in reaches the user
                 if isinstance(item, vd.Clause):
-                    state["text"] += item.text
-                    state["first_clause"] = state["first_clause"] if state["first_clause"] is not None else since
+                    with self.reply_lock:
+                        state["text"] += item.text
+                        state["first_clause"] = state["first_clause"] if state["first_clause"] is not None else since
                     self.emit("clause", text=item.text, at_s=since)
                 elif isinstance(item, vd.ToolStarted):
                     self.emit("tool", name=item.name, at_s=since)
+                    cover_wait("lookup" if item.name == "WebSearch" else "wait")
                 elif isinstance(item, vt.AudioChunk):
                     speaker.write(item.pcm, gain)
                     if state["first_audio"] is None:
@@ -552,6 +649,7 @@ class Desk:
                         self.source.notify("reply_audio")
                 else:
                     finished = item
+            timer.cancel()
             state["finished"] = True
             while speaker.pending_s() > 0.02 and not state["interrupted"]:
                 time.sleep(0.02)
@@ -564,7 +662,8 @@ class Desk:
 
     def close_turn(self, state: dict, finished: vt.ReplyFinished | None, **extra: Any) -> dict:
         turn = {**state["turn"], "reply": state["text"], "first_clause_s": state["first_clause"],
-                "first_audio_s": state["first_audio"], "warm_s": self.conv and self.conv["warm_s"], **extra}
+                "first_audio_s": state["first_audio"], "wait_phrase": state["phrase"],
+                "wait_phrase_s": state["phrase_at"], "warm_s": self.conv and self.conv["warm_s"], **extra}
         if state["first_audio"] is not None:
             turn["voice_end_to_audio_s"] = round(turn["waited_s"] + state["first_audio"], 2)
         if finished is not None:
@@ -605,12 +704,13 @@ class Desk:
             self.record({"type": "barge_resume", "conversation": self.conv["id"], "index": self.conv["turn"],
                          "reason": event.reason, "heard": event.text, "voice_s": round(event.voice_s, 2)})
         elif event.kind == "interrupt":
-            state["interrupted"] = True
-            played = self.speaker.played_s()
-            self.speaker.stop()
+            with self.reply_lock:  # no waiting phrase may start after this
+                state["interrupted"] = True
+                played = self.speaker.played_s()
+                self.speaker.stop()
             if not state["finished"]:
                 self.reply.interrupt()
-            self.heard = self.reply.heard_text(played) if state["first_audio"] is not None else ""
+            self.heard = self.reply.heard_text(played - state["phrase_s"]) if state["first_audio"] is not None else ""
             turn = self.close_turn(state, None, interrupted=True, played_s=round(played, 2),
                                    heard_by_user=self.heard, before_audio=state["first_audio"] is None)
             self.emit("interrupted", **{k: v for k, v in turn.items() if k not in {"type", "file"}})
@@ -753,6 +853,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engine-python", action="append", default=[], metavar="ENGINE=PATH",
                         help="Python for another engine the packs use, e.g. gpt-sovits=PATH")
     parser.add_argument("--model", default=vd.DEFAULT_MODEL)
+    parser.add_argument("--effort", default=vd.DEFAULT_EFFORT, help="how hard the model thinks: low, medium, high")
+    parser.add_argument("--turn-model", type=Path, help="TurnSense folder (am.mvn, model_int8.onnx); without it only the words decide when a turn is over")
     parser.add_argument("--no-web-search", dest="web_search", action="store_false")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--input-device", help="name or index; default is the system input")
@@ -785,6 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     desk_box.append(desk)
     print(f"results in {desk.dir}", flush=True)
     desk.start_engine(args.speaker)
+    desk.prepare_phrases()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(desk))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, name="voice-desk-http", daemon=True).start()

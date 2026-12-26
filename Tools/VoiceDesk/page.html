@@ -123,7 +123,7 @@ let plan = null, mode = 'idle', convOn = false, bargeOn = true;
 let running = null;            // {group, queue: [trial indexes]}
 let nextTimer = 0;
 const done = {};               // trial index -> result
-const reasons = {finished: '像说完了', 'unfinished:short': '话很短，多等一会', silence: '一直没人说话', said_goodbye: '你说了结束',
+const reasons = {finished: '像说完了', 'finished:voice': '听语气说完了', 'unfinished:voice': '听语气还没说完，多等一会', 'unfinished:short': '话很短，多等一会', silence: '一直没人说话', said_goodbye: '你说了结束',
   hold_timeout: '等了 60 秒你没再说', stopped: '手动停了', error: '出错了'};
 const reasonText = r => reasons[r] || (r.startsWith('hold') ? '你说了“' + r.slice(5) + '”，一直等' : r.startsWith('unfinished') ? '结尾是“' + r.slice(11) + '”，多等一会' : r);
 
@@ -259,6 +259,8 @@ function onEvent(e) {
         card.querySelector('.wait').textContent = `等了 ${e.silence_s} 秒判断说完（${reasonText(e.reason)}）`;
       }
       break;
+    case 'wait_phrase': if (card) card.querySelector('.time').textContent += `等了 ${e.at_s} 秒，先说“${e.text}”　`; break;
+    case 'yielded': $('liveInfo').textContent = `你打断后停住了，它说“${e.text}”`; break;
     case 'clause': if (card) card.querySelector('.reply').textContent += (card.querySelector('.reply').textContent ? '' : 'MoMo：') + e.text; break;
     case 'tool': if (card) card.querySelector('.time').textContent += `用了工具 ${e.name}　`; break;
     case 'first_audio': if (card) card.querySelector('.time').textContent += `判断说完后 ${e.at_s} 秒出声　`; break;
@@ -268,7 +270,7 @@ function onEvent(e) {
           + (e.speech_error ? '。合成出错：' + e.speech_error : ''); }
       break;
     case 'barge': {
-      const text = {duck: '听到声音，先压低音量', unduck: '声音很短，恢复', pause: '你在说话，先暂停', resume: e.reason === 'echo' ? '听着像它自己的声音，接着念' : '没听出有效的话，接着念'}[e.event];
+      const text = {duck: '听到声音，先压低音量', unduck: '声音很短，恢复', pause: '你在说话，先暂停', resume: e.reason === 'echo' ? '听着像它自己的声音，接着念' : e.reason === 'backchannel' ? '你在应声，接着念' : '没听出有效的话，接着念'}[e.event];
       if (text) $('liveInfo').textContent = text + (e.text ? `（听到：${e.text}）` : '');
       break; }
     case 'interrupted':

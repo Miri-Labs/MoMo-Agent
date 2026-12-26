@@ -166,6 +166,8 @@ class CommandAndPromptTests(unittest.TestCase):
         self.assertEqual(command[command.index("--setting-sources") + 1], "local")
         self.assertEqual(command[command.index("--tools") + 1], "")
         self.assertEqual(command[command.index("--system-prompt") + 1], "P")
+        self.assertEqual(command[command.index("--model") + 1], "claude-sonnet-5-6")
+        self.assertEqual(command[command.index("--effort") + 1], "medium")
 
     def test_kept_and_resumed_sessions(self) -> None:
         config = vd.DialogueConfig(workspace=Path("/tmp/w"), tools=("WebSearch", "Read"), keep_session=True,

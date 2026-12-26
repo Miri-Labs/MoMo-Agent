@@ -1,11 +1,12 @@
 """Turn-taking rules of the earphone voice assistant, with no audio or model code.
 
 Two small state machines, both fed one 20 ms frame at a time together with a "speech" flag
-from a voice activity detector:
+from a voice activity detector, and the short phrases the program says by itself:
 
 - `TurnListener` decides when the user has finished speaking.
 - `BargeInMonitor` decides whether sound heard while the assistant talks is the user
   taking the floor.
+- `PhrasePicker` chooses the one phrase that covers a wait, never the same one twice in a row.
 
 Time is counted in frames, never read from a clock, so a recording replays identically.
 Frames are opaque here; `transcribe` turns a list of them into text.
@@ -16,6 +17,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+import random
 import re
 from typing import Any
 
@@ -30,6 +32,16 @@ UNFINISHED_TAILS = (
     "and", "but", "so", "because", "or", "um", "uh", "like",
 )
 FILLERS = frozenset({"嗯", "啊", "呃", "哦", "唔", "哎", "um", "uh", "hmm", "mm", "ah", "oh"})
+# Said while listening, not to take the floor. "好了" and "可以了" are left out: they mean stop.
+BACKCHANNELS = (
+    "原来是这样", "原来如此", "是这样啊", "这样啊", "没错", "是的", "好的", "对的", "真的", "确实", "明白", "哈哈",
+    "对", "是", "好", "哇", "yeah", "yes", "right", "okay", "ok", "wow", "i see",
+)
+STOP_WORDS = frozenset({"停", "停停", "stop"})  # too short to pass as words, but clearly meant
+
+WAIT_PHRASES = ("稍等一下哦。", "嗯，让我想一下。", "稍微等我一下哦。", "嗯，我想想啊。")
+LOOKUP_PHRASES = ("我查一下哦。", "稍等，我查查看。", "嗯，我去搜一下。")
+YIELD_PHRASES = ("嗯，你说。", "好，你先说。")
 
 _LATIN_WORD = re.compile(r"[A-Za-z0-9']+")
 _CJK = re.compile(r"[\u3400-\u9fff]")
@@ -74,20 +86,36 @@ class EndpointConfig:
     no_speech_s: float = 10.0      # nobody spoke: the conversation is over
     pre_roll_s: float = 0.5        # audio kept from before the speech flag rose; 0.3 lost first syllables
     restart_after_s: float = 1.5   # a longer pause starts a new piece of audio
+    # Used only with a turn model, which hears whether the sentence sounds finished (0 to 1).
+    quick_wait_s: float = 0.7      # it surely sounds finished
+    doubt_wait_s: float = 2.0      # it sounds unfinished; below max_wait_s, as the model errs more than the words
+    sure_finished: float = 0.8
+    sure_unfinished: float = 0.2
 
 
-def required_silence(text: str, config: EndpointConfig = EndpointConfig()) -> tuple[float, str]:
-    """How long the user must stay silent before `text` counts as a finished turn, and why."""
+def required_silence(
+    text: str, config: EndpointConfig = EndpointConfig(), finished: float | None = None,
+) -> tuple[float, str]:
+    """How long the user must stay silent before `text` counts as a finished turn, and why.
+
+    `finished` is the turn model's probability that the voice sounded finished. Asking for time
+    always wins; a trailing "那个" gives way when the voice clearly ended there ("我要那个。").
+    """
     spoken = _normalized(text)
     held = _without_trailing_fillers(spoken)  # "我想一想，呃" still asks for time
     for phrase in HOLD_PHRASES:
         if _ends_with(held, phrase):
             return config.hold_wait_s, f"hold:{phrase}"
+    sure = finished is not None and finished >= config.sure_finished
     for tail in UNFINISHED_TAILS:
         if _ends_with(spoken, tail):
-            return config.max_wait_s, f"unfinished:{tail}"
+            return (config.min_wait_s, "finished") if sure else (config.max_wait_s, f"unfinished:{tail}")
     if len(tokens(text)) < config.short_tokens:
         return config.max_wait_s, "unfinished:short"
+    if sure:
+        return min(config.quick_wait_s, config.min_wait_s), "finished:voice"
+    if finished is not None and finished < config.sure_unfinished:
+        return max(config.doubt_wait_s, config.min_wait_s), "unfinished:voice"
     return config.min_wait_s, "finished"
 
 
@@ -102,22 +130,26 @@ class TurnEvent:
     silence_s: float = 0.0
     speech_s: float = 0.0
     frames: tuple[Any, ...] = ()
+    finished: float | None = None  # the turn model's probability, when there is one
 
 
 class TurnListener:
     """Collects one user turn and reports when it is finished.
 
     At each pause the audio so far is transcribed once (`probe_after_s` into the pause) and
-    `required_silence` says how long to keep waiting. Speech that transcribes to nothing is
-    dropped as noise. After "done" the listener is spent; make a new one for the next turn.
+    `required_silence` says how long to keep waiting, helped by `sounds_finished` when a turn
+    model is given. Speech that transcribes to nothing is dropped as noise. After "done" the
+    listener is spent; make a new one for the next turn.
     """
 
     def __init__(
         self,
         transcribe: Callable[[Sequence[Any]], str],
         config: EndpointConfig = EndpointConfig(),
+        sounds_finished: Callable[[Sequence[Any]], float] | None = None,
     ) -> None:
         self._transcribe = transcribe
+        self._sounds_finished = sounds_finished
         self._config = config
         self._pre_roll: deque[Any] = deque(maxlen=max(1, round(config.pre_roll_s / FRAME_S)))
         self._piece: list[Any] = []       # audio not yet folded into `_done_text`
@@ -131,6 +163,7 @@ class TurnListener:
         self._idle_frames = 0
         self._speech_frames = 0
         self._required = (config.min_wait_s, "finished")
+        self._probability: float | None = None
         self._finished = False
 
     def seed(self, frames: Sequence[Any], *, in_speech: bool) -> None:
@@ -186,13 +219,15 @@ class TurnListener:
             if not self.text:
                 self._reset_after_noise()
                 return [TurnEvent("discarded", silence_s=silence_s)]
-            self._required = required_silence(self.text, self._config)
-            events.append(TurnEvent("paused", self.text, self._required[1], self._required[0], silence_s))
+            self._probability = self._sounds_finished(self._piece) if self._sounds_finished else None
+            self._required = required_silence(self.text, self._config, self._probability)
+            events.append(TurnEvent("paused", self.text, self._required[1], self._required[0], silence_s,
+                                    finished=self._probability))
         if self._probed and silence_s >= self._required[0]:
             self._finished = True
             events.append(TurnEvent(
                 "done", self.text, self._required[1], self._required[0], silence_s,
-                self._speech_frames * FRAME_S, tuple(self._all),
+                self._speech_frames * FRAME_S, tuple(self._all), self._probability,
             ))
         return events
 
@@ -216,6 +251,34 @@ def is_echo(heard: str, spoken: str, *, share: float = 0.6) -> bool:
 def has_words(text: str, *, minimum: int = 2) -> bool:
     """True when `text` holds real words, not only fillers such as "嗯"."""
     return len([token for token in tokens(text) if token not in FILLERS]) >= minimum
+
+
+def is_backchannel(text: str) -> bool:
+    """True when `text` only shows that the user is listening ("嗯嗯，对，是的")."""
+    rest = _normalized(text)
+    if not rest:
+        return False
+    for word in sorted((*BACKCHANNELS, *FILLERS), key=len, reverse=True):
+        rest = re.sub(rf"\b{word}\b" if word.isascii() else word, " ", rest)
+    return not rest.strip()
+
+
+class PhrasePicker:
+    """Goes through the phrases in random order, never the same one twice in a row."""
+
+    def __init__(self, phrases: Sequence[str], rng: random.Random | None = None) -> None:
+        self._phrases = tuple(phrases)
+        self._rng = rng or random.Random()
+        self._left: list[str] = []
+        self._last: str | None = None
+
+    def next(self) -> str:
+        if not self._left:
+            self._left = self._rng.sample(self._phrases, len(self._phrases))
+            if len(self._left) > 1 and self._left[-1] == self._last:
+                self._left.reverse()
+        self._last = self._left.pop()
+        return self._last
 
 
 @dataclass(frozen=True)
@@ -249,8 +312,8 @@ class BargeInMonitor:
     """Watches the microphone while the assistant talks.
 
     Any voice lowers the volume. Half a second of it pauses the assistant. Once the voice
-    stops (or after `decide_after_s`) it is transcribed: real words that are not the
-    assistant's own sentence interrupt it; anything else lets it carry on.
+    stops (or after `decide_after_s`) it is transcribed: real words that are neither the
+    assistant's own sentence nor a "嗯，对" interrupt it; anything else lets it carry on.
     """
 
     transcribe: Callable[[Sequence[Any]], str]
@@ -311,7 +374,9 @@ class BargeInMonitor:
         text = self.transcribe(self._frames).strip()
         if is_echo(text, self.spoken_text(), share=self.config.echo_share):
             reason = "echo"
-        elif not has_words(text, minimum=self.config.min_words):
+        elif is_backchannel(text):
+            reason = "backchannel"
+        elif "".join(tokens(text)) not in STOP_WORDS and not has_words(text, minimum=self.config.min_words):
             reason = "no_words"
         else:
             frames, in_speech = tuple(self._frames), is_speech
