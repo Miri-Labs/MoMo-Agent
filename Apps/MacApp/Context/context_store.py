@@ -104,12 +104,21 @@ def source_clock(span):
     return local.tzinfo, "local_timezone"
 
 
-def natural_groups(spans, early_hour=8, *, acoustic_by_chunk=None, semantic_decisions=None, chapters_by_span=None):
+def natural_groups(
+    spans,
+    early_hour=8,
+    *,
+    acoustic_by_chunk=None,
+    transit_intervals=None,
+    semantic_decisions=None,
+    chapters_by_span=None,
+):
     import timeline_events
     return timeline_events.segment_events(
         spans,
         early_hour,
         acoustic_by_chunk=acoustic_by_chunk,
+        transit_intervals=transit_intervals,
         semantic_decisions=semantic_decisions,
         chapters_by_span=chapters_by_span,
     )
@@ -312,7 +321,7 @@ class ContextStore:
         import timeline_events
         eh = read_early_transcript_hour(self.directory) if early_hour is None else int(early_hour)
         effective = spans if overrides_applied else self._apply_speaker_overrides(source_id, spans)
-        acoustic_by_chunk, acoustic_count = timeline_events.load_chunk_scenes(self.db, source_id)
+        acoustic_by_chunk, acoustic_count, transit_intervals = timeline_events.load_chunk_acoustics(self.db, source_id)
         semantic_decisions, chapters_by_span, ref_committed_at = timeline_events.load_source_refinement(
             self.db, source_id, eh
         )
@@ -320,6 +329,7 @@ class ContextStore:
             effective,
             eh,
             acoustic_by_chunk=acoustic_by_chunk,
+            transit_intervals=transit_intervals,
             semantic_decisions=semantic_decisions,
             chapters_by_span=chapters_by_span,
         )
@@ -591,7 +601,7 @@ class ContextStore:
                 for span in self._apply_speaker_overrides(source_id, matches):
                     citation = f'momoagent://source/{session_id}/{span["id"]}?version={row["version"]}&generation={row["generation"]}'
                     selected.append(dict(span, citation_url=citation))
-        return sorted(selected, key=lambda span: span["recorded_at"])
+        return sorted(selected, key=lambda span: (span["recorded_at"], str(span.get("id") or "").lower()))
 
     def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, active_fps, summarize=False, cutoff=0.0):
         spans = payload.get("spans") or []
@@ -600,8 +610,11 @@ class ContextStore:
         import recording_summary
         import timeline_events
         library_id = str(uuid.UUID(payload["library_id"]))
+        session_id = str(uuid.UUID(payload["session_id"])) if payload.get("session_id") else None
         groups, _, _ = self.segment_source_spans(source_id, spans, read_early_transcript_hour(self.directory))
-        done_by_window = {} if excluded else recording_summary.load_window_fallback_summaries(self)
+        done_by_event, done_by_window = (
+            ({}, {}) if excluded else recording_summary.load_event_fallback_summaries(self)
+        )
         windows = []
         for g in groups:
             w_spans = g["spans"]
@@ -611,6 +624,7 @@ class ContextStore:
             if not isinstance(tz_offset, int):
                 tz_offset = int(_dt.datetime.fromtimestamp(g["recorded_at"]).astimezone().utcoffset().total_seconds())
             win_key = f"{int(g['recorded_at'])}-{tz_offset}"
+            first_span_id = str(g["first_span_id"]).lower()
             w_summary = None
             if not excluded:
                 w_summary = done_by_fp.get(fp)
@@ -629,6 +643,8 @@ class ContextStore:
                             auto_background=True,
                             window_end_at=g["end_at"],
                             source_id=source_id,
+                            session_id=session_id,
+                            first_span_id=first_span_id,
                         )
                         if receipt.get("state") == "done" and receipt.get("text"):
                             w_summary = receipt["text"]
@@ -636,8 +652,14 @@ class ContextStore:
                         active_fps.add(fp)
                     except Exception:
                         pass
-                if w_summary is None and (fp in active_fps or g["recorded_at"] >= cutoff):
-                    fallback = done_by_window.get((library_id, win_key))
+                if w_summary is None:
+                    fallback = (
+                        done_by_event.get((library_id, session_id, first_span_id))
+                        if session_id
+                        else None
+                    )
+                    if fallback is None and (fp in active_fps or g["recorded_at"] >= cutoff):
+                        fallback = done_by_window.get((library_id, win_key))
                     if fallback is not None:
                         fb_text, fb_end = fallback
                         # Never show a pre-split summary on a window that shrank!
@@ -666,7 +688,19 @@ class ContextStore:
         return windows
 
     @staticmethod
-    def _build_source_skeleton(source_id, total_characters, preview, payload, day_start_hour, *, effective_spans=None, acoustic_by_chunk=None, semantic_decisions=None, chapters_by_span=None):
+    def _build_source_skeleton(
+        source_id,
+        total_characters,
+        preview,
+        payload,
+        day_start_hour,
+        *,
+        effective_spans=None,
+        acoustic_by_chunk=None,
+        transit_intervals=None,
+        semantic_decisions=None,
+        chapters_by_span=None,
+    ):
         spans = effective_spans if effective_spans is not None else (payload.get("spans") or [])
         recorded_at = payload.get("recorded_at")
         if not spans:
@@ -685,6 +719,7 @@ class ContextStore:
             spans,
             day_start_hour,
             acoustic_by_chunk=acoustic_by_chunk,
+            transit_intervals=transit_intervals,
             semantic_decisions=semantic_decisions,
             chapters_by_span=chapters_by_span,
         )
@@ -698,6 +733,7 @@ class ContextStore:
             w_preview = "  ".join(timeline_events.clean_span_body(t) for t in texts)[:256].replace("\n", " ")
             win_skeletons.append({
                 "id": f"{source_id}#{g['first_span_id']}{g['suffix']}",
+                "first_span_id": str(g["first_span_id"]).lower(),
                 "natural_day": g["natural_day"], "timezone_offset": g["timezone_offset"],
                 "date_evidence": g["date_evidence"],
                 "recorded_at": g["recorded_at"],
@@ -844,7 +880,7 @@ class ContextStore:
                     continue
                 payload = json.loads(frow["payload"])
                 effective_spans = self._apply_speaker_overrides(sid, payload.get("spans") or [])
-                acoustic_by_chunk, ac_cnt = timeline_events.load_chunk_scenes(self.db, sid)
+                acoustic_by_chunk, ac_cnt, transit_intervals = timeline_events.load_chunk_acoustics(self.db, sid)
                 semantic_decisions, chapters_by_span, ref_ts = timeline_events.load_source_refinement(
                     self.db, sid, day_start_hour
                 )
@@ -857,6 +893,7 @@ class ContextStore:
                     day_start_hour,
                     effective_spans=effective_spans,
                     acoustic_by_chunk=acoustic_by_chunk,
+                    transit_intervals=transit_intervals,
                     semantic_decisions=semantic_decisions,
                     chapters_by_span=chapters_by_span,
                 )
@@ -881,7 +918,7 @@ class ContextStore:
         import recording_summary as _rs
         import timeline_events as _te
         done_by_fp, active_fps = self._load_summary_index()
-        done_by_window = _rs.load_window_fallback_summaries(self)
+        done_by_event, done_by_window = _rs.load_event_fallback_summaries(self)
         id_placeholders = ",".join("?" for _ in page_ids)
         excluded_ids = {
             r[0]
@@ -908,6 +945,7 @@ class ContextStore:
                 continue
             excluded = sid in excluded_ids
             library_id = skel["library_id"]
+            session_id = sid.split("/", 1)[1].lower() if "/" in sid else None
             current_payload = None
             payload_stale = False
             windows = []
@@ -917,6 +955,7 @@ class ContextStore:
                 if not isinstance(tz_offset, int):
                     tz_offset = int(_dt.datetime.fromtimestamp(w["recorded_at"]).astimezone().utcoffset().total_seconds())
                 win_key = f"{int(w['recorded_at'])}-{tz_offset}"
+                first_span_id = w.get("first_span_id")
                 w_summary = None
                 if not excluded:
                     w_summary = done_by_fp.get(fp)
@@ -951,6 +990,8 @@ class ContextStore:
                                         auto_background=True,
                                         window_end_at=w["end_at"],
                                         source_id=sid,
+                                        session_id=session_id,
+                                        first_span_id=first_span_id,
                                     )
                                     if receipt.get("state") == "done" and receipt.get("text"):
                                         w_summary = receipt["text"]
@@ -958,8 +999,14 @@ class ContextStore:
                                     active_fps.add(fp)
                                 except Exception:
                                     pass
-                    if w_summary is None and library_id is not None and (fp in active_fps or w["recorded_at"] >= cutoff):
-                        fallback = done_by_window.get((library_id, win_key))
+                    if w_summary is None and library_id is not None:
+                        fallback = (
+                            done_by_event.get((library_id, session_id, first_span_id))
+                            if session_id and first_span_id
+                            else None
+                        )
+                        if fallback is None and (fp in active_fps or w["recorded_at"] >= cutoff):
+                            fallback = done_by_window.get((library_id, win_key))
                         if fallback is not None:
                             fb_text, fb_end = fallback
                             # Never leak a pre-split summary onto a window that shrank.
