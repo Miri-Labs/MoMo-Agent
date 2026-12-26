@@ -9,6 +9,7 @@ top of `voice_tts.py`.
 | File | What it is |
 |---|---|
 | `qwen3_tts_worker.py` | Qwen3-TTS 0.6B on Apple Silicon (MLX): built-in speakers and cloned voices |
+| `gpt_sovits_worker.py` | GPT-SoVITS (PyTorch, runs on the CPU): zero-shot voices from a reference clip, or your own fine-tuned weights |
 | `play_pcm.py` | Plays the audio on this Mac, for listening tests |
 | `voices/` | Voice packs: one JSON file per voice |
 | `requirements.txt` | The worker environment |
@@ -41,6 +42,24 @@ The model sometimes fails to end a sentence and keeps babbling, most often on ve
 The worker therefore caps each clause at a length no normal reading reaches (`longest_s`). A
 clause of up to six words is finished before it is sent and read again, up to three times, when
 it hits the cap. That delays its first sound by a few tenths of a second.
+
+## GPT-SoVITS
+
+The worker runs with the Python of a separate GPT-SoVITS installation and needs `v2` or
+`v2ProPlus` weights; later versions cannot stream on a Mac. Install it as its own README says, then
+point a voice pack at the checkout:
+
+```json
+{
+  "engine": "gpt-sovits", "mode": "clone", "language": "chinese",
+  "reference_audio": "reference.wav", "reference_text": "The exact words spoken in it.",
+  "engine_options": {"install": "/path/to/GPT-SoVITS", "version": "v2", "device": "cpu"}
+}
+```
+
+`engine_options` become worker arguments. `"streaming": "no"` finishes each clause before sending
+it: words are clearer, but a long clause starts one to two and a half seconds late. Fine-tuned weights go in
+`gpt-weights` and `sovits-weights`. Those files can run code when loaded, so use only your own.
 
 ## Voice packs
 

@@ -28,6 +28,10 @@ minutes of free talk), the built-in voices, a whole conversation, and barge-in.
         --wakeword-model ~/models/hey_momo \
         --worker-python ~/tts-env/bin/python
 
+To offer other voices beside the built-in ones, add `--voice-packs DIR` (one folder per voice, see
+`Tools/VoiceTTS/README.md`; `note` and `gain_db` in `voice.json` are shown and applied here) and, for
+packs of another engine, `--engine-python gpt-sovits=PATH/TO/its/python`.
+
 Open <http://127.0.0.1:8765>. `--input-device` and `--output-device` take a device name or
 index when the earphone is not the system default.
 

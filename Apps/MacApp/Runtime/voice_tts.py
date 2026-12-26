@@ -5,8 +5,8 @@ into audio, one clause after another, while the model is still writing the rest.
 
 Parts:
 - `SpeechEngine` is the interface every synthesis engine implements. Nothing above it
-  knows which model produces the audio, so the engine can be swapped (Qwen3-TTS now,
-  GPT-SoVITS or another engine later) without touching the dialogue layer or the phone.
+  knows which model produces the audio, so the engine can be swapped (Qwen3-TTS,
+  GPT-SoVITS or another engine) without touching the dialogue layer or the phone.
 - `WorkerSpeechEngine` runs an engine as a separate process with its own Python
   environment and talks to it over a small framed protocol. The synthesis libraries
   (MLX, PyTorch) never have to be installed into this runtime.
@@ -30,7 +30,7 @@ Messages from the worker are a JSON header line followed by `bytes` raw bytes:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import argparse
 import json
 import logging
@@ -64,6 +64,7 @@ DEFAULT_ENGINE = "qwen3-tts"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ENGINE_WORKER_SCRIPTS: Mapping[str, Path] = {
     "qwen3-tts": REPO_ROOT / "Tools/VoiceTTS/qwen3_tts_worker.py",
+    "gpt-sovits": REPO_ROOT / "Tools/VoiceTTS/gpt_sovits_worker.py",
 }
 PLAYER_SCRIPT = REPO_ROOT / "Tools/VoiceTTS/play_pcm.py"
 
@@ -163,6 +164,7 @@ class VoicePack:
     language: str | None = None
     reference_audio: Path | None = None
     reference_text: str | None = None
+    engine_options: Mapping[str, str] = field(default_factory=dict)  # extra worker arguments, e.g. {"device": "cpu"}
     source: str = ""
     license: str = ""
 
@@ -187,6 +189,7 @@ class VoicePack:
             language=data.get("language"),
             reference_audio=(path.parent / reference).resolve() if reference else None,
             reference_text=data.get("reference_text"),
+            engine_options={str(key): str(value) for key, value in (data.get("engine_options") or {}).items()},
             source=str(data.get("source") or ""),
             license=str(data.get("license") or ""),
         )
@@ -201,6 +204,8 @@ class VoicePack:
             arguments += ["--reference-audio", str(self.reference_audio)]
         if self.reference_text:
             arguments += ["--reference-text", self.reference_text]
+        for key, value in self.engine_options.items():
+            arguments += [f"--{key}", value]
         return arguments
 
 
@@ -421,6 +426,7 @@ class SpokenReply:
                     try:
                         for pcm in self._engine.speak(event.text):
                             if self._interrupted.is_set():
+                                self._engine.cancel()  # interrupt() may have come before this clause had an id
                                 break
                             chunk = AudioChunk(pcm, self._engine.sample_rate, event.index, self._clock() - started)
                             first_audio_s = first_audio_s if first_audio_s is not None else chunk.elapsed_s

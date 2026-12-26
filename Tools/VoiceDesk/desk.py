@@ -69,6 +69,15 @@ class Desk:
         self.dir = args.data_dir.expanduser() / f"session-{datetime.now():%Y%m%d-%H%M%S}"
         (self.dir / "audio").mkdir(parents=True, mode=0o700)
         self.plan = json.loads((HERE / "plan.json").read_text(encoding="utf-8"))
+        self.packs: dict[str, vt.VoicePack] = {}
+        for path in sorted(args.voice_packs.expanduser().glob("*/voice.json")) if args.voice_packs else ():
+            pack = vt.VoicePack.load(path)
+            if pack.engine not in args.engine_pythons:
+                LOGGER.warning("voice pack %s skipped: no --engine-python for %s", pack.name, pack.engine)
+                continue
+            listed = json.loads(path.read_text(encoding="utf-8"))
+            self.packs[pack.name] = pack
+            self.plan["voices"].append({"id": pack.name, "gain_db": listed.get("gain_db", 0), "note": listed.get("note", pack.engine)})
         self.trials = [
             {"group": group["id"], "phrase": phrase, "expect_wake": group["expect_wake"],
              "tail_s": group.get("tail_s", 0.6), "window_s": group.get("window_s", 7.0)}
@@ -147,7 +156,7 @@ class Desk:
     # ---- speech engine and speaker -------------------------------------------------------
 
     def start_engine(self, speaker_name: str) -> bool:
-        """(Re)start the synthesis worker with one built-in voice. Blocks while the model loads.
+        """(Re)start the synthesis worker with one voice. Blocks while the model loads.
         False when another voice was asked for in the meantime."""
         with self.engine_lock:
             if speaker_name != self.wanted_voice:
@@ -158,21 +167,25 @@ class Desk:
             if self.engine is not None:
                 self.engine.close()
                 self.engine, self.engine_voice = None, None
-            pack = vt.VoicePack(name=speaker_name.lower(), speaker=speaker_name, language="chinese")
+            pack = self.packs.get(speaker_name) or vt.VoicePack(
+                name=speaker_name.lower(), speaker=speaker_name, language="chinese")
             engine = vt.WorkerSpeechEngine(
-                vt.build_worker_command(self.args.worker_python.expanduser(), pack),
+                vt.build_worker_command(self.args.engine_pythons[pack.engine], pack),
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
                 log_path=self.dir / "tts-worker.log",
             )
             engine.start()
             self.engine, self.engine_voice = engine, speaker_name
+            if self.speaker is not None and self.speaker.sample_rate != engine.sample_rate:
+                self.speaker.close()
+                self.speaker = None
             if self.speaker is None:
                 self.speaker = audio.Speaker(engine.sample_rate, self.args.output_device)
         self.emit("voice_ready", voice=speaker_name, seconds=round(time.monotonic() - started, 2))
         return True
 
     def voice_gain(self) -> float:
-        """Brings the built-in voices to about the same loudness, so they can be compared fairly."""
+        """Brings the voices to about the same loudness, so they can be compared fairly."""
         voice = next((v for v in self.plan["voices"] if v["id"] == self.engine_voice), {})
         return 10 ** (voice.get("gain_db", 0) / 20)
 
@@ -735,7 +748,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vad-model", type=Path, required=True, help="silero_vad.onnx")
     parser.add_argument("--wakeword-model", type=Path, help="wake word package folder; without it use the page's button")
     parser.add_argument("--worker-python", type=Path, required=True, help="Python of the environment with the speech engine")
-    parser.add_argument("--speaker", default="Vivian", help="built-in voice to start with")
+    parser.add_argument("--speaker", default="Vivian", help="voice to start with: a built-in one or a pack's name")
+    parser.add_argument("--voice-packs", type=Path, help="folder of voice packs (*/voice.json) to offer beside the built-in voices")
+    parser.add_argument("--engine-python", action="append", default=[], metavar="ENGINE=PATH",
+                        help="Python for another engine the packs use, e.g. gpt-sovits=PATH")
     parser.add_argument("--model", default=vd.DEFAULT_MODEL)
     parser.add_argument("--no-web-search", dest="web_search", action="store_false")
     parser.add_argument("--port", type=int, default=8765)
@@ -755,6 +771,10 @@ def main(argv: list[str] | None = None) -> int:
         return int(value) if value is not None and value.isdigit() else value
 
     args.output_device = as_device(args.output_device)
+    args.engine_pythons = {vt.DEFAULT_ENGINE: args.worker_python.expanduser()}
+    for item in args.engine_python:
+        engine_name, _, python = item.partition("=")
+        args.engine_pythons[engine_name] = Path(python).expanduser()
     desk_box: list[Desk] = []
     if args.script:
         steps = json.loads(args.script.read_text(encoding="utf-8"))

@@ -161,6 +161,18 @@ class VoicePackTests(unittest.TestCase):
         self.assertEqual(arguments[:2], ["--mode", "clone"])
         self.assertEqual(arguments[-2:], ["--reference-text", "你好"])
 
+    def test_engine_options_become_worker_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            pack_file = Path(folder) / "voice.json"
+            pack_file.write_text(
+                json.dumps({"engine": "gpt-sovits", "mode": "clone", "reference_audio": "ref.wav", "reference_text": "你好",
+                            "engine_options": {"version": "v2", "device": "cpu"}}),
+                encoding="utf-8",
+            )
+            command = vt.build_worker_command(Path("python"), vt.VoicePack.load(pack_file))
+        self.assertTrue(command[2].endswith("gpt_sovits_worker.py"))
+        self.assertEqual(command[-4:], ["--version", "v2", "--device", "cpu"])
+
     def test_incomplete_packs_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
             vt.VoicePack(name="v")
@@ -297,7 +309,7 @@ class SpokenReplyTests(unittest.TestCase):
                 finished = event
         self.assertEqual(len(chunks), 2)
         self.assertEqual(engine.spoken, ["第一句话，"])
-        self.assertEqual(engine.cancels, 1)
+        self.assertGreaterEqual(engine.cancels, 1)
         self.assertEqual(session.interrupts, 1)
         self.assertTrue(finished.interrupted)
         self.assertEqual([clause.audio_s for clause in finished.clauses], [1.0, 0.0])
