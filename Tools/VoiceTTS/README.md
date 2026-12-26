@@ -66,6 +66,8 @@ The reference clip decides how the voice speaks: a lively clip gives lively spee
 speech. If a lively clip costs likeness, list one or two more clips of the same person in
 `timbre-audio`, separated by `:`. Fine-tuned `gpt-weights` can make speech rushed, so also try
 without them.
+The clip's weak syllables and unfinished sentences are copied too: choose a complete sentence that says every
+word firmly. `speed` below 1 slows the voice down.
 
 ## Voice packs
 

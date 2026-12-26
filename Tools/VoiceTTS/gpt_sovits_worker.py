@@ -57,6 +57,7 @@ def main() -> int:
     parser.add_argument("--timbre-audio", default="",
                         help="more clips of the same person, separated by ':'; the voice is averaged over them, the way of speaking "
                              "still comes from --reference-audio. Each one delays the first sound a little")
+    parser.add_argument("--speed", type=float, default=1.0, help="below 1 speaks slower; keep it between 0.9 and 1.1")
     parser.add_argument("--version", choices=tuple(WEIGHTS), default="v2ProPlus",
                         help="'v2' starts a little sooner but sounds muffled")
     parser.add_argument("--device", choices=("cpu", "mps"), default="mps")
@@ -114,7 +115,7 @@ def main() -> int:
             "aux_ref_audio_paths": timbre, "prompt_text": args.reference_text,
             "prompt_lang": language, "text_split_method": "cut0", "batch_size": 1, "fragment_interval": 0.0,
             "parallel_infer": False, "streaming_mode": streaming, "fixed_length_chunk": streaming, "min_chunk_length": CHUNK_TOKENS,
-            "overlap_length": OVERLAP_TOKENS, "split_bucket": False, "seed": -1}):
+            "overlap_length": OVERLAP_TOKENS, "split_bucket": False, "speed_factor": args.speed, "seed": -1}):
             samples = np.asarray(samples).reshape(-1)
             if len(samples):
                 yield rate, samples.astype("<i2").tobytes()
