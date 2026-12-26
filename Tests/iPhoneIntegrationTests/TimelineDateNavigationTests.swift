@@ -686,6 +686,26 @@ final class TimelineDateNavigationTests: XCTestCase {
             paragraphs: [makeParagraph(at: start, text: "已转出的对话正文")],
             speech: 10 * 60
         )
+        let readableWithPendingHoleAndAudio = makeWindow(
+            start: start, span: 37 * 60, state: .waitingForTranscription,
+            paragraphs: [
+                TimelineParagraph(
+                    source: SourceReference(sessionID: UUID(), spanID: UUID(), transcriptVersion: 1, generation: 1),
+                    text: "已转出的对话正文，持续到第 22 分钟。",
+                    recordedAt: start,
+                    audioAvailable: true,
+                    audioSource: TimelineAudioSource(
+                        sessionID: UUID(),
+                        generation: 1,
+                        epochID: UUID(),
+                        frames: try FrameRange(start: 0, count: 22 * 60 * 16_000),
+                        timebaseHz: 16_000,
+                        wallClockAnchor: start
+                    )
+                )
+            ],
+            speech: 10 * 60
+        )
         let longSpanWithAudio = makeWindow(
             start: start,
             span: 329 * 60, // 5h29m
@@ -712,7 +732,10 @@ final class TimelineDateNavigationTests: XCTestCase {
             (makeWindow(start: start, span: 31, speech: 31), false, "31s"),
             (makeWindow(start: start, span: 30 * 60), false, nil),
             (partialLong, false, String(localized: "部分未完成")),
-            (readableWithPendingHole, false, "37m"),
+            // Single audio-less paragraph with pending tail must NOT inflate to 37m un-transcribed span; falls back to 10m speech.
+            (readableWithPendingHole, false, "10m"),
+            // Readable audio spanning 22m + pending tail to 37m reports readable span 22m (matching left end clock).
+            (readableWithPendingHoleAndAudio, false, "22m"),
             (longSpanWithAudio, false, "5h29m"),
             (makeWindow(start: start, span: 30 * 60, state: .waitingForTranscription, sources: [shortSource]), true, "2m"),
             (makeWindow(start: start, span: 128 * 60, state: .waitingForTranscription), true, "2h08m"),
@@ -724,8 +747,8 @@ final class TimelineDateNavigationTests: XCTestCase {
             XCTAssertEqual(label, expected)
             XCTAssertFalse(label?.contains("至") == true)
         }
-        // Detail view still reads `window.speechDuration` (2h25m net speech) independently of list span (5h29m).
-        XCTAssertEqual(longSpanWithAudio.speechDuration, 145 * 60, accuracy: 0.1)
+        // Detail view header formats net speech duration (`说话约 2 小时 25 分钟`) independently of list span (`5h29m`).
+        XCTAssertEqual(TimelineDate.duration(longSpanWithAudio.speechDuration), String(localized: "2 小时 25 分钟"))
     }
 
     func testTimelineV2SpanAndL0L2PendingStates() throws {

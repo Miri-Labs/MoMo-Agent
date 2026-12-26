@@ -564,8 +564,10 @@ enum TimelinePresentation {
         let span: TimeInterval
         if let readableEnd, readableEnd > window.id.start {
             span = readableEnd.timeIntervalSince(window.id.start)
-        } else {
+        } else if readableEnd == nil || window.state == .complete {
             span = max(0, window.end.timeIntervalSince(window.id.start))
+        } else {
+            span = 0
         }
         if span >= 60 { return span }
         return max(span, window.speechDuration)

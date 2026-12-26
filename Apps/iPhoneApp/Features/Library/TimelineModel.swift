@@ -528,12 +528,16 @@ final class TimelineModel {
         return id
     }
 
-    func summary(for window: TimelineWindow) -> String? {
+    private func resolvedSummary(for window: TimelineWindow, allowStale: Bool) -> String? {
         guard window.canSummarize else { return nil }
         let identity = summaryIdentity(for: window)
         if let value = summaries[window.id], value.revision == identity.summary { return value.text }
-        if let hit = cachedSummaryForWindow?(window, identity.summary, identity.contentFingerprint),
-           hit.isCurrent, !hit.text.isEmpty {
+        if let cachedSummaryForWindow {
+            guard let hit = cachedSummaryForWindow(window, identity.summary, identity.contentFingerprint),
+                  !hit.text.isEmpty,
+                  allowStale || hit.isCurrent else {
+                return nil
+            }
             return hit.text
         }
         if let text = cachedSummaries?([identity.summary])[identity.summary], !text.isEmpty { return text }
@@ -541,17 +545,15 @@ final class TimelineModel {
         return nil
     }
 
+    func summary(for window: TimelineWindow) -> String? {
+        resolvedSummary(for: window, allowStale: false)
+    }
+
     /// Display summary bound by stable Mac event ID (`(session_id, first_span_id)` + `window_end_at` guard).
     /// Naturally upgrades as a live window grows and rejects pre-split summaries when a window shrinks.
     func displaySummary(for window: TimelineWindow) -> String? {
         _ = summaryCacheRevision
-        if let exact = summary(for: window) { return exact }
-        guard window.canSummarize else { return nil }
-        let identity = summaryIdentity(for: window)
-        if let hit = cachedSummaryForWindow?(window, identity.summary, identity.contentFingerprint), !hit.text.isEmpty {
-            return hit.text
-        }
-        return nil
+        return resolvedSummary(for: window, allowStale: true)
     }
 
     @discardableResult
@@ -575,10 +577,12 @@ final class TimelineModel {
                 if summaries.removeValue(forKey: window.id) != nil {
                     changed = true
                 }
-                if let hit = cachedSummaryForWindow?(window, identity.summary, identity.contentFingerprint),
-                   hit.isCurrent, !hit.text.isEmpty {
-                    summaries[window.id] = Summary(revision: identity.summary, text: hit.text)
-                    changed = true
+                if let cachedSummaryForWindow {
+                    if let hit = cachedSummaryForWindow(window, identity.summary, identity.contentFingerprint),
+                       hit.isCurrent, !hit.text.isEmpty {
+                        summaries[window.id] = Summary(revision: identity.summary, text: hit.text)
+                        changed = true
+                    }
                 } else {
                     missing.append((window.id, identity.summary, identity.contentFingerprint))
                 }

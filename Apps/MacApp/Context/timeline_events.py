@@ -91,8 +91,8 @@ REFINEMENT_RECENT_WINDOW_SEC = 7 * 86400.0
 REFINEMENT_SETTLE_SEC = 300.0
 LONG_EVENT_SPLIT_MIN_DUR_SEC = 1800.0
 LONG_EVENT_SPLIT_MIN_CHARS = 8000
+OUTLINE_EVENT_MIN_CHARS = 400
 CHAPTER_EVENT_MIN_DUR_SEC = 1800.0
-CHAPTER_EVENT_MIN_CHARS = 3500
 OUTLINE_LIVE_TRIGGER_DUR_SEC = 2700.0
 OUTLINE_RECHECK_GROWTH_SEC = 2700.0
 OUTLINE_SETTLE_RECHECK_MIN_GROWTH_SEC = 600.0
@@ -431,15 +431,6 @@ def load_chunk_acoustics(
     return scenes, len(rows), _coalesce_sustained_transit_runs(transit_raw)
 
 
-def load_chunk_scenes(db: sqlite3.Connection, source_id: str) -> tuple[dict[str, str], int]:
-    """Load full-source per-chunk acoustic scenes directly from `audio_chunks` (untruncated).
-
-    Returns `(chunk_id_to_scene, tagged_chunk_count)`.
-    """
-    scenes, count, _ = load_chunk_acoustics(db, source_id)
-    return scenes, count
-
-
 def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r = 6_371_000.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -461,12 +452,13 @@ def load_phone_anchors(
     visit_anchors: list[dict[str, Any]] = []
     try:
         rows = db.execute(
-            "SELECT kind, payload FROM phone_source_snapshots WHERE kind IN ('visits', 'motion') ORDER BY device_id"
+            "SELECT device_id, kind, payload FROM phone_source_snapshots WHERE kind IN ('visits', 'motion') ORDER BY device_id"
         ).fetchall()
     except sqlite3.OperationalError:
         return [], []
 
-    raw_visits: list[tuple[float, str, float | None, float | None]] = []
+    seen_motion_keys: set[tuple[int, int, str]] = set()
+    raw_visits: list[tuple[float, str, str, float | None, float | None]] = []
     for row in rows:
         try:
             doc = json.loads(row["payload"] or "{}")
@@ -478,6 +470,7 @@ def load_phone_anchors(
         records = doc.get("records") or []
         if not isinstance(records, list):
             continue
+        dev_id = str(row["device_id"] or "")
         if row["kind"] == "motion" and state == "enabled":
             for rec in records:
                 if not isinstance(rec, dict):
@@ -492,7 +485,10 @@ def load_phone_anchors(
                 if (e - s) < SUSTAINED_TRANSIT_MIN_DUR_SEC:
                     continue
                 if e >= lo and s <= hi:
-                    motion_anchors.append({"start_at": round(s, 1), "end_at": round(e, 1), "kind": title})
+                    mkey = (int(s // 60), int(e // 60), title)
+                    if mkey not in seen_motion_keys:
+                        seen_motion_keys.add(mkey)
+                        motion_anchors.append({"start_at": round(s, 1), "end_at": round(e, 1), "kind": title})
         elif row["kind"] == "visits" and state in ("enabled", "foreground_only"):
             for rec in records:
                 if not isinstance(rec, dict):
@@ -502,25 +498,28 @@ def load_phone_anchors(
                 v_start = _finite_float(rec.get("start"))
                 v_end = _finite_float(rec.get("end"))
                 if v_start is not None and lo <= v_start <= hi:
-                    raw_visits.append((v_start, "arrival", lat, lon))
+                    raw_visits.append((v_start, "arrival", dev_id, lat, lon))
                 if v_end is not None and lo <= v_end <= hi:
-                    raw_visits.append((v_end, "departure", lat, lon))
+                    raw_visits.append((v_end, "departure", dev_id, lat, lon))
 
-    raw_visits.sort(key=lambda item: (item[0], item[1]))
-    prev_coords: tuple[float, float] | None = None
+    raw_visits.sort(key=lambda item: (item[0], item[1], item[2]))
+    prev_coords_by_dev: dict[str, tuple[float, float]] = {}
     seen_visit_keys: set[tuple[int, str]] = set()
-    for at, ev_kind, lat, lon in raw_visits:
+    for at, ev_kind, dev_id, lat, lon in raw_visits:
         bucket = (int(at // 60), ev_kind)
         if bucket in seen_visit_keys:
+            if lat is not None and lon is not None:
+                prev_coords_by_dev[dev_id] = (lat, lon)
             continue
         seen_visit_keys.add(bucket)
         item: dict[str, Any] = {"at": round(at, 1), "event": ev_kind}
         if lat is not None and lon is not None:
+            prev_coords = prev_coords_by_dev.get(dev_id)
             if prev_coords is not None:
                 moved = _haversine_meters(prev_coords[0], prev_coords[1], lat, lon)
                 if moved >= 150.0:
                     item["moved_m"] = int(round(moved))
-            prev_coords = (lat, lon)
+            prev_coords_by_dev[dev_id] = (lat, lon)
         visit_anchors.append(item)
 
     motion_anchors.sort(key=lambda item: (item["start_at"], item["end_at"]))
@@ -812,26 +811,26 @@ def segment_events(
         if gap >= SCENE_SHIFT_MIN_GAP_SEC and effective_transit:
             prev_had_transit = any(
                 t_start < nxt["recorded_at"]
-                and t_end >= prev["recorded_at"]
+                and (t_start >= prev["recorded_at"] - 1.0 or t_end > prev["recorded_at"] + 30.0)
                 and (nxt["recorded_at"] - t_end) <= TRANSIT_BUFFER_SEC
                 for t_start, t_end in effective_transit
             )
             nxt_has_transit = nxt_scene == "transit" or any(
-                t_start <= min(nxt["end_at"], nxt["recorded_at"] + 600.0)
-                and t_end >= nxt["recorded_at"]
+                t_start <= min(nxt["est_end"], nxt["recorded_at"] + 600.0)
+                and (t_start >= nxt["recorded_at"] - 1.0 or t_end > nxt["recorded_at"] + 30.0)
                 for t_start, t_end in effective_transit
             )
             if prev_had_transit and not nxt_has_transit:
                 events.append(nxt)
                 continue
             prev_tail_transit = prev_scene == "transit" or any(
-                t_start <= prev["end_at"]
-                and t_end >= max(prev["recorded_at"], prev["end_at"] - 600.0)
+                t_start <= prev["est_end"]
+                and t_end >= max(prev["recorded_at"], prev["est_end"] - 600.0)
                 for t_start, t_end in effective_transit
             )
             nxt_head_transit = nxt_scene == "transit" or any(
-                t_start <= nxt["recorded_at"] + 180.0
-                and t_end >= nxt["recorded_at"]
+                t_start <= min(nxt["est_end"], nxt["recorded_at"] + 180.0)
+                and (t_start >= nxt["recorded_at"] - 1.0 or t_end > nxt["recorded_at"] + 30.0)
                 for t_start, t_end in effective_transit
             )
             if not prev_tail_transit and nxt_head_transit:
@@ -1312,6 +1311,8 @@ def extract_refinement_candidates(
             continue
         dur = g["end_at"] - g["recorded_at"]
         chars = sum(len(s["text"]) for s in g_spans)
+        if chars < OUTLINE_EVENT_MIN_CHARS:
+            continue
         if dur < LONG_EVENT_SPLIT_MIN_DUR_SEC and chars < LONG_EVENT_SPLIT_MIN_CHARS:
             continue
 
@@ -1393,6 +1394,14 @@ def extract_refinement_candidates(
         sc1 = _dominant_scene(g1["spans"], acoustic_by_chunk, from_tail=True)
         sc2 = _dominant_scene(g2["spans"], acoustic_by_chunk, from_tail=False)
         if sc1 and sc2 and sc1 != sc2 and ("transit" in (sc1, sc2)):
+            continue
+        # Never propose merging two venues separated by sustained transit (even with neutral walking buffer).
+        if effective_transit and any(
+            t_start < g2["recorded_at"]
+            and (t_start >= g1["recorded_at"] - 1.0 or t_end > g1["recorded_at"] + 30.0)
+            and (g2["recorded_at"] - t_end) <= TRANSIT_BUFFER_SEC
+            for t_start, t_end in effective_transit
+        ):
             continue
         d1 = g1["end_at"] - g1["recorded_at"]
         d2 = g2["end_at"] - g2["recorded_at"]
@@ -1695,6 +1704,8 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
     new_chapters = dict(existing_chapters)
     new_reviewed = dict(existing_reviewed)
     new_boundary_changes = False
+    split_event_ids: set[str] = set()
+    break_to_ev = {bid: ev_sid for ev_sid, (_, _, bids) in outline_meta.items() for bid in bids}
 
     # 1. Unified Global Outline response (`events` + `merges`)
     raw_events = parsed.get("events")
@@ -1709,6 +1720,7 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
                 if isinstance(sid, str) and sid in valid_breaks
             ]
             if accepted_splits:
+                split_event_ids.add(ev_sid)
                 for sid in accepted_splits:
                     if existing_decisions.get(sid) != "split":
                         new_boundary_changes = True
@@ -1722,10 +1734,6 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
                     cleaned_ch = _normalize_chapters(raw_ch, lo, hi)
                     if cleaned_ch:
                         new_chapters[ev_sid] = {"covered_end_at": round(hi, 1), "items": cleaned_ch}
-        # Any outline event omitted from output still records `reviewed_end_at` so it doesn't loop forever.
-        for ev_sid, (_, hi, _) in outline_meta.items():
-            if ev_sid not in raw_events:
-                new_reviewed[ev_sid] = round(hi, 1)
 
     raw_merges = parsed.get("merges")
     if isinstance(raw_merges, dict):
@@ -1741,8 +1749,7 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
     # 2. Legacy `decisions` + `chapters` compatibility (in-flight pre-upgrade jobs)
     raw_decisions = parsed.get("decisions")
     if isinstance(raw_decisions, dict):
-        all_outline_breaks = {bid for _, _, bids in outline_meta.values() for bid in bids}
-        allowed_splits = legacy_split_ids | all_outline_breaks
+        allowed_splits = legacy_split_ids | set(break_to_ev)
         for sid, val in raw_decisions.items():
             if not isinstance(sid, str) or not isinstance(val, str):
                 continue
@@ -1751,10 +1758,23 @@ def accept_refinement_result(store: Any, job: sqlite3.Row, output: str) -> bool:
                 if existing_decisions.get(sid) != "split":
                     new_boundary_changes = True
                 new_decisions[sid] = "split"
+                owner_ev = break_to_ev.get(sid)
+                if owner_ev:
+                    split_event_ids.add(owner_ev)
+                    new_chapters.pop(owner_ev, None)
+                    new_reviewed.pop(owner_ev, None)
+                new_chapters.pop(sid, None)
+                new_reviewed.pop(sid, None)
             elif sid in merge_ids and v in ("merge", "keep"):
                 if v == "merge" and existing_decisions.get(sid) != "merge":
                     new_boundary_changes = True
                 new_decisions[sid] = v
+
+    # Unconditionally record `reviewed_end_at` for every evaluated outline event that was NOT split
+    # (even when model omitted `events` or returned malformed entries) so it never loops endlessly.
+    for ev_sid, (_, hi, _) in outline_meta.items():
+        if ev_sid not in split_event_ids:
+            new_reviewed[ev_sid] = round(hi, 1)
 
     for sid in merge_ids:
         new_decisions.setdefault(sid, "keep")

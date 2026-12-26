@@ -183,29 +183,30 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertEqual('done', summary.read(self.store, live['id'])['state'])
         self.assertEqual(1, len(self.native.runs))
 
-        # Adjust finished timestamp deterministically to `now + 100`.
+        # Adjust finished timestamp deterministically to `now + 350` (right after settle).
+        finished_at = now + summary.LIVE_WINDOW_SETTLE_SECONDS + 50.0
         with self.store.write():
-            self.store.db.execute('UPDATE recording_summaries SET finished=? WHERE id=?', (now + 100.0, live['id']))
+            self.store.db.execute('UPDATE recording_summaries SET finished=? WHERE id=?', (finished_at, live['id']))
 
-        # 2. Rapid streaming backfill revisions arrive every few seconds on the same window_id;
+        # 2. Rapid streaming backfill revisions arrive on the same growing window_id (`window_end_at >= prior`);
         # intermediate revisions coalesce via `superseded` and hold until RECOMPUTE_COOLDOWN_SECONDS.
         rev2 = summary.enqueue(
             self.store,
             {**self.body, 'revision': digest('live-2'), 'text': '正在开会讨论第一句。补充第二句。'},
             auto_background=True,
-            window_end_at=now - summary.LIVE_WINDOW_SETTLE_SECONDS - 60.0,
+            window_end_at=now,
         )
         rev3 = summary.enqueue(
             self.store,
             {**self.body, 'revision': digest('live-3'), 'text': '正在开会讨论第一句。补充第二句。补充第三句定稿。'},
             auto_background=True,
-            window_end_at=now - summary.LIVE_WINDOW_SETTLE_SECONDS - 60.0,
+            window_end_at=now,
         )
         self.assertEqual('superseded', summary.read(self.store, rev2['id'])['state'])
-        self.assertIsNone(summary.next_job(self.store, now=now + 200.0))
+        self.assertIsNone(summary.next_job(self.store, now=finished_at + 100.0))
 
         # After cooldown elapses, only the single latest revision executes.
-        due = summary.next_job(self.store, now=now + 100.0 + summary.RECOMPUTE_COOLDOWN_SECONDS + 1.0)
+        due = summary.next_job(self.store, now=finished_at + summary.RECOMPUTE_COOLDOWN_SECONDS + 1.0)
         self.assertIsNotNone(due)
         self.assertEqual(rev3['id'], due['id'])
 
@@ -215,7 +216,7 @@ class RecordingSummaryTests(unittest.TestCase):
             {**self.body, 'revision': digest('live-4'), 'text': '用户手动点开详情页立即生成最新总结。'},
             auto_background=False,
         )
-        immediate = summary.next_job(self.store, now=now + 105.0)
+        immediate = summary.next_job(self.store, now=finished_at + 105.0)
         self.assertIsNotNone(immediate)
         self.assertEqual(rev4['id'], immediate['id'])
 
@@ -790,6 +791,44 @@ class RecordingSummaryTests(unittest.TestCase):
         self.assertNotIn('first_span_id', legacy)
         self.assertEqual(legacy['window_id'], '1798248180-28800')
         self.assertEqual(legacy['window_end_at'], 1798253700.0)
+
+    def test_shrunk_post_split_window_bypasses_recompute_cooldown(self):
+        now = 1_798_277_500.0
+        win_id = '1798256400-28800'
+        end_full = 1_798_276_140.0  # 17:09
+        end_split = 1_798_261_440.0  # 13:04 (shrunk after Layer 2 split)
+        end_grown = 1_798_276_800.0  # 17:20 (growing window)
+
+        # 1. Pre-split full summary finishes at `now - 60s` (inside 30-min recompute cooldown).
+        r_full = summary.enqueue(
+            self.store,
+            dict(self.body, revision=digest('full-1709'), window_id=win_id, text='婚庆咨询与下午网吧五排完整内容。'),
+            auto_background=True,
+            window_end_at=end_full,
+        )
+        summary.advance(self.store, summary.next_job(self.store, now=now), self.native)
+        with self.store.write():
+            self.store.db.execute("UPDATE recording_summaries SET finished=? WHERE id=?", (now - 60.0, r_full['id']))
+
+        # 2. A growing window (17:20 > 17:09) still respects the 30-min recompute cooldown.
+        summary.enqueue(
+            self.store,
+            dict(self.body, revision=digest('grown-1720'), window_id=win_id, text='婚庆咨询与下午网吧五排继续延长。'),
+            auto_background=True,
+            window_end_at=end_grown,
+        )
+        self.assertIsNone(summary.next_job(self.store, now=now))
+
+        # 3. A shrunk post-split first half (13:04 < 17:09) MUST bypass cooldown immediately so it isn't blank for 30m!
+        r_split = summary.enqueue(
+            self.store,
+            dict(self.body, revision=digest('split-1304'), window_id=win_id, text='上午婚庆咨询三十人草坪方案。'),
+            auto_background=True,
+            window_end_at=end_split,
+        )
+        picked = summary.next_job(self.store, now=now)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked['id'], r_split['id'])
 
 
 if __name__ == '__main__': unittest.main()

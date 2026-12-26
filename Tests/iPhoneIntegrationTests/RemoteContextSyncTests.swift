@@ -729,7 +729,7 @@ final class RemoteContextSyncTests: XCTestCase {
         XCTAssertEqual(MemoryResponse.state.requests, requestsAfterEmptySync, "Unchanged empty watermark must not re-poll")
 
         MemoryResponse.state.completedFeedItems = [
-            (id: "feed-sum-1", fingerprint: canonicalFP, text: "## 周五发布计划\n\n团队决定下周五交付第一版。", finished: 1_795_000_000.5)
+            .init(id: "feed-sum-1", fingerprint: canonicalFP, text: "## 周五发布计划\n\n团队决定下周五交付第一版。", finished: 1_795_000_000.5)
         ]
         MemoryResponse.state.summariesWatermark = "1:1795000000.5"
 
@@ -836,8 +836,8 @@ final class RemoteContextSyncTests: XCTestCase {
         // 1. Feed delivers v1 (11:51) then v2 (17:09) under stable (session_id, first_span_id),
         //    with fingerprints that intentionally DO NOT match iPhone's local text (simulating same-ms sort mismatch).
         let eventKey = TimelineEventKey(sessionID: sessionID, firstSpanID: firstSpanID)
-        MemoryResponse.state.completedFeedRichItems = [
-            (
+        MemoryResponse.state.completedFeedItems = [
+            .init(
                 id: "sum-1151",
                 fingerprint: String(repeating: "a", count: 64),
                 text: "## 婚庆初版摘要\n\n上午十一点五十一的旧版总结。",
@@ -850,18 +850,73 @@ final class RemoteContextSyncTests: XCTestCase {
         ]
         await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1:1798257420.0")
 
-        // Growing live window (now at 13:04 > 11:51): `displaySummary` shows v1, `isCurrent` is false so detail can refresh.
+        // Growing live window (now at 13:04 > 11:51): `displaySummary` shows v1, `summary` returns nil so detail can refresh.
         let growingWindow = makeEventWindow(end: end1304, text: "这是一段因同毫秒排序导致指纹和 Mac 不一致的长录音正文内容。", macEventKey: eventKey)
-        let growingHit = summaries.cachedSummary(
-            for: growingWindow,
-            revision: growingWindow.summaryRevision,
-            fingerprint: TranscriptText.canonicalContentFingerprint(for: growingWindow.text)
+        let model = TimelineModel(
+            archive: archive,
+            configurationFingerprint: nil,
+            cachedSummaryForWindow: { win, rev, fp in
+                summaries.cachedSummary(for: win, revision: rev, fingerprint: fp)
+            }
         )
-        XCTAssertEqual(growingHit?.text, "## 婚庆初版摘要\n\n上午十一点五十一的旧版总结。")
-        XCTAssertEqual(growingHit?.isCurrent, false)
+        XCTAssertEqual(model.displaySummary(for: growingWindow), "## 婚庆初版摘要\n\n上午十一点五十一的旧版总结。")
+        XCTAssertNil(model.summary(for: growingWindow))
+
+        // Audio-less Mac-synced later paragraphs (`audioSource == nil`) must still detect growth (`isCurrent == false`).
+        let mixedAudioWindow = TimelineWindow(
+            id: TimelineWindowID(start: start, timezoneOffset: 28_800),
+            end: end1304,
+            sources: growingWindow.sources,
+            paragraphs: [
+                TimelineParagraph(
+                    source: SourceReference(sessionID: sessionID, spanID: firstSpanID, transcriptVersion: 1, generation: 1),
+                    text: "上午十一点四十开场第一段有本地音频。",
+                    recordedAt: start,
+                    audioAvailable: true,
+                    audioSource: TimelineAudioSource(
+                        sessionID: sessionID, generation: 1, epochID: UUID(),
+                        frames: try FrameRange(start: 0, count: 60 * 16_000),
+                        timebaseHz: 16_000, wallClockAnchor: start
+                    )
+                ),
+                TimelineParagraph(
+                    source: SourceReference(sessionID: sessionID, spanID: UUID(), transcriptVersion: 1, generation: 1),
+                    text: "下午一点零四分远端同步的后续段落无本地音频。",
+                    recordedAt: end1304,
+                    audioAvailable: false,
+                    audioSource: nil
+                ),
+            ],
+            state: .complete,
+            isFinal: true,
+            isMarked: false,
+            unavailableAudio: false,
+            revision: UUID().uuidString,
+            configurationFingerprint: nil,
+            speechIntervals: [DateInterval(start: start, end: end1304)],
+            macEventKey: eventKey
+        )
+        let mixedHit = summaries.cachedSummary(
+            for: mixedAudioWindow,
+            revision: mixedAudioWindow.summaryRevision,
+            fingerprint: TranscriptText.canonicalContentFingerprint(for: mixedAudioWindow.text)
+        )
+        XCTAssertEqual(mixedHit?.isCurrent, false, "Later audio-less paragraphs must not be ignored by readableEndTimestamp")
+
+        // Exact `byFingerprint` match must beat an older growing `byEvent` entry.
+        let exactGrowingFP = TranscriptText.canonicalContentFingerprint(for: growingWindow.text)
+        MemoryResponse.state.completedFeedItems.append(.init(
+            id: "sum-exact-fp",
+            fingerprint: exactGrowingFP,
+            text: "## 精确指纹命中优先\n\n精确文本总结应优先于旧版事件摘要。",
+            finished: 1_798_260_000
+        ))
+        await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "1b:1798260000.0")
+        model.refreshCachedSummaries()
+        XCTAssertEqual(model.summary(for: growingWindow), "## 精确指纹命中优先\n\n精确文本总结应优先于旧版事件摘要。")
 
         // 2. Newer 17:27 summary arrives covering 17:09 -> seamlessly upgrades to full summary even with mismatched fingerprint!
-        MemoryResponse.state.completedFeedRichItems.append((
+        MemoryResponse.state.completedFeedItems.append(.init(
             id: "sum-1727",
             fingerprint: String(repeating: "b", count: 64),
             text: "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。",
@@ -872,29 +927,22 @@ final class RemoteContextSyncTests: XCTestCase {
             windowEndAt: end1709.timeIntervalSince1970
         ))
         await summaries.syncCompletedSummaries(minimumInterval: 0, remoteWatermark: "2:1798277248.0")
+        model.refreshCachedSummaries()
 
         let fullWindow = makeEventWindow(end: end1709, text: "这是一段因同毫秒排序导致指纹和 Mac 不一致的完整五小时正文内容。", macEventKey: eventKey)
-        let fullHit = summaries.cachedSummary(
-            for: fullWindow,
-            revision: fullWindow.summaryRevision,
-            fingerprint: TranscriptText.canonicalContentFingerprint(for: fullWindow.text)
-        )
-        XCTAssertEqual(fullHit?.text, "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
-        XCTAssertEqual(fullHit?.isCurrent, true)
+        XCTAssertEqual(model.summary(for: fullWindow), "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
+        XCTAssertEqual(model.displaySummary(for: fullWindow), "## 小型草坪婚礼咨询与英雄联盟五排\n\n上午谈婚庆下午开黑五排。")
 
-        // 3. Layer 2 splits window back down to 13:04 -> anti-shrink guard (`window.end < windowEndAt - 1s`) rejects stale 17:27 summary!
-        let splitHit = summaries.cachedSummary(
-            for: growingWindow,
-            revision: growingWindow.summaryRevision,
-            fingerprint: TranscriptText.canonicalContentFingerprint(for: growingWindow.text)
-        )
-        XCTAssertNil(splitHit, "Shrunk post-split window must never inherit a pre-split summary")
+        // 3. Layer 2 splits window back down to 13:04 (with different post-split text) -> anti-shrink guard rejects stale 17:27 summary!
+        let shrunkWindow = makeEventWindow(end: end1304, text: "拆分后的前半场婚庆独立文本内容，长度足够触发摘要。", macEventKey: eventKey)
+        XCTAssertNil(model.summary(for: shrunkWindow), "Shrunk post-split window must never inherit a pre-split summary")
+        XCTAssertNil(model.displaySummary(for: shrunkWindow), "Shrunk post-split window displaySummary must also stay nil")
 
         // 4. Legacy pre-upgrade summary (no `first_span_id`, only `session_id + window_id + window_end_at`) recovers immediately!
         let legacySessionID = UUID()
         let legacyStart = Date(timeIntervalSince1970: 1_798_248_180) // 09:23 +08:00
         let legacyEnd = legacyStart.addingTimeInterval(92 * 60)
-        MemoryResponse.state.completedFeedRichItems.append((
+        MemoryResponse.state.completedFeedItems.append(.init(
             id: "sum-guitar-legacy",
             fingerprint: String(repeating: "c", count: 64),
             text: "## 吉他课手型纠偏与滑音节拍训练\n\n老师纠正左手按弦与滑音节奏。",
@@ -1011,12 +1059,21 @@ private final class MemoryResponse: URLProtocol, @unchecked Sendable {
     override func stopLoading() { cancellationLock.withLock { stopped = true } }
 }
 private final class MemoryResponses: @unchecked Sendable {
+    struct StubFeedItem: Sendable {
+        let id: String
+        let fingerprint: String
+        let text: String
+        let finished: Double
+        var sessionID: String? = nil
+        var firstSpanID: String? = nil
+        var windowID: String? = nil
+        var windowEndAt: Double? = nil
+    }
     private let lock = NSLock()
     private var workspace = UUID(), count = 0, synced: [String] = []
     private var summaryRevision: String?
     private var completedLookup: [String: String] = [:]
-    private var completedFeed: [(id: String, fingerprint: String, text: String, finished: Double)] = []
-    private var completedFeedRich: [(id: String, fingerprint: String, text: String, finished: Double, sessionID: String?, firstSpanID: String?, windowID: String?, windowEndAt: Double?)] = []
+    private var completedFeed: [StubFeedItem] = []
     private var completedFeedStatusCode: Int?
     private var summariesWM: String?
     private var payloads: [SourceEnvelope] = []
@@ -1109,13 +1166,9 @@ private final class MemoryResponses: @unchecked Sendable {
         get { lock.withLock { completedLookup } }
         set { lock.withLock { completedLookup = newValue } }
     }
-    var completedFeedItems: [(id: String, fingerprint: String, text: String, finished: Double)] {
+    var completedFeedItems: [StubFeedItem] {
         get { lock.withLock { completedFeed } }
         set { lock.withLock { completedFeed = newValue } }
-    }
-    var completedFeedRichItems: [(id: String, fingerprint: String, text: String, finished: Double, sessionID: String?, firstSpanID: String?, windowID: String?, windowEndAt: Double?)] {
-        get { lock.withLock { completedFeedRich } }
-        set { lock.withLock { completedFeedRich = newValue } }
     }
     var completedFeedStatus: Int? {
         get { lock.withLock { completedFeedStatusCode } }
@@ -1127,7 +1180,7 @@ private final class MemoryResponses: @unchecked Sendable {
     }
     func reset(_ workspace: UUID) { lock.withLock {
         self.workspace = workspace; count = 0; synced = []; payloads = []; summaryRevision = nil; completedLookup = [:]
-        completedFeed = []; completedFeedRich = []; completedFeedStatusCode = nil; summariesWM = nil
+        completedFeed = []; completedFeedStatusCode = nil; summariesWM = nil
         rejected = false; memoriesRejected = false; statusRejected = false; forgetAllowed = false; forgotten = false; sourceCount = 0
         graphCount = 0; graphWM = nil
         waitingForSource = nil; heldResponse = nil; waitingForMemory = nil; heldMemory = nil
@@ -1146,21 +1199,17 @@ private final class MemoryResponses: @unchecked Sendable {
                 let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
                 let after = queryItems.first(where: { $0.name == "after" })?.value ?? ""
                 let limit = Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "") ?? 100
-                let feedEntries: [(id: String, fingerprint: String, text: String, finished: Double, sessionID: String?, firstSpanID: String?, windowID: String?, windowEndAt: Double?)] =
-                    !completedFeedRich.isEmpty
-                    ? completedFeedRich
-                    : completedFeed.map { ($0.id, $0.fingerprint, $0.text, $0.finished, nil, nil, nil, nil) }
                 let startIndex: Int
                 if after.isEmpty {
                     startIndex = 0
                 } else if let idx = Int(after.split(separator: ":").last ?? "") {
-                    startIndex = min(feedEntries.count, max(0, idx))
+                    startIndex = min(completedFeed.count, max(0, idx))
                 } else {
-                    startIndex = feedEntries.count
+                    startIndex = completedFeed.count
                 }
-                let endIndex = min(feedEntries.count, startIndex + max(1, limit))
-                let slice = startIndex < endIndex ? Array(feedEntries[startIndex..<endIndex]) : []
-                let hasMore = endIndex < feedEntries.count
+                let endIndex = min(completedFeed.count, startIndex + max(1, limit))
+                let slice = startIndex < endIndex ? Array(completedFeed[startIndex..<endIndex]) : []
+                let hasMore = endIndex < completedFeed.count
                 let nextCursor: Any
                 if slice.isEmpty {
                     nextCursor = after.isEmpty ? NSNull() : after

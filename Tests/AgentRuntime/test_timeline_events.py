@@ -473,6 +473,76 @@ class TimelineEventsTests(unittest.TestCase):
         self.assertEqual(spans[0]["id"], wins[0]["id"].split("#")[1])
         self.assertEqual(split_span["id"], wins[1]["id"].split("#")[1])
 
+    def test_layer1_transit_buffer_negative_cases_and_merge_exclusion(self):
+        # 1. Pre-taxi indoor pause within 180s of a FUTURE taxi must NOT split two indoor blocks prematurely.
+        s_in1 = self._span("还在婚庆店里看场地照片。", self._ts(13, 0, 0), self._ts(13, 0, 10))
+        s_in2 = self._span("准备结账出门打车了。", self._ts(13, 2, 0), self._ts(13, 2, 10))
+        future_taxi = [(self._ts(13, 4, 30), self._ts(13, 12, 0))]
+        groups_pre = te.segment_events([s_in1, s_in2], early_hour=8, transit_intervals=future_taxi)
+        self.assertEqual(1, len(groups_pre), "Future transit after nxt ended must not split earlier indoor blocks")
+
+        # 2. A 60s taxi chunk tail grazing the first 10s of an already-split indoor venue must NOT double-split it!
+        s_taxi = self._span("快到路口了下车。", self._ts(13, 5, 0), self._ts(13, 5, 10))
+        s_cafe1 = self._span("进网吧开机上号。", self._ts(13, 7, 20), self._ts(13, 7, 30))
+        s_cafe2 = self._span("两分钟后开始第一把排位。", self._ts(13, 9, 30), self._ts(13, 9, 40))
+        grazing_taxi = [(self._ts(13, 4, 0), self._ts(13, 7, 30))]
+        groups_graze = te.segment_events([s_taxi, s_cafe1, s_cafe2], early_hour=8, transit_intervals=grazing_taxi)
+        self.assertEqual(2, len(groups_graze), "Tail-grazing taxi chunk must not double-split the indoor venue")
+        self.assertEqual([s_cafe1["id"], s_cafe2["id"]], [s["id"] for s in groups_graze[1]["spans"]])
+
+        # 3. Layer 2 merge_candidates must NOT propose merging two venues separated by sustained transit + neutral buffer.
+        s_a = self._span("前半场在婚庆店聊完预算。", self._ts(12, 55, 0), self._ts(12, 55, 15))
+        s_b = self._span("十分钟后在网吧开黑上号。", self._ts(13, 2, 0), self._ts(13, 2, 15))
+        transit_between = [(self._ts(12, 56, 0), self._ts(13, 0, 0))]
+        cands = te.extract_refinement_candidates(
+            [s_a, s_b], early_hour=8, transit_intervals=transit_between, now=self._ts(13, 15, 0)
+        )
+        self.assertEqual([], cands["merge_candidates"], "Must not propose merging across sustained transit")
+
+    def test_layer2_accept_refinement_omitted_events_malformed_and_legacy_split_clears_chapters(self):
+        session_id = str(uuid.uuid4())
+        t = self._ts(14, 0, 0)
+        spans = []
+        for i in range(20):
+            spans.append(self._span(f"长会议讨论主题内容第{i}条具体细节与分工排期。" * 3, t, t + 10, speaker="我", is_owner=True))
+            t += 65.0
+        split_sp = self._span("切换议题讨论下一季度的海外增长策略与渠道投放。" * 3, t + 90.0, t + 100.0, speaker="小林", is_owner=False)
+        spans.append(split_sp)
+        t = split_sp["recorded_at"] + 65.0
+        for i in range(20):
+            spans.append(self._span(f"海外渠道投放第{i}项预算和实验指标规划。" * 3, t, t + 10, speaker="小林", is_owner=False))
+            t += 65.0
+
+        receipt, _ = self._sync_spans(session_id, spans)
+        source_id = receipt["source_id"]
+        now_ts = spans[-1]["end_at"] + 600.0
+        self.store.db.execute("UPDATE sources SET updated=? WHERE id=?", (now_ts - 30.0, source_id))
+
+        # 1. Model returns empty `{}` (omitting `events`) -> MUST still record `reviewed_end_at` so it doesn't loop!
+        job1 = te.next_refinement_job(self.store, now=now_ts)
+        self.assertIsNotNone(job1)
+        te.advance_refinement(self.store, job1, MockRefinementRuns(lambda _body: "{}"))
+        self.assertIsNone(te.next_refinement_job(self.store, now=now_ts), "Omitted `events` must still freeze reviewed_end_at")
+
+        # 2. Legacy `"decisions": {break_id: "split"}` on an outline event must clear stale `chapters`/`reviewed` for the owner!
+        with self.store.write():
+            self.store.db.execute(
+                """UPDATE source_event_boundaries
+                   SET chapters_json=?, reviewed_json='{}', state='done', fingerprint='stale-fp'
+                   WHERE source_id=?""",
+                (json.dumps({spans[0]["id"]: {"covered_end_at": spans[-1]["end_at"], "items": [{"at": spans[0]["recorded_at"], "title": "旧章节"}]}}), source_id),
+            )
+        job2 = te.next_refinement_job(self.store, now=now_ts)
+        self.assertIsNotNone(job2)
+        self.assertTrue(te.advance_refinement(
+            self.store,
+            job2,
+            MockRefinementRuns(lambda _body: json.dumps({"decisions": {split_sp["id"]: "split"}})),
+        ))
+        row = self.store.db.execute("SELECT chapters_json, reviewed_json FROM source_event_boundaries WHERE source_id=?", (source_id,)).fetchone()
+        self.assertNotIn(spans[0]["id"], json.loads(row["chapters_json"]))
+        self.assertNotIn(spans[0]["id"], json.loads(row["reviewed_json"]))
+
     def test_swr_summary_never_leaks_presplit_summary_and_overrides_stay_consistent(self):
         # 1. Summarize a 20-min window, then split it in half via Layer 2 -> first half must NOT show pre-split summary!
         session_id = str(uuid.uuid4())

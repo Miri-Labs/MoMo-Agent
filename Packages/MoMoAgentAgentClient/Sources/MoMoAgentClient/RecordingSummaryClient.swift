@@ -21,13 +21,14 @@ public struct RemoteSummaryReceipt: Codable, Sendable, Equatable {
 public struct CompletedRecordingSummary: Decodable, Sendable {
     public let id: String
     public let text: String
+    public let finished: TimeInterval?
     public let sessionID: String?
     public let firstSpanID: String?
     public let windowID: String?
     public let windowEndAt: TimeInterval?
 
     private enum CodingKeys: String, CodingKey {
-        case id, text
+        case id, text, finished
         case sessionID = "session_id"
         case firstSpanID = "first_span_id"
         case windowID = "window_id"

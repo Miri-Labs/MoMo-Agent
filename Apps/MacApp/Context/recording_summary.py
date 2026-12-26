@@ -232,7 +232,7 @@ def load_event_fallback_summaries(store):
            ORDER BY finished ASC, rowid ASC"""
     ).fetchall()
     by_event: dict[tuple[str, str, str], tuple[str, float | None]] = {}
-    by_window: dict[tuple[str, str], tuple[str, float | None]] = {}
+    by_window: dict[tuple[str, str, str] | tuple[str, str], tuple[str, float | None]] = {}
     for row in rows:
         res = row["result"]
         if not res:
@@ -248,6 +248,8 @@ def load_event_fallback_summaries(store):
         if session_id and first_span_id:
             by_event[(lib, session_id, first_span_id)] = (res, end_val)
         if win:
+            if session_id:
+                by_window[(lib, session_id, win)] = (res, end_val)
             by_window[(lib, win)] = (res, end_val)
     result = (by_event, by_window)
     if db_id is not None:
@@ -256,11 +258,6 @@ def load_event_fallback_summaries(store):
                 _WINDOW_FALLBACK_CACHE.clear()
             _WINDOW_FALLBACK_CACHE[db_id] = (stamp, result)
     return result
-
-
-def load_window_fallback_summaries(store):
-    """Backward-compatible wrapper returning latest `(result, window_end_at)` per `(library_id, window_id)`."""
-    return load_event_fallback_summaries(store)[1]
 
 
 def backfill_canonical_fingerprints(store):
@@ -357,17 +354,18 @@ def completed_summaries(store, library, revisions):
     requested_fps = list(dict.fromkeys(revisions.values()))
     matches: dict[str, dict] = {}
     for row in store.db.execute(
-        """SELECT fingerprint, id, input, result, window_end_at FROM recording_summaries
+        """SELECT fingerprint, id, input, result, finished, window_end_at FROM recording_summaries
            WHERE state='done'
              AND fingerprint IN (SELECT value FROM json_each(?))
              AND result IS NOT NULL AND result != ''
            ORDER BY COALESCE(finished, 0) DESC, rowid DESC""",
         (canonical(requested_fps),),
     ):
-        matches.setdefault(
-            row["fingerprint"],
-            {"id": row["id"], "text": row["result"], **_event_meta_fields(row["input"], row["window_end_at"])},
-        )
+        finished_val = float(row["finished"]) if isinstance(row["finished"], (int, float)) and math.isfinite(row["finished"]) else None
+        entry = {"id": row["id"], "text": row["result"], **_event_meta_fields(row["input"], row["window_end_at"])}
+        if finished_val is not None:
+            entry["finished"] = finished_val
+        matches.setdefault(row["fingerprint"], entry)
 
     unmatched = [(rev, fp) for rev, fp in revisions.items() if fp not in matches]
     if unmatched:
@@ -376,7 +374,7 @@ def completed_summaries(store, library, revisions):
             for key in (rev, fp):
                 id_to_fp.setdefault(summary_id(library, key), fp)
         for row in store.db.execute(
-            """SELECT id, input, result, window_end_at FROM recording_summaries
+            """SELECT id, input, result, finished, window_end_at FROM recording_summaries
                WHERE state='done'
                  AND id IN (SELECT value FROM json_each(?))
                  AND result IS NOT NULL AND result != ''
@@ -385,10 +383,11 @@ def completed_summaries(store, library, revisions):
         ):
             req_fp = id_to_fp.get(row["id"])
             if req_fp:
-                matches.setdefault(
-                    req_fp,
-                    {"id": row["id"], "text": row["result"], **_event_meta_fields(row["input"], row["window_end_at"])},
-                )
+                finished_val = float(row["finished"]) if isinstance(row["finished"], (int, float)) and math.isfinite(row["finished"]) else None
+                entry = {"id": row["id"], "text": row["result"], **_event_meta_fields(row["input"], row["window_end_at"])}
+                if finished_val is not None:
+                    entry["finished"] = finished_val
+                matches.setdefault(req_fp, entry)
     return matches
 
 
@@ -809,12 +808,23 @@ def next_job(store, now=None, *, provider_blocked=False):
         if isinstance(end_at, (int, float)) and ts - float(end_at) < LIVE_WINDOW_SETTLE_SECONDS:
             continue
         inp = json.loads(row['input'])
-        last_done = store.db.execute(
-            """SELECT MAX(finished) FROM recording_summaries
-               WHERE state='done' AND finished IS NOT NULL
-                 AND json_extract(input,'$.library_id')=? AND json_extract(input,'$.window_id')=?""",
-            (inp.get('library_id'), inp.get('window_id')),
-        ).fetchone()[0]
+        # Only enforce recompute cooldown against prior done summaries that fit this window;
+        # a shrunk post-split first half (`end_at < prior window_end_at`) must re-summarize immediately!
+        if isinstance(end_at, (int, float)) and math.isfinite(end_at):
+            last_done = store.db.execute(
+                """SELECT MAX(finished) FROM recording_summaries
+                   WHERE state='done' AND finished IS NOT NULL
+                     AND json_extract(input,'$.library_id')=? AND json_extract(input,'$.window_id')=?
+                     AND (window_end_at IS NULL OR window_end_at <= ? + 1.0)""",
+                (inp.get('library_id'), inp.get('window_id'), float(end_at)),
+            ).fetchone()[0]
+        else:
+            last_done = store.db.execute(
+                """SELECT MAX(finished) FROM recording_summaries
+                   WHERE state='done' AND finished IS NOT NULL
+                     AND json_extract(input,'$.library_id')=? AND json_extract(input,'$.window_id')=?""",
+                (inp.get('library_id'), inp.get('window_id')),
+            ).fetchone()[0]
         if isinstance(last_done, (int, float)) and ts - float(last_done) < RECOMPUTE_COOLDOWN_SECONDS:
             continue
         return row

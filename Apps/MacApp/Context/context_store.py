@@ -603,6 +603,37 @@ class ContextStore:
                     selected.append(dict(span, citation_url=citation))
         return sorted(selected, key=lambda span: (span["recorded_at"], str(span.get("id") or "").lower()))
 
+    @staticmethod
+    def _resolve_window_fallback_summary(
+        done_by_event,
+        done_by_window,
+        library_id: str | None,
+        session_id: str | None,
+        first_span_id: str | None,
+        win_key: str,
+        end_at: float,
+    ) -> str | None:
+        if not library_id:
+            return None
+        fallback = (
+            done_by_event.get((library_id, session_id, first_span_id))
+            if session_id and first_span_id
+            else None
+        )
+        if fallback is None:
+            fallback = (
+                done_by_window.get((library_id, session_id, win_key))
+                if session_id
+                else None
+            ) or done_by_window.get((library_id, win_key))
+        if fallback is None:
+            return None
+        fb_text, fb_end = fallback
+        # Never show a pre-split summary on a window that shrank.
+        if fb_end is None or end_at >= fb_end - 1.0:
+            return fb_text
+        return None
+
     def build_windows(self, source_id, source_revision, payload, excluded, done_by_fp, active_fps, summarize=False, cutoff=0.0):
         spans = payload.get("spans") or []
         if not spans:
@@ -653,18 +684,9 @@ class ContextStore:
                     except Exception:
                         pass
                 if w_summary is None:
-                    fallback = (
-                        done_by_event.get((library_id, session_id, first_span_id))
-                        if session_id
-                        else None
+                    w_summary = self._resolve_window_fallback_summary(
+                        done_by_event, done_by_window, library_id, session_id, first_span_id, win_key, g["end_at"]
                     )
-                    if fallback is None and (fp in active_fps or g["recorded_at"] >= cutoff):
-                        fallback = done_by_window.get((library_id, win_key))
-                    if fallback is not None:
-                        fb_text, fb_end = fallback
-                        # Never show a pre-split summary on a window that shrank!
-                        if fb_end is None or g["end_at"] >= fb_end - 1.0:
-                            w_summary = fb_text
             preview = "  ".join(timeline_events.clean_span_body(s["text"]) for s in w_spans)[:256].replace("\n", " ")
             win_obj = {
                 "id": f"{source_id}#{w_spans[0]['id']}{g['suffix']}",
@@ -999,19 +1021,10 @@ class ContextStore:
                                     active_fps.add(fp)
                                 except Exception:
                                     pass
-                    if w_summary is None and library_id is not None:
-                        fallback = (
-                            done_by_event.get((library_id, session_id, first_span_id))
-                            if session_id and first_span_id
-                            else None
+                    if w_summary is None:
+                        w_summary = self._resolve_window_fallback_summary(
+                            done_by_event, done_by_window, library_id, session_id, first_span_id, win_key, w["end_at"]
                         )
-                        if fallback is None and (fp in active_fps or w["recorded_at"] >= cutoff):
-                            fallback = done_by_window.get((library_id, win_key))
-                        if fallback is not None:
-                            fb_text, fb_end = fallback
-                            # Never leak a pre-split summary onto a window that shrank.
-                            if fb_end is None or w["end_at"] >= fb_end - 1.0:
-                                w_summary = fb_text
                 win_obj = {
                     "id": w["id"],
                     "source_id": sid,
