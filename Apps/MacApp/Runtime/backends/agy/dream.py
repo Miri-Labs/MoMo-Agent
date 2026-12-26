@@ -19,7 +19,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-from .acp_client import AcpTimeoutError, AgyAcpClient, McpOnlyPolicy
+from .acp_client import AcpTimeoutError, AgyAcpClient, McpOnlyPolicy, open_acp_session_with_retry
 from .mcp_bridge import (
     DREAM_MCP_READ_TOOLS,
     EphemeralMcpHttpServer,
@@ -530,28 +530,30 @@ class AgyDreamRunner:
                     system_prompt_append=sys_prompt,
                     model=model,
                     mcp_servers=active_mcp_servers,
+                    stop=stop,
                 )
 
             tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="momo-agy-dream-"))
             work_dir = Path(tmp)
-            client = (
-                self._client_factory(work_dir)
-                if self._client_factory
-                else AgyAcpClient(
-                    cwd=work_dir,
-                    env=self._env,
-                    add_dirs=self._add_dirs,
-                    dangerously_skip_permissions=False,
-                )
+            client, sid = open_acp_session_with_retry(
+                lambda: (
+                    self._client_factory(work_dir)
+                    if self._client_factory
+                    else AgyAcpClient(
+                        cwd=work_dir,
+                        env=self._env,
+                        add_dirs=self._add_dirs,
+                        dangerously_skip_permissions=False,
+                    )
+                ),
+                cwd=work_dir,
+                system_prompt_append=sys_prompt,
+                model=model,
+                mcp_servers=active_mcp_servers,
+                stop=stop,
+                label="AGY dream",
             )
             try:
-                client.start()
-                sid = client.new_session(
-                    cwd=work_dir,
-                    system_prompt_append=sys_prompt,
-                    model=model,
-                    mcp_servers=active_mcp_servers,
-                )
                 try:
                     return _run_session(client, sid)
                 finally:

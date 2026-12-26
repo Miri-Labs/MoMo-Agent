@@ -11,8 +11,10 @@ from collections import deque
 from collections.abc import Callable, Sequence
 import contextlib
 from dataclasses import dataclass, field
+import inspect
 import itertools
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,7 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, TypeVar
 
 from .policies import (
     CHAT_ROUTER_MCP_TOOLS,
@@ -40,6 +42,45 @@ from .policies import (
 )
 
 DEFAULT_AGY_CLI_DIR_NAME = "momo-agent-acp"
+DEFAULT_COLD_START_RETRIES = 2
+DEFAULT_COLD_START_BACKOFFS: tuple[float, ...] = (0.5, 1.5)
+_T = TypeVar("_T")
+_log = logging.getLogger("momo.agy_acp")
+
+_MODEL_CATALOG_ERROR_TOKENS: tuple[str, ...] = (
+    "unknown model",
+    "model config",
+    "loadcodeassist",
+    "load code assist",
+)
+_TRANSIENT_RPC_TOKENS: tuple[str, ...] = (
+    "eof",
+    "timeout",
+    "deadline",
+    "temporar",
+    "unavailable",
+) + _MODEL_CATALOG_ERROR_TOKENS
+_MISSING_SESSION_TOKENS: tuple[str, ...] = (
+    "not found",
+    "no such",
+    "does not exist",
+    "unknown session",
+    "invalid session",
+    "corrupt",
+    "expired",
+)
+_PERMANENT_ACP_MARKERS: tuple[str, ...] = (
+    "quota",
+    "resource_exhausted",
+    "credits exhausted",
+    "capacity exhausted",
+    "not logged in",
+    "unauthenticated",
+    "unauthorized",
+    "invalid_api_key",
+    "permission denied",
+    "binary not found",
+)
 
 _ISOLATED_CLI_SETTINGS: dict[str, Any] = {
     "toolPermission": "ask",
@@ -143,25 +184,43 @@ def _extract_session_model_id(result: dict[str, Any]) -> str:
     return ""
 
 
+def _cap_timeout(cap: float | None, rem: float | None) -> float | None:
+    vals = [float(v) for v in (cap, rem) if v is not None]
+    return max(0.5, min(vals)) if vals else None
+
+
+def call_with_optional_stop(
+    fn: Callable[..., _T],
+    *args: Any,
+    stop: threading.Event | None = None,
+    **kwargs: Any,
+) -> _T:
+    """Invoke `fn(*args, **kwargs)`, forwarding `stop` only when `fn` accepts it."""
+    if stop is not None:
+        target = fn.side_effect if callable(getattr(fn, "side_effect", None)) else fn
+        try:
+            params = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "stop" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["stop"] = stop
+    return fn(*args, **kwargs)
+
+
+def is_model_catalog_error(exc: Exception) -> bool:
+    """Return True when an ACP RPC error indicates `agy`'s model catalog failed to load."""
+    if not isinstance(exc, AcpRpcError):
+        return False
+    msg = str(exc.rpc_message or "").lower()
+    return any(tok in msg for tok in _MODEL_CATALOG_ERROR_TOKENS)
+
+
 def _is_transient_set_model_error(exc: AcpRpcError) -> bool:
     """Return True when `session/set_model` likely failed due to cold-start model-catalog cache miss/EOF."""
     if exc.code in (-32602, -32603):
         return True
     msg = str(exc.rpc_message or "").lower()
-    return any(
-        token in msg
-        for token in (
-            "unknown model",
-            "model config",
-            "loadcodeassist",
-            "load code assist",
-            "eof",
-            "timeout",
-            "deadline",
-            "temporar",
-            "unavailable",
-        )
-    )
+    return any(tok in msg for tok in _TRANSIENT_RPC_TOKENS)
 
 
 def is_transient_acp_error(exc: Exception) -> bool:
@@ -170,31 +229,164 @@ def is_transient_acp_error(exc: Exception) -> bool:
     Note: `agy acp` emits `-32000: Authentication required` when cold-start keyring token
     validation hits a transient `oauth2.googleapis.com/token: EOF` network error, so generic
     `-32000` remains retryable (resetting the poisoned ACP process between attempts) while
-    explicit permanent markers (`not logged in`, `quota`, `exhausted`, etc.) fail immediately.
+    explicit permanent markers (`not logged in`, `quota`, etc.), user cancellations, and
+    caller slot-acquisition timeouts fail immediately.
     """
-    msg = str(exc or "").lower()
-    permanent_markers = (
-        "quota",
-        "exhausted",
-        "not logged in",
-        "unauthenticated",
-        "unauthorized",
-        "invalid_api_key",
-        "permission denied",
-        "binary not found",
-    )
-    if any(tok in msg for tok in permanent_markers):
+    if isinstance(exc, AcpTimeoutError):
+        return exc.reason not in ("cancelled", "acquire_timeout")
+    if isinstance(exc, (FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError)):
         return False
-    if isinstance(exc, (TimeoutError, AcpTimeoutError, AcpProcessExitedError, OSError)):
+    msg = str(exc or "").lower()
+    if any(tok in msg for tok in _PERMANENT_ACP_MARKERS):
+        return False
+    if isinstance(exc, (TimeoutError, AcpProcessExitedError, OSError)):
         return True
     if isinstance(exc, AcpRpcError):
         if exc.code in (-32602, -32603, -32000):
             return True
-        return any(
-            tok in msg
-            for tok in ("eof", "timeout", "deadline", "temporar", "unavailable", "unknown model", "model config")
-        )
+        return any(tok in msg for tok in _TRANSIENT_RPC_TOKENS)
     return False
+
+
+def is_transient_resume_error(exc: Exception) -> bool:
+    """Return True when `session/resume` failed due to a process/network/cold-start fault.
+
+    Distinguishes transient transport/boot failures (which should reset the poisoned ACP
+    process and retry resuming the same session ID) from missing/corrupt session errors
+    (e.g. `-32602`/`-32000`/`-32603` with `not found` or `corrupt`), which must fall back
+    to `session/new` so a dead persisted session ID can never brick future turns.
+    """
+    if not is_transient_acp_error(exc):
+        return False
+    if isinstance(exc, (TimeoutError, AcpTimeoutError, AcpProcessExitedError, OSError)):
+        return True
+    if isinstance(exc, AcpRpcError):
+        msg = str(exc.rpc_message or "").lower()
+        if any(tok in msg for tok in _MISSING_SESSION_TOKENS):
+            return False
+        if exc.code in (-32000, -32603):
+            return True
+        return any(tok in msg for tok in _TRANSIENT_RPC_TOKENS)
+    return False
+
+
+def retry_acp_cold_start(
+    attempt_fn: Callable[[float | None], _T],
+    *,
+    retries: int | None = None,
+    backoffs: Sequence[float] | None = None,
+    stop: threading.Event | None = None,
+    deadline: float | None = None,
+    label: str = "",
+    on_retry: Callable[[int, int, float, Exception], None] | None = None,
+) -> _T:
+    """Run an idempotent pre-prompt ACP cold-start step, retrying transient boot failures.
+
+    Callers MUST only wrap pre-prompt setup (`start`, `resume_session`/`new_session`, `set_model`)
+    and close any poisoned `AgyAcpClient` before returning or inside `on_retry`. Never wrap
+    `session/prompt` or side-effecting tool execution.
+    """
+    max_retries = max(0, int(DEFAULT_COLD_START_RETRIES if retries is None else retries))
+    raw_backoffs = DEFAULT_COLD_START_BACKOFFS if backoffs is None else backoffs
+    backoff_seq = tuple(float(b) for b in raw_backoffs) or DEFAULT_COLD_START_BACKOFFS
+    total_attempts = max_retries + 1
+    for attempt in range(total_attempts):
+        if stop is not None and stop.is_set():
+            raise AcpTimeoutError("ACP cold-start cancelled", reason="cancelled")
+        rem = (deadline - time.monotonic()) if deadline is not None else None
+        if rem is not None and rem <= 0.0:
+            raise AcpTimeoutError("ACP cold-start budget exhausted", reason="total_timeout")
+        try:
+            return attempt_fn(rem)
+        except Exception as exc:
+            if (
+                attempt >= max_retries
+                or (stop is not None and stop.is_set())
+                or not is_transient_acp_error(exc)
+            ):
+                raise
+            backoff = backoff_seq[min(attempt, len(backoff_seq) - 1)]
+            if deadline is not None:
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.25:
+                    raise
+                backoff = min(backoff, max(0.0, rem_after - 0.25))
+            if label:
+                _log.warning(
+                    "%s cold-start transient failure (attempt %d/%d); retrying in %.1fs: %s",
+                    label,
+                    attempt + 1,
+                    total_attempts,
+                    backoff,
+                    exc,
+                )
+            if on_retry is not None:
+                on_retry(attempt + 1, total_attempts, backoff, exc)
+            if backoff > 0.0:
+                if stop is not None:
+                    if stop.wait(timeout=backoff):
+                        raise AcpTimeoutError("ACP cold-start cancelled", reason="cancelled")
+                else:
+                    time.sleep(backoff)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def open_acp_session_with_retry(
+    client_factory: Callable[[], AgyAcpClient],
+    *,
+    cwd: Path,
+    system_prompt_append: str = "",
+    model: str = "",
+    mcp_servers: Sequence[dict[str, Any]] = (),
+    init_timeout: float | None = None,
+    session_timeout: float | None = None,
+    retries: int | None = None,
+    backoffs: Sequence[float] | None = None,
+    stop: threading.Event | None = None,
+    deadline: float | None = None,
+    label: str = "",
+    on_retry: Callable[[int, int, float, Exception], None] | None = None,
+) -> tuple[AgyAcpClient, str]:
+    """Spawn a fresh `AgyAcpClient` and open a session, closing & replacing poisoned cold starts."""
+
+    def _attempt(rem: float | None) -> tuple[AgyAcpClient, str]:
+        candidate = client_factory()
+        try:
+            start_kwargs: dict[str, Any] = {}
+            eff_init = _cap_timeout(init_timeout, rem)
+            if eff_init is not None:
+                start_kwargs["init_timeout"] = eff_init
+            call_with_optional_stop(candidate.start, stop=stop, **start_kwargs)
+
+            sess_rem = (deadline - time.monotonic()) if deadline is not None else None
+            if sess_rem is not None and sess_rem <= 0.0:
+                raise AcpTimeoutError("ACP cold-start budget exhausted before session/new", reason="total_timeout")
+
+            new_kwargs: dict[str, Any] = {
+                "cwd": cwd,
+                "system_prompt_append": system_prompt_append,
+                "model": model,
+                "mcp_servers": mcp_servers,
+            }
+            eff_sess = _cap_timeout(session_timeout, sess_rem)
+            if eff_sess is not None:
+                new_kwargs["timeout"] = eff_sess
+            sid = call_with_optional_stop(candidate.new_session, stop=stop, **new_kwargs)
+            return candidate, sid
+        except Exception:
+            with contextlib.suppress(Exception):
+                candidate.close()
+            raise
+
+    return retry_acp_cold_start(
+        _attempt,
+        retries=retries,
+        backoffs=backoffs,
+        stop=stop,
+        deadline=deadline,
+        label=label,
+        on_retry=on_retry,
+    )
 
 
 class AgyAcpClient:
@@ -286,11 +478,18 @@ class AgyAcpClient:
         cmd.extend(self._extra_args)
         return cmd
 
-    def start(self, *, init_timeout: float = 30.0) -> dict[str, Any]:
+    def start(
+        self,
+        *,
+        init_timeout: float = 30.0,
+        stop: threading.Event | None = None,
+    ) -> dict[str, Any]:
         """Spawn the ACP process (if not running) and complete the v1 `initialize` handshake."""
         with self._lifecycle_lock:
             if self.alive and self._initialized:
                 return self._agent_capabilities
+            if stop is not None and stop.is_set():
+                raise AcpTimeoutError("ACP initialize cancelled", reason="cancelled")
             self.close()
             self._closed = False
             self._cwd.mkdir(parents=True, exist_ok=True)
@@ -318,6 +517,7 @@ class AgyAcpClient:
                         "clientInfo": {"name": "MoMoAgent", "version": "1.0.0"},
                     },
                     timeout=init_timeout,
+                    stop=stop,
                     owner_proc=proc,
                 )
             except Exception:
@@ -587,6 +787,7 @@ class AgyAcpClient:
         mode: str = "",
         mcp_servers: Sequence[dict[str, Any]] = (),
         timeout: float = 30.0,
+        stop: threading.Event | None = None,
     ) -> str:
         """Create a new ACP session with optional `_meta.antigravity.systemPrompt.append`, MCP servers, and model."""
         if not self.alive or not self._initialized:
@@ -604,7 +805,7 @@ class AgyAcpClient:
                 }
             }
         deadline = time.monotonic() + float(timeout)
-        result = self._rpc("session/new", params, timeout=timeout)
+        result = self._rpc("session/new", params, timeout=timeout, stop=stop)
         sid = str(result.get("sessionId") or "").strip()
         if not sid:
             raise AcpError("ACP session/new returned empty sessionId")
@@ -613,7 +814,9 @@ class AgyAcpClient:
             rem = deadline - time.monotonic()
             if rem <= 0.0:
                 raise AcpTimeoutError(f"ACP session/new budget exhausted before set_model ({timeout:.1f}s)")
-            self.set_model(sid, model.strip(), timeout=min(15.0, rem))
+            # Keep in-process retries brief (1x 0.4s); poisoned `loadCodeAssist: EOF` processes
+            # negatively cache failures and recover via outer process-reset cold-start retry.
+            self.set_model(sid, model.strip(), timeout=min(15.0, rem), retries=1, retry_delay=0.4, stop=stop)
         if mode.strip():
             rem = deadline - time.monotonic()
             if rem <= 0.0:
@@ -629,6 +832,7 @@ class AgyAcpClient:
         cwd: Path | None = None,
         mcp_servers: Sequence[dict[str, Any]] = (),
         timeout: float = 30.0,
+        stop: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Resume an existing ACP session, falling back to `session/load` if needed."""
         if not self.alive or not self._initialized:
@@ -639,10 +843,10 @@ class AgyAcpClient:
             "mcpServers": list(mcp_servers),
         }
         try:
-            return self._rpc("session/resume", params, timeout=timeout)
+            return self._rpc("session/resume", params, timeout=timeout, stop=stop)
         except AcpRpcError as exc:
             if exc.code == -32601:
-                return self._rpc("session/load", params, timeout=timeout)
+                return self._rpc("session/load", params, timeout=timeout, stop=stop)
             raise
 
     def set_model(
@@ -695,7 +899,7 @@ class AgyAcpClient:
                     if sleep_for > 0.0:
                         if stop is not None:
                             if stop.wait(timeout=sleep_for):
-                                raise AcpTimeoutError("ACP set_model cancelled")
+                                raise AcpTimeoutError("ACP set_model cancelled", reason="cancelled")
                         else:
                             time.sleep(sleep_for)
                         continue
@@ -822,6 +1026,8 @@ class AgyAcpClient:
 
 __all__ = [
     "DEFAULT_AGY_CLI_DIR_NAME",
+    "DEFAULT_COLD_START_BACKOFFS",
+    "DEFAULT_COLD_START_RETRIES",
     "DREAM_MCP_READ_TOOLS",
     "MOMO_MCP_NETWORK_READ_TOOLS",
     "MOMO_MCP_READONLY_TOOLS",
@@ -841,6 +1047,11 @@ __all__ = [
     "_decision_to_rpc_result",
     "_extract_session_model_id",
     "_pick_option_id",
+    "call_with_optional_stop",
     "ensure_isolated_agy_cli_dir",
+    "is_model_catalog_error",
     "is_transient_acp_error",
+    "is_transient_resume_error",
+    "open_acp_session_with_retry",
+    "retry_acp_cold_start",
 ]

@@ -17,7 +17,15 @@ import time
 from typing import Any
 
 from backends.protocols import OneshotRequest, OneshotResponse
-from .acp_client import AcpError, AcpTimeoutError, AgyAcpClient, DenyAllPolicy, McpOnlyPolicy
+from .acp_client import (
+    AcpError,
+    AcpTimeoutError,
+    AgyAcpClient,
+    DenyAllPolicy,
+    McpOnlyPolicy,
+    call_with_optional_stop,
+    retry_acp_cold_start,
+)
 from .mcp_bridge import EphemeralMcpHttpServer
 
 DEFAULT_ONESHOT_MODEL = "gemini-4-hydrogen-medium"
@@ -225,9 +233,10 @@ class AgyAcpPool:
             slot.close()
         return len(expired)
 
-    def _spawn_slot(self) -> _PooledSlot:
+    def _spawn_slot(self, *, stop: threading.Event | None = None) -> _PooledSlot:
         tmpdir = tempfile.TemporaryDirectory(prefix="momo-agy-oneshot-")
         work_dir = Path(tmpdir.name)
+        client: AgyAcpClient | None = None
         try:
             if self._client_factory is not None:
                 client = self._client_factory(work_dir)
@@ -238,8 +247,11 @@ class AgyAcpPool:
                     add_dirs=self._add_dirs,
                     dangerously_skip_permissions=self._dangerously_skip_permissions,
                 )
-            client.start()
+            call_with_optional_stop(client.start, stop=stop)
         except Exception:
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    client.close()
             with contextlib.suppress(Exception):
                 tmpdir.cleanup()
             raise
@@ -258,11 +270,14 @@ class AgyAcpPool:
         acquired = False
         while not acquired:
             if stop is not None and stop.is_set():
-                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled")
+                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled", reason="cancelled")
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise AcpTimeoutError(f"Timed out waiting for AGY ACP pool slot after {timeout:.1f}s")
+                    raise AcpTimeoutError(
+                        f"Timed out waiting for AGY ACP pool slot after {timeout:.1f}s",
+                        reason="acquire_timeout",
+                    )
                 wait_step: float | None = min(0.2, remaining)
             else:
                 wait_step = 0.2 if stop is not None else None
@@ -272,14 +287,14 @@ class AgyAcpPool:
                 if self._closed:
                     raise AcpError("AgyAcpPool is closed")
             if stop is not None and stop.is_set():
-                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled")
+                raise AcpTimeoutError("AgyAcpPool slot acquisition cancelled", reason="cancelled")
             while True:
                 with self._lock:
                     if self._closed:
                         raise AcpError("AgyAcpPool is closed")
                     slot = self._idle_slots.pop() if self._idle_slots else None
                 if slot is None:
-                    return self._spawn_slot()
+                    return self._spawn_slot(stop=stop)
                 expired = (
                     self._idle_timeout is not None
                     and (time.monotonic() - slot.idle_since) >= self._idle_timeout
@@ -322,17 +337,29 @@ class AgyAcpPool:
         acquire_timeout: float | None = None,
         stop: threading.Event | None = None,
     ) -> Any:
-        slot = self._acquire_slot(timeout=acquire_timeout, stop=stop)
-        sid = ""
-        healthy = True
         servers = list(mcp_servers) if mcp_servers is not None else list(self._mcp_servers)
+
+        def _open_slot_session(_rem: float | None) -> tuple[_PooledSlot, str]:
+            # Keep `acquire_timeout` strictly for semaphore queue wait so contention on a
+            # max_clients=1 pool never starves `new_session` or evicts a healthy warm slot.
+            slot = self._acquire_slot(timeout=acquire_timeout, stop=stop)
+            try:
+                sid = call_with_optional_stop(
+                    slot.client.new_session,
+                    cwd=slot.work_dir,
+                    system_prompt_append=system_prompt_append,
+                    model=model,
+                    mcp_servers=servers,
+                    stop=stop,
+                )
+            except Exception:
+                self._release_slot(slot, healthy=False)
+                raise
+            return slot, sid
+
+        slot, sid = retry_acp_cold_start(_open_slot_session, stop=stop, label="AGY pool")
+        healthy = True
         try:
-            sid = slot.client.new_session(
-                cwd=slot.work_dir,
-                system_prompt_append=system_prompt_append,
-                model=model,
-                mcp_servers=servers,
-            )
             slot.sessions_used += 1
             return fn(slot.client, sid)
         except AcpError:
