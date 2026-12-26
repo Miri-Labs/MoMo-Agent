@@ -237,9 +237,8 @@ private struct RemoteConversationView: View {
         }
         composerBridge.dictate = dictateHandler
         composerBridge.stopPlayback = stopPlayback
-        composerBridge.onCompose = { [composerScroll, agent] in
+        composerBridge.onCompose = { [composerScroll] in
             composerScroll.requestLatest()
-            agent.prewarmForCompose()
         }
         composerBridge.onEndEditing = { [agent] in
             agent.uploadKeyboardDiagnosticsIfNeeded()
@@ -403,8 +402,6 @@ private struct RemoteConversationView: View {
         }
         .task {
             guard agent.connectionManager.state == .ready else { return }
-            await agent.waitForColdLaunchQuietWindowIfNeeded()
-            guard !Task.isCancelled, agent.connectionManager.state == .ready else { return }
             async let memories: Void = agent.context?.refreshMemories(minimumInterval: 15) ?? ()
             async let reading: Void = agent.interestReading.refresh(minimumInterval: 60)
             await memories

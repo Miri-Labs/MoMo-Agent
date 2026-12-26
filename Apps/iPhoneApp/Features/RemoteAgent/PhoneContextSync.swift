@@ -1176,7 +1176,7 @@ final class PhoneContextSync {
 
     private func downloadMemories(owner: UUID) async throws {
         let (snapshot, revision) = try await client.notebookChanges(
-            workspace: state.connection.workspaceID, cached: memories, since: notebookRevision, pageSize: 25)
+            workspace: state.connection.workspaceID, cached: memories, since: notebookRevision, pageSize: 100)
         try Task.checkCancellation()
         guard memoryGeneration == owner else { throw CancellationError() }
         let syncedAt = Date()

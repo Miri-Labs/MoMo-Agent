@@ -109,7 +109,7 @@ public final class RemoteTaskStore {
     @ObservationIgnored private var lifetime = UUID()
     public private(set) var lastSeenMessageSequence: Int? { didSet { syncUnreadMessageCount() } }
     public private(set) var unreadMessageCount: Int = 0
-    public private(set) var initialMessagesSynced = false
+    public private(set) var initialMessagesSynced = false { didSet { notifyForegroundChatSyncChangedIfNeeded() } }
     @ObservationIgnored private var needsHistoryBadgeBaseline = false
     @ObservationIgnored private var historyBadgeBaselineSeq: Int?
     @ObservationIgnored private var lastNotifiedUnreadState: (count: Int, synced: Bool)?
@@ -320,7 +320,7 @@ public final class RemoteTaskStore {
     public var isObserving: Bool { observing != nil }
     @ObservationIgnored private var observationID: UUID?
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var subscription: ConversationSubscription?
+    @ObservationIgnored private var subscription: ConversationSubscription? { didSet { notifyForegroundChatSyncChangedIfNeeded() } }
     private static let knownRunStatuses: Set<String> = [
         "started", "queued", "running", "steering", "stopping",
         "waiting_for_approval", "waiting_for_input", "waiting_for_computer",
@@ -339,58 +339,61 @@ public final class RemoteTaskStore {
         case needsRetry
     }
 
-    private enum InboxReadLane {
-        case passive
-        case notification
+    private enum OlderPageResult { case loaded, reachedBeginning, failed }
+
+    private enum PendingNotificationTarget: Equatable {
+        case message(String)
+        case latestSnapshot
     }
 
-    private enum OlderPageResult {
-        case loaded
-        case reachedBeginning
-        case failed
+    private struct ActiveInboxSync {
+        let id: UUID
+        let isNotification: Bool
+        let generation: UInt64
+        let task: Task<Bool, Never>
+    }
+
+    private struct PendingNotificationState {
+        var target: PendingNotificationTarget
+        var onSettled: ((NotificationCatchUpOutcome) -> Void)?
+        var retryAttempt = 0
+        var retryTimer: Task<Void, Never>?
+        var retryAfterActive = false
+        var confirmingSnapshot = false
     }
 
     @ObservationIgnored private var loadingOlderMessages: Task<OlderPageResult, Never>?
     @ObservationIgnored private var loadingOlderMessagesID: UUID?
     @ObservationIgnored private var loadingOlderMessagesForNotification = false
-    @ObservationIgnored private var catchingUpInbox: Task<Bool, Never>?
-    @ObservationIgnored private var catchingUpInboxID: UUID?
-    @ObservationIgnored private var catchingUpNotificationInbox: Task<Bool, Never>?
-    private enum PendingNotificationTarget: Equatable {
-        case message(String)
-        case latestSnapshot
-    }
-    @ObservationIgnored private var catchingUpNotificationInboxID: UUID?
-    @ObservationIgnored private var pendingNotificationTarget: PendingNotificationTarget?
-    @ObservationIgnored private var pendingNotificationSettled: ((NotificationCatchUpOutcome) -> Void)?
-    @ObservationIgnored private var notificationCatchUp: Task<Void, Never>?
-    @ObservationIgnored private var notificationCatchUpID: UUID?
-    @ObservationIgnored private var notificationRetryTimer: Task<Void, Never>?
-    @ObservationIgnored private var notificationRetryAttempt = 0
+    @ObservationIgnored public var onForegroundChatSyncChanged: ((Bool) -> Void)?
+    @ObservationIgnored private var lastNotifiedForegroundChatSync: Bool?
+    @ObservationIgnored private var activeInboxSync: ActiveInboxSync? { didSet { notifyForegroundChatSyncChangedIfNeeded() } }
+    @ObservationIgnored private var pendingNotification: PendingNotificationState? { didSet { notifyForegroundChatSyncChangedIfNeeded() } }
     @ObservationIgnored private static let notificationRetryDelays: [Duration] = [
         .milliseconds(600), .milliseconds(1_500), .seconds(3), .seconds(6)
     ]
-    @ObservationIgnored private var retryNotificationAfterRead = false
-    @ObservationIgnored private var inNotificationSnapshotConfirmation = false
     @ObservationIgnored private var transportRecoveryGeneration: UInt64 = 0
-    @ObservationIgnored private var activeNotificationCatchUpGeneration: UInt64 = 0
-    @ObservationIgnored private var subscriptionReadyEpoch: UInt64 = 0
-    @ObservationIgnored private var staleSubscriptionEpoch: UInt64?
-    public var hasPendingNotificationCatchUp: Bool {
-        pendingNotificationTarget != nil
-    }
+    @ObservationIgnored private var subscriptionReadyEpoch: UInt64 = 0 { didSet { notifyForegroundChatSyncChangedIfNeeded() } }
+    @ObservationIgnored private var staleSubscriptionEpoch: UInt64? { didSet { notifyForegroundChatSyncChangedIfNeeded() } }
+    public var hasPendingNotificationCatchUp: Bool { pendingNotification != nil }
     public var hasActiveNotificationCatchUp: Bool {
-        notificationCatchUp != nil || catchingUpNotificationInbox != nil || loadingOlderMessagesForNotification
+        activeInboxSync?.isNotification == true || loadingOlderMessagesForNotification
     }
     /// True while foreground chat catch-up (initial snapshot/replay, stale-subscription
-    /// reconnect, active inbox catch-up read, or pending notification tap) is still in flight.
+    /// reconnect, active inbox sync, or pending notification tap) is still in flight.
     public var hasPendingForegroundChatSync: Bool {
         !initialMessagesSynced
             || hasPendingNotificationCatchUp
-            || catchingUpInbox != nil
-            || catchingUpNotificationInbox != nil
+            || activeInboxSync != nil
             || (staleSubscriptionEpoch.map { subscriptionReadyEpoch <= $0 } ?? false)
             || (subscription != nil && subscription?.isConnected != true)
+    }
+
+    private func notifyForegroundChatSyncChangedIfNeeded() {
+        let active = hasPendingForegroundChatSync
+        guard lastNotifiedForegroundChatSync != active else { return }
+        lastNotifiedForegroundChatSync = active
+        onForegroundChatSyncChanged?(active)
     }
     @ObservationIgnored private var snapshotRunHistory: Task<Void, Never>?
     @ObservationIgnored private var snapshotRunsBefore: Int?
@@ -1719,32 +1722,25 @@ public final class RemoteTaskStore {
     }
 
     private func settlePendingNotification(_ outcome: NotificationCatchUpOutcome) {
-        let callback = pendingNotificationSettled
-        pendingNotificationTarget = nil
-        pendingNotificationSettled = nil
-        retryNotificationAfterRead = false
-        notificationRetryTimer?.cancel()
-        notificationRetryTimer = nil
-        notificationRetryAttempt = 0
+        let callback = pendingNotification?.onSettled
+        pendingNotification?.retryTimer?.cancel()
+        pendingNotification = nil
         callback?(outcome)
     }
 
     private func clearPendingNotificationIfSatisfied() {
-        guard case .message(let id) = pendingNotificationTarget, notificationMessageIsReady(id) else { return }
+        guard case .message(let id) = pendingNotification?.target, notificationMessageIsReady(id) else { return }
         settlePendingNotification(.satisfied)
     }
 
-    private func cancelActiveNotificationCatchUpWork() {
-        notificationRetryTimer?.cancel()
-        notificationRetryTimer = nil
-        notificationCatchUp?.cancel()
-        notificationCatchUp = nil
-        notificationCatchUpID = nil
-        // A snapshot or older-page read started for an earlier tap or pre-recovery link
-        // may predate the reply we need now or remain wedged on a half-open socket.
-        catchingUpNotificationInbox?.cancel()
-        catchingUpNotificationInbox = nil
-        catchingUpNotificationInboxID = nil
+    private func cancelActiveNotificationSync() {
+        pendingNotification?.retryTimer?.cancel()
+        pendingNotification?.retryTimer = nil
+        pendingNotification?.retryAfterActive = false
+        if activeInboxSync?.isNotification == true {
+            activeInboxSync?.task.cancel()
+            activeInboxSync = nil
+        }
         if loadingOlderMessagesForNotification {
             loadingOlderMessages?.cancel()
             loadingOlderMessages = nil
@@ -1752,20 +1748,19 @@ public final class RemoteTaskStore {
             isLoadingOlderMessages = false
             loadingOlderMessagesForNotification = false
         }
-        retryNotificationAfterRead = false
     }
 
     private func schedulePendingNotificationRetry(generation: UUID, target: PendingNotificationTarget) {
-        guard notificationRetryTimer == nil,
-              notificationRetryAttempt < Self.notificationRetryDelays.count,
+        guard let state = pendingNotification, state.target == target,
+              state.retryTimer == nil, state.retryAttempt < Self.notificationRetryDelays.count,
               canContactServer, !serverIsThrottling else { return }
-        let delay = Self.notificationRetryDelays[notificationRetryAttempt]
-        notificationRetryAttempt += 1
-        notificationRetryTimer = Task { @MainActor [weak self] in
+        let delay = Self.notificationRetryDelays[state.retryAttempt]
+        pendingNotification?.retryAttempt += 1
+        pendingNotification?.retryTimer = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
             guard let self, !Task.isCancelled, self.lifetime == generation,
-                  self.pendingNotificationTarget == target else { return }
-            self.notificationRetryTimer = nil
+                  self.pendingNotification?.target == target else { return }
+            self.pendingNotification?.retryTimer = nil
             self.retryPendingNotificationCatchUp(queueIfInFlight: false)
         }
     }
@@ -1791,7 +1786,6 @@ public final class RemoteTaskStore {
             && (task.backgroundMessageIDs == nil || task.firstAttemptAt != nil)
     }
 
-    /// Cancels any in-flight background attachment uploads when an OS background task grant expires.
     public func cancelBackgroundOutboxDelivery() {
         guard observing == nil else { return }
         cancelPendingAttachmentUploads()
@@ -1809,119 +1803,103 @@ public final class RemoteTaskStore {
         }
     }
 
-    /// Advances the transport recovery generation when a transport reset, silent-socket rotation,
-    /// or route switch occurs so `supersedeInFlight: true` only cancels snapshots started before
-    /// that recovery instead of aborting a healthy post-recovery snapshot mid-flight.
-    /// Also cancels any pre-recovery attachment uploads wedged on the old socket so outbox delivery
-    /// resumes promptly on the recovered link.
     public func noteTransportRecovery() {
         transportRecoveryGeneration &+= 1
         cancelPendingAttachmentUploads(onlyBeforeGeneration: transportRecoveryGeneration)
     }
 
-    /// Marks any currently active SSE subscription as predating a transport/server boundary so
-    /// `retryConnection(ifNeeded: true)` replaces it once reachability is confirmed, while leaving
-    /// a brand-new post-recovery stream that already received `ready` untouched.
     public func markCurrentSubscriptionStale() {
         guard subscription != nil || observing != nil else { return }
         staleSubscriptionEpoch = subscriptionReadyEpoch
     }
 
-    /// Keeps the latest tap pending across a failed read, suspension, or same-Mac route change.
+    /// Keeps the latest notification tap pending across failed reads, suspension, or route changes.
     public func requestNotificationCatchUp(
         throughMessageID id: String,
         onSettled: ((NotificationCatchUpOutcome) -> Void)? = nil
     ) {
-        let target = PendingNotificationTarget.message(id)
-        if pendingNotificationTarget != target {
-            cancelActiveNotificationCatchUpWork()
-            pendingNotificationTarget = target
-            pendingNotificationSettled = onSettled
-            notificationRetryAttempt = 0
+        startNotificationTarget(.message(id), onSettled: onSettled)
+    }
+
+    public func requestNotificationSnapshotCatchUp(
+        onSettled: ((NotificationCatchUpOutcome) -> Void)? = nil
+    ) {
+        cancelActiveNotificationSync()
+        pendingNotification = PendingNotificationState(target: .latestSnapshot, onSettled: onSettled)
+        retryPendingNotificationCatchUp(queueIfInFlight: false)
+    }
+
+    private func startNotificationTarget(
+        _ target: PendingNotificationTarget,
+        onSettled: ((NotificationCatchUpOutcome) -> Void)?
+    ) {
+        if pendingNotification?.target != target {
+            cancelActiveNotificationSync()
+            pendingNotification = PendingNotificationState(target: target, onSettled: onSettled)
         } else {
-            if let onSettled { pendingNotificationSettled = onSettled }
-            notificationRetryAttempt = 0
-            if notificationCatchUp != nil { return }
+            if let onSettled { pendingNotification?.onSettled = onSettled }
+            pendingNotification?.retryAttempt = 0
+            if activeInboxSync?.isNotification == true { return }
         }
         retryPendingNotificationCatchUp(queueIfInFlight: false)
     }
 
-    /// Fetches an authoritative `/conversation/snapshot` on the `.notification` lane for non-`final`
-    /// push taps (`failed` / `needs_input`) so updated run states and pending controls always sync
-    /// with bounded timeout, link-failure escalation, and automatic retry.
-    public func requestNotificationSnapshotCatchUp(
-        onSettled: ((NotificationCatchUpOutcome) -> Void)? = nil
-    ) {
-        cancelActiveNotificationCatchUpWork()
-        pendingNotificationTarget = .latestSnapshot
-        pendingNotificationSettled = onSettled
-        notificationRetryAttempt = 0
-        retryPendingNotificationCatchUp(queueIfInFlight: false)
-    }
-
-    /// Triggered by foreground entry and verified connection recovery, not a polling loop.
-    /// Pass `supersedeInFlight: true` when the connection supervisor just proved a fresh/recovered
-    /// route so a pre-wake or stale-socket snapshot is replaced immediately instead of timing out.
     public func retryPendingNotificationCatchUp(
         queueIfInFlight: Bool = true,
         supersedeInFlight: Bool = false
     ) {
-        guard let target = pendingNotificationTarget else { return }
+        guard let target = pendingNotification?.target else { return }
         if case .message(let id) = target, notificationMessageIsReady(id) {
-            cancelActiveNotificationCatchUpWork()
+            cancelActiveNotificationSync()
             settlePendingNotification(.satisfied)
             return
         }
         guard canContactServer, !serverIsThrottling else { return }
-        notificationRetryTimer?.cancel()
-        notificationRetryTimer = nil
-        if hasActiveNotificationCatchUp {
-            let catchUpPredatesRecovery = transportRecoveryGeneration == 0
-                || activeNotificationCatchUpGeneration < transportRecoveryGeneration
-            if supersedeInFlight, !inNotificationSnapshotConfirmation, catchUpPredatesRecovery {
-                cancelActiveNotificationCatchUpWork()
+        pendingNotification?.retryTimer?.cancel()
+        pendingNotification?.retryTimer = nil
+
+        if let current = activeInboxSync {
+            if !current.isNotification {
+                current.task.cancel()
+                activeInboxSync = nil
             } else {
-                if queueIfInFlight { retryNotificationAfterRead = true }
-                return
+                let predatesRecovery = transportRecoveryGeneration == 0 || current.generation < transportRecoveryGeneration
+                if supersedeInFlight, pendingNotification?.confirmingSnapshot != true, predatesRecovery {
+                    cancelActiveNotificationSync()
+                } else {
+                    if queueIfInFlight { pendingNotification?.retryAfterActive = true }
+                    return
+                }
             }
         }
-        let generation = lifetime
-        let taskID = UUID()
-        notificationCatchUpID = taskID
-        activeNotificationCatchUpGeneration = transportRecoveryGeneration
-        notificationCatchUp = Task { [weak self] in
+
+        let gen = lifetime, syncID = UUID(), recoveryGen = transportRecoveryGeneration
+        let task = Task { [weak self] () -> Bool in
             defer {
-                if let self, self.lifetime == generation, self.notificationCatchUpID == taskID {
-                    self.notificationCatchUp = nil
-                    self.notificationCatchUpID = nil
+                if let self, self.lifetime == gen, self.activeInboxSync?.id == syncID {
+                    self.activeInboxSync = nil
                 }
             }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled else { return false }
+            var lastOK = false
             repeat {
-                retryNotificationAfterRead = false
-                let outcome: NotificationCatchUpOutcome
-                switch target {
-                case .message(let id):
-                    if notificationMessageIsReady(id) {
-                        outcome = .satisfied
-                    } else {
-                        outcome = await performNotificationCatchUp(throughMessageID: id)
-                    }
-                case .latestSnapshot:
-                    outcome = await readInbox(lane: .notification) ? .satisfied : .needsRetry
-                }
-                guard !Task.isCancelled, lifetime == generation, pendingNotificationTarget == target else { return }
+                pendingNotification?.retryAfterActive = false
+                let outcome = await runNotificationTarget(target, generation: gen)
+                lastOK = (outcome == .satisfied)
+                guard !Task.isCancelled, lifetime == gen, pendingNotification?.target == target else { return lastOK }
                 switch outcome {
                 case .satisfied, .exhausted:
                     settlePendingNotification(outcome)
-                    return
+                    return lastOK
                 case .needsRetry:
-                    if !retryNotificationAfterRead {
-                        schedulePendingNotificationRetry(generation: generation, target: target)
+                    if pendingNotification?.retryAfterActive != true {
+                        schedulePendingNotificationRetry(generation: gen, target: target)
                     }
                 }
-            } while retryNotificationAfterRead && canContactServer && !serverIsThrottling
+            } while pendingNotification?.retryAfterActive == true && canContactServer && !serverIsThrottling
+            return lastOK
         }
+        activeInboxSync = ActiveInboxSync(id: syncID, isNotification: true, generation: recoveryGen, task: task)
     }
 
     private func notificationMessageIsReady(_ id: String) -> Bool {
@@ -1931,46 +1909,71 @@ public final class RemoteTaskStore {
             && !tasks.contains { $0.run?.runID == runID && $0.run.map { !Self.isSettledForInboxCatchUp($0) } == true }
     }
 
-    /// A best-effort read for phone resume and notification taps, independent of outbox delivery.
+    /// Unified foreground/notification catch-up entry point.
     public func catchUpInbox(throughMessageID: String? = nil) async {
-        if let throughMessageID {
-            _ = await performNotificationCatchUp(throughMessageID: throughMessageID)
-        } else {
-            guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
-            _ = await readInbox(lane: .passive)
+        guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
+        if let id = throughMessageID {
+            let gen = lifetime
+            if let existing = activeInboxSync, existing.isNotification {
+                _ = await existing.task.value
+                guard lifetime == gen, !Task.isCancelled, canContactServer, !serverIsThrottling else { return }
+                if notificationMessageIsReady(id) { return }
+            }
+            if let current = activeInboxSync {
+                if current.isNotification {
+                    _ = await current.task.value
+                    return
+                }
+                current.task.cancel()
+                activeInboxSync = nil
+            }
+            let syncID = UUID(), recoveryGen = transportRecoveryGeneration
+            let task = Task { [weak self] () -> Bool in
+                defer { if let self, self.lifetime == gen, self.activeInboxSync?.id == syncID { self.activeInboxSync = nil } }
+                guard let self else { return false }
+                return await self.runNotificationTarget(.message(id), generation: gen) == .satisfied
+            }
+            activeInboxSync = ActiveInboxSync(id: syncID, isNotification: true, generation: recoveryGen, task: task)
+            _ = await task.value
+            return
         }
+        if let existing = activeInboxSync {
+            _ = await existing.task.value
+            return
+        }
+        let gen = lifetime, syncID = UUID(), recoveryGen = transportRecoveryGeneration
+        let task = Task { [weak self] () -> Bool in
+            defer { if let self, self.lifetime == gen, self.activeInboxSync?.id == syncID { self.activeInboxSync = nil } }
+            guard let self else { return false }
+            return await self.fetchInboxUpdate(isNotification: false)
+        }
+        activeInboxSync = ActiveInboxSync(id: syncID, isNotification: false, generation: recoveryGen, task: task)
+        _ = await task.value
     }
 
-    private func performNotificationCatchUp(throughMessageID id: String) async -> NotificationCatchUpOutcome {
+    private func runNotificationTarget(_ target: PendingNotificationTarget, generation: UUID) async -> NotificationCatchUpOutcome {
         guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return .needsRetry }
-        let generation = lifetime
-        if let catchingUpNotificationInbox {
-            _ = await catchingUpNotificationInbox.value
-            guard generation == lifetime, !Task.isCancelled, canContactServer, !serverIsThrottling else {
-                return .needsRetry
-            }
-            // An earlier targeted read may have started before this reply was committed.
+        switch target {
+        case .latestSnapshot:
+            return await fetchInboxUpdate(isNotification: true) ? .satisfied : .needsRetry
+        case .message(let id):
             if notificationMessageIsReady(id) { return .satisfied }
-        }
-        guard await readInbox(lane: .notification) else { return .needsRetry }
-        guard generation == lifetime, !Task.isCancelled else { return .needsRetry }
-        // Authoritative snapshot succeeded after this tap: if the target row is now present
-        // (even if its run later reopened to running/started), consider the tap satisfied.
-        if messages.contains(where: { $0.id == id }) { return .satisfied }
-        // A delayed notification may be older than the snapshot tail. Bound work for stale IDs.
-        for _ in 0..<3 {
-            guard generation == lifetime, !Task.isCancelled else { return .needsRetry }
-            guard olderMessagesBefore != nil else { return .exhausted }
-            switch await loadOlderPageInternal(limit: 100, forNotification: true) {
-            case .loaded:
-                if messages.contains(where: { $0.id == id }) { return .satisfied }
-            case .reachedBeginning:
-                return messages.contains(where: { $0.id == id }) ? .satisfied : .exhausted
-            case .failed:
-                return .needsRetry
+            guard await fetchInboxUpdate(isNotification: true), generation == lifetime, !Task.isCancelled else { return .needsRetry }
+            if messages.contains(where: { $0.id == id }) { return .satisfied }
+            for _ in 0..<3 {
+                guard generation == lifetime, !Task.isCancelled else { return .needsRetry }
+                guard olderMessagesBefore != nil else { return .exhausted }
+                switch await loadOlderPageInternal(limit: 100, forNotification: true) {
+                case .loaded:
+                    if messages.contains(where: { $0.id == id }) { return .satisfied }
+                case .reachedBeginning:
+                    return messages.contains(where: { $0.id == id }) ? .satisfied : .exhausted
+                case .failed:
+                    return .needsRetry
+                }
             }
+            return messages.contains(where: { $0.id == id }) ? .satisfied : .exhausted
         }
-        return messages.contains(where: { $0.id == id }) ? .satisfied : .exhausted
     }
 
     private var hasUnsettledInboxRuns: Bool {
@@ -1982,10 +1985,8 @@ public final class RemoteTaskStore {
 
     private func snapshotContainsUnappliedTail(_ snapshot: ConversationSnapshot) -> Bool {
         let knownIDs = Set(messages.lazy.map(\.id))
-        if snapshot.messages.data.contains(where: { !knownIDs.contains($0.id) }) {
-            return true
-        }
-        if case .message(let targetID) = pendingNotificationTarget,
+        if snapshot.messages.data.contains(where: { !knownIDs.contains($0.id) }) { return true }
+        if case .message(let targetID) = pendingNotification?.target,
            !notificationMessageIsReady(targetID),
            snapshot.messages.data.contains(where: { $0.id == targetID }) {
             return true
@@ -1993,122 +1994,78 @@ public final class RemoteTaskStore {
         return false
     }
 
-    private func readInboxSnapshot(lane: InboxReadLane) async throws -> Bool {
-        let timeout: TimeInterval? = lane == .notification ? 10 : nil
-        let afterSeq = deltaSnapshotAfterSeq
+    private func readInboxSnapshot(isNotification: Bool) async throws -> Bool {
         let snapshot = try await request(source: "inboxCatchUp", bestEffort: true) {
-            try await client.conversationSnapshot(afterSeq: afterSeq, timeout: timeout)
+            try await client.conversationSnapshot(afterSeq: deltaSnapshotAfterSeq, timeout: isNotification ? 10 : nil)
         }
         guard canContactServer, !serverIsThrottling else { return false }
-        let previousConfirmationGuard = inNotificationSnapshotConfirmation
-        if lane == .notification { inNotificationSnapshotConfirmation = true }
-        defer { inNotificationSnapshotConfirmation = previousConfirmationGuard }
+        let prevConfirm = pendingNotification?.confirmingSnapshot ?? false
+        if isNotification { pendingNotification?.confirmingSnapshot = true }
+        defer { if isNotification { pendingNotification?.confirmingSnapshot = prevConfirm } }
         if (eventCursor.map({ snapshot.cursor > $0 }) ?? true) || snapshotContainsUnappliedTail(snapshot) {
-            // A concurrent cold subscription may have started replay while this read was in flight.
             try applyConversationSnapshot(snapshot, preservingReplay: eventCursor != nil || messageCursor != 0)
         } else {
-            guard snapshot.conversationID == conversation?.conversationID, snapshot.cursor >= 0 else {
-                throw StoreError.invalidResponse
-            }
+            guard snapshot.conversationID == conversation?.conversationID, snapshot.cursor >= 0 else { throw StoreError.invalidResponse }
             liveConnectionConfirmed()
         }
         return true
     }
 
-    private func readInbox(lane: InboxReadLane) async -> Bool {
-        // A tap must not wait for an older passive page to complete. Passive callers can
-        // share a targeted read already in flight, but never the reverse.
-        if let existing = (lane == .notification) ? catchingUpNotificationInbox : (catchingUpInbox ?? catchingUpNotificationInbox) {
-            return await existing.value
-        }
-        let generation = lifetime
-        let readID = UUID()
-        let task = Task { [weak self] in
-            guard let self else { return false }
-            defer {
-                if lifetime == generation {
-                    switch lane {
-                    case .notification:
-                        if catchingUpNotificationInboxID == readID {
-                            catchingUpNotificationInbox = nil
-                            catchingUpNotificationInboxID = nil
-                        }
-                    case .passive:
-                        if catchingUpInboxID == readID {
-                            catchingUpInbox = nil
-                            catchingUpInboxID = nil
-                        }
-                    }
-                }
+    private func fetchInboxUpdate(isNotification: Bool) async -> Bool {
+        await discoverConversation(
+            bestEffort: true,
+            timeout: isNotification ? 10 : nil,
+            onBestEffortLinkFailure: isNotification ? { [weak self] error in
+                self?.onNotificationCatchUpLinkFailure?(error)
+            } : nil
+        )
+        guard !Task.isCancelled, canContactServer, !serverIsThrottling, conversation != nil else { return false }
+        do {
+            let emptyInbox = eventCursor == nil && messageCursor == 0
+            if supportsCursorPagination, isNotification || emptyInbox || hasUnsettledInboxRuns {
+                return try await readInboxSnapshot(isNotification: isNotification)
             }
-            await discoverConversation(
-                bestEffort: true,
-                timeout: lane == .notification ? 10 : nil,
-                onBestEffortLinkFailure: lane == .notification ? { [weak self] error in
-                    self?.onNotificationCatchUpLinkFailure?(error)
-                } : nil
-            )
-            guard !Task.isCancelled, canContactServer, !serverIsThrottling, conversation != nil else { return false }
-            do {
-                let emptyInbox = eventCursor == nil && messageCursor == 0
-                if supportsCursorPagination, lane == .notification || emptyInbox || hasUnsettledInboxRuns {
-                    return try await readInboxSnapshot(lane: lane)
+            for _ in 0..<3 {
+                guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return false }
+                let after = messageCursor
+                let page = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationMessages(after: after) }
+                guard canContactServer, !serverIsThrottling else { return false }
+                try Self.validateMessagePage(page, after: after)
+                if supportsCursorPagination, !page.data.isEmpty, hasUnsettledInboxRuns {
+                    return try await readInboxSnapshot(isNotification: isNotification)
                 }
-                // Bound the extra foreground traffic; SSE still handles a longer backlog.
-                for _ in 0..<3 {
-                    guard !Task.isCancelled, canContactServer, !serverIsThrottling else { return false }
-                    let after = messageCursor
-                    let page = try await request(source: "inboxCatchUp", bestEffort: true) { try await client.conversationMessages(after: after) }
-                    guard canContactServer, !serverIsThrottling else { return false }
-                    try Self.validateMessagePage(page, after: after)
-                    // SSE may have exposed a partial reply or controls since this page was requested.
-                    if supportsCursorPagination, !page.data.isEmpty, hasUnsettledInboxRuns {
-                        return try await readInboxSnapshot(lane: lane)
-                    }
-                    if messageCursor != after {
-                        if messageCursor > after, messageCursor < page.nextCursor || page.hasMore { continue }
-                        return true
-                    }
-                    if !page.data.isEmpty {
-                        let previous = messages
-                        do { try mergeConversationMessages(page.data, fromHistory: true) }
-                        catch { messages = previous; messageCursor = after; throw error }
-                        mergeEmbeddedFeedback(from: page)
-                        let saved = persistInBackground()
-                        outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, saved)
-                        clearPendingNotificationIfSatisfied()
-                    }
-                    failures[.synchronization] = nil
-                    markConnectionReady()
-                    if !page.hasMore { return true }
+                if messageCursor != after {
+                    if messageCursor > after, messageCursor < page.nextCursor || page.hasMore { continue }
+                    return true
                 }
-                return true
-            } catch {
-                // Best effort: keep cached rows and let the existing connection/replay logic recover.
-                if error is StoreError { failures[.synchronization] = connectionErrorDescription(error) }
-                let isTransientNotificationFailure: Bool = {
-                    if case AgentClientError.http(let status, _, _, let retryAfter) = error {
-                        return retryAfter == nil && [408, 500, 502, 503, 504].contains(status)
-                    }
-                    if case AgentClientError.invalidResponse = error { return true }
-                    return AgentTransportFailure.isSocketOrLinkFailure(error)
-                }()
-                if lane == .notification, !Task.isCancelled, !AgentTransportFailure.isCancelled(error),
-                   isTransientNotificationFailure {
-                    onNotificationCatchUpLinkFailure?(error)
+                if !page.data.isEmpty {
+                    let previous = messages
+                    do { try mergeConversationMessages(page.data, fromHistory: true) }
+                    catch { messages = previous; messageCursor = after; throw error }
+                    mergeEmbeddedFeedback(from: page)
+                    let saved = persistInBackground()
+                    outboxCursorBlockedGeneration = max(outboxCursorBlockedGeneration, saved)
+                    clearPendingNotificationIfSatisfied()
                 }
-                return false
+                failures[.synchronization] = nil
+                markConnectionReady()
+                if !page.hasMore { return true }
             }
+            return true
+        } catch {
+            if error is StoreError { failures[.synchronization] = connectionErrorDescription(error) }
+            let transientNotificationFailure: Bool = {
+                if case AgentClientError.http(let status, _, _, let retryAfter) = error {
+                    return retryAfter == nil && [408, 500, 502, 503, 504].contains(status)
+                }
+                if case AgentClientError.invalidResponse = error { return true }
+                return AgentTransportFailure.isSocketOrLinkFailure(error)
+            }()
+            if isNotification, !Task.isCancelled, !AgentTransportFailure.isCancelled(error), transientNotificationFailure {
+                onNotificationCatchUpLinkFailure?(error)
+            }
+            return false
         }
-        switch lane {
-        case .notification:
-            catchingUpNotificationInboxID = readID
-            catchingUpNotificationInbox = task
-        case .passive:
-            catchingUpInboxID = readID
-            catchingUpInbox = task
-        }
-        return await task.value
     }
 
     /// A system wake reads one snapshot. Foreground observation owns streaming and the outbox.
@@ -2191,11 +2148,10 @@ public final class RemoteTaskStore {
         loadingOlderMessages?.cancel(); loadingOlderMessages = nil
         loadingOlderMessagesID = nil
         loadingOlderMessagesForNotification = false
-        catchingUpInbox?.cancel(); catchingUpInbox = nil; catchingUpInboxID = nil
-        catchingUpNotificationInbox?.cancel(); catchingUpNotificationInbox = nil; catchingUpNotificationInboxID = nil
-        notificationRetryTimer?.cancel(); notificationRetryTimer = nil
-        notificationCatchUp?.cancel(); notificationCatchUp = nil; notificationCatchUpID = nil
-        retryNotificationAfterRead = false
+        activeInboxSync?.task.cancel(); activeInboxSync = nil
+        pendingNotification?.retryTimer?.cancel(); pendingNotification?.retryTimer = nil
+        pendingNotification?.retryAfterActive = false
+        pendingNotification?.confirmingSnapshot = false
         snapshotRunHistory?.cancel(); snapshotRunHistory = nil
         feedbackRefreshTask?.cancel(); feedbackRefreshTask = nil
         feedbackRefreshPending = false
@@ -2226,10 +2182,10 @@ public final class RemoteTaskStore {
     public func rebindConnection(_ updated: AgentConnection, client updatedClient: AgentClient) throws {
         guard connection.hasSameIdentity(as: updated) else { throw StoreError.invalidJournal }
         let wasObserving = observing != nil
-        let hadActiveNotificationCatchUp = notificationCatchUp != nil || catchingUpNotificationInbox != nil || notificationRetryTimer != nil
+        let hadActiveNotificationCatchUp = activeInboxSync?.isNotification == true || pendingNotification?.retryTimer != nil
         stopActiveNetworkTasks(cancelInFlightPost: true)
         noteTransportRecovery()
-        notificationRetryAttempt = 0
+        pendingNotification?.retryAttempt = 0
         connection = updated
         client = updatedClient
         cachedCapabilities = nil
@@ -2255,9 +2211,8 @@ public final class RemoteTaskStore {
     /// ensuring no detached `.utility` write from this instance can ever overwrite the new store.
     public func retire() {
         background()
-        pendingNotificationTarget = nil
-        pendingNotificationSettled = nil
-        notificationRetryAttempt = 0
+        pendingNotification?.retryTimer?.cancel()
+        pendingNotification = nil
         journalWriter.invalidate()
         draftWriter.invalidate()
         outboxWriter.invalidate()
@@ -3642,6 +3597,8 @@ public final class RemoteTaskStore {
                 if error is StoreError || error is DecodingError {
                     self.markUnavailable(error, operation: "conversationSubscription")
                 }
+            }, onConnectionStateChanged: { [weak self] _ in
+                self?.notifyForegroundChatSyncChangedIfNeeded()
             })
     }
 
@@ -3745,8 +3702,8 @@ public final class RemoteTaskStore {
         markConnectionReady()
         failures[.synchronization] = nil
         if olderMessagesError != nil { olderMessagesError = nil }
-        if pendingNotificationTarget != nil, notificationCatchUp == nil {
-            notificationRetryAttempt = 0
+        if pendingNotification != nil, activeInboxSync?.isNotification != true {
+            pendingNotification?.retryAttempt = 0
             retryPendingNotificationCatchUp(queueIfInFlight: false)
         }
     }

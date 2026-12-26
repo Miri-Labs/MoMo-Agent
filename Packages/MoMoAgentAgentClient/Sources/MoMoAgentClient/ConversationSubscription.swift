@@ -69,12 +69,21 @@ extension AgentClient {
     private var backoffSleep: Task<Void, Never>?
     private(set) var isRunning = true
     private(set) var isBackingOff = false
-    private(set) var isConnected = false
+    private(set) var isConnected = false {
+        didSet {
+            if isConnected != oldValue {
+                onConnectionStateChanged?(isConnected)
+            }
+        }
+    }
+    private let onConnectionStateChanged: (@MainActor (Bool) -> Void)?
     init(client: AgentClient, includeDomains: Bool = false, cursor: @escaping @MainActor () -> Int?,
          deltaAfterSeq: @escaping @MainActor () -> Int? = { nil },
          snapshot: @escaping @MainActor (ConversationSnapshot) throws -> Void,
          event: @escaping @MainActor (ConversationEvent) throws -> Void,
-         failed: @escaping @MainActor (Error) -> Void) {
+         failed: @escaping @MainActor (Error) -> Void,
+         onConnectionStateChanged: (@MainActor (Bool) -> Void)? = nil) {
+        self.onConnectionStateChanged = onConnectionStateChanged
         worker = Task { [weak self] in
             defer {
                 self?.isRunning = false

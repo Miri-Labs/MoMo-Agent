@@ -226,48 +226,20 @@ final class PhoneNotifications {
         agent.connectionManager.wakeIfBackedOff()
         agent.prepareForNotificationOpen()
         if target.kind == "final", let messageID = target.messageID {
-            let startCatchUp: @MainActor () -> Void = { [weak self, weak agent, weak store] in
-                guard let self, let agent, let store, self.agent === agent, agent.store === store else { return }
-                store.requestNotificationCatchUp(throughMessageID: messageID) { [weak self] outcome in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if outcome == .exhausted, self.route.pending?.messageID == messageID {
-                            self.route.clear()
-                        }
-                        await self.restoreTarget()
+            store.requestNotificationCatchUp(throughMessageID: messageID) { [weak self] outcome in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if outcome == .exhausted, self.route.pending?.messageID == messageID {
+                        self.route.clear()
                     }
+                    await self.restoreTarget()
                 }
-                if store.hasActiveNotificationCatchUp {
-                    agent.armNotificationSilentSocketWatchdog()
-                }
-            }
-            if agent.needsStaleRelayResetForNotificationOpen {
-                Task { @MainActor in
-                    await agent.resetStaleRelayForNotificationOpenIfNeeded()
-                    startCatchUp()
-                }
-            } else {
-                startCatchUp()
             }
         } else {
-            let startSnapshotCatchUp: @MainActor () -> Void = { [weak self, weak agent, weak store] in
-                guard let self, let agent, let store, self.agent === agent, agent.store === store else { return }
-                store.requestNotificationSnapshotCatchUp { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        await self?.restoreTarget()
-                    }
+            store.requestNotificationSnapshotCatchUp { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.restoreTarget()
                 }
-                if store.hasActiveNotificationCatchUp {
-                    agent.armNotificationSilentSocketWatchdog()
-                }
-            }
-            if agent.needsStaleRelayResetForNotificationOpen {
-                Task { @MainActor in
-                    await agent.resetStaleRelayForNotificationOpenIfNeeded()
-                    startSnapshotCatchUp()
-                }
-            } else {
-                startSnapshotCatchUp()
             }
         }
     }
