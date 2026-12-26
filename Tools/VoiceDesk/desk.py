@@ -161,7 +161,7 @@ class Desk:
             "kind": "hello", "mode": self.mode, "conv_state": self.conv_state, "dir": str(self.dir),
             "microphone": self.source.description, "wake_model": bool(self.wake),
             "wake_thresholds": [self.wake.stage1_threshold, self.wake.stage2_threshold] if self.wake else None,
-            "voice": self.voice, "voice_ready": self.engine_voice, 
+            "voice": self.voice, "voice_ready": self.engine_voice,
             "dialogue_model": f"{self.args.model}（思考力度 {self.args.effort}）", "turn_model": bool(self.turn_model),
             "endpoint": asdict(self.endpoint), "barge": asdict(self.barge), "barge_enabled": self.barge_enabled,
             "done_trials": [r for r in self.results if r.get("type") == "trial"],
