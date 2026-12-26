@@ -274,6 +274,14 @@ class BargeInTests(unittest.TestCase):
         self.assertFalse(rules.is_echo("等等明天不用带伞", "好，我查了一下，明天上午有小雨，出门记得带伞。"))
         self.assertFalse(rules.is_echo("等等", ""))
 
+    def test_scattered_words_of_a_long_answer_are_not_an_echo(self) -> None:
+        soup = "挑半只或一整只老母鸡，剁块，冷水下锅，放姜片和一点料酒，煮开撇掉浮沫。"
+        self.assertFalse(rules.is_echo("等一下。", soup))
+        self.assertFalse(rules.is_echo("等一下。", "好，我查了一下，明天有小雨。"))
+        self.assertFalse(rules.is_echo("不用放姜了，换一个", soup))
+        self.assertTrue(rules.is_echo("冷水下锅", soup))
+        self.assertTrue(rules.is_echo("剁块冷水下锅放酱片", soup))
+
 
 if __name__ == "__main__":
     unittest.main()

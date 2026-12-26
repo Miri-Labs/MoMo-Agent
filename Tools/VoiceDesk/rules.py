@@ -239,12 +239,18 @@ class TurnListener:
 
 
 def is_echo(heard: str, spoken: str, *, share: float = 0.6) -> bool:
-    """True when most of what the microphone heard is text the assistant is saying."""
+    """True when most of what the microphone heard is text the assistant is saying.
+
+    Single words scattered over a long answer prove nothing: "等一下" is not an echo of
+    "一整只鸡，冷水下锅". A short text has to appear in the answer whole.
+    """
     heard_tokens, spoken_tokens = tokens(heard), tokens(spoken)
     if not heard_tokens or not spoken_tokens:
         return False
     matcher = SequenceMatcher(a=heard_tokens, b=spoken_tokens, autojunk=False)
-    matched = sum(block.size for block in matcher.get_matching_blocks())
+    if len(heard_tokens) <= 4:
+        return matcher.find_longest_match().size == len(heard_tokens)
+    matched = sum(block.size for block in matcher.get_matching_blocks() if block.size > 1)
     return matched / len(heard_tokens) >= share
 
 
