@@ -1006,31 +1006,26 @@ class SuperAgentGateway:
         """Watermark historical recordings on first boot and backfill last_recorded_at so metadata revisions never replay old spans."""
         context_dir = self.data / "context"
         already = self.bridge.db.execute("SELECT 1 FROM meta WHERE key='proactive_baseline'").fetchone()
+        has_ctx_db = (context_dir / "context.sqlite").is_file()
+
+        def _spans_max_ts(payload_json: str) -> tuple[list[dict], float]:
+            spans = json.loads(payload_json).get("spans") or []
+            return spans, max((float(s.get("recorded_at") or 0.0) for s in spans if isinstance(s, dict)), default=0.0)
+
         if not already:
             now = time.time()
-            if (context_dir / "context.sqlite").is_file():
+            if has_ctx_db:
                 with suppress(Exception):
                     from context_store import ContextStore
-
-                    cstore = ContextStore(context_dir)
-                    try:
-                        rows = cstore.db.execute(
-                            "SELECT id, revision, payload FROM sources WHERE deleted = 0"
-                        ).fetchall()
-                        with self.bridge.db:
-                            for row in rows:
-                                spans = json.loads(row["payload"]).get("spans") or []
-                                max_ts = max(
-                                    (float(s.get("recorded_at") or 0.0) for s in spans if isinstance(s, dict)),
-                                    default=0.0,
-                                )
-                                self.bridge.db.execute(
-                                    "INSERT OR REPLACE INTO source_watermarks(source_id, revision, max_seq, updated_at, last_recorded_at, span_ids) VALUES(?,?,?,?,?,?)",
-                                    (row["id"], row["revision"], len(spans) - 1, now, max_ts,
-                                     json.dumps([span["id"] for span in spans])),
-                                )
-                    finally:
-                        cstore.close()
+                    with closing(ContextStore(context_dir)) as cstore:
+                        rows = cstore.db.execute("SELECT id, revision, payload FROM sources WHERE deleted = 0").fetchall()
+                    with self.bridge.db:
+                        for row in rows:
+                            spans, max_ts = _spans_max_ts(row["payload"])
+                            self.bridge.db.execute(
+                                "INSERT OR REPLACE INTO source_watermarks(source_id, revision, max_seq, updated_at, last_recorded_at, span_ids) VALUES(?,?,?,?,?,?)",
+                                (row["id"], row["revision"], len(spans) - 1, now, max_ts, json.dumps([s["id"] for s in spans])),
+                            )
             with self.bridge.db:
                 self.bridge.db.execute("INSERT OR REPLACE INTO meta VALUES('proactive_baseline', '1')")
                 self.bridge.db.execute("INSERT OR REPLACE INTO meta VALUES('recording_observations_v2', '1')")
@@ -1040,36 +1035,21 @@ class SuperAgentGateway:
             return
 
         # Upgrade migration: populate last_recorded_at for pre-existing watermarks so diarization/summary edits never re-fire.
-        missing = self.bridge.db.execute(
-            "SELECT source_id FROM source_watermarks WHERE last_recorded_at <= 0 AND max_seq >= 0"
-        ).fetchall()
-        if missing and (context_dir / "context.sqlite").is_file():
+        missing = self.bridge.db.execute("SELECT source_id FROM source_watermarks WHERE last_recorded_at <= 0 AND max_seq >= 0").fetchall()
+        if missing and has_ctx_db:
             with suppress(Exception):
                 from context_store import ContextStore
-
-                cstore = ContextStore(context_dir)
-                try:
-                    updates: list[tuple[float, str]] = []
+                updates: list[tuple[float, str]] = []
+                with closing(ContextStore(context_dir)) as cstore:
                     for mrow in missing:
                         sid = str(mrow["source_id"])
-                        srow = cstore.db.execute("SELECT payload FROM sources WHERE id=?", (sid,)).fetchone()
-                        if not srow:
-                            continue
-                        spans = json.loads(srow["payload"]).get("spans") or []
-                        max_ts = max(
-                            (float(s.get("recorded_at") or 0.0) for s in spans if isinstance(s, dict)),
-                            default=0.0,
-                        )
-                        if max_ts > 0:
-                            updates.append((max_ts, sid))
-                    if updates:
-                        with self.bridge.db:
-                            self.bridge.db.executemany(
-                                "UPDATE source_watermarks SET last_recorded_at=? WHERE source_id=?",
-                                updates,
-                            )
-                finally:
-                    cstore.close()
+                        if srow := cstore.db.execute("SELECT payload FROM sources WHERE id=?", (sid,)).fetchone():
+                            _, max_ts = _spans_max_ts(srow["payload"])
+                            if max_ts > 0:
+                                updates.append((max_ts, sid))
+                if updates:
+                    with self.bridge.db:
+                        self.bridge.db.executemany("UPDATE source_watermarks SET last_recorded_at=? WHERE source_id=?", updates)
 
     def _dsh_pid_file(self) -> Path:
         return self.data / "superagent/dsh.pid"
@@ -2575,15 +2555,9 @@ class SuperAgentGateway:
             except (sqlite3.Error, OSError):
                 log.exception("Could not deliver chat failure receipt for %s; will retry delivery", run_id)
 
-    def _has_non_ack_reply(self, run_id: str, *, exclude_questions: bool = False) -> bool:
-        msg_rows = self.store.db.execute(
-            """SELECT id FROM messages WHERE run_id=? AND role='assistant'
-               AND coalesce(source_key, '') NOT GLOB 'chat-failure:*' AND (?=0 OR confirmation_json IS NULL)""",
-            (run_id, exclude_questions),
-        ).fetchall()
-        if not msg_rows:
+    def _has_non_ack_in_ids(self, msg_ids: list[str]) -> bool:
+        if not msg_ids:
             return False
-        msg_ids = [r["id"] for r in msg_rows]
         placeholders = ",".join("?" for _ in msg_ids)
         ack_ids = {
             r[0]
@@ -2594,37 +2568,33 @@ class SuperAgentGateway:
         }
         return any(mid not in ack_ids for mid in msg_ids)
 
+    def _has_non_ack_reply(self, run_id: str, *, exclude_questions: bool = False) -> bool:
+        rows = self.store.db.execute(
+            """SELECT id FROM messages WHERE run_id=? AND role='assistant'
+               AND coalesce(source_key, '') NOT GLOB 'chat-failure:*' AND (?=0 OR confirmation_json IS NULL)""",
+            (run_id, exclude_questions),
+        ).fetchall()
+        return self._has_non_ack_in_ids([r["id"] for r in rows])
+
     def _has_settled_non_ack_reply_for_work(self, row: sqlite3.Row, ticket_id: str, origin: str | None = None) -> bool:
         if origin:
             return self._has_non_ack_reply(row["run_id"], exclude_questions=True)
         # The current route may not be persisted yet. Only a later turn on this ticket can settle it.
         run_ids = [r[0] for r in self.bridge.db.execute(
-            """SELECT run_id FROM chat_runs WHERE work_id=? AND (seq=? OR (seq>? AND ticket_id=?))""",
+            "SELECT run_id FROM chat_runs WHERE work_id=? AND (seq=? OR (seq>? AND ticket_id=?))",
             (row["work_id"], row["seq"], row["seq"], ticket_id),
         )]
         placeholders = ",".join("?" for _ in run_ids)
         latest_user = self.store.db.execute(
-            f"SELECT MAX(seq) FROM messages WHERE run_id IN ({placeholders}) AND role='user'",
-            run_ids,
+            f"SELECT MAX(seq) FROM messages WHERE run_id IN ({placeholders}) AND role='user'", run_ids,
         ).fetchone()
         latest_user_seq = int(latest_user[0]) if (latest_user and latest_user[0] is not None) else 0
-        msg_rows = self.store.db.execute(
+        rows = self.store.db.execute(
             f"""SELECT id FROM messages WHERE run_id IN ({placeholders}) AND role='assistant' AND seq > ?
                 AND confirmation_json IS NULL AND coalesce(source_key, '') NOT GLOB 'chat-failure:*'""",
             (*run_ids, latest_user_seq),
         ).fetchall()
-        if not msg_rows:
-            return False
-        msg_ids = [r["id"] for r in msg_rows]
-        ack_placeholders = ",".join("?" for _ in msg_ids)
-        ack_ids = {
-            r[0]
-            for r in self.bridge.db.execute(
-                f"SELECT message_id FROM outbound_receipts WHERE kind IN ('acknowledgement','progress') AND message_id IN ({ack_placeholders})",
-                msg_ids,
-            ).fetchall()
-        }
-        return any(mid not in ack_ids for mid in msg_ids)
+        return self._has_non_ack_in_ids([r["id"] for r in rows])
 
     @staticmethod
     def _legacy_chat_failure(ticket: dict) -> bool:
@@ -3618,21 +3588,23 @@ class SuperAgentGateway:
         self._reading_cover_backfill_day = target_day
         return task
 
-    async def handle_get_interest_reading(self, request: web.Request) -> web.Response:
-        if refused := self._check_bearer(request):
-            return refused
+    async def _load_interest_reading_edition(self, day: str | None) -> dict:
         import interest_reading
 
-        query_day = request.query.get("day", "").strip() or None
-        if query_day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", query_day):
-            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
-        store = interest_reading.InterestReadingStore(self.data)
-        edition = await asyncio.to_thread(store.load_edition, query_day)
+        edition = await asyncio.to_thread(interest_reading.InterestReadingStore(self.data).load_edition, day)
         generating = self._is_interest_reading_running()
         if generating and edition.get("status") == "idle":
             edition["status"] = "generating"
         edition["generating"] = generating
-        return web.json_response(edition)
+        return edition
+
+    async def handle_get_interest_reading(self, request: web.Request) -> web.Response:
+        if refused := self._check_bearer(request):
+            return refused
+        query_day = request.query.get("day", "").strip() or None
+        if query_day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", query_day):
+            return web.json_response({"error": {"code": "invalid_day", "message": "Invalid day format"}}, status=400)
+        return web.json_response(await self._load_interest_reading_edition(query_day))
 
     async def handle_list_briefing_editions(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
@@ -3780,12 +3752,7 @@ class SuperAgentGateway:
         task = self._schedule_interest_reading(day, force=True)
         if bool(body.get("wait", False)) and task is not None:
             await task
-        edition = await asyncio.to_thread(interest_reading.InterestReadingStore(self.data).load_edition, day)
-        generating = self._is_interest_reading_running()
-        if generating and edition.get("status") == "idle":
-            edition["status"] = "generating"
-        edition["generating"] = generating
-        return web.json_response({"ok": True, **edition})
+        return web.json_response({"ok": True, **(await self._load_interest_reading_edition(day))})
 
     async def handle_interest_reading_feedback(self, request: web.Request) -> web.Response:
         if refused := self._check_bearer(request):
@@ -3893,29 +3860,17 @@ class SuperAgentGateway:
 
     def _read_env_float(self, name: str, default: float, *, minimum: float = 0.0) -> float:
         raw = self.base_env.get(name) if isinstance(self.base_env, dict) else None
-        if raw is None:
-            raw = os.environ.get(name)
-        if raw is None or not str(raw).strip():
-            return default
-        with suppress(ValueError, OverflowError):
-            val = float(str(raw).strip())
-            if math.isfinite(val) and val >= minimum:
-                return val
+        raw = os.environ.get(name) if raw is None else raw
+        if raw is not None and str(raw).strip():
+            with suppress(ValueError, OverflowError):
+                val = float(str(raw).strip())
+                if math.isfinite(val) and val >= minimum:
+                    return val
         return default
 
     def _read_env_int(self, name: str, default: int, *, minimum: int = 0) -> int:
-        raw = self.base_env.get(name) if isinstance(self.base_env, dict) else None
-        if raw is None:
-            raw = os.environ.get(name)
-        if raw is None or not str(raw).strip():
-            return default
-        with suppress(ValueError, OverflowError):
-            parsed = float(str(raw).strip())
-            if math.isfinite(parsed):
-                val = int(parsed)
-                if val >= minimum:
-                    return val
-        return default
+        val = self._read_env_float(name, float(default), minimum=float(minimum))
+        return max(minimum, int(val))
 
     def _transcript_window_config(self) -> _TranscriptWindowConfig:
         return _TranscriptWindowConfig(
