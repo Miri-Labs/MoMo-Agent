@@ -39,7 +39,7 @@ public struct SpeakerRelabelInstruction: Codable, Sendable, Identifiable, Equata
     public let id, sourceId, sessionId: String, spanIds: [String], newSpeaker: String, isOwner: Bool, scope, reason: String
 }
 public struct SpeakerExclusionInstruction: Codable, Sendable {
-    public let id, speaker: String, sessionId: String?, spanIds: [String]?, recordedFrom: Double?
+    public let id, speaker: String, sessionId: String?, spanIds: [String], recordedFrom: Double?
 }
 public struct DreamTriggerReceipt: Codable, Sendable { public let jobId, state: String; public let enqueued: Bool }
 public struct ContextStatus: Codable, Sendable {
