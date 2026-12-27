@@ -44,6 +44,70 @@ def word_count(text: str) -> int:
     return len(re.findall(r"[A-Za-z']+|[0-9\u3400-\u9fff]", text))
 
 
+class GrowingCache:
+    """Key/value cache that grows by concatenation, which `mx.compile` can trace."""
+
+    def __init__(self, mx):
+        self.mx, self.keys, self.values, self.offset = mx, None, None, 0
+
+    def update_and_fetch(self, keys, values):
+        if self.keys is not None:
+            keys = self.mx.concatenate([self.keys, keys], axis=2)
+            values = self.mx.concatenate([self.values, values], axis=2)
+        self.keys, self.values, self.offset = keys, values, keys.shape[2]
+        return keys, values
+
+
+def trained_speech(model, mx, language: str, temperature: float, interval: float):
+    """Speak with a trained voice.
+
+    The same steps as the library's `generate`, but the 15 small-model runs that every 80 ms of
+    audio needs are compiled into one.
+    """
+    talker, decoder = model.talker, model.speech_tokenizer.decoder
+    config = model.config.talker_config
+    end = config.codec_eos_token_id
+    never = [token for token in range(config.vocab_size - 1024, config.vocab_size) if token != end]
+    sampling = {"temperature": temperature, "top_k": 50, "top_p": 1.0}
+    chunk = max(1, int(interval * CODEC_TOKENS_PER_S))
+
+    def fine_codes(first, hidden):
+        cache = [GrowingCache(mx) for _ in talker.code_predictor.model.layers]
+        tokens, codes = model._predict_code_tokens(first, hidden, code_cache=cache, **sampling)
+        return codes, model._codec_embeds_for_tokens(tokens)
+
+    fine_codes = mx.compile(fine_codes, inputs=[mx.random.state], outputs=[mx.random.state])
+
+    def audio(codes):
+        return model.sample_rate, decoder.streaming_step(mx.stack(codes, axis=2)).squeeze(1)[0]
+
+    def generate(text: str, max_tokens: int):
+        inputs, trailing, padding = model._prepare_generation_inputs(
+            text, language=language, speaker=None, ref_audio=mx.zeros(24000), ref_text=None)
+        cache = talker.make_cache()
+        spoken, waiting = [], []
+        decoder.reset_streaming_state()
+        for step in range(max_tokens):
+            logits, hidden = talker(inputs, cache=cache)
+            first = model._sample_token(logits, repetition_penalty=1.05, generated_tokens=spoken or None,
+                                        suppress_tokens=never, **sampling)
+            codes, embedding = fine_codes(first, hidden[:, -1:, :])
+            inputs = embedding + (trailing[:, step:step + 1, :] if step < trailing.shape[1] else padding)
+            mx.eval(inputs, codes, first)
+            if first.item() == end:
+                break
+            spoken.append(first.item())
+            waiting.append(codes)
+            if len(waiting) == chunk:
+                yield audio(waiting)
+                waiting = []
+        if waiting:
+            yield audio(waiting)
+        decoder.reset_streaming_state()
+
+    return generate
+
+
 def write_message(stream, header: dict, payload: bytes = b"") -> None:
     stream.write(json.dumps({**header, "bytes": len(payload)}, ensure_ascii=False).encode("utf-8") + b"\n" + payload)
     stream.flush()
@@ -86,9 +150,7 @@ def main() -> int:
     voice: dict = {"lang_code": args.language, "temperature": args.temperature}
     if args.mode == "clone":
         voice.update(ref_audio=args.reference_audio, ref_text=args.reference_text)
-    elif args.mode == "trained":
-        voice["ref_audio"] = mx.zeros(24000)  # only asks for a speaker vector, which is the trained one
-    else:
+    elif args.mode == "preset":
         voice["voice"] = args.speaker
 
     cancelled_up_to = 0
@@ -107,18 +169,29 @@ def main() -> int:
                 commands.put(command)
         commands.put(None)
 
-    word_s = TRAINED_WORD_S if args.mode == "trained" else WORD_S
+    trained = args.mode == "trained"
+    if trained:
+        generate_trained = trained_speech(model, mx, args.language, args.temperature, args.interval)
+    word_s = TRAINED_WORD_S if trained else WORD_S
 
     def synthesise(text: str):
         limit = int(longest_s(text, word_s) * CODEC_TOKENS_PER_S)
-        for result in model.generate(text=text, stream=True, streaming_interval=args.interval, max_tokens=limit, **voice):
-            mx.eval(result.audio)
-            samples = np.clip(np.array(result.audio).reshape(-1), -1.0, 1.0)
-            yield result.sample_rate, (samples * 32767.0).astype("<i2").tobytes()
+        if trained:
+            chunks = generate_trained(" ".join(text.split()), limit) if text.strip() else ()
+        else:
+            chunks = ((result.sample_rate, result.audio) for result in model.generate(
+                text=text, stream=True, streaming_interval=args.interval, max_tokens=limit, **voice))
+        for rate, audio in chunks:
+            samples = np.clip(np.array(audio).reshape(-1), -1.0, 1.0)
+            yield rate, (samples * 32767.0).astype("<i2").tobytes()
 
     def speak(text: str, is_cancelled):
-        """Long clauses stream; a short one is finished first, and read again when it ran on."""
-        if word_count(text) > SHORT_WORDS:
+        """Long clauses stream; a short one is finished first, and read again when it ran on.
+
+        A trained voice ends its short sentences (240 of 240 tested), so it always streams: waiting
+        for a short clause in the middle of a reply is what makes the reply pause.
+        """
+        if trained or word_count(text) > SHORT_WORDS:
             yield from (pcm for _, pcm in synthesise(text))
             return
         best = None

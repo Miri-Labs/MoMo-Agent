@@ -43,6 +43,9 @@ The worker therefore caps each clause at a length no normal reading reaches (`lo
 clause of up to six words is finished before it is sent and read again, up to three times, when
 it hits the cap. That delays its first sound by a few tenths of a second.
 
+A fine-tuned voice ends its short sentences reliably, so it streams them like any other clause.
+Finishing them first would make a reply pause wherever a short clause follows another one.
+
 ## A fine-tuned Qwen3-TTS voice
 
 A Base model fine-tuned on one person speaks in that person's voice without a reference clip:
@@ -55,6 +58,10 @@ A Base model fine-tuned on one person speaks in that person's voice without a re
 ```
 
 The folder holds the model converted for MLX plus `voice.npy`, the speaker vector used in training.
+
+A 1.7B model at 8 bit leaves little spare time on a base M4. Quantising only
+`talker.code_predictor` to 4 bit makes it about a sixth faster; per-layer bits go into
+`quantization` in `config.json`.
 
 ## GPT-SoVITS
 
