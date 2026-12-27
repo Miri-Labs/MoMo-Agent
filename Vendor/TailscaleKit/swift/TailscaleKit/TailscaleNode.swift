@@ -43,7 +43,8 @@ public actor TailscaleNode {
 
     public init(config: Configuration, logger: LogSink?) throws {
         self.logger = logger ?? BlackholeLogger()
-        guard let handle = tailscale_new() else { throw TailscaleError.badInterfaceHandle }
+        let handle = tailscale_new()
+        guard handle >= 0 else { throw TailscaleError.badInterfaceHandle }
         self.tailscale = handle
         if let fd = logger?.logFileHandle { tailscale_set_logfd(handle, fd) }
         if let authKey = config.authKey { tailscale_set_authkey(handle, authKey) }
