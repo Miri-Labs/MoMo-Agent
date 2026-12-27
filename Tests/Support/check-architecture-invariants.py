@@ -5437,10 +5437,11 @@ def main() -> int:
     check("NonFocusableAvatarWKWebView" in personal_agent_brand
           and "override var canBecomeFirstResponder: Bool { false }" in personal_agent_brand,
           "PersonalAgentBrand.swift: iOS Avatar WKWebView must refuse firstResponder so it never competes with ComposerUITextView")
+    coalesced_writer = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/CoalescedJSONWriter.swift")
     check("draftExternalRevision" in remote_store
-          and "private let stateLock = NSLock()" in remote_store
-          and "private let ioLock = NSLock()" in remote_store
-          and "func scheduleBackgroundDrain(" in remote_store,
+          and "private let stateLock = NSLock()" in coalesced_writer
+          and "private let ioLock = NSLock()" in coalesced_writer
+          and "func scheduleBackgroundDrain(" in coalesced_writer,
           "RemoteTaskStore.swift: must track draftExternalRevision separately from user typing and separate JournalWriter stateLock from disk ioLock to avoid MainActor priority inversion")
     check("struct PhoneTranscriptHost" in phone_remote_view
           and "struct PhoneHomeSuggestionsHost" in phone_remote_view
@@ -5893,7 +5894,8 @@ def main() -> int:
 
     remote_task_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RemoteTaskStore.swift")
     check(
-        "final class CoalescedJSONWriter" in remote_task_store
+        "final class CoalescedJSONWriter" in coalesced_writer
+        and "CoalescedJSONWriter(" in remote_task_store
         and 'appendingPathExtension("draft")' in remote_task_store
         and "persistDraftInBackground()" in remote_task_store
         and "private func resolveTaskActivity()" in remote_task_store
@@ -6331,7 +6333,8 @@ def main() -> int:
         "PhoneContextSync + PhoneRecordingSummaries + PhoneRemoteAgent: must defer multi-MB context.json/memories-cache/recording-summaries disk decoding off MainActor on cold launch",
     )
     check(
-        "final class CoalescedJSONWriter" in remote_store
+        "final class CoalescedJSONWriter" in coalesced_writer
+        and "CoalescedJSONWriter(" in remote_store
         and "private func persistOutbox(" in remote_store
         and "outboxCursorBlockedGeneration" in remote_store
         and 'appendingPathExtension("outbox")' in remote_store,

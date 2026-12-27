@@ -391,7 +391,7 @@ import MoMoAgentClient
         await corruptNet.close()
 
         // 5. TailnetError transient classification
-        precondition(TailnetError.unavailable.isTransientTransportFailure)
+        precondition(TailnetError.unavailable.isTransientTransportFailure && TailnetError.loginTimedOut.isTransientTransportFailure)
         precondition(!TailnetError.loginRequired.isTransientTransportFailure && !TailnetError.approvalRequired.isTransientTransportFailure && !TailnetError.invalidEndpoint.isTransientTransportFailure)
         print("PASS: EmbeddedAccessHealth, TailnetDiagnostics PII redaction, NetworkPathChangeEvaluator, TailnetProxySettings, and TailnetError verified")
     }

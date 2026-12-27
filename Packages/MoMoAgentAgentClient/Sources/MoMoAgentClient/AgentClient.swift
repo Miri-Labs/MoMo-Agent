@@ -97,9 +97,29 @@ public struct AgentClient: Sendable {
                       credential: credential, assistantID: assistantID, configuration: configuration)
     }
 
+    static func snakeDecoder() -> JSONDecoder { let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase; return d }
+    static func snakeEncoder() -> JSONEncoder { let e = JSONEncoder(); e.keyEncodingStrategy = .convertToSnakeCase; e.outputFormatting = .sortedKeys; return e }
+
     func decode<T: Decodable>(_ type: T.Type, path: [String], method: String = "GET", body: Data? = nil,
-                              operationID: UUID? = nil, query: [URLQueryItem] = [], timeout: TimeInterval? = nil) async throws -> T {
-        try JSONDecoder().decode(type, from: await request(path: path, method: method, body: body, operationID: operationID, query: query, timeout: timeout))
+                              operationID: UUID? = nil, query: [URLQueryItem] = [], timeout: TimeInterval? = nil,
+                              extraHeaders: [String: String] = [:], snakeCase: Bool = false) async throws -> T {
+        let data = try await request(path: path, method: method, body: body, operationID: operationID, query: query, timeout: timeout, extraHeaders: extraHeaders)
+        return try (snakeCase ? Self.snakeDecoder() : JSONDecoder()).decode(type, from: data)
+    }
+
+    func post<Body: Encodable, Res: Decodable>(_ type: Res.Type, path: [String], payload: Body, operationID: UUID? = nil,
+                                               timeout: TimeInterval? = nil, extraHeaders: [String: String] = [:], snakeCase: Bool = false) async throws -> Res {
+        let body = try (snakeCase ? Self.snakeEncoder() : JSONEncoder()).encode(payload)
+        return try await decode(type, path: path, method: "POST", body: body, operationID: operationID, timeout: timeout, extraHeaders: extraHeaders, snakeCase: snakeCase)
+    }
+
+    func rawDecode<T: Decodable>(_ type: T.Type, path: [String], method: String = "GET", body: Data? = nil,
+                                 contentType: String = "application/json", extraHeaders: [String: String] = [:],
+                                 query: [URLQueryItem] = [], timeout: TimeInterval = 90, bypassDataChannel: Bool = false,
+                                 snakeCase: Bool = true) async throws -> T {
+        let data = try await rawRequest(path: path, method: method, body: body, contentType: contentType,
+                                        extraHeaders: extraHeaders, query: query, timeout: timeout, bypassDataChannel: bypassDataChannel)
+        return try (snakeCase ? Self.snakeDecoder() : JSONDecoder()).decode(type, from: data)
     }
 
     func postJSON<T: Decodable>(_ type: T.Type, path: [String], json: [String: Any], operationID: UUID? = nil, timeout: TimeInterval? = nil) async throws -> T {

@@ -587,15 +587,15 @@ struct NetworkPathChangeEvaluator: Sendable {
 
 enum TailnetError: LocalizedError, TransientTransportError {
     case invalidEndpoint, loginRequired, approvalRequired, loginUnavailable, loginTimedOut, unavailable
-    var isTransientTransportFailure: Bool { self == .unavailable }
+    var isTransientTransportFailure: Bool { self == .unavailable || self == .loginTimedOut }
     var errorDescription: String? {
         switch self {
-        case .invalidEndpoint: String(localized: "无效的 Tailscale 地址。")
-        case .loginRequired: String(localized: "请先登录 Tailscale。")
+        case .unavailable: String(localized: "连接暂不可用，请重试。")
+        case .loginRequired: String(localized: "请先在 MoMo Agent 中登录 Tailscale。")
+        case .loginUnavailable: String(localized: "无法打开登录窗口，请重试。")
+        case .loginTimedOut: String(localized: "连接 Tailscale 超时，请稍后重试。")
         case .approvalRequired: String(localized: "请在 Tailscale 管理页面允许这台设备加入。")
-        case .loginUnavailable: String(localized: "无法打开 Tailscale 登录页面，请稍后重试。")
-        case .loginTimedOut: String(localized: "未能打开 Tailscale 登录页面，请检查网络或代理设置后重试。")
-        case .unavailable: String(localized: "Tailscale 连接尚未就绪，请稍后重试。")
+        case .invalidEndpoint: String(localized: "连接地址已失效，请在 Mac 重新扫码配对。")
         }
     }
 }

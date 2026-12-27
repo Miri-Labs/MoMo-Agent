@@ -1,102 +1,45 @@
 import Foundation
 
 public struct RemoteSummaryReceipt: Codable, Sendable, Equatable {
-    public let id: String
-    public let revision: String
-    public let state: String
-    public let text: String?
-    public let error: String?
-    public let retry_at: TimeInterval?
-
+    public let id, revision, state: String, text, error: String?, retry_at: TimeInterval?
     public init(id: String, revision: String, text: String) {
-        self.id = id
-        self.revision = revision
-        self.state = "done"
-        self.text = text
-        self.error = nil
-        self.retry_at = nil
+        self.id = id; self.revision = revision; self.state = "done"; self.text = text; self.error = nil; self.retry_at = nil
     }
 }
-
-public struct CompletedRecordingSummary: Decodable, Sendable {
-    public let id: String
-    public let text: String
-}
-
+public struct CompletedRecordingSummary: Decodable, Sendable { public let id, text: String }
 public struct CompletedRecordingSummaryFeedItem: Codable, Sendable, Equatable {
-    public let id: String
-    public let fingerprint: String
-    public let text: String
-    public let finished: TimeInterval?
-
+    public let id, fingerprint, text: String, finished: TimeInterval?
     public init(id: String, fingerprint: String, text: String, finished: TimeInterval? = nil) {
-        self.id = id
-        self.fingerprint = fingerprint
-        self.text = text
-        self.finished = finished
+        self.id = id; self.fingerprint = fingerprint; self.text = text; self.finished = finished
     }
 }
-
 public struct CompletedRecordingSummariesPage: Decodable, Sendable, Equatable {
-    public let items: [CompletedRecordingSummaryFeedItem]
-    public let cursor: String?
-    public let hasMore: Bool
-
-    private enum CodingKeys: String, CodingKey {
-        case items, cursor
-        case hasMore = "has_more"
-    }
+    public let items: [CompletedRecordingSummaryFeedItem], cursor: String?, hasMore: Bool
+    private enum CodingKeys: String, CodingKey { case items, cursor, hasMore = "has_more" }
 }
 
 extension AgentClient {
-    /// Queue on the paired Mac. A repeated source revision returns the same durable job.
     public func summarizeRecording(libraryID: UUID, windowID: String, revision: String, text: String, userRequested: Bool = true) async throws -> RemoteSummaryReceipt {
-        struct Input: Encodable { let library_id: String; let window_id: String; let revision: String; let text: String; let user_requested: Bool }
-        let body = try JSONEncoder().encode(Input(library_id: libraryID.uuidString.lowercased(), window_id: windowID, revision: revision, text: text, user_requested: userRequested))
-        return try JSONDecoder().decode(RemoteSummaryReceipt.self, from: await request(path: ["v1", "summaries"], method: "POST", body: body))
+        struct Input: Encodable { let library_id, window_id, revision, text: String, user_requested: Bool }
+        return try await post(RemoteSummaryReceipt.self, path: ["v1", "summaries"],
+                              payload: Input(library_id: libraryID.uuidString.lowercased(), window_id: windowID, revision: revision, text: text, user_requested: userRequested))
     }
 
-    public func completedRecordingSummaries(
-        libraryID: UUID,
-        revisions: [String: String],
-        prefetch: Bool = false
-    ) async throws -> [String: CompletedRecordingSummary] {
-        struct Input: Encodable { let library_id: String; let revisions: [String: String] }
-        let body = try JSONEncoder().encode(Input(library_id: libraryID.uuidString.lowercased(), revisions: revisions))
-        let extraHeaders = prefetch ? ["X-MoMo-Prefetch": "1"] : [:]
-        let data = try await request(
-            path: ["v1", "summaries", "lookup"],
-            method: "POST",
-            body: body,
-            operationID: UUID(),
-            timeout: 15,
-            extraHeaders: extraHeaders
-        )
-        return try JSONDecoder().decode([String: CompletedRecordingSummary].self, from: data)
+    public func completedRecordingSummaries(libraryID: UUID, revisions: [String: String], prefetch: Bool = false) async throws -> [String: CompletedRecordingSummary] {
+        struct Input: Encodable { let library_id: String, revisions: [String: String] }
+        return try await post([String: CompletedRecordingSummary].self, path: ["v1", "summaries", "lookup"],
+                              payload: Input(library_id: libraryID.uuidString.lowercased(), revisions: revisions),
+                              operationID: UUID(), timeout: 15, extraHeaders: prefetch ? ["X-MoMo-Prefetch": "1"] : [:])
     }
 
-    /// Incremental cursor-paginated feed of completed recording summaries indexed by canonical fingerprint.
-    public func completedRecordingSummariesFeed(
-        after cursor: String? = nil,
-        limit: Int = 100,
-        prefetch: Bool = true,
-        timeout: TimeInterval = 15
-    ) async throws -> CompletedRecordingSummariesPage {
-        var query = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 200)))]
-        if let cursor, !cursor.isEmpty {
-            query.append(URLQueryItem(name: "after", value: cursor))
-        }
-        let extraHeaders = prefetch ? ["X-MoMo-Prefetch": "1"] : [:]
-        let data = try await request(
-            path: ["v1", "summaries", "completed"],
-            query: query,
-            timeout: timeout,
-            extraHeaders: extraHeaders
-        )
-        return try JSONDecoder().decode(CompletedRecordingSummariesPage.self, from: data)
+    public func completedRecordingSummariesFeed(after cursor: String? = nil, limit: Int = 100, prefetch: Bool = true, timeout: TimeInterval = 15) async throws -> CompletedRecordingSummariesPage {
+        var q = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 200)))]
+        if let cursor, !cursor.isEmpty { q.append(.init(name: "after", value: cursor)) }
+        return try await decode(CompletedRecordingSummariesPage.self, path: ["v1", "summaries", "completed"],
+                                query: q, timeout: timeout, extraHeaders: prefetch ? ["X-MoMo-Prefetch": "1"] : [:])
     }
 
     public func recordingSummary(id: String) async throws -> RemoteSummaryReceipt {
-        try JSONDecoder().decode(RemoteSummaryReceipt.self, from: await request(path: ["v1", "summaries"], query: [.init(name: "id", value: id)]))
+        try await decode(RemoteSummaryReceipt.self, path: ["v1", "summaries"], query: [.init(name: "id", value: id)])
     }
 }
