@@ -2465,61 +2465,9 @@ def _find_relay_host_parity_violations(
     swift_client_relay: str | None = None,
     android_client_relay: str | None = None,
 ) -> list[str]:
-    """Verify Python RelayTunnel, Swift NativeRelayHost, and client RelayTransports enforce identical allowlists and limits."""
+    """Verify Swift NativeRelayHost and client RelayTransports (iOS + Android) enforce identical limits and required headers."""
+    _ = relay_access_py
     violations: list[str] = []
-    try:
-        py_tree = ast.parse(relay_access_py, filename="relay_access.py")
-    except SyntaxError as exc:
-        return [f"relay_access.py: SyntaxError ({exc})"]
-
-    relay_cls = next(
-        (n for n in py_tree.body if isinstance(n, ast.ClassDef) and n.name == "RelayTunnel"),
-        None,
-    )
-    if relay_cls is None:
-        return ["relay_access.py: missing class RelayTunnel"]
-
-    py_limits: dict[str, int] = {}
-    py_forward: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-    for child in relay_cls.body:
-        if isinstance(child, ast.Assign):
-            val = _eval_int_ast(child.value)
-            if val is not None:
-                for tgt in child.targets:
-                    if isinstance(tgt, ast.Name):
-                        py_limits[tgt.id] = val
-        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "forward":
-            py_forward = child
-
-    if py_forward is None:
-        return ["relay_access.py: missing RelayTunnel.forward"]
-
-    py_req_headers: set[str] | None = None
-    py_res_headers: set[str] | None = None
-    for node in ast.walk(py_forward):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "allowed" for t in node.targets
-        ):
-            extracted = _extract_str_literal_collection(node.value)
-            if extracted is not None:
-                py_req_headers = extracted
-        elif isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "outgoing" for t in node.targets
-        ):
-            if isinstance(node.value, ast.DictComp):
-                for gen in node.value.generators:
-                    for cond in gen.ifs:
-                        if isinstance(cond, ast.Compare) and any(isinstance(op, ast.In) for op in cond.ops):
-                            for comp in cond.comparators:
-                                extracted = _extract_str_literal_collection(comp)
-                                if extracted is not None:
-                                    py_res_headers = extracted
-
-    if py_req_headers is None:
-        violations.append("relay_access.py: could not extract RelayTunnel.forward request header allowlist `allowed`")
-    if py_res_headers is None:
-        violations.append("relay_access.py: could not extract RelayTunnel.forward response header allowlist `outgoing`")
-
     swift_clean = _strip_c_comments(native_relay_swift)
 
     def _extract_swift_str_set(ident: str) -> set[str] | None:
@@ -2529,7 +2477,7 @@ def _find_relay_host_parity_violations(
         return {s.lower() for s in re.findall(r'"([^"]+)"', m.group(1))}
 
     def _extract_swift_int(ident: str, src: str = swift_clean) -> int | None:
-        m = re.search(rf"\b(?:public\s+|internal\s+|private\s+|fileprivate\s+)?static\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^\n]+)", src)
+        m = re.search(rf"\b(?:public\s+|internal\s+|private\s+|fileprivate\s+)?static\s+let\s+{re.escape(ident)}\b[^=\n]*=\s*([^,\n]+)", src)
         if not m:
             return None
         expr_text = m.group(1).strip().replace("_", "")
@@ -2557,76 +2505,37 @@ def _find_relay_host_parity_violations(
     if sw_res_headers is None:
         violations.append("NativeRelayHost.swift: missing `static let allowedResponseHeaders`")
 
-    if py_req_headers is not None and sw_req_headers is not None and py_req_headers != sw_req_headers:
-        only_py = sorted(py_req_headers - sw_req_headers)
-        only_sw = sorted(sw_req_headers - py_req_headers)
-        violations.append(
-            f"Relay request header allowlist drift between relay_access.py and NativeRelayHost.swift "
-            f"(only_in_python={only_py}, only_in_swift={only_sw})"
-        )
-    if py_res_headers is not None and sw_res_headers is not None and py_res_headers != sw_res_headers:
-        only_py = sorted(py_res_headers - sw_res_headers)
-        only_sw = sorted(sw_res_headers - py_res_headers)
-        violations.append(
-            f"Relay response header allowlist drift between relay_access.py and NativeRelayHost.swift "
-            f"(only_in_python={only_py}, only_in_swift={only_sw})"
-        )
-
-    for py_name, sw_name in (
-        ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
-        ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes"),
-        ("MAX_REQUEST_CHUNK_BYTES", "maxRequestChunkBytes"),
-        ("MAX_PENDING_UPLOADS_PER_ROOM", "maxPendingUploadsPerRoom"),
-    ):
-        py_val = py_limits.get(py_name)
-        sw_val = _extract_swift_int(sw_name)
-        if py_val is None or sw_val is None:
-            violations.append(
-                f"Relay limit extraction failed for {py_name}={py_val!r} vs {sw_name}={sw_val!r}"
-            )
-        elif py_val != sw_val:
-            violations.append(
-                f"Relay limit drift: relay_access.py {py_name}={py_val} != NativeRelayHost.swift {sw_name}={sw_val}"
-            )
+    host_limits: dict[str, int] = {}
+    for sw_name in ("maxRequestBodyBytes", "maxAttachmentRequestBodyBytes", "maxRequestChunkBytes", "maxPendingUploadsPerRoom"):
+        val = _extract_swift_int(sw_name)
+        if val is None:
+            violations.append(f"NativeRelayHost.swift: missing or unparseable `{sw_name}`")
+        else:
+            host_limits[sw_name] = val
 
     if swift_client_relay is not None:
         sw_client_clean = _strip_c_comments(swift_client_relay)
-        for py_name, sw_name in (
-            ("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"),
-            ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes"),
-        ):
-            py_val = py_limits.get(py_name)
+        for sw_name in ("maxRequestBodyBytes", "maxAttachmentRequestBodyBytes"):
+            host_val = host_limits.get(sw_name)
             cl_val = _extract_swift_int(sw_name, sw_client_clean)
-            if py_val is None or cl_val is None:
-                violations.append(
-                    f"Relay client limit extraction failed for {py_name}={py_val!r} vs RelayTransport.swift {sw_name}={cl_val!r}"
-                )
-            elif py_val != cl_val:
-                violations.append(
-                    f"Relay client limit drift: relay_access.py {py_name}={py_val} != RelayTransport.swift {sw_name}={cl_val}"
-                )
+            if host_val is None or cl_val is None:
+                violations.append(f"Relay client limit extraction failed for {sw_name}: host={host_val!r} vs RelayTransport.swift={cl_val!r}")
+            elif host_val != cl_val:
+                violations.append(f"Relay client limit drift: NativeRelayHost.swift {sw_name}={host_val} != RelayTransport.swift {sw_name}={cl_val}")
         if '"/momo/v1/conversation/attachments"' not in sw_client_clean:
-            violations.append(
-                "RelayTransport.swift: missing /momo/v1/conversation/attachments exception for maxAttachmentRequestBodyBytes"
-            )
+            violations.append("RelayTransport.swift: missing /momo/v1/conversation/attachments exception for maxAttachmentRequestBodyBytes")
 
     if android_client_relay is not None:
         kt_client_clean = _strip_c_comments(android_client_relay)
-        for py_name in ("MAX_REQUEST_BODY_BYTES", "MAX_ATTACHMENT_REQUEST_BODY_BYTES"):
-            py_val = py_limits.get(py_name)
-            kt_val = _extract_kotlin_int(py_name, kt_client_clean)
-            if py_val is None or kt_val is None:
-                violations.append(
-                    f"Relay client limit extraction failed for {py_name}={py_val!r} vs RelayTransport.kt {py_name}={kt_val!r}"
-                )
-            elif py_val != kt_val:
-                violations.append(
-                    f"Relay client limit drift: relay_access.py {py_name}={py_val} != RelayTransport.kt {py_name}={kt_val}"
-                )
+        for kt_name, sw_name in (("MAX_REQUEST_BODY_BYTES", "maxRequestBodyBytes"), ("MAX_ATTACHMENT_REQUEST_BODY_BYTES", "maxAttachmentRequestBodyBytes")):
+            host_val = host_limits.get(sw_name)
+            kt_val = _extract_kotlin_int(kt_name, kt_client_clean)
+            if host_val is None or kt_val is None:
+                violations.append(f"Relay client limit extraction failed for {kt_name}: host={host_val!r} vs RelayTransport.kt={kt_val!r}")
+            elif host_val != kt_val:
+                violations.append(f"Relay client limit drift: NativeRelayHost.swift {sw_name}={host_val} != RelayTransport.kt {kt_name}={kt_val}")
         if '"/momo/v1/conversation/attachments"' not in kt_client_clean:
-            violations.append(
-                "RelayTransport.kt: missing /momo/v1/conversation/attachments exception for MAX_ATTACHMENT_REQUEST_BODY_BYTES"
-            )
+            violations.append("RelayTransport.kt: missing /momo/v1/conversation/attachments exception for MAX_ATTACHMENT_REQUEST_BODY_BYTES")
 
     return violations
 
@@ -4378,8 +4287,6 @@ def _find_resumable_attachment_and_fg_delivery_violations(
         if hdr not in access_py:
             violations.append(f"access_server.py: missing passthrough header {hdr!r}")
         lower = hdr.lower()
-        if lower not in relay_access_py:
-            violations.append(f"relay_access.py: missing allowed header {lower!r}")
         if lower not in native_relay_swift:
             violations.append(f"NativeRelayHost.swift: missing allowedRequestHeaders entry {lower!r}")
 
@@ -5283,11 +5190,11 @@ def main() -> int:
           and "poolGeneration" in relay_transport
           and "func markNeedsReset(" in relay_transport,
           "RelayTransport.swift: must multiplex concurrent streams with hcancel, 2-strike traffic-aware ping policy, poolGeneration fencing, and self-contained markNeedsReset()")
-    relay_py = read("Apps/MacApp/Access/relay_access.py")
-    check("STABILITY_RESET_SECONDS" in relay_py
-          and "IDLE_ROOM_SECONDS" in relay_py
-          and "CONTROL_SEND_TIMEOUT_SECONDS" in relay_py,
-          "relay_access.py: must enforce stability-window backoff reset, idle room reaping, and bounded control writes")
+    native_relay_host_src = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/NativeRelayHost.swift")
+    check("stabilityResetSeconds" in native_relay_host_src
+          and "idleRoomSeconds" in native_relay_host_src
+          and "controlSendTimeoutSeconds" in native_relay_host_src,
+          "NativeRelayHost.swift: must enforce stability-window backoff reset, idle room reaping, and bounded control writes")
     check("runtime_epoch" in access_py,
           "access_server.py: must emit runtime_epoch in connection_metadata for stale-handle detection")
 
@@ -5334,8 +5241,8 @@ def main() -> int:
           "PhoneMacConnectionManager.swift: must expose isSilentRecovering grace window for 1st automatic retry")
     check("hreq_start" in relay_transport and "hreq_chunk" in relay_transport and "hreq_end" in relay_transport,
           "RelayTransport.swift: must support chunked encrypted request streaming (>256 KiB up to 8 MiB)")
-    check("hreq_start" in relay_py and "async def wake(" in relay_py,
-          "relay_access.py: must reassemble chunked uploads and support immediate wake() reconnect")
+    check("hreq_start" in native_relay_host_src and "public func wake(" in native_relay_host_src,
+          "NativeRelayHost.swift: must reassemble chunked uploads and support immediate wake() reconnect")
     check("'/tunnel/wake'" in access_py and "'/tunnel/backup-relay'" in access_py,
           "access_server.py: must expose /tunnel/wake and /tunnel/backup-relay control routes")
     phone_remote = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteAgent.swift")
@@ -5344,8 +5251,9 @@ def main() -> int:
 
     # 13. Red-team hardening invariants (no ping deadlock, OS-routed netns-disabled tsnet + PAC/SOCKS5,
     #     route catalog reconciliation/failover backoff, backupRelay UI diff, native macOS Swift relay host)
-    check("PingRaceState" in relay_transport,
-          "RelayTransport.swift: ping timeout must use one-shot PingRaceState instead of blocking TaskGroup")
+    relay_cipher = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RelayCipher.swift")
+    check("PingRaceState" in relay_cipher and "relaySendWebSocketPing(" in relay_transport,
+          "RelayTransport.swift + RelayCipher.swift: ping timeout must use shared one-shot PingRaceState instead of blocking TaskGroup")
     socks_go = read("Vendor/TailscaleKit/momo_socks_bridge.go")
     check("netns.SetEnabled(false)" in proxy_go
           and "makePhysicalBoundDialer" not in proxy_go
