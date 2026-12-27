@@ -9,6 +9,7 @@ Usage:
   python3 -B Tests/Support/run-agent-runtime-tests.py
   python3 -B Tests/Support/run-agent-runtime-tests.py -v
   python3 -B Tests/Support/run-agent-runtime-tests.py Tests/AgentRuntime/test_superagent_runtime.py -k turn_error
+  python3 -B Tests/Support/run-agent-runtime-tests.py --exec -c "import aiohttp; print(aiohttp.__version__)"
 """
 from __future__ import annotations
 
@@ -96,6 +97,16 @@ def _has_explicit_targets(args: list[str]) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    exec_args: list[str] | None = None
+    if args and args[0] == "--exec":
+        exec_args = args[2:] if len(args) >= 2 and args[1] == "--" else args[1:]
+        if not exec_args:
+            print(
+                "ERROR: --exec requires at least one Python argument (e.g. --exec -c '...' or --exec script.py).",
+                file=sys.stderr,
+            )
+            return 2
+
     python_bin = _resolve_python()
     if python_bin is None:
         print(
@@ -106,14 +117,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    unittest_args = args if _has_explicit_targets(args) else [*args, *CORE_TEST_FILES]
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run(
-        [python_bin, "-B", "-m", "unittest", *unittest_args],
-        cwd=ROOT,
-        env=env,
-    )
+    if exec_args is not None:
+        cmd = [python_bin, "-B", *exec_args]
+    else:
+        unittest_args = args if _has_explicit_targets(args) else [*args, *CORE_TEST_FILES]
+        cmd = [python_bin, "-B", "-m", "unittest", *unittest_args]
+    proc = subprocess.run(cmd, cwd=ROOT, env=env)
     return proc.returncode
 
 

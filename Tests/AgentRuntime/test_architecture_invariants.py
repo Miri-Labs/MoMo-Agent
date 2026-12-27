@@ -6,8 +6,13 @@ mutations (must go RED) and compliant code (must stay GREEN).
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
+import io
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -2909,6 +2914,60 @@ class SuperAgentGateway:
         v3c = INV._find_gateway_shutdown_hygiene_violations(late_stop_bg, agy_src)
         self.assertTrue(any("_bg_thread_call" in v and "_stopping" in v for v in v3c), v3c)
         self.assertTrue(any("on_cleanup" in v and "_stopping" in v for v in v3c), v3c)
+
+    def test_agent_runtime_test_runner_exec_mode_is_falsifiable(self) -> None:
+        runner = INV.ROOT / "Tests/Support/run-agent-runtime-tests.py"
+        spec = importlib.util.spec_from_file_location("run_agent_runtime_tests_under_test", runner)
+        assert spec is not None and spec.loader is not None
+        runner_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner_mod)
+
+        for bad_args in (["--exec"], ["--exec", "--"]):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(runner_mod.main(bad_args), 2, bad_args)
+            self.assertIn("--exec", stderr.getvalue())
+
+        # Force fallback via -S (strips site-packages so aiohttp is absent), scrubbed bytecode env, and cwd != ROOT.
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+        clean_env["MOMO_TEST_PYTHON"] = sys.executable
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-B",
+                    str(runner),
+                    "--exec",
+                    "--",
+                    "-c",
+                    "import aiohttp, os, sys; "
+                    "assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1'; "
+                    "assert sys.flags.dont_write_bytecode == 1; "
+                    "print(os.path.realpath(os.getcwd()))",
+                ],
+                cwd=tmp,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), os.path.realpath(INV.ROOT))
+
+        exit_passthrough = subprocess.run(
+            [sys.executable, "-B", str(runner), "--exec", "-c", "import sys; sys.exit(7)"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(exit_passthrough.returncode, 7)
+
+        unittest_catch_help = subprocess.run(
+            [sys.executable, "-B", str(runner), "-c", "-h"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(unittest_catch_help.returncode, 0, unittest_catch_help.stderr)
+        self.assertIn("unittest", unittest_catch_help.stdout.lower())
 
 
 if __name__ == "__main__":
