@@ -1,6 +1,8 @@
 package com.momoagent.android.data
 
 import com.momoagent.android.remote.clearInvalidPending
+import java.io.File
+import java.nio.file.Files
 import java.security.InvalidKeyException
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
@@ -180,5 +182,42 @@ class PairingStoreVaultTest {
             retryInvalidatedKey({ resets++ }) { throw InvalidKeyException() }
         }
         assertEquals(1, resets)
+    }
+
+    @Test
+    fun blobDeletionForcesSyncCommitAndPreservesFilesOnCommitFailure() {
+        val dir = Files.createTempDirectory("vault-blobs-test").toFile()
+        try {
+            val blob = File(dir, "sample.enc").apply { writeText("ciphertext") }
+            var sawSyncOnFailure: Boolean? = null
+            val failed = commitAndDeleteBlobs(commitSync = false, obsoleteBlobs = listOf(blob)) { sync ->
+                sawSyncOnFailure = sync
+                assertTrue("Blob must still exist before commit completes", blob.exists())
+                false
+            }
+            assertFalse(failed)
+            assertEquals(true, sawSyncOnFailure)
+            assertTrue("Failed commit must not unlink @blob sidecar", blob.exists())
+
+            var sawSyncOnSuccess: Boolean? = null
+            val succeeded = commitAndDeleteBlobs(commitSync = false, obsoleteBlobs = listOf(blob)) { sync ->
+                sawSyncOnSuccess = sync
+                assertTrue("Blob must still exist while commit is in progress", blob.exists())
+                true
+            }
+            assertTrue(succeeded)
+            assertEquals(true, sawSyncOnSuccess)
+            assertFalse("Committed update must unlink obsolete @blob sidecar", blob.exists())
+
+            var sawSyncWithoutBlobs: Boolean? = null
+            val plain = commitAndDeleteBlobs(commitSync = false, obsoleteBlobs = emptyList()) { sync ->
+                sawSyncWithoutBlobs = sync
+                true
+            }
+            assertTrue(plain)
+            assertEquals(false, sawSyncWithoutBlobs)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

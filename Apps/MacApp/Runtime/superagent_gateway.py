@@ -852,7 +852,8 @@ class SuperAgentGateway:
     # ── Lifecycle & dsh supervision ─────────────────────────────────────────────
 
     async def on_startup(self, _: web.Application) -> None:
-        self._stopping = False
+        with self._bg_thread_lock:
+            self._stopping = False
         if hasattr(self.store.events, "_closing"):
             self.store.events._closing = False
         with suppress(Exception):
@@ -918,9 +919,9 @@ class SuperAgentGateway:
         try:
             return fn(*args, **kwargs)
         finally:
-            done.set()
             with self._bg_thread_lock:
                 self._bg_thread_events.discard(done)
+            done.set()
 
     async def on_cleanup(self, _: web.Application) -> None:
         with self._bg_thread_lock:

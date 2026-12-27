@@ -118,7 +118,7 @@ fun RichAttachmentPreview(
         if (needsTextFetch || needsBinaryFetch) {
             loadingRemote = true
             loadFailed = false
-            val fetched = loadRemoteBytes(attachment)
+            val fetched = resolveFetchedAttachmentBytes(loadRemoteBytes(attachment))
             if (fetched != null) {
                 remoteBytes = fetched
                 if (needsTextFetch) {
@@ -142,10 +142,8 @@ fun RichAttachmentPreview(
         }
     }
 
-    if (
-        action == "export" ||
-        (loadingRemote && remoteText.isNullOrBlank() && remoteBytes == null && attachment.data == null && !hasUsablePreviewFallback(attachment))
-    ) {
+    val hasLocalContent = hasLocalPreviewOrPayload(attachment, remoteBytes, remoteText)
+    if (action == "export" || (loadingRemote && !hasLocalContent)) {
         GlassDialog(
             onDismiss = onClose,
             title = attachment.name.ifBlank { stringResource(R.string.attachment_preview) },
@@ -160,13 +158,7 @@ fun RichAttachmentPreview(
         return
     }
 
-    if (
-        loadFailed &&
-        remoteText.isNullOrBlank() &&
-        remoteBytes == null &&
-        attachment.data == null &&
-        !hasUsablePreviewFallback(attachment)
-    ) {
+    if (loadFailed && !hasLocalContent) {
         GlassDialog(
             onDismiss = onClose,
             title = attachment.name.ifBlank { stringResource(R.string.attachment_preview) },
@@ -218,6 +210,19 @@ fun RichAttachmentPreview(
 
 internal fun hasUsablePreviewFallback(attachment: AgentAttachment): Boolean =
     attachment.kind == "image" && !attachment.isVideoDocument && !attachment.preview.isNullOrBlank()
+
+internal fun resolveFetchedAttachmentBytes(fetched: ByteArray?): ByteArray? =
+    fetched?.takeIf { it.isNotEmpty() }
+
+internal fun hasLocalPreviewOrPayload(
+    attachment: AgentAttachment,
+    remoteBytes: ByteArray?,
+    remoteText: String?,
+): Boolean =
+    !remoteText.isNullOrBlank() ||
+        (remoteBytes != null && remoteBytes.isNotEmpty()) ||
+        !attachment.data.isNullOrBlank() ||
+        hasUsablePreviewFallback(attachment)
 
 internal fun resolveExportPayload(
     attachment: AgentAttachment,

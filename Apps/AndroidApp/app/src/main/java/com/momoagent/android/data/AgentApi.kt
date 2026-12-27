@@ -1152,9 +1152,21 @@ class AgentApi(
         revision: String,
         text: String,
         userRequested: Boolean = true,
+        sessionID: String? = null,
+        firstSpanID: String? = null,
+        windowEndAt: Double? = null,
     ): RemoteSummaryReceipt {
         val body = json.encodeToString(
-            SummaryCreateRequest(libraryID, windowID, revision, text, userRequested),
+            SummaryCreateRequest(
+                libraryID = libraryID,
+                windowID = windowID,
+                revision = revision,
+                text = text,
+                userRequested = userRequested,
+                sessionID = sessionID,
+                firstSpanID = firstSpanID,
+                windowEndAt = windowEndAt,
+            ),
         ).toByteArray(Charsets.UTF_8)
         return executeJson(
             method = "POST",

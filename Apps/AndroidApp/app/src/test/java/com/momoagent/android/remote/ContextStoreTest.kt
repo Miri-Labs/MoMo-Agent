@@ -446,4 +446,72 @@ class ContextStoreTest {
         assertEquals(listOf("rule_2"), afterExit.learnedPreferences.items.map { it.id })
         assertTrue(afterExit.locallyRevokedPreferenceIDs.isEmpty())
     }
+
+    @Test
+    fun requestWindowSummaryForwardsEventMetadataMatchingMacContract() = runBlocking {
+        val libraryID = "95c8544c-d3ec-481c-a192-2571b07184f6"
+        val sessionID = "11111111-2222-3333-4444-555555555555"
+        val firstSpanID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        val secondSpanID = "22222222-3333-4444-5555-666666666666"
+        val detail = TranscriptDetail(
+            source = ContextSource("$libraryID/${sessionID.uppercase()}", revision = "rev-1"),
+            window = ContextWindow(
+                id = "$libraryID/$sessionID#${firstSpanID.lowercase()}",
+                recordedAt = 1_798_250_000.0,
+                endAt = 1_798_253_700.5,
+                timezoneOffset = 28_800,
+                offset = 0,
+                end = 11,
+            ),
+            spans = listOf(
+                ContextSpan(firstSpanID, recordedAt = 1_798_250_000.0, endAt = 1_798_250_030.0, text = "alpha"),
+                ContextSpan(secondSpanID, recordedAt = 1_798_250_040.0, endAt = 1_798_253_700.5, text = "beta"),
+            ),
+            text = "alpha\nbeta",
+            complete = true,
+        )
+        val store = ContextStore(api, this, connection(), "token")
+        // Lookup decoding accepts the PR #496 metadata fields without breaking older payloads.
+        server.enqueue(
+            MockResponse().setBody(
+                """{"fp1":{"id":"job-1","text":"cached","finished":1798253800.0,"session_id":"$sessionID","first_span_id":"${firstSpanID.lowercase()}","window_id":"1798250000-28800","window_end_at":1798253700.5}}""",
+            ),
+        )
+        val lookedUp = api.lookupRecordingSummaries(connection(), "token", libraryID, mapOf("fp1" to "fp1"))
+        val item = lookedUp.getValue("fp1")
+        assertEquals(sessionID, item.sessionID)
+        assertEquals(firstSpanID.lowercase(), item.firstSpanID)
+        assertEquals("1798250000-28800", item.windowID)
+        assertEquals(1_798_253_700.5, item.windowEndAt)
+        assertEquals(1_798_253_800.0, item.finished)
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setBody("""{"id":"job-1","state":"done","text":"summary ready"}"""))
+        server.enqueue(MockResponse().setBody("""{"items":[]}"""))
+        assertEquals("summary ready", withTimeout(5_000) { store.requestWindowSummary(detail).getOrThrow() })
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(body.contains("\"session_id\":\"$sessionID\""))
+        assertTrue(body.contains("\"first_span_id\":\"${firstSpanID.lowercase()}\""))
+        assertTrue(body.contains("\"window_end_at\":1.7982537005E9") || body.contains("\"window_end_at\":1798253700.5"))
+        withTimeout(5_000) { store.state.first { !it.sourcesLoading } }
+
+        // When window.id has no embedded UUID and window.endAt is absent, fall back to the first readable span and span endAt.
+        val fallbackDetail = detail.copy(
+            window = detail.window!!.copy(id = "legacy-window", firstSpanID = null, endAt = null),
+            spans = listOf(
+                ContextSpan("00000000-0000-0000-0000-000000000001", recordedAt = 1_798_250_000.0, text = "..."),
+                ContextSpan(secondSpanID, recordedAt = 1_798_250_010.0, endAt = 1_798_250_099.0, text = "alpha beta"),
+            ),
+        )
+        val fallbackInput = fallbackDetail.summaryInput()
+        assertEquals(sessionID, fallbackInput.sessionID)
+        assertEquals(secondSpanID, fallbackInput.firstSpanID)
+        assertEquals(1_798_250_099.0, fallbackInput.windowEndAt)
+
+        // Legacy/non-UUID synthetic IDs omit session_id and first_span_id cleanly.
+        val syntheticInput = summaryDetail().summaryInput()
+        assertEquals(null, syntheticInput.sessionID)
+        assertEquals(null, syntheticInput.firstSpanID)
+        assertEquals(null, syntheticInput.windowEndAt)
+    }
 }

@@ -224,7 +224,6 @@ class CaptureForegroundService : Service() {
                     } finally {
                         withContext(NonCancellable + Dispatchers.Main.immediate) {
                             if (session == token) {
-                                unregisterRecordingMonitor()
                                 stopCapture()
                                 stopSelf(startId)
                             }
@@ -242,7 +241,6 @@ class CaptureForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        unregisterRecordingMonitor()
         stopCapture()
         serviceScope.cancel()
         super.onDestroy()
@@ -251,6 +249,7 @@ class CaptureForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun stopCapture() {
+        unregisterRecordingMonitor()
         session?.let { CaptureController.finish(it) }
         session = null
         captureJob?.cancel()
