@@ -7,8 +7,6 @@ from aiohttp import web
 from conversation_events import ConversationEvents
 from momo_choices_parser import (
     CONFIRM_PREFIX_LITERAL as _CONFIRM_PREFIX_LITERAL,
-    HOST_GRANT_TOKEN_RE as _HOST_GRANT_TOKEN_RE,
-    RAW_GRANT_TAG_RE as _RAW_GRANT_TAG_RE,
     SUPPORTED_MESSAGE_REACTIONS,
     extract_momo_choices_blocks as _parse_momo_choices_blocks,
     is_action_confirm_card_key as _is_action_confirm_card_key,
@@ -771,6 +769,8 @@ class ProductStore:
         db_path.chmod(0o600)
         if (final_ident := _conv_db_identity(db_path)) is not None:
             with _CONVERSATION_SCHEMA_LOCK:
+                if len(_CONVERSATION_SCHEMA_READY_KEYS) >= 256:
+                    _CONVERSATION_SCHEMA_READY_KEYS.clear()
                 _CONVERSATION_SCHEMA_READY_KEYS.add(final_ident)
 
     def _prepare_message_attachments(self, attachments):

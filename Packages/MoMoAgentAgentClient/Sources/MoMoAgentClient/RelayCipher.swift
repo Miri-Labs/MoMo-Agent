@@ -182,13 +182,56 @@ func relayValidateEndpoint(_ endpoint: URL, code: String, allowInsecureLoopback:
           Data(relayBase64URL: code)?.count == 32 else { throw RelayError.invalidConfiguration }
 }
 
-/// Actor-local FIFO async serializer shared by `NativeRelayHost` and `RelayTransport`.
+/// Thread-safe FIFO async serializer with permanent `drain()` shutdown, shared by `NativeRelayHost` and `RelayTransport`.
 final class RelayAsyncLock: @unchecked Sendable {
+    private let mu = NSLock()
     private var held = false
+    private var closed = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
-    func acquire() async { while held { await withCheckedContinuation { waiters.append($0) } }; held = true }
-    func release() { held = false; if !waiters.isEmpty { waiters.removeFirst().resume() } }
-    func drain() { let w = waiters; waiters.removeAll(); for c in w { c.resume() } }
+
+    func acquire() async {
+        let immediate: Bool = mu.withLock {
+            if closed { return true }
+            if !held { held = true; return true }
+            return false
+        }
+        if immediate { return }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            let resumeNow: Bool = mu.withLock {
+                if closed { return true }
+                if !held { held = true; return true }
+                waiters.append(c)
+                return false
+            }
+            if resumeNow { c.resume() }
+        }
+    }
+
+    func release() {
+        let toResume: [CheckedContinuation<Void, Never>] = mu.withLock {
+            if closed {
+                held = false
+                let pending = waiters
+                waiters.removeAll()
+                return pending
+            }
+            if !waiters.isEmpty { return [waiters.removeFirst()] }
+            held = false
+            return []
+        }
+        for c in toResume { c.resume() }
+    }
+
+    func drain() {
+        let toResume: [CheckedContinuation<Void, Never>] = mu.withLock {
+            closed = true
+            held = false
+            let pending = waiters
+            waiters.removeAll()
+            return pending
+        }
+        for c in toResume { c.resume() }
+    }
 }
 
 /// Single shared bounded WebSocket ping helper used by both `NativeRelayHost` and `RelayTransport`.

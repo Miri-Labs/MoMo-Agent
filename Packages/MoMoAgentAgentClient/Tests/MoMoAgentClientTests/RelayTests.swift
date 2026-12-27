@@ -320,7 +320,12 @@ final class RelayTests: XCTestCase {
             def log_message(self, *args): pass
             def do_GET(self):
                 if self.path == "/v1/capabilities":
-                    body = json.dumps({"ok": True, "host": "native-swift"}).encode()
+                    body = json.dumps({
+                        "ok": True,
+                        "host": "native-swift",
+                        "lang": self.headers.get("X-MoMo-Language"),
+                        "evil": self.headers.get("X-Evil-Header"),
+                    }).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -409,16 +414,21 @@ final class RelayTests: XCTestCase {
             return try XCTUnwrap(opened)
         }
 
-        // A. Simple GET through NativeRelayHost -> backend establishes the persistent E2EE session.
+        // A. Simple GET through NativeRelayHost -> backend establishes the persistent E2EE session
+        //    and exercises NativeRelayHost's runtime request header allowlist (forwards X-MoMo-Language, strips unknown).
         let warmBefore = await client.hasWarmSession
         XCTAssertFalse(warmBefore)
-        let capReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
+        var capReq = URLRequest(url: relayEndpoint.appendingPathComponent("v1/capabilities"))
+        capReq.setValue("ja", forHTTPHeaderField: "X-MoMo-Language")
+        capReq.setValue("should-be-stripped", forHTTPHeaderField: "X-Evil-Header")
         let capStream = try await openStream(capReq)
         XCTAssertEqual(capStream.status, 200)
         var capData = Data()
         for try await chunk in capStream.chunks { capData.append(chunk) }
         let capJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: capData) as? [String: Any])
         XCTAssertEqual(capJSON["host"] as? String, "native-swift")
+        XCTAssertEqual(capJSON["lang"] as? String, "ja", "NativeRelayHost must forward allowlisted X-MoMo-Language")
+        XCTAssertTrue(capJSON["evil"] == nil || capJSON["evil"] is NSNull, "NativeRelayHost must strip non-allowlisted headers")
         let warmAfterOpen = await client.hasWarmSession
         XCTAssertTrue(warmAfterOpen)
 
@@ -530,6 +540,69 @@ final class RelayTests: XCTestCase {
         await preemptor.stop()
         await host.stop()
         #endif
+    }
+
+    func testRelayAsyncLockFIFOCoalescingAndDrainWhileHeld() async throws {
+        // 1. Mutual exclusion and strict FIFO handoff across concurrent waiters.
+        final class Tracker: @unchecked Sendable {
+            private let mu = NSLock()
+            private var order: [Int] = [], active = 0, maxConcurrent = 0
+            func enter(_ id: Int) { mu.withLock { active += 1; maxConcurrent = max(maxConcurrent, active); order.append(id) } }
+            func leave() { mu.withLock { active -= 1 } }
+            func snapshot() -> (maxConcurrent: Int, order: [Int]) { mu.withLock { (maxConcurrent, order) } }
+        }
+        let lock = RelayAsyncLock()
+        let tracker = Tracker()
+
+        await lock.acquire()
+        let t1 = Task {
+            await lock.acquire()
+            tracker.enter(1)
+            try? await Task.sleep(for: .milliseconds(25))
+            tracker.leave()
+            lock.release()
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        let t2 = Task {
+            await lock.acquire()
+            tracker.enter(2)
+            tracker.leave()
+            lock.release()
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        lock.release()
+        await t1.value
+        await t2.value
+        let snap = tracker.snapshot()
+        XCTAssertEqual(snap.maxConcurrent, 1, "RelayAsyncLock must never allow concurrent holders")
+        XCTAssertEqual(snap.order, [1, 2], "RelayAsyncLock must hand off strictly FIFO")
+
+        // 2. Calling drain() while the lock is held must immediately unblock waiting tasks
+        //    and keep post-drain acquire()/release() permanently non-blocking.
+        let heldLock = RelayAsyncLock()
+        await heldLock.acquire()
+        let w1 = Task { await heldLock.acquire(); return 1 }
+        let w2 = Task { await heldLock.acquire(); return 2 }
+        try await Task.sleep(for: .milliseconds(25))
+        heldLock.drain()
+
+        let results = try await withThrowingTaskGroup(of: Int.self) { group in
+            group.addTask { await w1.value }
+            group.addTask { await w2.value }
+            group.addTask {
+                try await Task.sleep(for: .seconds(2))
+                throw URLError(.timedOut)
+            }
+            var got: [Int] = []
+            for try await v in group {
+                got.append(v)
+                if got.count == 2 { group.cancelAll(); break }
+            }
+            return got.sorted()
+        }
+        XCTAssertEqual(results, [1, 2], "drain() while held must immediately unblock all waiters")
+        await heldLock.acquire()
+        heldLock.release()
     }
 
     #if os(macOS)

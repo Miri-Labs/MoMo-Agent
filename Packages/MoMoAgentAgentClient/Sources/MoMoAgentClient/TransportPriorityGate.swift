@@ -16,10 +16,20 @@ public actor TransportPriorityGate {
 
     public func setForegroundChatSyncActive(_ active: Bool, generation: UInt64? = nil) {
         if let g = generation { guard g >= latestGen else { return }; latestGen = g }
-        guard foregroundActive != active else { return }
-        foregroundActive = active; foregroundExpired = false
-        if active { fgTimer = armTimer { [weak self] t in await self?.expire(foreground: true, token: t) } }
-        else { fgTimer?.1.cancel(); fgTimer = nil; releaseIfOpen() }
+        if active {
+            guard !foregroundActive || foregroundExpired else { return }
+            foregroundActive = true
+            foregroundExpired = false
+            fgTimer?.1.cancel()
+            fgTimer = armTimer { [weak self] t in await self?.expire(foreground: true, token: t) }
+        } else {
+            guard foregroundActive else { return }
+            foregroundActive = false
+            foregroundExpired = false
+            fgTimer?.1.cancel()
+            fgTimer = nil
+            releaseIfOpen()
+        }
     }
 
     public func beginCriticalRequest() {

@@ -52,11 +52,13 @@ class RelayTunnel:
             raise ValueError('Invalid relay state')
         ep = self.url if st in ('connected', 'reconnecting') else None
         err = str(body.get('error') or '')[:500] or None
+        rc = body.get('reconnect_count')
+        rooms = body.get('active_rooms')
         self.state.update(
             state=st,
             endpoint=ep,
             error=err,
-            reconnect_count=int(body.get('reconnect_count', self.state.get('reconnect_count', 0))),
+            reconnect_count=int(rc) if rc is not None else int(self.state.get('reconnect_count', 0)),
             connected_since=body.get('connected_since'),
-            active_rooms=int(body.get('active_rooms', 0)),
+            active_rooms=int(rooms) if rooms is not None else 0,
         )

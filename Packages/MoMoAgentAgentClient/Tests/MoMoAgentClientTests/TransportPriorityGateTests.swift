@@ -124,4 +124,28 @@ final class TransportPriorityGateTests: XCTestCase {
         try await gate.waitForBackgroundSlot()
         XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
     }
+
+    func testForegroundHoldCanRearmAfterExpiryWithNewerGeneration() async throws {
+        let gate = TransportPriorityGate(maxHold: .milliseconds(100))
+        await gate.setForegroundChatSyncActive(true, generation: 1)
+        try await Task.sleep(for: .milliseconds(140))
+
+        // After maxHold expiry, background passes freely.
+        let freeStart = ContinuousClock.now
+        try await gate.waitForBackgroundSlot()
+        XCTAssertLessThan(freeStart.duration(to: .now), .milliseconds(40))
+
+        // A new foreground chat sync generation while foregroundActive is still true must re-arm the hold.
+        await gate.setForegroundChatSyncActive(true, generation: 2)
+        let rearmStart = ContinuousClock.now
+        let waiter = Task {
+            try await gate.waitForBackgroundSlot()
+            return rearmStart.duration(to: .now)
+        }
+        try await Task.sleep(for: .milliseconds(55))
+        await gate.setForegroundChatSyncActive(false, generation: 3)
+        let waited = try await waiter.value
+        XCTAssertGreaterThanOrEqual(waited, .milliseconds(40), "Re-armed foreground sync after expiry must block background until released")
+        XCTAssertLessThan(waited, .milliseconds(250))
+    }
 }

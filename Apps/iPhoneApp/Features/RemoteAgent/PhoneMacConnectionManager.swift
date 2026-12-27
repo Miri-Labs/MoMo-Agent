@@ -264,7 +264,9 @@ final class PhoneMacConnectionManager {
                 let err: Error = AgentTransportFailure.isCancelled(error) ? (self.confirmations != seen ? error : URLError(.networkConnectionLost)) : error
                 if AgentTransportFailure.isCancelled(err) { return }
                 if case AgentClientError.http(401, _, _, _) = err {
-                    self.rt.lastError = err; self.reset(authenticationRequired: true); self.onFailure(err); return
+                    self.reset(authenticationRequired: true)
+                    self.onFailure(err)
+                    return
                 }
                 let transient = AgentTransportFailure.isTransient(err)
                 self.rt.lastError = err; self.rt.stabilityTimer?.cancel(); self.rt.stabilityTimer = nil; self.rt.needsRestoreNotification = true

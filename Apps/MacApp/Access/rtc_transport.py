@@ -88,7 +88,7 @@ def permitted_route(method, path):
             return (path, False, False) if ok else None
         if p == '/momo/v1/briefing/editions':
             lim = _single(q, 'limit')
-            ok = method == 'GET' and (not q or (set(q) == {'limit'} and lim is not None and lim.isdigit() and 1 <= int(lim) <= 90))
+            ok = method == 'GET' and (not q or (set(q) == {'limit'} and lim is not None and lim.isascii() and lim.isdigit() and 1 <= int(lim) <= 90))
             return (path, False, False) if ok else None
         if p == '/momo/v1/briefing/edition':
             day = _single(q, 'day')
@@ -106,7 +106,7 @@ def permitted_route(method, path):
             lim, off = q.get('limit', ['100'])[0], q.get('offset', ['0'])[0]
             ok = (set(q) <= {'limit', 'offset', 'order', 'include_compacted'} and all(len(v) == 1 for v in q.values())
                   and q.get('order', ['latest'])[0] in ('oldest', 'latest') and q.get('include_compacted', ['true']) == ['true']
-                  and lim.isdigit() and 1 <= int(lim) <= 100 and off.isdigit())
+                  and lim.isascii() and lim.isdigit() and 1 <= int(lim) <= 100 and off.isascii() and off.isdigit())
             return (path, False, False) if ok else None
         if target.startswith('/momo/v1/conversation'):
             suf = target[len('/momo/v1/conversation'):]
@@ -130,7 +130,7 @@ def permitted_route(method, path):
                 return path, False, False
             if method == 'GET' and suf == '/subscribe':
                 aft = _single(q, 'after')
-                if 'after' in q and set(q) <= {'after', 'domains'} and aft is not None and aft.isdigit() and ('domains' not in q or q['domains'] == ['1']):
+                if 'after' in q and set(q) <= {'after', 'domains'} and aft is not None and aft.isascii() and aft.isdigit() and ('domains' not in q or q['domains'] == ['1']):
                     return path, False, True
             return None
         if method == 'GET' and re.fullmatch(r'/v1/runs/[A-Za-z0-9_-]+/events', target):

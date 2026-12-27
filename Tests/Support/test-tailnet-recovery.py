@@ -139,6 +139,7 @@ import MoMoAgentClient
         try await verifyLoginProxyAndCoalescedPolling()
         try await verifyOfflineCooldownSpeculativeProbeAndEscalation()
         try await verifyLargeUploadAndDiagnosticsSummary()
+        try await verifyActiveSupportModules()
         print("PASS: all streamlined direct-FFI EmbeddedTailnet, wake/idle hedge, priority gate, and diagnostics checks verified")
     }
 
@@ -316,6 +317,83 @@ import MoMoAgentClient
                      && summary["tailnet_recent_links"]?.contains("goRuntime:previous-crash") == true)
         await net.close()
         print("PASS: Large upload no-blind-retry, Go crash log harvest, and compactSummary() verified")
+    }
+
+    @MainActor private static func verifyActiveSupportModules() async throws {
+        // 1. EmbeddedAccessHealth lease & probe cadence
+        var health = EmbeddedAccessHealth()
+        let ep1 = URL(string: "http://100.64.0.10:8767")!
+        let ep2 = URL(string: "http://100.64.0.11:8767")!
+        let t0 = ContinuousClock.now
+        precondition(health.needsProbe(ep1, now: t0) && health.needsReport(now: t0) && !health.recentlyVerified(ep1, now: t0))
+        health.confirm(ep1, now: t0); health.lastReport = t0
+        precondition(!health.needsProbe(ep1, now: t0.advanced(by: .seconds(15))) && health.needsProbe(ep1, now: t0.advanced(by: .seconds(31))))
+        precondition(health.needsProbe(ep2, now: t0.advanced(by: .seconds(5))) && !health.recentlyVerified(ep2, now: t0.advanced(by: .seconds(5))))
+        precondition(!health.needsReport(now: t0.advanced(by: .seconds(3))) && health.needsReport(now: t0.advanced(by: .seconds(7))))
+        precondition(health.recentlyVerified(ep1, now: t0.advanced(by: .seconds(45))) && !health.recentlyVerified(ep1, now: t0.advanced(by: .seconds(61))))
+
+        // 2. TailnetDiagnostics.routeSummary & Go crash log PII redaction
+        let statusObj: [String: Any] = ["Peer": [
+            "p1": ["TailscaleIPs": ["100.64.0.2"], "Active": true, "Online": true, "CurAddr": "1.2.3.4:41641", "InNetworkMap": true],
+            "p2": ["TailscaleIPs": ["100.64.0.3"], "Active": true, "Online": true, "Relay": "sfo", "InNetworkMap": true],
+            "p3": ["TailscaleIPs": ["100.64.0.4"], "Active": false, "Online": false, "Relay": "tok", "InNetworkMap": false],
+        ]]
+        let activeRoutes = TailnetDiagnostics.routeSummary(statusObj, target: nil)
+        precondition(activeRoutes.count == 2 && activeRoutes.map { $0["route"] } == ["derp", "direct"])
+        let targetedIdle = TailnetDiagnostics.routeSummary(statusObj, target: "100.64.0.4")
+        precondition(targetedIdle == [["route": "idle", "online": "no", "mapped": "no"]])
+
+        let rawCrash = """
+        panic: failed https://secret.example/x Bearer my-secret-tok tskey-auth-12345 user@example.com 100.64.9.9 /Users/alice/private.go
+        goroutine 7 [running]:
+        tailscale.com/tsnet.(*Server).Up(0x1400010)
+        \t/Users/alice/go/pkg/mod/tailscale.com/tsnet/tsnet.go:123 +0x44
+        created by main.start in goroutine 1
+        \t/Users/alice/src/main.go:88 +0x12
+        """
+        let crashSummary = TailnetDiagnostics.summarizeGoCrashLog(rawCrash)!
+        let hl = crashSummary["headline"] ?? ""
+        precondition(!hl.contains("secret.example") && !hl.contains("my-secret-tok") && !hl.contains("tskey-")
+                     && !hl.contains("user@example.com") && !hl.contains("100.64.9.9") && !hl.contains("/Users/alice"),
+                     "Crash log headline leaked PII: \(hl)")
+        precondition(crashSummary["topFrames"]?.contains("tsnet.go:123") == true
+                     && crashSummary["createdBy"]?.contains("main.go:88") == true)
+
+        // 3. NetworkPathChangeEvaluator: Wi-Fi Assist churn vs primary flip vs VPN utun toggle vs unsatisfied
+        let initial = NetworkPathChangeEvaluator.evaluate(previousSignature: nil, previousPrimary: nil, previousVPNInterfaces: nil,
+                                                          signature: "satisfied:wifi:en0", primaryInterface: "wifi", vpnInterfaces: [], satisfied: true)
+        precondition(!initial.signatureChanged && !initial.shouldBreakDERPAndReset)
+        let wifiAssistChurn = NetworkPathChangeEvaluator.evaluate(previousSignature: "satisfied:wifi:en0", previousPrimary: "wifi", previousVPNInterfaces: [],
+                                                                  signature: "satisfied:cellular:pdp_ip0,wifi:en0", primaryInterface: "wifi", vpnInterfaces: [], satisfied: true)
+        precondition(wifiAssistChurn.signatureChanged && !wifiAssistChurn.shouldBreakDERPAndReset)
+        let primaryFlip = NetworkPathChangeEvaluator.evaluate(previousSignature: "satisfied:wifi:en0", previousPrimary: "wifi", previousVPNInterfaces: [],
+                                                              signature: "satisfied:cellular:pdp_ip0", primaryInterface: "cellular", vpnInterfaces: [], satisfied: true)
+        precondition(primaryFlip.primaryChanged && primaryFlip.shouldBreakDERPAndReset)
+        let vpnToggle = NetworkPathChangeEvaluator.evaluate(previousSignature: "satisfied:wifi:en0", previousPrimary: "wifi", previousVPNInterfaces: [],
+                                                            signature: "satisfied:other:utun4,wifi:en0", primaryInterface: "wifi", vpnInterfaces: ["utun4"], satisfied: true)
+        precondition(vpnToggle.vpnChanged && vpnToggle.shouldBreakDERPAndReset)
+        let offline = NetworkPathChangeEvaluator.evaluate(previousSignature: "satisfied:wifi:en0", previousPrimary: "wifi", previousVPNInterfaces: [],
+                                                          signature: "unsatisfied:", primaryInterface: "none", vpnInterfaces: [], satisfied: false)
+        precondition(offline.shouldBreakDERPAndReset)
+
+        // 4. TailnetProxySettings validation & corrupt-file recovery
+        precondition((try? TailnetProxySettings(mode: .manual, address: "http://127.0.0.1:7890/").validated().address) == "http://127.0.0.1:7890")
+        precondition((try? TailnetProxySettings(mode: .manual, address: "http://user:pass@127.0.0.1:7890").validated()) == nil)
+        precondition((try? TailnetProxySettings(mode: .manual, address: "socks5://127.0.0.1:7890").validated()) == nil)
+        let dir = try tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        try "{corrupt".write(to: dir.appendingPathComponent("connection-proxy.json"), atomically: true, encoding: .utf8)
+        let corruptNet = EmbeddedTailnet(directory: dir, device: "corrupt-proxy")
+        precondition(corruptNet.proxySettingsError != nil)
+        do { try await corruptNet.start(); preconditionFailure("Expected corrupt proxy config to block start") }
+        catch TailnetError.unavailable {}
+        try await corruptNet.updateProxy(TailnetProxySettings(mode: .auto, address: ""))
+        precondition(corruptNet.proxySettingsError == nil && corruptNet.proxySettings.mode == .auto)
+        await corruptNet.close()
+
+        // 5. TailnetError transient classification
+        precondition(TailnetError.unavailable.isTransientTransportFailure)
+        precondition(!TailnetError.loginRequired.isTransientTransportFailure && !TailnetError.approvalRequired.isTransientTransportFailure && !TailnetError.invalidEndpoint.isTransientTransportFailure)
+        print("PASS: EmbeddedAccessHealth, TailnetDiagnostics PII redaction, NetworkPathChangeEvaluator, TailnetProxySettings, and TailnetError verified")
     }
 }
 '''

@@ -93,7 +93,7 @@ func TestMoMoLaneTransportH2CMultiplexingIsolationFallbackAndReset(t *testing.T)
 
 	for name, lane := range bridge.lanes {
 		st := lane.currentState()
-		if st.h2.ReadIdleTimeout < 25*time.Second || st.h2.PingTimeout < 10*time.Second {
+		if st.h2.ReadIdleTimeout < 25*time.Second || st.h2.PingTimeout < 15*time.Second {
 			t.Fatalf("lane %q h2c keepalive too aggressive for DERP: ReadIdleTimeout=%v PingTimeout=%v",
 				name, st.h2.ReadIdleTimeout, st.h2.PingTimeout)
 		}

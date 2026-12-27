@@ -1,7 +1,6 @@
 """Unit tests for Mac backend four-language (zh-Hans, en, ja, ko) propagation and prompt adaptation."""
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path

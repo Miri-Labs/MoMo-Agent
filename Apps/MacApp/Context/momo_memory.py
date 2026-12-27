@@ -229,18 +229,7 @@ def _page_id(relative_path: str) -> str:
     return "momo-page-" + hashlib.sha256(relative_path.encode()).hexdigest()
 
 
-from chat_feedback_store import (
-    ARCHIVE_BLOCK_END as _MANAGED_FB_ARCHIVE_END,
-    ARCHIVE_BLOCK_START as _MANAGED_FB_ARCHIVE_START,
-    MANAGED_BLOCK_END as _MANAGED_FB_END,
-    MANAGED_BLOCK_START as _MANAGED_FB_START,
-    _ANY_RULE_MARKER_RE as _MANAGED_FB_LINE_RE,
-    _COLD_ARCHIVE_HEADING as _MANAGED_FB_ARCHIVE_HEADING,
-    _MANAGED_HEADING_BY_FILE as _MANAGED_FB_HEADING_BY_FILE,
-    extract_marked_block as _extract_marked_block,
-    preserve_managed_feedback_blocks as _preserve_managed_feedback_blocks,
-    replace_or_insert_marked_block as _replace_or_insert_marked_block,
-)
+from chat_feedback_store import preserve_managed_feedback_blocks as _preserve_managed_feedback_blocks
 
 
 def _atomic_write_markdown(path: Path, text: str) -> None:

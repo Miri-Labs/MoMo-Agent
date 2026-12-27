@@ -32,11 +32,8 @@ from .acp_client import (
     CHAT_ROUTER_MCP_TOOLS,
     DREAM_MCP_READ_TOOLS,
     AcpError,
-    AcpProcessExitedError,
-    AcpRpcError,
     AcpTimeoutError,
     AgyAcpClient,
-    AllowAllPolicy,
     McpOnlyPolicy,
     _extract_session_model_id,
     call_with_optional_stop,
@@ -2213,12 +2210,17 @@ class AgyGateway(SuperAgentGateway):
                     segmented_reply=self._segmented_active,
                 )
 
+                def _publish_if_running() -> None:
+                    if not self._stopping:
+                        with suppress(Exception):
+                            self.publish_live_state()
+
                 def _on_trace(tr: WorkerTrace) -> None:
                     self._record_worker_trace(ticket_id, tr)
                     if not self._stopping and (now_m := time.monotonic()) - last_trace_publish[0] >= 0.8:
                         last_trace_publish[0] = now_m
                         with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(lambda: not self._stopping and self.publish_live_state())
+                            loop.call_soon_threadsafe(_publish_if_running)
 
                 t_worker = time.monotonic()
                 log.info("agy.chat_worker_start ticket_id=%s work_id=%s model=%s", ticket_id, work_id, self.model_name)

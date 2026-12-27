@@ -81,14 +81,22 @@ final class DesktopRelayCoordinator {
         await stopAllLocked()
     }
 
+    private func resetPathMonitorLocked() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastSig = nil
+        lastPrimary = nil
+        lastVPNs = nil
+    }
+
     private func stopAllLocked() async {
-        pathMonitor?.cancel(); pathMonitor = nil; lastSig = nil; lastPrimary = nil; lastVPNs = nil
+        resetPathMonitorLocked()
         let existing = hosts; hosts.removeAll()
         for e in existing.values { await e.host.stop() }
     }
 
     private func syncPathMonitor() {
-        guard !hosts.isEmpty, !shutDown else { pathMonitor?.cancel(); pathMonitor = nil; lastSig = nil; lastPrimary = nil; lastVPNs = nil; return }
+        guard !hosts.isEmpty, !shutDown else { resetPathMonitorLocked(); return }
         guard pathMonitor == nil else { return }
         let m = NWPathMonitor(); pathMonitor = m
         m.pathUpdateHandler = { [weak self] path in Task { @MainActor [weak self] in self?.handlePath(path) } }

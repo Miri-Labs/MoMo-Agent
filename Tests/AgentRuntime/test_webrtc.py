@@ -5,7 +5,6 @@ adds a real, locally managed TURN relay. No public relay or model service is use
 """
 import asyncio
 import json
-import os
 from pathlib import Path
 import secrets
 import sys

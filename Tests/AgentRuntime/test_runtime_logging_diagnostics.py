@@ -5,10 +5,8 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
-import logging
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import threading

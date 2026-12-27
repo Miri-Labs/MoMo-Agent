@@ -157,7 +157,7 @@ final class PhoneRemoteAgent {
                 try await self.runContextSyncPass()
                 guard !self.active else { return }
                 await self.piggybackSituationalContextAfterDelivery()
-            }, prepare: { _ in }, suspend: { [weak self] in self?.suspendTransportIfIdle() },
+            }, prepare: {}, suspend: { [weak self] in self?.suspendTransportIfIdle() },
             cancel: { [weak self] in
                 guard let self else { return }
                 guard !self.active else { return }

@@ -57,7 +57,6 @@ from provider_notice import (
     background_provider_request,
     provider_scope,
     background_issue_kind,
-    check_stream_failure,
     classify_provider_issue,
     clear_provider_notice,
     clear_verified_provider,
@@ -3757,10 +3756,9 @@ class SuperAgentGateway:
         day = str(body.get("day") or interest_reading.logical_today_day(self.data)).strip()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             return self._err_json("invalid_day", "Invalid day format")
-        if bool(body.get("wait", False)) and (task := self._schedule_today_todos(day, force=True)) is not None:
+        task = self._schedule_today_todos(day, force=True)
+        if bool(body.get("wait", False)) and task is not None:
             await task
-        else:
-            self._schedule_today_todos(day, force=True)
         todos = await asyncio.to_thread(interest_reading.InterestReadingStore(self.data).load_todos, day)
         return web.json_response({"ok": True, "day": day, "todos": todos, "todos_generating": self._is_today_todos_running()})
 

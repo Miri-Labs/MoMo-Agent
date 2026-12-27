@@ -3,7 +3,6 @@ Full E2EE streaming/upload/wake/preemption between Swift NativeRelayHost <-> Go 
 is tested natively in `RelayTests.swift` and `Tests/Support/test-network-chaos.py`."""
 import asyncio
 import hashlib
-import json
 import os
 from pathlib import Path
 import secrets
