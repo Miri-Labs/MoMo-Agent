@@ -12,6 +12,13 @@ public enum VoiceLinkError: Error, Equatable {
     /// Opens a TCP connection and hands over its descriptor.
     public typealias Dial = @Sendable (_ host: String, _ port: UInt16) async throws -> Int32
 
+    /// How the desk ended the conversation.
+    public struct Ending: Equatable, Sendable {
+        public let reason: String
+        /// False when the desk already said goodbye in words.
+        public let wantsChime: Bool
+    }
+
     struct Limits {
         var answer: Duration = .seconds(8)
         /// The desk sends something at least once a second.
@@ -22,7 +29,7 @@ public enum VoiceLinkError: Error, Equatable {
 
     private struct Ready: Decodable { let rate: Double }
     private struct Control: Decodable { let `do`: String; let volume: Float? }
-    private struct End: Decodable { let reason: String }
+    private struct End: Decodable { let reason: String; let chime: Bool? }
 
     private let configuration: VoiceLinkConfiguration
     private let player: any VoiceLinkPlaying
@@ -33,6 +40,9 @@ public enum VoiceLinkError: Error, Equatable {
     private var heardDesk = ProcessInfo.processInfo.systemUptime
     private var heardMicrophone = ProcessInfo.processInfo.systemUptime
     private var failure: VoiceLinkError?
+    private let began = ProcessInfo.processInfo.systemUptime
+    /// Seconds from the wake until the desk was ready to talk; nil before that.
+    public private(set) var answeredAfter: TimeInterval?
 
     public convenience init(hub: LiveAudioHub, configuration: VoiceLinkConfiguration,
                             player: any VoiceLinkPlaying, dial: @escaping Dial) {
@@ -49,8 +59,8 @@ public enum VoiceLinkError: Error, Equatable {
         microphone = hub.frames(buffering: 800)
     }
 
-    /// Returns the desk's reason once its last words were heard.
-    public func run() async throws -> String {
+    /// Returns once the desk's last words were heard.
+    public func run() async throws -> Ending {
         let connection = try await connect()
         defer {
             connection.close()
@@ -81,16 +91,18 @@ public enum VoiceLinkError: Error, Equatable {
         for await message in connection.messages {
             heardDesk = ProcessInfo.processInfo.systemUptime
             switch message.kind {
-            case "R": try player.start(sampleRate: JSONDecoder().decode(Ready.self, from: message.payload).rate)
+            case "R":
+                answeredAfter = heardDesk - began
+                try player.start(sampleRate: JSONDecoder().decode(Ready.self, from: message.payload).rate)
             case "A": player.play(message.payload)
             case "C": control(try JSONDecoder().decode(Control.self, from: message.payload))
             case "E":
-                let reason = try JSONDecoder().decode(End.self, from: message.payload).reason
-                if reason == "busy" { throw VoiceLinkError.busy }
+                let end = try JSONDecoder().decode(End.self, from: message.payload)
+                if end.reason == "busy" { throw VoiceLinkError.busy }
                 sending.cancel()
                 watching.cancel()
                 try? await Task.sleep(for: .seconds(player.remaining))
-                return reason
+                return Ending(reason: end.reason, wantsChime: end.chime ?? true)
             default: break
             }
         }

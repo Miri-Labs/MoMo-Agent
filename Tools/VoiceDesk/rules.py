@@ -6,7 +6,7 @@ from a voice activity detector, and the short phrases the program says by itself
 - `TurnListener` decides when the user has finished speaking.
 - `BargeInMonitor` decides whether sound heard while the assistant talks is the user
   taking the floor.
-- `PhrasePicker` chooses the one phrase that covers a wait, never the same one twice in a row.
+- `PhrasePicker` chooses among phrases for the same moment, never the same one twice in a row.
 
 Time is counted in frames, never read from a clock, so a recording replays identically.
 Frames are opaque here; `transcribe` turns a list of them into text.
@@ -43,10 +43,27 @@ WAIT_PHRASES = ("稍等一下哦。", "嗯，让我想一下。", "稍微等我�
 LOOKUP_PHRASES = ("我查一下哦。", "稍等，我查查看。", "嗯，我去搜一下。")
 STILL_PHRASES = ("还在查，再等我一下哦。", "嗯，还在找呢。", "还没查完，再等一下哦。")
 YIELD_PHRASES = ("嗯，你说。", "好，你先说。")
+ANY_TIME_GREETINGS = ("嘿，哈喽哈喽！", "哈喽哈喽，我来啦！", "嘿，我在呢！", "哎呀，你来啦！")
+GREETINGS = {
+    "morning": ("嘿，早上好！", "早呀早呀！", "哈喽，早上好呀！"),
+    "noon": ("嘿，中午好！", "哈喽，中午好呀！"),
+    "afternoon": ("嘿，下午好！", "哈喽，下午好呀！"),
+    "evening": ("嘿，晚上好！", "哈喽，晚上好呀！"),
+    "night": ("嘿，还没睡呀？", "哈喽，这么晚还没睡呀？"),
+}
+GOODBYE_PHRASES = ("那我先溜啦！", "我可能暂时先跑啦！", "那我先撤啦，回头聊！", "我先跑啦，有事再喊我哦！")
 
 _LATIN_WORD = re.compile(r"[A-Za-z0-9']+")
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _NOT_TEXT = re.compile(r"[^A-Za-z0-9'\u3400-\u9fff]+")
+
+
+def part_of_day(hour: int) -> str:
+    """The key into `GREETINGS` for an hour of the local clock."""
+    for part, begins in (("night", 23), ("evening", 18), ("afternoon", 13), ("noon", 11), ("morning", 5)):
+        if hour >= begins:
+            return part
+    return "night"
 
 
 def tokens(text: str) -> list[str]:
@@ -260,6 +277,11 @@ def has_words(text: str, *, minimum: int = 2) -> bool:
     return len([token for token in tokens(text) if token not in FILLERS]) >= minimum
 
 
+def is_wake_tail(text: str) -> bool:
+    """True when nothing was said after the wake word but its own last syllables ("MoMo", "嗯")."""
+    return len(set(tokens(text)) - FILLERS) < 2
+
+
 def is_backchannel(text: str) -> bool:
     """True when `text` only shows that the user is listening ("嗯嗯，对，是的")."""
     rest = _normalized(text)
@@ -333,6 +355,11 @@ class BargeInMonitor:
     _voice_frames: int = 0
     _gap_frames: int = 0
     _state: str = "idle"           # idle, ducked, paused, ignoring
+
+    @property
+    def judging(self) -> bool:
+        """Sound was just heard that may still turn out to be an interruption ("等等，…")."""
+        return self._state in {"ducked", "paused"} or bool(self._lead_in)
 
     def feed(self, frame: Any, is_speech: bool) -> list[BargeInEvent]:
         if self._state == "ignoring":      # after an echo: wait for quiet before listening again

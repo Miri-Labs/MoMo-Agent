@@ -50,11 +50,13 @@ for the next one. The page still shows the conversation and changes the voice. L
     {"host": "<this Mac's tailnet address>", "port": 8770, "token": "<a long random string>"}
 
 Copy the same file to the App's container as `EarphoneCapture/VoiceLink.json`. Without it, the phone
-only plays its chime on the wake word. The Mac has to be awake and online: when it cannot be reached,
-the phone plays the failure tone within 8 seconds. The messages are described at the top of `phone.py`.
+only plays its chime on the wake word; with it, the chime sounds only when the Mac is slow to answer.
+The Mac has to be awake and online: when it cannot be reached, the phone plays the failure tone within
+8 seconds. The messages are described at the top of `phone.py`.
 
 ## Turn-taking
 
+- **Hello and goodbye.** After the wake word and 0.3 s of quiet it greets the user, in words that suit the time of day. Whoever talks straight on is not greeted, only answered. After 10 s without a word it says that it is off, waits another 1.5 s and hangs up. Both can be cut off like an answer, and the dialogue model is told what was said.
 - **Is the turn over?** After 0.3 s of silence the audio so far is recognised, and the turn model hears whether it sounded finished. Surely finished waits 0.7 s, in between 1.0 s, sounding unfinished 2.0 s, a trailing "那个" or "and" 3.0 s. "等一下" and "我想一想" hold for up to a minute.
 - **A wait before the answer.** One short phrase, then silence: "我查一下哦" as soon as a search starts, or "稍等一下哦" when nothing has come after 1.5 s. A long search also gets a "还在查" after every 6 s of silence. A phrase is skipped when the answer has already begun. The program says it, not the model, so it starts at once. The phrases are in `rules.py`; they are spoken once per voice and kept in `phrases/` under `--data-dir`.
 - **Barge-in.** Half a second of voice pauses the answer, real words end it, "嗯，对" lets it go on. After a bare "等一下" and a moment of quiet it says "你说" once, and waits.

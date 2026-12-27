@@ -191,6 +191,8 @@ class CommandAndPromptTests(unittest.TestCase):
         self.assertEqual(vd.with_heard_note("继续", None), "继续")
         self.assertIn("只听到“第一步”", vd.with_heard_note("继续", " 第一步 "))
         self.assertIn("还没念出来", vd.with_heard_note("继续", ""))
+        self.assertEqual(vd.with_said_note("在吗", None), "在吗")
+        self.assertRegex(vd.with_said_note("在吗", "嘿，早上好！"), "“嘿，早上好！”.*在吗$")
 
 
 class WorkspaceAndTranscriptTests(unittest.TestCase):

@@ -108,6 +108,21 @@ class PhrasePickerTests(unittest.TestCase):
             self.assertTrue(all(first != second for first, second in zip(said, said[1:])))
 
 
+class GreetingTests(unittest.TestCase):
+    def test_every_hour_has_its_greeting(self) -> None:
+        parts = {hour: rules.part_of_day(hour) for hour in range(24)}
+        self.assertEqual({parts[h] for h in (23, 0, 4)}, {"night"})
+        self.assertEqual([parts[h] for h in (5, 10, 11, 12, 13, 17, 18, 22)],
+                         ["morning"] * 2 + ["noon"] * 2 + ["afternoon"] * 2 + ["evening"] * 2)
+        self.assertEqual(set(parts.values()), set(rules.GREETINGS))
+
+    def test_the_end_of_the_wake_word_is_not_a_request(self) -> None:
+        for text in ("", "MoMo", "嗯", "某某。", "呃，MoMo"):
+            self.assertTrue(rules.is_wake_tail(text), text)
+        for text in ("在吗", "我想跟你聊件事", "what's up"):
+            self.assertFalse(rules.is_wake_tail(text), text)
+
+
 class TurnListenerTests(unittest.TestCase):
     def listener(self, texts: list[str], **config) -> tuple[rules.TurnListener, Feeder, list[int]]:
         seen: list[int] = []
@@ -218,9 +233,11 @@ class BargeInTests(unittest.TestCase):
         feed.run(0.4, True)
         feed.run(0.5, False)
         self.assertEqual(feed.kinds(), ["duck", "unduck"])
+        self.assertTrue(feed.machine.judging)
         feed.run(1.5, True)
         self.assertEqual(feed.kinds()[2:], ["duck", "pause", "interrupt"])
         self.assertEqual(feed.events[-1].frames[0], frames(1.0) - frames(0.3) + 1)
+        self.assertFalse(feed.machine.judging)
 
     def test_a_cough_long_before_the_words_is_not_handed_over(self) -> None:
         feed = self.monitor("等等换个问题怎么煮")

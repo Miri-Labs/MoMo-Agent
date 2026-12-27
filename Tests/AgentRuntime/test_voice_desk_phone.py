@@ -80,7 +80,7 @@ class PhoneLinkTests(unittest.TestCase):
         connection = self.talk()
         self.source.end("said_goodbye")
         kind, payload = self.receive(connection)
-        self.assertEqual((kind, json.loads(payload)), (b"E", {"reason": "said_goodbye"}))
+        self.assertEqual((kind, json.loads(payload)), (b"E", {"reason": "said_goodbye", "chime": True}))
         connection.close()
         time.sleep(0.1)
         self.assertTrue(self.commands.empty())

@@ -311,6 +311,11 @@ def with_heard_note(text: str, heard_text: str | None) -> str:
     return note + text
 
 
+def with_said_note(text: str, said: str | None) -> str:
+    """Prefix the next utterance with a greeting or goodbye the program spoke by itself."""
+    return f"（你刚才已经跟我说了“{said}”，不用再说一遍。）{text}" if said else text
+
+
 class VoiceDialogueSession:
     """One spoken conversation backed by one Claude Code process."""
 

@@ -12,7 +12,8 @@ Every message is one type byte, a 4-byte big-endian length, and the payload:
                    A  mono int16 PCM at that rate
                    C  {"do": "volume" | "pause" | "resume" | "stop", "volume": 0..1}
                    P  empty, once a second, so that the phone notices a dead link
-                   E  {"reason": ...}, the conversation is over
+                   E  {"reason": ..., "chime": whether the phone should play its end tone},
+                      the conversation is over
 """
 from __future__ import annotations
 
@@ -119,7 +120,7 @@ class PhoneSource:
             self._drop(connection)
             return False
 
-    def end(self, reason: str) -> None:
+    def end(self, reason: str, *, chime: bool = True) -> None:
         """Tell the phone the conversation is over, then hang up."""
         with self._lock:
             connection, self._connection = self._connection, None
@@ -127,7 +128,7 @@ class PhoneSource:
             return
         try:
             with self._send_lock:
-                connection.sendall(pack_message(b"E", {"reason": reason}))
+                connection.sendall(pack_message(b"E", {"reason": reason, "chime": chime}))
             connection.shutdown(socket.SHUT_WR)  # the reader closes it once the phone has hung up too
         except OSError:
             pass

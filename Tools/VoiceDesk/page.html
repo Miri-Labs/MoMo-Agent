@@ -214,7 +214,7 @@ function turnCard(ref) {
 function saveMark(box) {
   send({cmd: 'mark', ref: box.dataset.ref, tags: [...box.querySelectorAll('.tags button.on')].map(b => b.textContent), note: box.querySelector('input').value});
 }
-const convNames = {off: '没开始', waiting: '等你喊“嘿 MoMo”', listening: '在听', replying: '在回答'};
+const convNames = {off: '没开始', waiting: '等你喊“嘿 MoMo”', listening: '在听', saying: '在说话', replying: '在回答'};
 
 function onEvent(e) {
   switch (e.kind) {
@@ -260,6 +260,7 @@ function onEvent(e) {
       }
       break;
     case 'wait_phrase': if (card) card.querySelector('.time').textContent += `等了 ${e.at_s} 秒，先说“${e.text}”　`; break;
+    case 'said': $('liveInfo').textContent = `它说“${e.text}”`; break;
     case 'yielded': $('liveInfo').textContent = `你打断后停住了，它说“${e.text}”`; break;
     case 'clause': if (card) card.querySelector('.reply').textContent += (card.querySelector('.reply').textContent ? '' : 'MoMo：') + e.text; break;
     case 'tool': if (card) card.querySelector('.time').textContent += `用了工具 ${e.name}　`; break;

@@ -69,9 +69,18 @@ import Testing
         desk.send("C", #"{"do": "resume"}"#)
         desk.send("C", #"{"do": "stop"}"#)
         desk.send("E", #"{"reason": "said_goodbye"}"#)
-        #expect(try await run.value == "said_goodbye")
+        #expect(try await run.value == .init(reason: "said_goodbye", wantsChime: true))
+        #expect(call.answeredAfter != nil)
         #expect(player.events == ["start 32000", "play 4", "volume 0.25", "pause", "resume", "stop", "close"])
         #expect(await desk.next() == nil) // the phone hung up
+    }
+
+    @Test func aDeskThatSaidGoodbyeInWordsWantsNoChime() async throws {
+        let desk = Desk()
+        desk.send("E", #"{"reason": "silence", "chime": false}"#)
+        let call = call { _, _ in desk.phoneEnd }
+        #expect(try await call.run() == .init(reason: "silence", wantsChime: false))
+        #expect(call.answeredAfter == nil)
     }
 
     @Test func aBusyDeskAndALostConnectionAreFailures() async throws {

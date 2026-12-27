@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 import MoMoArchive
 import MoMoContracts
 import MoMoRecording
@@ -25,6 +26,8 @@ final class EarphoneCaptureRuntime {
     /// A switch can fail once while the earphone is still changing profile, for example when playback
     /// starts right after HFP comes up. Only repeated failures are shown as an error.
     private static let failuresBeforeError = 3
+    /// The voice desk greets the wearer itself; the chime only covers a desk that takes longer than this.
+    private static let greetingPatience: Duration = .milliseconds(1_500)
 
     private enum Target: Equatable { case headset, standby(EarphoneCaptureStatus) }
 
@@ -72,6 +75,10 @@ final class EarphoneCaptureRuntime {
     @ObservationIgnored private var target: Target?
     @ObservationIgnored private var engine: AudioCaptureEngine?
     @ObservationIgnored private var keepAliveDrain: Task<Void, Never>?
+    @ObservationIgnored private var silence: SilentPlayback?
+    /// Held while no audio runs, from the start of a switch until one succeeds: iOS would suspend the app
+    /// before it can retry.
+    @ObservationIgnored private var recoveryTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var epoch: Epoch?
     @ObservationIgnored private var epochFrames: Int64 = 0
     @ObservationIgnored private var sealedSeconds: TimeInterval = 0
@@ -149,20 +156,28 @@ final class EarphoneCaptureRuntime {
             let call = VoiceLinkCall(hub: liveAudio, configuration: voiceLink, player: VoiceLinkPlayer(), dial: dialVoiceDesk)
             voiceCall = Task { @MainActor in
                 let began = ProcessInfo.processInfo.systemUptime
-                var notes = WakeWordChime.end
+                var notes: [Double]? = WakeWordChime.end
                 var outcome: [String: String]
-                do { outcome = ["reason": try await call.run()] }
-                catch {
+                do {
+                    let ending = try await call.run()
+                    outcome = ["reason": ending.reason]
+                    if !ending.wantsChime { notes = nil }
+                } catch {
                     notes = WakeWordChime.failure
                     outcome = ["error": "\(error)"]
                 }
                 outcome["seconds"] = "\(Int(ProcessInfo.processInfo.systemUptime - began))"
+                outcome["answerMs"] = call.answeredAfter.map { "\(Int($0 * 1_000))" } ?? ""
                 log.record("voicelink.ended", outcome)
-                closingChime = try? WakeWordChime(notes: notes)
-                closingChime?.play()
+                if let notes {
+                    closingChime = try? WakeWordChime(notes: notes)
+                    closingChime?.play()
+                }
                 voiceCall = nil
                 onVoiceCallEnded?()
             }
+            try? await Task.sleep(for: Self.greetingPatience)
+            guard voiceCall != nil, call.answeredAfter == nil else { return }
         }
         await playWakeChime()
     }
@@ -193,6 +208,7 @@ final class EarphoneCaptureRuntime {
                 route.resetInterruption()
                 target = nil
             }
+            retryAfter = 0
             evaluate(trigger: "foreground")
         }
         requestDelivery()
@@ -261,6 +277,7 @@ final class EarphoneCaptureRuntime {
             target = nil
             self.sessionID = nil
             status = .off
+            endRecoveryTask()
             do {
                 try await store.saveIntent(.stopped, sessionID: sessionID)
                 try await route.deactivate()
@@ -355,7 +372,7 @@ final class EarphoneCaptureRuntime {
             return
         }
         headsetName = route.connectedHeadsetName
-        if target != nil, engine?.isRunning != true {
+        if target != nil, engine?.isRunning != true, silence?.isRunning != true {
             // A route or configuration change stopped the engine without ending the stream.
             log.record("engine.stopped", ["route": route.routeDescription])
             perform { [self] in
@@ -382,6 +399,7 @@ final class EarphoneCaptureRuntime {
         }
         let began = ProcessInfo.processInfo.systemUptime
         log.record("switch.begin", ["to": "\(desired)", "route": route.routeDescription])
+        beginRecoveryTask()
         // Input stops now; the encoder seals its last chunk while the route switches. Other audio
         // plays at call quality until A2DP returns, so the switch must not wait for the seal.
         let ending = endEpoch(reason: .paused)
@@ -429,6 +447,7 @@ final class EarphoneCaptureRuntime {
     }
 
     private func switched(to target: Target, since began: TimeInterval) {
+        endRecoveryTask()
         let elapsed = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
         log.record("switch.done", ["to": "\(target)", "ms": "\(elapsed)", "route": route.routeDescription])
     }
@@ -439,6 +458,22 @@ final class EarphoneCaptureRuntime {
         retryAfter = ProcessInfo.processInfo.systemUptime + delay
         log.record("switch.failed", ["to": "\(target)", "error": EarphoneCaptureLog.describe(error),
                                      "retryIn": "\(Int(delay))", "route": route.routeDescription])
+    }
+
+    private func beginRecoveryTask() {
+        guard recoveryTask == .invalid else { return }
+        recoveryTask = UIApplication.shared.beginBackgroundTask(withName: "Restart earphone capture") { [weak self] in
+            MainActor.assumeIsolated {
+                self?.log.record("recovery.expired")
+                self?.endRecoveryTask()
+            }
+        }
+    }
+
+    private func endRecoveryTask() {
+        guard recoveryTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(recoveryTask)
+        recoveryTask = .invalid
     }
 
     private func handle(_ event: EarphoneRouteEvent) {
@@ -572,9 +607,23 @@ final class EarphoneCaptureRuntime {
         requestDelivery()
     }
 
+    /// The built-in microphone cannot always start in the background, for example while another app is
+    /// recording. Silence then keeps the app alive until the next switch.
     private func startKeepAlive() throws {
         let engine = AudioCaptureEngine()
-        let input = try engine.start()
+        let input: AudioCaptureInput
+        do { input = try engine.start() }
+        catch {
+            let silence = SilentPlayback()
+            do { try silence.start() }
+            catch let silenceError {
+                log.record("keepAlive.silenceFailed", ["error": EarphoneCaptureLog.describe(silenceError)])
+                throw error
+            }
+            self.silence = silence
+            log.record("keepAlive.silence", ["error": EarphoneCaptureLog.describe(error)])
+            return
+        }
         self.engine = engine
         // Samples are discarded by design. If the engine stops, the poll sees it and switches again.
         keepAliveDrain = Task.detached {
@@ -586,6 +635,8 @@ final class EarphoneCaptureRuntime {
         engine?.stop()
         engine = nil
         keepAliveDrain = nil
+        silence?.stop()
+        silence = nil
     }
 
     // MARK: Delivery
