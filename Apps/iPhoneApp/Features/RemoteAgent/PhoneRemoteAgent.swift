@@ -27,6 +27,10 @@ final class PhoneRemoteAgent {
         context?.recordingSummaries?.cachedSummaries(forFingerprints: fingerprints) ?? [:]
     }
 
+    func cachedRecordingSummary(for window: TimelineWindow, revision: String, fingerprint: String) -> TimelineCachedSummary? {
+        context?.recordingSummaries?.cachedSummary(for: window, revision: revision, fingerprint: fingerprint)
+    }
+
     func summarizeRecordings(_ windows: [TimelineWindow]) async throws -> [String: String] {
         guard let summaries = context?.recordingSummaries else { return [:] }
         return try await summaries.summaries(for: windows)

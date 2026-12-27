@@ -475,19 +475,6 @@ struct CaptureView: View {
                     }
                     Button("录音信息") { presentedSheet = .details }
                         .accessibilityIdentifier("capture.info")
-                    if isRecording || isPaused {
-                        Button {
-                            presentedSheet = nil
-                            togglePauseMute()
-                        } label: {
-                            Label(
-                                isPaused ? String(localized: "恢复聆听") : String(localized: "静音暂歇"),
-                                systemImage: isPaused ? "mic" : "mic.slash"
-                            )
-                        }
-                        .accessibilityIdentifier("capture.more.toggleMute")
-                        .disabled(busy || runtime.isFinalizingCapture)
-                    }
                     if !hasActiveSession {
                         Toggle(isOn: $faceModeEnabled) {
                             Label("表盘模式", systemImage: "clock")

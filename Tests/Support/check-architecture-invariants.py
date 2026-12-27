@@ -156,24 +156,60 @@ def _find_android_cleartext_guard_violations(network_security_xml: str, agent_ap
     return violations
 
 
-_ANDROID_PRINTF_RE = re.compile(r"%(?:(\d+)\$)?[-+#0 ,(]*\d*(?:\.\d+)?[bBhHsScCdoxXeEfgGaAtT]")
+_ANDROID_PRINTF_RE = re.compile(
+    r"%(?:(\d+)\$)?[-+#0 ,(]*\d*(?:\.\d+)?([tT](?=[A-Za-z])|[bBhHsScCdoxXeEfgGaA])"
+)
+_APPLE_PRINTF_RE = re.compile(
+    r"%(?:(\d+)\$)?[-+#0 ']*\d*(?:\.\d+)?((?:ll|l|hh|h|z|j|t)?[@dDiuUxXoOfeEgGcCsSpaAF])"
+)
+
+
+def _extract_indexed_printf_specs(
+    text: str,
+    pattern: re.Pattern[str],
+) -> tuple[dict[int, str] | None, str | None]:
+    """Return `{arg_index: conversion_spec}` so sequential swaps fail and positional reorders pass."""
+    matches = [
+        (int(m.group(1)) if m.group(1) else None, m.group(2))
+        for m in pattern.finditer(text.replace("%%", ""))
+    ]
+    if not matches:
+        return {}, None
+    has_pos = any(pos is not None for pos, _ in matches)
+    has_seq = any(pos is None for pos, _ in matches)
+    if has_pos and has_seq:
+        return None, "mixed positional and sequential placeholders"
+    specs: dict[int, str] = {}
+    if has_pos:
+        for pos, spec in matches:
+            assert pos is not None
+            if pos < 1:
+                return None, f"invalid positional index %{pos}$"
+            if pos in specs and specs[pos] != spec:
+                return None, f"conflicting specifier for %{pos}$ ({specs[pos]} vs {spec})"
+            specs[pos] = spec
+    else:
+        for idx, (_, spec) in enumerate(matches, start=1):
+            specs[idx] = spec
+    return specs, None
 
 
 def _find_android_strings_violations(res_root: Path) -> list[str]:
-    """Validate XML integrity, duplicate keys, locale parity, printf placeholders, and unquoted edge whitespace."""
+    """Validate XML integrity, duplicate keys, non-empty values, locale parity, indexed printf placeholders, and unquoted edge whitespace."""
     base_path = res_root / "values/strings.xml"
     if not base_path.is_file():
         return [f"Missing Android base strings file: {base_path}"]
     violations: list[str] = []
 
-    def _parse(path: Path) -> dict[str, list[str]] | None:
+    def _parse(path: Path) -> dict[str, tuple[dict[int, str] | None, str | None, bool]] | None:
         rel = str(path.relative_to(res_root.parent))
         try:
             tree = ET.parse(path)
         except ET.ParseError as exc:
             violations.append(f"{rel}: invalid XML ({exc})")
             return None
-        entries: dict[str, list[str]] = {}
+        entries: dict[str, tuple[dict[int, str] | None, str | None, bool]] = {}
+        empty_vals: list[str] = []
         for elem in tree.getroot().findall("string"):
             name = elem.attrib.get("name", "")
             if not name:
@@ -182,49 +218,51 @@ def _find_android_strings_violations(res_root: Path) -> list[str]:
             if name in entries:
                 violations.append(f"{rel}: duplicate string key '{name}'")
             text = "".join(elem.itertext())
-            if text and (text[0].isspace() or text[-1].isspace()) and not (
-                text.startswith('"') and text.endswith('"')
-            ):
+            if text == "":
+                empty_vals.append(name)
+            elif text[0].isspace() or text[-1].isspace():
                 violations.append(f"{rel}: key '{name}' has unquoted leading/trailing whitespace stripped by AAPT2")
             formatted = elem.attrib.get("formatted", "true").lower() != "false"
-            specs = sorted(m.group(0) for m in _ANDROID_PRINTF_RE.finditer(text.replace("%%", ""))) if formatted else []
-            entries[name] = specs
+            translatable = elem.attrib.get("translatable", "true").lower() != "false"
+            specs, spec_err = (
+                _extract_indexed_printf_specs(text, _ANDROID_PRINTF_RE) if formatted else ({}, None)
+            )
+            if spec_err:
+                violations.append(f"{rel}: key '{name}' has invalid printf placeholder ({spec_err})")
+            entries[name] = (specs, spec_err, translatable)
+        if empty_vals:
+            violations.append(f"{rel}: empty string value on {len(empty_vals)} key(s) (e.g. {empty_vals[:5]})")
         return entries
 
     base_entries = _parse(base_path)
     if base_entries is None:
         return violations
+    required_base_keys = {key for key, (_, _, translatable) in base_entries.items() if translatable}
     for locale_path in sorted(res_root.glob("values-*/strings.xml")):
         rel = str(locale_path.relative_to(res_root.parent))
         locale_entries = _parse(locale_path)
         if locale_entries is None:
             continue
-        missing = sorted(set(base_entries) - set(locale_entries))
+        missing = sorted(required_base_keys - set(locale_entries))
         extra = sorted(set(locale_entries) - set(base_entries))
         if missing:
             violations.append(f"{rel}: missing {len(missing)} key(s) from values/strings.xml (e.g. {missing[:5]})")
         if extra:
             violations.append(f"{rel}: {len(extra)} extra key(s) absent from values/strings.xml (e.g. {extra[:5]})")
         mismatched = [
-            key for key in sorted(set(base_entries) & set(locale_entries))
-            if base_entries[key] != locale_entries[key]
+            key
+            for key in sorted(set(base_entries) & set(locale_entries))
+            if base_entries[key][1] is None
+            and locale_entries[key][1] is None
+            and base_entries[key][0] != locale_entries[key][0]
         ]
         if mismatched:
             violations.append(f"{rel}: printf placeholder mismatch on {len(mismatched)} key(s) (e.g. {mismatched[:5]})")
     return violations
 
 
-_APPLE_PRINTF_RE = re.compile(
-    r"%(?:(\d+)\$)?[-+#0 ,(]*\d*(?:\.\d+)?(?:ll|l|h|hh|z|j|t)?[@dDuUxXoOfeEgGcCsSpaAF]"
-)
-
-
-def _extract_apple_printf_specs(text: str) -> list[str]:
-    return sorted(m.group(0) for m in _APPLE_PRINTF_RE.finditer(text.replace("%%", "")))
-
-
 def _find_apple_xcstrings_violations(root: Path) -> list[str]:
-    """Validate Apple *.xcstrings JSON integrity, English coverage, non-empty values, and printf placeholder parity."""
+    """Validate Apple *.xcstrings JSON integrity, English coverage, non-empty values, and indexed printf placeholder parity."""
     catalogs = [
         p
         for p in sorted(root.rglob("*.xcstrings"))
@@ -265,8 +303,10 @@ def _find_apple_xcstrings_violations(root: Path) -> list[str]:
             src_loc = locs.get(source_lang)
             src_unit = src_loc.get("stringUnit") if isinstance(src_loc, dict) else None
             ref_text = src_unit["value"] if isinstance(src_unit, dict) and isinstance(src_unit.get("value"), str) else key
-            ref_specs = _extract_apple_printf_specs(ref_text)
-            ref_spec_set = set(ref_specs)
+            ref_specs, ref_err = _extract_indexed_printf_specs(ref_text, _APPLE_PRINTF_RE)
+            if ref_err or ref_specs is None:
+                placeholder_mismatches.append(f"{key} [{source_lang}: {ref_err}]")
+                continue
 
             for lang, loc_obj in locs.items():
                 if not isinstance(loc_obj, dict):
@@ -276,8 +316,10 @@ def _find_apple_xcstrings_violations(root: Path) -> list[str]:
                     val = su.get("value") if isinstance(su, dict) else None
                     if not isinstance(val, str) or (key != "" and val == ""):
                         empty_vals.append(f"{key} [{lang}]")
-                    elif _extract_apple_printf_specs(val) != ref_specs:
-                        placeholder_mismatches.append(f"{key} [{lang}]")
+                    else:
+                        val_specs, val_err = _extract_indexed_printf_specs(val, _APPLE_PRINTF_RE)
+                        if val_err or val_specs != ref_specs:
+                            placeholder_mismatches.append(f"{key} [{lang}]")
                 variations = loc_obj.get("variations")
                 if isinstance(variations, dict):
                     plural = variations.get("plural")
@@ -288,11 +330,13 @@ def _find_apple_xcstrings_violations(root: Path) -> list[str]:
                             if not isinstance(val, str) or (key != "" and val == ""):
                                 empty_vals.append(f"{key} [{lang}.plural.{form}]")
                                 continue
-                            form_specs = _extract_apple_printf_specs(val)
-                            if form == "other":
+                            form_specs, form_err = _extract_indexed_printf_specs(val, _APPLE_PRINTF_RE)
+                            if form_err or form_specs is None:
+                                placeholder_mismatches.append(f"{key} [{lang}.plural.{form}]")
+                            elif form == "other":
                                 if form_specs != ref_specs:
                                     placeholder_mismatches.append(f"{key} [{lang}.plural.{form}]")
-                            elif not set(form_specs).issubset(ref_spec_set):
+                            elif not all(ref_specs.get(idx) == spec for idx, spec in form_specs.items()):
                                 placeholder_mismatches.append(f"{key} [{lang}.plural.{form}]")
 
         if missing_en:
@@ -2825,6 +2869,16 @@ def _find_agent_runtime_test_runner_violations(root: Path) -> list[str]:
         violations.append(f"{ci_rel}: must invoke {runner_rel}")
     if "pnpm --dir Vendor/SuperAgent test" not in ci_yml:
         violations.append(f"{ci_rel}: must run pnpm --dir Vendor/SuperAgent test")
+    has_node_cjs_glob = False
+    for _lineno, _shell, block_lines in _iter_workflow_run_blocks(ci_yml):
+        active = "\n".join(re.sub(r"(?:^|\s)#.*$", "", line) for line in block_lines)
+        if "Tests/Support/*.test.cjs" in active and re.search(r"\bnode\b", active):
+            has_node_cjs_glob = True
+            break
+    if not has_node_cjs_glob:
+        violations.append(
+            f"{ci_rel}: must auto-discover and run Tests/Support/*.test.cjs via `node` rather than hardcoding individual .test.cjs files"
+        )
 
     try:
         tree = ast.parse(runner_src, filename=runner_rel)

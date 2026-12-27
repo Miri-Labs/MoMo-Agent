@@ -77,6 +77,11 @@ jobs:
 
       - name: Run Web chat renderer & brand motion tests
         run: |
-          node Tests/Support/chat-renderer-core.test.cjs
-          node Tests/Support/chat-localization.test.cjs
-          node Tests/Support/brand-motion.test.cjs
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(Tests/Support/*.test.cjs)
+          test "${#tests[@]}" -gt 0
+          for test_file in "${tests[@]}"; do
+            echo "Running ${test_file}"
+            node "${test_file}"
+          done

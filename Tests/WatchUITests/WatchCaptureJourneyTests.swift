@@ -108,7 +108,9 @@ final class WatchCaptureJourneyTests: XCTestCase {
         XCTAssertTrue(muteButton.waitForExistence(timeout: 5))
         attach(app, name: "watch-scheme-s-listening")
 
-        // Tap right cheek button to pause/mute and verify napping state (Watch Face toggle disabled, center tap does not unmute), then resume.
+        // Tap right cheek button to pause/mute and verify napping state (Watch Face toggle disabled, center tap does not unmute,
+        // no redundant mute row in More menu), switch right button role to Details while paused to verify coral Resume stays surfaced,
+        // then resume and verify Details shortcut opens Recording Details before restoring Mute role.
         muteButton.tap()
         wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "已静音暂歇", timeout: 10)
         XCTAssertFalse(app.buttons["capture.watchFaceToggle"].isEnabled)
@@ -118,48 +120,25 @@ final class WatchCaptureJourneyTests: XCTestCase {
         let moreToggleFace = app.buttons["capture.more.toggleFaceMode"]
         XCTAssertTrue(moreToggleFace.waitForExistence(timeout: 5))
         XCTAssertFalse(moreToggleFace.isEnabled)
+        toggleRightButtonRoleInMore(in: app)
         toolbarButton("capture.more.close", in: app).tap()
+        XCTAssertTrue(muteButton.waitForExistence(timeout: 5), "Paused state must always surface 1-tap Resume button.")
+        wait(muteButton, matches: "hittable == true")
+        XCTAssertEqual(muteButton.label, "恢复聆听")
+        XCTAssertFalse(app.buttons["capture.detailsShortcut"].exists)
         attach(app, name: "watch-scheme-s-muted")
         muteButton.tap()
         waitListeningStatus(in: app)
         XCTAssertTrue(app.buttons["capture.watchFaceToggle"].isEnabled)
 
-        // Switch right cheek button role to Recording Details via More menu, verify shortcut opens details,
-        // and verify pausing via More menu temporarily surfaces coral Resume on bottom-right before restoring Details.
-        toolbarButton("capture.more", in: app).tap()
-        let roleRow = app.buttons["capture.more.rightButtonRole"]
-        for _ in 0..<8 {
-            if roleRow.exists && roleRow.isHittable { break }
-            app.swipeUp()
-        }
-        wait(roleRow, matches: "hittable == true")
-        roleRow.tap()
-        toolbarButton("capture.more.close", in: app).tap()
         let detailsShortcut = app.buttons["capture.detailsShortcut"]
         XCTAssertTrue(detailsShortcut.waitForExistence(timeout: 5))
         detailsShortcut.tap()
         XCTAssertTrue(app.staticTexts["capture.elapsed"].waitForExistence(timeout: 5))
         closeDetails(in: app)
         toolbarButton("capture.more", in: app).tap()
-        let moreToggleMute = app.buttons["capture.more.toggleMute"]
-        for _ in 0..<6 {
-            if moreToggleMute.exists && moreToggleMute.isHittable { break }
-            app.swipeUp()
-        }
-        wait(moreToggleMute, matches: "hittable == true")
-        moreToggleMute.tap()
-        wait(app.staticTexts["capture.status"], matches: "label CONTAINS %@", "已静音暂歇", timeout: 10)
-        XCTAssertTrue(muteButton.waitForExistence(timeout: 5), "Paused state must always surface 1-tap Resume button.")
-        muteButton.tap()
-        waitListeningStatus(in: app)
-        XCTAssertTrue(detailsShortcut.waitForExistence(timeout: 5))
-        toolbarButton("capture.more", in: app).tap()
-        for _ in 0..<8 {
-            if roleRow.exists && roleRow.isHittable { break }
-            app.swipeUp()
-        }
-        wait(roleRow, matches: "hittable == true")
-        roleRow.tap()
+        XCTAssertTrue(app.buttons["capture.info"].waitForExistence(timeout: 5))
+        toggleRightButtonRoleInMore(in: app)
         toolbarButton("capture.more.close", in: app).tap()
         XCTAssertTrue(muteButton.waitForExistence(timeout: 5))
 
@@ -360,23 +339,17 @@ final class WatchCaptureJourneyTests: XCTestCase {
         wait(start, matches: "hittable == true AND enabled == true")
     }
 
-    private func scrollIntoWatchSafeBand(_ element: XCUIElement, in app: XCUIApplication) {
-        let win = app.windows.firstMatch
-        let dragUpFrom = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
-        let dragUpTo = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.44))
-        let dragDownFrom = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.44))
-        let dragDownTo = win.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
+    private func toggleRightButtonRoleInMore(in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let roleRow = app.buttons["capture.more.rightButtonRole"]
         for _ in 0..<8 {
-            if element.exists && element.isHittable && element.frame.midY > 74 && element.frame.midY < (win.frame.height - 20) {
-                return
-            }
-            if element.exists && element.frame.midY <= 74 {
-                dragDownFrom.press(forDuration: 0.05, thenDragTo: dragDownTo, withVelocity: .slow, thenHoldForDuration: 0.1)
-            } else {
-                dragUpFrom.press(forDuration: 0.05, thenDragTo: dragUpTo, withVelocity: .slow, thenHoldForDuration: 0.1)
-            }
+            XCTAssertFalse(app.buttons["capture.more.toggleMute"].exists, "More menu must not expose a mute toggle row.", file: file, line: line)
+            XCTAssertFalse(app.buttons["静音暂歇"].exists, "More menu must not show a standalone mute row.", file: file, line: line)
+            XCTAssertFalse(app.buttons["恢复聆听"].exists, "More menu must not show a standalone resume row.", file: file, line: line)
+            if roleRow.exists && roleRow.isHittable { break }
+            app.swipeUp()
         }
-        wait(element, matches: "hittable == true")
+        wait(roleRow, matches: "hittable == true", file: file, line: line)
+        roleRow.tap()
     }
 
     private func acceptWatchPermissionAlertIfPresent() {

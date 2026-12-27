@@ -287,6 +287,10 @@ final class Bridge {
                 "  - run: python3 -m pip install --quiet aiohttp mcp==2.3.0 psutil\n"
                 "  - run: python3 -B Tests/Support/run-agent-runtime-tests.py\n"
                 "  - run: pnpm --dir Vendor/SuperAgent test\n"
+                "  - run: |\n"
+                "      for f in Tests/Support/*.test.cjs; do\n"
+                "        node \"$f\"\n"
+                "      done\n"
             )
             good_runner = (
                 "from pathlib import Path\n"
@@ -343,6 +347,17 @@ final class Bridge {
             )
             v4 = INV._find_agent_runtime_test_runner_violations(root)
             self.assertTrue(any("missing required AgentRuntime test module 'mcp'" in msg for msg in v4), v4)
+
+            # Mutation 5: CI hardcoding individual .test.cjs files (even with full-line or inline comments) must fail
+            (root / ".github/workflows/ci.yml").write_text(
+                good_ci.replace(
+                    "for f in Tests/Support/*.test.cjs; do\n        node \"$f\"\n      done",
+                    "node Tests/Support/chat-renderer-core.test.cjs # Tests/Support/*.test.cjs",
+                ),
+                encoding="utf-8",
+            )
+            v5 = INV._find_agent_runtime_test_runner_violations(root)
+            self.assertTrue(any("Tests/Support/*.test.cjs" in msg for msg in v5), v5)
 
     def test_uncached_per_request_sqlite_ddl_sweep_catches_direct_and_delegated_ddl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -476,19 +491,59 @@ final class Bridge {
             res = Path(tmp) / "res"
             (res / "values").mkdir(parents=True)
             (res / "values-zh-rCN").mkdir(parents=True)
+            # Positive control: positional reordering (%s %d -> %2$d %1$s), repeated Java date fields, and translatable="false" pass
             (res / "values/strings.xml").write_text(
-                '<resources><string name="hello">Hi %1$s</string><string name="pad">trailing </string></resources>',
+                '<resources>'
+                '<string name="brand" translatable="false">MoMo</string>'
+                '<string name="summary">%s uploaded %d items</string>'
+                '<string name="date_fmt">%1$tY-%1$tm-%1$td</string>'
+                '</resources>',
                 encoding="utf-8",
             )
             (res / "values-zh-rCN/strings.xml").write_text(
-                '<resources><string name="hello">你好 %1$d</string></resources>',
+                '<resources>'
+                '<string name="summary">共 %2$d 项，来自 %1$s</string>'
+                '<string name="date_fmt">%1$tm月%1$td日</string>'
+                '</resources>',
+                encoding="utf-8",
+            )
+            self.assertEqual(INV._find_android_strings_violations(res), [])
+
+            # Negative mutations: whitespace, missing key, type/order mismatches, mixed/zero/conflicting pos, empty value
+            (res / "values/strings.xml").write_text(
+                '<resources>'
+                '<string name="hello">Hi %1$s</string>'
+                '<string name="pad">trailing </string>'
+                '<string name="pair">%s (%d)</string>'
+                '<string name="mixed">Count %s %d</string>'
+                '<string name="zero_idx">Bad %1$s</string>'
+                '<string name="conflict_pos">Val %1$s</string>'
+                '<string name="empty"></string>'
+                '</resources>',
+                encoding="utf-8",
+            )
+            (res / "values-zh-rCN/strings.xml").write_text(
+                '<resources>'
+                '<string name="hello">你好 %1$d</string>'
+                '<string name="pair">%d (%s)</string>'
+                '<string name="mixed">数量 %1$s %d</string>'
+                '<string name="zero_idx">坏 %0$s</string>'
+                '<string name="conflict_pos">冲突 %1$s %1$d</string>'
+                '<string name="empty"></string>'
+                '</resources>',
                 encoding="utf-8",
             )
             violations = INV._find_android_strings_violations(res)
             joined = "\n".join(violations)
             self.assertIn("unquoted leading/trailing whitespace", joined)
             self.assertIn("missing 1 key(s)", joined)
-            self.assertIn("placeholder mismatch", joined)
+            self.assertIn("empty string value", joined)
+            self.assertIn("invalid printf placeholder (mixed positional and sequential", joined)
+            self.assertIn("invalid positional index %0$", joined)
+            self.assertIn("conflicting specifier for %1$", joined)
+            self.assertIn("printf placeholder mismatch on 2 key(s)", joined)
+            self.assertIn("'hello'", joined)
+            self.assertIn("'pair'", joined)
 
     def test_unsafe_add_dir_guard_tracks_aliases_and_chained_attrs(self) -> None:
         buggy = """
@@ -1746,6 +1801,21 @@ fun renderViaUnsafe(web: WebView, payload: String) {
         "ko": { "stringUnit": { "state": "translated", "value": "%lld개" } }
       }
     },
+    "%@ 上传了 %lld 项": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%2$lld items from %1$@" } }
+      }
+    },
+    "约 50% (估计), 完成": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "50% (est.), done" } }
+      }
+    },
+    "共 %i 条": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%1$i items" } }
+      }
+    },
     "items.count": {
       "localizations": {
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "%lld 项" } },
@@ -1783,6 +1853,16 @@ fun renderViaUnsafe(web: WebView, payload: String) {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "%@ notes" } }
       }
+    },
+    "%@ (%lld)": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%lld (%@)" } }
+      }
+    },
+    "共 %i 条": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%@ items" } }
+      }
     }
   }
 }"""
@@ -1791,7 +1871,9 @@ fun renderViaUnsafe(web: WebView, payload: String) {
             joined = "\n".join(violations)
             self.assertIn("missing 'en' localization", joined)
             self.assertIn("empty stringUnit value", joined)
-            self.assertIn("printf placeholder mismatch", joined)
+            self.assertIn("printf placeholder mismatch on 3 entry(ies)", joined)
+            self.assertIn("%@ (%lld) [en]", joined)
+            self.assertIn("共 %i 条 [en]", joined)
 
             # Mutation 2: invalid JSON
             cat.write_text("{not-json", encoding="utf-8")
