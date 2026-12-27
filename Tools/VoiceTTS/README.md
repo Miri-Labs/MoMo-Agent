@@ -46,6 +46,9 @@ it hits the cap. That delays its first sound by a few tenths of a second.
 A fine-tuned voice ends its short sentences reliably, so it streams them like any other clause.
 Finishing them first would make a reply pause wherever a short clause follows another one.
 
+It also stops now and then in the middle of a phrase, or for a whole second at a comma. The worker
+shortens every pause inside a clause to a quarter of a second (`LONGEST_PAUSE_S`).
+
 ## A fine-tuned Qwen3-TTS voice
 
 A Base model fine-tuned on one person speaks in that person's voice without a reference clip:

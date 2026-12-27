@@ -34,6 +34,11 @@ SHORT_ATTEMPTS = 3
 WORD_S = 0.55
 TRAINED_WORD_S = 0.4  # a trained voice keeps a steady pace, so its cap can be tighter
 
+# A trained voice now and then stops in the middle of a phrase, or far too long at a comma.
+LONGEST_PAUSE_S = 0.25
+PAUSE_FRAME_S = 0.01
+QUIET_LEVEL = 0.04  # of the loudest frame so far, -28 dB
+
 
 def longest_s(text: str, per_word_s: float = WORD_S) -> float:
     """Longest believable speech for `text`; normal readings stay below it."""
@@ -42,6 +47,41 @@ def longest_s(text: str, per_word_s: float = WORD_S) -> float:
 
 def word_count(text: str) -> int:
     return len(re.findall(r"[A-Za-z']+|[0-9\u3400-\u9fff]", text))
+
+
+class PauseLimiter:
+    """Shortens the pauses inside one clause of streamed audio; the silence at its end stays."""
+
+    def __init__(self, np, sample_rate: int) -> None:
+        self.np = np
+        self.frame = int(sample_rate * PAUSE_FRAME_S)
+        self.keep_after = int(LONGEST_PAUSE_S / PAUSE_FRAME_S / 2)  # frames kept on each side of a cut
+        self.loudest = 0.0
+        self.rest = np.zeros(0, np.float32)  # less than one frame
+        self.pause: list = []
+
+    def feed(self, samples):
+        samples = self.np.concatenate([self.rest, samples])
+        whole = len(samples) // self.frame * self.frame
+        self.rest = samples[whole:]
+        out = []
+        for frame in samples[:whole].reshape(-1, self.frame):
+            level = float(self.np.sqrt(self.np.mean(frame * frame)))
+            self.loudest = max(self.loudest, level)
+            if level < QUIET_LEVEL * self.loudest:
+                self.pause.append(frame)
+                continue
+            out += self._shortened() + [frame]
+            self.pause = []
+        return self.np.concatenate(out) if out else self.np.zeros(0, self.np.float32)
+
+    def finish(self):
+        return self.np.concatenate([*self.pause, self.rest])
+
+    def _shortened(self) -> list:
+        if len(self.pause) <= 2 * self.keep_after:
+            return self.pause
+        return self.pause[:self.keep_after] + self.pause[-self.keep_after:]
 
 
 class GrowingCache:
@@ -181,9 +221,16 @@ def main() -> int:
         else:
             chunks = ((result.sample_rate, result.audio) for result in model.generate(
                 text=text, stream=True, streaming_interval=args.interval, max_tokens=limit, **voice))
+        limiter = None
         for rate, audio in chunks:
             samples = np.clip(np.array(audio).reshape(-1), -1.0, 1.0)
-            yield rate, (samples * 32767.0).astype("<i2").tobytes()
+            if trained:
+                limiter = limiter or PauseLimiter(np, rate)
+                samples = limiter.feed(samples)
+            if len(samples):
+                yield rate, (samples * 32767.0).astype("<i2").tobytes()
+        if limiter:
+            yield rate, (limiter.finish() * 32767.0).astype("<i2").tobytes()
 
     def speak(text: str, is_cancelled):
         """Long clauses stream; a short one is finished first, and read again when it ran on.
