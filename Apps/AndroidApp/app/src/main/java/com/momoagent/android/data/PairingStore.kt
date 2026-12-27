@@ -1,14 +1,24 @@
 package com.momoagent.android.data
 
 import android.content.Context
-import android.content.SharedPreferences
-import androidx.core.content.edit
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
+import java.util.UUID
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+// Import one snapshot, never merge an older Mac's credential or outbox into an
+// existing pairing. A failed commit must leave the encrypted source for a retry.
+internal fun importLegacyPairing(vault: VaultStorage, values: Map<String, String>): Boolean {
+    if (values.isEmpty()) return true
+    val existing = vault.keysWithPrefix("").toSet()
+    val identityKeys = setOf("credential", "connection", "pending")
+    if (existing.any { it in identityKeys } && identityKeys.any { vault.getString(it) != values[it] }) {
+        return false
+    }
+    val snapshot = values.mapValues { (key, value) -> vault.getString(key) ?: value }
+    return vault.commitStrings(snapshot) && snapshot.all { (key, value) -> vault.getString(key) == value }
+}
 
 data class StoredPairing(
     val connection: AgentConnection,
@@ -22,97 +32,120 @@ data class StoredPending(
     val requestID: String? = null,
 )
 
-/** Stores the Mac connection and pending pairing behind an Android Keystore key. */
-class PairingStore(context: Context) {
+/**
+ * Stores Mac pairing credentials, outbox checkpoints, device/library IDs, and
+ * reading state behind native AndroidKeyStore AES-256-GCM encryption.
+ */
+class PairingStore(private val vault: VaultStorage) {
+    constructor(context: Context) : this(KeystoreVault(context))
+
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val prefs: SharedPreferences = run {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            "momo_secure",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
-
     fun load(): StoredPairing? {
-        val credential = prefs.getString(KEY_CREDENTIAL, null) ?: return null
-        val raw = prefs.getString(KEY_CONNECTION, null) ?: return null
+        val credential = vault.getString(KEY_CREDENTIAL) ?: return null
+        val raw = vault.getString(KEY_CONNECTION) ?: return null
         return runCatching {
-            StoredPairing(json.decodeFromString<AgentConnection>(raw), credential)
+            val connection = json.decodeFromString<AgentConnection>(raw)
+            if (!ConnectionRoute.sameContextOrigin(connection.baseURL, connection.dataURL)) return null
+            StoredPairing(connection, credential)
         }.getOrNull()
     }
 
-    fun save(connection: AgentConnection, credential: String) {
-        prefs.edit {
-            putString(KEY_CONNECTION, json.encodeToString(connection))
-            putString(KEY_CREDENTIAL, credential)
-        }
-    }
+    @Synchronized
+    fun save(connection: AgentConnection, credential: String): Boolean = vault.commitStrings(
+        mapOf(KEY_CONNECTION to json.encodeToString(connection), KEY_CREDENTIAL to credential),
+    )
 
     private fun outboxPrefix(connection: AgentConnection) =
         "outbox.${connection.workspaceID}.${connection.assistantID}.${connection.instanceID}."
 
     fun pendingSends(connection: AgentConnection): List<String> =
-        prefs.all.filterKeys { it.startsWith(outboxPrefix(connection)) }.values.filterIsInstance<String>()
+        vault.keysWithPrefix(outboxPrefix(connection)).mapNotNull { vault.getString(it) }
 
     @Synchronized
     fun checkpointSend(connection: AgentConnection, id: String, payload: String?) {
         val key = outboxPrefix(connection) + id
-        val editor = prefs.edit()
-        if (payload == null) editor.remove(key)
-        else {
-            check(load()?.connection == connection) { "配对已更改，请重新打开聊天。" }
-            editor.putString(key, payload)
+        if (payload == null) {
+            check(vault.remove(key, commitSync = true)) { "Failed to clear outbox checkpoint." }
+            return
         }
-        check(editor.commit()) { "无法保存待发消息，请重试。" }
+        val current = load()?.connection
+        check(current != null && sameIdentity(current, connection)) { "Pairing changed; reopen chat." }
+        check(vault.putString(key, payload, commitSync = true)) { "Failed to persist outgoing message." }
     }
 
     @Synchronized
     fun clear() {
-        prefs.edit {
-            prefs.all.keys.filter { it.startsWith("outbox.") }.forEach { remove(it) }
-            remove(KEY_CONNECTION)
-            remove(KEY_CREDENTIAL)
-            remove(KEY_PENDING)
-        }
+        check(vault.clear()) { "Failed to clear pairing vault." }
     }
 
     fun loadPending(): StoredPending? {
-        val raw = prefs.getString(KEY_PENDING, null) ?: return null
+        val raw = vault.getString(KEY_PENDING) ?: return null
         return runCatching { json.decodeFromString<StoredPending>(raw) }.getOrNull()
     }
 
-    fun savePending(pending: StoredPending) {
-        prefs.edit { putString(KEY_PENDING, json.encodeToString(pending)) }
-    }
+    fun savePending(pending: StoredPending): Boolean =
+        vault.putString(KEY_PENDING, json.encodeToString(pending), commitSync = true)
 
     fun clearPending() {
-        prefs.edit { remove(KEY_PENDING) }
+        vault.remove(KEY_PENDING, commitSync = true)
     }
 
-    fun loadSetupStep(): String? = prefs.getString(KEY_SETUP, null)
+    fun loadSetupStep(): String? = vault.getString(KEY_SETUP)
 
     fun saveSetupStep(step: String) {
-        prefs.edit { putString(KEY_SETUP, step) }
+        vault.putString(KEY_SETUP, step)
     }
 
-    fun loadReadingPosition(sessionID: String): String? = prefs.getString("reading.$sessionID", null)
+    fun loadReadingPosition(sessionID: String): String? = vault.getString("reading.$sessionID")
 
     fun saveReadingPosition(sessionID: String, value: String?) {
-        prefs.edit {
-            if (value == null) remove("reading.$sessionID") else putString("reading.$sessionID", value)
-        }
+        if (value == null) vault.remove("reading.$sessionID")
+        else vault.putString("reading.$sessionID", value)
     }
+
+    /** Stable per-pairing UUID sent as `device_id` when uploading audio chunks to Mac. */
+    @Synchronized
+    fun deviceID(): String =
+        vault.getString(KEY_DEVICE_ID) ?: UUID.randomUUID().toString().lowercase().also {
+            vault.putString(KEY_DEVICE_ID, it, commitSync = true)
+        }
+
+    /** Stable per-pairing library UUID grouping this Android phone's recordings on Mac. */
+    @Synchronized
+    fun libraryID(): String =
+        vault.getString(KEY_LIBRARY_ID) ?: UUID.randomUUID().toString().lowercase().also {
+            vault.putString(KEY_LIBRARY_ID, it, commitSync = true)
+        }
+
+    fun loadDayStartHour(): Int =
+        vault.getString(KEY_DAY_START_HOUR)?.toIntOrNull()?.coerceIn(0, 23) ?: DEFAULT_DAY_START_HOUR
+
+    fun saveDayStartHour(hour: Int) {
+        vault.putString(KEY_DAY_START_HOUR, hour.coerceIn(0, 23).toString())
+    }
+
+    fun loadDeviceTelemetryEnabled(): Boolean =
+        vault.getString(KEY_DEVICE_TELEMETRY_ENABLED)?.toBooleanStrictOrNull() ?: true
+
+    fun saveDeviceTelemetryEnabled(enabled: Boolean) {
+        vault.putString(KEY_DEVICE_TELEMETRY_ENABLED, enabled.toString())
+    }
+
+    private fun sameIdentity(first: AgentConnection, second: AgentConnection): Boolean =
+        first.workspaceID.equals(second.workspaceID, ignoreCase = true) &&
+            first.assistantID.equals(second.assistantID, ignoreCase = true) &&
+            first.instanceID.equals(second.instanceID, ignoreCase = true)
 
     private companion object {
         const val KEY_CONNECTION = "connection"
         const val KEY_CREDENTIAL = "credential"
         const val KEY_PENDING = "pending"
         const val KEY_SETUP = "setup"
+        const val KEY_DEVICE_ID = "android_device_id"
+        const val KEY_LIBRARY_ID = "android_library_id"
+        const val KEY_DAY_START_HOUR = "day_start_hour"
+        const val KEY_DEVICE_TELEMETRY_ENABLED = "device_telemetry_enabled"
+        const val DEFAULT_DAY_START_HOUR = 8
     }
 }

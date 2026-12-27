@@ -256,6 +256,14 @@ class AccessService:
         if not self.store.authorized(self.token(request)): raise web.HTTPUnauthorized()
         if self._is_tailnet_forwarded(request):
             request[TAILNET_AUTHENTICATED] = True
+        if path == '/pair/revoke' and request.method == 'POST' and not request.query_string:
+            # Self-revocation only. Never accept a device identifier from the caller.
+            device_id = self.store.device_id(self.token(request))
+            if not device_id:
+                raise web.HTTPUnauthorized()
+            self.store.revoke(device_id)
+            await self.rtc.prune()
+            return web.json_response({'revoked': True})
         if path == '/transport/v1/config' and request.method == 'GET':
             return web.json_response(self.rtc.configuration())
         if path == '/transport/v1/offer' and request.method == 'POST':
@@ -283,7 +291,7 @@ class AccessService:
         headers = {'X-MoMo-Device': self.store.device_id(self.token(request)) or 'revoked'}
         for passthrough in (
             'Idempotency-Key', 'Content-Type', 'Range', 'X-MoMo-Chunk-Meta',
-            'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language',
+            'X-MoMo-Filename', 'X-MoMo-Device-Kind', 'X-MoMo-Language', 'X-MoMo-Prefetch',
             'X-MoMo-Upload-SHA256', 'X-MoMo-Upload-Offset', 'X-MoMo-Upload-Total',
         ):
             if passthrough in request.headers:

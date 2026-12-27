@@ -261,6 +261,7 @@ final class RelayTests: XCTestCase {
         )
         XCTAssertEqual(valid.localPort, 8767)
 
+        XCTAssertTrue(NativeRelayHost.allowedRequestHeaders.contains("x-momo-connection-attempt"))
         XCTAssertTrue(NativeRelayHost.isValidLocalPath("/v1/capabilities"))
         XCTAssertTrue(NativeRelayHost.isValidLocalPath("/momo/v1/conversation/subscribe?after=0"))
         XCTAssertFalse(NativeRelayHost.isValidLocalPath(""))

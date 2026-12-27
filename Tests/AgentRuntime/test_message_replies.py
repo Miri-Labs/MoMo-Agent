@@ -383,48 +383,92 @@ class GatewayMessageRepliesIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_bad.status, 400)
 
     async def test_agy_gateway_inherits_message_replies_contract(self) -> None:
-        with tempfile.TemporaryDirectory() as agy_tmp:
-            agy_data = Path(agy_tmp) / "Agent"
-            agy_conn = momo_agent.initialize(agy_data, 19899)
-            agy_gw = AgyGateway(
-                agy_data,
-                agy_conn,
-                python_executable=Path(sys.executable),
-                base_env={},
-                manage_acp=False,
-            )
-            agy_app = agy_gw.create_app()
-            agy_server = TestServer(agy_app)
-            agy_client = TestClient(agy_server)
-            await agy_client.start_server()
-            try:
-                headers = {"Authorization": f"Bearer {agy_gw.api_key}", "X-MoMo-Device": "iphone-test"}
-                conv_resp = await agy_client.get("/momo/v1/conversation", headers=headers)
-                self.assertEqual(conv_resp.status, 200)
-                self.assertTrue((await conv_resp.json())["capabilities"].get("message_replies"))
+        agy_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(agy_tmp.cleanup)
+        agy_data = Path(agy_tmp.name) / "Agent"
+        agy_conn = momo_agent.initialize(agy_data, 19899)
+        agy_gw = AgyGateway(
+            agy_data,
+            agy_conn,
+            python_executable=Path(sys.executable),
+            base_env={},
+            manage_acp=False,
+        )
+        agy_app = agy_gw.create_app()
+        agy_server = TestServer(agy_app)
+        agy_client = TestClient(agy_server)
+        await agy_client.start_server()
+        try:
+            headers = {"Authorization": f"Bearer {agy_gw.api_key}", "X-MoMo-Device": "iphone-test"}
+            conv_resp = await agy_client.get("/momo/v1/conversation", headers=headers)
+            self.assertEqual(conv_resp.status, 200)
+            self.assertTrue((await conv_resp.json())["capabilities"].get("message_replies"))
 
-                _, _, asst_id = _seed_conversation_messages(agy_gw.store)
-                op = str(uuid.uuid4())
-                post_resp = await agy_client.post(
-                    "/momo/v1/conversation/messages",
-                    headers=headers,
-                    json={
-                        "operation_id": op,
-                        "content": "Agy 后端也按这个时间改",
-                        "reply_to": {"message_id": asst_id, "role": "assistant", "excerpt": "fallback"},
-                    },
-                )
-                self.assertEqual(post_resp.status, 200)
-                trig = agy_gw.bridge.db.execute(
-                    "SELECT text FROM triggers WHERE id=?", (f"momo:user-{op}",)
-                ).fetchone()
-                self.assertIsNotNone(trig)
-                self.assertIn(f"[引用回复 · MoMo 之前的回复 (message_id={asst_id}):", trig["text"])
-                self.assertTrue(trig["text"].endswith("Agy 后端也按这个时间改"))
-            finally:
-                await agy_client.close()
-                agy_gw.store.db.close()
-                agy_gw.bridge.db.close()
+            _, _, asst_id = _seed_conversation_messages(agy_gw.store)
+            op = str(uuid.uuid4())
+            post_resp = await agy_client.post(
+                "/momo/v1/conversation/messages",
+                headers=headers,
+                json={
+                    "operation_id": op,
+                    "content": "Agy 后端也按这个时间改",
+                    "reply_to": {"message_id": asst_id, "role": "assistant", "excerpt": "fallback"},
+                },
+            )
+            self.assertEqual(post_resp.status, 200)
+            trig = agy_gw.bridge.db.execute(
+                "SELECT text FROM triggers WHERE id=?", (f"momo:user-{op}",)
+            ).fetchone()
+            self.assertIsNotNone(trig)
+            self.assertIn(f"[引用回复 · MoMo 之前的回复 (message_id={asst_id}):", trig["text"])
+            self.assertTrue(trig["text"].endswith("Agy 后端也按这个时间改"))
+        finally:
+            await agy_client.close()
+            agy_gw.store.db.close()
+            agy_gw.bridge.db.close()
+
+
+class GatewayShutdownBgThreadHygieneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bg_thread_call_drains_in_flight_worker_and_rejects_late_entry_after_cleanup(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "Agent"
+            gw = _make_gateway(data)
+            app = gw.create_app()
+            started = threading.Event()
+            release = threading.Event()
+            invocations: list[str] = []
+
+            def _blocking_worker() -> str:
+                invocations.append("in_flight")
+                started.set()
+                release.wait(timeout=5.0)
+                return "done"
+
+            def _late_worker() -> str:
+                invocations.append("late")
+                return "should_not_run"
+
+            worker_task = asyncio.create_task(asyncio.to_thread(gw._bg_thread_call, _blocking_worker))
+            await asyncio.to_thread(started.wait, 5.0)
+            self.assertTrue(started.is_set())
+
+            cleanup_task = asyncio.create_task(gw.on_cleanup(app))
+            # Allow on_cleanup to acquire _bg_thread_lock, set _stopping=True, and begin draining.
+            await asyncio.sleep(0.05)
+            self.assertFalse(cleanup_task.done(), "on_cleanup must wait for in-flight _bg_thread_call worker")
+
+            # A late worker entering _bg_thread_call after on_cleanup started must short-circuit without calling fn.
+            late_result = await asyncio.to_thread(gw._bg_thread_call, _late_worker)
+            self.assertIsNone(late_result)
+            self.assertEqual(invocations, ["in_flight"])
+
+            release.set()
+            worker_result = await worker_task
+            self.assertEqual(worker_result, "done")
+            await cleanup_task
+            self.assertEqual(len(gw._bg_thread_events), 0)
 
 
 if __name__ == "__main__":

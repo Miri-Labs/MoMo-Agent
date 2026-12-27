@@ -749,4 +749,199 @@ class ConversationStoreAttachmentTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun reselectRecordingKeepsNineAttachmentsAndRapidReactionRollbackUsesConfirmedBaseline() = runBlocking {
+        // 1) reselectRecording preserves up to 9 non-recording attachments instead of truncating at 5.
+        val nineStore = store()
+        val eightDocs = (1..8).map { document("doc-$it") }
+        val failedWithNine = OutgoingMessage(
+            operationID = "op-rec-9",
+            content = "retry with nine",
+            attachments = eightDocs + listOf(recording("stale-ref")),
+            failed = true,
+            failure = "recording_reference_changed",
+            retryOnReconnect = false,
+        )
+        val pendingNine = ConcurrentHashMap(mapOf(failedWithNine.operationID to Json.encodeToString(failedWithNine)))
+        val server0 = MockWebServer()
+        server0.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.path?.startsWith("/momo/v1/conversation/snapshot") == true) {
+                    MockResponse().setBody("""{"conversation_id":"c"}""")
+                } else {
+                    MockResponse().setResponseCode(503)
+                }
+        }
+        server0.start()
+        val disp0 = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope0 = CoroutineScope(SupervisorJob() + disp0)
+        try {
+            val base0 = server0.url("/").toString().trimEnd('/')
+            val s0 = ConversationStore(
+                AgentApi(), scope0, AgentConnection("w", "a", "i", base0, base0), "token", { null }, {},
+                pendingSends = { pendingNine.values.toList() },
+                checkpointSend = { id, v -> if (v == null) pendingNine.remove(id) else pendingNine[id] = v },
+            )
+            s0.start()
+            withTimeout(5_000) { s0.state.first { it.outgoing.size == 1 } }
+            assertTrue(s0.addAttachment(document("composer-extra")))
+            assertTrue(s0.reselectRecording("op-rec-9"))
+            assertEquals(9, s0.state.value.attachments.size)
+            assertTrue(s0.state.value.attachments.none { it.recording != null })
+        } finally {
+            scope0.cancel()
+            disp0.close()
+            server0.shutdown()
+            assertEquals(0, nineStore.state.value.attachments.size)
+        }
+
+        // 2) Rapid A -> B reaction double-failure rolls back to confirmed baseline ("heart"), never unconfirmed "spark".
+        val firstStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseFirst = java.util.concurrent.CountDownLatch(1)
+        val feedbackHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody(
+                    """
+                    {
+                      "conversation_id": "c1",
+                      "cursor": 1,
+                      "feedback_server_ts": 1734169100.0,
+                      "message_feedback": {"m1": "heart"},
+                      "messages": {
+                        "data": [{"id": "m1", "seq": 1, "role": "assistant", "content": "hi", "created_at": 1796966100.0}],
+                        "next_cursor": 1,
+                        "has_more": false,
+                        "message_feedback": {"m1": "heart"}
+                      }
+                    }
+                    """.trimIndent(),
+                )
+                "/momo/v1/conversation/feedback" -> {
+                    if (feedbackHits.incrementAndGet() == 1) {
+                        firstStarted.countDown()
+                        releaseFirst.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    MockResponse().setResponseCode(500).setBody("""{"error":{"code":"boom"}}""")
+                }
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.start()
+            val loaded = withTimeout(5_000) { store.state.first { !it.loading && it.messageFeedback["m1"] == "heart" } }
+            val startEpoch = loaded.feedbackSyncEpoch
+
+            // Tap A ("spark"), wait until request A is in-flight, then tap B ("thumbs_down") before A finishes; both fail 500.
+            store.setMessageFeedback("m1", "spark")
+            assertTrue(firstStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            store.setMessageFeedback("m1", "thumbs_down")
+            releaseFirst.countDown()
+
+            val settled = withTimeout(5_000) {
+                store.state.first { feedbackHits.get() == 2 && it.feedbackSyncEpoch > startEpoch && it.messageFeedback["m1"] == "heart" }
+            }
+            assertEquals("heart", settled.messageFeedback["m1"])
+        } finally {
+            releaseFirst.countDown()
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+
+        // 3) Legacy 404 on first-tap choice "decline" stays declined consistently.
+        val legacyServer = MockWebServer()
+        legacyServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.path?.startsWith("/momo/v1/conversation/choices/respond") == true) {
+                    MockResponse().setResponseCode(404).setBody("404: Not Found")
+                } else {
+                    MockResponse().setResponseCode(503)
+                }
+        }
+        legacyServer.start()
+        val disp3 = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope3 = CoroutineScope(SupervisorJob() + disp3)
+        try {
+            val base3 = legacyServer.url("/").toString().trimEnd('/')
+            val store3 = ConversationStore(
+                AgentApi(), scope3, AgentConnection("w", "a", "i", base3, base3), "token", { null }, {},
+            )
+            val e0 = store3.state.value.feedbackSyncEpoch
+            store3.respondToChoice(
+                com.momoagent.android.data.ChoiceRespondBody(
+                    operationID = "op-decline-legacy",
+                    messageID = "m1",
+                    cardKey = "card-0",
+                    cardKind = "decision",
+                    disposition = "decline",
+                    sendReply = false,
+                ),
+            )
+            val declinedState = withTimeout(5_000) { store3.state.first { it.feedbackSyncEpoch > e0 } }
+            assertFalse(declinedState.chatFeedbackSupported)
+            assertEquals("declined", declinedState.choiceStates["m1:card-0"]?.status)
+        } finally {
+            scope3.cancel()
+            disp3.close()
+            legacyServer.shutdown()
+        }
+    }
+
+    @Test
+    fun setReplyToForwardsQuotedReferenceInOutgoingPayloadAndClearsAfterSend() = runBlocking {
+        val postedBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path?.substringBefore('?')) {
+                "/momo/v1/conversation/snapshot" -> MockResponse().setBody("""{"conversation_id":"c"}""")
+                "/momo/v1/conversation/messages" -> {
+                    postedBodies += request.body.readUtf8()
+                    MockResponse().setBody("""{"run_id":"run-reply","status":"queued"}""")
+                }
+                else -> MockResponse().setResponseCode(503)
+            }
+        }
+        server.start()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val base = server.url("/").toString().trimEnd('/')
+            val store = ConversationStore(
+                AgentApi(), scope, AgentConnection("w", "a", "i", base, base), "token", { null }, {},
+            )
+            store.setReplyTo(
+                com.momoagent.android.data.ChatReplyReference(
+                    messageID = "asst-42",
+                    role = "assistant",
+                    excerpt = "  Ship the fix   today  ",
+                ),
+            )
+            assertEquals("Ship the fix today", store.state.value.replyTo?.excerpt)
+            store.setDraft("Confirmed, pushing now")
+            store.send()
+            val settled = withTimeout(5_000) {
+                store.state.first { it.outgoing.singleOrNull()?.runID == "run-reply" }
+            }
+            assertEquals(null, settled.replyTo)
+            assertEquals("asst-42", settled.outgoing.single().replyTo?.messageID)
+            val body = postedBodies.single()
+            assertTrue("Expected reply_to in message body: $body", body.contains("\"reply_to\""))
+            assertTrue(body.contains("\"message_id\":\"asst-42\""))
+            assertTrue(body.contains("\"excerpt\":\"Ship the fix today\""))
+        } finally {
+            scope.cancel()
+            dispatcher.close()
+            server.shutdown()
+        }
+    }
 }
