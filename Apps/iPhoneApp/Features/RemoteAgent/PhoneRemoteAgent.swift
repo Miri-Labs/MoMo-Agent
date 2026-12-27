@@ -789,7 +789,10 @@ final class PhoneRemoteAgent {
         rt.backgroundInboxReads += 1; defer { rt.backgroundInboxReads -= 1; suspendTransportIfIdle() }
         if connection?.network == "tailscale" { tailnet.resumeForForeground(peer: connection?.baseURL.host) }
         let refreshed = try await store.refreshInboxInBackground()
-        if store.hasPendingOutboxDelivery { return refreshed || ((try? await store.deliverPendingInBackground()) ?? false) }
+        if store.hasPendingOutboxDelivery {
+            let delivered = (try? await store.deliverPendingInBackground()) ?? false
+            return refreshed || delivered
+        }
         return refreshed
     }
 
