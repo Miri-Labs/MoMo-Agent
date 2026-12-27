@@ -5893,11 +5893,12 @@ def main() -> int:
 
     remote_task_store = read("Packages/MoMoAgentAgentClient/Sources/MoMoAgentClient/RemoteTaskStore.swift")
     check(
-        "final class DraftWriter" in remote_task_store
+        "final class CoalescedJSONWriter" in remote_task_store
+        and 'appendingPathExtension("draft")' in remote_task_store
         and "persistDraftInBackground()" in remote_task_store
         and "private func resolveTaskActivity()" in remote_task_store
         and "public private(set) var isEmpty" in remote_task_store,
-        "RemoteTaskStore.swift: must persist typing drafts via tiny DraftWriter sidecar (not multi-MB tasks.json), cache O(N) waitingForReply/hasActiveTask, and store isEmpty",
+        "RemoteTaskStore.swift: must persist typing drafts via tiny CoalescedJSONWriter draft sidecar (not multi-MB tasks.json), cache O(N) waitingForReply/hasActiveTask, and store isEmpty",
     )
 
     phone_remote_view = read("Apps/iPhoneApp/Features/RemoteAgent/PhoneRemoteView.swift")
@@ -6330,11 +6331,11 @@ def main() -> int:
         "PhoneContextSync + PhoneRecordingSummaries + PhoneRemoteAgent: must defer multi-MB context.json/memories-cache/recording-summaries disk decoding off MainActor on cold launch",
     )
     check(
-        "private final class OutboxWriter:" in remote_store
+        "final class CoalescedJSONWriter" in remote_store
         and "private func persistOutbox(" in remote_store
         and "outboxCursorBlockedGeneration" in remote_store
-        and 'journalFile.appendingPathExtension("outbox")' in remote_store,
-        "RemoteTaskStore.swift: must persist send/submit/SSE mutations via tiny OutboxWriter WAL sidecar with cursor-safety barrier instead of synchronously re-encoding multi-MB tasks.json on MainActor",
+        and 'appendingPathExtension("outbox")' in remote_store,
+        "RemoteTaskStore.swift: must persist send/submit/SSE mutations via tiny CoalescedJSONWriter outbox WAL sidecar with cursor-safety barrier instead of synchronously re-encoding multi-MB tasks.json on MainActor",
     )
     check(
         "func setActiveTabIsChat(_ active: Bool)" in phone_runtime
