@@ -1183,48 +1183,26 @@ def _build_graph_uncached(
         k2 = re.sub(r"[（(][^）)]+[）)]", "", k).strip()
         return alias_to_person.get(k2)
 
-    for raw_name, dm in behav["dm_stats"].items():
-        pid = resolve_person_name(raw_name)
-        if not pid or pid not in nodes:
-            continue
-        nd = nodes[pid]
-        b = nd["behavioral"]
-        b["dm_msgs_7d"] = b.get("dm_msgs_7d", 0) + dm["msgs_7d"]
-        b["dm_msgs_30d"] = b.get("dm_msgs_30d", 0) + dm["msgs_30d"]
-        if dm["last_day"] and dm["last_day"] > nd["last_evidence_date"]:
-            nd["last_evidence_date"] = dm["last_day"]
-        if dm["msgs_7d"] > 0:
-            nd["direct_7d"] += min(9.0, 2.0 + math.log1p(dm["msgs_7d"]) * 1.6)
-        if dm["msgs_30d"] > 0:
-            nd["direct_30d"] += min(10.0, 2.0 + math.log1p(dm["msgs_30d"]) * 1.6)
-
-    for raw_name, gs in behav["group_stats"].items():
-        pid = resolve_person_name(raw_name)
-        if not pid or pid not in nodes:
-            continue
-        nd = nodes[pid]
-        b = nd["behavioral"]
-        b["grp_msgs_7d"] = b.get("grp_msgs_7d", 0) + gs["msgs_7d"]
-        b["grp_msgs_30d"] = b.get("grp_msgs_30d", 0) + gs["msgs_30d"]
-        if gs["last_day"] and gs["last_day"] > nd["last_evidence_date"]:
-            nd["last_evidence_date"] = gs["last_day"]
-        if gs["msgs_7d"] > 0:
-            nd["direct_7d"] += min(3.5, math.log1p(gs["msgs_7d"]) * 0.75)
-
-    for raw_name, vs in behav["voice_stats"].items():
-        pid = resolve_person_name(raw_name)
-        if not pid or pid not in nodes:
-            continue
-        nd = nodes[pid]
-        b = nd["behavioral"]
-        b["voice_spans_7d"] = b.get("voice_spans_7d", 0) + vs["spans_7d"]
-        b["voice_spans_30d"] = b.get("voice_spans_30d", 0) + vs["spans_30d"]
-        if vs["last_day"] and vs["last_day"] > nd["last_evidence_date"]:
-            nd["last_evidence_date"] = vs["last_day"]
-        if vs["spans_7d"] > 0:
-            nd["direct_7d"] += min(10.0, 2.5 + math.log1p(vs["spans_7d"]) * 1.25)
-        if vs["spans_30d"] > 0:
-            nd["direct_30d"] += min(12.0, 2.5 + math.log1p(vs["spans_30d"]) * 1.25)
+    for stats_key, cnt_7, cnt_30, dst_7, dst_30, w7_spec, w30_spec in (
+        ("dm_stats", "msgs_7d", "msgs_30d", "dm_msgs_7d", "dm_msgs_30d", (9.0, 2.0, 1.6), (10.0, 2.0, 1.6)),
+        ("group_stats", "msgs_7d", "msgs_30d", "grp_msgs_7d", "grp_msgs_30d", (3.5, 0.0, 0.75), None),
+        ("voice_stats", "spans_7d", "spans_30d", "voice_spans_7d", "voice_spans_30d", (10.0, 2.5, 1.25), (12.0, 2.5, 1.25)),
+    ):
+        for raw_name, st in behav[stats_key].items():
+            pid = resolve_person_name(raw_name)
+            if not pid or pid not in nodes:
+                continue
+            nd = nodes[pid]
+            b = nd["behavioral"]
+            v7, v30 = st[cnt_7], st[cnt_30]
+            b[dst_7] = b.get(dst_7, 0) + v7
+            b[dst_30] = b.get(dst_30, 0) + v30
+            if st["last_day"] and st["last_day"] > nd["last_evidence_date"]:
+                nd["last_evidence_date"] = st["last_day"]
+            if v7 > 0:
+                nd["direct_7d"] += min(w7_spec[0], w7_spec[1] + math.log1p(v7) * w7_spec[2])
+            if w30_spec is not None and v30 > 0:
+                nd["direct_30d"] += min(w30_spec[0], w30_spec[1] + math.log1p(v30) * w30_spec[2])
 
     edges: dict[tuple[str, str], dict[str, Any]] = {}
 

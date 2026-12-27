@@ -173,6 +173,13 @@ _CONV_BRIEFING_LOCK = threading.Lock()
 # ── URL hygiene, SSRF guard & canonicalization ─────────────────────────────────
 
 
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip.is_private or ip.is_loopback or ip.is_link_local
+        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    )
+
+
 def _is_public_host(hostname: str) -> bool:
     host = (hostname or "").strip().lower().rstrip(".")
     if not host:
@@ -180,14 +187,9 @@ def _is_public_host(hostname: str) -> bool:
     if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith((".local", ".internal", ".localhost")):
         return False
     try:
-        ip = ipaddress.ip_address(host.strip("[]"))
-        return not (
-            ip.is_private or ip.is_loopback or ip.is_link_local
-            or ip.is_multicast or ip.is_reserved or ip.is_unspecified
-        )
+        return not _is_non_public_ip(ipaddress.ip_address(host.strip("[]")))
     except ValueError:
-        pass
-    return True
+        return True
 
 
 def _is_resolved_public_host(hostname: str) -> bool:
@@ -197,28 +199,22 @@ def _is_resolved_public_host(hostname: str) -> bool:
     # while allowing synthetic RFC 2544 TUN Fake-IP (198.18.0.0/15) returned by macOS
     # Clash/Surge/Mihomo proxy DNS for genuine public domain names.
     is_literal_ip = False
-    try:
+    with contextlib.suppress(ValueError):
         ipaddress.ip_address(hostname.strip("[]"))
         is_literal_ip = True
-    except ValueError:
-        pass
     try:
         infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
     except OSError:
         return True
     for info in infos:
-        addr = info[4][0]
         try:
-            ip = ipaddress.ip_address(addr)
-            if not is_literal_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
-                continue
-            if (
-                ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_multicast or ip.is_reserved or ip.is_unspecified
-            ):
-                return False
+            ip = ipaddress.ip_address(info[4][0])
         except ValueError:
             continue
+        if not is_literal_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
+            continue
+        if _is_non_public_ip(ip):
+            return False
     return True
 
 
@@ -664,6 +660,19 @@ class InterestReadingStore:
                     saved_ids.add(iid)
         return dismissed_ids, dismissed_urls, opened_ids, opened_urls, saved_ids
 
+    @staticmethod
+    def _parse_items_json(raw: Any) -> list[dict[str, Any]]:
+        try:
+            parsed = json.loads(raw or "[]")
+            return [e for e in parsed if isinstance(e, dict)] if isinstance(parsed, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _item_identity(edition_day: str, entry: dict[str, Any]) -> tuple[str, str]:
+        url_str = str(entry.get("url") or "")
+        return str(entry.get("id") or make_item_id(edition_day, url_str)), canonical_url(url_str)
+
     def _format_reading_edition_row(
         self,
         row: sqlite3.Row,
@@ -673,20 +682,10 @@ class InterestReadingStore:
         include_audit_why: bool = False,
     ) -> dict[str, Any]:
         dismissed_ids, dismissed_urls, opened_ids, opened_urls, saved_ids = feedback_sets
-        try:
-            raw_items = json.loads(row["items_json"] or "[]")
-            if not isinstance(raw_items, list):
-                raw_items = []
-        except Exception:
-            raw_items = []
-
         public_items: list[dict[str, Any]] = []
         edition_day = str(row["day"])
-        for entry in raw_items:
-            if not isinstance(entry, dict):
-                continue
-            item_id = str(entry.get("id") or make_item_id(edition_day, str(entry.get("url") or "")))
-            canon = canonical_url(str(entry.get("url") or ""))
+        for entry in self._parse_items_json(row["items_json"]):
+            item_id, canon = self._item_identity(edition_day, entry)
             if not include_dismissed and (item_id in dismissed_ids or (canon and canon in dismissed_urls)):
                 continue
             image_file = entry.get("image_file")
@@ -751,22 +750,11 @@ class InterestReadingStore:
         reading_days: dict[str, tuple[int, float]] = {}
         for r in rows:
             d = str(r["day"])
-            try:
-                raw_items = json.loads(r["items_json"] or "[]")
-                if not isinstance(raw_items, list):
-                    raw_items = []
-            except Exception:
-                raw_items = []
-            visible_count = 0
-            for entry in raw_items:
-                if not isinstance(entry, dict):
-                    continue
-                url_str = str(entry.get("url") or "")
-                item_id = str(entry.get("id") or make_item_id(d, url_str))
-                canon = canonical_url(url_str)
-                if item_id in dismissed_ids or (canon and canon in dismissed_urls):
-                    continue
-                visible_count += 1
+            visible_count = sum(
+                1 for entry in self._parse_items_json(r["items_json"])
+                for item_id, canon in (self._item_identity(d, entry),)
+                if item_id not in dismissed_ids and not (canon and canon in dismissed_urls)
+            )
             reading_days[d] = (visible_count, float(r["generated_at"] or 0.0))
 
         todo_days: dict[str, tuple[int, float]] = {
@@ -1410,196 +1398,95 @@ class InterestReadingStore:
             "completion_hint": "",
         }
 
-    def confirm_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+    _TODO_BASE_COLS = (
+        "id, day, category, title, detail, due, source, status, completed, dismissed, "
+        "origin, origin_day, carried_from_day, carried_reset_day, completion_hint"
+    )
+
+    def _mutate_todo_row(
+        self,
+        day: str,
+        item_id: str,
+        apply_fn: Callable[[sqlite3.Connection, sqlite3.Row, float], tuple[str | None, str | None]],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)
+        iid = str(item_id)
         with closing(self._connect()) as conn:
             row = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
+                f"SELECT {self._TODO_BASE_COLS}, source_meta FROM today_todos WHERE id=?", (iid,),
             ).fetchone()
             if row is None:
                 return None
-            was_suggested = str(row["status"] or "suggested") != "confirmed"
-            conn.execute(
-                "UPDATE today_todos SET status='confirmed', dismissed=0 WHERE id=?",
-                (str(item_id),),
-            )
-            if was_suggested:
+            action, fb_day = apply_fn(conn, row, ts)
+            if action:
                 self._record_todo_feedback_conn(
                     conn,
-                    day=str(row["day"] or day),
-                    item_id=str(item_id),
+                    day=fb_day or str(row["day"] or day),
+                    item_id=iid,
                     category=str(row["category"]),
                     title=str(row["title"]),
                     detail=str(row["detail"] or ""),
                     source=str(row["source"] or ""),
                     source_meta=row["source_meta"],
-                    action="confirmed",
+                    action=action,
                     now=ts,
                 )
-            updated = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
-            ).fetchone()
+            updated = conn.execute(f"SELECT {self._TODO_BASE_COLS} FROM today_todos WHERE id=?", (iid,)).fetchone()
             conn.commit()
         return self._serialize_todo_row(updated) if updated is not None else None
+
+    def confirm_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        def _apply(conn: sqlite3.Connection, row: sqlite3.Row, _ts: float) -> tuple[str | None, str | None]:
+            conn.execute("UPDATE today_todos SET status='confirmed', dismissed=0 WHERE id=?", (str(item_id),))
+            return ("confirmed" if str(row["status"] or "suggested") != "confirmed" else None), None
+
+        return self._mutate_todo_row(day, item_id, _apply, now=now)
 
     def delegate_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
         """Confirm a todo and record its delegation to MoMo."""
-        ts = time.time() if now is None else float(now)
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
-            ).fetchone()
-            if row is None:
-                return None
-            conn.execute(
-                "UPDATE today_todos SET status='confirmed', dismissed=0 WHERE id=?",
-                (str(item_id),),
-            )
-            self._record_todo_feedback_conn(
-                conn,
-                day=str(row["day"] or day),
-                item_id=str(item_id),
-                category=str(row["category"]),
-                title=str(row["title"]),
-                detail=str(row["detail"] or ""),
-                source=str(row["source"] or ""),
-                source_meta=row["source_meta"],
-                action="delegated",
-                now=ts,
-            )
-            updated = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
-            ).fetchone()
-            conn.commit()
-        return self._serialize_todo_row(updated) if updated is not None else None
+        def _apply(conn: sqlite3.Connection, _row: sqlite3.Row, _ts: float) -> tuple[str | None, str | None]:
+            conn.execute("UPDATE today_todos SET status='confirmed', dismissed=0 WHERE id=?", (str(item_id),))
+            return "delegated", None
+
+        return self._mutate_todo_row(day, item_id, _apply, now=now)
 
     def toggle_todo(self, day: str, item_id: str, completed: bool, *, now: float | None = None) -> dict[str, Any] | None:
-        ts = time.time() if now is None else float(now)
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
-            ).fetchone()
-            if row is None:
-                return None
+        def _apply(conn: sqlite3.Connection, row: sqlite3.Row, ts: float) -> tuple[str | None, str | None]:
             next_status = "confirmed" if completed else str(row["status"] or "confirmed")
             next_hint = "" if completed else str(row["completion_hint"] or "")
             conn.execute(
                 "UPDATE today_todos SET status=?, completed=?, completed_at=?, completion_hint=? WHERE id=?",
                 (next_status, 1 if completed else 0, ts if completed else None, next_hint, str(item_id)),
             )
-            if completed and not bool(row["completed"]):
-                self._record_todo_feedback_conn(
-                    conn,
-                    day=str(row["day"] or day),
-                    item_id=str(item_id),
-                    category=str(row["category"]),
-                    title=str(row["title"]),
-                    detail=str(row["detail"] or ""),
-                    source=str(row["source"] or ""),
-                    source_meta=row["source_meta"],
-                    action="completed",
-                    now=ts,
-                )
-            updated = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
-            ).fetchone()
-            conn.commit()
-        return self._serialize_todo_row(updated) if updated is not None else None
+            return ("completed" if completed and not bool(row["completed"]) else None), None
+
+        return self._mutate_todo_row(day, item_id, _apply, now=now)
 
     def renew_todo(self, day: str, item_id: str, *, now: float | None = None) -> dict[str, Any] | None:
         """Bring an aging carried-over todo back into today's active focus (resets carried_days to 0)."""
-        ts = time.time() if now is None else float(now)
-        requested_day = str(day or logical_today_day(self.data_dir, now=ts)).strip()
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint, source_meta
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
-            ).fetchone()
-            if row is None:
-                return None
+        ts_val = time.time() if now is None else float(now)
+        requested_day = str(day or logical_today_day(self.data_dir, now=ts_val)).strip()
+
+        def _apply(conn: sqlite3.Connection, row: sqlite3.Row, _ts: float) -> tuple[str | None, str | None]:
             current_day = str(row["day"])
             target_day = requested_day if (self._parse_iso_day(requested_day) is not None and requested_day >= current_day) else current_day
             origin_day = str(row["origin_day"] or "").strip() or current_day
             conn.execute(
-                """UPDATE today_todos
-                   SET day=?,
-                       origin_day=?,
-                       carried_reset_day=?,
-                       completion_hint='',
-                       status='confirmed',
-                       dismissed=0
-                   WHERE id=?""",
+                "UPDATE today_todos SET day=?, origin_day=?, carried_reset_day=?, completion_hint='', status='confirmed', dismissed=0 WHERE id=?",
                 (target_day, origin_day, target_day, str(item_id)),
             )
-            self._record_todo_feedback_conn(
-                conn,
-                day=target_day,
-                item_id=str(item_id),
-                category=str(row["category"]),
-                title=str(row["title"]),
-                detail=str(row["detail"] or ""),
-                source=str(row["source"] or ""),
-                source_meta=row["source_meta"],
-                action="renewed",
-                now=ts,
-            )
-            updated = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
-                   FROM today_todos WHERE id=?""",
-                (str(item_id),),
-            ).fetchone()
-            conn.commit()
-        return self._serialize_todo_row(updated) if updated is not None else None
+            return "renewed", target_day
+
+        return self._mutate_todo_row(day, item_id, _apply, now=ts_val)
 
     def dismiss_todo(self, day: str, item_id: str, *, now: float | None = None) -> bool:
-        ts = time.time() if now is None else float(now)
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT day, category, title, detail, source, source_meta, dismissed FROM today_todos WHERE id=?",
-                (str(item_id),),
-            ).fetchone()
-            if row is None:
-                return False
-            conn.execute(
-                "UPDATE today_todos SET dismissed=1, completion_hint='' WHERE id=?",
-                (str(item_id),),
-            )
-            if not bool(row["dismissed"]):
-                self._record_todo_feedback_conn(
-                    conn,
-                    day=str(row["day"] or day),
-                    item_id=str(item_id),
-                    category=str(row["category"]),
-                    title=str(row["title"]),
-                    detail=str(row["detail"] or ""),
-                    source=str(row["source"] or ""),
-                    source_meta=row["source_meta"],
-                    action="dismissed",
-                    now=ts,
-                )
-            conn.commit()
-            return True
+        def _apply(conn: sqlite3.Connection, row: sqlite3.Row, _ts: float) -> tuple[str | None, str | None]:
+            conn.execute("UPDATE today_todos SET dismissed=1, completion_hint='' WHERE id=?", (str(item_id),))
+            return ("dismissed" if not bool(row["dismissed"]) else None), None
+
+        return self._mutate_todo_row(day, item_id, _apply, now=now) is not None
 
     @staticmethod
     def _annotate_todo_for_agent(item: dict[str, Any]) -> dict[str, Any]:
@@ -1875,38 +1762,19 @@ class InterestReadingStore:
                     clean_id,
                 ),
             )
-            if next_completed and not prev_completed:
+            fb_action = (
+                "completed"
+                if (next_completed and not prev_completed)
+                else ("confirmed" if (next_status == "confirmed" and prev_status != "confirmed" and not next_completed) else None)
+            )
+            if fb_action:
                 self._record_todo_feedback_conn(
                     conn,
-                    day=next_day,
-                    item_id=clean_id,
-                    category=next_cat,
-                    title=next_title,
-                    detail=next_detail,
-                    source=next_source,
-                    source_meta=row["source_meta"],
-                    action="completed",
-                    now=ts,
+                    day=next_day, item_id=clean_id, category=next_cat, title=next_title,
+                    detail=next_detail, source=next_source, source_meta=row["source_meta"],
+                    action=fb_action, now=ts,
                 )
-            elif next_status == "confirmed" and prev_status != "confirmed" and not next_completed:
-                self._record_todo_feedback_conn(
-                    conn,
-                    day=next_day,
-                    item_id=clean_id,
-                    category=next_cat,
-                    title=next_title,
-                    detail=next_detail,
-                    source=next_source,
-                    source_meta=row["source_meta"],
-                    action="confirmed",
-                    now=ts,
-                )
-            updated = conn.execute(
-                """SELECT id, day, category, title, detail, due, source, status, completed, dismissed,
-                          origin, origin_day, carried_from_day, carried_reset_day, completion_hint
-                   FROM today_todos WHERE id=?""",
-                (clean_id,),
-            ).fetchone()
+            updated = conn.execute(f"SELECT {self._TODO_BASE_COLS} FROM today_todos WHERE id=?", (clean_id,)).fetchone()
             conn.commit()
         return self._annotate_todo_for_agent(self._serialize_todo_row(updated)) if updated is not None else None
 
@@ -2117,23 +1985,16 @@ class InterestReadingStore:
     ) -> list[dict[str, Any]]:
         ts = time.time() if now is None else float(now)
         cutoff = ts - days * 86400
+        where_excl = " AND day != ?" if exclude_day else ""
+        params = (cutoff, exclude_day) if exclude_day else (cutoff,)
         with closing(self._connect()) as conn:
-            if exclude_day:
-                rows = conn.execute(
-                    """SELECT day, canonical_url, url, domain, topic_slug, angle, title, hook, created_at
-                       FROM reading_history
-                       WHERE created_at >= ? AND day != ?
-                       ORDER BY day DESC, id DESC""",
-                    (cutoff, exclude_day),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT day, canonical_url, url, domain, topic_slug, angle, title, hook, created_at
-                       FROM reading_history
-                       WHERE created_at >= ?
-                       ORDER BY day DESC, id DESC""",
-                    (cutoff,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""SELECT day, canonical_url, url, domain, topic_slug, angle, title, hook, created_at
+                    FROM reading_history
+                    WHERE created_at >= ?{where_excl}
+                    ORDER BY day DESC, id DESC""",
+                params,
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def cooldown_sets(

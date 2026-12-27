@@ -1333,6 +1333,41 @@ class FeedbackConsolidator:
         )
 
     @staticmethod
+    def _insert_learned_rule_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        rule_id: str,
+        sig: str,
+        rule_text: str,
+        target_file: str,
+        category: str,
+        status: str,
+        source_tag: str,
+        evidence_quote: str,
+        incoming_map: dict[str, str],
+        source_priority: int,
+        bucket_topic: str,
+        bucket_direction: str,
+        now_ts: float,
+    ) -> None:
+        init_hits = max(1, len(incoming_map))
+        init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1
+        conn.execute(
+            """INSERT INTO feedback_learned_rules(
+                   id, signature, rule_text, target_file, category, status,
+                   source_tag, evidence_quote, hit_count, distinct_days,
+                   last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
+                   bucket_topic, bucket_direction, created_at, updated_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                rule_id, sig, rule_text, target_file, category, status,
+                source_tag, evidence_quote, init_hits, init_days,
+                now_ts, 0, int(source_priority), _serialize_evidence_map(incoming_map),
+                str(bucket_topic or ""), str(bucket_direction or ""), now_ts, now_ts,
+            ),
+        )
+
+    @staticmethod
     def _upsert_observing_rule(
         conn: sqlite3.Connection,
         *,
@@ -1355,24 +1390,19 @@ class FeedbackConsolidator:
             fresh_sigs, fresh_fps = FeedbackConsolidator._fresh_revoked_tombstones(conn, revoked_sigs, revoked_fps)
             if _matches_revoked_rule(target_file, rule_text, fresh_sigs, fresh_fps):
                 return ""
-            existing = conn.execute(
-                "SELECT * FROM feedback_learned_rules WHERE signature=?",
-                (sig,),
-            ).fetchone()
+            existing = conn.execute("SELECT * FROM feedback_learned_rules WHERE signature=?", (sig,)).fetchone()
             if existing is not None:
                 # Never mutate active, revoked, or archived rows from an observing-level signal.
                 if str(existing["status"] or "") != "observing":
                     return ""
-                existing_map = _parse_evidence_map(existing["evidence_seqs_json"])
                 merged_map, new_hits, new_days, _ = _merge_evidence(
-                    existing_map,
+                    _parse_evidence_map(existing["evidence_seqs_json"]),
                     incoming_map,
                     existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
                     existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
                 )
                 new_prio = max(_safe_int(existing["source_priority"], RULE_PRIORITY["implicit"]), int(source_priority))
-                existing_keys = set(existing.keys())
-                existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing_keys else "") or "")
+                existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing.keys() else "") or "")
                 cur = conn.execute(
                     """UPDATE feedback_learned_rules
                        SET hit_count=?, distinct_days=?, last_evidenced_at=?,
@@ -1380,15 +1410,9 @@ class FeedbackConsolidator:
                            bucket_direction=?, updated_at=?
                        WHERE id=? AND status='observing'""",
                     (
-                        new_hits,
-                        new_days,
-                        now_ts,
-                        new_prio,
-                        _serialize_evidence_map(merged_map),
-                        str(existing["bucket_topic"] or bucket_topic),
-                        str(existing_dir or bucket_direction),
-                        now_ts,
-                        existing["id"],
+                        new_hits, new_days, now_ts, new_prio, _serialize_evidence_map(merged_map),
+                        str(existing["bucket_topic"] or bucket_topic), str(existing_dir or bucket_direction),
+                        now_ts, existing["id"],
                     ),
                 )
                 if cur.rowcount != 1:
@@ -1396,35 +1420,11 @@ class FeedbackConsolidator:
                 commit()
                 return str(existing["id"])
             rule_id = f"rule_{uuid.uuid4().hex[:12]}"
-            init_hits = max(1, len(incoming_map))
-            init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1
-            conn.execute(
-                """INSERT INTO feedback_learned_rules(
-                       id, signature, rule_text, target_file, category, status,
-                       source_tag, evidence_quote, hit_count, distinct_days,
-                       last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
-                       bucket_topic, bucket_direction, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    rule_id,
-                    sig,
-                    rule_text,
-                    target_file,
-                    "observing",
-                    "observing",
-                    source_tag,
-                    evidence_quote,
-                    init_hits,
-                    init_days,
-                    now_ts,
-                    0,
-                    int(source_priority),
-                    _serialize_evidence_map(incoming_map),
-                    str(bucket_topic or ""),
-                    str(bucket_direction or ""),
-                    now_ts,
-                    now_ts,
-                ),
+            FeedbackConsolidator._insert_learned_rule_in_tx(
+                conn, rule_id=rule_id, sig=sig, rule_text=rule_text, target_file=target_file,
+                category="observing", status="observing", source_tag=source_tag,
+                evidence_quote=evidence_quote, incoming_map=incoming_map, source_priority=source_priority,
+                bucket_topic=bucket_topic, bucket_direction=bucket_direction, now_ts=now_ts,
             )
             commit()
             return rule_id
@@ -1456,10 +1456,7 @@ class FeedbackConsolidator:
             fresh_sigs, fresh_fps = FeedbackConsolidator._fresh_revoked_tombstones(conn, revoked_sigs, revoked_fps)
             if _matches_revoked_rule(target_file, rule_text, fresh_sigs, fresh_fps):
                 return ""
-            existing = conn.execute(
-                "SELECT * FROM feedback_learned_rules WHERE signature=?",
-                (sig,),
-            ).fetchone()
+            existing = conn.execute("SELECT * FROM feedback_learned_rules WHERE signature=?", (sig,)).fetchone()
             if existing is not None:
                 rid = str(existing["id"])
                 existing_prio = _safe_int(existing["source_priority"], RULE_PRIORITY["implicit"])
@@ -1472,25 +1469,19 @@ class FeedbackConsolidator:
                     return ""
                 # Verified non-revoked inside `BEGIN IMMEDIATE`; write Markdown BEFORE committing SQLite.
                 ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                    data_dir,
-                    target_file=target_file,
-                    rule_id=rid,
-                    rule_text=rule_text,
-                    source_tag=source_tag,
+                    data_dir, target_file=target_file, rule_id=rid, rule_text=rule_text, source_tag=source_tag,
                 )
                 if not ok:
                     if raise_on_persistence_error:
                         raise PreferencePersistenceError(md_err or "markdown write failed")
                     return ""
-                existing_map = _parse_evidence_map(existing["evidence_seqs_json"])
                 merged_map, new_hits, new_days, _ = _merge_evidence(
-                    existing_map,
+                    _parse_evidence_map(existing["evidence_seqs_json"]),
                     incoming_map,
                     existing_hits=_safe_int(existing["hit_count"], 1, min_val=1),
                     existing_days=_safe_int(existing["distinct_days"], 1, min_val=1),
                 )
-                existing_keys = set(existing.keys())
-                existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing_keys else "") or "")
+                existing_dir = str((existing["bucket_direction"] if "bucket_direction" in existing.keys() else "") or "")
                 cur = conn.execute(
                     """UPDATE feedback_learned_rules
                        SET rule_text=?, target_file=?, category=?, status='active',
@@ -1500,71 +1491,29 @@ class FeedbackConsolidator:
                            last_evidenced_at=?, updated_at=?
                        WHERE id=? AND status != 'revoked'""",
                     (
-                        rule_text,
-                        target_file,
-                        category,
-                        source_tag,
-                        evidence_quote,
-                        new_hits,
-                        new_days,
-                        max(existing_prio, int(source_priority)),
-                        _serialize_evidence_map(merged_map),
-                        str(bucket_topic or existing["bucket_topic"] or ""),
-                        str(bucket_direction or existing_dir),
-                        now_ts,
-                        now_ts,
-                        rid,
+                        rule_text, target_file, category, source_tag, evidence_quote,
+                        new_hits, new_days, max(existing_prio, int(source_priority)),
+                        _serialize_evidence_map(merged_map), str(bucket_topic or existing["bucket_topic"] or ""),
+                        str(bucket_direction or existing_dir), now_ts, now_ts, rid,
                     ),
                 )
                 if cur.rowcount != 1:
                     return ""
-                if demoted_ids:
-                    _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
-                commit()
-                return rid
-
-            rid = f"rule_{uuid.uuid4().hex[:12]}"
-            ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
-                data_dir,
-                target_file=target_file,
-                rule_id=rid,
-                rule_text=rule_text,
-                source_tag=source_tag,
-            )
-            if not ok:
-                if raise_on_persistence_error:
-                    raise PreferencePersistenceError(md_err or "markdown write failed")
-                return ""
-            init_hits = max(1, len(incoming_map))
-            init_days = max(1, len({d for d in incoming_map.values() if d and d != "unknown"})) if incoming_map else 1
-            conn.execute(
-                """INSERT INTO feedback_learned_rules(
-                       id, signature, rule_text, target_file, category, status,
-                       source_tag, evidence_quote, hit_count, distinct_days,
-                       last_evidenced_at, user_edited, source_priority, evidence_seqs_json,
-                       bucket_topic, bucket_direction, created_at, updated_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    rid,
-                    sig,
-                    rule_text,
-                    target_file,
-                    category,
-                    "active",
-                    source_tag,
-                    evidence_quote,
-                    init_hits,
-                    init_days,
-                    now_ts,
-                    0,
-                    int(source_priority),
-                    _serialize_evidence_map(incoming_map),
-                    str(bucket_topic or ""),
-                    str(bucket_direction or ""),
-                    now_ts,
-                    now_ts,
-                ),
-            )
+            else:
+                rid = f"rule_{uuid.uuid4().hex[:12]}"
+                ok, demoted_ids, md_err = _upsert_rule_in_markdown_detailed(
+                    data_dir, target_file=target_file, rule_id=rid, rule_text=rule_text, source_tag=source_tag,
+                )
+                if not ok:
+                    if raise_on_persistence_error:
+                        raise PreferencePersistenceError(md_err or "markdown write failed")
+                    return ""
+                FeedbackConsolidator._insert_learned_rule_in_tx(
+                    conn, rule_id=rid, sig=sig, rule_text=rule_text, target_file=target_file,
+                    category=category, status="active", source_tag=source_tag,
+                    evidence_quote=evidence_quote, incoming_map=incoming_map, source_priority=source_priority,
+                    bucket_topic=bucket_topic, bucket_direction=bucket_direction, now_ts=now_ts,
+                )
             if demoted_ids:
                 _archive_demoted_rules(conn, demoted_ids, now_ts=now_ts, commit=False)
             commit()
