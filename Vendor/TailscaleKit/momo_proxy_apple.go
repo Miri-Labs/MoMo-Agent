@@ -151,8 +151,6 @@ type singleFlightCall[V any] struct {
 	val  V
 }
 
-type autoDirectInFlight = singleFlightCall[autoDirectEntry]
-
 type ttlEntry[V any] struct {
 	val     V
 	expires time.Time
@@ -173,6 +171,7 @@ func (c *ttlSingleFlight[V]) clear() {
 	c.Lock()
 	c.gen++
 	c.m = make(map[string]ttlEntry[V])
+	c.inflight = make(map[string]*singleFlightCall[V])
 	c.Unlock()
 }
 
@@ -200,7 +199,9 @@ func (c *ttlSingleFlight[V]) do(key string, accept func(V) bool, fn func() (V, t
 		c.m[key] = ttlEntry[V]{val: val, expires: time.Now().Add(ttl)}
 	}
 	call.val = val
-	delete(c.inflight, key)
+	if c.inflight[key] == call {
+		delete(c.inflight, key)
+	}
 	close(call.done)
 	c.Unlock()
 	return val
