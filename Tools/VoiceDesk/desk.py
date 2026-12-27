@@ -56,7 +56,8 @@ DUCKED_VOLUME = 0.3
 MIN_TRIAL_SPEECH_S = 0.3
 WAKE_GAP_FRAMES = 110        # a trial opens no sooner than 2.2 s after the last wake
 SKIP_AFTER_WAKE_FRAMES = 8   # the tail of "MoMo" is not part of the request
-WAIT_PHRASE_AFTER_S = 1.5    # no answer this long after the turn ended: say one short phrase, then stay silent
+WAIT_PHRASE_AFTER_S = 1.5    # no answer this long after the turn ended: say one short phrase
+STILL_AFTER_S = 6.0          # a web search that stays silent this long: say that it is still going, every time
 AFTER_PHRASE_S = 0.3         # an answer that comes right behind the phrase must not run into it
 YIELD_AFTER_S = 0.4          # "等一下" and then quiet: answer "你说" only if the user really stopped
 
@@ -106,6 +107,7 @@ class Desk:
         self.phrases: dict[str, bytes] = {}   # the program's own short phrases, spoken by `phrases_voice`
         self.phrases_voice: str | None = None
         self.pickers = {"wait": rules.PhrasePicker(rules.WAIT_PHRASES), "lookup": rules.PhrasePicker(rules.LOOKUP_PHRASES),
+                        "still": rules.PhrasePicker(rules.STILL_PHRASES),
                         "yield": rules.PhrasePicker(rules.YIELD_PHRASES)}
         self.inbox: queue.Queue[tuple] = queue.Queue()
         self.subscribers: list[queue.Queue] = []
@@ -217,7 +219,8 @@ class Desk:
         folder = self.args.data_dir.expanduser() / "phrases"
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         spoken: dict[str, bytes] = {}
-        for phrase in (*rules.WAIT_PHRASES, *rules.LOOKUP_PHRASES, *rules.YIELD_PHRASES):
+        for phrase in (*rules.WAIT_PHRASES, *rules.LOOKUP_PHRASES, *rules.STILL_PHRASES,
+                       *rules.YIELD_PHRASES):
             key = hashlib.sha256(repr((voice, self.packs.get(voice), engine.sample_rate, phrase)).encode()).hexdigest()
             path = folder / f"{key[:24]}.pcm"
             if not path.exists():
@@ -618,7 +621,8 @@ class Desk:
                 "sounds_finished": event.finished and round(event.finished, 3)}
         state = self.reply_state = {"text": "", "finished": False, "interrupted": False, "first_audio": None,
                                     "first_clause": None, "endpoint_at": time.monotonic(), "turn": turn,
-                                    "phrase": None, "phrase_at": None, "phrase_s": 0.0}
+                                    "phrase": None, "phrase_at": None, "phrase_s": 0.0,
+                                    "phrase_ends": 0.0, "searching": False}
         reply = self.reply = vt.SpokenReply(self.session, self.engine)
         self.monitor = rules.BargeInMonitor(self.asr.transcribe, lambda: (state["phrase"] or "") + state["text"], self.barge)
         self.speaker.begin()
@@ -626,19 +630,35 @@ class Desk:
         session_ready, speaker, text, gain = self.session_ready, self.speaker, event.text, self.voice_gain()
 
         def cover_wait(kind: str) -> None:
-            """Say one short phrase if the answer has not begun; the rest of the wait is silent."""
+            """Say one short phrase if the answer has not begun; only a long search gets more than one."""
             with self.reply_lock:
-                if (state["phrase"] or state["finished"] or state["interrupted"] or state["first_clause"] is not None):
+                if state["finished"] or state["interrupted"] or state["first_clause"] is not None:
+                    return
+                if state["phrase"] and kind != "still":
                     return
                 phrase = self.pickers[kind].next()
                 pcm = self.phrases.get(phrase)
                 if pcm is None:
                     return
                 pcm += bytes(2 * round(AFTER_PHRASE_S * speaker.sample_rate))
-                state["phrase"], state["phrase_s"] = phrase, len(pcm) / 2 / speaker.sample_rate
-                state["phrase_at"] = round(time.monotonic() - state["endpoint_at"], 2)
+                seconds, at = len(pcm) / 2 / speaker.sample_rate, time.monotonic()
+                state["phrase"] = (state["phrase"] or "") + phrase
+                state["phrase_s"] += seconds
+                state["phrase_ends"] = at + seconds
+                at_s = round(at - state["endpoint_at"], 2)
+                if state["phrase_at"] is None:
+                    state["phrase_at"] = at_s
                 speaker.write(pcm, gain)
-            self.emit("wait_phrase", text=phrase, at_s=state["phrase_at"])
+            self.emit("wait_phrase", text=phrase, at_s=at_s)
+
+        def cover_search() -> None:
+            cover_wait("lookup")
+            silent_since = max(time.monotonic(), state["phrase_ends"])
+            while not state["finished"] and not state["interrupted"] and state["first_clause"] is None:
+                if time.monotonic() - silent_since >= STILL_AFTER_S:
+                    cover_wait("still")
+                    silent_since = max(time.monotonic(), state["phrase_ends"])
+                time.sleep(0.05)
 
         def speak() -> None:
             timer = threading.Timer(WAIT_PHRASE_AFTER_S, cover_wait, ("wait",))
@@ -657,7 +677,11 @@ class Desk:
                     self.emit("clause", text=item.text, at_s=since)
                 elif isinstance(item, vd.ToolStarted):
                     self.emit("tool", name=item.name, at_s=since)
-                    cover_wait("lookup" if item.name == "WebSearch" else "wait")
+                    if item.name != "WebSearch":
+                        cover_wait("wait")
+                    elif not state["searching"]:
+                        state["searching"] = True
+                        threading.Thread(target=cover_search, name="voice-desk-search-wait", daemon=True).start()
                 elif isinstance(item, vt.AudioChunk):
                     speaker.write(item.pcm, gain)
                     if state["first_audio"] is None:

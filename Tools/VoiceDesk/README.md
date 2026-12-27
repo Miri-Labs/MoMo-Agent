@@ -56,7 +56,7 @@ the phone plays the failure tone within 8 seconds. The messages are described at
 ## Turn-taking
 
 - **Is the turn over?** After 0.3 s of silence the audio so far is recognised, and the turn model hears whether it sounded finished. Surely finished waits 0.7 s, in between 1.0 s, sounding unfinished 2.0 s, a trailing "那个" or "and" 3.0 s. "等一下" and "我想一想" hold for up to a minute.
-- **A wait before the answer.** One short phrase, at most one per turn, then silence: "我查一下哦" as soon as a search starts, or "稍等一下哦" when nothing has come after 1.5 s. It is skipped when the answer has already begun. The program says it, not the model, so it starts at once. The phrases are in `rules.py`; they are spoken once per voice and kept in `phrases/` under `--data-dir`.
+- **A wait before the answer.** One short phrase, then silence: "我查一下哦" as soon as a search starts, or "稍等一下哦" when nothing has come after 1.5 s. A long search also gets a "还在查" after every 6 s of silence. A phrase is skipped when the answer has already begun. The program says it, not the model, so it starts at once. The phrases are in `rules.py`; they are spoken once per voice and kept in `phrases/` under `--data-dir`.
 - **Barge-in.** Half a second of voice pauses the answer, real words end it, "嗯，对" lets it go on. After a bare "等一下" and a moment of quiet it says "你说" once, and waits.
 
 ## Privacy

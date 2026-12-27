@@ -41,6 +41,7 @@ STOP_WORDS = frozenset({"停", "停停", "stop"})  # too short to pass as words,
 
 WAIT_PHRASES = ("稍等一下哦。", "嗯，让我想一下。", "稍微等我一下哦。", "嗯，我想想啊。")
 LOOKUP_PHRASES = ("我查一下哦。", "稍等，我查查看。", "嗯，我去搜一下。")
+STILL_PHRASES = ("还在查，再等我一下哦。", "嗯，还在找呢。", "还没查完，再等一下哦。")
 YIELD_PHRASES = ("嗯，你说。", "好，你先说。")
 
 _LATIN_WORD = re.compile(r"[A-Za-z0-9']+")
